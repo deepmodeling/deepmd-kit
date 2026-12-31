@@ -21,6 +21,7 @@
 
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include "math/gpu/nv/reduction.cuh"
 #include "so2_conv.cuh"
@@ -99,7 +100,7 @@ DPA4_DEV void row_multiply(const float* __restrict__ w,
   // being consumed, so the transfer neither passes through registers nor
   // exposes its latency to the barrier that publishes it.
   const auto stage = [&](int panel) {
-    const float* from = w + static_cast<long>(panel) * PANEL_ELEMS;
+    const float* from = w + static_cast<int64_t>(panel) * PANEL_ELEMS;
     float* into = w_s + (panel & 1) * PANEL_ELEMS;
 #pragma unroll
     for (int p = 0; p < VPT; ++p) {
@@ -232,7 +233,7 @@ DPA4_DEV void order_multiply(const float* w,
 template <int L, int CF, typename T>
 DPA4_DEV void load_chunk(const ConvArgs& a,
                          const ConvSmem<L, CF, T>& sm,
-                         long beg,
+                         int64_t beg,
                          int ne,
                          int focus,
                          int64_t* edge_s,
@@ -242,7 +243,7 @@ DPA4_DEV void load_chunk(const ConvArgs& a,
   // address the padded lanes form stays in range; their results are discarded
   // by the ``e < ne`` guards on the stores.
   for (int i = threadIdx.x; i < T::BE; i += T::NT) {
-    const long edge = i < ne ? a.order[beg + i] : 0;
+    const int64_t edge = i < ne ? a.order[beg + i] : 0;
     edge_s[i] = edge;
     peer_s[i] = a.peer[edge];
   }
@@ -287,19 +288,18 @@ DPA4_DEV void attention_chunk(const ConvArgs& a,
     if (e >= ne) {
       continue;
     }
-    const long edge = edge_s[e];
-    const long src_node = peer_s[e];
+    const int64_t edge = edge_s[e];
+    const int64_t src_node = peer_s[e];
     const float ev = a.env[edge];
-    const float log_env2 = (ev > 0.f) ? 2.f * logf(ev) : -1e30f;
     float qk = 0.f;
     float bias = 0.f;
 #pragma unroll
     for (int cb = 0; cb < S::CFB; ++cb) {
       const int ca = cb * kWarp + lane;
       const float kv =
-          a.k[src_node * static_cast<long>(a.c_wide) + focus * CF + ca];
+          a.k[src_node * static_cast<int64_t>(a.c_wide) + focus * CF + ca];
       qk += qv[cb] * kv;
-      bias += a.kc0[edge * static_cast<long>(a.c_wide) + focus * CF + ca] *
+      bias += a.kc0[edge * static_cast<int64_t>(a.c_wide) + focus * CF + ca] *
               a.logit_w[focus * CF + ca];
     }
     // The operator serves one attention head, so the warp sum completes both
@@ -307,7 +307,8 @@ DPA4_DEV void attention_chunk(const ConvArgs& a,
     const float dot = deepmd::warp_reduce(qk) * a.inv_sqrt_ch;
     const float bias_sum = deepmd::warp_reduce(bias);
     if (lane == 0) {
-      const float eff = dot + bias_sum + log_env2;
+      const float eff =
+          ev > 0.f ? dot + bias_sum + 2.f * logf(ev) : -CUDART_INF_F;
       sm.alpha[e] = eff;
       a.alpha_out[edge * a.n_focus + focus] = eff;
     }
@@ -316,7 +317,7 @@ DPA4_DEV void attention_chunk(const ConvArgs& a,
 
   // === Step 2. Fold the chunk into the running segment state ===
   if (warp == 0) {
-    float local = -1e30f;
+    float local = -CUDART_INF_F;
     for (int e = lane; e < ne; e += kWarp) {
       local = fmaxf(local, sm.alpha[e]);
     }
@@ -352,20 +353,20 @@ struct StackLayout {
   const ConvArgs& a;
   int focus;
 
-  DPA4_DEV long layer_focus(int layer) const {
-    return static_cast<long>(layer) * a.n_focus + focus;
+  DPA4_DEV int64_t layer_focus(int layer) const {
+    return static_cast<int64_t>(layer) * a.n_focus + focus;
   }
-  DPA4_DEV long w0(int layer) const {
+  DPA4_DEV int64_t w0(int layer) const {
     return layer_focus(layer) * S::M0 * S::M0;
   }
-  DPA4_DEV long w1(int layer) const {
-    constexpr long size = static_cast<long>(S::M1) * S::M1;
+  DPA4_DEV int64_t w1(int layer) const {
+    constexpr int64_t size = static_cast<int64_t>(S::M1) * S::M1;
     return layer_focus(layer) * (a.parity ? size / 4 : size);
   }
-  DPA4_DEV long gate(int layer) const {
+  DPA4_DEV int64_t gate(int layer) const {
     return layer_focus(layer) * CF * S::GATE;
   }
-  DPA4_DEV float* state(int layer, long edge) const {
+  DPA4_DEV float* state(int layer, int64_t edge) const {
     return a.z_all + ((layer * a.n_edge + edge) * a.n_focus + focus) * S::ROW;
   }
 };
@@ -502,8 +503,8 @@ __global__ __launch_bounds__(T::NT,
   for (int d = tid; d < S::DIM; d += T::NT) {
     sm.rescale[d] = a.rescale[d];
   }
-  const long beg = a.row_ptr[node];
-  const long end = a.row_ptr[node + 1];
+  const int64_t beg = a.row_ptr[node];
+  const int64_t end = a.row_ptr[node + 1];
 
   // === Step 1. One focus stream at a time ===
   // The focus loop is outermost so the node accumulator stays register sized.
@@ -524,7 +525,7 @@ __global__ __launch_bounds__(T::NT,
     float qv[S::CFB];
 #pragma unroll
     for (int cb = 0; cb < S::CFB; ++cb) {
-      qv[cb] = a.q[static_cast<long>(node) * a.c_wide + focus * CF +
+      qv[cb] = a.q[static_cast<int64_t>(node) * a.c_wide + focus * CF +
                    cb * kWarp + lane];
     }
     if (tid == 0) {
@@ -532,8 +533,8 @@ __global__ __launch_bounds__(T::NT,
       *sm.softd = 0.f;
     }
 
-    for (long chunk = beg; chunk < end; chunk += T::BE) {
-      const long left = end - chunk;
+    for (int64_t chunk = beg; chunk < end; chunk += T::BE) {
+      const int64_t left = end - chunk;
       const int ne = left < T::BE ? static_cast<int>(left) : T::BE;
       __syncthreads();
       load_chunk<L, CF, T>(a, sm, chunk, ne, focus, edge_s, peer_s);
@@ -563,24 +564,24 @@ __global__ __launch_bounds__(T::NT,
           }
           continue;
         }
-        const long src_node = peer_s[e];
+        const int64_t src_node = peer_s[e];
 #pragma unroll
         for (int cb = 0; cb < S::CFB; ++cb) {
-          const float* xp = a.x + src_node * static_cast<long>(a.x_sn) +
-                            focus * CF + cb * kWarp + lane;
+          const float* xp =
+              a.x + src_node * a.x_sn + focus * CF + cb * kWarp + lane;
           float xv[S::DIM];  // (DIM,) packed node coefficients of one channel
 #pragma unroll
           for (int j = 0; j < S::DIM; ++j) {
-            xv[j] = xp[static_cast<long>(j) * a.x_sd];
+            xv[j] = xp[static_cast<int64_t>(j) * a.x_sd];
           }
           if (a.x_dst != nullptr) {
             // The destination row of a two-source message is the segment
             // node's own, shared by every edge of the block.
-            const float* dp = a.x_dst + static_cast<long>(node) * a.xd_sn +
+            const float* dp = a.x_dst + static_cast<int64_t>(node) * a.xd_sn +
                               focus * CF + cb * kWarp + lane;
 #pragma unroll
             for (int j = 0; j < S::DIM; ++j) {
-              xv[j] += dp[static_cast<long>(j) * a.xd_sd];
+              xv[j] += dp[static_cast<int64_t>(j) * a.xd_sd];
             }
           }
           float xl[S::RED];  // (RED,) reduced local-frame coefficients
@@ -626,14 +627,15 @@ __global__ __launch_bounds__(T::NT,
     // An empty row has only the null mass and skips chunk synchronization.
     const float denom =
         beg == end ? 1.f : *sm.softd + expf(a.null_logit[focus] - *sm.softm);
-    const float gate = a.head_gate[static_cast<long>(node) * a.n_focus + focus];
+    const float gate =
+        a.head_gate[static_cast<int64_t>(node) * a.n_focus + focus];
     for (int cb = 0; cb < S::CFB; ++cb) {
       const int channel = focus * CF + cb * kWarp + lane;
       for (int d = 0; d < S::DIM; ++d) {
         const float v = reduce_node(sm, warp, lane, oacc[cb][d]);
         if (warp == 0) {
-          const long idx =
-              (static_cast<long>(node) * S::DIM + d) * a.c_wide + channel;
+          const int64_t idx =
+              (static_cast<int64_t>(node) * S::DIM + d) * a.c_wide + channel;
           const float pre = v * sm.rescale[d] / denom;
           pre_gate[idx] = pre;
           out[idx] = pre * gate;
@@ -643,9 +645,9 @@ __global__ __launch_bounds__(T::NT,
 
     // === Step 7. Normalize the stashed logits into the weight output ===
     __syncthreads();
-    for (long p = beg + tid; p < end; p += T::NT) {
-      const long edge = a.order[p];
-      const long offset = edge * a.n_focus + focus;
+    for (int64_t p = beg + tid; p < end; p += T::NT) {
+      const int64_t edge = a.order[p];
+      const int64_t offset = edge * a.n_focus + focus;
       const float fs = a.fscale == nullptr ? 1.f : a.fscale[offset];
       float& weight = a.alpha_out[offset];
       weight = expf(weight - *sm.softm) / denom * fs;
@@ -679,8 +681,8 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
   for (int d = tid; d < S::DIM; d += T::NT) {
     sm.rescale[d] = a.rescale[d];
   }
-  const long beg = a.row_ptr[node];
-  const long end = a.row_ptr[node + 1];
+  const int64_t beg = a.row_ptr[node];
+  const int64_t end = a.row_ptr[node + 1];
 
   for (int focus = 0; focus < a.n_focus; ++focus) {
     const StackLayout<L, CF> layout{a, focus};
@@ -688,11 +690,11 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
     float xnode[S::CFB][S::DIM];
 #pragma unroll
     for (int cb = 0; cb < S::CFB; ++cb) {
-      const float* xp = a.x + static_cast<long>(node) * a.x_sn + focus * CF +
+      const float* xp = a.x + static_cast<int64_t>(node) * a.x_sn + focus * CF +
                         cb * kWarp + lane;
 #pragma unroll
       for (int j = 0; j < S::DIM; ++j) {
-        xnode[cb][j] = xp[static_cast<long>(j) * a.x_sd];
+        xnode[cb][j] = xp[static_cast<int64_t>(j) * a.x_sd];
       }
     }
     float gx_acc[S::CFB][S::DIM];
@@ -704,8 +706,8 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
       }
     }
 
-    for (long chunk = beg; chunk < end; chunk += T::BE) {
-      const long left_n = end - chunk;
+    for (int64_t chunk = beg; chunk < end; chunk += T::BE) {
+      const int64_t left_n = end - chunk;
       const int ne = left_n < T::BE ? static_cast<int>(left_n) : T::BE;
       const bool active = warp * T::TM < ne;
       __syncthreads();
@@ -741,7 +743,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
           }
           continue;
         }
-        const long dst = peer_s[e];
+        const int64_t dst = peer_s[e];
         float ga[S::CFB];
 #pragma unroll
         for (int cb = 0; cb < S::CFB; ++cb) {
@@ -761,7 +763,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
 #pragma unroll
           for (int d = 0; d < S::DIM; ++d) {
             const float gv =
-                sm.rescale[d] * gate * gp[static_cast<long>(d) * a.c_wide];
+                sm.rescale[d] * gate * gp[static_cast<int64_t>(d) * a.c_wide];
             g_rb[d] = wgt * gv;
             ga[cb] += gv * rb[d];
           }
@@ -949,11 +951,11 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
             xin[d] = xnode[cb][d];
           }
           if (a.x_dst != nullptr) {
-            const float* dp = a.x_dst + peer_s[e] * static_cast<long>(a.xd_sn) +
-                              focus * CF + cb * kWarp + lane;
+            const float* dp =
+                a.x_dst + peer_s[e] * a.xd_sn + focus * CF + cb * kWarp + lane;
 #pragma unroll
             for (int d = 0; d < S::DIM; ++d) {
-              xin[d] += dp[static_cast<long>(d) * a.xd_sd];
+              xin[d] += dp[static_cast<int64_t>(d) * a.xd_sd];
             }
           }
           float xl[S::RED];
@@ -980,7 +982,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
                         cb * kWarp + lane;
 #pragma unroll
             for (int d = 0; d < S::DIM; ++d) {
-              gp[static_cast<long>(d) * a.c_wide] = g_packed[d];
+              gp[static_cast<int64_t>(d) * a.c_wide] = g_packed[d];
             }
           }
           accumulate_mixer_grad<L>(g_y, xl, mix, lane, ob,
@@ -1016,8 +1018,8 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
       for (int d = 0; d < S::DIM; ++d) {
         const float v = reduce_node(sm, warp, lane, gx_acc[cb][d]);
         if (warp == 0) {
-          g_x[(static_cast<long>(node) * S::DIM + d) * a.c_wide + focus * CF +
-              cb * kWarp + lane] = v;
+          g_x[(static_cast<int64_t>(node) * S::DIM + d) * a.c_wide +
+              focus * CF + cb * kWarp + lane] = v;
         }
       }
     }

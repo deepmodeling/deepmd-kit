@@ -495,10 +495,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
         for (int j = 0; j < H; ++j) {
           const float4 h = wh_f4[p * H + j];
           const float w = tile.down[j * br.c_out + col];
-          y.x += h.x * w;
-          y.y += h.y * w;
-          y.z += h.z * w;
-          y.w += h.w * w;
+          accumulate_scaled(y, h, w);
         }
         const int64_t e = e_base + 2 * p;
         const int64_t out = e * br.c_out + col;
@@ -593,22 +590,10 @@ __global__ void __launch_bounds__(128, 3)
         const float4 b1 = tile.rbf[g1 * N_RBF + k];
         const float wg = tile.up[k * W0_STRIDE + lane];
         const float wv = tile.up[k * W0_STRIDE + H + lane];
-        g_0.x += b0.x * wg;
-        g_0.y += b0.y * wg;
-        g_0.z += b0.z * wg;
-        g_0.w += b0.w * wg;
-        g_1.x += b1.x * wg;
-        g_1.y += b1.y * wg;
-        g_1.z += b1.z * wg;
-        g_1.w += b1.w * wg;
-        v_0.x += b0.x * wv;
-        v_0.y += b0.y * wv;
-        v_0.z += b0.z * wv;
-        v_0.w += b0.w * wv;
-        v_1.x += b1.x * wv;
-        v_1.y += b1.y * wv;
-        v_1.z += b1.z * wv;
-        v_1.w += b1.w * wv;
+        accumulate_scaled(g_0, b0, wg);
+        accumulate_scaled(g_1, b1, wg);
+        accumulate_scaled(v_0, b0, wv);
+        accumulate_scaled(v_1, b1, wv);
       }
       tile.h1[g0 * H + lane] = swiglu_d01_f4(g_0, v_0, dg1_0, dv1_0);
       tile.h1[g1 * H + lane] = swiglu_d01_f4(g_1, v_1, dg1_1, dv1_1);
@@ -626,22 +611,10 @@ __global__ void __launch_bounds__(128, 3)
         const float4 h1 = tile.h1[g1 * H + i];
         const float wg = tile.hidden[i * W1_STRIDE + lane];
         const float wv = tile.hidden[i * W1_STRIDE + H + lane];
-        g_0.x += h0.x * wg;
-        g_0.y += h0.y * wg;
-        g_0.z += h0.z * wg;
-        g_0.w += h0.w * wg;
-        g_1.x += h1.x * wg;
-        g_1.y += h1.y * wg;
-        g_1.z += h1.z * wg;
-        g_1.w += h1.w * wg;
-        v_0.x += h0.x * wv;
-        v_0.y += h0.y * wv;
-        v_0.z += h0.z * wv;
-        v_0.w += h0.w * wv;
-        v_1.x += h1.x * wv;
-        v_1.y += h1.y * wv;
-        v_1.z += h1.z * wv;
-        v_1.w += h1.w * wv;
+        accumulate_scaled(g_0, h0, wg);
+        accumulate_scaled(g_1, h1, wg);
+        accumulate_scaled(v_0, h0, wv);
+        accumulate_scaled(v_1, h1, wv);
       }
       tile.h2[g0 * H + lane] = swiglu_d01_f4(g_0, v_0, dg2_0, dv2_0);
       tile.h2[g1 * H + lane] = swiglu_d01_f4(g_1, v_1, dg2_1, dv2_1);
@@ -680,14 +653,8 @@ __global__ void __launch_bounds__(128, 3)
         const float4 gy0 = tile.gy[g0 * C_OUT + c];
         const float4 gy1 = tile.gy[g1 * C_OUT + c];
         const float w = tile.down[lane * W2_STRIDE + c];
-        hb2_0.x += gy0.x * w;
-        hb2_0.y += gy0.y * w;
-        hb2_0.z += gy0.z * w;
-        hb2_0.w += gy0.w * w;
-        hb2_1.x += gy1.x * w;
-        hb2_1.y += gy1.y * w;
-        hb2_1.z += gy1.z * w;
-        hb2_1.w += gy1.w * w;
+        accumulate_scaled(hb2_0, gy0, w);
+        accumulate_scaled(hb2_1, gy1, w);
       }
     }
     __syncthreads();
@@ -893,38 +860,14 @@ __global__ void __launch_bounds__(256, 1)
           nwv0 = tile.up[(k + 1) * W0_STRIDE + H + n0];
           nwv1 = tile.up[(k + 1) * W0_STRIDE + H + n1];
         }
-        g_00.x += b0.x * wg0;
-        g_00.y += b0.y * wg0;
-        g_00.z += b0.z * wg0;
-        g_00.w += b0.w * wg0;
-        g_01.x += b1.x * wg0;
-        g_01.y += b1.y * wg0;
-        g_01.z += b1.z * wg0;
-        g_01.w += b1.w * wg0;
-        g_10.x += b0.x * wg1;
-        g_10.y += b0.y * wg1;
-        g_10.z += b0.z * wg1;
-        g_10.w += b0.w * wg1;
-        g_11.x += b1.x * wg1;
-        g_11.y += b1.y * wg1;
-        g_11.z += b1.z * wg1;
-        g_11.w += b1.w * wg1;
-        v_00.x += b0.x * wv0;
-        v_00.y += b0.y * wv0;
-        v_00.z += b0.z * wv0;
-        v_00.w += b0.w * wv0;
-        v_01.x += b1.x * wv0;
-        v_01.y += b1.y * wv0;
-        v_01.z += b1.z * wv0;
-        v_01.w += b1.w * wv0;
-        v_10.x += b0.x * wv1;
-        v_10.y += b0.y * wv1;
-        v_10.z += b0.z * wv1;
-        v_10.w += b0.w * wv1;
-        v_11.x += b1.x * wv1;
-        v_11.y += b1.y * wv1;
-        v_11.z += b1.z * wv1;
-        v_11.w += b1.w * wv1;
+        accumulate_scaled(g_00, b0, wg0);
+        accumulate_scaled(g_01, b1, wg0);
+        accumulate_scaled(g_10, b0, wg1);
+        accumulate_scaled(g_11, b1, wg1);
+        accumulate_scaled(v_00, b0, wv0);
+        accumulate_scaled(v_01, b1, wv0);
+        accumulate_scaled(v_10, b0, wv1);
+        accumulate_scaled(v_11, b1, wv1);
         b0 = nb0;
         b1 = nb1;
         wg0 = nwg0;
@@ -967,38 +910,14 @@ __global__ void __launch_bounds__(256, 1)
           nwv0 = tile.hidden[(i + 1) * W1_STRIDE + H + n0];
           nwv1 = tile.hidden[(i + 1) * W1_STRIDE + H + n1];
         }
-        g_00.x += h0.x * wg0;
-        g_00.y += h0.y * wg0;
-        g_00.z += h0.z * wg0;
-        g_00.w += h0.w * wg0;
-        g_01.x += h1.x * wg0;
-        g_01.y += h1.y * wg0;
-        g_01.z += h1.z * wg0;
-        g_01.w += h1.w * wg0;
-        g_10.x += h0.x * wg1;
-        g_10.y += h0.y * wg1;
-        g_10.z += h0.z * wg1;
-        g_10.w += h0.w * wg1;
-        g_11.x += h1.x * wg1;
-        g_11.y += h1.y * wg1;
-        g_11.z += h1.z * wg1;
-        g_11.w += h1.w * wg1;
-        v_00.x += h0.x * wv0;
-        v_00.y += h0.y * wv0;
-        v_00.z += h0.z * wv0;
-        v_00.w += h0.w * wv0;
-        v_01.x += h1.x * wv0;
-        v_01.y += h1.y * wv0;
-        v_01.z += h1.z * wv0;
-        v_01.w += h1.w * wv0;
-        v_10.x += h0.x * wv1;
-        v_10.y += h0.y * wv1;
-        v_10.z += h0.z * wv1;
-        v_10.w += h0.w * wv1;
-        v_11.x += h1.x * wv1;
-        v_11.y += h1.y * wv1;
-        v_11.z += h1.z * wv1;
-        v_11.w += h1.w * wv1;
+        accumulate_scaled(g_00, h0, wg0);
+        accumulate_scaled(g_01, h1, wg0);
+        accumulate_scaled(g_10, h0, wg1);
+        accumulate_scaled(g_11, h1, wg1);
+        accumulate_scaled(v_00, h0, wv0);
+        accumulate_scaled(v_01, h1, wv0);
+        accumulate_scaled(v_10, h0, wv1);
+        accumulate_scaled(v_11, h1, wv1);
         h0 = nh0;
         h1 = nh1;
         wg0 = nwg0;
@@ -1121,22 +1040,10 @@ __global__ void __launch_bounds__(256, 1)
         const float4 gy1 = tile.gy[g1 * C_OUT + c];
         const float w0 = tile.down[n0 * W2_STRIDE + c];
         const float w1 = tile.down[n1 * W2_STRIDE + c];
-        hb2_00.x += gy0.x * w0;
-        hb2_00.y += gy0.y * w0;
-        hb2_00.z += gy0.z * w0;
-        hb2_00.w += gy0.w * w0;
-        hb2_01.x += gy1.x * w0;
-        hb2_01.y += gy1.y * w0;
-        hb2_01.z += gy1.z * w0;
-        hb2_01.w += gy1.w * w0;
-        hb2_10.x += gy0.x * w1;
-        hb2_10.y += gy0.y * w1;
-        hb2_10.z += gy0.z * w1;
-        hb2_10.w += gy0.w * w1;
-        hb2_11.x += gy1.x * w1;
-        hb2_11.y += gy1.y * w1;
-        hb2_11.z += gy1.z * w1;
-        hb2_11.w += gy1.w * w1;
+        accumulate_scaled(hb2_00, gy0, w0);
+        accumulate_scaled(hb2_01, gy1, w0);
+        accumulate_scaled(hb2_10, gy0, w1);
+        accumulate_scaled(hb2_11, gy1, w1);
       }
     }
     __syncthreads();
@@ -1468,6 +1375,16 @@ Var factorized(Program& p, Branch w) {
 
 void evaluate(
     Run run, const Tile* tiles, int count, Index rows, const int* pair_count) {
+  if (!count || !rows) {
+    return;
+  }
+  const bool slopes = tiles[0].slope != nullptr;
+  require(run.pass != Pass::Pullback || slopes,
+          "Mixed radial gradients require slope cotangents");
+  for (int i = 1; i < count; ++i) {
+    require((tiles[i].slope != nullptr) == slopes,
+            "Radial branches must agree on slope storage");
+  }
   const auto fn = run.reverse() ? evaluate_tiles<true> : evaluate_tiles<false>;
   fn(run, tiles, count, rows, pair_count);
 }

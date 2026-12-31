@@ -9,8 +9,23 @@
 #include <torch/types.h>
 
 #include "launch_check.h"
+#include "math/gpu/nv/reduction.cuh"
 
 namespace {
+
+__device__ __forceinline__ float monomial(const float* q,
+                                          const signed char* powers) {
+  float value = 1.f;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int e = powers[c];
+    const float base = q[c];
+    for (int p = 0; p < e; ++p) {
+      value *= base;
+    }
+  }
+  return value;
+}
 
 /// Evaluate a quaternion monomial basis over all edges.
 ///
@@ -22,40 +37,32 @@ __global__ __launch_bounds__(256) void monomial_kernel(
     const float* __restrict__ quat,
     const signed char* __restrict__ exps,
     float* __restrict__ mono,
-    long total,
-    int n_mono) {
-  const long idx = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total,
+    int64_t n_mono) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
     return;
   }
-  const long edge = idx / n_mono;
-  const int m = static_cast<int>(idx - edge * n_mono);
+  const int64_t edge = idx / n_mono;
+  const int64_t m = idx - edge * n_mono;
   const float* q = quat + edge * 4;
-  float value = 1.f;
-#pragma unroll
-  for (int c = 0; c < 4; ++c) {
-    const int e = exps[m * 4 + c];
-    const float base = q[c];
-    for (int p = 0; p < e; ++p) {
-      value *= base;
-    }
-  }
-  mono[idx] = value;
+  mono[idx] = monomial(q, exps + m * 4);
 }
 
 /// Monomial matrix of every edge on the given basis, shape (E, M).
 torch::Tensor monomial_matrix(const torch::Tensor& quat,
                               const torch::Tensor& exps,
                               cudaStream_t stream) {
-  const long n_edge = quat.size(0);
-  const long n_mono = exps.size(0);
+  const int64_t n_edge = quat.size(0);
+  const int64_t n_mono = exps.size(0);
   auto mono = torch::empty({n_edge, n_mono}, quat.options());
-  const long total = n_edge * n_mono;
+  const int64_t total = n_edge * n_mono;
   if (total > 0) {
     const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
     monomial_kernel<<<dim3(blocks), dim3(256), 0, stream>>>(
         quat.data_ptr<float>(), exps.data_ptr<signed char>(),
-        mono.data_ptr<float>(), total, static_cast<int>(n_mono));
+        mono.data_ptr<float>(), total, n_mono);
     dpa4::check_launch("dpa4_wigner_runs: monomial basis");
   }
   return mono;
@@ -70,6 +77,37 @@ torch::Tensor build_runs(const torch::Tensor& quat,
   return at::mm(mono, mono_coeff.t());                  // (E, NW)
 }
 
+// Each warp consumes all four derivative rows of one edge. The monomial
+// is shared across components and its products stay in registers.
+__global__ void contract_monomials(const float* __restrict__ quat,
+                                   const signed char* __restrict__ exps,
+                                   const float* __restrict__ partial,
+                                   float* __restrict__ grad,
+                                   int64_t edges,
+                                   int64_t terms) {
+  const int64_t edge =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  if (edge >= edges) {
+    return;
+  }
+  const int lane = threadIdx.x % 32;
+  float acc[4] = {};
+  for (int64_t m = lane; m < terms; m += 32) {
+    const float value = monomial(quat + edge * 4, exps + m * 4);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      acc[c] += value * partial[(4 * edge + c) * terms + m];
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float sum = deepmd::warp_reduce(acc[c]);
+    if (!lane) {
+      grad[edge * 4 + c] = sum;
+    }
+  }
+}
+
 /// Contract the packed-run cotangent onto the quaternions.
 ///
 /// The run is a polynomial in the quaternion, so the cotangent folds through
@@ -82,13 +120,18 @@ torch::Tensor contract_quat_grad(const torch::Tensor& quat,
                                  const torch::Tensor& dmono_coeff,
                                  const torch::Tensor& dmono_exp,
                                  cudaStream_t stream) {
-  const long n_edge = quat.size(0);
-  const long n_dmono = dmono_coeff.size(2);
-  auto dmono = monomial_matrix(quat, dmono_exp, stream);  // (E, M')
-  auto partial =
-      at::mm(g_runs, dmono_coeff.reshape({dmono_coeff.size(0), 4 * n_dmono}))
-          .reshape({n_edge, 4, n_dmono});         // (E, 4, M')
-  return (partial * dmono.unsqueeze(1)).sum(-1);  // (E, 4)
+  const int64_t n_edge = quat.size(0);
+  const int64_t n_dmono = dmono_coeff.size(2);
+  auto grad = torch::empty_like(quat);
+  if (n_edge > 0) {
+    auto partial =
+        at::mm(g_runs, dmono_coeff.reshape({dmono_coeff.size(0), 4 * n_dmono}));
+    contract_monomials<<<(n_edge + 7) / 8, 256, 0, stream>>>(
+        quat.data_ptr<float>(), dmono_exp.data_ptr<signed char>(),
+        partial.data_ptr<float>(), grad.data_ptr<float>(), n_edge, n_dmono);
+    dpa4::check_launch("dpa4_wigner_runs_backward");
+  }
+  return grad;
 }
 
 torch::Tensor dpa4_wigner_runs(torch::Tensor quat,
@@ -101,7 +144,7 @@ torch::Tensor dpa4_wigner_runs(torch::Tensor quat,
               "dpa4_wigner_runs: the quaternions must be cuda fp32 (E, 4)");
   TORCH_CHECK(lmax >= 0, "dpa4_wigner_runs: lmax must be non-negative");
   const auto dev = quat.device();
-  const long nw = 3L * (lmax + 1) * (lmax + 1) - 2;
+  const int64_t nw = 3L * (lmax + 1) * (lmax + 1) - 2;
   TORCH_CHECK(mono_coeff.device() == dev &&
                   mono_coeff.scalar_type() == torch::kFloat &&
                   mono_coeff.dim() == 2 && mono_coeff.size(0) == nw,

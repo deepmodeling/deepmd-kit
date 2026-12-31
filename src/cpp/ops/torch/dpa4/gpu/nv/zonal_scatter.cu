@@ -82,8 +82,8 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
   if (node >= n_node) {
     return;
   }
-  const long begin = row_ptr[node];
-  const long end = row_ptr[node + 1];
+  const int64_t begin = row_ptr[node];
+  const int64_t end = row_ptr[node + 1];
   const float scale = node_scale[node];
 
   for (int block = 0; block < n_channel; block += kWarp) {
@@ -96,25 +96,26 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
     for (int r = 0; r < R; ++r) {
       acc[r] = 0.f;
     }
-    for (long p = begin; p < end; ++p) {
-      const long edge = order[p];
+    for (int64_t p = begin; p < end; ++p) {
+      const int64_t edge = order[p];
       const float* rad =
-          radial + edge * static_cast<long>(n_slot) * n_channel + channel;
+          radial + edge * static_cast<int64_t>(n_slot) * n_channel + channel;
       const float* zon = zonal + edge * R;
       // Rows of one degree are contiguous, so the repeated radial load of a
       // degree block is one L1 hit after the first.
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        acc[r] =
-            fmaf(zon[r], rad[static_cast<long>(row_slot<LMAX>(r)) * n_channel],
-                 acc[r]);
+        acc[r] = fmaf(zon[r],
+                      rad[static_cast<int64_t>(row_slot<LMAX>(r)) * n_channel],
+                      acc[r]);
       }
     }
-    float* dst = out + static_cast<long>(node) * (R + 1) * n_channel + channel;
+    float* dst =
+        out + static_cast<int64_t>(node) * (R + 1) * n_channel + channel;
     dst[0] = 0.f;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      dst[static_cast<long>(r + 1) * n_channel] = acc[r] * scale;
+      dst[static_cast<int64_t>(r + 1) * n_channel] = acc[r] * scale;
     }
   }
 }
@@ -131,26 +132,26 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_bwd_kernel(
     const float* __restrict__ node_scale,  // (N,)
     float* __restrict__ g_zonal,           // (E, R)
     float* __restrict__ g_radial,          // (E, L, C)
-    long n_edge,
+    int64_t n_edge,
     int n_channel,
     int n_slot) {
   constexpr int R = row_count<LMAX>();
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & (kWarp - 1);
-  const long edge = static_cast<long>(blockIdx.x) * kWarps + warp;
+  const int64_t edge = static_cast<int64_t>(blockIdx.x) * kWarps + warp;
   if (edge >= n_edge) {
     return;
   }
-  const long node = dst[edge];
+  const int64_t node = dst[edge];
   // Row zero of the node tile is the scalar coefficient this embedding does
   // not write, so the cotangent of packed row ``r`` sits one row further on and
   // carries the normalization the forward applied.
   const float scale = node_scale[node];
   const float* gout =
-      grad_out + node * static_cast<long>(R + 1) * n_channel + n_channel;
-  const float* rad = radial + edge * static_cast<long>(n_slot) * n_channel;
+      grad_out + node * static_cast<int64_t>(R + 1) * n_channel + n_channel;
+  const float* rad = radial + edge * static_cast<int64_t>(n_slot) * n_channel;
   const float* zon = zonal + edge * R;
-  float* g_rad = g_radial + edge * static_cast<long>(n_slot) * n_channel;
+  float* g_rad = g_radial + edge * static_cast<int64_t>(n_slot) * n_channel;
   float* g_zon = g_zonal + edge * R;
 
   // The zonal cotangent contracts the whole channel axis, so its partials
@@ -174,10 +175,11 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_bwd_kernel(
     for (int r = 0; r < R; ++r) {
       const int l = row_slot<LMAX>(r);
       const float g =
-          live ? gout[static_cast<long>(r) * n_channel + channel] * scale : 0.f;
+          live ? gout[static_cast<int64_t>(r) * n_channel + channel] * scale
+               : 0.f;
       g_slot[l] = fmaf(g, zon[r], g_slot[l]);
       float partial =
-          live ? g * rad[static_cast<long>(l) * n_channel + channel] : 0.f;
+          live ? g * rad[static_cast<int64_t>(l) * n_channel + channel] : 0.f;
 #pragma unroll
       for (int offset = 16; offset > 0; offset >>= 1) {
         partial += __shfl_down_sync(0xffffffffu, partial, offset);
@@ -187,7 +189,10 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_bwd_kernel(
     if (live) {
 #pragma unroll
       for (int l = 0; l < LMAX; ++l) {
-        g_rad[static_cast<long>(l) * n_channel + channel] = g_slot[l];
+        g_rad[static_cast<int64_t>(l) * n_channel + channel] = g_slot[l];
+      }
+      for (int l = LMAX; l < n_slot; ++l) {
+        g_rad[static_cast<int64_t>(l) * n_channel + channel] = 0.f;
       }
     }
   }
@@ -306,7 +311,7 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_zonal_scatter_backward(
   const at::cuda::OptionalCUDAGuard device_guard(zonal.device());
   const int lmax = check_inputs(zonal, radial, "dpa4_zonal_scatter_backward");
   const auto dev = zonal.device();
-  const long n_edge = zonal.size(0);
+  const int64_t n_edge = zonal.size(0);
   TORCH_CHECK(
       grad_out.device() == dev && grad_out.scalar_type() == torch::kFloat &&
           grad_out.dim() == 3 && grad_out.size(1) == zonal.size(1) + 1 &&
@@ -328,7 +333,7 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_zonal_scatter_backward(
       "dpa4_zonal_scatter_backward: node_scale must be cuda fp32 (N,)");
 
   auto g_zonal = torch::empty(zonal.sizes(), zonal.options());
-  auto g_radial = torch::zeros(radial.sizes(), radial.options());
+  auto g_radial = torch::empty(radial.sizes(), radial.options());
   const int n_slot = static_cast<int>(radial.size(1));
   const int n_channel = static_cast<int>(radial.size(2));
   if (n_edge == 0 || n_channel == 0) {

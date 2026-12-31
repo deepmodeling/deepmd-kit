@@ -16,6 +16,15 @@ int grid(Index n) {
   return std::min<Index>((n + threads - 1) / threads, 65535);
 }
 
+// The physical reverse keeps separate node gradients on the tape.
+// The ordinary loss and mixed reverse already share a residual adjoint.
+__global__ void residual_gradient(Field skip, Field output) {
+  for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < output.size(); i += Index(gridDim.x) * blockDim.x) {
+    skip.contribute(i, output.grad<float>(i));
+  }
+}
+
 struct Sheet {
   const float* data;
   Index count, columns = 0, pitch = 0;
@@ -550,6 +559,8 @@ void apply(Op op, Run run, Field x, Field w, Field y) {
   op.exclusive_x = x.exclusive;
   op.exclusive_w = w.exclusive;
   op.packed_w = w.packed();
+  require(!w.packed_grad() || (!w.g && !w.h),
+          "Matrix gradients of right operands require FP32 storage");
   require((!w.packed() || w.precision == op.precision) &&
               (!x.packed() || x.precision == op.precision) &&
               (!y.packed() || y.precision == op.precision),
@@ -831,7 +842,7 @@ Var Program::bmm(Var x,
                  bool interleaved,
                  bool transpose_x) {
   require(batch >= 0 && (!batch || x->rows % batch == 0) &&
-              (!transpose || batch) &&
+              (!transpose || (batch && w->rows % batch == 0)) &&
               (!interleaved || (!transpose && batch && w->width % batch == 0)),
           "Invalid batch axis");
   const Index rows = batch ? x->rows / batch : 0;
@@ -840,7 +851,8 @@ Var Program::bmm(Var x,
   const Index n = transpose     ? w->rows / batch
                   : interleaved ? w->width / batch
                                 : w->width;
-  require(w->size() == batch * k * n, "Inconsistent matrix product");
+  require(w->size() == batch * k * n && (!transpose || w->width == k),
+          "Inconsistent matrix product");
   auto y = matrix_result(x, w, batch * m, n);
   Var panel = reduced(precision) ? prepare_weight(w, w->size()) : nullptr;
   if (reduced(precision)) {
@@ -873,7 +885,9 @@ Var Program::ffn_compose(Var up, Var left, Var right, Precision precision) {
   require(up->width == 2 * h && left->rows == h && right->rows == h &&
               right->width == h && h % 4 == 0,
           "Invalid angular branch projection");
-  Var output = temp(rows, 2 * h);
+  require(!up->has_tangent && !left->has_tangent && !right->has_tangent,
+          "Angular branches require coordinate-independent matrices");
+  Var output = make(rows, 2 * h, Storage::Parameter);
   Var a = nullptr, b = nullptr, c = nullptr;
   if (reduced(precision)) {
     compact_values(output);
@@ -908,8 +922,8 @@ Var Program::ffn_compose(Var up, Var left, Var right, Precision precision) {
       }
       auto* dw = run.dual() ? w.h : w.g;
       if (dw) {
-        multiply(run, 1, h, h, rows, true, false, false, precision, x, pair, g,
-                 pair, dw, branch);
+        multiply(run, 1, h, h, rows, true, false, !w.exclusive, precision, x,
+                 pair, g, pair, dw, branch);
       }
     };
     project(weight_field(*left, b), 0);
@@ -951,6 +965,9 @@ Var Program::angular(
     Field input = *x;
     input.exclusive |= first_write;
     apply(op, r, input, weight_field(*w, panel), *y);
+    if (skip && r.pass == Pass::Reverse && skip->g != y->g) {
+      residual_gradient<<<grid(y->size()), threads, 0, r.stream>>>(*skip, *y);
+    }
   });
   return y;
 }

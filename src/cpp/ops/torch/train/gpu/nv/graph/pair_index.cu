@@ -41,6 +41,8 @@ constexpr int64_t kMaxWideCharge = (INT64_MAX >> kCsShift) - kChargeOffset;
 constexpr int32_t kFallback = 1;
 constexpr int32_t kInvalidState = 2;
 constexpr int32_t kInvalidPair = 3;
+constexpr int32_t kInvalidDestination = 4;
+constexpr int32_t kInvalidFrame = 5;
 constexpr int kFrameHtCap = 2048;
 constexpr int kFrameMaxUniq = 1024;
 constexpr int kFrameMaxProbe = 512;
@@ -446,13 +448,13 @@ __global__ void node_cs_and_insert_edges_kernel(
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
 
-  for (int64_t i = idx; compact && i < N; i += stride) {
+  for (int64_t i = idx; i < N; i += stride) {
     const int64_t f = node_frame[i];
     if (f < 0 || f >= nf) {
-      atomicMax(header, kFallback);
-      continue;
+      atomicMax(header, kInvalidFrame);
+    } else if (compact) {
+      node_cs_id[i] = static_cast<int64_t>(frame_cs_id[f]);
     }
-    node_cs_id[i] = static_cast<int64_t>(frame_cs_id[f]);
   }
 
   for (int64_t e = idx; e < E; e += stride) {
@@ -462,17 +464,20 @@ __global__ void node_cs_and_insert_edges_kernel(
       atomicMax(header, kInvalidPair);
       continue;
     }
+    if (d < 0 || d >= N) {
+      atomicMax(header, kInvalidDestination);
+      continue;
+    }
     if (!compact) {
       continue;
     }
-    if (d < 0 || d >= N || p >= kMaxDenseTable) {
+    if (p >= kMaxDenseTable) {
       atomicMax(header, kFallback);
       continue;
     }
     const int64_t f = node_frame[d];
     if (f < 0 || f >= nf) {
-      atomicMax(header, kFallback);
-      continue;
+      continue;  // The node pass reports the invalid frame.
     }
     const uint32_t cs = static_cast<uint32_t>(frame_cs_id[f]);
     const uint32_t key = EdgeKey{cs, static_cast<uint32_t>(p)}.pack();
@@ -789,6 +794,10 @@ dedup_keys_cuda(const at::Tensor& node_frame,
                                  cudaMemcpyDeviceToHost, stream));
   C10_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+  TORCH_CHECK(host_hdr[0] != kInvalidFrame,
+              "Expected node frame indices in [0, ", nf, ")");
+  TORCH_CHECK(host_hdr[0] != kInvalidDestination,
+              "Expected destination indices in [0, ", N, ")");
   TORCH_CHECK(host_hdr[0] != kInvalidPair,
               "Expected directed pair indices in [0, ", kPairMask, "]");
   TORCH_CHECK(host_hdr[0] != kInvalidState, "Expected integer charge in [",

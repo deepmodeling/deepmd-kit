@@ -114,11 +114,23 @@ __device__ __forceinline__ S c3_envelope(S radius, float rcut, S& slope) {
 
 // === Packed float4 vector SwiGLU & persistent CTA grid helpers ===
 
+__device__ __forceinline__ void accumulate_scaled(float4& target,
+                                                  float4 value,
+                                                  float scale) {
+  target.x += value.x * scale;
+  target.y += value.y * scale;
+  target.z += value.z * scale;
+  target.w += value.w * scale;
+}
+
 __device__ __forceinline__ float4 mul4(float4 a, float4 b) {
   return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
 }
 
-__device__ __forceinline__ float4 fma4(float4 a, float4 b, float4 c, float4 d) {
+__device__ __forceinline__ float4 sum_products4(float4 a,
+                                                float4 b,
+                                                float4 c,
+                                                float4 d) {
   return make_float4(a.x * b.x + c.x * d.x, a.y * b.y + c.y * d.y,
                      a.z * b.z + c.z * d.z, a.w * b.w + c.w * d.w);
 }

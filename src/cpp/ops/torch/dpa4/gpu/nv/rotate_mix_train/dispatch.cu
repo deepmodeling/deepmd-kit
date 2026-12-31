@@ -106,10 +106,10 @@ at::Tensor rotate_mix_fwd(const EdgeOperand& operand,
                           int64_t n_focus,
                           int64_t rank) {
   const auto& x = operand.x;
-  const long n_edge = operand.index.size(0);
+  const int64_t n_edge = operand.index.size(0);
   const int c_wide = (int)x.size(2);
   const int cf = c_wide / (int)n_focus;
-  const long row_w = (3 * lmax + 1) * cf;
+  const int64_t row_w = (3 * lmax + 1) * cf;
   auto u = at::empty({n_focus, n_edge, row_w}, x.options());
   if (n_edge == 0) {
     return u;
@@ -139,10 +139,10 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
     int64_t n_focus,
     int64_t rank) {
   const auto& x = operand.x;
-  const long n_edge = operand.index.size(0);
+  const int64_t n_edge = operand.index.size(0);
   const int c_wide = (int)x.size(2);
   const int cf = c_wide / (int)n_focus;
-  const long row_w = (3 * lmax + 1) * cf;
+  const int64_t row_w = (3 * lmax + 1) * cf;
   auto u0 = at::empty({n_focus, n_edge, row_w}, x.options());
   auto hgu0 = at::empty({n_focus, n_edge, row_w}, x.options());
   if (n_edge == 0) {
@@ -178,7 +178,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
     int64_t rank) {
   const auto& x = operand.x;
   const at::Tensor grad_u = grad_u_in.contiguous();
-  const long n_edge = operand.index.size(0);
+  const int64_t n_edge = operand.index.size(0);
   const int c_wide = (int)x.size(2);
   const int cf = c_wide / (int)n_focus;
   RotationGradients grads(x, runs, kc, rank, true);
@@ -206,6 +206,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     const at::Tensor& grad_u_in,
+    const at::Tensor& head,
     const EdgeOperand& operand,
     const at::Tensor& runs,
     const at::Tensor& h_gruns,
@@ -217,8 +218,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     int64_t rank) {
   const auto& x = operand.x;
   const at::Tensor grad_u = grad_u_in.contiguous();
-  const bool wants_gxe = h_gruns.defined() || h_gkc.defined();
-  const long n_edge = operand.index.size(0);
+  const bool wants_gxe = h_gruns.defined() || h_gkc.defined() || head.defined();
+  const int64_t n_edge = operand.index.size(0);
   const int c_wide = (int)x.size(2);
   const int cf = c_wide / (int)n_focus;
   RotationGradients grads(x, runs, kc, rank, wants_gxe);
@@ -231,8 +232,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     dispatch_l_rank(lmax, rank, [&](auto lc, auto rc) {
       launch_rotate_mix_bwd2<scalar_t, decltype(lc)::value,
                              decltype(rc)::value>(
-          grad_u.data_ptr<scalar_t>(), operand.rows<scalar_t>(),
-          operand.rows<scalar_t>(true), runs.data_ptr<scalar_t>(),
+          grad_u.data_ptr<scalar_t>(),
+          head.defined() ? head.data_ptr<scalar_t>() : nullptr,
+          operand.rows<scalar_t>(), operand.rows<scalar_t>(true),
+          runs.data_ptr<scalar_t>(),
           h_gruns.defined() ? h_gruns.data_ptr<scalar_t>() : nullptr,
           kc.data_ptr<scalar_t>(),
           h_gkc.defined() ? h_gkc.data_ptr<scalar_t>() : nullptr,

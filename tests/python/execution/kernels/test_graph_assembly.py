@@ -227,3 +227,35 @@ def test_training_graph_reference_and_halo_rows() -> None:
             saved, None, vector.new_tensor([[2], [5]]), None, None, False, False
         )
         assert seed[:, 0].tolist() == [2, 2, 0, 5, 0, 0, -7, -2]
+        scale = vector.new_tensor([[2, 3], [4, 5]])
+        upstream = vector.new_tensor([[1, 2], [3, 4]])
+        seeds, _ = ops.output_seed(saved, None, upstream, None, scale, True, False)
+        assert seeds.tolist() == [
+            [2, 6],
+            [4, 10],
+            [0, 0],
+            [6, 12],
+            [0, 0],
+            [0, 0],
+            [-8, -18],
+            [-4, -10],
+        ]
+        with pytest.raises(RuntimeError, match="statistics"):
+            ops.output_seed(saved, None, upstream, None, scale[:1], True, False)
+        with pytest.raises(RuntimeError, match="edge vector"):
+            ops.output_seed(
+                [*saved[:3], vector.T, *saved[4:]],
+                None,
+                upstream,
+                None,
+                scale,
+                True,
+                False,
+            )
+
+        # Wide electronic keys require the general table but still reject bad indices.
+        for state in (charge, charge + 65536 * charge.new_tensor([1, 0])):
+            with pytest.raises(RuntimeError, match="node frame"):
+                ops.dedup_keys(frame - 1, frame[:0], frame[:0], state)
+            with pytest.raises(RuntimeError, match="destination"):
+                ops.dedup_keys(frame, frame[:1] - 1, frame[:1], state)

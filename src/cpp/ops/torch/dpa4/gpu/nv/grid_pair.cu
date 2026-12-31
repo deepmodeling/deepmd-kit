@@ -60,7 +60,7 @@ struct DensePlan {
   static constexpr int bytes = 2 * projector * sizeof(float);
 
   int pg;
-  long base;
+  int64_t base;
   bool live;
 
   __device__ DensePlan(int n_node, int c_wide) {
@@ -71,7 +71,7 @@ struct DensePlan {
     const int node = warp / chunks;
     const int channel = (warp % chunks) * CPW + lane % CPW;
     live = node < n_node && channel < c_wide;
-    base = static_cast<long>(node) * P * c_wide + channel;
+    base = static_cast<int64_t>(node) * P * c_wide + channel;
   }
 };
 
@@ -95,7 +95,7 @@ __device__ __forceinline__ void stage_block(const float* __restrict__ to_grid,
     const int pg = rest / SL;
     const int k = rest - pg * SL;
     const int slot = pg + k * GROUP;
-    const long src = static_cast<long>(g0 + g) * P + slot;
+    const int64_t src = static_cast<int64_t>(g0 + g) * P + slot;
     sm_t[i] = (slot < P) ? to_grid[src] : 0.f;
     sm_f[i] = (slot < P) ? from_grid[src] : 0.f;
   }
@@ -133,7 +133,7 @@ __global__ __launch_bounds__(kThreads) void grid_pair_fwd_kernel(
   for (int k = 0; k < SL; ++k) {
     const int slot = pg + k * GROUP;
     const bool has = live && slot < P;
-    const long at = base + static_cast<long>(slot) * c_wide;
+    const int64_t at = base + static_cast<int64_t>(slot) * c_wide;
     lv[k] = has ? left[at] : 0.f;
     rv[k] = has ? right[at] : 0.f;
     acc[k] = 0.f;
@@ -164,7 +164,7 @@ __global__ __launch_bounds__(kThreads) void grid_pair_fwd_kernel(
   for (int k = 0; k < SL; ++k) {
     const int slot = pg + k * GROUP;
     if (slot < P) {
-      out[base + static_cast<long>(slot) * c_wide] = acc[k];
+      out[base + static_cast<int64_t>(slot) * c_wide] = acc[k];
     }
   }
 }
@@ -201,7 +201,7 @@ __global__ __launch_bounds__(kThreads) void grid_pair_bwd_kernel(
   for (int k = 0; k < SL; ++k) {
     const int slot = pg + k * GROUP;
     const bool has = live && slot < P;
-    const long at = base + static_cast<long>(slot) * c_wide;
+    const int64_t at = base + static_cast<int64_t>(slot) * c_wide;
     lv[k] = has ? left[at] : 0.f;
     rv[k] = has ? right[at] : 0.f;
     go[k] = has ? grad_out[at] : 0.f;
@@ -236,7 +236,7 @@ __global__ __launch_bounds__(kThreads) void grid_pair_bwd_kernel(
   for (int k = 0; k < SL; ++k) {
     const int slot = pg + k * GROUP;
     if (slot < P) {
-      const long at = base + static_cast<long>(slot) * c_wide;
+      const int64_t at = base + static_cast<int64_t>(slot) * c_wide;
       g_left[at] = gl[k];
       g_right[at] = gr[k];
     }
@@ -290,8 +290,8 @@ int even_slots(int64_t slots) {
 
 /// Blocks covering every ``(node, channel block)`` pair of one launch.
 dim3 warp_grid(int n_node, int c_wide, int channels) {
-  const long warps =
-      static_cast<long>(n_node) * ((c_wide + channels - 1) / channels);
+  const int64_t warps =
+      static_cast<int64_t>(n_node) * ((c_wide + channels - 1) / channels);
   return dim3(static_cast<unsigned>((warps + kWarps - 1) / kWarps));
 }
 

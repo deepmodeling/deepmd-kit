@@ -74,7 +74,6 @@ struct Field {
   bool parameter = false;
   bool full_adjoint = false;
   bool has_tangent = false;
-  const float* carry = nullptr;
 
   __host__ __device__ Index size() const { return rows * width; }
   __host__ __device__ bool packed() const { return reduced(precision); }
@@ -233,8 +232,6 @@ struct Slot : Field {
   Storage storage = Storage::External;
   Adjoint adjoint = Adjoint::Separate;
   bool assigned = false;
-  bool skip_input = false;
-  bool clear_tape() const { return !skip_input && needs_clear(); }
   bool needs_clear() const { return !(exclusive || assigned); }
   Slot* replacement = nullptr;
   bool crosses_stage = false;

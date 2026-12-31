@@ -41,4 +41,13 @@ __device__ __forceinline__ acc_t sigmoid_a(acc_t x) {
   return acc_t(1) / (acc_t(1) + exp_a(-x));
 }
 
+// Backward consumes the original probability. Label smoothing is applied
+// only where the competition weight multiplies a feature or cotangent.
+template <typename T>
+__device__ __forceinline__ T competition_weight(T probability,
+                                                T smoothing,
+                                                int focuses) {
+  return probability * (T(1) - smoothing) + smoothing / T(focuses);
+}
+
 }  // namespace dpa4_sezm_kernels

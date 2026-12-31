@@ -8,18 +8,18 @@ namespace dpa4_sezm_kernels {
 
 #define DPA4_RMT_ONE(T, L, R)                                                  \
   DPA4_EXTERN template void launch_rotate_mix_fwd<T, L, R>(                    \
-      RotationRows<T>, const T*, const T*, const T*, T*, long, int, int, int,  \
-      cudaStream_t);                                                           \
+      RotationRows<T>, const T*, const T*, const T*, T*, int64_t, int, int,    \
+      int, cudaStream_t);                                                      \
   DPA4_EXTERN template void launch_rotate_mix_fwd_pair<T, L, R>(               \
       RotationRows<T>, RotationRows<T>, const T*, const T*, const T*,          \
-      const T*, const T*, T*, T*, long, int, int, int, cudaStream_t);          \
+      const T*, const T*, T*, T*, int64_t, int, int, int, cudaStream_t);       \
   DPA4_EXTERN template void launch_rotate_mix_bwd<T, L, R>(                    \
       const T*, RotationRows<T>, const T*, const T*, const T*, T*, T*, T*, T*, \
-      long, int, int, int, cudaStream_t);                                      \
+      int64_t, int, int, int, cudaStream_t);                                   \
   DPA4_EXTERN template void launch_rotate_mix_bwd2<T, L, R>(                   \
-      const T*, RotationRows<T>, RotationRows<T>, const T*, const T*,          \
-      const T*, const T*, const T*, T*, T*, T*, T*, long, int, int, int,       \
-      cudaStream_t);
+      const T*, const T*, RotationRows<T>, RotationRows<T>, const T*,          \
+      const T*, const T*, const T*, const T*, T*, T*, T*, T*, int64_t, int,    \
+      int, int, cudaStream_t);
 
 #ifdef DPA4_TYPE
 #define DPA4_EXTERN

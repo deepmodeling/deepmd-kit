@@ -45,6 +45,7 @@
 #include <cuda_runtime.h>
 
 #include "dpa4/gpu/nv/sezm_mixer_layout.cuh"
+#include "math/gpu/nv/angular/sh_math.cuh"
 
 #define DPA4_DEV __device__ __forceinline__
 
@@ -52,57 +53,14 @@ namespace dpa4 {
 
 constexpr int kWarp = 32;
 
-/// Packed SO(3) coefficient count of a node feature, ``(lmax + 1)^2``.
-template <int L>
-constexpr int packed_dim() {
-  return (L + 1) * (L + 1);
-}
-
-/// Reduced m-major coefficient count of an edge feature, ``3 * lmax + 1``.
-template <int L>
-constexpr int reduced_dim() {
-  return 3 * L + 1;
-}
-
-/// Degree of reduced row ``r``.
-template <int L>
-constexpr int red_degree(int r) {
-  return (r <= L) ? r : ((r <= 2 * L) ? (r - L) : (r - 2 * L));
-}
-
-/// Offset of reduced row ``r`` inside the packed block-diagonal Wigner run.
-template <int L>
-constexpr int red_wigner_offset(int r) {
-  int off = 0;
-  for (int i = 0; i < r; ++i) {
-    off += 2 * red_degree<L>(i) + 1;
-  }
-  return off;
-}
-
-/// Total length of the packed block-diagonal Wigner run of one edge.
-template <int L>
-constexpr int wigner_run() {
-  return red_wigner_offset<L>(reduced_dim<L>());
-}
-
-/// Reduced row carrying degree ``l`` at order ``m = 0``.
-template <int L>
-constexpr int row_m0(int l) {
-  return l;
-}
-
-/// Reduced row carrying degree ``l`` at order ``m = -1`` (``l >= 1``).
-template <int L>
-constexpr int row_mm(int l) {
-  return L + l;
-}
-
-/// Reduced row carrying degree ``l`` at order ``m = +1`` (``l >= 1``).
-template <int L>
-constexpr int row_mp(int l) {
-  return 2 * L + l;
-}
+using deepmd::packed_dim;
+using deepmd::red_degree;
+using deepmd::red_wigner_offset;
+using deepmd::reduced_dim;
+using deepmd::row_m0;
+using deepmd::row_mm;
+using deepmd::row_mp;
+using deepmd::wigner_run;
 
 DPA4_DEV float sigmoid_f(float x) { return 1.f / (1.f + __expf(-x)); }
 
@@ -138,19 +96,7 @@ DPA4_DEV void wigner_slot(int t, int& row, int& col) {
 /// ``dw`` the packed block-diagonal Wigner run of the edge.
 template <int L>
 DPA4_DEV void rotate_to_local(const float* x, const float* dw, float* xl) {
-  constexpr int RED = reduced_dim<L>();
-#pragma unroll
-  for (int r = 0; r < RED; ++r) {
-    const int l = red_degree<L>(r);
-    const int base = l * l;
-    const float* d = dw + red_wigner_offset<L>(r);
-    float acc = 0.f;
-#pragma unroll
-    for (int j = 0; j <= 2 * l; ++j) {
-      acc += d[j] * x[base + j];
-    }
-    xl[r] = acc;
-  }
+  deepmd::rotate_lane<float, L>(x, dw, xl);
 }
 
 /// Transpose of :func:`rotate_to_local`: scatter a reduced cotangent back onto
@@ -212,30 +158,7 @@ DPA4_DEV void rotate_to_global_vjp(const float* g,
                                    const float* dw,
                                    float scale,
                                    float* out) {
-#pragma unroll
-  for (int l = 0; l <= L; ++l) {
-    const int base = l * l;
-    const float* d0 = dw + red_wigner_offset<L>(row_m0<L>(l));
-    const float* dm = (l >= 1) ? dw + red_wigner_offset<L>(row_mm<L>(l)) : d0;
-    const float* dp = (l >= 1) ? dw + red_wigner_offset<L>(row_mp<L>(l)) : d0;
-    float a0 = 0.f;
-    float am = 0.f;
-    float ap = 0.f;
-#pragma unroll
-    for (int j = 0; j <= 2 * l; ++j) {
-      const float gv = g[base + j];
-      a0 += d0[j] * gv;
-      if (l >= 1) {
-        am += dm[j] * gv;
-        ap += dp[j] * gv;
-      }
-    }
-    out[row_m0<L>(l)] = a0 * scale;
-    if (l >= 1) {
-      out[row_mm<L>(l)] = am * scale;
-      out[row_mp<L>(l)] = ap * scale;
-    }
-  }
+  deepmd::rotate_lane<float, L>(g, dw, out, scale);
 }
 
 /// Per-channel view of the radial degree mixer of one edge.
@@ -361,7 +284,7 @@ struct ConvArgs {
   const float* cb;         // (rank, C_wide) channel basis, unused at rank 0
   // Forward weight planes pack each (input, output) matrix as (input/4, output,
   // 4).
-  const float* w0;       // (n_layers, F) degree-zero matrices
+  const float* w0;       // (n_layers, F) m = 0 matrices
   const float* w1;       // (n_layers, F) order-one matrices, shared for parity
   const float* gw;       // (n_layers - 1, F) gate projections
   const float* q;        // (N, C_wide) attention query, forward only
@@ -376,11 +299,11 @@ struct ConvArgs {
   const float* head_gate;   // (N, F, 1) output-side head gate
   const float* rescale;     // (D,) inverse-rotation amplitude rescale
   float* z_all;             // (n_layers, E, F, ROW) saved state
-  long n_edge;
-  int x_sn;
-  int x_sd;
-  int xd_sn;
-  int xd_sd;
+  int64_t n_edge;
+  int64_t x_sn;
+  int64_t x_sd;
+  int64_t xd_sn;
+  int64_t xd_sd;
   int n_focus;
   int n_layers;
   int rank;

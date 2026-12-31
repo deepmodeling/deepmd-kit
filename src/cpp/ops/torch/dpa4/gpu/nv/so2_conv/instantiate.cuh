@@ -31,21 +31,15 @@ namespace dpa4 {
 /// unconditionally wastes L1 on parts with large shared memory.
 template <typename Kernel>
 static cudaError_t enable_dynamic_smem(Kernel kernel, int bytes, int blocks) {
-  const cudaError_t status =
-      cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-  if (status != cudaSuccess) {
-    return status;
-  }
-  const long per_sm = deepmd::current_device_caps().raw.smem_per_sm;
+  const int64_t per_sm = deepmd::current_device_caps().raw.smem_per_sm;
+  int carveout = cudaSharedmemCarveoutDefault;
   if (per_sm > 0) {
-    const long want = static_cast<long>(blocks < 2 ? 2 : blocks) * bytes;
-    const int pct = static_cast<int>((want * 100 + per_sm - 1) / per_sm);
-    cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
-                         cudaFuncAttributePreferredSharedMemoryCarveout,
-                         pct > 100 ? 100 : pct);
+    const int64_t want = static_cast<int64_t>(std::max(blocks, 2)) * bytes;
+    carveout =
+        std::min(100, static_cast<int>((want * 100 + per_sm - 1) / per_sm));
   }
-  return cudaSuccess;
+  return deepmd::configure_kernel_smem(reinterpret_cast<const void*>(kernel),
+                                       bytes, carveout);
 }
 
 /// Fail with the shape, the requested size and the CUDA error of one launch

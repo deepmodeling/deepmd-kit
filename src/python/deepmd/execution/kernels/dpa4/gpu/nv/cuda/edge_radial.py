@@ -201,10 +201,13 @@ class EdgeRadialCuda:
     def series(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """The two Horner series on the compute device."""
         if self._series is None or self._series[0].device != device:
-            series = (
-                torch.tensor(self._env, dtype=torch.float32, device=device),
-                torch.tensor(self._rbf, dtype=torch.float32, device=device),
-            )
+            # The distance pullback saves both series, including after an
+            # inference-only call on the same device.
+            with torch.inference_mode(False):
+                series = (
+                    torch.tensor(self._env, dtype=torch.float32, device=device),
+                    torch.tensor(self._rbf, dtype=torch.float32, device=device),
+                )
             # Series built under a tracing mode are fake tensors bound to that
             # trace; only real series are kept for later calls.
             if isinstance(series[0], FakeTensor):

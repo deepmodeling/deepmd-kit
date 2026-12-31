@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "graph.h"
+#include "graph/tensor.h"
 
 namespace deepmd::training {
 
@@ -50,16 +51,25 @@ struct Batch {
     TORCH_CHECK(device.is_cuda() && n >= real && frame_count() >= 0 &&
                     (real > 0 || e == 0),
                 "Invalid graph device or batch shape");
-    for (const auto& t : data) {
-      check_tensor(t, device);
+    const auto check = [&](Input slot, const char* name, at::ScalarType dtype,
+                           at::IntArrayRef shape) {
+      graph::check_tensor("CUDA training", name, data[slot], device, dtype,
+                          shape);
+    };
+    check(Type, "type", at::kLong, {n});
+    check(Frame, "frame", at::kLong, {n});
+    check(Count, "count", at::kLong, {frames});
+    check(Vector, "edge vector", at::kDouble, {e, 3});
+    check(Weight, "weight", at::kFloat, {real});
+    if (data[Charge].numel()) {
+      check(Charge, "charge and spin", at::kFloat, {frames, 2});
+    } else {
+      check(Charge, "empty charge and spin", at::kFloat, {0});
     }
-    TORCH_CHECK(
-        data[Vector].numel() == e * 3 &&
-            (extent != Size ||
-             (data[Endpoints].numel() == e * 2 && data[Mask].numel() == e)) &&
-            data[Frame].numel() == n &&
-            (!data[Charge].numel() || data[Charge].numel() == frames * 2),
-        "Inconsistent training axes");
+    if (extent == Size) {
+      check(Endpoints, "endpoints", at::kLong, {2, e});
+      check(Mask, "edge mask", at::kBool, {e});
+    }
   }
 
   Index frame_count() const { return frames - (n - real) - (n != real); }

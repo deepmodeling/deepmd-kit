@@ -67,14 +67,14 @@ struct Monomial {
 __device__ __forceinline__ void build_power_table(
     const float* __restrict__ quat,
     float* __restrict__ pw,
-    long edge_base,
-    long n_edge,
+    int64_t edge_base,
+    int64_t n_edge,
     int n_pow,
     int te_cap) {
   for (int t = threadIdx.x; t < te_cap * 4; t += blockDim.x) {
     const int te = t & (te_cap - 1);
     const int comp = t / te_cap;
-    const long edge = edge_base + te;
+    const int64_t edge = edge_base + te;
     const float q = edge < n_edge ? quat[edge * 4 + comp] : 0.f;
     float p = 1.f;
     for (int k = 0; k < n_pow; ++k) {
@@ -98,7 +98,7 @@ __global__ __launch_bounds__(kThreads) void wigner_dense_fwd_kernel(
     const int* __restrict__ entry_mono,     // (K,) packed exponents
     float* __restrict__ d_out,              // (E, D, D)
     float* __restrict__ dt_out,             // (E, D, D)
-    long n_edge,
+    int64_t n_edge,
     int n_elem,
     int dim,
     int n_pow,
@@ -107,7 +107,7 @@ __global__ __launch_bounds__(kThreads) void wigner_dense_fwd_kernel(
   float* pw = smem;                          // (4, n_pow, TE)
   float* frame = smem + 4 * n_pow * te_cap;  // (TE, D, D)
 
-  const long edge_base = static_cast<long>(blockIdx.x) * te_cap;
+  const int64_t edge_base = static_cast<int64_t>(blockIdx.x) * te_cap;
   const int dd = dim * dim;
 
   build_power_table(quat, pw, edge_base, n_edge, n_pow, te_cap);
@@ -136,7 +136,7 @@ __global__ __launch_bounds__(kThreads) void wigner_dense_fwd_kernel(
   // === Step 2. Stream the pair out with coalesced writes ===
   for (int i = threadIdx.x; i < te_cap * dd; i += blockDim.x) {
     const int te = i / dd;
-    const long edge = edge_base + te;
+    const int64_t edge = edge_base + te;
     if (edge >= n_edge) {
       break;
     }
@@ -159,21 +159,21 @@ __global__ __launch_bounds__(kThreads) void wigner_dense_bwd_kernel(
     const float* __restrict__ entry_coeff,  // (K,)
     const int* __restrict__ entry_mono,     // (K,)
     float* __restrict__ g_quat,             // (E, 4)
-    long n_edge,
+    int64_t n_edge,
     int n_elem,
     int dim,
     int n_pow) {
   constexpr int te_cap = kAdjointEdges;
   extern __shared__ float smem[];
   float* pw = smem;  // (4, n_pow, TE)
-  const long edge_base = static_cast<long>(blockIdx.x) * te_cap;
+  const int64_t edge_base = static_cast<int64_t>(blockIdx.x) * te_cap;
   const int dd = dim * dim;
   build_power_table(quat, pw, edge_base, n_edge, n_pow, te_cap);
   __syncthreads();
 
   // te_cap divides a warp, so a thread owns one edge throughout the walk.
   const int te = threadIdx.x & (te_cap - 1);
-  const long edge = edge_base + te;
+  const int64_t edge = edge_base + te;
   float sum[4] = {};
   for (int task = threadIdx.x; task < n_elem * te_cap; task += kThreads) {
     const int j = task / te_cap;
@@ -317,7 +317,7 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_wigner_dense(
   check_inputs(quat, elem_ptr, elem_pos, entry_coeff, entry_mono, lmax,
                "dpa4_wigner_dense");
 
-  const long n_edge = quat.size(0);
+  const int64_t n_edge = quat.size(0);
   const int dim = static_cast<int>((lmax + 1) * (lmax + 1));
   const int n_elem = static_cast<int>(elem_pos.size(0));
   const int n_pow = 2 * static_cast<int>(lmax) + 1;
@@ -358,7 +358,7 @@ torch::Tensor dpa4_wigner_dense_backward(torch::Tensor g_d,
   check_inputs(quat, elem_ptr, elem_pos, entry_coeff, entry_mono, lmax,
                "dpa4_wigner_dense_backward");
   const auto dev = quat.device();
-  const long dim_check = (lmax + 1) * (lmax + 1);
+  const int64_t dim_check = (lmax + 1) * (lmax + 1);
   TORCH_CHECK(g_d.device() == dev && g_dt.device() == dev &&
                   g_d.scalar_type() == torch::kFloat &&
                   g_dt.scalar_type() == torch::kFloat,
@@ -370,7 +370,7 @@ torch::Tensor dpa4_wigner_dense_backward(torch::Tensor g_d,
               "dpa4_wigner_dense_backward: cotangents must have shape "
               "(E, D, D)");
 
-  const long n_edge = quat.size(0);
+  const int64_t n_edge = quat.size(0);
   const int dim = static_cast<int>((lmax + 1) * (lmax + 1));
   const int n_elem = static_cast<int>(elem_pos.size(0));
   const int n_pow = 2 * static_cast<int>(lmax) + 1;

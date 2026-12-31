@@ -59,14 +59,14 @@ __global__ void rotate_mix_fwd_kernel(Rows x,
                                       const scalar_t* __restrict__ kc,
                                       const scalar_t* __restrict__ cb,
                                       scalar_t* __restrict__ u,
-                                      long n_edge,
+                                      int64_t n_edge,
                                       int cf,
                                       int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
   constexpr int RED = 3 * L + 1;
   constexpr int DIM = (L + 1) * (L + 1);
   constexpr int NW = 3 * DIM - 2;
-  const long edge = blockIdx.x;
+  const int64_t edge = blockIdx.x;
   if (edge >= n_edge) {
     return;
   }
@@ -74,7 +74,7 @@ __global__ void rotate_mix_fwd_kernel(Rows x,
   if (c >= c_wide) {
     return;
   }
-  const long row_w = (long)RED * cf;
+  const int64_t row_w = (int64_t)RED * cf;
   const auto xb = x.channel(edge, c);
   acc_t xr[DIM];
 #pragma unroll
@@ -85,7 +85,8 @@ __global__ void rotate_mix_fwd_kernel(Rows x,
   rotate_lane<scalar_t, L>(xr, wig + edge * NW, xl);
 
   // Focus-major store offset for this channel.
-  scalar_t* ub = u + (long)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
+  scalar_t* ub =
+      u + (int64_t)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
 
   // === Phase 2. Degree mixing, store focus-major ===
   mix_lane<L, RANK>(xl, kc, cb, edge, c, c_wide, ub, cf);
@@ -119,7 +120,7 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
     const scalar_t* __restrict__ cb,
     scalar_t* __restrict__ u0,
     scalar_t* __restrict__ hgu0,
-    long n_edge,
+    int64_t n_edge,
     int cf,
     int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
@@ -127,7 +128,7 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
   constexpr int RED = 3 * L + 1;
   constexpr int DIM = (L + 1) * (L + 1);
   constexpr int NW = 3 * DIM - 2;
-  const long edge = blockIdx.x;
+  const int64_t edge = blockIdx.x;
   if (edge >= n_edge) {
     return;
   }
@@ -135,12 +136,12 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
   if (c >= c_wide) {
     return;
   }
-  const long row_w = (long)RED * cf;
+  const int64_t row_w = (int64_t)RED * cf;
 
   acc_t cbv[RANK > 0 ? RANK : 1];
 #pragma unroll
   for (int t = 0; t < RANK; ++t) {
-    cbv[t] = (acc_t)cb[t * (long)c_wide + c];
+    cbv[t] = (acc_t)cb[t * (int64_t)c_wide + c];
   }
 
   // === Rotated lanes: xl_x for u0 and the h_gkc term; xl_s for the summed
@@ -179,28 +180,28 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
 
   const int f = c / cf;
   const int cfi = c % cf;
-  scalar_t* ub = u0 + (long)f * n_edge * row_w + edge * row_w + cfi;
-  scalar_t* hb = hgu0 + (long)f * n_edge * row_w + edge * row_w + cfi;
+  scalar_t* ub = u0 + (int64_t)f * n_edge * row_w + edge * row_w + cfi;
+  scalar_t* hb = hgu0 + (int64_t)f * n_edge * row_w + edge * row_w + cfi;
 
   if (RANK == 0) {
-    const scalar_t* rad = kc + edge * (long)NS0 * c_wide + c;
+    const scalar_t* rad = kc + edge * (int64_t)NS0 * c_wide + c;
     const scalar_t* hrad =
-        h_gkc != nullptr ? h_gkc + edge * (long)NS0 * c_wide + c : nullptr;
+        h_gkc != nullptr ? h_gkc + edge * (int64_t)NS0 * c_wide + c : nullptr;
 #pragma unroll
     for (int o = 0; o < NS0; ++o) {
-      const acc_t r = (acc_t)rad[o * (long)c_wide];
+      const acc_t r = (acc_t)rad[o * (int64_t)c_wide];
       ub[o * cf] = (scalar_t)(xl_x[o] * r);
       acc_t h = xl_s[o] * r;
       if (hrad != nullptr) {
-        h += xl_x[o] * (acc_t)hrad[o * (long)c_wide];
+        h += xl_x[o] * (acc_t)hrad[o * (int64_t)c_wide];
       }
       hb[o * cf] = (scalar_t)h;
     }
 #pragma unroll
     for (int o = 0; o < L; ++o) {
-      const acc_t r = (acc_t)rad[(o + 1) * (long)c_wide];
+      const acc_t r = (acc_t)rad[(o + 1) * (int64_t)c_wide];
       const acc_t hr =
-          hrad != nullptr ? (acc_t)hrad[(o + 1) * (long)c_wide] : acc_t(0);
+          hrad != nullptr ? (acc_t)hrad[(o + 1) * (int64_t)c_wide] : acc_t(0);
       ub[(NS0 + o) * cf] = (scalar_t)(xl_x[NS0 + o] * r);
       ub[(NS0 + L + o) * cf] = (scalar_t)(xl_x[NS0 + L + o] * r);
       hb[(NS0 + o) * cf] = (scalar_t)(xl_s[NS0 + o] * r + xl_x[NS0 + o] * hr);
@@ -210,7 +211,7 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
     return;
   }
 
-  constexpr long columns = compact_columns(L, RANK);
+  constexpr int64_t columns = compact_columns(L, RANK);
   const scalar_t* kb = kc + edge * columns;
   acc_t out_u[RED];
   acc_t out_h[RED];
@@ -235,24 +236,28 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
 // Rank zero owns a radial row per degree and channel. Positive ranks
 // share each compact slot across channels and accumulate warp partials.
 template <int L, int RANK, typename scalar_t, typename acc_t>
-__device__ __forceinline__ void radial_gradient(const acc_t* xl,
-                                                const acc_t* gy,
-                                                const acc_t* cbv,
-                                                scalar_t* gkc,
-                                                acc_t* part_kc,
-                                                long edge,
-                                                int c,
-                                                int c_wide,
-                                                int n_warps) {
+__device__ __forceinline__ void radial_gradient(
+    const acc_t* xl,
+    const acc_t* gy,
+    const acc_t* cbv,
+    scalar_t* gkc,
+    acc_t* part_kc,
+    int64_t edge,
+    int c,
+    int c_wide,
+    int n_warps,
+    const acc_t* xl_primal = nullptr,
+    acc_t head = acc_t(0)) {
   constexpr int NS0 = L + 1;
   using Layout = CompactKernelIndex<L, RANK>;
   if (RANK == 0) {
     if (c < c_wide) {
-      scalar_t* gkb = gkc + edge * (long)NS0 * c_wide + c;
-      gkb[0] = (scalar_t)(gy[0] * xl[0]);
+      scalar_t* gkb = gkc + edge * (int64_t)NS0 * c_wide + c;
+      gkb[0] = (scalar_t)(gy[0] * xl[0] +
+                          (xl_primal ? head * xl_primal[0] : acc_t(0)));
 #pragma unroll
       for (int d = 1; d < NS0; ++d) {
-        gkb[d * (long)c_wide] =
+        gkb[d * (int64_t)c_wide] =
             (scalar_t)(gy[d] * xl[d] + gy[NS0 + d - 1] * xl[NS0 + d - 1] +
                        gy[NS0 + L + d - 1] * xl[NS0 + L + d - 1]);
       }
@@ -262,7 +267,10 @@ __device__ __forceinline__ void radial_gradient(const acc_t* xl,
     for (int i = 0; i < NS0; ++i) {
 #pragma unroll
       for (int o = 0; o < NS0; ++o) {
-        const acc_t prod = gy[o] * xl[i];
+        acc_t prod = gy[o] * xl[i];
+        if (o == 0 && xl_primal) {
+          prod += head * xl_primal[i];
+        }
         const int column = Layout::column0(i, o);
 #pragma unroll
         for (int t = 0; t < RANK; ++t) {
@@ -291,13 +299,13 @@ __device__ __forceinline__ void finish_gradients(const acc_t* part_kc,
                                                  const acc_t* part_wig,
                                                  scalar_t* gkc,
                                                  scalar_t* gdb,
-                                                 long edge,
+                                                 int64_t edge,
                                                  int n_warps) {
   using Layout = CompactKernelIndex<L, RANK>;
   constexpr int WIG_SLOTS = 3 * (L + 1) * (L + 1) - 2;
   __syncthreads();
   if (RANK > 0) {
-    scalar_t* gkb = gkc + edge * (long)Layout::columns();
+    scalar_t* gkb = gkc + edge * (int64_t)Layout::columns();
     for (int s2 = threadIdx.x; s2 < Layout::columns(); s2 += blockDim.x) {
       gkb[s2] = (scalar_t)finish_partial_sum(part_kc, s2, n_warps);
     }
@@ -332,6 +340,7 @@ template <typename scalar_t,
 __global__ __launch_bounds__(
     MAX_THREADS,
     MIN_BLOCKS) void rotate_mix_bwd2_kernel(const scalar_t* __restrict__ gu,
+                                            const scalar_t* __restrict__ head,
                                             Rows x,
                                             Rows h_gx,
                                             const scalar_t* __restrict__ wig,
@@ -343,7 +352,7 @@ __global__ __launch_bounds__(
                                             scalar_t* __restrict__ gw,
                                             scalar_t* __restrict__ gkc,
                                             scalar_t* __restrict__ pcb,
-                                            long n_edge,
+                                            int64_t n_edge,
                                             int cf,
                                             int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
@@ -358,14 +367,14 @@ __global__ __launch_bounds__(
   __shared__ acc_t part_kc[KC_SLOTS * MAX_WARPS];
   __shared__ acc_t part_wig[WIG_SLOTS * MAX_WARPS];
 
-  const long edge = blockIdx.x;
+  const int64_t edge = blockIdx.x;
   if (edge >= n_edge) {
     return;
   }
   const int c = threadIdx.x;
   const bool active = c < c_wide;
   const int n_warps = (int)((blockDim.x + 31) >> 5);
-  const long row_w = (long)RED * cf;
+  const int64_t row_w = (int64_t)RED * cf;
   using Layout = CompactKernelIndex<L, RANK>;
   const scalar_t* db = wig + edge * NW;
   const scalar_t* dbh = h_gwig != nullptr ? h_gwig + edge * NW : nullptr;
@@ -404,32 +413,37 @@ __global__ __launch_bounds__(
   acc_t cbv[RANK > 0 ? RANK : 1];
 #pragma unroll
   for (int t = 0; t < RANK; ++t) {
-    cbv[t] = active ? (acc_t)cb[t * (long)c_wide + c] : acc_t(0);
+    cbv[t] = active ? (acc_t)cb[t * (int64_t)c_wide + c] : acc_t(0);
   }
 
   const scalar_t* gub =
-      gu + (long)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
+      gu + (int64_t)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
   acc_t gy[RED];
 #pragma unroll
   for (int r = 0; r < RED; ++r) {
     gy[r] = active ? (acc_t)gub[r * cf] : acc_t(0);
   }
   // === Phase 1. Kernel curvature: gy contracted against the summed lanes ===
+  // The RMS Hessian contributes only on the scalar output row. Its
+  // derivative pairs with the primal rotation and the m = 0 kernel.
+  const acc_t scalar =
+      head && active ? (acc_t)head[edge * c_wide + c] : acc_t(0);
   radial_gradient<L, RANK>(xl_s, gy, cbv, gkc, part_kc, edge, c, c_wide,
-                           n_warps);
+                           n_warps, head ? xl_x : nullptr, scalar);
 
   // === Phase 2. Local gradients of both kernel routes; Wigner curvature,
   // node curvature and basis partials accumulate alongside ===
   scalar_t* gdb = gw + edge * NW;
   scalar_t* gxb = gxe != nullptr
-                      ? gxe + edge * (long)DIM * c_wide + (active ? c : 0)
+                      ? gxe + edge * (int64_t)DIM * c_wide + (active ? c : 0)
                       : nullptr;
-  const scalar_t* kb = RANK == 0 ? kc + edge * (long)NS0 * c_wide
-                                 : kc + edge * (long)Layout::columns();
+  const scalar_t* kb = RANK == 0 ? kc + edge * (int64_t)NS0 * c_wide
+                                 : kc + edge * (int64_t)Layout::columns();
   const scalar_t* khb =
-      h_gkc == nullptr ? nullptr
-                       : (RANK == 0 ? h_gkc + edge * (long)NS0 * c_wide
-                                    : h_gkc + edge * (long)Layout::columns());
+      h_gkc == nullptr
+          ? nullptr
+          : (RANK == 0 ? h_gkc + edge * (int64_t)NS0 * c_wide
+                       : h_gkc + edge * (int64_t)Layout::columns());
   acc_t pcb_acc[RANK > 0 ? RANK : 1];
 #pragma unroll
   for (int t = 0; t < RANK; ++t) {
@@ -443,15 +457,20 @@ __global__ __launch_bounds__(
     acc_t g0k = acc_t(0), gmk = acc_t(0), gpk = acc_t(0);
     acc_t g0h = acc_t(0), gmh = acc_t(0), gph = acc_t(0);
     if (RANK == 0) {
-      const acc_t rad_l = active ? (acc_t)kb[l * (long)c_wide + c] : acc_t(0);
+      const acc_t rad_l =
+          active ? (acc_t)kb[l * (int64_t)c_wide + c] : acc_t(0);
       g0k = gy[l] * rad_l;
       if (l >= 1) {
         gmk = gy[NS0 + l - 1] * rad_l;
         gpk = gy[NS0 + L + l - 1] * rad_l;
       }
+      if (l == 0 && head) {
+        g0h = rad_l * scalar;
+      }
       if (khb != nullptr) {
-        const acc_t hr = active ? (acc_t)khb[l * (long)c_wide + c] : acc_t(0);
-        g0h = gy[l] * hr;
+        const acc_t hr =
+            active ? (acc_t)khb[l * (int64_t)c_wide + c] : acc_t(0);
+        g0h += gy[l] * hr;
         if (l >= 1) {
           gmh = gy[NS0 + l - 1] * hr;
           gph = gy[NS0 + L + l - 1] * hr;
@@ -468,6 +487,13 @@ __global__ __launch_bounds__(
         const int column = Layout::column0(l, o);
         const acc_t ak = compact_entry_weight<scalar_t, RANK>(kb, column, cbv);
         g0k += ak * gy[o];
+        if (o == 0 && head) {
+          g0h += ak * scalar;
+#pragma unroll
+          for (int t = 0; t < RANK; ++t) {
+            pcb_acc[t] += ((acc_t)kb[column + t] * scalar) * xl_x[l];
+          }
+        }
 #pragma unroll
         for (int t = 0; t < RANK; ++t) {
           raw0[t] += (acc_t)kb[column + t] * gy[o];
@@ -543,12 +569,12 @@ __global__ __launch_bounds__(
         if (dbh != nullptr) {
           gx_row += (acc_t)dbh[base + j] * g0k;
         }
-        if (khb != nullptr) {
+        if (khb != nullptr || head) {
           gx_row += (acc_t)db[base + j] * g0h;
         }
         if (l >= 1) {
-          const int minus = DIM + base - 1 + j;
-          const int plus = 2 * DIM + base - 2 + j;
+          const int minus = wigner_slot<L>(1, base + j);
+          const int plus = wigner_slot<L>(2, base + j);
           warp_partial_sum(gmk * hv + gmh * xv, minus, n_warps, part_wig);
           warp_partial_sum(gpk * hv + gph * xv, plus, n_warps, part_wig);
           if (dbh != nullptr) {
@@ -559,16 +585,16 @@ __global__ __launch_bounds__(
           }
         }
         if (gxb != nullptr && active) {
-          gxb[col * (long)c_wide] = (scalar_t)gx_row;
+          gxb[col * (int64_t)c_wide] = (scalar_t)gx_row;
         }
       }
     }
   }
   if (RANK > 0 && active) {
-    scalar_t* pcb_out = pcb + edge * (long)RANK * c_wide + c;
+    scalar_t* pcb_out = pcb + edge * (int64_t)RANK * c_wide + c;
 #pragma unroll
     for (int t = 0; t < RANK; ++t) {
-      pcb_out[t * (long)c_wide] = (scalar_t)pcb_acc[t];
+      pcb_out[t * (int64_t)c_wide] = (scalar_t)pcb_acc[t];
     }
   }
 
@@ -599,7 +625,7 @@ __global__ __launch_bounds__(
                                            scalar_t* __restrict__ gw,
                                            scalar_t* __restrict__ gkc,
                                            scalar_t* __restrict__ pcb,
-                                           long n_edge,
+                                           int64_t n_edge,
                                            int cf,
                                            int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
@@ -626,14 +652,14 @@ __global__ __launch_bounds__(
   __shared__ scalar_t edge_runs[STAGE ? NW : 1];
   __shared__ scalar_t edge_kernel[STAGE ? KC_SLOTS : 1];
 
-  const long edge = blockIdx.x;
+  const int64_t edge = blockIdx.x;
   if (edge >= n_edge) {
     return;
   }
   const int c = threadIdx.x;
   const bool active = c < c_wide;
   const int n_warps = (int)((blockDim.x + 31) >> 5);
-  const long row_w = (long)RED * cf;
+  const int64_t row_w = (int64_t)RED * cf;
   using Layout = CompactKernelIndex<L, RANK>;
 
   const auto xb = x.channel(edge, active ? c : 0);
@@ -643,7 +669,7 @@ __global__ __launch_bounds__(
       edge_runs[i] = db[i];
     }
     if constexpr (RANK > 0) {
-      const scalar_t* global_kernel = kc + edge * (long)Layout::columns();
+      const scalar_t* global_kernel = kc + edge * (int64_t)Layout::columns();
       for (int i = threadIdx.x; i < Layout::columns(); i += blockDim.x) {
         edge_kernel[i] = global_kernel[i];
       }
@@ -666,14 +692,14 @@ __global__ __launch_bounds__(
   acc_t cbv[RANK > 0 ? RANK : 1];
 #pragma unroll
   for (int t = 0; t < RANK; ++t) {
-    cbv[t] = active ? (acc_t)cb[t * (long)c_wide + c] : acc_t(0);
+    cbv[t] = active ? (acc_t)cb[t * (int64_t)c_wide + c] : acc_t(0);
   }
 
   // The raw upstream rows: the degree-kernel and channel-basis gradients
   // contract against them directly, while the rotation gradient of the
   // uniform rank-1 form folds the single basis in at use.
   const scalar_t* gub =
-      gu + (long)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
+      gu + (int64_t)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
   acc_t gy[RED];
 #pragma unroll
   for (int r = 0; r < RED; ++r) {
@@ -687,10 +713,11 @@ __global__ __launch_bounds__(
   // channel-basis partials accumulate alongside since every operand is
   // already in registers ===
   scalar_t* gdb = gw + edge * NW;
-  scalar_t* gxb = gxe + edge * (long)DIM * c_wide + (active ? c : 0);
+  scalar_t* gxb = gxe + edge * (int64_t)DIM * c_wide + (active ? c : 0);
   const scalar_t* kb =
-      RANK == 0 ? kc + edge * (long)NS0 * c_wide
-                : (STAGE ? edge_kernel : kc + edge * (long)Layout::columns());
+      RANK == 0
+          ? kc + edge * (int64_t)NS0 * c_wide
+          : (STAGE ? edge_kernel : kc + edge * (int64_t)Layout::columns());
   acc_t pcb_acc[RANK > 0 ? RANK : 1];
 #pragma unroll
   for (int t = 0; t < RANK; ++t) {
@@ -701,7 +728,8 @@ __global__ __launch_bounds__(
     const int base = l * l;
     acc_t g0 = acc_t(0), gm = acc_t(0), gp = acc_t(0);
     if (RANK == 0) {
-      const acc_t rad_l = active ? (acc_t)kb[l * (long)c_wide + c] : acc_t(0);
+      const acc_t rad_l =
+          active ? (acc_t)kb[l * (int64_t)c_wide + c] : acc_t(0);
       g0 = gy[l] * rad_l;
       if (l >= 1) {
         gm = gy[NS0 + l - 1] * rad_l;
@@ -766,23 +794,23 @@ __global__ __launch_bounds__(
         acc_t gx_row = (acc_t)db[base + j] * g0;
         warp_partial_sum(g0 * xv, base + j, n_warps, part_wig);
         if (l >= 1) {
-          const int minus = DIM + base - 1 + j;
-          const int plus = 2 * DIM + base - 2 + j;
+          const int minus = wigner_slot<L>(1, base + j);
+          const int plus = wigner_slot<L>(2, base + j);
           gx_row += (acc_t)db[minus] * gm + (acc_t)db[plus] * gp;
           warp_partial_sum(gm * xv, minus, n_warps, part_wig);
           warp_partial_sum(gp * xv, plus, n_warps, part_wig);
         }
         if (active) {
-          gxb[col * (long)c_wide] = (scalar_t)gx_row;
+          gxb[col * (int64_t)c_wide] = (scalar_t)gx_row;
         }
       }
     }
   }
   if (RANK > 0 && active) {
-    scalar_t* pcb_out = pcb + edge * (long)RANK * c_wide + c;
+    scalar_t* pcb_out = pcb + edge * (int64_t)RANK * c_wide + c;
 #pragma unroll
     for (int t = 0; t < RANK; ++t) {
-      pcb_out[t * (long)c_wide] = (scalar_t)pcb_acc[t];
+      pcb_out[t * (int64_t)c_wide] = (scalar_t)pcb_acc[t];
     }
   }
 
@@ -847,7 +875,7 @@ void launch_rotate_mix_fwd(RotationRows<scalar_t> x,
                            const scalar_t* kc,
                            const scalar_t* cb,
                            scalar_t* u,
-                           long n_edge,
+                           int64_t n_edge,
                            int cf,
                            int c_wide,
                            int threads,
@@ -869,7 +897,7 @@ void launch_rotate_mix_fwd_pair(RotationRows<scalar_t> x,
                                 const scalar_t* cb,
                                 scalar_t* u0,
                                 scalar_t* hgu0,
-                                long n_edge,
+                                int64_t n_edge,
                                 int cf,
                                 int c_wide,
                                 int threads,
@@ -894,7 +922,7 @@ void launch_rotate_mix_bwd(const scalar_t* gu,
                            scalar_t* gw,
                            scalar_t* gkc,
                            scalar_t* pcb,
-                           long n_edge,
+                           int64_t n_edge,
                            int cf,
                            int c_wide,
                            int threads,
@@ -911,6 +939,7 @@ void launch_rotate_mix_bwd(const scalar_t* gu,
 
 template <typename scalar_t, int L, int RANK>
 void launch_rotate_mix_bwd2(const scalar_t* gu,
+                            const scalar_t* head,
                             RotationRows<scalar_t> x,
                             RotationRows<scalar_t> h_gx,
                             const scalar_t* wig,
@@ -922,7 +951,7 @@ void launch_rotate_mix_bwd2(const scalar_t* gu,
                             scalar_t* gw,
                             scalar_t* gkc,
                             scalar_t* pcb,
-                            long n_edge,
+                            int64_t n_edge,
                             int cf,
                             int c_wide,
                             int threads,
@@ -931,9 +960,9 @@ void launch_rotate_mix_bwd2(const scalar_t* gu,
     constexpr int lanes = decltype(nt)::value;
     constexpr int blocks = rotation_blocks<L, lanes, true>();
     rotate_mix_bwd2_kernel<scalar_t, L, RANK, lanes, blocks>
-        <<<n_edge, threads, 0, stream>>>(gu, input, h, wig, h_gwig, kc, h_gkc,
-                                         cb, gxe, gw, gkc, pcb, n_edge, cf,
-                                         c_wide);
+        <<<n_edge, threads, 0, stream>>>(gu, head, input, h, wig, h_gwig, kc,
+                                         h_gkc, cb, gxe, gw, gkc, pcb, n_edge,
+                                         cf, c_wide);
   };
   dispatch_rows<L>(threads, launch, x, h_gx);
 }

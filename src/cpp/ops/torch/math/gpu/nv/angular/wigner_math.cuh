@@ -48,7 +48,6 @@ __device__ __forceinline__ Pair<T> complex_step(Pair<T> z, Triple<T> v) {
 // s^(L-l) reproduces the homogeneous degree 2L of the frozen polynomials.
 template <int L, class T, class Store>
 __device__ __forceinline__ void write_runs(const Frame<T>& f, Store store) {
-  constexpr int dim = packed_dim<L>();
   T lifts[L + 1];
   lifts[L] = T{1.f};
 #pragma unroll
@@ -93,7 +92,7 @@ __device__ __forceinline__ void write_runs(const Frame<T>& f, Store store) {
       const T scale = lifts[l] / sqrtf(0.5f * l * (l + 1));
       const T D = float(m) * u * scale, dz = du * scale;
       const auto tangent = [&](int k, Pair<T> d, T t) {
-        const int j = k * (dim - 1) + c;
+        const int j = wigner_slot<L>(k, c);
         store(j + m, D * d.x + dz * t * z.x);
         if (m) {
           store(j - m, D * d.y + dz * t * z.y);
@@ -142,7 +141,6 @@ __device__ __forceinline__ void pullback(deepmd::workspace::Index count,
                                          Load load,
                                          Store store) {
   using Index = deepmd::workspace::Index;
-  constexpr int dim = packed_dim<L>();
   constexpr int group = rotation_group<L>;
   const Index e = (Index(blockIdx.x) * blockDim.x + threadIdx.x) / group;
   // Whole warps participate in the rotation shuffles.
@@ -161,7 +159,7 @@ __device__ __forceinline__ void pullback(deepmd::workspace::Index count,
   T gx{}, gy{}, gz{}, gs{};
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
-    const Index p = e * stride + i * (dim - 1) + center;
+    const Index p = e * stride + wigner_slot<L>(i, center);
     const bool live = e < count && m <= l && (l || !i);
     const T c = live ? run(p + m) : T{};
     const T s = live && m ? run(p - m) : T{};

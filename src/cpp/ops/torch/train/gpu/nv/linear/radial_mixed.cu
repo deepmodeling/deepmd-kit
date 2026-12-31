@@ -178,38 +178,14 @@ __global__ void __launch_bounds__(128, 2)
         const float4 db1 = tile.dh1[g1 * H + k];
         const float wg = tile.up[k * W0_STRIDE + lane];
         const float wv = tile.up[k * W0_STRIDE + H + lane];
-        g1_0.x += b0.x * wg;
-        g1_0.y += b0.y * wg;
-        g1_0.z += b0.z * wg;
-        g1_0.w += b0.w * wg;
-        v1_0.x += b0.x * wv;
-        v1_0.y += b0.y * wv;
-        v1_0.z += b0.z * wv;
-        v1_0.w += b0.w * wv;
-        dg1_0.x += db0.x * wg;
-        dg1_0.y += db0.y * wg;
-        dg1_0.z += db0.z * wg;
-        dg1_0.w += db0.w * wg;
-        dv1_0.x += db0.x * wv;
-        dv1_0.y += db0.y * wv;
-        dv1_0.z += db0.z * wv;
-        dv1_0.w += db0.w * wv;
-        g1_1.x += b1.x * wg;
-        g1_1.y += b1.y * wg;
-        g1_1.z += b1.z * wg;
-        g1_1.w += b1.w * wg;
-        v1_1.x += b1.x * wv;
-        v1_1.y += b1.y * wv;
-        v1_1.z += b1.z * wv;
-        v1_1.w += b1.w * wv;
-        dg1_1.x += db1.x * wg;
-        dg1_1.y += db1.y * wg;
-        dg1_1.z += db1.z * wg;
-        dg1_1.w += db1.w * wg;
-        dv1_1.x += db1.x * wv;
-        dv1_1.y += db1.y * wv;
-        dv1_1.z += db1.z * wv;
-        dv1_1.w += db1.w * wv;
+        accumulate_scaled(g1_0, b0, wg);
+        accumulate_scaled(v1_0, b0, wv);
+        accumulate_scaled(dg1_0, db0, wg);
+        accumulate_scaled(dv1_0, db0, wv);
+        accumulate_scaled(g1_1, b1, wg);
+        accumulate_scaled(v1_1, b1, wv);
+        accumulate_scaled(dg1_1, db1, wg);
+        accumulate_scaled(dv1_1, db1, wv);
       }
     }
     __syncwarp();
@@ -239,38 +215,14 @@ __global__ void __launch_bounds__(128, 2)
         const float4 dh1 = tile.dh1[g1 * H + i];
         const float wg = tile.hidden[i * W1_STRIDE + lane];
         const float wv = tile.hidden[i * W1_STRIDE + H + lane];
-        g2_0.x += h0.x * wg;
-        g2_0.y += h0.y * wg;
-        g2_0.z += h0.z * wg;
-        g2_0.w += h0.w * wg;
-        v2_0.x += h0.x * wv;
-        v2_0.y += h0.y * wv;
-        v2_0.z += h0.z * wv;
-        v2_0.w += h0.w * wv;
-        dg2_0.x += dh0.x * wg;
-        dg2_0.y += dh0.y * wg;
-        dg2_0.z += dh0.z * wg;
-        dg2_0.w += dh0.w * wg;
-        dv2_0.x += dh0.x * wv;
-        dv2_0.y += dh0.y * wv;
-        dv2_0.z += dh0.z * wv;
-        dv2_0.w += dh0.w * wv;
-        g2_1.x += h1.x * wg;
-        g2_1.y += h1.y * wg;
-        g2_1.z += h1.z * wg;
-        g2_1.w += h1.w * wg;
-        v2_1.x += h1.x * wv;
-        v2_1.y += h1.y * wv;
-        v2_1.z += h1.z * wv;
-        v2_1.w += h1.w * wv;
-        dg2_1.x += dh1.x * wg;
-        dg2_1.y += dh1.y * wg;
-        dg2_1.z += dh1.z * wg;
-        dg2_1.w += dh1.w * wg;
-        dv2_1.x += dh1.x * wv;
-        dv2_1.y += dh1.y * wv;
-        dv2_1.z += dh1.z * wv;
-        dv2_1.w += dh1.w * wv;
+        accumulate_scaled(g2_0, h0, wg);
+        accumulate_scaled(v2_0, h0, wv);
+        accumulate_scaled(dg2_0, dh0, wg);
+        accumulate_scaled(dv2_0, dh0, wv);
+        accumulate_scaled(g2_1, h1, wg);
+        accumulate_scaled(v2_1, h1, wv);
+        accumulate_scaled(dg2_1, dh1, wg);
+        accumulate_scaled(dv2_1, dh1, wv);
       }
       float4 u0, dh2_0, u1, dh2_1;
       swiglu_d012_cache_f4(g2_0, v2_0, dg2_0, dv2_0, u0, dh2_0);
@@ -310,35 +262,25 @@ __global__ void __launch_bounds__(128, 2)
         const float4 gy0 = tile.gy[g0 * C_OUT + c];
         const float4 gy1 = tile.gy[g1 * C_OUT + c];
         const float w = tile.down[lane * W2_STRIDE + c];
-        hh2_0.x += gy0.x * w;
-        hh2_0.y += gy0.y * w;
-        hh2_0.z += gy0.z * w;
-        hh2_0.w += gy0.w * w;
-        hh2_1.x += gy1.x * w;
-        hh2_1.y += gy1.y * w;
-        hh2_1.z += gy1.z * w;
-        hh2_1.w += gy1.w * w;
+        accumulate_scaled(hh2_0, gy0, w);
+        accumulate_scaled(hh2_1, gy1, w);
 
         const float4 gp0 = tile.primal[g0 * C_OUT + c];
         const float4 gp1 = tile.primal[g1 * C_OUT + c];
-        th2_0.x += gp0.x * w;
-        th2_0.y += gp0.y * w;
-        th2_0.z += gp0.z * w;
-        th2_0.w += gp0.w * w;
-        th2_1.x += gp1.x * w;
-        th2_1.y += gp1.y * w;
-        th2_1.z += gp1.z * w;
-        th2_1.w += gp1.w * w;
+        accumulate_scaled(th2_0, gp0, w);
+        accumulate_scaled(th2_1, gp1, w);
       }
     }
     __syncthreads();
 
     // Propagate the second SwiGLU adjoint.
     if (e_base < E) {
-      tile.gv[g0 * (2 * H) + lane] = fma4(th2_0, g2_0, hh2_0, dg2_0);
-      tile.gv[g1 * (2 * H) + lane] = fma4(th2_1, g2_1, hh2_1, dg2_1);
-      tile.gv[g0 * (2 * H) + H + lane] = fma4(th2_0, v2_0, hh2_0, dv2_0);
-      tile.gv[g1 * (2 * H) + H + lane] = fma4(th2_1, v2_1, hh2_1, dv2_1);
+      tile.gv[g0 * (2 * H) + lane] = sum_products4(th2_0, g2_0, hh2_0, dg2_0);
+      tile.gv[g1 * (2 * H) + lane] = sum_products4(th2_1, g2_1, hh2_1, dg2_1);
+      tile.gv[g0 * (2 * H) + H + lane] =
+          sum_products4(th2_0, v2_0, hh2_0, dv2_0);
+      tile.gv[g1 * (2 * H) + H + lane] =
+          sum_products4(th2_1, v2_1, hh2_1, dv2_1);
       tile.gv_slope[g0 * (2 * H) + lane] = mul4(hh2_0, g2_0);
       tile.gv_slope[g1 * (2 * H) + lane] = mul4(hh2_1, g2_1);
       tile.gv_slope[g0 * (2 * H) + H + lane] = mul4(hh2_0, v2_0);
@@ -400,10 +342,12 @@ __global__ void __launch_bounds__(128, 2)
     // The first weight gradient reuses the expired hidden planes.
     if (e_base < E) {
       load_gaussians<H, N_RBF>(pack.br[blockIdx.y], tile, g0, e_base, E);
-      tile.gv[g0 * (2 * H) + lane] = fma4(th1_0, g1_0, hh1_0, dg1_0);
-      tile.gv[g1 * (2 * H) + lane] = fma4(th1_1, g1_1, hh1_1, dg1_1);
-      tile.gv[g0 * (2 * H) + H + lane] = fma4(th1_0, v1_0, hh1_0, dv1_0);
-      tile.gv[g1 * (2 * H) + H + lane] = fma4(th1_1, v1_1, hh1_1, dv1_1);
+      tile.gv[g0 * (2 * H) + lane] = sum_products4(th1_0, g1_0, hh1_0, dg1_0);
+      tile.gv[g1 * (2 * H) + lane] = sum_products4(th1_1, g1_1, hh1_1, dg1_1);
+      tile.gv[g0 * (2 * H) + H + lane] =
+          sum_products4(th1_0, v1_0, hh1_0, dv1_0);
+      tile.gv[g1 * (2 * H) + H + lane] =
+          sum_products4(th1_1, v1_1, hh1_1, dv1_1);
       tile.gv_slope[g0 * (2 * H) + lane] = mul4(hh1_0, g1_0);
       tile.gv_slope[g1 * (2 * H) + lane] = mul4(hh1_1, g1_1);
       tile.gv_slope[g0 * (2 * H) + H + lane] = mul4(hh1_0, v1_0);
@@ -491,38 +435,14 @@ __global__ void __launch_bounds__(256, 1)
           nwv0 = tile.up[(k + 1) * W0_STRIDE + H + n0];
           nwv1 = tile.up[(k + 1) * W0_STRIDE + H + n1];
         }
-        g1_0.x += bv.x * wg0;
-        g1_0.y += bv.y * wg0;
-        g1_0.z += bv.z * wg0;
-        g1_0.w += bv.w * wg0;
-        v1_0.x += bv.x * wv0;
-        v1_0.y += bv.y * wv0;
-        v1_0.z += bv.z * wv0;
-        v1_0.w += bv.w * wv0;
-        dg1_0.x += dbv.x * wg0;
-        dg1_0.y += dbv.y * wg0;
-        dg1_0.z += dbv.z * wg0;
-        dg1_0.w += dbv.w * wg0;
-        dv1_0.x += dbv.x * wv0;
-        dv1_0.y += dbv.y * wv0;
-        dv1_0.z += dbv.z * wv0;
-        dv1_0.w += dbv.w * wv0;
-        g1_1.x += bv.x * wg1;
-        g1_1.y += bv.y * wg1;
-        g1_1.z += bv.z * wg1;
-        g1_1.w += bv.w * wg1;
-        v1_1.x += bv.x * wv1;
-        v1_1.y += bv.y * wv1;
-        v1_1.z += bv.z * wv1;
-        v1_1.w += bv.w * wv1;
-        dg1_1.x += dbv.x * wg1;
-        dg1_1.y += dbv.y * wg1;
-        dg1_1.z += dbv.z * wg1;
-        dg1_1.w += dbv.w * wg1;
-        dv1_1.x += dbv.x * wv1;
-        dv1_1.y += dbv.y * wv1;
-        dv1_1.z += dbv.z * wv1;
-        dv1_1.w += dbv.w * wv1;
+        accumulate_scaled(g1_0, bv, wg0);
+        accumulate_scaled(v1_0, bv, wv0);
+        accumulate_scaled(dg1_0, dbv, wg0);
+        accumulate_scaled(dv1_0, dbv, wv0);
+        accumulate_scaled(g1_1, bv, wg1);
+        accumulate_scaled(v1_1, bv, wv1);
+        accumulate_scaled(dg1_1, dbv, wg1);
+        accumulate_scaled(dv1_1, dbv, wv1);
         bv = nbv;
         dbv = ndbv;
         wg0 = nwg0;
@@ -568,38 +488,14 @@ __global__ void __launch_bounds__(256, 1)
           nwv0 = tile.hidden[(i + 1) * W1_STRIDE + H + n0];
           nwv1 = tile.hidden[(i + 1) * W1_STRIDE + H + n1];
         }
-        g2_0.x += hv.x * wg0;
-        g2_0.y += hv.y * wg0;
-        g2_0.z += hv.z * wg0;
-        g2_0.w += hv.w * wg0;
-        v2_0.x += hv.x * wv0;
-        v2_0.y += hv.y * wv0;
-        v2_0.z += hv.z * wv0;
-        v2_0.w += hv.w * wv0;
-        dg2_0.x += dhv.x * wg0;
-        dg2_0.y += dhv.y * wg0;
-        dg2_0.z += dhv.z * wg0;
-        dg2_0.w += dhv.w * wg0;
-        dv2_0.x += dhv.x * wv0;
-        dv2_0.y += dhv.y * wv0;
-        dv2_0.z += dhv.z * wv0;
-        dv2_0.w += dhv.w * wv0;
-        g2_1.x += hv.x * wg1;
-        g2_1.y += hv.y * wg1;
-        g2_1.z += hv.z * wg1;
-        g2_1.w += hv.w * wg1;
-        v2_1.x += hv.x * wv1;
-        v2_1.y += hv.y * wv1;
-        v2_1.z += hv.z * wv1;
-        v2_1.w += hv.w * wv1;
-        dg2_1.x += dhv.x * wg1;
-        dg2_1.y += dhv.y * wg1;
-        dg2_1.z += dhv.z * wg1;
-        dg2_1.w += dhv.w * wg1;
-        dv2_1.x += dhv.x * wv1;
-        dv2_1.y += dhv.y * wv1;
-        dv2_1.z += dhv.z * wv1;
-        dv2_1.w += dhv.w * wv1;
+        accumulate_scaled(g2_0, hv, wg0);
+        accumulate_scaled(v2_0, hv, wv0);
+        accumulate_scaled(dg2_0, dhv, wg0);
+        accumulate_scaled(dv2_0, dhv, wv0);
+        accumulate_scaled(g2_1, hv, wg1);
+        accumulate_scaled(v2_1, hv, wv1);
+        accumulate_scaled(dg2_1, dhv, wg1);
+        accumulate_scaled(dv2_1, dhv, wv1);
         hv = nhv;
         dhv = ndhv;
         wg0 = nwg0;
@@ -645,34 +541,24 @@ __global__ void __launch_bounds__(256, 1)
         const float4 gy4 = tile.gy[grp * C_OUT + c];
         const float w0 = tile.down[n0 * W2_STRIDE + c];
         const float w1 = tile.down[n1 * W2_STRIDE + c];
-        hh2_0.x += gy4.x * w0;
-        hh2_0.y += gy4.y * w0;
-        hh2_0.z += gy4.z * w0;
-        hh2_0.w += gy4.w * w0;
-        hh2_1.x += gy4.x * w1;
-        hh2_1.y += gy4.y * w1;
-        hh2_1.z += gy4.z * w1;
-        hh2_1.w += gy4.w * w1;
+        accumulate_scaled(hh2_0, gy4, w0);
+        accumulate_scaled(hh2_1, gy4, w1);
 
         const float4 gp4 = tile.primal[grp * C_OUT + c];
-        th2_0.x += gp4.x * w0;
-        th2_0.y += gp4.y * w0;
-        th2_0.z += gp4.z * w0;
-        th2_0.w += gp4.w * w0;
-        th2_1.x += gp4.x * w1;
-        th2_1.y += gp4.y * w1;
-        th2_1.z += gp4.z * w1;
-        th2_1.w += gp4.w * w1;
+        accumulate_scaled(th2_0, gp4, w0);
+        accumulate_scaled(th2_1, gp4, w1);
       }
     }
     __syncthreads();
 
     // Propagate the second SwiGLU adjoint.
     if (g_e0 < E) {
-      tile.gv[grp * (2 * H) + n0] = fma4(th2_0, g2_0, hh2_0, dg2_0);
-      tile.gv[grp * (2 * H) + n1] = fma4(th2_1, g2_1, hh2_1, dg2_1);
-      tile.gv[grp * (2 * H) + H + n0] = fma4(th2_0, v2_0, hh2_0, dv2_0);
-      tile.gv[grp * (2 * H) + H + n1] = fma4(th2_1, v2_1, hh2_1, dv2_1);
+      tile.gv[grp * (2 * H) + n0] = sum_products4(th2_0, g2_0, hh2_0, dg2_0);
+      tile.gv[grp * (2 * H) + n1] = sum_products4(th2_1, g2_1, hh2_1, dg2_1);
+      tile.gv[grp * (2 * H) + H + n0] =
+          sum_products4(th2_0, v2_0, hh2_0, dv2_0);
+      tile.gv[grp * (2 * H) + H + n1] =
+          sum_products4(th2_1, v2_1, hh2_1, dv2_1);
       tile.gv_slope[grp * (2 * H) + n0] = mul4(hh2_0, g2_0);
       tile.gv_slope[grp * (2 * H) + n1] = mul4(hh2_1, g2_1);
       tile.gv_slope[grp * (2 * H) + H + n0] = mul4(hh2_0, v2_0);
@@ -813,10 +699,12 @@ __global__ void __launch_bounds__(256, 1)
     // The first weight gradient reuses the expired hidden planes.
     if (g_e0 < E) {
       load_gaussians<H, N_RBF>(pack.br[blockIdx.y], tile, grp, g_e0, E);
-      tile.gv[grp * (2 * H) + n0] = fma4(th1_0, g1_0, hh1_0, dg1_0);
-      tile.gv[grp * (2 * H) + n1] = fma4(th1_1, g1_1, hh1_1, dg1_1);
-      tile.gv[grp * (2 * H) + H + n0] = fma4(th1_0, v1_0, hh1_0, dv1_0);
-      tile.gv[grp * (2 * H) + H + n1] = fma4(th1_1, v1_1, hh1_1, dv1_1);
+      tile.gv[grp * (2 * H) + n0] = sum_products4(th1_0, g1_0, hh1_0, dg1_0);
+      tile.gv[grp * (2 * H) + n1] = sum_products4(th1_1, g1_1, hh1_1, dg1_1);
+      tile.gv[grp * (2 * H) + H + n0] =
+          sum_products4(th1_0, v1_0, hh1_0, dv1_0);
+      tile.gv[grp * (2 * H) + H + n1] =
+          sum_products4(th1_1, v1_1, hh1_1, dv1_1);
       tile.gv_slope[grp * (2 * H) + n0] = mul4(hh1_0, g1_0);
       tile.gv_slope[grp * (2 * H) + n1] = mul4(hh1_1, g1_1);
       tile.gv_slope[grp * (2 * H) + H + n0] = mul4(hh1_0, v1_0);

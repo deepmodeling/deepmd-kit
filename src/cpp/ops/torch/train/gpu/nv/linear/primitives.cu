@@ -54,18 +54,18 @@ __global__ void pointwise(Field x, Field y, Field z, float factor) {
       if constexpr (Function == Op::Add || Function == Op::Multiply) {
         const S du = Function == Op::Add ? adj : adj * y.get<S>(b);
         const S dv = Function == Op::Add ? adj : adj * u;
-        x.add(a, du);
+        x.contribute(a, du);
         if (y.size() == z.size()) {
-          y.add(b, dv);
+          y.contribute(b, dv);
         }
       } else if constexpr (Function == Op::Scale) {
-        x.add(a, adj * factor);
+        x.contribute(a, adj * factor);
       } else if constexpr (Function == Op::Sigmoid) {
         S t = z.get<S>(i);
-        x.add(a, adj * (1.f - t) * t);
+        x.contribute(a, adj * (1.f - t) * t);
       } else if constexpr (Function == Op::Tanh) {
         S t = z.get<S>(i);
-        x.add(a, adj * (1.f - t * t));
+        x.contribute(a, adj * (1.f - t * t));
       } else {
         if constexpr (gated) {
           // A consumed projection shares storage with its cotangent.
@@ -159,7 +159,7 @@ __global__ void broadcast_gradient(Field x, Field y, Field z) {
   }
   sum = block_sum(sum);
   if (threadIdx.x == 0) {
-    y.add(row, sum);
+    y.contribute(row, sum);
   }
 }
 
@@ -190,9 +190,8 @@ Var point(Program& p, Var x, Var y = nullptr, float factor = 0.f) {
           return;
         }
       }
-      pointwise<decltype(scalar), backward.value, Function>
-          <<<grid(z->size()), threads, 0, r.stream>>>(*x, y ? *y : Field{}, *z,
-                                                      factor);
+      // A broadcast product contracts the primal x into the gradient
+      // of y before the pointwise pullback can overwrite a consumed x.
       if constexpr (backward.value &&
                     (Function == Op::Add || Function == Op::Multiply)) {
         if (y->size() != z->size() && (r.dual() ? y->h : y->g)) {
@@ -201,6 +200,9 @@ Var point(Program& p, Var x, Var y = nullptr, float factor = 0.f) {
               <<<y->size(), lanes, 0, r.stream>>>(*x, *y, *z);
         }
       }
+      pointwise<decltype(scalar), backward.value, Function>
+          <<<grid(z->size()), threads, 0, r.stream>>>(*x, y ? *y : Field{}, *z,
+                                                      factor);
     });
   });
   return z;

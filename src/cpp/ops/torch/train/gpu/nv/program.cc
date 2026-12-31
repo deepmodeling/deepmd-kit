@@ -47,6 +47,14 @@ Config Inputs::read_config(bool coupled, Pass pass) {
   return cfg;
 }
 
+// Residuals and views share the loss cotangent of their base field.
+static void retain_adjoint(Var field) {
+  while (field->base) {
+    field = field->base;
+  }
+  field->crosses_stage = true;
+}
+
 Program::Program(
     Graph g, Inputs inputs, Pass traversal, Builder build, Config config)
     : graph(g), pass(traversal), cfg(config), inputs_(std::move(inputs)) {
@@ -67,7 +75,7 @@ Program::Program(
     stage();
   }
   // The terminal field can also be the direct output of an earlier stage.
-  output->crosses_stage = true;
+  retain_adjoint(output);
   require(bool(l1) == cfg.requires_l1,
           "Inconsistent CUDA training l=1 feature selection");
   if (cfg.coupled) {
@@ -79,7 +87,7 @@ Program::Program(
       if (field) {
         auto& slot = *field;
         require(slot.storage == Storage::Node && slot.rows == g.nodes &&
-                    !slot.packed() && slot.clear_tape() && !slot.base &&
+                    !slot.packed() && slot.needs_clear() && !slot.base &&
                     !slot.replacement && field != output,
                 "Long-range coupling requires additive FP32 node features");
         slot.crosses_stage = true;
@@ -110,13 +118,9 @@ Program::Program(
 // Internal FFN and interaction adjoints reuse the stage's edge storage.
 void Program::stage(std::initializer_list<Var> outputs) {
   for (auto* slot : outputs) {
-    if (!slot) {
-      continue;
+    if (slot) {
+      retain_adjoint(slot);
     }
-    while (slot->base) {
-      slot = slot->base;
-    }
-    slot->crosses_stage = true;
   }
   // The stage boundary resolves the storage class of every output,
   // including projections selected as anchors by their consumer.
@@ -225,7 +229,6 @@ Var Program::residual(Var x) {
   require(x->storage == Storage::Node,
           "An angular residual requires a retained node field");
   Var y = node(x->rows, x->width);
-  x->skip_input = true;
   y->base = x;
   y->precision = x->precision;
   y->full_adjoint = x->full_adjoint;
@@ -351,7 +354,7 @@ void Program::layout_tape(WorkspaceArena& tape) {
         v.storage == Storage::Parameter) {
       v.v = allocate_field(tape, v);
     }
-    if (physical() && v.storage == Storage::Node && !v.clear_tape()) {
+    if (physical() && v.storage == Storage::Node && !v.needs_clear()) {
       v.g = allocate_field(tape, v, true);
     }
   }
@@ -359,7 +362,7 @@ void Program::layout_tape(WorkspaceArena& tape) {
   node_gradients_.start = tape.take(0);
   if (physical()) {
     for (auto& v : slots_) {
-      if (v.storage == Storage::Node && !v.replacement && v.clear_tape()) {
+      if (v.storage == Storage::Node && !v.replacement && v.needs_clear()) {
         v.g = allocate_field(tape, v, true);
       }
     }
@@ -417,8 +420,9 @@ void Program::allocate(WorkspaceArena& work,
   const Index edge_start = work.mark();
   edge_gradients_.start = work.take(0);
   for (auto& v : slots_) {
-    if (!value_only() && v.storage == Storage::Temporary && v.crosses_stage &&
-        v.adjoint == Adjoint::Separate &&
+    if (!value_only() &&
+        (v.storage == Storage::Temporary || v.storage == Storage::Anchor) &&
+        v.crosses_stage && v.adjoint == Adjoint::Separate &&
         (!v.geometric || pass == Pass::Forward)) {
       v.g = allocate_field(work, v, true);
       if (dual) {
@@ -609,6 +613,15 @@ void Program::bind_aliases(const std::vector<float*>& gradients) {
       inputs_.weights[i].g = gradients[i];
     }
   }
+  // Replacement chains point to later fields. Resolve them from the
+  // final storage owner before binding views in producer order.
+  for (auto it = slots_.rbegin(); it != slots_.rend(); ++it) {
+    if (it->replacement) {
+      it->v = it->replacement->v;
+      it->d = it->replacement->d;
+      it->h = it->replacement->h;
+    }
+  }
   for (auto& v : slots_) {
     if (v.base) {
       // The two allocation passes can place an alias before its owner.
@@ -625,16 +638,8 @@ void Program::bind_aliases(const std::vector<float*>& gradients) {
       } else if (pass == Pass::Reverse) {
         v.g = v.base->g;
       } else {
-        v.base->carry = v.g;
         v.h = v.base->h;
       }
-    }
-  }
-  for (auto& v : slots_) {
-    if (v.replacement) {
-      v.v = v.replacement->v;
-      v.d = v.replacement->d;
-      v.h = v.replacement->h;
     }
   }
 }

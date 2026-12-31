@@ -69,14 +69,29 @@ __global__ void pair_energy(const Index* type,
   }
 }
 
-// The output channels share one reduction. Only an intensive head counts
-// valid nodes, independently of the number of feature channels.
+// A statistics table contains one complete channel row per active type
+// or a single row shared by all types.
+Index statistic_rows(const Tensor& table,
+                     Index width,
+                     bool per_type,
+                     Index types) {
+  TORCH_CHECK(
+      table.numel() % width == 0 &&
+          table.numel() / width >= (per_type ? std::max<Index>(1, types) : 1),
+      "Expected output statistics with ", width, " channels covering ",
+      per_type ? types : 1, " rows, got ", table.sizes());
+  return table.numel() / width;
+}
+
 struct Statistics {
   const double *bias, *shift, *scale, *parent;
   const double* extra;
   bool per_type;
+  Index ntypes;
 };
 
+// The output channels share one reduction. Only an intensive head counts
+// valid nodes, independently of the number of feature channels.
 __global__ void collect_values(const float* values,
                                const Index* types,
                                const Index* frame,
@@ -94,6 +109,7 @@ __global__ void collect_values(const float* values,
     const Index i = j / width;
     double value = 0.;
     if (weight[i]) {
+      CUDA_KERNEL_ASSERT(types[i] >= 0 && types[i] < stats.ntypes);
       const Index c = j % width, k = types[i] * width + c;
       const Index stat = stats.per_type ? k : c;
       const float raw = values[j] - (vacuum ? values[real * width + k] : 0.f);
@@ -162,9 +178,9 @@ std::tuple<Optional, Optional, Optional> assemble(TensorList graph,
   TORCH_CHECK(width > 0 && raw.numel() == b.n * width &&
                   bias.numel() == ntypes * width &&
                   (b.real == b.n || b.n - b.real == ntypes) &&
-                  shift.numel() >= (per_type ? ntypes : 1) * width &&
                   (!table || width == 1),
               "Inconsistent CUDA training outputs");
+  statistic_rows(shift, width, per_type, ntypes);
   auto options = graph[Vector].options();
   Optional atomic, total, counts;
   if (atom_output || (table && values)) {
@@ -225,7 +241,8 @@ std::tuple<Optional, Optional, Optional> assemble(TensorList graph,
         optional_data<double>(stddev, b, shift.numel(), "stddev"),
         optional_data<double>(parent, b, ntypes * width, "parent"),
         optional_data<double>(extra, b, b.real * width, "extra"),
-        per_type};
+        per_type,
+        ntypes};
     collect_values<<<grid(b.real * width), threads, 0, stream>>>(
         raw.const_data_ptr<float>(), type, frame, weight, stats, b.real < b.n,
         table.has_value(), b.real, width,
@@ -255,12 +272,17 @@ __global__ void scatter_seeds(Index real,
                               const double* counts,
                               const double* scale,
                               bool per_type,
+                              Index types,
                               float* values,
                               float* reference,
                               double* extra) {
   for (Index j = Index(blockIdx.x) * blockDim.x + threadIdx.x; j < real * width;
        j += Index(blockDim.x) * gridDim.x) {
-    const Index i = j / width, c = j % width, k = type[i] * width + c;
+    const Index i = j / width, c = j % width;
+    if (weight[i] && types) {
+      CUDA_KERNEL_ASSERT(type[i] >= 0 && type[i] < types);
+    }
+    const Index k = type[i] * width + c;
     double v = 0.;
     if (weight[i]) {
       if (total) {
@@ -298,6 +320,14 @@ std::tuple<Tensor, Optional> output_seed(TensorList graph,
   TORCH_CHECK(atomic || total, "An output gradient is required");
   const Index width = (atomic ? *atomic : *total).size(1);
   TORCH_CHECK(width > 0, "Invalid training output width");
+  if (atomic) {
+    graph::check_tensor("output_seed", "atomic", *atomic, b.device, at::kDouble,
+                        {b.real, width});
+  }
+  if (total) {
+    graph::check_tensor("output_seed", "total", *total, b.device, at::kDouble,
+                        {b.frame_count(), width});
+  }
   auto result = at::empty({b.n, width}, graph[Weight].options());
   Optional extra;
   if (coupled) {
@@ -306,8 +336,13 @@ std::tuple<Tensor, Optional> output_seed(TensorList graph,
   if (b.n > b.real) {
     result.narrow(0, b.real, b.n - b.real).zero_();
   }
+  Index types = b.n - b.real;
   if (scale) {
     check_tensor(*scale, b.device);
+    const Index rows = statistic_rows(*scale, width, per_type, types);
+    if (per_type && !types) {
+      types = rows;
+    }
   }
   if (b.real) {
     scatter_seeds<<<grid(b.real * width), threads, 0,
@@ -315,10 +350,10 @@ std::tuple<Tensor, Optional> output_seed(TensorList graph,
         b.real, width, graph[Type].const_data_ptr<Index>(),
         graph[Frame].const_data_ptr<Index>(),
         graph[Weight].const_data_ptr<float>(),
-        optional_data<double>(atomic, b, b.real * width, "atomic"),
-        optional_data<double>(total, b, b.frame_count() * width, "total"),
+        atomic ? atomic->const_data_ptr<double>() : nullptr,
+        total ? total->const_data_ptr<double>() : nullptr,
         optional_data<double>(counts, b, b.frame_count(), "counts"),
-        scale ? scale->const_data_ptr<double>() : nullptr, per_type,
+        scale ? scale->const_data_ptr<double>() : nullptr, per_type, types,
         result.data_ptr<float>(),
         b.n > b.real ? result.data_ptr<float>() + b.real * width : nullptr,
         extra ? extra->data_ptr<double>() : nullptr);

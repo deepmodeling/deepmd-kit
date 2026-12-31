@@ -164,16 +164,12 @@ def test_value_path_matches_eager_conditioning(
                 case.evaluate(fused=False, dtype=torch.float64, amp=False, second=True),
                 case.evaluate(fused=False, **common),
                 case.evaluate(fused=True, **common),
-                # The fusion holds every inter-layer activation in shared
-                # memory and recovers each layer's input from the forward
-                # output rather than storing it, so its reduction trees
-                # distribute rounding differently from the eager graph while
-                # remaining the same magnitude.
+                # Fused and eager contractions accumulate products in
+                # different orders in the forward and both backward passes.
                 factor=4.0,
-                # The competition-bias curvature contains one scalar per focus
-                # and reconstructs probabilities from the stored fp32 softmax
-                # anchor. Its 6.8x conditioning ratio across the fixed draws is
-                # bounded at 8x without relaxing any other quantity.
+                # The competition bias reduces all edge contributions to one
+                # scalar per focus. Cancellation makes this curvature more
+                # sensitive to rounding than the per-edge derivatives.
                 factor_overrides={"d2/d compete_b": 8.0},
                 working_dtype=working,
                 project=case.restrict,
@@ -338,3 +334,78 @@ def test_parity_stack_compiles_force_loss() -> None:
         actual = compiled(*values)
     for observed, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(observed, reference, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("channels", [32, 64])
+@pytest.mark.parametrize(
+    ("temperature", "smoothing"), [(1.0, 0.02), (0.01, 0.0), (0.01, 0.02)]
+)
+def test_bfloat16_residual_and_competition_gradients(
+    channels: int, temperature: float, smoothing: float
+) -> None:
+    """Subtraction and division of rounded outputs lose distinct derivatives."""
+    if not op_available() or not torch.cuda.is_bf16_supported(
+        including_emulation=False
+    ):
+        pytest.skip("Requires the CUDA value path with native bfloat16")
+    from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
+        _value_train_op,
+    )
+    from deepmd.execution.kernels.dpa4.topology import (
+        edge_csr,
+    )
+
+    c = channels
+    with torch.device("cuda"):
+        src = torch.arange(2)
+        x = torch.zeros(2, 4, 4 * c, dtype=torch.bfloat16)[..., ::2]
+        runs = x.new_zeros(2, 10)
+        runs[:, 2] = 1
+        w = x.new_zeros(3, 2, 2 * c, 2 * c)
+        # The middle residual maps u to u + (1 - u) at focus zero. The
+        # first row carries a difference smaller than the BF16 spacing at one.
+        x[:, 2, 1] = 1
+        x[0, 2, 0] = 2**-10
+        w[1, 0, c, c] = -2
+        w[1, 0, c + 1, c] = 2
+        # At focus one two distinct values round to the same scaled value.
+        x[0, 2, c : c + 2] = x.new_tensor([1.3828125, 1.390625])
+        bias = torch.tensor(
+            [0.0, -1.5] if temperature < 1 else [-1.0, 0.0], requires_grad=True
+        )
+        out, *_ = _value_train_op(
+            x.requires_grad_(),
+            src,
+            *edge_csr(src, 2),
+            runs,
+            x.new_ones(2, 2, 2 * c),
+            x.new_empty(1),
+            x.new_zeros(c, 2),
+            bias,
+            None,
+            w.requires_grad_(),
+            torch.zeros_like(w),
+            x.new_zeros(2, 2, c, c),
+            1,
+            2,
+            0,
+            True,
+            temperature,
+            smoothing,
+            0.0,
+        )
+        g = torch.zeros_like(out)
+        g[:, 0, c] = x.new_tensor([1024, -1024])
+        g[0, 0, c + 1] = 1
+        g[0, 1, c : c + 2] = x.new_tensor([-256, 256])
+        dx, dw, db = torch.autograd.grad(out, (x, w, bias), g, create_graph=True)
+        (mixed,) = torch.autograd.grad(dx[0, 2, c], bias)
+
+    p, q = (bias.detach() / temperature).softmax(0)
+    alpha = (1 - smoothing) * p + smoothing / 2
+    derivative = (1 - smoothing) * p * q / temperature
+    torch.testing.assert_close(dw[1, 0, c, c], (alpha / 2).bfloat16())
+    # The two unscaled row contractions sum to 1 and 2 respectively.
+    expected = torch.stack((-derivative, derivative)).bfloat16().float()
+    torch.testing.assert_close(db, expected)
+    torch.testing.assert_close(mixed, -256 * expected)

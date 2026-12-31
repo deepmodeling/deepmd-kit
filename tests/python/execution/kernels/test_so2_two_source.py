@@ -513,10 +513,10 @@ def test_radial_mix_strided_adjoint() -> None:
     torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.skipif(not op_available(), reason="Requires the SO(2) train operators")
 def test_single_source_fake_omits_optional_destination() -> None:
     """A one-source training graph traces both adjoints without destination operands."""
     from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
-        _value_train_bwd_op,
         _value_train_op,
     )
 
@@ -547,10 +547,12 @@ def test_single_source_fake_omits_optional_destination() -> None:
         config = (1, 1, 0, False, 1.0, 0.0, 0.0)
         output = _value_train_op(*inputs, *config)
         assert output[0].shape == (7, 1, 128)
-        grad = _value_train_bwd_op(
-            torch.zeros_like(output[0]),
+        upstream = torch.zeros_like(output[0], requires_grad=keep_state)
+        grad = torch.ops.deepmd.sezm_so2_value_bwd(
+            upstream,
             *inputs,
-            *output,
+            output[4],
+            *output[1:4],
             None,
             None,
             None,
@@ -560,17 +562,17 @@ def test_single_source_fake_omits_optional_destination() -> None:
         )
         assert grad[0].shape == x.shape
         assert grad[-1].numel() == 0
-        return (*output, *grad)
+        adjoint = torch.autograd.grad(grad[0].sum(), upstream) if keep_state else ()
+        return (*output, *grad, *adjoint)
 
     for keep in (False, True):
         fake = evaluate("meta", keep)
-        if (
-            is_nvidia(backend_device_type())
-            and op_available()
-            and torch.cuda.is_bf16_supported(including_emulation=False)
+        if is_nvidia(backend_device_type()) and torch.cuda.is_bf16_supported(
+            including_emulation=False
         ):
             with torch.autocast("cuda", torch.bfloat16):
                 actual = evaluate("cuda", keep)
             for meta, real in zip(fake, actual, strict=True):
                 assert meta.shape == real.shape
                 assert meta.dtype == real.dtype
+                assert meta.stride() == real.stride()

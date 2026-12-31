@@ -140,13 +140,24 @@ void launch_sphere_product(Run run,
                            const float* synthesis,
                            const float* analysis,
                            int points) {
-  require(x.precision == P && y.precision == P,
+  constexpr int dim = (L + 1) * (L + 1);
+  require(x.precision == P && y.precision == P &&
+              (!run.reverse() ||
+               (x.grad_precision() == P && y.grad_precision() == P)),
           "Inconsistent spherical product precision");
+  require(y.width > 0 && x.width == Index(2 * dim) * y.width &&
+              y.rows == x.rows * dim,
+          "Expected spherical fields of shape (N, 2DC) and (ND, C)");
+  require(points > 0 || (L >= 2 && points == 0),
+          "Dense spherical products require a positive point count");
+  if (!x.rows) {
+    return;
+  }
   // The two product-rule terms accumulate into one FP32 coefficient
   // sheet and round only at the store, including the compact AMP path.
   if constexpr (L >= 2) {
     if (!points) {
-      require(y.width > 0 && y.width % 32 == 0,
+      require(y.width % 32 == 0,
               "Separable spherical products require full 32-channel groups");
       using T = StorageType<P>;
       auto cast = [](float* ptr) { return reinterpret_cast<T*>(ptr); };
@@ -164,7 +175,6 @@ void launch_sphere_product(Run run,
       return;
     }
   }
-  constexpr int dim = (L + 1) * (L + 1);
   constexpr int slices = SphereLayout<dim>::slices;
   constexpr int tile = SphereLayout<dim>::tile;
   const Index size = x.rows * y.width;

@@ -133,6 +133,37 @@ inline const DeviceCaps& current_device_caps() {
   return *last;
 }
 
+// A concurrent launch may already rely on any limit requested for this
+// kernel on this device. Only increase the limit and its carveout.
+inline cudaError_t configure_kernel_smem(
+    const void* kernel,
+    size_t bytes,
+    int carveout = cudaSharedmemCarveoutDefault) {
+  static std::mutex mutex;
+  static std::map<std::pair<int, const void*>, size_t> limits;
+  int device;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  const std::lock_guard<std::mutex> lock(mutex);
+  auto& limit = limits[{device, kernel}];
+  if (bytes <= limit) {
+    return cudaSuccess;
+  }
+  status =
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(bytes));
+  if (status == cudaSuccess && carveout != cudaSharedmemCarveoutDefault) {
+    status = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributePreferredSharedMemoryCarveout, carveout);
+  }
+  if (status == cudaSuccess) {
+    limit = bytes;
+  }
+  return status;
+}
+
 /// Configure dynamic shared memory (if supported by device opt-in limit) and
 /// return cached active blocks per SM (0 if dynamic SMEM exceeds device limit
 /// or cannot be configured).
@@ -142,7 +173,6 @@ inline int configure_kernel_smem_and_occupancy(KernelT kernel,
                                                size_t dynamic_smem_bytes) {
   static std::mutex mutex;
   static std::map<std::tuple<int, const void*, int, size_t>, int> cache;
-  static std::map<std::pair<int, const void*>, size_t> configured_smem;
   int dev = 0;
   workspace::check_cuda(cudaGetDevice(&dev));
   const void* kptr = reinterpret_cast<const void*>(kernel);
@@ -163,23 +193,12 @@ inline int configure_kernel_smem_and_occupancy(KernelT kernel,
     cache.emplace(key, 0);
     return 0;
   }
-  // Only increase MaxDynamicSharedMemorySize monotonically per (device, kptr)
-  // so calling the same kernel with a smaller dynamic SMEM request never lowers
-  // the driver limit below a cached larger configuration.
-  const auto smem_key = std::make_pair(dev, kptr);
   if (dynamic_smem_bytes > 0 &&
       attrs.sharedSizeBytes + dynamic_smem_bytes > 49152 &&
-      dynamic_smem_bytes > configured_smem[smem_key]) {
-    if (!cuda_query_supported(cudaFuncSetAttribute(
-            kptr, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(dynamic_smem_bytes)))) {
-      cache.emplace(key, 0);
-      return 0;
-    }
-    cuda_query_supported(cudaFuncSetAttribute(
-        kptr, cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared));
-    configured_smem[smem_key] = dynamic_smem_bytes;
+      !cuda_query_supported(configure_kernel_smem(
+          kptr, dynamic_smem_bytes, cudaSharedmemCarveoutMaxShared))) {
+    cache.emplace(key, 0);
+    return 0;
   }
   int active_blocks = 0;
   if (!cuda_query_supported(cudaOccupancyMaxActiveBlocksPerMultiprocessor(

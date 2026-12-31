@@ -10,9 +10,9 @@ namespace dpa4_sezm_kernels {
   DPA4_EXTERN template cudaError_t launch_so2_value_fwd<T, L>(                \
       RotationRows<T>, const T*, const T*, const T*, const T*, const T*,      \
       const T*, const T*, const T*, const T*, T*, T*, T*, acc_type<T>::type*, \
-      long, int, int, int, bool, bool, bool, acc_type<T>::type,               \
-      acc_type<T>::type, acc_type<T>::type, int, int, long, size_t,           \
-      cudaStream_t);
+      acc_type<T>::type*, int64_t, int, int, int, bool, bool, bool,           \
+      acc_type<T>::type, acc_type<T>::type, acc_type<T>::type, int, int,      \
+      int64_t, size_t, cudaStream_t);
 
 #ifdef DPA4_TYPE
 #define DPA4_EXTERN

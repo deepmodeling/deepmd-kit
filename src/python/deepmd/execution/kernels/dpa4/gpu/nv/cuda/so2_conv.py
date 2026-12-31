@@ -527,8 +527,8 @@ class SO2ConvCuda:
         logit_w = conv.adamw_attn_logit_w.permute(1, 0, 2).contiguous()  # (F, Cf, H)
         c_wide = conv.n_focus * conv.so2_focus_dim
         out, _, _, _ = torch.ops.deepmd.dpa4_so2_conv(
-            x.contiguous(),
-            x_dst.contiguous() if x_dst is not None else None,
+            x,
+            x_dst,
             edge_cache.src,
             edge_cache.dst,
             *csr,

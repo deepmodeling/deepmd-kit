@@ -93,7 +93,7 @@ struct ConvConfig {
   int c_wide;
   int dim;
   int row;
-  long n_edge;
+  int64_t n_edge;
   int n_node;
 };
 
@@ -200,21 +200,6 @@ void check_peer(const torch::Tensor& peer,
               what, ": endpoint indices must be cuda int32 or int64 (E,)");
 }
 
-/// Validate one precomputed CSR view of an endpoint array.
-void check_csr(const torch::Tensor& order,
-               const torch::Tensor& row_ptr,
-               const ConvConfig& c,
-               c10::Device device,
-               const char* what) {
-  TORCH_CHECK(order.device() == device && order.scalar_type() == torch::kLong &&
-                  order.dim() == 1 && order.size(0) == c.n_edge,
-              what, ": the CSR permutation must be cuda int64 (E,)");
-  TORCH_CHECK(row_ptr.device() == device &&
-                  row_ptr.scalar_type() == torch::kLong && row_ptr.dim() == 1 &&
-                  row_ptr.size(0) == c.n_node + 1,
-              what, ": the CSR row pointer must be cuda int64 (N + 1,)");
-}
-
 /// Validate the destination operand of a two-source message against ``x``.
 void check_destination(const torch::Tensor& x,
                        const torch::Tensor& x_dst,
@@ -257,8 +242,8 @@ dpa4::ConvArgs make_args(const ConvConfig& c,
   a.rescale = rescale.data_ptr<float>();
   a.z_all = z_all.data_ptr<float>();
   a.n_edge = c.n_edge;
-  a.x_sn = static_cast<int>(x.stride(0));
-  a.x_sd = static_cast<int>(x.stride(1));
+  a.x_sn = x.stride(0);
+  a.x_sd = x.stride(1);
   a.n_focus = c.n_focus;
   a.n_layers = c.n_layers;
   a.rank = c.rank;
@@ -273,8 +258,8 @@ void bind_destination(dpa4::ConvArgs& a, const torch::Tensor& x_dst) {
     return;
   }
   a.x_dst = x_dst.data_ptr<float>();
-  a.xd_sn = static_cast<int>(x_dst.stride(0));
-  a.xd_sd = static_cast<int>(x_dst.stride(1));
+  a.xd_sn = x_dst.stride(0);
+  a.xd_sd = x_dst.stride(1);
 }
 
 /// The source CSR and destination indices are saved for the adjoint.
@@ -315,7 +300,8 @@ conv_forward(torch::Tensor x,
     check_destination(x, x_dst, "dpa4_so2_conv");
   }
   check_peer(src, c, dev, "dpa4_so2_conv");
-  check_csr(dst_order, dst_rowptr, c, dev, "dpa4_so2_conv");
+  dpa4::check_csr(dst_order, dst_rowptr, c.n_edge, c.n_node, dev,
+                  "dpa4_so2_conv");
   TORCH_CHECK(q.device() == dev && q.scalar_type() == torch::kFloat &&
                   q.sizes() == at::IntArrayRef({c.n_node, c.c_wide}) &&
                   k.device() == dev && k.scalar_type() == torch::kFloat &&
@@ -357,8 +343,10 @@ conv_forward(torch::Tensor x,
     return {out, alpha, pre_gate, z_all};
   }
 
-  x = x.contiguous();
-  if (x_dst.defined()) {
+  if (x.stride(2) != 1) {
+    x = x.contiguous();
+  }
+  if (x_dst.defined() && x_dst.stride(2) != 1) {
     x_dst = x_dst.contiguous();
   }
   src = src.scalar_type() == torch::kLong ? src.contiguous()
@@ -446,13 +434,15 @@ conv_backward(torch::Tensor grad_out,
               at::IntArrayRef({c.n_layers, c.n_edge, c.n_focus, c.row}),
       "dpa4_so2_conv_backward: z_all must be cuda fp32 (n_layers, E, F, ROW)");
   check_peer(dst, c, dev, "dpa4_so2_conv_backward");
-  check_csr(src_order, src_rowptr, c, dev, "dpa4_so2_conv_backward");
+  dpa4::check_csr(src_order, src_rowptr, c.n_edge, c.n_node, dev,
+                  "dpa4_so2_conv_backward");
   if (x_dst.defined()) {
     check_destination(x, x_dst, "dpa4_so2_conv_backward");
     TORCH_CHECK(
         dst_order && dst_rowptr,
         "dpa4_so2_conv_backward: x_dst requires the destination CSR view");
-    check_csr(*dst_order, *dst_rowptr, c, dev, "dpa4_so2_conv_backward");
+    dpa4::check_csr(*dst_order, *dst_rowptr, c.n_edge, c.n_node, dev,
+                    "dpa4_so2_conv_backward");
   }
 
   // Each source segment writes its entire node row. Run and degree-kernel
@@ -474,8 +464,10 @@ conv_backward(torch::Tensor grad_out,
             g_runs, g_kc, g_alpha};
   }
 
-  x = x.contiguous();
-  if (x_dst.defined()) {
+  if (x.stride(2) != 1) {
+    x = x.contiguous();
+  }
+  if (x_dst.defined() && x_dst.stride(2) != 1) {
     x_dst = x_dst.contiguous();
   }
   grad_out = grad_out.contiguous();

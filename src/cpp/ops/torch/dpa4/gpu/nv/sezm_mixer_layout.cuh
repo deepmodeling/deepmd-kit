@@ -116,21 +116,21 @@ template <int L, int RANK, typename acc_t, typename scalar_t, typename value_t>
 __device__ __forceinline__ void mix_lane(const acc_t* xl,
                                          const scalar_t* kc,
                                          const scalar_t* cb,
-                                         long edge,
+                                         int64_t edge,
                                          int c,
                                          int c_wide,
                                          value_t* ub,
                                          int cf) {
   constexpr int NS0 = L + 1;
   if constexpr (RANK == 0) {
-    const scalar_t* rad = kc + edge * (long)NS0 * c_wide + c;
+    const scalar_t* rad = kc + edge * (int64_t)NS0 * c_wide + c;
 #pragma unroll
     for (int o = 0; o < NS0; ++o) {
-      ub[o * cf] = (value_t)(xl[o] * (acc_t)rad[o * (long)c_wide]);
+      ub[o * cf] = (value_t)(xl[o] * (acc_t)rad[o * (int64_t)c_wide]);
     }
 #pragma unroll
     for (int o = 0; o < L; ++o) {
-      const acc_t r = (acc_t)rad[(o + 1) * (long)c_wide];
+      const acc_t r = (acc_t)rad[(o + 1) * (int64_t)c_wide];
       ub[(NS0 + o) * cf] = (value_t)(xl[NS0 + o] * r);
       ub[(NS0 + L + o) * cf] = (value_t)(xl[NS0 + L + o] * r);
     }
@@ -138,9 +138,9 @@ __device__ __forceinline__ void mix_lane(const acc_t* xl,
     acc_t cbv[RANK];
 #pragma unroll
     for (int t = 0; t < RANK; ++t) {
-      cbv[t] = (acc_t)cb[t * (long)c_wide + c];
+      cbv[t] = (acc_t)cb[t * (int64_t)c_wide + c];
     }
-    const scalar_t* kb = kc + edge * (long)compact_columns(L, RANK);
+    const scalar_t* kb = kc + edge * (int64_t)compact_columns(L, RANK);
     degree_mix_rows<false, scalar_t, L, RANK>(xl, kb, cbv, ub, cf);
   }
 }

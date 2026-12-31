@@ -40,8 +40,9 @@ struct Request {
 Inputs Request::inputs(at::IntArrayRef active) const {
   Inputs args;
   if (!active.empty()) {
-    args.first_active =
-        std::find(active.begin(), active.end(), 1) - active.begin();
+    args.first_active = std::find_if(active.begin(), active.end(),
+                                     [](int64_t flag) { return flag != 0; }) -
+                        active.begin();
   }
   args.weights.reserve(weights.size());
   args.buffers.reserve(buffers.size());
