@@ -11,10 +11,16 @@ from typing import (
 log = logging.getLogger(__name__)
 
 DEFAULT_TASK_KEY = "Default"
+RANDOM_HEAD = "RANDOM"
 RANDOM_HEAD_DOC = (
     "RANDOM initializes a conventional head from scratch. For an MoE head, "
     "it keeps shared weights and initializes task-specific parameters."
 )
+
+
+def is_reserved_task(name: str | None) -> bool:
+    """A fresh fitting must not shadow a task selected by case-insensitive lookup."""
+    return isinstance(name, str) and name.casefold() == RANDOM_HEAD.casefold()
 
 
 def task_aliases(model_dict: dict[str, Any]) -> dict[str, str]:

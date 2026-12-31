@@ -34,17 +34,17 @@ from deepmd.config.arguments.descriptor import (
 )
 from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
+    RANDOM_HEAD,
+    is_reserved_task,
     resolve_checkpoint_head,
     task_aliases,
-)
-from deepmd.config.bridging import (
-    resolve_task_options,
 )
 from deepmd.config.factory import (
     resolve_fitting_widths,
 )
 from deepmd.config.model import (
     NEURON_ALIAS,
+    resolve_task_options,
 )
 from deepmd.dpmodel.elements.type_map import (
     get_index_between_two_maps,
@@ -118,9 +118,8 @@ def get_finetune_rules(
     for key, target in targets.items():
         resolve_task_options(target)
         requested = model_branch or target.get("finetune_head")
-        if requested == "RANDOM" and (
-            "RANDOM" in names
-            or (branches is not None and "RANDOM" in task_aliases(branches))
+        if requested == RANDOM_HEAD and any(
+            map(is_reserved_task, names if branches is None else task_aliases(branches))
         ):
             raise ValueError(
                 "RANDOM is both a source task or alias and a request for a fresh "
@@ -128,8 +127,8 @@ def get_finetune_rules(
             )
         resume = multitask and requested is None and key in names
         if multitask and requested is None:
-            requested = key if resume else "RANDOM"
-        fresh = requested == "RANDOM" or (branches is not None and not requested)
+            requested = key if resume else RANDOM_HEAD
+        fresh = requested == RANDOM_HEAD or (branches is not None and not requested)
         if branches is None:
             if requested and not fresh and requested not in names:
                 raise ValueError(

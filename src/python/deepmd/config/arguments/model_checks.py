@@ -6,14 +6,20 @@ from typing import (
     Any,
 )
 
+from deepmd.config.branches import (
+    is_reserved_task,
+)
 from deepmd.config.bridging import (
     bridge_index,
 )
 from deepmd.config.model import (
     descriptor_leaves,
     fitting_output_kind,
+    fitting_type_of,
     owns_vacuum_reference,
     protect_grid_centers,
+    validate_component_precisions,
+    validate_interaction_output,
     validate_linear_model,
     validate_srtab,
 )
@@ -71,10 +77,14 @@ def _check_branch(
     pretrained: bool,
     parent_types: list[str] | None = None,
 ) -> None:
+    if is_reserved_task(branch.get("task")) or any(
+        map(is_reserved_task, branch.get("model_branch_alias", ()))
+    ):
+        raise ValueError(
+            f"{path} uses 'RANDOM' as a task name or alias reserved for fine-tuning."
+        )
     validate_srtab(branch)
-    # Transferred weights retain the source slots even if the target model
-    # omits some elements. The weight loader checks their order against the source.
-    elements = None if pretrained else branch.get("type_map", parent_types)
+    elements = branch.get("type_map", parent_types)
     if branch.get("type") == "linear_ener":
         validate_linear_model(branch)
         if bridge_index(branch) is None and elements:
@@ -90,24 +100,23 @@ def _check_branch(
     descriptor = branch.get("descriptor")
     if not isinstance(descriptor, dict):
         return
+    validate_component_precisions(branch)
+    # Transferred experts retain source slots even when target elements differ.
+    expert_types = None if pretrained else elements
     for index, leaf in enumerate(descriptor_leaves(descriptor)):
         cls = BaseDescriptor.find_class_by_type(leaf.get("type"))
         if cls is not None:
             cls.validate_config(leaf)
         suffix = "" if leaf is descriptor else f".list[{index}]"
-        validate_moe_configuration(leaf, elements, f"{path}.descriptor{suffix}")
+        validate_moe_configuration(leaf, expert_types, f"{path}.descriptor{suffix}")
     fitting = branch.get("fitting_net", {})
-    validate_moe_configuration(fitting, elements, f"{path}.fitting_net")
-    output = fitting_output_kind(fitting.get("type"))
+    validate_moe_configuration(fitting, expert_types, f"{path}.fitting_net")
+    output = fitting_output_kind(fitting_type_of(branch))
+    validate_interaction_output(branch, output)
     if output == "density":
         protect_grid_centers(descriptor)
     elif output == "property":
         check_property_name(fitting.get("property_name", "property"))
-        if branch.get("long_range") is not None:
-            raise ValueError(
-                "A long-range module requires an energy fitting. "
-                "A property fitting does not define energy derivatives."
-            )
     # Two independent frame parameters are valid, but can also indicate a
     # dataset with a charge and spin multiplicity stored together in fparam.
     if (

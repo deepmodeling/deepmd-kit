@@ -231,14 +231,14 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
         bias = self.golden["small_fp64/enc_in/attn_bias"].astype(np.float64)
         pad = self.golden["small_fp64/enc_in/padding_mask"].astype(np.float64)
         x, pair, delta, x_norm, delta_norm = enc(emb, bias.copy(), pad)
-        # Fed upstream's own bias, everything is fp64 end to end.
+        # The encoder uses FP64 while both norm penalties use FP32.
         np.testing.assert_allclose(
             x, self.golden["small_fp64/enc_out/x"], rtol=1e-11, atol=1e-11
         )
-        finite = np.isfinite(self.golden["small_fp64/enc_out/pair_rep"])
         np.testing.assert_allclose(
-            np.asarray(pair)[finite],
-            self.golden["small_fp64/enc_out/pair_rep"][finite],
+            pair,
+            self.golden["small_fp64/enc_out/pair_rep"],
+            equal_nan=False,
             rtol=1e-11,
             atol=1e-11,
         )
@@ -274,7 +274,7 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
         bias = np.ascontiguousarray(np.transpose(bias, (0, 3, 1, 2))).reshape(
             -1, nt, nt
         )
-        # The basis is evaluated in fp32 upstream, so this is one fp32 ulp.
+        # The reference evaluates the Gaussian basis in FP32.
         np.testing.assert_allclose(
             bias, self.golden["small_fp64/enc_in/attn_bias"], rtol=1e-6, atol=1e-6
         )
@@ -500,8 +500,7 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             atol=1e-8,
         )
 
-    def test_an_empty_selection_stays_finite(self) -> None:
-        """Real atoms can have no selected tokens. Masked losses must remain finite."""
+    def test_empty_selection_keeps_only_norm_penalties(self) -> None:
         nf, nloc, ncol = 1, 4, 8
         rng = np.random.default_rng(0)
         pred = {
@@ -517,12 +516,11 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             "unimol_coord_target": rng.normal(size=(nf, nloc, 3)),
         }
         total, more = UniMolLoss()(1.0, 0, pred, labels)
-        self.assertTrue(np.isfinite(float(total)))
+        self.assertAlmostEqual(float(total), 0.0375)
         self.assertAlmostEqual(float(more["x_norm_loss"]), 1.25)
         self.assertAlmostEqual(float(more["delta_pair_norm_loss"]), 2.5)
-        for name, term in more.items():
-            with self.subTest(term=name):
-                self.assertTrue(np.isfinite(float(term)))
+        for name in ("token_loss", "coord_loss", "dist_loss"):
+            self.assertEqual(float(more[name]), 0.0)
 
     def test_derived_labels_match_explicit_ones(self) -> None:
         """Storing the distance target would cost O(natoms^2) per frame.

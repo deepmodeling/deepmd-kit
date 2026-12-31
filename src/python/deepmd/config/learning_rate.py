@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Learning-rate constraints independent of the training budget."""
 
-import math
 from numbers import (
     Integral,
-    Real,
 )
 from typing import (
     Any,
+)
+
+from deepmd.config.training import (
+    is_finite_number,
 )
 
 WSD_DECAY_TYPES = ("inverse_linear", "cosine", "linear")
@@ -30,7 +32,7 @@ def validate_lr_options(
     warmup_start_factor: float,
 ) -> float:
     """Resolve the target and keep the loss interpolation factor in [0, 1]."""
-    if not isinstance(start_lr, Real) or not 0 < start_lr < math.inf:
+    if not is_finite_number(start_lr) or start_lr <= 0:
         raise ValueError(
             f"learning_rate.start_lr ({start_lr!r}) must be positive and finite."
         )
@@ -40,12 +42,12 @@ def validate_lr_options(
             f"Got stop_lr={stop_lr}, stop_lr_ratio={stop_lr_ratio}."
         )
     if stop_lr_ratio is not None:
-        if not isinstance(stop_lr_ratio, Real) or not 0 <= stop_lr_ratio <= 1:
+        if not is_finite_number(stop_lr_ratio) or not 0 <= stop_lr_ratio <= 1:
             raise ValueError(f"stop_lr_ratio ({stop_lr_ratio}) must be in [0, 1].")
         stop_lr = float(start_lr) * float(stop_lr_ratio)
     if stop_lr is None:
         raise ValueError("Either stop_lr or stop_lr_ratio must be provided.")
-    if not isinstance(stop_lr, Real) or not 0 <= stop_lr <= start_lr:
+    if not is_finite_number(stop_lr) or not 0 <= stop_lr <= start_lr:
         raise ValueError(
             f"stop_lr ({stop_lr}) must be in [0, start_lr ({start_lr})]. "
             "Set stop_lr or stop_lr_ratio explicitly if the default is too large."
@@ -55,15 +57,19 @@ def validate_lr_options(
             "warmup_steps and warmup_ratio are mutually exclusive. "
             f"Got warmup_steps={warmup_steps}, warmup_ratio={warmup_ratio}."
         )
-    if not isinstance(warmup_steps, Integral) or warmup_steps < 0:
+    if (
+        isinstance(warmup_steps, bool)
+        or not isinstance(warmup_steps, Integral)
+        or warmup_steps < 0
+    ):
         raise ValueError(
             f"warmup_steps ({warmup_steps}) must be a non-negative integer."
         )
     if warmup_ratio is not None and (
-        not isinstance(warmup_ratio, Real) or not 0 <= warmup_ratio < 1
+        not is_finite_number(warmup_ratio) or not 0 <= warmup_ratio < 1
     ):
         raise ValueError(f"warmup_ratio ({warmup_ratio}) must be in [0, 1).")
-    if not isinstance(warmup_start_factor, Real) or not 0 <= warmup_start_factor <= 1:
+    if not is_finite_number(warmup_start_factor) or not 0 <= warmup_start_factor <= 1:
         raise ValueError(
             f"warmup_start_factor ({warmup_start_factor}) must be in [0, 1]."
         )
@@ -72,10 +78,10 @@ def validate_lr_options(
 
 def validate_exp_decay(decay_steps: int, decay_rate: float | None) -> None:
     """Check the decay interval and multiplier before adapting them to the budget."""
-    if not isinstance(decay_steps, Real) or not 0 < decay_steps < math.inf:
+    if not is_finite_number(decay_steps) or decay_steps <= 0:
         raise ValueError(f"decay_steps ({decay_steps}) must be positive.")
     if decay_rate is not None and (
-        not isinstance(decay_rate, Real) or not 0 < decay_rate <= 1
+        not is_finite_number(decay_rate) or not 0 < decay_rate <= 1
     ):
         raise ValueError(f"decay_rate ({decay_rate}) must be in (0, 1].")
 
@@ -86,7 +92,7 @@ def validate_wsd_decay(
     """Check the duration and shape of the final WSD phase."""
     if stop_lr <= 0:
         raise ValueError(f"stop_lr ({stop_lr}) must be positive for WSD.")
-    if not isinstance(decay_phase_ratio, Real) or not 0 < decay_phase_ratio <= 1:
+    if not is_finite_number(decay_phase_ratio) or not 0 < decay_phase_ratio <= 1:
         raise ValueError(f"decay_phase_ratio ({decay_phase_ratio}) must be in (0, 1].")
     if decay_type not in WSD_DECAY_TYPES:
         raise ValueError(

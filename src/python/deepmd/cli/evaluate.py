@@ -80,6 +80,9 @@ def _configured_systems(
     from deepmd.config.input import (
         j_loader,
     )
+    from deepmd.config.model import (
+        resolve_task_options,
+    )
     from deepmd.config.multi_task import (
         cascade_top_level_defaults,
     )
@@ -93,6 +96,8 @@ def _configured_systems(
     selected = None
     if "data_dict" in training:
         cascade_top_level_defaults(config["model"])
+        for branch in config["model"]["model_dict"].values():
+            resolve_task_options(branch)
         requested = data_task if data_task is not None else head
         selected = resolve_task(config["model"]["model_dict"], requested)
         training = training["data_dict"].get(selected.name, {})

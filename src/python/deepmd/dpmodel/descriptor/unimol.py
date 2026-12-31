@@ -164,6 +164,7 @@ class DescrptUniMol(BaseDescriptor):
         Serialized backbone layers supplied by :meth:`deserialize`.
     """
 
+    shared_levels = (0, 1)
     _gaussian_cls = GaussianLayer
     _projection_cls = NonLinearHead
     _encoder_cls = TransformerEncoderWithPair

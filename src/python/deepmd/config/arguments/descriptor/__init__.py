@@ -53,6 +53,8 @@ def descrpt_hybrid_args() -> list[Argument]:
             optional=False,
             doc="List descriptors in concatenation order. Nested hybrids are unsupported.",
             repeat=True,
+            extra_check=bool,
+            extra_check_errmsg="must contain at least one descriptor",
             sub_fields=[],
             sub_variants=[descrpt_variant_type_args(exclude_hybrid=True)],
             fold_subdoc=True,

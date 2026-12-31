@@ -57,9 +57,6 @@ from deepmd.config.arguments.validation import (
 from deepmd.config.branches import (
     task_aliases,
 )
-from deepmd.config.bridging import (
-    resolve_task_options,
-)
 from deepmd.config.compat import (
     drop_retired_defaults,
 )
@@ -68,6 +65,10 @@ from deepmd.config.learning_rate import (
 )
 from deepmd.config.model import (
     resolve_spin_protection,
+    resolve_task_options,
+)
+from deepmd.config.multi_task import (
+    validate_tasks,
 )
 from deepmd.config.precision import (
     AmpSchedule,
@@ -106,7 +107,10 @@ def _multi_model_args(model: Argument) -> Argument:
     model_dict.name = "model_dict"
     model_dict.repeat = True
     model_dict.fold_subdoc = True
-    model_dict.doc = "Model definitions keyed by task name."
+    model_dict.doc = (
+        "Model definitions keyed by task name. Use nonempty names without dots. "
+        "The name ``RANDOM`` is reserved in every capitalization."
+    )
     doc_shared_dict = (
         "Named components and settings referenced by the tasks in `model_dict`."
     )
@@ -161,7 +165,8 @@ def gen_preset_doc() -> str:
         "A preset beside ``model_dict`` supplies defaults for all tasks and for "
         "descriptors and fitting networks referenced in ``shared_dict``. "
         "Individual tasks can select their own presets. On restart, "
-        "each task uses the architecture recorded in the checkpoint. "
+        "a task using a preset takes its defaults from the checkpoint, "
+        "then applies explicit overrides from the input. "
         "Check ``out.json`` for the resolved settings. "
         f"Installed presets are {names}."
     )
@@ -232,6 +237,7 @@ def normalize(
     *,
     check: bool = True,
     pretrained: bool = False,
+    recorded: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Normalize training options, preserving pretrained expert slots on transfer."""
     raw_training = data.get("training")
@@ -243,13 +249,11 @@ def normalize(
     base.sub_fields["learning_rate"].optional = True
     data = _copy_input(data)
     model = data.get("model")
+    if isinstance(model, dict) and multi_task:
+        validate_tasks(model.get("model_dict"))
+    drop_retired_defaults(data, recorded=recorded)
     if isinstance(model, dict):
-        branches = (
-            model["model_dict"].values()
-            if multi_task and isinstance(model.get("model_dict"), dict)
-            else (model,)
-        )
-        for task in branches:
+        for task in model["model_dict"].values() if multi_task else (model,):
             resolve_task_options(task)
             resolve_spin_protection(task)
     data = base.normalize_value(data, inplace=True, trim_pattern="_*")
@@ -265,7 +269,6 @@ def normalize(
     # Repeated sections reuse one Argument. dargs inserts its mutable
     # defaults by reference, even across otherwise independent branches.
     base.traverse_value(data, key_hook=_copy_default)
-    drop_retired_defaults(data)
     learning_rate = data.get("learning_rate")
     if isinstance(learning_rate, dict):
         learning_rate["stop_lr"] = training_stop_lr(learning_rate)

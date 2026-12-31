@@ -12,7 +12,6 @@ from typing import (
 from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
     FITTING_TYPE_ALIASES,
-    canonical_descriptor_type,
 )
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
@@ -25,6 +24,7 @@ from deepmd.config.model import (
 )
 from deepmd.config.multi_task import (
     SHARED_ENTRIES,
+    preprocess_shared_params,
     shared_references,
 )
 from deepmd.config.preset_data import (
@@ -37,6 +37,7 @@ __all__ = [
     "MODEL_PRESETS",
     "expand_model_preset",
     "get_model_preset",
+    "resolve_model_input",
 ]
 
 _PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net", *BRIDGING_OPTIONS)
@@ -66,11 +67,17 @@ def _preset(name: str) -> dict[str, Any]:
 
 
 def _canonicalize_aliases(
-    region: str, component_type: Any, explicit: dict[str, Any]
+    region: str, explicit: dict[str, Any], default_type: str | None = None
 ) -> dict[str, Any]:
     """Canonicalize component fields without applying any schema defaults."""
+    component_type = explicit.get("type", default_type)
     if not isinstance(component_type, str):
         return explicit
+    for name, aliases in _TYPE_ALIASES[region].items():
+        if component_type in aliases:
+            component_type = name
+            explicit = {**explicit, "type": name}
+            break
     if region == "fitting_net":
         return canonical_fields(explicit, FITTING_FIELD_ALIASES.get(component_type, {}))
     result = canonical_fields(
@@ -79,32 +86,30 @@ def _canonicalize_aliases(
     if component_type == "dpa3" and isinstance(result.get("repflow"), dict):
         result["repflow"] = canonical_fields(result["repflow"], REPFLOW_FIELD_ALIASES)
     if component_type == "hybrid" and isinstance(result.get("list"), list):
-        result["list"] = [_hybrid_descriptor(item) for item in result["list"]]
+        result["list"] = [
+            _canonicalize_aliases("descriptor", item)
+            if isinstance(item, dict)
+            else item
+            for item in result["list"]
+        ]
     return result
-
-
-def _hybrid_descriptor(component: Any) -> Any:
-    """Resolve the descriptor choice as well as its fields inside a hybrid."""
-    if not isinstance(component, dict) or "type" not in component:
-        return component
-    tag = canonical_descriptor_type(component["type"])
-    return _canonicalize_aliases("descriptor", tag, {**component, "type": tag})
 
 
 def _merge_region(
     region: str, preset_value: Any, explicit: Any, overrides: list[str]
 ) -> Any:
     """Replace lists as a whole and omit shared references from override logs."""
-    if region in _TYPE_ALIASES and isinstance(explicit, dict):
+    if (
+        region in _TYPE_ALIASES
+        and isinstance(explicit, dict)
+        and isinstance(preset_value, dict)
+    ):
+        preset_value = _canonicalize_aliases(region, preset_value)
         base = preset_value.get("type")
-        selected = explicit.get("type", base)
-        if selected != base:
-            aliases = _TYPE_ALIASES[region].get(base, ())
-            if selected not in aliases:
-                overrides.append(f"{region}.type")
-                return _canonicalize_aliases(region, selected, explicit)
-            explicit = {**explicit, "type": base}
-        explicit = _canonicalize_aliases(region, base, explicit)
+        explicit = _canonicalize_aliases(region, explicit, base)
+        if explicit.get("type", base) != base:
+            overrides.append(f"{region}.type")
+            return explicit
         overrides.extend(
             f"{region}.{key}"
             for key, value in explicit.items()
@@ -199,6 +204,16 @@ def _expand_shared_dict(
     return expanded
 
 
+def resolve_model_input(
+    model: dict[str, Any], *, recorded: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Resolve architecture defaults and parameter ownership before inheritance."""
+    model = expand_model_preset(model, recorded=recorded)
+    if "model_dict" in model:
+        return preprocess_shared_params(model)
+    return model, None
+
+
 def expand_model_preset(
     model_config: dict[str, Any], *, recorded: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -219,8 +234,8 @@ def expand_model_preset(
     model_config
         The model section. Explicit values may be reused in the result.
     recorded
-        On restart, each task uses its recorded definition instead of
-        looking up the preset in the installed catalog.
+        On restart, tasks requesting a preset use recorded definitions as
+        the base for their overrides instead of the installed catalog.
 
     Returns
     -------

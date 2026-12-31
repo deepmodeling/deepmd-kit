@@ -31,6 +31,7 @@ from deepmd.config.model import (
     fitting_type_of,
     has_bridging,
     learned_model_defaults,
+    validate_interaction_output,
 )
 from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotential,
@@ -56,37 +57,6 @@ BRIDGING_OPTIONS = (
 # descriptor, fitting and long-range network always belong to the learned term.
 _INHERITED_OPTIONS = ("data_stat_protect", "preset_out_bias")
 _LEARNED_DEFAULTS = learned_model_defaults()
-
-
-def resolve_task_options(branch: dict) -> None:
-    """Lift task settings from the unique learned term before selecting its source."""
-    if branch.get("type") != "linear_ener":
-        return
-    children = branch.get("models", ())
-    learned = [child for child in children if "descriptor" in child]
-    for index, child in enumerate(children):
-        # A normalized analytical term can carry the unused fitting default.
-        if (
-            "descriptor" not in child
-            and child.get("data_stat_protect") == _LEARNED_DEFAULTS["data_stat_protect"]
-        ):
-            del child["data_stat_protect"]
-        for key in TASK_OPTIONS:
-            if key not in child:
-                continue
-            value = child.pop(key)
-            if key in _LEARNED_DEFAULTS and value == _LEARNED_DEFAULTS[key]:
-                continue
-            if (
-                len(learned) != 1
-                or child is not learned[0]
-                or (key in branch and branch[key] != value)
-            ):
-                raise ValueError(
-                    f"Invalid linear_ener.models[{index}].{key}={value!r}. "
-                    f"Set {key} once on the task."
-                )
-            branch[key] = value
 
 
 def route_canonical_learned_options(composition: dict, learned: dict) -> None:
@@ -135,35 +105,27 @@ def contact_descriptor(descriptor: dict, options: dict) -> dict:
     return result
 
 
-def composition_pairs_for_child(parent: dict, child: dict) -> list[list[int]]:
-    """Express composition exclusions in the child type order for migration checks."""
-    pairs = parent.get("pair_exclude_types") or []
-    source = parent.get("type_map")
-    target = child.get("type_map")
-    if not pairs or not source or not target or source == target:
-        return pairs
-    indices = type_indices(source, target)
-    return [list(pair) for pair in map_pair_exclude_types(pairs, indices)]
-
-
-def resolve_sezm_pair_exclude_types(
-    data: dict, *, composition_pairs: list[list[int]] | None = None
-) -> list[list[int]]:
-    """Return only model-wide exclusions and flag descriptor-only migration."""
-    pairs = [list(pair) for pair in data.get("pair_exclude_types") or []]
-    local = data.get("descriptor", {}).get("exclude_types")
-    if local:
-        shared = {frozenset(pair) for pair in pairs}
-        shared.update(frozenset(pair) for pair in composition_pairs or [])
-        if any(frozenset(pair) not in shared for pair in local):
-            warnings.warn(
-                "Using descriptor.exclude_types affects only the learned contribution. "
-                "Use model.pair_exclude_types to exclude a pair from the entire "
-                "model, including any analytical potential.",
-                FutureWarning,
-                stacklevel=3,
-            )
-    return pairs
+def warn_descriptor_exclusions(data: dict, parent: dict | None) -> None:
+    """Flag DPA4 exclusions that affect only the learned contribution."""
+    descriptor = data["descriptor"]
+    local = descriptor.get("exclude_types")
+    if not local or descriptor.get("type") not in DPA4_TYPES:
+        return
+    shared = {frozenset(pair) for pair in data.get("pair_exclude_types") or ()}
+    if parent and (pairs := parent.get("pair_exclude_types")):
+        source = parent.get("type_map")
+        target = data.get("type_map")
+        if source and target and source != target:
+            pairs = map_pair_exclude_types(pairs, type_indices(source, target))
+        shared.update(frozenset(pair) for pair in pairs)
+    if any(frozenset(pair) not in shared for pair in local):
+        warnings.warn(
+            "Using descriptor.exclude_types affects only the learned contribution. "
+            "Use model.pair_exclude_types to exclude a pair from the entire "
+            "model, including any analytical potential.",
+            FutureWarning,
+            stacklevel=3,
+        )
 
 
 def expand_bridging_method(
@@ -221,6 +183,7 @@ def expand_bridging_method(
             "and an `inner_potential` sub-model instead."
         )
     output = fitting_output_kind(fitting_type_of(data), fitting_base=fitting_base)
+    validate_interaction_output(data, output)
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)
     if output == "property":

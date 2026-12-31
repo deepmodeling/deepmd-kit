@@ -80,8 +80,10 @@ def _token_mask_from_atoms(mask: Array, ncol: int) -> Array:
     return xp.astype(positions < (n_real + 2)[:, None], xp.int64)
 
 
-def _clean_distances(coord_target: Array, mask: Array, ncol: int) -> Array:
-    """Pairwise distances from the clean coordinates, virtual tokens included.
+def _clean_distances(
+    coord_target: Array, mask: Array, ncol: int, rows: tuple[Array, ...]
+) -> Array:
+    """Distances from selected atoms to all token columns, including BOS and EOS.
 
     Storing this as a label would cost O(natoms^2) per frame, so it is derived
     here instead. The two virtual tokens sit at the origin, which is the
@@ -97,7 +99,7 @@ def _clean_distances(coord_target: Array, mask: Array, ncol: int) -> Array:
     dev = array_api_compat.device(coord_target)
     tokens = xp.zeros((nf, ncol, 3), dtype=coord_target.dtype, device=dev)
     tokens = xp_scatter_sum(tokens, 1, xp.broadcast_to(columns, atoms.shape), atoms)
-    diff = atoms[:, :, None, :] - tokens[:, None, :, :]
+    diff = atoms[rows][:, None, :] - tokens[rows[0]]
     return xp.sqrt(xp.sum(diff**2, axis=-1))
 
 
@@ -161,9 +163,20 @@ class UniMolLoss(Loss):
     @classmethod
     def from_config(cls, model: Any, start_lr: float, **params: Any) -> "UniMolLoss":
         """Use the model's token order for label generation and selection."""
+        available = model.translated_output_def()
         descriptor = model.get_descriptor()
         params["pad_idx"] = descriptor.pad_idx
         objective = cls(**params)
+        for output, option in (
+            ("token_logits", "mask_token_head"),
+            ("coord_update", "coord_head"),
+            ("pair_dist", "dist_head"),
+        ):
+            if output in objective.required_outputs and output not in available:
+                raise ValueError(
+                    f"Uni-Mol loss requires {output!r}. Enable fitting_net.{option} "
+                    "or set the corresponding loss weight to zero."
+                )
         objective._type_map_tokens = descriptor.vocabulary
         return objective
 
@@ -197,16 +210,18 @@ class UniMolLoss(Loss):
         self.noise_type = noise_type
         self.noise = noise
         self.data_seed = data_seed
+        terms = (
+            ("token_logits", "token_loss", masked_token_loss),
+            ("coord_update", "coord_loss", masked_coord_loss),
+            ("pair_dist", "dist_loss", masked_dist_loss),
+            ("x_norm", "x_norm_loss", x_norm_loss),
+            ("delta_pair_norm", "delta_pair_norm_loss", delta_pair_repr_norm_loss),
+        )
+        self.required_outputs = frozenset(
+            {"mask", *(key for key, _, weight in terms if weight > 0)}
+        )
         self._metrics = {
-            name: Diagnostic("step")
-            for name, weight in (
-                ("token_loss", masked_token_loss),
-                ("coord_loss", masked_coord_loss),
-                ("dist_loss", masked_dist_loss),
-                ("x_norm_loss", x_norm_loss),
-                ("delta_pair_norm_loss", delta_pair_repr_norm_loss),
-            )
-            if weight > 0
+            name: Diagnostic("step") for _, name, weight in terms if weight > 0
         }
         if not self._metrics:
             raise ValueError(
@@ -250,6 +265,7 @@ class UniMolLoss(Loss):
         masked = token_target != self.pad_idx
         if mask is not None:
             masked = masked & xp.astype(mask, xp.bool, copy=False)
+        rows = xp.nonzero(masked)
         more_loss = {}
         loss = None
 
@@ -261,15 +277,15 @@ class UniMolLoss(Loss):
         if self.masked_token_loss > 0:
             logits = model_dict["token_logits"]
             if logits.ndim == 3:
-                logits = logits[masked]
+                logits = logits[rows]
             add(
-                _masked_nll(logits, token_target[masked]),
+                _masked_nll(logits, token_target[rows]),
                 self.masked_token_loss,
                 "token_loss",
             )
         if self.masked_coord_loss > 0:
-            coord_pred = model_dict["coord_update"][masked]
-            coord_label = label_dict["unimol_coord_target"][masked]
+            coord_pred = model_dict["coord_update"][rows]
+            coord_label = label_dict["unimol_coord_target"][rows]
             add(
                 _mean_smooth_l1(
                     xp.reshape(coord_pred, (-1, 3)),
@@ -287,15 +303,16 @@ class UniMolLoss(Loss):
             if token_mask is None:
                 token_mask = _token_mask_from_atoms(mask, ncol)
             dist_target = label_dict.get("unimol_dist_target")
-            if dist_target is None:
-                dist_target = _clean_distances(
-                    label_dict["unimol_coord_target"], mask, ncol
-                )
-            pair_mask = masked[..., None] & xp.astype(token_mask, xp.bool)[:, None, :]
-            dist_label = (dist_target[pair_mask] - DIST_MEAN) / DIST_STD
+            distances = (
+                _clean_distances(label_dict["unimol_coord_target"], mask, ncol, rows)
+                if dist_target is None
+                else dist_target[rows]
+            )
+            pairs = xp.nonzero(token_mask[rows[0]])
+            dist_label = (distances[pairs] - DIST_MEAN) / DIST_STD
             add(
                 _mean_smooth_l1(
-                    model_dict["pair_dist"][pair_mask], dist_label, self.beta
+                    model_dict["pair_dist"][rows][pairs], dist_label, self.beta
                 ),
                 self.masked_dist_loss,
                 "dist_loss",

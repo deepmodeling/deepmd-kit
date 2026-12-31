@@ -10,6 +10,12 @@ from typing import (
 from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
 )
+from deepmd.config.branches import (
+    RANDOM_HEAD,
+)
+from deepmd.config.model import (
+    TASK_OPTIONS,
+)
 from deepmd.config.multi_task import (
     SHARED_ENTRIES,
 )
@@ -77,8 +83,8 @@ def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
     return schema
 
 
-def _preset_pattern(names: list[str]) -> str:
-    """Match complete preset names case-insensitively with ECMA-262 syntax."""
+def _name_pattern(names: list[str]) -> str:
+    """Match complete names case-insensitively with ECMA-262 syntax."""
     alternatives = [
         "".join(
             f"[{char.lower()}{char.upper()}]"
@@ -196,7 +202,7 @@ def _when_preset(
                         "properties": {
                             "preset": {
                                 "type": "string",
-                                "pattern": _preset_pattern(names),
+                                "pattern": _name_pattern(names),
                             }
                         }
                     },
@@ -235,7 +241,24 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
     fields = linear["properties"]
     terms = fields["models"]
     terms["minItems"] = 1
-    terms["items"].update(patternProperties={"^_": {}}, unevaluatedProperties=False)
+    # Task settings on a child apply only to the unique learned term.
+    terms["items"].update(
+        {
+            "patternProperties": {"^_": {}},
+            "unevaluatedProperties": False,
+            "if": {"required": ["descriptor"]},
+            "then": {
+                "properties": {key: model["properties"][key] for key in TASK_OPTIONS}
+            },
+        }
+    )
+    terms["if"] = {
+        "contains": {"required": ["descriptor"]},
+        "minContains": 2,
+    }
+    terms["then"] = {
+        "items": {"not": {"anyOf": [{"required": [key]} for key in TASK_OPTIONS]}}
+    }
     fields["weights"]["oneOf"] = [
         {"enum": ["sum", "mean"]},
         {"type": "array", "items": {"type": "number"}, "minItems": 1},
@@ -288,11 +311,16 @@ def with_model_presets(
         for key, value in model_schema.items()
         if key not in ("$schema", "$id", "title")
     }
+    reserved = {"pattern": _name_pattern([RANDOM_HEAD])}
+    base["properties"]["task"]["not"] = {"type": "string", **reserved}
+    base["properties"]["model_branch_alias"]["not"] = {"contains": reserved}
     _linear_model_schema(base)
     if multi_task:
         _shared_hybrid_schema(base)
         branches = {
             "type": "object",
+            "minProperties": 1,
+            "propertyNames": {"pattern": "^[^.]+$", "not": reserved},
             "description": model["properties"]["model_dict"].get("description", ""),
         }
         model["properties"]["model_dict"] = branches
@@ -303,7 +331,7 @@ def with_model_presets(
         "model_preset_name": {
             "description": "Named model architecture. Explicit model fields override its defaults.",
             "type": "string",
-            "anyOf": [{"enum": names}, {"pattern": _preset_pattern(names)}],
+            "anyOf": [{"enum": names}, {"pattern": _name_pattern(names)}],
         },
     }
     choices = []

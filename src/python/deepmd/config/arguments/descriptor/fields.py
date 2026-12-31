@@ -11,6 +11,7 @@ from dargs import (
 
 from ..common import (
     PRECISION_CHOICES,
+    valid_pairs,
 )
 
 AUTO_SEL = (
@@ -27,7 +28,7 @@ EXCLUDE_TYPES = (
 )
 SET_DAVG_ZERO = (
     "Keep the mean of the environment matrix at zero during normalization. "
-    "Enable this when specifying isolated-atom energies with ``atom_ener``."
+    "Enable this for zero-descriptor subtraction with ``atom_ener``."
 )
 NEURON = "Hidden layer widths. Equal or doubled widths allow a skip connection."
 AXIS_NEURON = (
@@ -74,7 +75,9 @@ def precision() -> Argument:
 
 def environment(field: Callable[..., Argument]) -> list[Argument]:
     return [
-        field("exclude_types", list[list[int]], doc=EXCLUDE_TYPES),
+        field(
+            "exclude_types", list[list[int]], extra_check=valid_pairs, doc=EXCLUDE_TYPES
+        ),
         field(
             "env_protection",
             float,

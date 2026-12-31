@@ -485,6 +485,7 @@ class DescrptSeTTebd(BaseDescriptor):
     """
 
     _block_cls = DescrptBlockSeTTebd
+    shared_levels = (0, 1)
     _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 

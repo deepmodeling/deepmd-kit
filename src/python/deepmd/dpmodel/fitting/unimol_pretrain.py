@@ -95,6 +95,7 @@ class UniMolPretrainFitting(BaseFitting):
     """
 
     output_kind: ClassVar[str] = "unimol_pretrain"
+    shared_levels = ()
     # Token logits and geometry predictions have no per-element offset.
     calibrate_output = None
 

@@ -17,10 +17,13 @@ from deepmd.config.bridging import (
 )
 from deepmd.config.compat import (
     drop_retired_window_options,
-    update_deepmd_input,
+    migrate_training_input,
 )
 from deepmd.config.input import (
     normalize,
+)
+from deepmd.config.presets import (
+    resolve_model_input,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
@@ -117,7 +120,8 @@ def _training_input(model: dict) -> dict:
 @pytest.mark.parametrize("preset", ["dpa4.5-nano-v20261111", "dpa4c-nano-v20261111"])
 def test_bridge_defaults_do_not_filter_training_frames(preset: str) -> None:
     config = _training_input({"preset": preset, "bridging_method": "ZBL"})
-    data = normalize(update_deepmd_input(config, warning=False))
+    config["model"], _ = resolve_model_input(config["model"])
+    data = normalize(config)
     expanded = expand_bridging_method(data["model"])
     assert data["training"]["training_data"]["min_pair_dist"] == 0.0
     assert resolve_bridging_options(expanded["models"][1]) == {
@@ -171,9 +175,9 @@ def test_retired_windows_only_matter_for_active_bridges() -> None:
     model = {**_flag_config(), **_RETIRED_MODEL_WINDOW}
     config = _training_input(model)
     with pytest.raises(ArgumentKeyError, match="bridging_fraction_inner"):
-        normalize(update_deepmd_input(config, warning=False))
+        normalize(migrate_training_input(config, warning=False))
     plain = _training_input({**model, "bridging_method": "none"})
-    result = normalize(update_deepmd_input(plain, warning=False))
+    result = normalize(migrate_training_input(plain, warning=False))
     assert _RETIRED_MODEL_WINDOW.keys().isdisjoint(result["model"])
 
 

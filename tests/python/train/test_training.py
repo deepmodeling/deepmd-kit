@@ -22,12 +22,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
     pair_half_thresholds,
@@ -136,7 +130,7 @@ def test_property_resume_with_omitted_distinguish_types(
         "distinguish_types": True,
     }
     config["loss"] = {"type": "property"}
-    config = normalize(update_deepmd_input(config, warning=False))
+    config = resolve_training(config)[0]
 
     stored_params = copy.deepcopy(config["model"])
     stored_params["fitting_net"]["distinguish_types"] = False

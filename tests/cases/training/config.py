@@ -11,10 +11,13 @@ from pathlib import (
 import numpy as np
 
 from deepmd.config.compat import (
-    update_deepmd_input,
+    migrate_training_input,
 )
 from deepmd.config.input import (
     normalize,
+)
+from deepmd.config.presets import (
+    resolve_model_input,
 )
 
 from ..data.columns import (
@@ -39,7 +42,9 @@ def minimal_input(model: dict) -> dict:
 
 def normalize_model(model: dict) -> dict:
     """Resolve model defaults using the training input schema."""
-    config = update_deepmd_input(minimal_input(model), warning=False)
+    config = minimal_input(model)
+    config["model"], _ = resolve_model_input(config["model"])
+    config = migrate_training_input(config, warning=False)
     return normalize(config)["model"]
 
 

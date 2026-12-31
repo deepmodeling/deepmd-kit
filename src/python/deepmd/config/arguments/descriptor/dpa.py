@@ -115,7 +115,7 @@ def dpa2_repinit_args() -> list[Argument]:
             doc=fields.MIXED_SEL
             + " Set both ``rcut`` and ``nsel`` above the corresponding Repformer values.",
         ),
-        field("neuron", list, doc=fields.NEURON),
+        field("neuron", list[int], doc=fields.NEURON),
         field("axis_neuron", int, doc=fields.AXIS_NEURON),
         field("tebd_dim", int, doc=fields.TEBD_DIM),
         field("tebd_input_mode", str, doc=fields.TEBD_INPUT_MODE),
@@ -132,7 +132,7 @@ def dpa2_repinit_args() -> list[Argument]:
             bool,
             doc="Append a three-body representation to the initial atom features.",
         ),
-        field("three_body_neuron", list, doc=_THREE_BODY + fields.NEURON),
+        field("three_body_neuron", list[int], doc=_THREE_BODY + fields.NEURON),
         field(
             "three_body_rcut",
             float,

@@ -157,7 +157,11 @@ def _energy_reference() -> list[Argument]:
             list[float | None],
             optional=True,
             default=[],
-            doc="Isolated-atom energies in eV, in type-map order.",
+            doc="A non-null entry enables subtraction of the network prediction at "
+            "zero descriptor for that type. The entry's value is ignored. With "
+            "any non-null entry, subtraction also applies to omitted trailing "
+            "types and to all types in a shared network. To prescribe isolated-atom "
+            "energies, use ``model.preset_out_bias`` with ``vacuum_ref``.",
         ),
         field("vacuum_ref", bool, doc=doc_vacuum_ref),
         field(
@@ -178,7 +182,7 @@ def fitting_density() -> list[Argument]:
     field = component_field(InvarFitting)
     return [
         *_conditioning(field, atomic=False),
-        _widths(field, "density"),
+        _widths(field, "density", [120, 120, 120]),
         field("activation_function", str, doc=_ACTIVATION),
         _precision(),
         field("resnet_dt", bool, doc=_RESNET_DT),

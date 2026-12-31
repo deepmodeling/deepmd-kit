@@ -20,13 +20,6 @@ from unittest.mock import (
 
 import pytest
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
-
 from ...cases.paths import (
     WATER_TRAIN,
 )
@@ -99,7 +92,11 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
             del config["training"][key]
         config["training"]["data_dict"] = {"a": deepcopy(data), "b": deepcopy(data)}
         config["training"]["model_prob"] = {"a": 0.5, "b": 0.5}
-    return normalize(update_deepmd_input(config, warning=False), multi_task=multi_task)
+    from deepmd.train.workflow import (
+        resolve_training,
+    )
+
+    return resolve_training(config)[0]
 
 
 @pytest.mark.parametrize(

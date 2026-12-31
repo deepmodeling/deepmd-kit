@@ -28,11 +28,8 @@ from deepmd.config.input import (
     j_loader,
     normalize,
 )
-from deepmd.config.multi_task import (
-    preprocess_shared_params,
-)
 from deepmd.config.presets import (
-    expand_model_preset,
+    resolve_model_input,
 )
 from deepmd.config.training import (
     require_learning_rate,
@@ -87,10 +84,7 @@ def resolve_training(
     if model is not None and (
         not inherited or (shared_links is None and "model_dict" in model)
     ):
-        model = expand_model_preset(model, recorded=recorded)
-        if "model_dict" in model:
-            model, shared_links = preprocess_shared_params(model)
-        config["model"] = model
+        config["model"], shared_links = resolve_model_input(model, recorded=recorded)
 
     if inherited:
         if not source.model_params:
@@ -118,8 +112,6 @@ def resolve_training(
         if restarting and not shared_links:
             shared_links = source.shared_links
 
-    if "RANDOM" in config.get("model", {}).get("model_dict", {}):
-        raise ValueError("The task name 'RANDOM' is reserved for fine-tuning.")
     bias_files: set[str] = set()
     config = migrate_training_input(config, recorded=recorded, bias_files=bias_files)
     require_learning_rate(config)
@@ -127,7 +119,19 @@ def resolve_training(
         config,
         multi_task="model_dict" in config["model"],
         pretrained=source is not None,
+        recorded=recorded,
     )
+    if "model_dict" in config["model"]:
+        from torch.nn import (
+            ModuleDict,
+        )
+
+        modules = ModuleDict()
+        for task in config["model"]["model_dict"]:
+            if hasattr(modules, task):
+                raise ValueError(
+                    f"model.model_dict.{task} conflicts with a PyTorch module attribute."
+                )
     return config, TrainingBindings(
         source=source,
         shared_links=shared_links,

@@ -18,10 +18,9 @@ from deepmd.components import (
     DPA4_TYPES,
 )
 from deepmd.config.bridging import (
-    composition_pairs_for_child,
     expand_bridging_method,
     prepare_bridge,
-    resolve_sezm_pair_exclude_types,
+    warn_descriptor_exclusions,
 )
 from deepmd.config.model import (
     FITTING_FIELD_ALIASES,
@@ -32,6 +31,8 @@ from deepmd.config.model import (
     owns_vacuum_reference,
     protect_grid_centers,
     resolve_spin_protection,
+    validate_component_precisions,
+    validate_interaction_output,
     validate_linear_model,
     validate_srtab,
 )
@@ -165,12 +166,15 @@ class ModelFactory:
                 "Training configurations use `fitting_net`. Load a portable model "
                 "containing `fitting` with BaseModel.deserialize()."
             )
+        validate_component_precisions(data)
         type_map = data["type_map"]
         fitting_data = copy.deepcopy(data.get("fitting_net", {}))
         fitting_type = fitting_data.pop("type", "ener")
         fitting_cls = self.model_base._fitting_base.get_class_by_type(fitting_type)
         descriptor_data = copy.deepcopy(data["descriptor"])
-        if getattr(fitting_cls, "output_kind", None) == "density":
+        output = getattr(fitting_cls, "output_kind", None)
+        validate_interaction_output(data, output)
+        if output == "density":
             protect_grid_centers(descriptor_data)
         descriptor = self._descriptor(descriptor_data, type_map)
 
@@ -251,20 +255,12 @@ class ModelFactory:
             "fitting_net": fitting,
         }
 
-    def _prepare_learned(
-        self, data: dict, *, composition_pairs: list[list[int]] | None = None
-    ) -> dict:
+    def _prepare_learned(self, data: dict, *, parent: dict | None = None) -> dict:
         """Apply model-family rules and descriptor-level pair-exclusion checks."""
         if data.get("type") in DPA4_TYPES:
             data = self._dpa4_config(data)
-        descriptor = data.get("descriptor")
-        if isinstance(descriptor, dict) and descriptor.get("type") in DPA4_TYPES:
-            data = {
-                **data,
-                "pair_exclude_types": resolve_sezm_pair_exclude_types(
-                    data, composition_pairs=composition_pairs
-                ),
-            }
+        if "descriptor" in data:
+            warn_descriptor_exclusions(data, parent)
         return data
 
     def _zbl_model(self, data: dict) -> Any:
@@ -314,9 +310,7 @@ class ModelFactory:
                 raise NotImplementedError(
                     "`atom_exclude_types` is not supported with a long-range module."
                 )
-        child = self._prepare_learned(
-            child, composition_pairs=composition_pairs_for_child(parent, child)
-        )
+        child = self._prepare_learned(child, parent=parent)
         if "data_stat_protect" in parent:
             child.setdefault("data_stat_protect", parent["data_stat_protect"])
         if not owns_vacuum_reference(child):

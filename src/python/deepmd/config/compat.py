@@ -6,8 +6,6 @@ from typing import (
     Any,
 )
 
-import numpy as np
-
 from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
     DPA4_TYPES,
@@ -26,9 +24,6 @@ from deepmd.config.multi_task import (
 )
 from deepmd.config.output_bias import (
     resolve_preset_out_bias_tables,
-)
-from deepmd.config.presets import (
-    expand_model_preset,
 )
 
 _SET_PREFIX_MESSAGE = "Removed set_prefix. Training reads data from set.* directories."
@@ -68,19 +63,6 @@ def data_sections(config: dict[str, Any]) -> dict[str, Any]:
         if key not in fields and key != "set_prefix"
     }
     return {**config, "training": {**options, "training_data": inputs}}
-
-
-def remove_decay_rate(jdata: dict[str, Any]) -> None:
-    """Replace decay_rate with the implied final learning rate."""
-    lr = jdata.get("learning_rate", {})
-    if "decay_rate" in lr:
-        decay_rate = lr["decay_rate"]
-        start_lr = lr["start_lr"]
-        stop_step = jdata["training"]["stop_batch"]
-        decay_steps = lr["decay_steps"]
-        stop_lr = np.exp(np.log(decay_rate) * (stop_step / decay_steps)) * start_lr
-        lr["stop_lr"] = stop_lr
-        lr.pop("decay_rate")
 
 
 def migrate_training_warmup(
@@ -126,13 +108,6 @@ def migrate_training_warmup(
     return jdata
 
 
-def update_deepmd_input(jdata: dict[str, Any], warning: bool = True) -> dict[str, Any]:
-    """Expand model presets and translate a training script to the current schema."""
-    if "model" in jdata:
-        jdata["model"] = expand_model_preset(jdata["model"])
-    return migrate_training_input(jdata, warning=warning)
-
-
 def migrate_training_input(
     jdata: dict[str, Any],
     warning: bool = True,
@@ -152,7 +127,6 @@ def migrate_training_input(
             warnings.warn(_SET_PREFIX_MESSAGE, stacklevel=2)
         jdata = data_sections(jdata)
         training = jdata["training"]
-        remove_decay_rate(jdata)
     if "numb_test" in training:
         training.pop("numb_test")
         if warning:
@@ -167,7 +141,6 @@ def migrate_training_input(
         jdata["model"], recorded=recorded, files=bias_files
     )
     jdata["model"] = drop_retired_window_options(model)
-    drop_retired_defaults(jdata, warning=warning, recorded=recorded)
     return jdata
 
 
@@ -315,32 +288,33 @@ def _drop_model_options(
             _drop_model_options(child, checkpoint=checkpoint, shared=shared)
 
 
-def _drop_set_prefix(section: Any, warning: bool) -> None:
+def _drop_set_prefix(section: Any) -> None:
     if isinstance(section, dict) and "set_prefix" in section:
         del section["set_prefix"]
-        if warning:
-            warnings.warn(_SET_PREFIX_MESSAGE, FutureWarning, stacklevel=3)
+        warnings.warn(_SET_PREFIX_MESSAGE, FutureWarning, stacklevel=3)
 
 
 def drop_retired_defaults(
     data: dict[str, Any],
     *,
-    warning: bool = True,
     recorded: dict[str, Any] | None = None,
 ) -> None:
     """Accept inert fields in stored inputs, keeping active overrides for validation."""
     training = data.get("training", {})
+    if not isinstance(training, dict):
+        raise ValueError("training must be a mapping.")
     if type(training.get("acc_freq")) is int and training["acc_freq"] == 1:
         del training["acc_freq"]
     for task in training.get("data_dict", {"": training}).values():
         groups = task.get("training_data")
         for group in groups if isinstance(groups, list) else (groups,):
-            _drop_set_prefix(group, warning)
-        _drop_set_prefix(task.get("validation_data"), warning)
+            _drop_set_prefix(group)
+        _drop_set_prefix(task.get("validation_data"))
     rate = data.get("learning_rate")
     if isinstance(rate, dict):
         rate.pop("scale_by_worker", None)
-    _drop_model_options(data.get("model", {}), checkpoint=False, recorded=recorded)
+    if isinstance(data.get("model"), dict):
+        _drop_model_options(data["model"], checkpoint=False, recorded=recorded)
 
 
 def drop_inert_checkpoint_options(model: dict[str, Any]) -> None:

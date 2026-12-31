@@ -64,7 +64,7 @@ For a target with several tasks, omit the command-line `--task` and choose a sou
 
 For an element absent from the source, check the target's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
 
-To select a source by alias, set `finetune_head` explicitly. A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. The name `RANDOM` is reserved.
+To select a source by alias, set `finetune_head` explicitly. A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. Task names and aliases reserve `RANDOM` in every capitalization. If an older checkpoint uses that alias, select the source by its task name.
 
 Choose [task probabilities](multi-task-training.md#allocate-the-training-steps) to control how often each target contributes. To keep the original optimizer and training progress, resume the complete multi-task run.
 

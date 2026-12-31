@@ -58,6 +58,7 @@ class ArgsPlugin:
 
     def __init__(self) -> None:
         self._entries: dict[str, _Registration] = {}
+        self._names: dict[str, str] = {}
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ArgsPlugin":
         """Keep nested schemas linked to the same installed components."""
@@ -69,7 +70,14 @@ class ArgsPlugin:
         """Register a factory with a canonical tag and optional aliases."""
 
         def register_arguments(factory: _Factory) -> _Factory:
-            self._entries[name] = factory, tuple(alias or ()), doc
+            aliases = tuple(alias or ())
+            names = (name, *aliases)
+            if len(set(names)) != len(names) or any(
+                tag in self._names for tag in names
+            ):
+                raise ValueError(f"Duplicate argument name or alias in {names!r}.")
+            self._names.update(dict.fromkeys(names, name))
+            self._entries[name] = factory, aliases, doc
             return factory
 
         return register_arguments
@@ -100,6 +108,11 @@ class ArgsPlugin:
                 f"Argument factory {name!r} must return an Argument or a list "
                 f"of Arguments, got {type(result).__name__}."
             )
+        elif result.name != name:
+            raise ValueError(f"Factory {name!r} returned argument {result.name!r}.")
+        else:
+            result.alias = tuple(dict.fromkeys((*alias, *result.alias)))
+            result.doc = doc or result.doc
         arguments[self, name] = result
         return result
 
@@ -153,12 +166,13 @@ class ComponentVariant(Variant):
             and tag not in self.choice_dict
             and tag not in self.choice_alias
         ):
-            if not any(tag in registry._entries for registry in self._registries):
+            if not any(tag in registry._names for registry in self._registries):
                 load_component(tag)
             for registry in self._registries:
-                if tag in registry._entries and (
-                    self._allowed is None or self._allowed(tag)
-                ):
-                    self.add_choice(registry.get_argument(tag))
+                name = registry._names.get(tag)
+                if name is not None and (self._allowed is None or self._allowed(name)):
+                    self.add_choice(registry.get_argument(name))
+                    # dargs converts known aliases before requesting the choice.
+                    argdict[self.flag_name] = name
                     break
         return super().get_choice(argdict, path)

@@ -13,6 +13,10 @@ from typing import (
     NamedTuple,
 )
 
+from deepmd.config.branches import (
+    is_reserved_task,
+)
+
 # References to a component in ``shared_dict`` bind its parameters across
 # branches. References to settings provide a copy for each branch.
 SHARED_COMPONENTS = ("descriptor", "fitting_net", "long_range")
@@ -68,16 +72,19 @@ def shared_references(
             raise ValueError(
                 f"Shared entry {name!r} cannot supply both {group[0].field} and {field}."
             )
-        sharing_level = 0
-        if level is not None and field in SHARED_COMPONENTS:
-            try:
-                sharing_level = int(level)
-            except ValueError as error:
-                raise ValueError(
-                    f"Task {task!r} has an invalid sharing level in "
-                    f"{field}={reference!r}. Use name or name:integer."
-                ) from error
-        group.append(SharedReference(task, field, index, sharing_level))
+        if not name or (
+            level is not None
+            and (field not in SHARED_COMPONENTS or not level.isdecimal())
+        ):
+            expected = (
+                "name or name:level with a nonnegative level"
+                if field in SHARED_COMPONENTS
+                else "a name without a sharing level"
+            )
+            raise ValueError(
+                f"Task {task!r} has invalid {field}={reference!r}. Use {expected}."
+            )
+        group.append(SharedReference(task, field, index, int(level or 0)))
 
     for task, branch in branches.items():
         if not isinstance(branch, dict):
@@ -106,8 +113,25 @@ def parse_shared_type(name: str) -> tuple[str, int | None]:
     raise ValueError(f"Unknown shared component {name!r}.")
 
 
+def validate_tasks(branches: Any) -> None:
+    """Task names become keys in the model state and must be unambiguous."""
+    if not isinstance(branches, dict) or not branches:
+        raise ValueError("model.model_dict must be a nonempty mapping of tasks.")
+    for task, branch in branches.items():
+        if not isinstance(task, str) or not task or "." in task:
+            raise ValueError(
+                f"model.model_dict requires nonempty task names without dots, got {task!r}."
+            )
+        if is_reserved_task(task):
+            raise ValueError("The task name 'RANDOM' is reserved for fine-tuning.")
+        if not isinstance(branch, dict):
+            raise ValueError(f"model.model_dict.{task} must be a mapping.")
+
+
 def cascade_top_level_defaults(model_config: dict[str, Any]) -> None:
     """Give each branch its own settings before resolving shared references."""
+    branches = model_config["model_dict"]
+    validate_tasks(branches)
     defaults = {
         key: model_config.pop(key)
         for key in tuple(model_config)
@@ -115,7 +139,6 @@ def cascade_top_level_defaults(model_config: dict[str, Any]) -> None:
     }
     # YAML aliases can point several tasks at one mapping. Resolving one
     # task's references must leave the other tasks' names available.
-    branches = model_config["model_dict"]
     for task, branch in branches.items():
         branches[task] = deepcopy(defaults | branch)
 
@@ -150,6 +173,12 @@ def preprocess_shared_params(
     from deepmd.config.model import (
         fitting_type_of,
     )
+    from deepmd.dpmodel.descriptor import (
+        BaseDescriptor,
+    )
+    from deepmd.dpmodel.fitting import (
+        BaseFitting,
+    )
 
     cascade_top_level_defaults(model_config)
     branches = model_config["model_dict"]
@@ -172,6 +201,7 @@ def preprocess_shared_params(
                 branch[field]["list"][ref.index] = value
         if field not in SHARED_COMPONENTS:
             continue
+        levels = (0,)
         if field == "fitting_net":
             types = {fitting_type_of(branches[ref.task]) for ref in references}
             if len(types) > 1:
@@ -180,6 +210,26 @@ def preprocess_shared_params(
                     "Specify the fitting type in shared_dict."
                 )
 
+            cls = BaseFitting.find_class_by_type(types.pop())
+            if cls is not None:
+                levels = cls.shared_levels
+        elif field == "descriptor" and isinstance(shared_dict[name], dict):
+            cls = BaseDescriptor.find_class_by_type(shared_dict[name].get("type"))
+            if cls is not None:
+                levels = cls.shared_levels
+        # A single reference copies the declaration without binding parameters.
+        if not levels:
+            if len(references) > 1:
+                raise ValueError(
+                    f"{field} {name!r} does not support parameter sharing."
+                )
+            levels = (0,)
+        for ref in references:
+            if ref.level not in levels:
+                raise ValueError(
+                    f"Task {ref.task!r} cannot share {field} {name!r} at level "
+                    f"{ref.level}. Supported levels are {levels}."
+                )
         # Spin models provide more general type embeddings and precede other
         # branches when selecting the base for parameter sharing.
         references.sort(key=lambda ref: ("spin" not in branches[ref.task], ref.level))

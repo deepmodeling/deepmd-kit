@@ -150,7 +150,9 @@ def validation_data_args() -> Argument:
             int,
             optional=True,
             default=1,
-            doc="Batches sampled per validation.",
+            doc="Positive number of batches sampled per validation.",
+            extra_check=lambda x: type(x) is int and x > 0,
+            extra_check_errmsg="must be a positive integer",
             alias=[
                 "numb_batch",
             ],

@@ -405,4 +405,4 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
 def _valid_numb_batch(validation_data_params: Mapping[str, Any] | None) -> int:
     if validation_data_params is None:
         return 1
-    return max(int(validation_data_params.get("numb_btch", 1)), 1)
+    return int(validation_data_params.get("numb_btch", 1))

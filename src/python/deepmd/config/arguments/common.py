@@ -42,6 +42,11 @@ ACTIVATION_CHOICES = f"{_choices(VALID_ACTIVATION)} {ACTIVATION_PARAMETERS}"
 PRECISION_CHOICES = _choices(sorted(VALID_PRECISION))
 
 
+def valid_pairs(pairs: list[list[int]]) -> bool:
+    """Require the two type indices of each excluded pair."""
+    return all(len(pair) == 2 and all(type(i) is int for i in pair) for pair in pairs)
+
+
 def component_field(component: type) -> Callable[..., Argument]:
     """Bind training fields to the defaults of a reference component.
 

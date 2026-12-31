@@ -29,6 +29,12 @@ class TestUniMolFrameTransform(unittest.TestCase):
             ({"mask_prob": 1.0}, "mask_prob"),
             ({"random_token_prob": 0.6, "leave_unmasked_prob": 0.5}, "sum"),
             ({"noise_type": "invalid"}, "noise_type"),
+            (
+                {"noise_type": "trunc_normal", "noise": -1.0, "random_token_prob": 0.0},
+                "noise",
+            ),
+            ({"noise": np.nan}, "noise"),
+            ({"noise": np.inf}, "noise"),
         ):
             with (
                 self.subTest(options=options),

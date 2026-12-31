@@ -243,6 +243,7 @@ class DescrptDPA3(BaseDescriptor):
     """
 
     _repflows_cls = DescrptBlockRepflows
+    shared_levels = (0, 1)
     _type_embedding_cls = TypeEmbedNet
 
     uses_neighbor_slots = True

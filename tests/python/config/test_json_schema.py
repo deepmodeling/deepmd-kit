@@ -15,12 +15,12 @@ from jsonschema import (
     Draft202012Validator,
 )
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
 from deepmd.config.input import (
     gen_json_schema,
     normalize,
+)
+from deepmd.train.workflow import (
+    resolve_training,
 )
 
 
@@ -38,7 +38,10 @@ def _input(model: dict[str, Any], multi_task: bool = False) -> dict[str, Any]:
     training = {"training_data": {"systems": ["dummy"]}, "numb_steps": 10}
     if multi_task:
         training = {
-            "data_dict": {"a": {"training_data": {"systems": ["dummy"]}}},
+            "data_dict": {
+                key: {"training_data": {"systems": ["dummy"]}}
+                for key in model["model_dict"]
+            },
             "numb_steps": 10,
         }
     return {"model": model, "training": training, "learning_rate": {"start_lr": 1e-3}}
@@ -90,7 +93,7 @@ def test_preset_user_example(validators: dict[bool, Draft202012Validator]) -> No
         "warmup_ratio": 0.003,
         "warmup_start_factor": 0.2,
     }
-    normalized = normalize(update_deepmd_input(copy.deepcopy(data), warning=False))
+    normalized = resolve_training(copy.deepcopy(data))[0]
     assert normalized["model"]["descriptor"]["type"] == "dpa4"
     _assert_valid(validators[False], data)
 
@@ -162,7 +165,7 @@ def test_explicit_types_and_aliases(
         }
     )
     _assert_valid(validators[False], data)
-    normalized = normalize(update_deepmd_input(data, warning=False))
+    normalized = resolve_training(data)[0]
     assert normalized["model"]["fitting_net"]["type"] == fitting["type"]
 
 
@@ -198,6 +201,21 @@ def test_linear_children_use_the_parent_interaction_settings(
         assert not validators[False].is_valid(_input({**model, "models": [child]}))
 
 
+def test_reserved_task_names(validators: dict[bool, Draft202012Validator]) -> None:
+    for settings in ({"task": "Random"}, {"model_branch_alias": ["random"]}):
+        data = _input({"preset": "dpa4c-nano-v20261111", **settings})
+        assert not validators[False].is_valid(data)
+        with pytest.raises(ValueError, match="RANDOM"):
+            resolve_training(data)
+    for name in ("", "a.b", "RANDOM", "random"):
+        data = _input(
+            {"preset": "dpa4c-nano-v20261111", "model_dict": {name: {}}}, True
+        )
+        assert not validators[True].is_valid(data)
+        with pytest.raises(ValueError, match=r"model_dict|RANDOM"):
+            resolve_training(data)
+
+
 def test_multi_task_preset_inheritance(
     validators: dict[bool, Draft202012Validator],
 ) -> None:
@@ -210,7 +228,10 @@ def test_multi_task_preset_inheritance(
             "b": {"preset": "dpa4c-mini-v20260911", "descriptor": {"seed": 42}},
         },
     }
-    _assert_valid(validators[True], _input(model, multi_task=True))
+    data = _input(model, multi_task=True)
+    _assert_valid(validators[True], data)
+    resolved, _ = resolve_training(copy.deepcopy(data))
+    assert set(resolved["training"]["data_dict"]) == {"a", "b"}
     model["model_dict"]["b"]["descriptor"]["seed"] = "forty-two"
     assert not validators[True].is_valid(_input(model, multi_task=True))
 
@@ -229,7 +250,7 @@ def test_multi_task_branch_preset_and_shared_references(
             "a": {
                 "preset": "dpa4-nano-v20260911",
                 "type_map": "type_map",
-                "descriptor": "descriptor:1",
+                "descriptor": "descriptor:0",
                 "fitting_net": {"seed": 42},
                 "spin": "spin",
                 "preset_out_bias": "bias",
@@ -329,7 +350,6 @@ def test_schema_validates_loss_and_loss_dict_by_key(
         {"preset": "dpa4c-nano-v20261111", "model_dict": {"a": {}, "b": {}}},
         multi_task=True,
     )
-    multi["training"]["data_dict"]["b"] = {"training_data": {"systems": ["dummy"]}}
     _assert_valid(validators[True], multi)
     _assert_valid(
         validators[True],

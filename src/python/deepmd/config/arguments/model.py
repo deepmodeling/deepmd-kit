@@ -45,6 +45,9 @@ from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
 )
 
+from .common import (
+    valid_pairs,
+)
 from .descriptor import (
     descrpt_args_plugin,
     descrpt_variant_type_args,
@@ -167,13 +170,15 @@ def _term_fields() -> list[Argument]:
         ),
         Argument(
             "pair_exclude_types",
-            list,
+            list[list[int]],
+            extra_check=valid_pairs,
+            extra_check_errmsg="each pair must contain two type indices",
             optional=True,
             doc="Exclude these type pairs from the entire model, including analytical terms.",
         ),
         Argument(
             "atom_exclude_types",
-            list,
+            list[int],
             optional=True,
             default=[],
             doc="Exclude the atomic contributions of the listed types.",
@@ -278,7 +283,8 @@ def _model_fields() -> list[Argument]:
             default=defaults["task"],
             doc=(
                 "Single-task name for fine-tuning. Defaults to ``Default``. "
-                "For a multi-task model, the branch key names the task."
+                "For a multi-task model, the branch key names the task. "
+                "All spellings of ``RANDOM`` are reserved for fine-tuning."
             ),
         ),
         Argument(
@@ -288,7 +294,8 @@ def _model_fields() -> list[Argument]:
             default=defaults["model_branch_alias"],
             doc=(
                 "Alternative names for this task. Exact matches take precedence. "
-                "Case-insensitive matches must select a single task."
+                "Case-insensitive matches must select a single task. "
+                "All spellings of ``RANDOM`` are reserved for fine-tuning."
             ),
         ),
     ]

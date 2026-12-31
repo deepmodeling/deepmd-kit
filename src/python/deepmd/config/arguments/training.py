@@ -15,6 +15,7 @@ from deepmd.config.precision import (
 from deepmd.config.training import (
     MODEL_PROB_POLICIES,
     TASK_SAMPLING_MODES,
+    is_finite_number,
     training_budget,
     validate_ema_stage,
 )
@@ -377,6 +378,8 @@ def training_args(multi_task: bool = False) -> Argument:
             float,
             optional=True,
             doc=doc_gradient_max_norm,
+            extra_check=lambda x: is_finite_number(x) and x >= 0,
+            extra_check_errmsg="must be finite and nonnegative",
         ),
         Argument(
             "zero_stage",

@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from deepmd.config.compat import (
-    update_deepmd_input,
+    migrate_training_input,
 )
 from deepmd.config.input import (
     normalize,
@@ -19,6 +19,7 @@ from deepmd.config.presets import (
     MODEL_PRESETS,
     expand_model_preset,
     get_model_preset,
+    resolve_model_input,
 )
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
@@ -77,6 +78,27 @@ def test_explicit_entries_override_and_supplement(
     assert "type_map" in caplog.text
     assert "descriptor.rcut" in caplog.text
     assert "seed" not in caplog.text
+
+
+def test_recorded_component_aliases() -> None:
+    """An aliased saved type and its canonical tag describe the same component."""
+    recorded = {
+        "descriptor": {"type": "DPA4C", "channels": 32, "rcut": 5.0},
+        "fitting_net": {"type": "sezm_ener", "n_neuron": [17]},
+    }
+    script = {
+        "preset": "saved",
+        "descriptor": {"type": "dpa4c", "seed": 8},
+        "fitting_net": {"type": "dpa4_ener", "seed": 9},
+    }
+    model = expand_model_preset(script, recorded=recorded)
+    assert model["descriptor"] == {**script["descriptor"], "channels": 32, "rcut": 5.0}
+    assert model["fitting_net"] == {**script["fitting_net"], "neuron": [17]}
+    script["descriptor"] = {"type": "se_a", "n_axis_neuron": 2}
+    assert expand_model_preset(script, recorded=recorded)["descriptor"] == {
+        "type": "se_e2_a",
+        "axis_neuron": 2,
+    }
 
 
 def test_restart_resolves_presets_from_recorded_tasks(
@@ -308,7 +330,7 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
     if shared_type_map:
         model["type_map"] = "elements"
         model["shared_dict"]["elements"] = ["O", "H"]
-    processed, shared_links = preprocess_shared_params(expand_model_preset(model))
+    processed, shared_links = resolve_model_input(model)
     assert set(shared_links) == {"embedding"}
     nano = get_model_preset(model["preset"])
     for branch in processed["model_dict"].values():
@@ -456,11 +478,11 @@ def test_shared_descriptor_has_one_definition_inside_and_outside_hybrids() -> No
         "shared_dict": {"emb": {"type": "dpa4c", "seed": 7}},
         "model_dict": {"a": {"descriptor": hybrid}, "b": {"descriptor": hybrid}},
     }
-    original, _ = preprocess_shared_params(expand_model_preset(model))
+    original, _ = resolve_model_input(model)
     task = original["model_dict"]["a"]
     assert task["descriptor"]["list"][1] == {**descriptor, "seed": 7}
     model["model_dict"]["c"] = {"descriptor": "emb"}
-    expanded, links = preprocess_shared_params(expand_model_preset(model))
+    expanded, links = resolve_model_input(model)
     assert expanded["model_dict"]["a"] == task
     assert [link["shared_type"] for link in links["emb"]["links"]] == [
         "descriptor_hybrid_1",
@@ -495,9 +517,9 @@ def test_shared_fitting_requires_an_unambiguous_default() -> None:
         },
     }
     with pytest.raises(ValueError, match="Specify the fitting type"):
-        preprocess_shared_params(expand_model_preset(model))
+        resolve_model_input(model)
     model["shared_dict"]["readout"]["type"] = "dpa4_ener"
-    processed, _ = preprocess_shared_params(expand_model_preset(model))
+    processed, _ = resolve_model_input(model)
     for task in processed["model_dict"].values():
         assert normalize_model(task)["fitting_net"]["type"] == "dpa4_ener"
 
@@ -522,11 +544,11 @@ def test_multi_task_shared_settings_match_inline_entries() -> None:
             "shared_dict": {"descriptor": {"rcut": 6.0}, "spin": spin, "bias": bias},
             "model_dict": {"a": magnetic, "b": magnetic, "c": plain},
         }
-        return preprocess_shared_params(expand_model_preset(copy.deepcopy(model)))
+        return resolve_model_input(copy.deepcopy(model))
 
     def normalized_branches(model: dict) -> dict:
         config = _multi_task_input(model, {})
-        config = update_deepmd_input(config, warning=False)
+        config = migrate_training_input(config, warning=False)
         return normalize(config, multi_task=True)["model"]["model_dict"]
 
     shared, shared_links = preprocess("spin", "bias")

@@ -22,12 +22,6 @@ from deepmd.cli.main import (
 from deepmd.config.bridging import (
     expand_bridging_method,
 )
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.config.presets import (
     get_model_preset,
 )
@@ -460,9 +454,7 @@ def test_dpa4c_width_aliases_preserve_explicit_config(
         target,
         change_model_params=False,
     )
-    config = normalize(
-        update_deepmd_input(_make_config("unused", resolved), warning=False)
-    )
+    config = resolve_training(_make_config("unused", resolved))[0]
     model_config = config["model"]
     expected = requested if explicit_width else _learned(source).fitting_net.neuron
     assert model_config["fitting_net"]["neuron"] == expected

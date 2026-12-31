@@ -12,6 +12,7 @@ from dargs import (
 from deepmd.config.training import (
     DEFAULT_FULL_VAL_START,
     full_validation_modes,
+    is_finite_number,
     validate_full_validation_task,
 )
 from deepmd.evaluation.metrics import (
@@ -128,7 +129,7 @@ def validating_args() -> Argument:
             optional=True,
             default=5000,
             doc=doc_validation_freq,
-            extra_check=lambda x: x > 0,
+            extra_check=lambda x: type(x) is int and x > 0,
             extra_check_errmsg="must be greater than 0",
         ),
         Argument(
@@ -151,7 +152,7 @@ def validating_args() -> Argument:
             optional=True,
             default=1,
             doc=doc_max_best_ckpt,
-            extra_check=lambda x: x > 0,
+            extra_check=lambda x: type(x) is int and x > 0,
             extra_check_errmsg="must be greater than 0",
         ),
         Argument(
@@ -176,8 +177,8 @@ def validating_args() -> Argument:
             optional=True,
             default=DEFAULT_FULL_VAL_START,
             doc=doc_full_val_start,
-            extra_check=lambda x: x >= 0,
-            extra_check_errmsg="must be greater than or equal to 0",
+            extra_check=lambda x: is_finite_number(x) and x >= 0,
+            extra_check_errmsg="must be finite and nonnegative",
         ),
         Argument(
             "compiled_infer",
@@ -201,19 +202,20 @@ def validating_args() -> Argument:
             doc=doc_amp_infer,
         ),
     ]
-    return Argument(
+    section = Argument(
         "validating",
         dict,
         sub_fields=args,
         sub_variants=[],
         optional=True,
-        default={},
         doc="Compilation and precision options apply to sampled and full "
         "validation in this training run. Environment variables override the "
         "precision settings. Full validation runs on its own schedule and "
         "requires single-task energy or spin-energy training, "
         "``training.validation_data`` and ``training.zero_stage`` below 2.",
     )
+    section.default = section.normalize_value({})
+    return section
 
 
 def validate_full_validation_config(

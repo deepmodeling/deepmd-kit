@@ -35,6 +35,7 @@ from deepmd.dpmodel.descriptor.dpa4c_nn.geometry import (
 from ..common import (
     ACTIVATION_CHOICES,
     component_field,
+    valid_pairs,
 )
 from ..experts import (
     moe_argument,
@@ -127,7 +128,12 @@ def descrpt_dpa4c_args() -> list[Argument]:
                 "one hop to the receptive field. Use ``rcut`` to set each hop's range."
             ),
         ),
-        field("exclude_types", list[list[int]], doc=fields.EXCLUDE_TYPES),
+        field(
+            "exclude_types",
+            list[list[int]],
+            extra_check=valid_pairs,
+            doc=fields.EXCLUDE_TYPES,
+        ),
         Argument(
             "precision", str, optional=True, default="float32", doc=fields.PRECISION
         ),
@@ -665,6 +671,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             list[list[int]],
             optional=True,
             default=[],
+            extra_check=valid_pairs,
             doc=fields.EXCLUDE_TYPES,
         ),
         field("precision", str, doc=fields.PRECISION),

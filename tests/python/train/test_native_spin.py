@@ -15,12 +15,6 @@ import torch
 from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
 )
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -29,6 +23,7 @@ from deepmd.execution.bindings.models import (
 )
 from deepmd.train.workflow import (
     get_trainer,
+    resolve_training,
 )
 
 from ...cases.models.native_spin import (
@@ -85,7 +80,7 @@ def test_magnetic_force_training(
             start_pref_fm=1.0,
             limit_pref_fm=1.0,
         )
-    config = normalize(update_deepmd_input(config, warning=False))
+    config = resolve_training(config)[0]
     with closing(get_trainer(config)) as trainer:
         task = trainer.tasks[DEFAULT_TASK_KEY]
         model = task.model

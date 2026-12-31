@@ -333,12 +333,13 @@ def test_hybrid_defaults_follow_their_learned_terms() -> None:
     assert plain["descriptor"]["default_chg_spin"] == [0.0, 3.0]
 
 
-def test_reserved_pretrained_alias_cannot_redirect_finetuning() -> None:
+@pytest.mark.parametrize("alias", ["RANDOM", "random", "Random"])
+def test_reserved_pretrained_alias_cannot_redirect_finetuning(alias: str) -> None:
     target = _model_config(["O", "H"])
     source = {
         "model_dict": {
             "water": target,
-            "ice": {**target, "model_branch_alias": ["RANDOM"]},
+            "ice": {**target, "model_branch_alias": [alias]},
         }
     }
     with pytest.raises(ValueError, match="RANDOM"):

@@ -22,12 +22,6 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.data.progress import (
     preserve_training_data_progress,
 )
@@ -201,7 +195,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     cfg["optimizer"] = {"type": "HybridMuon"}
     for bound in ("start", "limit"):
         cfg["loss"].update({f"{bound}_pref_e": 0.001, f"{bound}_pref_f": 0.001})
-    cfg = normalize(update_deepmd_input(cfg, warning=False))
+    cfg = resolve_training(cfg)[0]
     trainer = get_trainer(deepcopy(cfg))
     trainer.on_train_begin()
     task = trainer.tasks["Default"]

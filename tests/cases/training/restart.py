@@ -14,12 +14,6 @@ from pathlib import (
 import numpy as np
 import torch
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.data import random as dp_random
 from deepmd.train.batches import (
     Batch,
@@ -30,6 +24,9 @@ from deepmd.train.run import (
 )
 from deepmd.train.tasks import (
     TrainingTask,
+)
+from deepmd.train.workflow import (
+    resolve_training,
 )
 
 from ..data.columns import (
@@ -161,7 +158,7 @@ def _config(
     else:
         config.update(model=model, loss=loss)
         training.update(task_data)
-    return normalize(update_deepmd_input(config, warning=False), multi_task=multitask)
+    return resolve_training(config)[0]
 
 
 def _record_training(trainer: Trainer, *, data_rng_draws: int = 0) -> list:

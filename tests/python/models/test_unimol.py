@@ -136,6 +136,16 @@ class TestUniMolTorch(unittest.TestCase):
         )
         return BaseModel.deserialize(record).cpu().eval()
 
+    def test_optional_distance_head(self) -> None:
+        config = self.config(8)
+        config["model"]["fitting_net"]["dist_head"] = False
+        model = get_model(normalize(config)["model"])
+        with self.assertRaisesRegex(ValueError, "pair_dist.*dist_head"):
+            UniMolLoss.from_config(model, 1e-3)
+        objective = UniMolLoss.from_config(model, 1e-3, masked_dist_loss=0)
+        self.assertNotIn("pair_dist", objective.required_outputs)
+        self.assertNotIn("dist_loss", objective.training_metrics)
+
     def test_a_non_default_precision_runs(self) -> None:
         """A single-precision head must accept activations cast by the backbone."""
         coord, atype = self.inputs()

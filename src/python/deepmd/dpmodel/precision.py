@@ -67,6 +67,12 @@ def precision_maps(xp: Any) -> tuple[dict[str, Any], dict[Any, str]]:
 PRECISION_DICT, RESERVED_PRECISION_DICT = precision_maps(np)
 
 
+def validate_model_precision(precision: str) -> None:
+    """Model parameters require a floating-point type, including its aliases."""
+    if _ALIASES.get(precision, precision) not in _FLOAT_TYPES:
+        raise ValueError(f"Model precision must be floating point, got {precision!r}.")
+
+
 def precision_name(precision: str) -> str:
     """Resolve a configured precision to a concrete dtype name for storage."""
     return RESERVED_PRECISION_DICT[PRECISION_DICT[precision.lower()]]

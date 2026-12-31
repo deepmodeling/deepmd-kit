@@ -28,7 +28,7 @@ def test_training_loads_selected_component(tmp_path: Path) -> None:
     )
 
     config = _make_config(numb_steps=1)
-    config["model"]["descriptor"]["type"] = "external"
+    config["model"]["descriptor"]["type"] = "external_alias"
     config["model"]["info"] = {"type": "unused"}
     (tmp_path / "input.json").write_text(json.dumps(config))
     subprocess.run([sys.executable, __file__, "train"], cwd=tmp_path, check=True)
@@ -50,7 +50,9 @@ def _register_descriptor() -> None:
         def serialize(self) -> dict:
             return {**super().serialize(), "type": "external"}
 
-    descrpt_args_plugin.register("external")(descrpt_se_a_args)
+    descrpt_args_plugin.register("external", alias=["external_alias"])(
+        descrpt_se_a_args
+    )
 
 
 def _check_descriptor(plugin: Mock) -> None:
@@ -118,7 +120,7 @@ def _check_descriptor(plugin: Mock) -> None:
 
 if __name__ == "__main__":
     plugin = Mock()
-    plugin.name = "external"
+    plugin.name = "external_alias" if sys.argv[1] == "train" else "external"
     plugin.load.side_effect = _register_descriptor
     unused = Mock()
     unused.name = "unused"

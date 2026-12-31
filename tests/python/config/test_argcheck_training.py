@@ -24,7 +24,7 @@ from deepmd.config.arguments.training import (
 )
 from deepmd.config.compat import (
     drop_inert_checkpoint_options,
-    update_deepmd_input,
+    migrate_training_input,
 )
 from deepmd.config.input import (
     normalize,
@@ -34,6 +34,9 @@ from deepmd.config.multi_task import (
 )
 from deepmd.config.precision import (
     AmpSchedule,
+)
+from deepmd.config.training import (
+    resolve_full_validation_start_step,
 )
 from deepmd.dpmodel.descriptor import (
     BaseDescriptor,
@@ -62,6 +65,8 @@ def test_amp_schedule() -> None:
     assert AmpSchedule.parse("Fp16:0.85").cutoff_step(17) == 14
     assert AmpSchedule.parse("bf16:0").cutoff_step(17) == 0
     assert AmpSchedule.parse("bf16:0.57").cutoff_step(10000) == 5700
+    assert resolve_full_validation_start_step(0.57, 10000) == 5700
+    assert resolve_full_validation_start_step(0.85, 17) == 14
     assert AmpSchedule.parse("fp16").cutoff_step(0) == 0
     for invalid in (
         "",
@@ -249,7 +254,8 @@ def test_optimizer_round_trip(
     source["optimizer"][option] = override
     normalized = normalize(source)
     assert normalized["optimizer"][option] == override
-    assert normalize(normalized)["optimizer"] == normalized["optimizer"]
+    assert normalize(normalized) == normalized
+    assert normalize({**source, "validating": {}}) == normalized
 
 
 def test_optimizer_defaults_and_training_overrides() -> None:
@@ -265,7 +271,7 @@ def test_optimizer_defaults_and_training_overrides() -> None:
     }
     source["optimizer"] = {"adam_beta1": 0.8, "adam_eps": 1e-6}
     source["training"].update(opt_type="AdamW", adam_beta1=0.95)
-    migrated = update_deepmd_input(source, warning=False)
+    migrated = migrate_training_input(source, warning=False)
     assert {"opt_type", "adam_beta1"}.isdisjoint(migrated["training"])
     assert normalize(migrated)["optimizer"] == {
         **defaults,
@@ -273,6 +279,60 @@ def test_optimizer_defaults_and_training_overrides() -> None:
         "adam_beta1": 0.95,
         "adam_eps": 1e-6,
     }
+
+
+def test_training_coefficients() -> None:
+    source = _training_input({"systems": "dataset"})
+    for changes in (
+        {"optimizer": {"type": "Adam", "adam_eps": 0.0}},
+        {"optimizer": {"type": "AdamW", "weight_decay": float("inf")}},
+        {"optimizer": {"type": "HybridMuon", "momentum": float("nan")}},
+        {"learning_rate": {"start_lr": True}},
+        {"learning_rate": {"start_lr": 1e-3, "decay_steps": True}},
+        {"validating": {"full_val_start": float("inf")}},
+    ):
+        with pytest.raises((ValueError, ArgumentError)):
+            normalize({**source, **changes})
+
+
+def test_shared_reference_constraints() -> None:
+    config = {
+        "shared_dict": {"types": ["H"], "backbone": {"type": "dpa4c"}},
+        "type_map": "types",
+        "descriptor": "backbone",
+    }
+    for branch in (
+        {"type_map": "types:0"},
+        {"descriptor": "backbone:-1"},
+        {"descriptor": "backbone:1"},
+        None,
+    ):
+        with pytest.raises(ValueError, match="task"):
+            preprocess_shared_params({**config, "model_dict": {"task": branch}})
+
+
+def test_data_layout_preserves_decay_schedule() -> None:
+    from deepmd.train.update.learning_rate import (
+        LearningRateExp,
+    )
+
+    for interval in ({}, {"decay_steps": 100}, {"decay_steps": 25}):
+        rates = {"start_lr": 1e-3, "decay_rate": 0.9, **interval}
+        for budget in ("stop_batch", "numb_steps"):
+            source = _training_input({"systems": "dataset"})
+            source["learning_rate"] = rates
+            source["training"] = {"systems": "dataset", budget: 100}
+            config, _ = resolve_training(source)
+            options = config["learning_rate"]
+            assert options.pop("type") == "exp"
+            schedule = LearningRateExp(num_steps=100, **options)
+            expected = [
+                1e-3 * 0.9 ** (step // interval.get("decay_steps", 5000))
+                for step in range(100)
+            ]
+            assert [schedule.value(step) for step in range(100)] == pytest.approx(
+                expected
+            )
 
 
 def test_training_groups_normalize_aliases_without_mutating_input() -> None:
@@ -303,7 +363,7 @@ def test_legacy_training_data_preserves_sampling_weights() -> None:
     training = config["training"]
     del training["training_data"]
     training.update(systems=["a", "b"], sys_prob=[0.8, 0.2])
-    group = normalize(update_deepmd_input(config, warning=False))["training"][
+    group = normalize(migrate_training_input(config, warning=False))["training"][
         "training_data"
     ]
     assert group["systems"] == ["a", "b"]
@@ -344,12 +404,15 @@ def test_nested_plugin_defaults() -> None:
         revision += 1
         return [Argument("items", list, optional=True, default=[revision])]
 
-    @plugins.register("parent")
+    @plugins.register("parent", alias=["root"], doc="Nested field")
     def parent() -> Argument:
         return Argument("parent", dict, [plugins.get_argument("leaf")])
 
     leaf, nested = plugins.get_all_argument()
     assert leaf.alias == ("legacy",)
+    assert nested.alias == ("root",) and nested.doc == "Nested field"
+    with pytest.raises(ValueError, match="legacy"):
+        plugins.register("legacy")(parent)
     direct = leaf.normalize_value({})
     child = nested.normalize_value({"leaf": {}})["leaf"]
     assert direct == child == {"items": [1]}

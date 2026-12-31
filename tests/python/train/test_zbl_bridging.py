@@ -15,17 +15,12 @@ import torch
 from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
 )
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
 )
 from deepmd.train.workflow import (
     get_trainer,
+    resolve_training,
 )
 
 from ...cases.models.bridging import (
@@ -50,8 +45,7 @@ def test_training_records_shortest_contacts(
         model={**ZBL_CONFIG, "bridging_support": 1},
     )
     config["training"]["disp_freq"] = 1
-    config = update_deepmd_input(config, warning=False)
-    config = normalize(config)
+    config = resolve_training(config)[0]
 
     monkeypatch.chdir(tmp_path)
     with closing(get_trainer(config)) as trainer:

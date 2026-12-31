@@ -17,6 +17,10 @@ from deepmd.config.learning_rate import (
     validate_lr_options,
     validate_wsd_decay,
 )
+from deepmd.config.optimization import (
+    validate_adam_coefficients,
+    validate_update_coefficients,
+)
 
 from .plugin import (
     ArgsPlugin,
@@ -204,9 +208,6 @@ def learning_rate_args(fold_subdoc: bool = False) -> Argument:
     )
 
 
-opt_args_plugin = ArgsPlugin()
-
-
 def _adam_arguments(name: str, decay_doc: str) -> list[Argument]:
     return [
         Argument(
@@ -234,31 +235,7 @@ def _adam_arguments(name: str, decay_doc: str) -> list[Argument]:
     ]
 
 
-@opt_args_plugin.register("Adam", doc="Adam applies weight decay as an L2 penalty.")
-def optimizer_adam() -> list[Argument]:
-    return _adam_arguments(
-        "Adam",
-        "Weight decay coefficient for Adam, applied as an L2 penalty to gradients.",
-    )
-
-
-@opt_args_plugin.register(
-    "AdamW", doc="AdamW decouples weight decay from the gradient update."
-)
-def optimizer_adamw() -> list[Argument]:
-    return _adam_arguments(
-        "AdamW", "Decoupled weight decay coefficient for the AdamW optimizer."
-    )
-
-
-@opt_args_plugin.register(
-    "HybridMuon",
-    doc="HybridMuon applies Muon to eligible matrices and Adam to vectors. "
-    "The model can assign specific parameters to Adam or AdamW, including "
-    "biases and sparsely updated embedding tables. Shared parameters use "
-    "one update rule across all tasks.",
-)
-def optimizer_hybrid_muon() -> list[Argument]:
+def _muon_arguments() -> list[Argument]:
     return [
         Argument(
             "momentum",
@@ -345,17 +322,57 @@ def optimizer_hybrid_muon() -> list[Argument]:
     ]
 
 
-def optimizer_variant_type_args() -> Variant:
-    doc_opt_type = "The type of optimizer to use."
-    return ComponentVariant(
-        opt_args_plugin,
-        default_tag="Adam",
-        doc=doc_opt_type,
-    )
+def _check_optimizer(choice: Argument, data: dict[str, Any]) -> bool:
+    """Validate a complete set of coefficients, including omitted defaults."""
+    data = choice.normalize_value(data)
+    betas = (data["adam_beta1"], data["adam_beta2"])
+    if choice.name == "HybridMuon":
+        validate_update_coefficients(
+            momentum=data["momentum"],
+            weight_decay=data["weight_decay"],
+            lr_adjust=data["lr_adjust"],
+            lr_adjust_coeff=data["lr_adjust_coeff"],
+            adam_betas=betas,
+        )
+    else:
+        validate_adam_coefficients(
+            betas=betas, eps=data["adam_eps"], weight_decay=data["weight_decay"]
+        )
+    return True
 
 
 def optimizer_args(fold_subdoc: bool = False) -> Argument:
-    optimizer = optimizer_variant_type_args()
+    optimizer = Variant(
+        "type",
+        [
+            Argument(
+                "Adam",
+                dict,
+                _adam_arguments(
+                    "Adam", "Weight decay applied as an L2 penalty to gradients."
+                ),
+                doc="Adam applies weight decay as an L2 penalty.",
+            ),
+            Argument(
+                "AdamW",
+                dict,
+                _adam_arguments("AdamW", "Decoupled weight decay coefficient."),
+                doc="AdamW decouples weight decay from the gradient update.",
+            ),
+            Argument(
+                "HybridMuon",
+                dict,
+                _muon_arguments(),
+                doc="HybridMuon applies Muon to eligible matrices and Adam to vectors. "
+                "The model can assign specific parameters to Adam or AdamW, including "
+                "biases and sparsely updated embedding tables. Shared parameters use "
+                "one update rule across all tasks.",
+            ),
+        ],
+        optional=True,
+        default_tag="Adam",
+        doc="The type of optimizer to use.",
+    )
     return Argument(
         "optimizer",
         dict,
@@ -363,6 +380,7 @@ def optimizer_args(fold_subdoc: bool = False) -> Argument:
         [optimizer],
         optional=True,
         default={"type": optimizer.default_tag},
+        extra_check=lambda data: _check_optimizer(optimizer.get_choice(data), data),
         doc="The optimizer definition.",
         fold_subdoc=fold_subdoc,
     )

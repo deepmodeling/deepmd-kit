@@ -17,6 +17,9 @@ from deepmd.components import (
     DPA4_ENERGY_FITTINGS,
     DPA4_TYPES,
 )
+from deepmd.dpmodel.precision import (
+    validate_model_precision,
+)
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
     parse_spin_scheme,
@@ -88,6 +91,38 @@ def learned_model_defaults() -> dict[str, Any]:
     }
 
 
+def resolve_task_options(branch: dict) -> None:
+    """Lift task settings from the unique learned term before selecting its source."""
+    if branch.get("type") != "linear_ener":
+        return
+    defaults = learned_model_defaults()
+    children = branch.get("models", ())
+    learned = [child for child in children if "descriptor" in child]
+    for index, child in enumerate(children):
+        # A normalized analytical term can carry the unused fitting default.
+        if (
+            "descriptor" not in child
+            and child.get("data_stat_protect") == defaults["data_stat_protect"]
+        ):
+            del child["data_stat_protect"]
+        for key in TASK_OPTIONS:
+            if key not in child:
+                continue
+            value = child.pop(key)
+            if key in defaults and value == defaults[key]:
+                continue
+            if (
+                len(learned) != 1
+                or child is not learned[0]
+                or (key in branch and branch[key] != value)
+            ):
+                raise ValueError(
+                    f"Invalid linear_ener.models[{index}].{key}={value!r}. "
+                    f"Set {key} once on the task."
+                )
+            branch[key] = value
+
+
 def model_components(data: dict) -> tuple[str, dict | None]:
     """Resolve the model family and descriptor for construction and selection."""
     kind = data.get("type", "standard")
@@ -125,6 +160,33 @@ def fitting_output_kind(
         fitting_base = BaseFitting
     component = fitting_base.find_class_by_type(tag)
     return getattr(component, "output_kind", None)
+
+
+def validate_interaction_output(data: dict, output: str | None) -> None:
+    """Check energy-only interactions against the declared output of a known fitting."""
+    if output not in (None, "ener"):
+        if data.get("long_range") is not None:
+            raise ValueError(
+                "A long-range module requires an energy fitting with an extensive, "
+                f"differentiable scalar energy output, got {output!r}."
+            )
+        if output != "property" and has_bridging(data):
+            raise ValueError(
+                f"bridging_method requires an energy or property fitting, got {output!r}."
+            )
+
+
+def validate_component_precisions(data: dict) -> None:
+    """Validate each explicit parameter dtype before model arrays are allocated."""
+    for descriptor in descriptor_leaves(data["descriptor"]):
+        if "precision" in descriptor:
+            validate_model_precision(descriptor["precision"])
+    fitting = data.get("fitting_net", {})
+    if "precision" in fitting:
+        validate_model_precision(fitting["precision"])
+    charge_net = (data.get("long_range") or {}).get("charge_net") or {}
+    if "precision" in charge_net:
+        validate_model_precision(charge_net["precision"])
 
 
 def descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:

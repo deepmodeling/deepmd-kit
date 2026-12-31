@@ -10,6 +10,7 @@ from types import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Self,
 )
 
@@ -32,6 +33,10 @@ class AtomicComponent(PluginVariant, PluginRegistry):
     registry binds that same definition to the implementation that owns
     the parameters. Both construction and record loading use this lookup.
     """
+
+    # Level zero binds the complete component. Partial sharing requires
+    # a component-specific binding in the trainable implementation.
+    shared_levels: ClassVar[tuple[int, ...]] = (0,)
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         if cls is cls._registry_owner:

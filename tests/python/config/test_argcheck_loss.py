@@ -53,6 +53,7 @@ def test_residual_weights_and_scales() -> None:
     schema = loss_args()
     for key, invalid in (
         ("start_pref_e", -1.0),
+        ("limit_pref_f", False),
         ("limit_pref_f", float("inf")),
         ("relative_f", 0.0),
         ("huber_delta", [1.0, 0.0, 1.0]),
@@ -61,19 +62,10 @@ def test_residual_weights_and_scales() -> None:
             schema.check({"loss": {key: invalid, "use_huber": key == "huber_delta"}})
 
 
-@pytest.mark.parametrize("spin", [False, True])
-def test_loss_schema_defaults_to_full_virial(spin: bool) -> None:
-    from dargs import (
-        Argument,
-    )
-
-    from deepmd.config.arguments.loss import (
-        loss_ener,
-        loss_ener_spin,
-    )
-
-    schema = Argument("loss", dict, (loss_ener_spin if spin else loss_ener)())
-    assert schema.normalize_value({})["symm_virial"] is False
-    enabled = schema.normalize_value({"symm_virial": True})
+@pytest.mark.parametrize("kind", ["ener", "ener_spin"])
+def test_loss_schema_defaults_to_full_virial(kind: str) -> None:
+    schema = loss_args()
+    assert schema.normalize_value({"type": kind})["symm_virial"] is False
+    enabled = schema.normalize_value({"type": kind, "symm_virial": True})
     schema.check_value(enabled, strict=True)
     assert enabled["symm_virial"] is True

@@ -30,6 +30,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.config.training import (
+    is_finite_number,
+)
 from deepmd.data.fields import (
     SampledFrameTransform,
 )
@@ -91,6 +94,10 @@ class _Corruption:
                 "noise_type must be 'uniform', 'normal', 'trunc_normal' or 'none', "
                 f"got {self.noise_type!r}."
             )
+        if self.noise_type != "none" and (
+            not is_finite_number(self.noise) or self.noise < 0
+        ):
+            raise ValueError(f"noise must be finite and nonnegative, got {self.noise}.")
         if not self.random_token_prob:
             return
         weights = np.ones(num_types, dtype=np.float64)
