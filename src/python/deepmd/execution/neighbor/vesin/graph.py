@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 
 import torch
 
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
+)
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_pairs,
@@ -187,6 +190,9 @@ def build_canonical_graph_vesin(
         models with explicit forces.
     """
     nf, nloc, _ = coord.shape
+    if box is not None and nloc:
+        # Vesin represents lattice shifts with bounded integer indices.
+        coord = normalize_coord(coord, box)
     center, source, edge_vec = vesin_pairs(
         coord, box, rcut, search, node_mask, return_vectors=True
     )

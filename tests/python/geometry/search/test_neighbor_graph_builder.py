@@ -20,6 +20,7 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph_ase,
     compact_nodes,
     from_dense_quartet,
+    graph_from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     mixed_slots,
@@ -191,6 +192,32 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         ng_free = build_neighbor_graph(coord, atype, None, self.rcut)
         self.assertEqual(int(ng_free.edge_mask.sum()), 0)
 
+    def test_periodic_images_at_large_translations(self) -> None:
+        box = np.repeat(np.eye(3, dtype=np.float32)[None], 2, axis=0) * 8
+        coord = np.zeros((2, 2, 3), dtype=np.float32)
+        coord[:, :, 0] = [[4800005, 7.5], [0.2, 8388609]]
+        types = np.zeros((2, 2), dtype=np.int64)
+        for build in (build_neighbor_graph, build_neighbor_graph_ase):
+            if build is build_neighbor_graph_ase:
+                pytest.importorskip("ase")
+            graph = build(coord, types, box, 6.0)
+            np.testing.assert_allclose(
+                np.sort(graph.edge_vec[graph.edge_mask, 0]),
+                [-5.5, -2.5, -0.8, 0.8, 2.5, 5.5],
+            )
+
+    def test_sparse_cell_keys_keep_frames_and_padding_separate(self) -> None:
+        coord = np.zeros((2, 256, 3))
+        coord[:, 1, 0] = 0.5
+        coord[:, 2] = 2**21 - 0.5
+        coord[:, 3] = 0.1
+        types = np.full((2, 256), -1)
+        types[:, :3] = 0
+        graph = build_bounded_graph(coord, types, None, 1.0, 4, edge_dtype=np.float64)
+        np.testing.assert_array_equal(
+            graph.edge_index, [[1, 0, 257, 256], [0, 1, 256, 257]]
+        )
+
     def test_carry_all_keeps_more_than_truncated_quartet(self) -> None:
         box = np.eye(3, dtype=np.float64)[None] * 6.0
         # Each mixed row retains at most two neighbors.
@@ -247,6 +274,8 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         self.assertFalse(masked.edge_mask.any())
         self.assertIsNone(masked.destination_row_ptr)
         self.assertIsNone(masked.source_row_ptr)
+        with pytest.raises(ValueError, match="ranked row"):
+            compact_nodes(masked, np.array([True, False, True, True, True]))
         empty, _ = compact_nodes(masked, np.zeros(5, dtype=bool))
         self.assertEqual(empty.edge_vec.shape, (0, 3))
         self.assertEqual(empty.selection.displacements.shape, (0, 3))
@@ -313,9 +342,11 @@ class TestFromDenseQuartet(unittest.TestCase):
             GraphLayout(edge_capacity=nlist.size),
             with_csr=True,
         )
-        slots = mixed_slots(ng, 4, preserve_holes=True)
-        np.testing.assert_array_equal(slots.count, [1, 1, 1, 1])
-        np.testing.assert_array_equal(slots.slot, [0, 0, 0, 0])
+        mixed = mixed_slots(ng, 4, preserve_holes=True)
+        (species,) = type_slots(ng, np.zeros(4, dtype=np.int64), [2])
+        for slots in (mixed, species):
+            np.testing.assert_array_equal(slots.count, [1, 1, 1, 1])
+            np.testing.assert_array_equal(slots.slot, [0, 0, 0, 0])
         np.testing.assert_array_equal(ng.n_node, np.array([2, 2], dtype=np.int64))
         self.assertEqual(
             edge_multiset(ng, decimals=6),
@@ -331,6 +362,8 @@ class TestFromDenseQuartet(unittest.TestCase):
         # 1 local atom (0) + 1 ghost (1) which is a periodic image of atom 0.
         extended_coord = np.array([[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]])  # (1,2,3)
         nlist = np.array([[[1, -1]]], dtype=np.int64)  # (1, nloc=1, nsel=2)
+        with pytest.raises(ValueError, match="owner mapping"):
+            graph_from_dense_quartet(extended_coord, np.array([[0, 0]]), nlist, None)
         mapping = np.array([[0, 0]], dtype=np.int64)  # ghost 1 -> owner 0
         ng = from_dense_quartet(extended_coord, nlist, mapping)
         ei = ng.edge_index[:, ng.edge_mask]

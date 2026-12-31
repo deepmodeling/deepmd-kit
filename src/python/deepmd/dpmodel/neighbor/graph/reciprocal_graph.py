@@ -189,8 +189,8 @@ class MeshGrid:
         return "spectral"
 
 
-def check_periodic_cells(box: Array) -> None:
-    """Require finite cells with relative volume greater than 1e-6.
+def check_periodic_cells(box: Array) -> np.ndarray:
+    """Return host lattices with finite entries and relative volume above 1e-6.
 
     Relative volume is the absolute determinant divided by the product of
     the three lattice vector lengths.
@@ -204,6 +204,7 @@ def check_periodic_cells(box: Array) -> None:
             f"The cell in frame {f} is nonfinite or nearly singular. Check "
             "the three lattice vectors, or omit the cell for a nonperiodic system."
         )
+    return cells
 
 
 def _cells(box: Array) -> Array:
@@ -353,6 +354,12 @@ def _k_grid(
     )
 
 
+def _wave_vectors(cells: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """Use the same contraction on the cutoff sphere for both grid layouts."""
+    reciprocal = 2.0 * math.pi * np.linalg.inv(cells)
+    return np.einsum("jm,...dm->...jd", grid.astype(np.float64), reciprocal)
+
+
 def build_k_grid(box: Array, k_max: float, coord: Array, n_node: Array) -> KGrid:
     r"""Enumerate the reciprocal lattice points of the periodic frames.
 
@@ -384,12 +391,11 @@ def build_k_grid(box: Array, k_max: float, coord: Array, n_node: Array) -> KGrid
         The reciprocal lattice points of every frame, one row each.
     """
     box = _cells(box)
-    cells = np.asarray(to_numpy_array(box), dtype=np.float64)
+    cells = check_periodic_cells(box)
     bounds = k_grid_bounds_of_cells(cells, k_max)
     rows = []
     for f, cell in enumerate(cells):
-        n_grid = enumerate_k_grid_bounds(bounds[f]).astype(np.float64)
-        k = n_grid @ (2.0 * math.pi * np.linalg.inv(cell)).T
+        k = _wave_vectors(cell, enumerate_k_grid_bounds(bounds[f]))
         rows.append(k[np.sum(k * k, axis=-1) <= k_max * k_max])
     vec, mask = _k_blocks(rows)
     return _k_grid(box, vec, mask, _frame_slots(n_node), coord)
@@ -434,7 +440,7 @@ def build_fixed_k_grid(
         The wave numbers of every frame over the shared grid, one row each.
     """
     box = _cells(box)
-    cells = np.asarray(to_numpy_array(box), dtype=np.float64)
+    cells = check_periodic_cells(box)
     bounds = validate_k_grid_bounds(bounds)
     n_grid = _enumerate_grid(bounds)
     limits = _mode_limits(cells, k_max)
@@ -447,8 +453,7 @@ def build_fixed_k_grid(
             f"{np.ceil(limits[f]).astype(np.int64).tolist()} to guarantee coverage.",
             stacklevel=2,
         )
-    rec = 2.0 * math.pi * np.linalg.inv(cells)
-    k = np.einsum("jm,fdm->fjd", n_grid.astype(np.float64), rec)
+    k = _wave_vectors(cells, n_grid)
     vec, real = _k_blocks(list(k))
     mask = real & (np.sum(vec * vec, axis=-1) <= k_max * k_max)
     return _k_grid(box, vec, mask, _frame_slots(n_node), coord)
@@ -585,7 +590,7 @@ def build_mesh_grid(box: Array, spacing: float, coord: Array) -> MeshGrid:
     """
     xp = array_api_compat.array_namespace(box)
     box = xp.astype(_cells(box), xp.float64, copy=False)
-    dims = mesh_dims_of_cells(box, spacing)
+    dims = mesh_dims_of_cells(check_periodic_cells(box), spacing)
     device = array_api_compat.device(coord)
     if array_api_compat.device(box) != device:
         box = array_api_compat.to_device(box, device)

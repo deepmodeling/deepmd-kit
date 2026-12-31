@@ -20,6 +20,7 @@ from deepmd.dpmodel.neighbor.graph import (
     edge_force_virial,
     expand_node_values,
     frame_id_from_n_node,
+    pack_molecules,
 )
 
 _RAGGED_IDS = [0] * 3 + [1] * 5 + [2] * 2
@@ -38,6 +39,20 @@ def test_frame_ids(counts: list[int], total: int | None, expected: list[int]) ->
     """Static padding belongs to the last frame."""
     actual = frame_id_from_n_node(np.array(counts), n_total=total)
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_molecular_counts_match_the_packed_atom_axis() -> None:
+    coord = np.zeros((3, 3))
+    types = np.zeros(3, dtype=np.int64)
+    counts = np.array([1, 2])
+    graph, _, _ = pack_molecules(coord, types, None, counts, min_frame_size=1)
+    np.testing.assert_array_equal(graph.token_mask[:, 1:-1].sum(1), counts)
+    for invalid in (np.array([2, 2]), np.array([3, -1, 1])):
+        with pytest.raises(ValueError, match="molecular"):
+            pack_molecules(coord, types, None, invalid, min_frame_size=1)
+    types[-1] = -1
+    with pytest.raises(ValueError, match="real atoms"):
+        pack_molecules(coord, types, None, counts, min_frame_size=1)
 
 
 def test_compact_nodes_recounts_frames_and_renumbers_edges() -> None:
@@ -159,28 +174,38 @@ def test_ragged_force_and_source_virial() -> None:
     """The empty middle frame and both padded axes contribute exactly zero."""
     # The last real edge reaches the last physical node. Invalid endpoints
     # on the guard must be masked before accumulation.
-    src = np.array([1, 0, 4, 5, 7, 99])
-    dst = np.array([0, 1, 3, 4, 6, 77])
+    src = np.array([1, 0, 4, 5, 7, 7, 99])
+    dst = np.array([0, 1, 3, 4, 6, 7, 77])
     displacement = np.array(
-        [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [2, 0, 0], [0, 2, 0], [9, 9, 9]],
+        [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [2, 0, 0], [0, 2, 0], [0, 4, 0], [9, 9, 9]],
         dtype=np.float64,
     )
     grad = np.array(
-        [[0.5, 0.2, 0], [0.3, 0, 0.1], [0, 0, 0.7], [0.1, 0, 0], [0, 0.2, 0], [7, 7, 7]]
+        [
+            [0.5, 0.2, 0],
+            [0.3, 0, 0.1],
+            [0, 0, 0.7],
+            [0.1, 0, 0],
+            [0, 0.2, 0],
+            [0, 2.0**60, 0],
+            [np.nan, 7, 7],
+        ]
     )
     force, atomic, frame = edge_force_virial(
         grad,
         displacement,
         np.stack((src, dst)),
-        np.array([True] * 5 + [False]),
+        np.array([True] * 6 + [False]),
         np.array([3, 0, 5]),
         node_capacity=10,
     )
     expected_force = np.zeros((10, 3))
     expected_atomic = np.zeros((10, 3, 3))
-    for edge in range(5):
-        expected_force[dst[edge]] += grad[edge]
-        expected_force[src[edge]] -= grad[edge]
+    for edge in range(6):
+        # A self-image strains with the cell but translates with its owner.
+        if src[edge] != dst[edge]:
+            expected_force[dst[edge]] += grad[edge]
+            expected_force[src[edge]] -= grad[edge]
         expected_atomic[src[edge]] -= np.outer(grad[edge], displacement[edge])
     np.testing.assert_allclose(force, expected_force)
     np.testing.assert_allclose(atomic, expected_atomic)

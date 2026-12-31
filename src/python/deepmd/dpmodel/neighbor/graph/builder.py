@@ -227,7 +227,7 @@ def from_dense_quartet(
     Returns
     -------
     graph
-        The :class:`NeighborGraph` over the LOCAL atoms (``n_node = nloc`` per
+        The :class:`NeighborGraph` over the local atoms (``n_node = nloc`` per
         frame): ``edge_index`` ``[src, dst]`` in local indices, ``edge_vec`` the
         neighbor-minus-center displacement, and ``edge_mask`` flagging real edges.
     """
@@ -298,7 +298,7 @@ def graph_from_dense_quartet(
     Returns
     -------
     graph
-        Shape-static :class:`NeighborGraph` over the LOCAL atoms.
+        Shape-static :class:`NeighborGraph` over the local atoms.
     atype_local
         Flat local atom types, ``(nf * nloc,)``.
     """
@@ -308,7 +308,8 @@ def graph_from_dense_quartet(
     nall = atype_ext.shape[1]
     coord_ext_3 = xp.reshape(coord_ext, (nf, nall, 3))
     if mapping is None:
-        # default identity mapping (ext == loc, e.g. no-PBC nall == nloc)
+        if nall != nloc:
+            raise ValueError("Extended atoms require an explicit owner mapping.")
         mapping_g = xp.broadcast_to(
             xp.arange(nall, dtype=xp.int64, device=dev)[None, :], (nf, nall)
         )
@@ -373,8 +374,11 @@ def build_neighbor_graph(
     if layout is None:
         layout = GraphLayout()
     nf, nloc = atype.shape
-    extended_coord, mapping, _, dst, neighbor, edge_vec = _search_images(
-        coord, atype, box, rcut, n_sources
+    extended_coord, types, mapping, centers = extend_coordinates(
+        coord, atype, box, rcut, n_sources=n_sources
+    )
+    dst, neighbor, edge_vec = _dense_pairs(
+        extended_coord, types, centers, atype, rcut, n_sources, ranked=False
     )
     graph = _graph_from_extended_pairs(
         extended_coord, mapping, nloc, dst, neighbor, layout, edge_vec=edge_vec
@@ -391,70 +395,26 @@ def build_neighbor_graph(
     )
 
 
-def _check_search_method(method: str) -> None:
-    if method not in ("auto", "dense"):
-        raise ValueError(
-            f"Unsupported graph search {method!r}. Expected auto or dense."
-        )
-
-
-def _search_images(
-    coord: Array,
-    atype: Array,
-    box: Array | None,
-    rcut: float,
-    n_sources: int | None,
-    *,
-    limit: int | None = None,
-    method: str = "dense",
-) -> tuple[Array, Array, Array, Array, Array, Array | None]:
-    """Return the image table, owners, centers and selected image pairs.
-
-    A frame with query points has more centers than physical sources. Only
-    atoms generate images, so the search space grows linearly with the
-    number of queries and no query can consume another center's quota.
-    """
-    xp = array_api_compat.array_namespace(coord)
-    nf, nloc = atype.shape
-    extended, types, mapping, centers = extend_coordinates(
-        coord, atype, box, rcut, n_sources=n_sources
-    )
-    if n_sources is None and limit is not None:
-        dst, source, distance, vectors = image_candidates(
-            extended, types, nloc, rcut, periodic=box is not None, method=method
-        )
-    else:
-        _check_search_method(method)
-        dst, source, vectors = _dense_pairs(
-            extended, types, centers, atype, rcut, n_sources
-        )
-        if limit is not None:
-            distance = xp.linalg.vector_norm(vectors, axis=-1)
-    if limit is not None:
-        ids = nearest_neighbors(dst, distance, nf * nloc, limit)
-        dst, source = xp_take_rows(dst, ids), xp_take_rows(source, ids)
-        if vectors is not None:
-            vectors = xp_take_rows(vectors, ids)
-    return extended, mapping, centers, dst, source, vectors
-
-
 def _dense_pairs(
     extended_coord: Array,
     extended_atype: Array,
     centers: Array,
     center_types: Array,
     rcut: float,
-    n_sources: int | None = None,
+    n_sources: int | None,
+    *,
+    ranked: bool,
 ) -> tuple[Array, Array, Array]:
-    """Identify physical pairs and retain the displacements used for screening."""
+    """Gather distances for ranking or displacements for a complete graph."""
     xp = array_api_compat.array_namespace(extended_coord)
     nf, nloc = center_types.shape
     nall = extended_atype.shape[1]
-    diff, _, keep = dense_pair_geometry(
+    diff, distance, keep = dense_pair_geometry(
         extended_coord, extended_atype, centers, center_types, rcut, n_sources
     )
     dst, neighbor = xp.nonzero(xp.reshape(keep, (nf * nloc, nall)))
-    return dst, neighbor, xp_take_rows(xp.reshape(diff, (-1, 3)), dst * nall + neighbor)
+    payload = xp.reshape(distance, (-1,)) if ranked else xp.reshape(diff, (-1, 3))
+    return dst, neighbor, xp_take_rows(payload, dst * nall + neighbor)
 
 
 def edge_displacements(
@@ -482,32 +442,35 @@ def edge_displacements(
 def image_candidates(
     extended: Array,
     types: Array,
-    nloc: int,
+    centers: Array,
+    center_types: Array,
     rcut: float,
     *,
     periodic: bool,
     method: str = "auto",
-) -> tuple[Array, Array, Array, Array | None]:
-    """Return centers, image IDs, distances and any computed displacements.
+    n_sources: int | None = None,
+) -> tuple[Array, Array, Array]:
+    """Return centers, image IDs and distances in extended image order.
 
-    Each center's candidates follow extended image order. A stable distance
-    ranking can therefore resolve ties without sorting the endpoints again.
+    A stable distance ranking resolves ties without sorting the endpoints
+    again. Trailing query points act only as centers in dense search.
     """
-    xp = array_api_compat.array_namespace(extended)
-    vectors = None
-    _check_search_method(method)
-    if method == "auto" and search.supports_cell_list(
-        extended, nloc, periodic=periodic
-    ):
-        dst, source, distance = search.cell_candidates(extended, types, nloc, rcut)
-        dst, source, distance = search.order_by_image(dst, source, distance)
-    else:
-        _check_search_method(method)
-        dst, source, vectors = _dense_pairs(
-            extended, types, extended[:, :nloc, :], types[:, :nloc], rcut
+    if method not in ("auto", "dense"):
+        raise ValueError(
+            f"Unsupported graph search {method!r}. Expected auto or dense."
         )
-        distance = xp.linalg.vector_norm(vectors, axis=-1)
-    return dst, source, distance, vectors
+    nloc = center_types.shape[1]
+    if (
+        n_sources is None
+        and method == "auto"
+        and search.supports_cell_list(extended, nloc, periodic=periodic)
+    ):
+        return search.order_by_image(
+            *search.cell_candidates(extended, types, nloc, rcut)
+        )
+    return _dense_pairs(
+        extended, types, centers, center_types, rcut, n_sources, ranked=True
+    )
 
 
 def build_bounded_graph(
@@ -563,12 +526,25 @@ def build_bounded_graph(
     """
     xp = array_api_compat.array_namespace(coord)
     nf, nloc = atype.shape
-    extended, mapping, centers, dst, source, vectors = _search_images(
-        coord, atype, box, rcut, n_sources, limit=limit, method=method
+    extended, types, mapping, centers = extend_coordinates(
+        coord, atype, box, rcut, n_sources=n_sources
     )
-    physical = sources = None
+    dst, source, distance = image_candidates(
+        extended,
+        types,
+        centers,
+        atype,
+        rcut,
+        periodic=box is not None,
+        method=method,
+        n_sources=n_sources,
+    )
+    ids = nearest_neighbors(dst, distance, nf * nloc, limit)
+    dst, source = xp_take_rows(dst, ids), xp_take_rows(source, ids)
+    vectors = physical = sources = None
     if (
-        edge_dtype is None
+        n_sources is not None
+        or edge_dtype is None
         or edge_dtype != coord.dtype
         or (coord_dtype is not None and coord.dtype != coord_dtype)
     ):

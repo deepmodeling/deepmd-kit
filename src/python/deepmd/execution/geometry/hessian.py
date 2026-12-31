@@ -124,7 +124,6 @@ def graph_hessian_products(
             n_node,
             node_capacity=count,
             compute_virial=False,
-            ignore_self_force=graph.selection is not None,
         )
         if active:
             values, _, _ = topology_force_virial(

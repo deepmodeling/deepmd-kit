@@ -204,16 +204,20 @@ class EnvMat(NativeOP):
         if coord_ext.ndim == 2:
             coord_ext = xp.reshape(coord_ext, (nf, coord_ext.shape[1] // 3, 3))
         occupied = nlist >= 0
-        lookup = xp.where(occupied, nlist, 0)
+        lookup = xp.where(occupied, nlist, xp.zeros_like(nlist))
         index = xp.broadcast_to(
             xp.reshape(lookup, (nf, nloc * nnei, 1)), (nf, nloc * nnei, 3)
         )
         images = xp_take_along_axis(coord_ext, index, 1)
         centers = xp_take_first_n(coord_ext, 1, nloc)
-        diff = xp.reshape(images, (nf, nloc, nnei, 3)) - centers[:, :, None, :]
-        # A padded lookup can coincide with its center. Protect the length
-        # before division and mask the geometry before normalization.
+        # Vacant slots may refer to a distant image or a nonfinite
+        # placeholder. Mask both endpoints before subtracting them.
         mask = occupied[..., None]
+        images = xp.reshape(images, (nf, nloc, nnei, 3))
+        centers = centers[:, :, None, :]
+        diff = xp.where(mask, images, xp.zeros_like(images)) - xp.where(
+            mask, centers, xp.zeros_like(centers)
+        )
         vec, length = edge_geometry(diff)
         length = length + xp.astype(~mask, length.dtype)
         em, sw = raw_edge_env_mat(
@@ -228,7 +232,7 @@ class EnvMat(NativeOP):
         em = xp.astype(em, diff.dtype, copy=False)
         sw = xp.astype(sw, diff.dtype, copy=False)
         mask = xp.astype(mask, diff.dtype)
-        em, diff, sw = em * mask, diff * mask, sw * mask
+        em, sw = em * mask, sw * mask
 
         atype = xp_take_first_n(atype_ext, 1, nloc)
         center_is_real = atype >= 0

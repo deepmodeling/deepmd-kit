@@ -285,10 +285,11 @@ def validate_canonical_graph_shapes(
     if graph.source.ndim != (2 if byte_storage else 1) or graph.source_order.ndim != 1:
         raise ValueError("canonical graph source arrays have invalid rank")
     # Export keeps the width symbolic so a single program serves both layouts.
-    if byte_storage and isinstance(graph.source.shape[-1], int):
-        _check_index_width(graph.source.shape[-1])
-    if index_dtype == torch.uint32 and node_count > INT32_MAX + 1:
-        raise ValueError("canonical graph nodes require int64 indices")
+    width = graph.source.shape[-1] if byte_storage else graph.source.element_size()
+    if isinstance(width, int):
+        _check_index_width(width)
+        if width == 4 and node_count > INT32_MAX + 1:
+            raise ValueError("canonical graph nodes require int64 indices")
     if graph.edge_vec.shape != (graph.source.shape[0], 3):
         raise ValueError("canonical edge_vec must have shape (S, 3) matching source")
     if graph.source.shape[0] < 2:
@@ -363,7 +364,7 @@ def canonical_graph_from_neighbor_graph(
     physical_edge_count = int(graph.destination_row_ptr[-1].item())
     if int(graph.source_row_ptr[-1].item()) != physical_edge_count:
         raise ValueError("destination/source CSR physical edge counts differ")
-    if physical_edge_count > graph.edge_index.shape[1]:
+    if not 0 <= physical_edge_count <= graph.edge_index.shape[1]:
         raise ValueError("CSR physical edge count exceeds edge storage")
     if not bool(torch.all(graph.edge_mask[:physical_edge_count]).item()):
         raise ValueError("canonical deployment requires all physical edges active")

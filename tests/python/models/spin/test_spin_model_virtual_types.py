@@ -239,6 +239,19 @@ def test_virtual_sites_follow_the_owner_displacement() -> None:
     coord = np.arange(12, dtype=np.float64).reshape(4, 3)
     types = np.array([0, 1, 1, 0])
     spin = np.random.default_rng(12).normal(size=coord.shape)
+    with pytest.raises(ValueError, match="physical candidates"):
+        build_site_graph(
+            coord,
+            types,
+            spin,
+            2,
+            np.array([1, 3]),
+            rcut=4.0,
+            limit=10,
+            pair_excl=None,
+            coord_dtype=coord.dtype,
+            edge_dtype=coord.dtype,
+        )
     graph, sites = build_spin_graph(
         model,
         coord,

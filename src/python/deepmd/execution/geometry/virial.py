@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Site-centered atomic virials for Cartesian and relative coordinates."""
+"""Site-centered atomic virials for Cartesian and relative coordinates.
+
+The atomic decomposition treats the energy moments as constants during
+training. Its parameter gradients can depend on the coordinate origin.
+Train on the frame virial, where the redistribution cancels.
+"""
 
 from collections.abc import (
     Callable,

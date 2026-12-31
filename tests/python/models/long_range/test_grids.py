@@ -276,6 +276,14 @@ def test_fixed_k_grid_matches_ragged_enumeration() -> None:
     assert fixed.mask[0].sum() < fixed.mask[1].sum()
     np.testing.assert_allclose(fixed.volume, np.abs(np.linalg.det(box)), rtol=1e-12)
 
+    # On a skew lattice a wave vector can lie within one ulp of the sphere.
+    cell = np.array([[[5.0, 1, 1], [1, 6, 1], [1, 2, 7]]])
+    radius = 3.5134580116950636
+    args = (radius, np.zeros((1, 3)), np.array([1]))
+    sphere = build_k_grid(cell, *args)
+    static = build_fixed_k_grid(cell, k_grid_bounds_of_cells(cell, radius)[0], *args)
+    np.testing.assert_array_equal(sphere.vec[sphere.mask], static.vec[static.mask])
+
     # The first excluded plane is outside the cutoff, even though a ceiling
     # on the continuous bound gives four.
     with warnings.catch_warnings():

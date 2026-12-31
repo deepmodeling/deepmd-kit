@@ -34,7 +34,6 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.spin import (
     build_site_graph,
     project_site_geometry,
-    wrap_site_centers,
 )
 from deepmd.execution.geometry.virial import (
     CoordinateVirial,
@@ -195,6 +194,7 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
             spin,
             box,
             virtual_scale=self.virtual_scale_mask,
+            wrap_centers=self.atomic_model.uses_multihop_geometry(),
             rcut=self.atomic_model.get_rcut(),
             limit=self.atomic_model.get_nsel(),
             pair_excl=self.atomic_model.pair_excl,
@@ -205,8 +205,6 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
             method=method,
             with_csr=with_csr,
         )
-        if box is not None and self.atomic_model.uses_multihop_geometry():
-            wrap_site_centers(batch.graph, box)
         if n_node is None:
             return batch
         graph, keep = compact_nodes(batch.graph, batch.atype >= 0)

@@ -150,22 +150,21 @@ def test_full_neighbors_match_dense_search() -> None:
 
 
 def test_full_neighbor_cutoff() -> None:
-    """Flat frames include the cutoff and exclude the next larger distance."""
+    """ASE includes the preceding distance and excludes the cutoff."""
     types = np.array([[0, 1, 1], [0, 1, 1]])
     box = np.tile(16 * np.eye(3, dtype=np.float32), (2, 1, 1))
     # Atom 2 is either at +6 or at -6 through a periodic image of x=10.
     for dtype, cell, x, sign in ((np.float64, None, 6, 1), (np.float32, box, 10, -1)):
         coords = np.zeros((2, 9), dtype=dtype)
         coords[:, 3] = 1
-        coords[0, 6] = x
-        coords[1, 6] = np.nextafter(dtype(x), dtype(x + sign))
+        coords[0, 6] = np.nextafter(dtype(x), dtype(x - sign))
+        coords[1, 6] = x
         graph = build_neighbor_graph_ase(coords, types, cell, rcut=6.0)
         src, dst = graph.edge_index
         endpoints = graph.edge_mask & (np.abs(src - dst) == 2)
         np.testing.assert_array_equal(graph.edge_index[:, endpoints], [[2, 0], [0, 2]])
-        np.testing.assert_array_equal(
-            graph.edge_vec[endpoints, 0], [6 * sign, -6 * sign]
-        )
+        vector = coords[0, 6] if cell is None else coords[0, 6] - cell[0, 0, 0]
+        np.testing.assert_array_equal(graph.edge_vec[endpoints, 0], [vector, -vector])
 
 
 def test_ase_reuses_complete_neighborhoods() -> None:

@@ -189,9 +189,8 @@ def edge_energy_deriv(
             g_e = g_e.to(edge_vec.dtype)
         virial_precision = env.GLOBAL_PT_ENER_FLOAT_PRECISION
     correction = project(g_e) if do_atomic_virial and project is not None else None
-    # Ranked graphs cancel same-owner images in the force scatter while
-    # retaining their strain contributions. Higher derivatives require the
-    # differentiable array operations.
+    # Higher derivatives require the differentiable array operations.
+    # A ranked graph may use separate vectors for strain and site geometry.
     assembled = None
     if compute_virial and not create_graph and selection is None:
         assembled = try_csr_force_virial(
@@ -211,7 +210,6 @@ def edge_energy_deriv(
             node_capacity=node_capacity,
             compute_virial=compute_virial,
             virial_precision=virial_precision,
-            ignore_self_force=selection is not None,
         )
     force, atom_virial, virial = assembled
     if correction is not None:

@@ -94,6 +94,7 @@ def input_metadata(
             meta["spin_scheme"] = "native"
         elif isinstance(model, SpinModelBase):
             meta["spin_scheme"] = "deepspin"
+            meta["virtual_site_wrap"] = model.atomic_model.uses_multihop_geometry()
             meta["virtual_scale"] = model.spin.get_virtual_scale_mask().tolist()
         else:
             raise TypeError(f"Unknown spin scheme for {type(model).__name__}.")

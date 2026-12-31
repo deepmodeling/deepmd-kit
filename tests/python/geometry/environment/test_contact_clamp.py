@@ -25,10 +25,6 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import (
-        Path,
-    )
-
     from deepmd.execution.neighbor.contact_clamp import ContactClamp as TorchClamp
 
 TYPE_MAP = ["O", "H", "Si"]
@@ -285,10 +281,15 @@ def test_merged_records_equal_one_record_of_all_batches() -> None:
     ranks = [ContactClamp(TYPE_MAP, support=3) for _ in batches]
     for index, (distance, center, neighbor) in enumerate(batches):
         frame = index * 100 + rng.integers(0, 10, 40)
+        # Each rank contributes a distinct distance in the same bin.
+        distance[0] = 0.25 + index * CONTACT_RESOLUTION / 4
+        center[0], neighbor[0] = 0, 1
         _observe(whole, distance, center, neighbor, frame)
         _observe(ranks[index], distance, center, neighbor, frame)
-    merged = whole.merged(np.stack([np.asarray(rank.contacts) for rank in ranks]))
-    np.testing.assert_array_equal(merged, np.asarray(whole.contacts))
+    records = np.stack([np.asarray(rank.contacts) for rank in ranks])
+    for order in (records, records[::-1]):
+        merged = ContactClamp(TYPE_MAP, support=3).merged(order)
+        np.testing.assert_array_equal(merged, whole.contacts)
 
 
 def test_replaying_a_contact_leaves_the_record_unchanged() -> None:
@@ -339,38 +340,6 @@ def test_serialize_roundtrip_keeps_the_record_and_the_edges() -> None:
 def test_support_must_be_positive(support: int) -> None:
     with pytest.raises(ValueError, match="support"):
         ContactClamp(TYPE_MAP, support=support)
-
-
-def _check_synchronized_contacts(rank: int, store: str) -> None:
-    import torch
-    import torch.distributed as dist
-
-    from deepmd.execution.neighbor.contact_clamp import ContactClamp as TorchClamp
-    from deepmd.train.update.distributed import (
-        synchronize_contact_edges,
-    )
-
-    values = torch.tensor(
-        ([0.5, 0.7], [0.6, 0.8])[rank], dtype=torch.float64, device="cpu"
-    )
-    atom_type = torch.zeros_like(values, dtype=torch.int64)
-    dist.init_process_group(
-        "gloo", init_method=f"file://{store}", rank=rank, world_size=2
-    )
-    try:
-        clamp = TorchClamp(TYPE_MAP, inner=0.75, support=2).to("cpu")
-        clamp.observe(
-            values,
-            atom_type,
-            atom_type + 1,
-            values > 0,
-            torch.arange(2, device="cpu"),
-        )
-        synchronize_contact_edges([clamp])
-        torch.testing.assert_close(clamp.contacts[0, 1], values.new_tensor([0.5, 0.6]))
-        assert clamp.edges[0, 1].item() == pytest.approx(0.6)
-    finally:
-        dist.destroy_process_group()
 
 
 def _require_cuda_record(name: str) -> None:
@@ -560,6 +529,11 @@ class TestTorchClamp:
         clamp.load_state_dict({}, strict=True)
         np.testing.assert_array_equal(clamp.edges.numpy(), start.numpy())
         assert np.isinf(clamp.contacts.numpy()).all()
+        for field in ("edges", "contacts"):
+            partial = clamp.state_dict()
+            del partial[field]
+            with pytest.raises(ValueError, match=f"missing .*{field}"):
+                clamp.load_state_dict(partial)
 
     @pytest.mark.parametrize(("written", "read"), [(3, 1), (1, 3), (2, 5)])
     def test_state_of_another_support_keeps_its_smallest_contacts(
@@ -608,18 +582,6 @@ class TestTorchClamp:
         synchronize_contact_edges([clamp])
         torch.testing.assert_close(clamp.contacts, contacts, rtol=0, atol=0)
         torch.testing.assert_close(clamp.edges, edges, rtol=0, atol=0)
-
-    def test_ranks_adopt_the_same_contact_record(self, tmp_path: Path) -> None:
-        import torch.distributed as dist
-        import torch.multiprocessing as mp
-
-        if not dist.is_available() or not dist.is_gloo_available():
-            pytest.skip("Gloo process groups are unavailable")
-        mp.spawn(
-            _check_synchronized_contacts,
-            args=(str(tmp_path / "store"),),
-            nprocs=2,
-        )
 
     def test_a_coincident_contact_keeps_the_read_gradient_finite(self) -> None:
         import torch

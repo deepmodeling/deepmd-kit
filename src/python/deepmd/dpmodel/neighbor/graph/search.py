@@ -99,6 +99,12 @@ def _neighbor_cell_pairs(
     # the distance test at the cutoff. Only candidate cells grow.
     eps = xp.finfo(coord.dtype).eps
     radius = rcut * (1.0 + 4 * eps)
+    # Signed 64-bit keys encode the frame and three cell indices, followed
+    # by a distinct sentinel key. Reserve a cell on each axis for the upper
+    # boundary in case the radius rounds away at a large coordinate span.
+    frame_bits = nframes.bit_length() if isinstance(nframes, int) else 31
+    axis_bits = (63 - frame_bits) // 3
+    spacing = max(4 * eps, 1.0 / ((1 << axis_bits) - 1))
     # Narrow candidate indices only if the full flattened axis fits.
     is_numpy = array_api_compat.is_numpy_array(coord)
     is_torch = array_api_compat.is_torch_array(coord)
@@ -178,7 +184,7 @@ def _neighbor_cell_pairs(
         coord_for_binning = xp.where(
             selected_atype[:, None] >= 0, selected_coord, selected_origin
         )
-        width = radius + (4 * eps) * xp.max(upper - origin, axis=(0, 1))
+        width = radius + spacing * xp.max(upper - origin, axis=(0, 1))
         cell = xp.astype(
             xp.floor((coord_for_binning - selected_origin) / width), xp.int64
         )
@@ -201,7 +207,7 @@ def _neighbor_cell_pairs(
         has_real = xp.any(real_mask, axis=1, keepdims=True)
         origin = xp.where(has_real[..., None], origin, xp.zeros_like(origin))
         relative = xp.where(real_mask[..., None], coord, origin) - origin
-        width = radius + (4 * eps) * xp.max(relative, axis=(0, 1))
+        width = radius + spacing * xp.max(relative, axis=(0, 1))
         cell = xp.astype(xp.floor(relative / width), xp.int64)
         center_cell = cell[:, :nloc, :]
         valid = real_mask

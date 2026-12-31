@@ -42,7 +42,6 @@ from .reciprocal_graph import (
     build_fixed_k_grid,
     build_k_grid,
     build_mesh_grid,
-    check_periodic_cells,
     empty_k_grid,
     empty_mesh_grid,
 )
@@ -95,7 +94,6 @@ def _build_reciprocal(
         raise ValueError(
             f"the {name!r} topology requires its `{required}` build parameter"
         )
-    check_periodic_cells(box)
     if name == PME_MESH:
         return build_mesh_grid(box, params["spacing"], coord)
     if "bounds" in params:

@@ -60,14 +60,20 @@ def cell_indices(coord: Array, inverse: Array) -> Array:
     rounded. Subtracting the whole translation preserves pair distances.
     """
     xp = array_api_compat.array_namespace(coord, inverse)
+    # A masked atom may have a nonfinite placeholder coordinate. Its
+    # discrete offset must be finite for zero cell gradients to stay zero.
+    # The Cartesian input retains any nonfinite value on a real atom.
+    coord = xp.where(xp.isfinite(coord), coord, xp.zeros_like(coord))
     fractional = coord @ inverse
     nearest = xp.round(fractional)
-    # A column norm also covers roundoff in a nominally zero inverse
-    # component. The bound scales with the position, not the cutoff.
+    # Near a face, allow roundoff from the fractional dot product.
+    # Cap the tolerance at half the significant bits in a unit interval
+    # so distant translations cannot snap interior points to a face.
+    eps = xp.finfo(fractional.dtype).eps
     scale = xp.sum(xp.abs(coord), axis=-1, keepdims=True) * xp.max(
         xp.abs(inverse), axis=-2, keepdims=True
     )
-    error = 8 * xp.finfo(fractional.dtype).eps * scale
+    error = xp.clip(8 * eps * scale, max=eps**0.5)
     return xp.where(
         xp.abs(fractional - nearest) <= error, nearest, xp.floor(fractional)
     )
@@ -98,9 +104,17 @@ def normalize_coord(
     Array
         Wrapped positions with the shape of the input coordinates.
     """
+    xp = array_api_compat.array_namespace(coord, cell)
+    # The integer translation can be many orders of magnitude larger
+    # than the residual position retained in the input precision.
+    value = xp.astype(coord, xp.float64, copy=False)
+    if cell.dtype != xp.float64:
+        cell = xp.astype(cell, xp.float64)
+        inverse = None
     if inverse is None:
         inverse = inverse_cell(cell)
-    return coord - cell_indices(coord, inverse) @ cell
+    wrapped = value - cell_indices(value, inverse) @ cell
+    return xp.astype(wrapped, coord.dtype, copy=False)
 
 
 def to_face_distance(
@@ -120,7 +134,7 @@ def to_face_distance(
         above the face spanned by the other two lattice vectors.
     """
     xp = array_api_compat.array_namespace(cell)
-    volume = xp.abs(xp.linalg.det(cell))
+    volume = cell_volume(cell)
     heights = []
     for i, j in ((1, 2), (2, 0), (0, 1)):
         normal = xp.linalg.cross(cell[..., i, :], cell[..., j, :], axis=-1)

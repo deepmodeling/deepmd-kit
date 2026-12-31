@@ -122,7 +122,7 @@ def test_image_edges_and_derivatives(
         # A virtual copy coinciding with a real atom cannot enter either endpoint.
         coord = torch.cat((coord, coord[:, :1]), dim=1)
         atype = torch.cat((atype, atype.new_tensor([[-1]])), dim=1)
-        box = box.reshape(1, 3, 3).to(device)
+        box = box.reshape(1, 3, 3).to(device).requires_grad_()
     coord.requires_grad_()
     pairs = PairExcludeMask(2, [(0, 1)]) if exclude else None
     dense = build_neighbor_graph(coord, atype, box, 2.0)
@@ -153,11 +153,28 @@ def test_image_edges_and_derivatives(
             assert actual.destination_sorted == (layout == "compact")
         if layout == "compact":
             assert actual.edge_mask.all()
-    if periodic and not exclude:
-        gradient = torch.autograd.grad(actual.edge_vec.square().sum(), coord)[0]
-        reference = torch.autograd.grad(dense.edge_vec.square().sum(), coord)[0]
-        assert reference.any()
+    if periodic:
+        gradient = torch.autograd.grad(
+            actual.edge_vec[actual.edge_mask].square().sum(), (coord, box)
+        )
+        reference = torch.autograd.grad(
+            expected.edge_vec[expected.edge_mask].square().sum(), (coord, box)
+        )
+        assert all(component.any() for component in reference)
         torch.testing.assert_close(gradient, reference)
+
+
+@searches
+def test_translated_periodic_pair(
+    build: Callable[..., NeighborGraph], device: str
+) -> None:
+    coord = torch.tensor(
+        [[[0.25, 0, 0], [8388609, 0, 0]]], device=device, dtype=torch.float32
+    )
+    box = 8 * torch.eye(3, device=device, dtype=coord.dtype)[None]
+    types = torch.zeros((1, 2), dtype=torch.int64, device=device)
+    graph = build(coord, types, box, 1.1)
+    assert edge_multiset(graph) == [(0, 1, (-0.75, 0, 0)), (1, 0, (0.75, 0, 0))]
 
 
 @searches

@@ -21,8 +21,10 @@ from deepmd.dpmodel.descriptor.repformers import (
     LocalAtten,
     RepformerLayer,
     _cal_hg_graph,
-    _SmoothAttention,
     symmetrization_op_graph,
+)
+from deepmd.dpmodel.descriptor.smooth_attention import (
+    SmoothAttention,
 )
 from deepmd.dpmodel.neighbor.graph import (
     center_edge_pairs,
@@ -180,7 +182,7 @@ def test_attention_matrix_and_readouts(
     switch, centers = sw.ravel(), dst
     rows = None
     if smooth:
-        rows = _SmoothAttention.full(switch, centers, n_total, NNEI).for_pairs(
+        rows = SmoothAttention.full(switch, centers, n_total, NNEI).for_pairs(
             centers, inputs[2], inputs[3]
         )
     attention = mapping.call_graph(*inputs, n_edges, rows)
@@ -214,7 +216,7 @@ def test_local_atten_parity(smooth):
         src,
         mask.reshape(-1),
         dst,
-        _SmoothAttention.full(sw.ravel(), dst, n_total, NNEI) if smooth else None,
+        SmoothAttention.full(sw.ravel(), dst, n_total, NNEI) if smooth else None,
     )
     np.testing.assert_allclose(
         np.asarray(got), ref.reshape(n_total, 8), rtol=1e-12, atol=1e-12
@@ -246,7 +248,7 @@ def test_local_atten_below_phantom_dense_parity() -> None:
         dst,
         mask.reshape(-1),
         dst,
-        _SmoothAttention.full(sw.ravel(), dst, nf * nloc, nnei),
+        SmoothAttention.full(sw.ravel(), dst, nf * nloc, nnei),
     )
     np.testing.assert_allclose(np.asarray(got), ref.reshape(1, 1), rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(np.asarray(got), [[1.0]], rtol=1e-12)
@@ -263,7 +265,7 @@ def test_local_atten_cutoff_crossing_below_phantom_continuous() -> None:
         g1 = np.ones((n_total, 1))
         mask = np.ones(nnei, dtype=bool)
         dst = np.zeros(nnei, dtype=np.int64)
-        rows = _SmoothAttention.full(sw_edges, dst, n_total, sel)
+        rows = SmoothAttention.full(sw_edges, dst, n_total, sel)
         out = la.call_graph(g1, dst, mask, dst, rows)
         return float(np.asarray(out)[0, 0])
 
@@ -310,7 +312,7 @@ def test_atten2map_below_phantom_dense_parity():
         k_e,
         pm,
         nf * nloc * nnei,
-        _SmoothAttention.full(sw.ravel(), dst, n_total, nnei).for_pairs(dst, q_e, k_e),
+        SmoothAttention.full(sw.ravel(), dst, n_total, nnei).for_pairs(dst, q_e, k_e),
     )
     ref_pairs = ref[0, 0, np.asarray(q_e) % nnei, np.asarray(k_e) % nnei, :]
     np.testing.assert_allclose(np.asarray(got), ref_pairs, rtol=1e-12, atol=0.0)
@@ -375,7 +377,7 @@ def test_repformer_layer_call_graph_parity(case_name: str) -> None:
     if layer.update_pairs and (layer.update_g2_has_attn or layer.update_h2):
         pairs = _pairs(mask, dst, n_total)
     inputs = (g1, g2_flat, h2_flat, src, dst, mask_flat, sw_flat)
-    node = _SmoothAttention.full(inputs[6], inputs[4], n_total, NNEI)
+    node = SmoothAttention.full(inputs[6], inputs[4], n_total, NNEI)
     edge = node.for_pairs(inputs[4], pairs[0], pairs[1]) if pairs is not None else None
     got_g1, got_g2, got_h2 = layer.call_graph(
         *inputs, n_total, NNEI, pairs, node_attention=node, edge_attention=edge
@@ -405,9 +407,7 @@ def test_local_atten_gradient_continuous_below_phantom() -> None:
             np.array([1, 2]),
             np.ones(2, dtype=bool),
             np.zeros(2, dtype=np.int64),
-            _SmoothAttention.full(
-                np.ones(2), np.zeros(2, dtype=np.int64), n_total, sel
-            ),
+            SmoothAttention.full(np.ones(2), np.zeros(2, dtype=np.int64), n_total, sel),
         )
         return float(np.asarray(o)[0, 0])
 
@@ -447,7 +447,7 @@ def test_atten2map_gradient_continuous_below_phantom():
         # pair logits: {-x*x, -5x, -5x, -25}; -5x crosses -20 at x = 4 with
         # the self pair at -16 in-design and the (1,1) pair statically below
         g2 = np.array([[x], [5.0]])
-        rows = _SmoothAttention.full(np.ones(nnei), dst, n_total, 1).for_pairs(
+        rows = SmoothAttention.full(np.ones(nnei), dst, n_total, 1).for_pairs(
             dst, q_e, k_e
         )
         att = a2m.call_graph(g2, h2, q_e, k_e, pm, n_total * nnei, rows)
@@ -481,7 +481,7 @@ def test_local_atten_float32_high_logit_backward_finite() -> None:
     dst = torch.zeros_like(src)
     mask = torch.ones(2, dtype=torch.bool)
     sw = torch.ones(2)
-    graph = la.call_graph(nodes, src, mask, dst, _SmoothAttention.full(sw, dst, 3, 2))
+    graph = la.call_graph(nodes, src, mask, dst, SmoothAttention.full(sw, dst, 3, 2))
     dense = la.call(
         nodes[:1].reshape(1, 1, 1),
         nodes[1:].reshape(1, 1, 2, 1),
@@ -508,7 +508,7 @@ def test_local_atten_float32_log_spaced_sw_matches_float64() -> None:
             np.ones(nnei, dtype=np.int64),
             np.ones(nnei, dtype=bool),
             np.zeros(nnei, dtype=np.int64),
-            _SmoothAttention.full(
+            SmoothAttention.full(
                 sw32.astype(dt), np.zeros(nnei, dtype=np.int64), n_total, sel
             ),
         )

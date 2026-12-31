@@ -76,6 +76,17 @@ class TestEdgeEnvMat(unittest.TestCase):
             unmasked[graph.edge_mask], results[0], rtol=1e-12, atol=1e-12
         )
 
+    def test_vacant_slots_ignore_unsafe_coordinates(self) -> None:
+        coord = np.array(
+            [[[65504, 0, 0], [-65504, 0, 0], [np.nan, 0, 0]]], dtype=np.float16
+        )
+        with np.errstate(over="raise", invalid="raise"):
+            env, diff, sw = EnvMat(4.0, 2.0)(
+                coord, np.array([[0, 0, -1]]), np.full((1, 3, 1), -1)
+            )
+        for result in (env, diff, sw):
+            np.testing.assert_array_equal(result, 0)
+
     def test_slot_statistics_with_holes(self) -> None:
         """Occupied rows and grouped vacancies reproduce dense normalization."""
         self.nlist[:, :, 1] = -1

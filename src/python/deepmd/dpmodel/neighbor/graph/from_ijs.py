@@ -46,7 +46,9 @@ def neighbor_graph_from_ijs(
 ) -> NeighborGraph:
     """Convert a sparse ``(i, j, S)`` edge list into a :class:`NeighborGraph`.
 
-    Recompute displacements from coordinates and cells to preserve derivatives.
+    Search providers must supply aligned columns with valid frame indices
+    and frame-local endpoints. Recompute displacements from coordinates and
+    cells to preserve derivatives.
 
     Parameters
     ----------

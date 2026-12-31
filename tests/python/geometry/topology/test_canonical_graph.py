@@ -80,18 +80,13 @@ def test_global_counts_survive_graph_conversion_without_changing_ownership() -> 
     graph = canonical_graph_from_pairs(empty, empty, torch.empty(0, 3), counts, 14)
     graph = replace(graph, n_local=owned, n_global=global_atoms)
     view = neighbor_graph_from_canonical(graph, 14)
-    torch.testing.assert_close(view.global_count, torch.tensor([8, 2, 3, 5]))
+    torch.testing.assert_close(view.n_global, global_atoms)
     torch.testing.assert_close(view.n_local, owned)
-    local = replace(view, n_global=None)
-    torch.testing.assert_close(local.global_count, torch.tensor([2, 2, 3, 5]))
-    torch.testing.assert_close(replace(local, n_local=None).global_count, counts)
     compact = canonical_graph_from_neighbor_graph(view)
     torch.testing.assert_close(compact.n_global, global_atoms)
     torch.testing.assert_close(compact.n_local, owned)
     extended = append_isolated_frames(view, 14, 2)
-    torch.testing.assert_close(
-        extended.global_count, torch.tensor([8, 2, 3, 5, 0, 1, 1])
-    )
+    torch.testing.assert_close(extended.n_global, torch.tensor([8, 0, -1, 0, 0, 1, 1]))
 
     with pytest.raises(ValueError, match="n_global"):
         validate_canonical_graph_shapes(replace(graph, n_global=global_atoms[:1]), 14)
@@ -148,15 +143,15 @@ def test_periodic_self_images_need_no_host_vector_matching(device: str) -> None:
 def test_only_ambiguous_image_groups_reach_host_matching(device: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
-    # The first four edges pair periodic images with roundoff in x.
+    # The first edge matches either reverse edge, the second only the first.
     center = torch.tensor([0, 0, 1, 1, 2, 3, 4, 4], device=device)
     source = torch.tensor([1, 1, 0, 0, 3, 2, 4, 4], device=device)
     vector = torch.tensor(
         [
-            [1e-7, 1.0, 0.0],
-            [0.0, 2.0, 0.0],
-            [0.0, -1.0, 0.0],
-            [-1e-7, -2.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1e-7, 2e-6, 1.0],
+            [0.0, -1e-6, -1.0],
+            [-1e-7, 1e-6, -1.0],
             [0.5, 0.0, 0.0],
             [-0.5, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -222,6 +217,13 @@ def test_pairs_choose_width_from_node_extent(
     assert graph.source.dtype == expected_dtype
     assert graph.source_order.dtype == torch.int64
     validate_canonical_graph_shapes(graph, node_count)
+    carrier = torch.empty((2, 4), device="meta", dtype=torch.uint8)
+    narrow = replace(graph, source=carrier)
+    if expected_dtype == torch.int64:
+        with pytest.raises(ValueError, match="nodes require int64"):
+            validate_canonical_graph_shapes(narrow, node_count)
+    else:
+        validate_canonical_graph_shapes(narrow, node_count)
 
 
 @pytest.mark.parametrize("dtype", [torch.uint32, torch.int32, torch.int64])

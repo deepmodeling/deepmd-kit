@@ -282,6 +282,13 @@ def _row_ptr(dst: Array, n_nodes: int) -> Array:
     return xp.searchsorted(dst, nodes)
 
 
+def _center_rows(graph: NeighborGraph, dst: Array, n_nodes: int) -> Array:
+    """Locate complete ranked rows or the ordered physical prefix of a CSR."""
+    if graph.destination_sorted and graph.destination_row_ptr is not None:
+        return graph.destination_row_ptr
+    return _row_ptr(dst, n_nodes)
+
+
 def _masked_positions(mask: Array, rows: Array) -> tuple[Array, Array]:
     """Count surviving edges before each edge and each row boundary."""
     xp = array_api_compat.array_namespace(mask)
@@ -305,11 +312,7 @@ def mixed_slots(
     dst, valid, keep, order = _center_order(graph, keep)
     occupied = valid if keep is None else valid & xp.astype(keep, xp.bool, copy=False)
     edges = xp.nonzero(occupied)[0]
-    # An identity CSR covers the active prefix even when padding points
-    # back to row zero. Without a CSR, ranked rows include their holes.
-    rows = graph.destination_row_ptr if graph.destination_sorted else None
-    if rows is None:
-        rows = _row_ptr(dst, n_nodes)
+    rows = _center_rows(graph, dst, n_nodes)
     # Each boundary maps to the number of occupied edges preceding it.
     occupied_rows = xp.searchsorted(edges, rows)
     if preserve_holes or (
@@ -422,7 +425,7 @@ def ranked_graph_view(
     xp = array_api_compat.array_namespace(graph.edge_vec)
     dst, valid, _, order = _center_order(graph, None)
     if prefix:
-        rows = _row_ptr(dst, selection.centers.shape[0])
+        rows = _center_rows(graph, dst, selection.centers.shape[0])
         if selection.preserve_holes:
             position = xp_index_iota(dst)
         else:
@@ -470,6 +473,7 @@ def ranked_graph_view(
 
 
 def _species_rows(
+    graph: NeighborGraph,
     dst: Array,
     valid: Array,
     src_type: Array,
@@ -478,7 +482,7 @@ def _species_rows(
 ) -> Iterator[tuple[Array, Array, Array]]:
     """Yield selected masks, slot numbers and counts in center order."""
     xp = array_api_compat.array_namespace(dst)
-    rows = _row_ptr(dst, n_nodes)
+    rows = _center_rows(graph, dst, n_nodes)
     for species, width in enumerate(sel):
         active = valid & (src_type == species)
         position, starts = _masked_positions(active, rows)
@@ -493,7 +497,7 @@ def ordered_type_mask(graph: NeighborGraph, atype: Array, sel: Sequence[int]) ->
     src_type = xp_take_rows(atype, graph.edge_index[0, :])
     selected = xp.zeros_like(graph.edge_mask)
     for active, _, _ in _species_rows(
-        graph.edge_index[1, :], graph.edge_mask, src_type, atype.shape[0], sel
+        graph, graph.edge_index[1, :], graph.edge_mask, src_type, atype.shape[0], sel
     ):
         selected = selected | active
     return selected
@@ -506,7 +510,9 @@ def type_slots(
     xp = array_api_compat.array_namespace(atype)
     src_type = xp_take_rows(atype, graph.edge_index[0, :])
     dst, valid, src_type, order = _center_order(graph, src_type)
-    for active, slot, count in _species_rows(dst, valid, src_type, atype.shape[0], sel):
+    for active, slot, count in _species_rows(
+        graph, dst, valid, src_type, atype.shape[0], sel
+    ):
         edges = xp.nonzero(active)[0]
         ids = xp_take_rows(order, edges) if order is not None else edges
         yield TypeSlots(ids, xp_take_rows(slot, edges), count)

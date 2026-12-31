@@ -23,6 +23,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     candidate_radius,
     rank_candidate_rows,
 )
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -265,6 +268,9 @@ def build_neighbor_graph_from_frames(
     nf, nloc, _ = coord.shape
     if box is not None:
         box = box.reshape(nf, 3, 3)
+        # Lattice shifts must refer to the same wrapped endpoints during
+        # search and differentiation, even after large translations.
+        coord = normalize_coord(coord, box)
     device = coord.device
     types = torch.as_tensor(atype, device=device).reshape(nf, nloc)
     parts = [

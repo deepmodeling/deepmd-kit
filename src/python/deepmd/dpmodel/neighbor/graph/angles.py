@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Enumerate pairs of active edges sharing a center.
-
-Angle indices address the current edge order. Build angles after sorting
-edges, and mask a pair whenever either edge becomes inactive. Capacity
-padding references edge zero and is excluded by the angle mask.
-"""
+"""Regularized cosines of edge pairs."""
 
 from __future__ import (
     annotations,
@@ -19,138 +14,14 @@ import array_api_compat
 if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import Array
 
-import dataclasses
-
 from deepmd.dpmodel.array_api import (
-    xp_nonempty_count,
     xp_take_rows,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
 
-from .graph import (
-    GraphLayout,
-    NeighborGraph,
-    pad_and_guard_angles,
-)
-from .pairs import (
-    center_edge_pairs,
-)
-from .segment import (
-    segment_sum,
-)
-
 ANGLE_EPS = 1e-6
-
-
-def build_angle_index(
-    edge_index: Array,
-    edge_vec: Array,
-    edge_mask: Array,
-    n_total: int,
-    a_rcut: float,
-    *,
-    ordered: bool = False,
-    include_self: bool = False,
-    layout: GraphLayout | None = None,
-) -> tuple[Array, Array]:
-    """Build angle index for 3-body terms.
-
-    Parameters
-    ----------
-    edge_index : Array
-        Shape (2, E) [src, dst] SoA edge indices.
-    edge_vec : Array
-        Shape (E, 3) edge vectors (neighbor - center).
-    edge_mask : Array
-        Shape (E,) boolean validity mask for edges.
-    n_total : int
-        Total number of nodes.
-    a_rcut : float
-        Angle cutoff. Only edges with norm < a_rcut participate in angles.
-    ordered : bool, optional
-        If True, include both (a, b) and (b, a) pairs (ordered pairs).
-    include_self : bool, optional
-        If True, include self-angle pairs (a, a).
-    layout : GraphLayout or None, optional
-        A positive static angle capacity requires at least one edge slot.
-        Dynamic layouts omit guard angles when the edge axis is empty.
-
-    Returns
-    -------
-    angle_index : Array
-        Shape (2, A) index pairs into the edge list.
-    angle_mask : Array
-        Shape (A,) boolean mask for valid angles.
-    """
-    xp = array_api_compat.array_namespace(edge_index)
-    cap = layout.angle_capacity if layout is not None else None
-    n_edges = edge_index.shape[1]
-    if cap is not None and cap > 0 and n_edges == 0:
-        raise ValueError(f"angle_capacity={cap} requires at least one edge slot")
-    dist = safe_for_vector_norm(edge_vec, axis=-1)  # (E,)
-    a_edge_mask = xp.astype(edge_mask, xp.bool) & (dist < a_rcut)
-    # Compact enumeration drops invalid pairs before any capacity padding.
-    q_e, k_e, _ = center_edge_pairs(
-        edge_index[1, :],
-        a_edge_mask,
-        n_total,
-        include_self=include_self,
-        ordered=ordered,
-    )
-    angle_index = xp.stack([q_e, k_e], axis=0)  # (2, A_real)
-    return pad_and_guard_angles(
-        angle_index, cap, min_angles=xp_nonempty_count(n_edges, 2)
-    )
-
-
-def attach_angles(
-    graph: NeighborGraph,
-    a_rcut: float,
-    *,
-    ordered: bool = False,
-    include_self: bool = False,
-    layout: GraphLayout | None = None,
-) -> NeighborGraph:
-    """Attach angle_index/angle_mask to an existing edge-only NeighborGraph.
-
-    Parameters
-    ----------
-    graph : NeighborGraph
-        Input graph (edge fields must be populated).
-    a_rcut : float
-        Angle cutoff radius. Only edges with norm < a_rcut participate.
-    ordered : bool, optional
-        If True, include both (a, b) and (b, a) angle pairs.
-    include_self : bool, optional
-        If True, include self-angle pairs (a, a).
-    layout : GraphLayout or None, optional
-        If provided, uses layout.angle_capacity and layout.node_capacity.
-        Positive angle capacity requires at least one edge slot for padding.
-
-    Returns
-    -------
-    NeighborGraph
-        A new NeighborGraph with angle_index and angle_mask populated;
-        all edge/node fields are unchanged.
-    """
-    xp = array_api_compat.array_namespace(graph.edge_index)
-    if layout is not None and layout.node_capacity is not None:
-        n_total = layout.node_capacity
-    else:
-        n_total = int(xp.sum(graph.n_node))
-    ai, am = build_angle_index(
-        graph.edge_index,
-        graph.edge_vec,
-        graph.edge_mask,
-        n_total,
-        a_rcut,
-        ordered=ordered,
-        include_self=include_self,
-        layout=layout,
-    )
-    return dataclasses.replace(graph, angle_index=ai, angle_mask=am)
 
 
 def graph_angle_cos(
@@ -190,83 +61,3 @@ def graph_angle_cos(
     va = xp_take_rows(unit, first)
     vb = xp_take_rows(unit, second)
     return xp.sum(va * vb, axis=-1) * (1.0 - eps)
-
-
-def angle_to_edge_sum(data: Array, angle_index: Array, num_edges: int) -> Array:
-    """Aggregate per-angle data to the angle's query edge (edge_a).
-
-    Zero padded rows along the leading angle axis before reduction.
-    Guard angles point to in-range edges and participate in the sum.
-
-    Parameters
-    ----------
-    data : Array
-        Shape (A,) or (A, ...) per-angle data to aggregate. Must already be
-        zero at padded (``angle_mask == False``) slots.
-    angle_index : Array
-        Shape (2, A) angle index pairs into edges.
-    num_edges : int
-        Total number of edges (E).
-
-    Returns
-    -------
-    Array
-        Shape (E,) or (E, ...) aggregated per-edge data.
-    """
-    return segment_sum(data, angle_index[0, :], num_edges)
-
-
-def angle_to_node_sum(
-    data: Array, angle_index: Array, edge_index: Array, num_nodes: int
-) -> Array:
-    """Aggregate per-angle data to the shared center (dst of edge_a).
-
-    Zero padded rows along the leading angle axis before reduction.
-    Guard angles point to in-range edges and participate in the sum.
-
-    Parameters
-    ----------
-    data : Array
-        Shape (A,) or (A, ...) per-angle data to aggregate. Must already be
-        zero at padded (``angle_mask == False``) slots.
-    angle_index : Array
-        Shape (2, A) angle index pairs into edges.
-    edge_index : Array
-        Shape (2, E) edge indices [src, dst].
-    num_nodes : int
-        Total number of nodes (N).
-
-    Returns
-    -------
-    Array
-        Shape (N,) or (N, ...) aggregated per-node data.
-    """
-    xp = array_api_compat.array_namespace(data)
-    center = xp.take(edge_index[1, :], angle_index[0, :], axis=0)
-    return segment_sum(data, center, num_nodes)
-
-
-def angle_padding_fraction(graph: NeighborGraph) -> float:
-    """Return the fraction of angle slots that are padding (guard entries).
-
-    Parameters
-    ----------
-    graph : NeighborGraph
-        A graph with ``angle_mask`` set (i.e., after :func:`attach_angles`
-        with a static ``GraphLayout.angle_capacity``).
-
-    Returns
-    -------
-    float
-        ``1 - A_real / A_max`` where ``A_real`` is the count of valid angles
-        and ``A_max`` is ``angle_mask.shape[0]``.  Returns ``0.0`` when the
-        mask is empty.
-    """
-    if graph.angle_mask is None:
-        return 0.0
-    xp = array_api_compat.array_namespace(graph.angle_mask)
-    total = graph.angle_mask.shape[0]
-    if total == 0:
-        return 0.0
-    real = int(xp.sum(xp.astype(graph.angle_mask, xp.int64)))
-    return 1.0 - real / total

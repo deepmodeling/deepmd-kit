@@ -2,11 +2,6 @@
 """Build neighbor graphs, select descriptor inputs and assemble forces and virials."""
 
 from .angles import (
-    angle_padding_fraction,
-    angle_to_edge_sum,
-    angle_to_node_sum,
-    attach_angles,
-    build_angle_index,
     graph_angle_cos,
 )
 from .ase_builder import (
@@ -49,7 +44,6 @@ from .graph import (
     frame_id_from_n_node,
     node_ownership_mask,
     node_validity_mask,
-    pad_and_guard_angles,
     pad_and_guard_edges,
 )
 from .pair_graph import (
@@ -104,14 +98,9 @@ __all__ = [
     "NeighborGraph",
     "NeighborSelection",
     "PairGraph",
-    "angle_padding_fraction",
-    "angle_to_edge_sum",
-    "angle_to_node_sum",
     "append_isolated_frames",
     "apply_pair_exclusion",
-    "attach_angles",
     "attach_edge_csr",
-    "build_angle_index",
     "build_bounded_graph",
     "build_edge_csr",
     "build_external_graph",
@@ -144,7 +133,6 @@ __all__ = [
     "node_ownership_mask",
     "node_validity_mask",
     "pack_molecules",
-    "pad_and_guard_angles",
     "pad_and_guard_edges",
     "pair_force_virial",
     "prepare_grid",

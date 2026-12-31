@@ -196,7 +196,8 @@ class PairExcludeMask(NativeOP):
             return xp.ones_like(nlist, dtype=xp.int32)
         nf, nloc, nnei = nlist.shape
         nall = atype_ext.shape[1]
-        # Empty slots point at an extra atom of type ntypes in each frame.
+        # Vacancies and all negative type sentinels share the padding row.
+        atype_ext = xp.where(atype_ext < 0, self.ntypes, atype_ext)
         ae = xp.concat(
             [
                 atype_ext,

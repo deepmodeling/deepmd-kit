@@ -127,17 +127,22 @@ class ContactClamp(Module, ContactClampDP):
     def _load_from_state_dict(
         self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
     ) -> None:
-        # A state written without a clamp, such as an unbridged model that a
-        # bridged one is fine-tuned from, records no contacts; the clamp then
-        # keeps the empty record and the covalent edges it starts from.
-        for name in ("edges", "contacts"):
-            if prefix + name not in state_dict:
-                state_dict[prefix + name] = getattr(self, name).detach().clone()
+        # An unbridged source has neither tensor. The target retains its
+        # initial clamp only when the entire record is absent.
+        edges_key, contacts_key = prefix + "edges", prefix + "contacts"
+        if (edges_key in state_dict) != (contacts_key in state_dict):
+            missing_key = contacts_key if edges_key in state_dict else edges_key
+            raise ValueError(
+                f"Incomplete contact clamp state: missing {missing_key!r}."
+            )
+        if contacts_key not in state_dict:
+            state_dict[edges_key] = self.edges.detach().clone()
+            state_dict[contacts_key] = self.contacts.detach().clone()
         # A record of another support, such as that of a model fine-tuned with
         # a different ``bridging_support``, keeps its smallest contacts: it is
         # cut to the K smallest or padded with unfilled slots, and the edges
         # follow from it.
-        contacts = state_dict[prefix + "contacts"]
+        contacts = state_dict[contacts_key]
         if contacts.shape[-1] != self.support:
             kept = contacts[..., : self.support]
             missing = self.support - kept.shape[-1]
@@ -146,8 +151,8 @@ class ContactClamp(Module, ContactClampDP):
                     [kept, kept.new_full((*kept.shape[:-1], missing), float("inf"))],
                     dim=-1,
                 )
-            state_dict[prefix + "contacts"] = kept
-            state_dict[prefix + "edges"] = self.edges_of(kept.to(torch.float64)).to(
+            state_dict[contacts_key] = kept
+            state_dict[edges_key] = self.edges_of(kept.to(torch.float64)).to(
                 dtype=self.edges.dtype
             )
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
@@ -169,6 +174,5 @@ def require_checkpoint_contact_records(
                 key = f"{prefix}{name}.{buffer}"
                 if key not in state_dict:
                     raise ValueError(
-                        f"Cannot restore the active contact clamp: missing {key!r}. "
-                        "A model trained with a bridging window requires retraining."
+                        f"Cannot restore the active contact clamp: missing {key!r}."
                     )

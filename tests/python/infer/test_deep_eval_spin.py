@@ -141,12 +141,11 @@ def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
             spin=spin.cpu().numpy(),
             atomic=True,
         )
-    keys = ("energy", "force", "virial", "atom_energy", "force_mag")
-    for value, key in zip(actual[:4] + actual[5:6], keys, strict=True):
+    keys = ("energy", "force", "virial", "atom_energy", "atom_virial", "force_mag")
+    for value, key in zip(actual[:6], keys, strict=True):
         np.testing.assert_allclose(
             value, expected[key].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
         )
-    # The two site partitions can differ by a lattice translation.
     np.testing.assert_allclose(actual[4].sum(1), actual[2], atol=1e-10)
     torch.testing.assert_close(expected["atom_virial"].sum(1), expected["virial"])
 

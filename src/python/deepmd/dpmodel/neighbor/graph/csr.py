@@ -212,7 +212,7 @@ def attach_edge_csr(
     Raises
     ------
     ValueError
-        If canonicalization would invalidate angle indices or neighbor ranks.
+        If canonicalization would invalidate neighbor ranks.
     """
     if graph.selection is not None:
         if canonicalize:
@@ -221,8 +221,6 @@ def attach_edge_csr(
         # prefix permits a CSR view with an identity permutation.
         destination_sorted = destination_sorted and presorted
         destination_row_ptr = None
-    if canonicalize and graph.angle_index is not None:
-        raise ValueError("cannot canonicalize a graph with angle indices")
     csr = build_edge_csr(
         graph.edge_index,
         graph.edge_vec,
@@ -273,6 +271,6 @@ def canonicalize_neighbor_graph(
     Raises
     ------
     ValueError
-        If reordering would invalidate angle indices or neighbor ranks.
+        If reordering would invalidate neighbor ranks.
     """
     return attach_edge_csr(graph, n_nodes, canonicalize=True)

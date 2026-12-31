@@ -73,10 +73,15 @@ def pack_molecules(
     device = array_api_compat.device(atype)
     if box is not None and xp.any(box != 0):
         raise ValueError("A molecular descriptor cannot evaluate periodic frames.")
-    positions = xp.reshape(coord, (-1, 3))
-    types = xp.reshape(atype, (-1,))
     index = None
     if n_node is None:
+        if atype.ndim != 2 or coord.shape not in (
+            (*atype.shape, 3),
+            (atype.shape[0], 3 * atype.shape[1]),
+        ):
+            raise ValueError("Rectangular molecular coordinates and types must match.")
+        positions = xp.reshape(coord, (-1, 3))
+        types = xp.reshape(atype, (-1,))
         width = atype.shape[1]
         mask = atype >= 0
         n_node = xp.sum(xp.astype(mask, xp.int64), axis=1)
@@ -85,9 +90,19 @@ def pack_molecules(
             positions = xp_take_rows(positions, index)
             types = xp_take_rows(types, index)
     else:
+        if (
+            n_node.ndim != 1
+            or not xp.isdtype(n_node.dtype, "integral")
+            or atype.ndim != 1
+            or coord.shape != (atype.shape[0], 3)
+            or (xp.sum(n_node) != atype.shape[0]) | xp.any(atype < 0)
+        ):
+            raise ValueError(
+                "Packed molecular frames require n_node counts matching real atoms."
+            )
+        positions, types = coord, atype
         width = int(xp.max(n_node)) if n_node.shape[0] else 0
-        mask = xp.arange(width, dtype=xp.int64, device=device) < n_node[:, None]
-    if min_frame_size and xp.any(n_node < min_frame_size):
+    if xp.any(n_node < min_frame_size):
         raise ValueError(
             f"A molecular frame needs at least {min_frame_size} real atoms."
         )
@@ -95,6 +110,8 @@ def pack_molecules(
         raise ValueError(
             f"Frame width {width} exceeds the molecular limit of {max_frame_size} atoms."
         )
+    if index is None:
+        mask = xp.arange(width, dtype=xp.int64, device=device) < n_node[:, None]
     # Start and end tokens surround the original frame columns.
     marker = xp.ones((mask.shape[0], 1), dtype=xp.bool, device=device)
     graph = NeighborGraph(

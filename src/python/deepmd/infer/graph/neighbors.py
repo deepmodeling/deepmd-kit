@@ -237,11 +237,12 @@ class NeighborSearch:
         types = host_tensor(atom_types, device=self.device)
         molecular = self.metadata.get("graph_reads_coord")
         external = self.neighbor_list is not None
+        wrap_centers = self.metadata.get("virtual_site_wrap", False)
         if positions is None and (molecular or not external):
             positions = host_tensor(coords, dtype=torch.float64, device=self.device)
         box = (
             self._vesin_search.upload_cells(cells, self.device)
-            if molecular or not external
+            if molecular or not external or wrap_centers
             else None
         )
         if grid is not None:
@@ -299,6 +300,7 @@ class NeighborSearch:
                 moments.reshape(nframes, natoms, 3),
                 box.reshape(nframes, 9) if box is not None else None,
                 virtual_scale=self._virtual_scale,
+                wrap_centers=wrap_centers,
                 rcut=self._rcut,
                 limit=self.metadata["graph_selection_limit"],
                 pair_excl=self.pair_excl,

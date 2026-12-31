@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.neighbor.region import (
+    image_bounds,
     inter2phys,
+    normalize_coord,
     to_face_distance,
 )
 
@@ -19,5 +22,16 @@ def test_batched_lattices() -> None:
     np.testing.assert_allclose(
         inter2phys(fractional, cells), expected, rtol=1e-8, atol=1e-8
     )
+    np.testing.assert_array_equal(image_bounds(4 * np.eye(3), 4.0), [1, 1, 1])
     heights = 1 / np.linalg.norm(np.linalg.inv(cells), axis=-2)
     np.testing.assert_allclose(to_face_distance(cells), heights, rtol=1e-8, atol=1e-8)
+
+
+def test_image_derivative_ignores_unread_positions() -> None:
+    torch = pytest.importorskip("torch")
+    coord = torch.tensor([[4.0, 0.0, 0.0], [torch.nan, 0.0, 0.0]])
+    cell = (3 * torch.eye(3)).requires_grad_()
+    wrapped = normalize_coord(coord, cell)
+    assert torch.isnan(wrapped[1, 0])
+    (gradient,) = torch.autograd.grad(wrapped[0].square().sum(), cell)
+    torch.testing.assert_close(gradient, torch.diag(torch.tensor([-2.0, 0.0, 0.0])))

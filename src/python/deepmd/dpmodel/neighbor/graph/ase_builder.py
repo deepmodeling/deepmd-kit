@@ -17,13 +17,13 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.neighbor.region import (
-    cell_indices,
     image_order,
     normalize_coord,
 )
@@ -81,12 +81,11 @@ def ase_search_ijs(
 
 def _search_frames(
     coord: Array, atype: Array, box: Array | None, n_node: Array | None, rcut: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Array]:
     """Search each nonempty frame and restore its original local atom indices."""
-    coord_np = to_numpy_array(coord)
     atype_np = to_numpy_array(atype)
     if n_node is None:
-        if atype_np.ndim != 2 or coord_np.shape not in (
+        if atype_np.ndim != 2 or coord.shape not in (
             (*atype_np.shape, 3),
             (atype_np.shape[0], 3 * atype_np.shape[1]),
         ):
@@ -101,18 +100,32 @@ def _search_frames(
             counts.ndim != 1
             or counts.dtype.kind not in "iu"
             or np.any(counts < 0)
-            or coord_np.shape != (sum(counts.tolist()), 3)
-            or atype_np.shape != (coord_np.shape[0],)
+            or coord.shape != (sum(counts.tolist()), 3)
+            or atype_np.shape != (coord.shape[0],)
         ):
             raise ValueError(
                 "packed coord and atype must match the per-frame n_node counts"
             )
         counts = counts.astype(np.int64, copy=False)
         nf = len(counts)
-    coord_np = coord_np.reshape(-1, 3)
-    atype_np = atype_np.reshape(-1)
+    xp = array_api_compat.array_namespace(coord)
     offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
-    box_np = to_numpy_array(box).reshape(nf, 3, 3) if box is not None else None
+    if box is not None:
+        # Keep shifts relative to the wrapped endpoints. Adding a large
+        # translation to an unwrapped difference can lose a short edge.
+        box = xp.reshape(box, (nf, 3, 3))
+        if n_node is None:
+            coord = normalize_coord(xp.reshape(coord, (nf, nloc, 3)), box)
+        elif nf:
+            coord = xp.concat(
+                [
+                    normalize_coord(coord[start:end], box[f])
+                    for f, (start, end) in enumerate(pairwise(offsets))
+                ]
+            )
+    coord_np = to_numpy_array(coord).reshape(-1, 3)
+    atype_np = atype_np.reshape(-1)
+    box_np = to_numpy_array(box) if box is not None else None
 
     centers, neighbors, shifts, frames = [], [], [], []
     for frame, (start, end) in enumerate(pairwise(offsets)):
@@ -121,22 +134,7 @@ def _search_frames(
             continue
         cell = None if box_np is None else box_np[frame]
         positions = coord_np[start:end][keep]
-        if cell is not None:
-            wrap = cell_indices(positions, np.linalg.inv(cell))
-            positions = positions - wrap @ cell
-        # ASE uses a strict radius in double precision. Cover rounding in
-        # the image translation and norm, then apply the inclusive cutoff
-        # to the same endpoint differences as the dense search.
-        eps = np.finfo(np.result_type(positions.dtype, np.float32)).eps
-        extent = np.abs(positions).max() if cell is not None else 0.0
-        radius = candidate_radius(rcut, eps=eps, extent=extent)
-        i, j, image = ase_search_ijs(positions, cell, float(radius))
-        sources = positions[j]
-        if cell is not None:
-            sources += image.astype(cell.dtype) @ cell
-            image = image + (wrap[i] - wrap[j]).astype(np.int64)
-        valid = np.linalg.norm(sources - positions[i], axis=-1) <= rcut
-        i, j, image = i[valid], j[valid], image[valid]
+        i, j, image = ase_search_ijs(positions, cell, rcut)
         centers.append(keep[i])
         neighbors.append(keep[j])
         shifts.append(np.asarray(image, dtype=np.int64).reshape(-1, 3))
@@ -145,7 +143,7 @@ def _search_frames(
     j = np.concatenate(neighbors) if neighbors else np.empty(0, dtype=np.int64)
     image = np.concatenate(shifts) if shifts else np.empty((0, 3), dtype=np.int64)
     frame_id = np.concatenate(frames) if frames else np.empty(0, dtype=np.int64)
-    return i, j, image, frame_id, counts
+    return i, j, image, frame_id, counts, coord
 
 
 def build_neighbor_graph_ase(
@@ -163,8 +161,8 @@ def build_neighbor_graph_ase(
 ) -> NeighborGraph:
     """Build a full neighbor graph using the ASE cell list.
 
-    ASE supplies centers, neighbors and lattice shifts. Recompute
-    displacements from the input coordinates and cell to retain derivatives.
+    ASE enumerates distances strictly below the cutoff. Reconstruct
+    displacements from the same endpoints to retain cell and position derivatives.
 
     Rectangular inputs have coordinates with shape (nf, nloc, 3) or
     (nf, 3 * nloc) and types with shape (nf, nloc). Packed inputs have
@@ -175,7 +173,7 @@ def build_neighbor_graph_ase(
     optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
     after the search, with compaction as in :func:`apply_pair_exclusion`.
     """
-    i_all, j_all, shifts, frame_ids, counts = _search_frames(
+    i_all, j_all, shifts, frame_ids, counts, coord = _search_frames(
         coord, atype, box, n_node, rcut
     )
     graph = neighbor_graph_from_ijs(

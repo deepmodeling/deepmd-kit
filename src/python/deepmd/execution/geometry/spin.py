@@ -140,6 +140,7 @@ def build_site_graph(
     box: torch.Tensor | None,
     *,
     virtual_scale: torch.Tensor,
+    wrap_centers: bool,
     rcut: float,
     limit: int,
     pair_excl: "PairExcludeMask | None",
@@ -171,5 +172,7 @@ def build_site_graph(
         method=method,
         with_csr=with_csr,
     )
+    if wrap_centers and box is not None:
+        wrap_site_centers(graph, box)
     physical = torch.arange(atype.numel(), device=atype.device, dtype=torch.int64)
     return SiteBatchGraph(graph, types, physical)

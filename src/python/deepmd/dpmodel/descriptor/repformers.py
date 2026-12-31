@@ -5,10 +5,6 @@ from collections.abc import (
 from functools import (
     partial,
 )
-from typing import (
-    NamedTuple,
-    Self,
-)
 
 import array_api_compat
 import numpy as np
@@ -51,9 +47,6 @@ from deepmd.dpmodel.neighbor.graph.env import (
 )
 from deepmd.dpmodel.neighbor.graph.pairs import (
     grouped_edge_pairs,
-)
-from deepmd.dpmodel.neighbor.graph.segment import (
-    slot_occupancy,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
@@ -98,6 +91,9 @@ from .message_passing import (
     restore_layers,
     symmetrization_op,
     validate_update,
+)
+from .smooth_attention import (
+    SmoothAttention,
 )
 
 
@@ -182,55 +178,6 @@ def symmetrization_op_graph(
         use_sqrt_nnei=use_sqrt_nnei,
     )
     return _cal_grrg(hg, axis_neuron)
-
-
-class _SmoothAttention(NamedTuple):
-    """Cutoff envelopes and slot occupancy shared by all layers of a block."""
-
-    key_switch: Array
-    vacant_count: Array
-    occupancy: Array | None = None
-    query_switch: Array | None = None
-
-    @classmethod
-    def full(cls, sw: Array, dst: Array, n_total: int, capacity: int) -> Self:
-        """Assign slots once per center, with zero switch on masked edges."""
-        occupancy, vacant = slot_occupancy(sw, dst, n_total, capacity)
-        return cls(sw, vacant, occupancy)
-
-    def for_pairs(self, dst: Array, query: Array, key: Array) -> Self:
-        """Each edge query sees all keys of its center, including itself."""
-        return type(self)(
-            xp_take_rows(self.key_switch, key),
-            xp_take_rows(self.vacant_count, dst),
-            None if self.occupancy is None else xp_take_rows(self.occupancy, key),
-            xp_take_rows(self.key_switch, query),
-        )
-
-    def normalize(
-        self, logits: Array, query: Array, mask: Array, n_queries: int, shift: float
-    ) -> Array:
-        """Apply the envelopes before and after the segmented softmax.
-
-        An edge query carries an envelope constant across its row. At a
-        vanishing key envelope the logit reaches the vacant logit -shift.
-        """
-        logits = logits + shift
-        if self.query_switch is not None:
-            logits = logits * self.query_switch[:, None]
-        logits = logits * self.key_switch[:, None] - shift
-        weights = segment_softmax(
-            logits,
-            query,
-            n_queries,
-            mask=mask,
-            phantom_logit=-shift,
-            vacant_count=self.vacant_count,
-            occupancy=self.occupancy,
-        )
-        if self.query_switch is not None:
-            weights = weights * self.query_switch[:, None]
-        return weights * self.key_switch[:, None]
 
 
 def _validate_attention(hidden_dim: int, head_num: int) -> None:
@@ -356,7 +303,7 @@ class Atten2Map(NativeOP):
         k_e: Array,
         pair_mask: Array,
         e_tot: int,
-        attention: _SmoothAttention | None,
+        attention: SmoothAttention | None,
     ) -> Array:
         """Compute attention between pairs of edges that share a center.
 
@@ -777,7 +724,7 @@ class LocalAtten(NativeOP):
         src: Array,
         edge_mask: Array,
         dst: Array,
-        attention: _SmoothAttention | None,
+        attention: SmoothAttention | None,
     ) -> Array:
         """Compute attention over the incoming edges of each center.
 
@@ -1315,8 +1262,8 @@ class RepformerLayer(MessagePassingLayer):
         nnei: int,
         pairs: tuple[Array, Array, Array] | None = None,
         *,
-        node_attention: _SmoothAttention | None,
-        edge_attention: _SmoothAttention | None,
+        node_attention: SmoothAttention | None,
+        edge_attention: SmoothAttention | None,
     ) -> tuple[Array, Array, Array]:
         """Apply one message layer using segmented reductions over ``dst``.
 
@@ -1731,12 +1678,12 @@ class DescrptBlockRepformers(DescriptorBlock):
             pairs is not None or (self.layers and self.update_g1_has_attn)
         ):
             if slots is not None:
-                node_attention = _SmoothAttention(sw, self.nnei - slots.count)
+                node_attention = SmoothAttention(sw, self.nnei - slots.count)
             elif static_nnei is not None and static_nnei <= self.nnei:
                 degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
-                node_attention = _SmoothAttention(sw, self.nnei - degree)
+                node_attention = SmoothAttention(sw, self.nnei - degree)
             else:
-                node_attention = _SmoothAttention.full(sw, dst, n_total, self.nnei)
+                node_attention = SmoothAttention.full(sw, dst, n_total, self.nnei)
             if pairs is not None:
                 edge_attention = node_attention.for_pairs(dst, pairs[0], pairs[1])
         for layer in self.layers:

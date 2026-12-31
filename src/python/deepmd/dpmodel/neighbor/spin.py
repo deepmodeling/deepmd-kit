@@ -231,8 +231,14 @@ def _site_neighbors(
         types = xp.tile(types, (1, translations.shape[1]))
     # Only the selected endpoints participate in differentiation.
     search = sites.detach() if array_api_compat.is_torch_array(sites) else sites
-    dst, image, distance, _ = image_candidates(
-        search, types, width, rcut, periodic=translations is not None, method=method
+    dst, image, distance = image_candidates(
+        search,
+        types,
+        search[:, :width, :],
+        types[:, :width],
+        rcut,
+        periodic=translations is not None,
+        method=method,
     )
     if translations is None:
         ids = nearest_neighbors(dst, distance, nf * width, limit)
@@ -335,7 +341,7 @@ def build_site_graph(
     Rectangular frames have types of shape (nf, nloc), with no explicit
     counts. A search enumerates periodic images of whole site pairs.
     With explicit counts the physical coordinates and offsets are flat,
-    with shape (N, 3).
+    with shape (N, 3), and require an explicit candidate graph.
     External candidates enumerate physical images and omit each center's
     own unshifted image. A local owner map folds periodic images after
     ranking. Without a map, halo rows retain their physical site pairs.
@@ -354,6 +360,8 @@ def build_site_graph(
         coord = xp.reshape(coord, (-1, 3))
         offset = xp.reshape(offset, (-1, 3))
         atype = xp.reshape(atype, (-1,))
+    elif candidates is None:
+        raise ValueError("Packed site counts require explicit physical candidates.")
     n = atype.shape[0]
     nf = n_node.shape[0]
     translations = None

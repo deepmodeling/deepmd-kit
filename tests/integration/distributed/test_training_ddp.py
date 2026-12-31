@@ -115,6 +115,31 @@ def _worker_epoch_schedule(rank: int, data: tuple[str, str]) -> dict:
         trainer.close()
 
 
+def _synchronize_contacts(rank: int) -> None:
+    from deepmd.execution.neighbor.contact_clamp import (
+        ContactClamp,
+    )
+    from deepmd.train.update.distributed import (
+        synchronize_contact_edges,
+    )
+
+    values = torch.tensor(
+        ([0.5, 0.7], [0.6, 0.8])[rank], dtype=torch.float64, device=DEVICE
+    )
+    atom_type = torch.zeros_like(values, dtype=torch.int64)
+    clamp = ContactClamp(["O", "H"], inner=0.75, support=2).to(DEVICE)
+    clamp.observe(
+        values, atom_type, atom_type + 1, values > 0, torch.arange(2, device=DEVICE)
+    )
+    synchronize_contact_edges([clamp])
+    torch.testing.assert_close(clamp.contacts[0, 1], values.new_tensor([0.5, 0.6]))
+    assert clamp.edges[0, 1].item() == pytest.approx(0.6)
+
+
+def test_ranks_adopt_the_same_contact_record(tmp_path: Path) -> None:
+    spawn_two_ranks(_synchronize_contacts, tmp_path, device=DEVICE.type)
+
+
 def test_ranks_share_the_chief_epoch_length(data: tuple[str, str]) -> None:
     first, second = run_two_ranks(_worker_epoch_schedule, data)
     assert first["local"] == 4

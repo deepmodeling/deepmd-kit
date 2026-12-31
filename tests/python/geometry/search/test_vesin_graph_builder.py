@@ -195,6 +195,11 @@ def test_canonical_vesin_matches_dense(
     box = box.unsqueeze(0).repeat(nframes, 1, 1).to(device) if periodic else None
     if nloc == 4:
         atype[0, 1] = -1
+        if periodic and nframes == 2:
+            # The pair crosses more cells than a signed 32-bit lattice index can encode.
+            box[0] = 8 * torch.eye(3, dtype=coord.dtype, device=device)
+            coord[0, 0] = coord.new_tensor([-8589934592, 0, 0])
+            coord[0, 2] = coord.new_tensor([8589934592.25, 0, 0])
     # Sorted frame blocks remain destination-major after masking and offsets.
     search = VesinNeighborSearch(skin=1.0, sorted=nframes > 1)
     for step in range(3 if nloc else 1):

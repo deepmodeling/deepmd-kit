@@ -39,12 +39,12 @@ def edge_force_virial(
     *,
     compute_virial: bool = True,
     virial_precision: object | None = None,
-    ignore_self_force: bool = False,
 ) -> tuple[Array, Array | None, Array | None]:
     """Compute forces and virials from directed edge gradients.
 
     Assign each edge virial to its source atom, then sum atomic virials
-    within each frame. Frame sizes and edge counts can vary independently.
+    within each frame. An image of the same atom contributes to strain
+    but has no Cartesian response to a translation of its owner.
 
     Parameters
     ----------
@@ -67,9 +67,6 @@ def edge_force_virial(
     virial_precision
         Accumulation dtype for the frame virial. The default uses the
         per-atom virial dtype.
-    ignore_self_force
-        Cancel the two force terms of edges sharing an owner before the
-        scatter. Their periodic translations still contribute to the virial.
 
     Returns
     -------
@@ -89,7 +86,6 @@ def edge_force_virial(
         node_capacity,
         split_virial=False,
         virial_precision=virial_precision,
-        ignore_self_force=ignore_self_force,
     )
 
 
@@ -157,7 +153,6 @@ def _displacement_derivatives(
     *,
     split_virial: bool,
     virial_precision: object | None = None,
-    ignore_self_force: bool = False,
 ) -> tuple[Array, Array | None, Array | None]:
     """Scatter signed endpoint forces and, when a vector is supplied, virials."""
     xp = array_api_compat.array_namespace(gradient)
@@ -174,14 +169,12 @@ def _displacement_derivatives(
     else:
         # Modulo leaves real endpoints unchanged and bounds masked sentinels after
         # export removes symbolic equalities between the input and output axes.
-        g = gradient * xp.astype(mask[:, None], gradient.dtype)
+        g = xp.where(mask[:, None], gradient, xp.zeros_like(gradient))
         src = index[0, ...] % n_out
         dst = index[1, ...] % n_out
     # Forces between two sites of one owner cancel identically. Keeping
     # them in the sums can obscure smaller contributions from other atoms.
-    pair_force = (
-        xp.where((src != dst)[:, None], g, xp.zeros_like(g)) if ignore_self_force else g
-    )
+    pair_force = xp.where((src != dst)[:, None], g, xp.zeros_like(g))
     force = segment_sum(pair_force, dst, n_out) - segment_sum(pair_force, src, n_out)
     if vector is None:
         return force, None, None
