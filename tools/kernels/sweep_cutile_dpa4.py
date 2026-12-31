@@ -6,7 +6,7 @@ Run from the repository root with cuda.tile installed::
     python tools/kernels/sweep_cutile_dpa4.py --lmax 2 --cf 32
     python tools/kernels/sweep_cutile_dpa4.py --kernels force_assembly --edges 16384
 
-Each pair is (tile width, occupancy). Merge the printed device entry into
+Each pair is (tile width, occupancy). Merge the printed shape entries into
 BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.launch.gpu.nv.cutile_config_data.
 Use the full graph size for table generation. Smaller --edges values are useful
 for checking launches but can favor launch latency over saturated throughput.
@@ -85,36 +85,72 @@ _CANDIDATES: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
 }
 
 
-def _destinations(n_edge: int, n_local: int, device: torch.device) -> torch.Tensor:
-    """Distribute edges over local atoms in destination order."""
-    return torch.arange(n_edge, device=device, dtype=torch.long) * n_local // n_edge
+def _endpoints(
+    n_edge: int,
+    nodes: int,
+    device: torch.device,
+    *,
+    source: bool,
+    check: bool,
+) -> torch.Tensor:
+    """Use representative timed rows and a long row, a singleton and empty rows for validation."""
+    if check:
+        # The longest row spans several segments at every candidate width
+        # and ends with a partial segment.
+        key = torch.zeros(n_edge, device=device, dtype=torch.long)
+        key[129:] = 1
+        key[130:] = 2
+        return key[torch.randperm(n_edge, device=device)] if source else key
+    if source:
+        return torch.randint(nodes, (n_edge,), device=device, dtype=torch.long)
+    return torch.arange(n_edge, device=device, dtype=torch.long) * nodes // n_edge
 
 
 def _force_probe(
-    n_local: int, n_extended: int, n_edge: int, device: torch.device
+    n_local: int, n_extended: int, n_edge: int, device: torch.device, *, check: bool
 ) -> _Probe:
-    """Build both CSR views over all extended atoms for force assembly."""
-    dst = _destinations(n_edge, n_local, device)
-    src = torch.randint(n_extended, (n_edge,), device=device, dtype=torch.long)
+    """Benchmark ordered destinations and verify both CSR representations."""
+    dst = _endpoints(n_edge, n_local, device, source=False, check=check)
+    src = _endpoints(n_edge, n_extended, device, source=True, check=check)
     grad = torch.randn(n_edge, 3, device=device, dtype=torch.float32)
     vec = torch.randn_like(grad)
 
     def reference() -> _Result:
         force = grad.new_zeros((n_extended, 3), dtype=torch.float64)
-        force.index_add_(0, dst, grad.double()).index_add_(0, src, -grad.double())
+        vector = torch.where((src != dst)[:, None], grad, 0.0).double()
+        force.index_add_(0, dst, vector).index_add_(0, src, -vector)
         virial = grad.new_zeros((n_extended, 9), dtype=torch.float64)
         outer = grad[:, :, None] * vec[:, None, :]
         virial.index_add_(0, src, -outer.reshape(-1, 9).double())
-        return force.float(), virial.float()
+        pair = force.float(), virial.float()
+        return pair + pair if check else pair
 
-    launch = partial(
+    _, row_ptr = edge_csr(dst, n_extended)
+    ordered = partial(
         force_assembly._launch_forward,
         grad,
         vec,
-        *edge_csr(dst, n_extended),
+        torch.stack((src, dst)),
+        dst.new_empty(0),
+        row_ptr,
         *edge_csr(src, n_extended),
     )
-    return launch, reference
+    if not check:
+        return ordered, reference
+    permutation = torch.randperm(n_edge, device=device)
+    shuffled = partial(
+        force_assembly._launch_forward,
+        grad[permutation],
+        vec[permutation],
+        torch.stack((src[permutation], dst[permutation])),
+        *edge_csr(dst[permutation], n_extended),
+        *edge_csr(src[permutation], n_extended),
+    )
+
+    def both() -> _Result:
+        return ordered() + shuffled()
+
+    return both, reference
 
 
 def _wigner_blocks(
@@ -140,6 +176,8 @@ def _so2_probe(
     n_extended: int,
     n_edge: int,
     device: torch.device,
+    *,
+    check: bool,
 ) -> _Probe:
     """Allocate only the operands used by this family, once for all candidates."""
     randn = partial(torch.randn, device=device, dtype=torch.float32)
@@ -150,7 +188,7 @@ def _so2_probe(
         w0 = randn(n_layers, n_focus, width0, width0) / width0**0.5
         w1 = randn(n_layers, n_focus, width1, width1) / width1**0.5
         gw = randn(n_layers - 1, n_focus, cf, layout.lmax * cf) / cf**0.5
-        packed = so2_mixing_stack.pack_weights(w0, w1, gw, layout)
+        packed = so2_mixing_stack.pack_weights(w0, w1, gw, layout.lmax, cf)
         backward = family == "mixing_stack_bwd"
         grad = randn(n_edge, n_focus, layout.row) if backward else None
 
@@ -179,7 +217,7 @@ def _so2_probe(
     wigner = block_diagonal_wigner(n_edge, layout.lmax, device)
     if family in ("rotate_mix_fwd", "rotate_mix_bwd"):
         # Sources include periodic images and have much shorter CSR segments.
-        src = torch.randint(n_extended, (n_edge,), device=device, dtype=torch.long)
+        src = _endpoints(n_edge, n_extended, device, source=True, check=check)
         x = randn(n_extended, dim, c_wide)
         mixer = randn(n_edge, layout.kernel_size)
         channel = randn(c_wide)
@@ -216,7 +254,7 @@ def _so2_probe(
         )
         return launch, rotation_reference
 
-    dst = _destinations(n_edge, n_local, device)
+    dst = _endpoints(n_edge, n_local, device, source=False, check=check)
     x_local = randn(n_edge, n_focus, 3 * layout.lmax + 1, cf)
     alpha = torch.rand(n_edge, n_focus, n_head, device=device, dtype=torch.float32)
     rescale = torch.rand(dim, device=device, dtype=torch.float32) + 0.5
@@ -264,14 +302,14 @@ def _so2_probe(
 def _sweep_family(
     family: str,
     key: tuple[int, ...],
-    make_probe: Callable[[int, int, int], _Probe],
+    make_probe: Callable[..., _Probe],
     graph: tuple[int, int, int],
     verbose: bool,
 ) -> LaunchConfig:
     import cuda.tile as ct
 
-    launch, _ = make_probe(*graph)
-    check, reference = make_probe(5, 11, CHECK_EDGES)
+    launch, _ = make_probe(*graph, check=False)
+    check, reference = make_probe(5, 11, CHECK_EDGES, check=True)
     expected = reference()
 
     def prepare(tile: int, occupancy: int) -> Callable[[], _Result]:
@@ -366,7 +404,7 @@ def sweep_layout(
         winners[family] = winner
         entries[family] = {key: winner}
     if verbose:
-        print_table("cutile_config_data.py", entries)
+        print_table("cutile_config_data.py", entries, _TABLES.builtins)
     return winners
 
 

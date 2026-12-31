@@ -284,16 +284,17 @@ class LESKernel(BaseInteractionKernel):
         return {"alpha": xp.exp(self._parameter("log_alpha", like))}
 
     def evaluate(self, r_sq: Array, coefficients: dict[str, Array]) -> Array:
-        return self._radial(r_sq, coefficients["alpha"], derivatives=False)[0]
+        return self._radial(r_sq, coefficients["alpha"], derivatives=0)[0]
 
     def evaluate_multipole(
         self, r_sq: Array, coefficients: dict[str, Array]
     ) -> tuple[Array, Array, Array]:
-        k, a, c = self._radial(r_sq, coefficients["alpha"], derivatives=True)
+        k, a, c = self._radial(r_sq, coefficients["alpha"], derivatives=2)
         return k, a, c
 
     @staticmethod
-    def _radial(r_sq: Array, alpha: Array, *, derivatives: bool) -> tuple[Array, ...]:
+    def _radial(r_sq: Array, alpha: Array, *, derivatives: int) -> tuple[Array, ...]:
+        """Compute K and up to two derivatives with respect to half the squared radius."""
         xp = array_api_compat.array_namespace(r_sq)
         x_sq = alpha**2 * r_sq
         # K = alpha erf(x) / x with x = alpha r. The derivative of the closed
@@ -302,15 +303,15 @@ class LESKernel(BaseInteractionKernel):
         # evaluated on every pair, which keeps the shapes static; each reads a
         # value of its own domain where the other is selected, which keeps the
         # derivatives of both finite.
-        if derivatives:
+        if derivatives == 2:
             # The curvature subtracts nearly equal terms twice. Up to t = 1
             # the first omitted term bounds the error even after four
             # derivatives in t (two in the kernel and two in force training).
             terms = 21 if x_sq.dtype == xp.float64 else 14
             near = x_sq < 1.0
         else:
-            # The scalar interaction reaches double precision with nine terms.
-            terms = 9
+            # The radial slope consumes one additional order of the series.
+            terms = 9 + derivatives
             near = x_sq < 0.0625
         t = xp.where(near, xp.ones_like(x_sq), x_sq)
         x_far = xp.sqrt(t)
@@ -321,8 +322,9 @@ class LESKernel(BaseInteractionKernel):
         # Differentiate the same Horner recurrence to avoid cancellation
         # between the Gaussian and the error function near the origin.
         for coefficient in reversed(_ERF_OVER_X_SERIES[: terms - 1]):
-            if derivatives:
+            if derivatives == 2:
                 second = second * x_sq_near + 2 * first
+            if derivatives:
                 first = first * x_sq_near + series
             series = series * x_sq_near + coefficient
         far = xp_erf(x_far) / x_far
@@ -331,12 +333,11 @@ class LESKernel(BaseInteractionKernel):
             return (value,)
         gaussian = _ERF_OVER_X_SERIES[0] * xp.exp(-t)
         a = (gaussian - far) / t
+        slope = alpha**3 * xp.where(near, 2 * first, a)
+        if derivatives == 1:
+            return value, slope
         c = (-2 * gaussian - 3 * a) / t
-        return (
-            value,
-            alpha**3 * xp.where(near, 2 * first, a),
-            alpha**5 * xp.where(near, 4 * second, c),
-        )
+        return value, slope, alpha**5 * xp.where(near, 4 * second, c)
 
     def kspace(self, k_sq: Array) -> Array:
         xp = array_api_compat.array_namespace(k_sq)

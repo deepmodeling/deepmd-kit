@@ -99,11 +99,10 @@ def wigner_dense_tables(lmax: int) -> WignerTables:
         start = l * l
         size = 2 * l + 1
         block = d_full[:, start : start + size, start : start + size]
-        exps = monomial_exponents(2 * l).to(q.device)
+        exps = monomial_exponents(2 * l)
         sol = torch.linalg.lstsq(
             monomials(q, exps), block.reshape(n_fit, -1)
         ).solution.cpu()  # (M_2l, size * size)
-        exps = exps.cpu()
         for r in range(size):
             for c in range(size):
                 column = sol[:, r * size + c]

@@ -91,16 +91,13 @@ def mixing_weights(
     Kernels with compact parity storage read one of the two identical
     diagonal blocks of the parity-preserving ``|m| = 1`` map.
     """
-    m0 = (conv.lmax + 1) * conv.so2_focus_dim
-    m1 = (1 if conv.parity and compact_parity else 2) * conv.lmax * conv.so2_focus_dim
     w0_list, w1_list = [], []
     for linear in conv.so2_linears:
-        weight = linear._build_so2_weight()
+        w0, w1 = linear._weight_blocks(compact_parity=compact_parity)
         if not differentiable:
-            weight = weight.detach()
-        weight = weight.permute(1, 0, 2)  # (F, D_m*Cf, D_m*Cf)
-        w0_list.append(weight[:, :m0, :m0])
-        w1_list.append(weight[:, m0 : m0 + m1, m0 : m0 + m1])
+            w0, w1 = w0.detach(), w1.detach()
+        w0_list.append(w0.transpose(0, 1))
+        w1_list.append(w1.transpose(0, 1))
     return (
         torch.stack(w0_list).contiguous(),
         torch.stack(w1_list).contiguous(),
@@ -126,58 +123,20 @@ def gate_weights(conv: SO2Convolution, *, differentiable: bool) -> Tensor:
     return torch.stack(gates).contiguous()
 
 
-def split_precomposed_radial(
-    conv: SO2Convolution, radial_feat: Tensor
-) -> tuple[Tensor, Tensor]:
-    """Split block-precomposed radial coefficients into the mixer and attention terms.
-
-    Parameters
-    ----------
-    conv : SO2Convolution
-        The convolution consuming the coefficients.
-    radial_feat : Tensor
-        Compact degree kernel followed by the ``l = 0`` radial features.
-
-    Returns
-    -------
-    kc : Tensor
-        Compact degree kernel with shape (E, n_kc), a strided view.
-    rad_l0 : Tensor
-        ``l = 0`` radial features with shape (E, 1, C_wide), a strided view
-        standing in for the per-degree features, of which every consumer of a
-        precomposed block reads only the ``l = 0`` row.
-
-    Raises
-    ------
-    ValueError
-        If the packed width differs from the mixer and attention widths.
-    """
-    n_kc = conv.radial_degree_mixer.proj_out_dim
-    attention_width = conv.hidden_channels
-    if radial_feat.shape[1] != n_kc + attention_width:
-        raise ValueError(
-            f"precomposed radial coefficients must have width {n_kc} + "
-            f"{attention_width}; got {radial_feat.shape[1]}"
-        )
-    return radial_feat[:, :n_kc], radial_feat[:, None, n_kc:]
-
-
 def degree_kernel(
     conv: SO2Convolution, rad_feat: Tensor
 ) -> tuple[Tensor, Tensor, Tensor, int]:
-    """Build the radial operands from projected or precomposed features.
+    """Project per-degree features for the attention and mixer operands.
 
-    Returns the radial features for attention, the compact edge kernel, its
-    channel-basis matrix and the mixer rank. With no mixer, the kernel is the
-    full radial feature tensor and the basis is an unused placeholder.
+    Without a mixer the full radial features serve as the degree kernel
+    and the channel basis is an unused placeholder.
     """
+    if conv.radial_hidden_proj is not None:
+        rad_feat = conv.radial_hidden_proj(rad_feat)
     mixer = conv.radial_degree_mixer
     if mixer is None:
         return rad_feat, rad_feat, rad_feat.new_zeros(1), 0
-    if rad_feat.ndim == 2:
-        kc, rad_feat = split_precomposed_radial(conv, rad_feat)
-    else:
-        kc = torch.matmul(rad_feat.flatten(1), mixer.weight)
+    kc = mixer._project_radial(rad_feat)
     basis = mixer.channel_basis
     rows = mixer.rank
     if basis.shape != (rows, mixer.channels):
@@ -195,8 +154,6 @@ def value_radial_inputs(
     conv: SO2Convolution, radial_feat: Tensor
 ) -> tuple[Tensor, Tensor, Tensor, int]:
     """Project the value stream's radial inputs and flatten the channel basis."""
-    if radial_feat.ndim != 2 and conv.radial_hidden_proj is not None:
-        radial_feat = conv.radial_hidden_proj(radial_feat)
     rad_feat, kc, basis, rank = degree_kernel(conv, radial_feat)
     return rad_feat, kc, basis.flatten(), rank
 

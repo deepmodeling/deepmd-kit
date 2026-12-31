@@ -41,9 +41,6 @@ from torch import (
     Tensor,
 )
 
-from deepmd.execution.kernels.dpa4.topology import (
-    edge_csr,
-)
 from deepmd.execution.kernels.launch.gpu.nv.cutile_configs import (
     CUTILE_AVAILABLE,
     tile_config,
@@ -453,16 +450,19 @@ def _launch_backward(
 
 
 @torch.library.custom_op("sezm_cutile::rotate_mix", mutates_args=())
-def _rotate_mix_op(
+def so2_rotate_mix(
     x: Tensor,
     src: Tensor,
     wigner: Tensor,
     mixer: Tensor,
     channel: Tensor,
+    order: Tensor | None,
+    row_ptr: Tensor | None,
     lmax: int,
     focus_dim: int,
     n_focus: int,
 ) -> Tensor:
+    """Rotate the source features into the edge frame and mix the degrees."""
     layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     return _launch_forward(
         x.contiguous(),
@@ -475,8 +475,8 @@ def _rotate_mix_op(
     )
 
 
-@_rotate_mix_op.register_fake
-def _(x, src, wigner, mixer, channel, lmax, focus_dim, n_focus):
+@so2_rotate_mix.register_fake
+def _(x, src, wigner, mixer, channel, order, row_ptr, lmax, focus_dim, n_focus):
     return x.new_empty((n_focus, src.shape[0], (3 * lmax + 1) * focus_dim))
 
 
@@ -517,36 +517,20 @@ def _(grad_out, x, order, row_ptr, wigner, mixer, channel, lmax, focus_dim, n_fo
 
 
 def _rotate_mix_setup(ctx, inputs, output):
-    x, src, wigner, mixer, channel, lmax, focus_dim, n_focus = inputs
-    ctx.save_for_backward(x, src, wigner, mixer, channel)
+    x, src, wigner, mixer, channel, order, row_ptr, lmax, focus_dim, n_focus = inputs
+    ctx.save_for_backward(x, order, row_ptr, wigner, mixer, channel)
     ctx.meta = (lmax, focus_dim, n_focus)
 
 
 def _rotate_mix_backward_rule(ctx, grad_out):
-    x, src, wigner, mixer, channel = ctx.saved_tensors
+    x, order, row_ptr, wigner, mixer, channel = ctx.saved_tensors
     lmax, focus_dim, n_focus = ctx.meta
-    # Only the backward consumes the source CSR view.
-    order, row_ptr = edge_csr(src, x.shape[0])
     grad_x, grad_wigner, grad_mixer = _rotate_mix_bwd_op(
         grad_out, x, order, row_ptr, wigner, mixer, channel, lmax, focus_dim, n_focus
     )
-    return grad_x, None, grad_wigner, grad_mixer, None, None, None, None
+    return grad_x, None, grad_wigner, grad_mixer, None, None, None, None, None, None
 
 
-_rotate_mix_op.register_autograd(
+so2_rotate_mix.register_autograd(
     _rotate_mix_backward_rule, setup_context=_rotate_mix_setup
 )
-
-
-def so2_rotate_mix(
-    x: Tensor,
-    src: Tensor,
-    wigner: Tensor,
-    mixer: Tensor,
-    channel: Tensor,
-    lmax: int,
-    focus_dim: int,
-    n_focus: int,
-) -> Tensor:
-    """Rotate the source features into the edge frame and mix the degrees."""
-    return _rotate_mix_op(x, src, wigner, mixer, channel, lmax, focus_dim, n_focus)

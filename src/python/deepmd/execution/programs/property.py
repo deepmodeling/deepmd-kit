@@ -78,7 +78,9 @@ def _readout(
     name = fitting.var_name
     if fparam is not None:
         fparam = fparam[frame_id_from_n_node(n_node, n_total=atype.shape[0])]
-    value = fitting.call_graph(descriptor, atype, fparam=fparam, aparam=aparam)
+    value = fitting.call_graph(
+        descriptor, atype, fparam=fparam, aparam=aparam, node_mask=live
+    )
     result = learned._finalize_atomic_ret(value, live, atype)
     definition = learned.atomic_output_def()
     fields = definition.request(request, "property")

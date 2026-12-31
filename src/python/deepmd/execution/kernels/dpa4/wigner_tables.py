@@ -45,15 +45,18 @@ class WignerTables:
     """
 
     def __init__(self, *tables: torch.Tensor) -> None:
-        self.host = tables
-        self.cacheable = _concrete(tables)
-        self._device_tables = tables
+        # The same constants serve inference and a later force pullback.
+        with torch.inference_mode(False), torch.no_grad():
+            self.host = tuple(t.clone() if t.is_inference() else t for t in tables)
+        self.cacheable = _concrete(self.host)
+        self._device_tables = self.host
 
     def on(self, device: torch.device) -> tuple[torch.Tensor, ...]:
         """Materialize the operands together on the requested device."""
         tables = self._device_tables
         if tables[0].device != device:
-            tables = tuple(table.to(device) for table in self.host)
+            with torch.inference_mode(False), torch.no_grad():
+                tables = tuple(table.to(device) for table in self.host)
             if _concrete(tables):
                 self._device_tables = tables
         return tables
@@ -105,12 +108,14 @@ def monomial_exponents(degree: int) -> torch.Tensor:
 
 def monomials(q: torch.Tensor, exps: torch.Tensor) -> torch.Tensor:
     """Evaluate the monomial basis of quaternions, shape (E, M)."""
-    out = torch.ones(q.shape[0], exps.shape[0], dtype=q.dtype, device=q.device)
-    for i in range(4):
-        powers = q[:, i : i + 1] ** torch.arange(
-            int(exps[:, i].max()) + 1, device=q.device, dtype=q.dtype
-        )
-        out = out * powers[:, exps[:, i]]
+    # The exponent table lives on the host. Determine the common degree
+    # there before transferring the indices to the fit device.
+    degree = int(exps.max())
+    exps = exps.to(q.device)
+    powers = q[:, :, None] ** torch.arange(degree + 1, device=q.device, dtype=q.dtype)
+    out = powers[:, 0, exps[:, 0]]
+    for i in range(1, 4):
+        out = out * powers[:, i, exps[:, i]]
     return out
 
 
@@ -166,9 +171,7 @@ def wigner_run_tables(lmax: int, *, derivative: bool = False) -> WignerTables:
     q, d_full = wigner_samples(lmax, exps.shape[0])
     _, rows, columns = zip(*wigner_entries(lmax), strict=True)
     run = d_full[:, rows, columns]
-    coeff = torch.linalg.lstsq(
-        monomials(q, exps.to(q.device)), run
-    ).solution.cpu()  # (M, NW)
+    coeff = torch.linalg.lstsq(monomials(q, exps), run).solution.cpu()  # (M, NW)
 
     index = {tuple(int(v) for v in e): i for i, e in enumerate(dexps)}
     dcoeff = torch.zeros(

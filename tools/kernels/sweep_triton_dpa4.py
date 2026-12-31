@@ -10,7 +10,7 @@ For an explicit shape, --kernels accepts the inference groups and two training
 groups, point_train and gated_second_order. Each training triple denotes
 (BLOCK_M, num_warps, num_stages). Checkpoint mode collects supported
 shapes from all model branches. Freeze tunes only active Triton paths. Both
-use the same numerical checks. Merge the printed device entry
+use the same numerical checks. Merge the printed shape entries
 into BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_config_data.
 Use a saturated edge count for table generation. A small --edges value
 is suitable for checking launches.
@@ -48,6 +48,7 @@ from sweep import (
 )
 
 from deepmd.execution.kernels.dispatch import (
+    kernel_target,
     triton_available,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
@@ -212,11 +213,12 @@ def _checkpoint_shapes(filename: str) -> list[SweepShape]:
     params = checkpoint_model_params(state)
     branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
     shapes = []
-    for task, branch in branches.items():
-        model = get_model(branch, reference_state=state, prefix=f"model.{task}.")
-        for shape in collect_model_sweep_specs(model):
-            if shape not in shapes:
-                shapes.append(shape)
+    with kernel_target(torch.device("cpu")):
+        for task, branch in branches.items():
+            model = get_model(branch, reference_state=state, prefix=f"model.{task}.")
+            for shape in collect_model_sweep_specs(model):
+                if shape not in shapes:
+                    shapes.append(shape)
     return shapes
 
 
@@ -277,6 +279,9 @@ def main() -> None:
 
     if args.model is not None:
         shape_keys = _checkpoint_shapes(args.model)
+        if not shape_keys:
+            print("No supported DPA4 Triton layouts were found in this checkpoint.")
+            return
         print(f"Model shapes: {shape_keys}")
         registered = tune_missing_configs(
             shape_keys, level=level, device=device, n_edge=args.edges
@@ -299,9 +304,9 @@ def main() -> None:
         )
 
     if registered:
-        print_table("tile_config_data.py", registered)
+        print_table("tile_config_data.py", registered, _TABLES.builtins)
     else:
-        print("all requested keys are already covered; nothing swept")
+        print("All requested launch entries are present.")
 
 
 if __name__ == "__main__":

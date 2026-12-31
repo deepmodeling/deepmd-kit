@@ -21,10 +21,10 @@ from deepmd.execution.kernels.dpa4c.graph_compress import (
 )
 from deepmd.execution.kernels.dpa4c.profile import (
     cuda_shape_available,
+    supports_compression_profile,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
     build_compression_artifacts,
-    mega_eligible,
 )
 
 from .support import (
@@ -46,7 +46,7 @@ from .support import (
 def test_spin_descriptor_keeps_the_reference_path() -> None:
     """CPU spin inference preserves the reference values and magnetic response."""
     with_spin = _build_descriptor(32, device="cpu", spin_mode="orbit")
-    assert mega_eligible(with_spin)
+    assert supports_compression_profile(with_spin)
     assert op_available()
     assert not op_available(spin=True)
     assert not ef_op_available(spin=True)
@@ -182,7 +182,7 @@ def test_operator_rejects_invalid_launch_inputs(device: str, channels: int) -> N
 @_GPU
 def test_fused_inputs_validate_block_alignment_and_bias_width() -> None:
     """Contiguous block records need aligned loads and one bias per element."""
-    from deepmd.execution.kernels.dpa4c.canonical import (
+    from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_energy_force,
     )
 
@@ -386,7 +386,7 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
             raw["spin"] = {"scheme": "native:orbit", "use_spin": [True, False]}
         model = get_model(expand_model_preset(raw)).to("cpu").eval()
         desc = model.atomic_model.fused_decomposition()[0].descriptor
-        assert mega_eligible(desc), (preset, with_spin)
+        assert supports_compression_profile(desc), (preset, with_spin)
         assert cuda_shape_available(desc), (preset, with_spin)
 
     extended_enabled = torch.ops.deepmd.dpa4c_all_shapes_available()
@@ -399,7 +399,7 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
     custom["descriptor"].update(lmax=4, rcut=3.0, seed=7)
     custom["fitting_net"]["seed"] = 7
     custom_single = get_model(custom).cpu().eval().atomic_model.descriptor
-    assert mega_eligible(custom_single)
+    assert supports_compression_profile(custom_single)
     assert cuda_shape_available(custom_single) is extended_enabled
     assert graph_operator_eligible(custom_single) is extended_enabled
 

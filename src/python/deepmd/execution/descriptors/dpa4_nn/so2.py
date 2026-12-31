@@ -487,10 +487,9 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     ) -> torch.Tensor:
         """Fuse the complete edge convolution and output gate."""
         scalars = self._attention_scalars(x)
-        radial = self._cuda_conv_fn.radial_features(radial_feat)
         query, key = self.attention_qk(scalars)
         gate = self.attention_head_gate(scalars)
-        out = self._cuda_conv_fn(x, edge_cache, radial, query, key, gate)
+        out = self._cuda_conv_fn(x, edge_cache, radial_feat, query, key, gate)
         return out.to(dtype=get_xp_precision(torch, self.precision))
 
     def _forward_attention_flash(

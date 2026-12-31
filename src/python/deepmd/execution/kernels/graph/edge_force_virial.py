@@ -32,7 +32,6 @@ from deepmd.execution.runtime.device import (
 
 __all__ = [
     "canonical_edge_force_virial",
-    "canonical_op_available",
     "edge_force_virial",
     "frame_scalar_sum",
     "frame_scalar_sum_available",
@@ -44,11 +43,6 @@ __all__ = [
 def op_available() -> bool:
     """Whether the backend device carries ``deepmd::edge_force_virial``."""
     return operator_available("edge_force_virial")
-
-
-def canonical_op_available() -> bool:
-    """Whether the backend device carries the compact canonical force operator."""
-    return operator_available("canonical_edge_force_virial")
 
 
 def frame_scalar_sum_available() -> bool:
@@ -251,9 +245,10 @@ def edge_force_virial(
         when not requested.
     virial : torch.Tensor
         Per-frame virial with shape (nf, 3, 3).
-    magnetic_force : torch.Tensor
-        Per-source total of the magnetic cotangent with shape (N, 3), or a
-        rank-one empty sentinel when no spin cotangent was supplied.
+    spin_gradient : torch.Tensor
+        Per-source energy derivative with shape (N, 3). Its sum with the
+        on-site derivative is negated to obtain the magnetic force.
+        Empty when no spin cotangent is supplied.
     """
     return torch.ops.deepmd.edge_force_virial(
         g_e.contiguous(),

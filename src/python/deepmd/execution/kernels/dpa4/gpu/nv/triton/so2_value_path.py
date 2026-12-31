@@ -30,10 +30,6 @@ from deepmd.execution.kernels.dpa4.so2 import (
     value_path_supported,
     value_radial_inputs,
 )
-from deepmd.execution.kernels.launch.autotune import (
-    TRITON_LOWER_KINDS,
-    register_autotuner,
-)
 
 from . import (
     TRITON_AVAILABLE,
@@ -298,23 +294,3 @@ def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
     if not TRITON_AVAILABLE or not value_path_supported(conv):
         return None
     return _TritonSO2ValuePath(conv)
-
-
-def _autotune_sezm_triton(
-    model: torch.nn.Module, level: int, device: torch.device
-) -> None:
-    """Tune uncovered SeZM Triton value-path shapes for ``model`` on ``device``."""
-    from .tuning import (
-        collect_model_sweep_specs,
-        tune_missing_configs,
-    )
-
-    specs = collect_model_sweep_specs(model, active_only=True)
-    if specs:
-        tune_missing_configs(specs, level=level, device=device)
-
-
-if TRITON_AVAILABLE:
-    register_autotuner(
-        "sezm_triton", _autotune_sezm_triton, lower_kinds=TRITON_LOWER_KINDS
-    )

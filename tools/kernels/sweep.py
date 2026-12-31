@@ -13,6 +13,9 @@ from typing import (
 
 import torch
 
+from deepmd.execution.kernels.launch.autotune import (
+    device_table_key,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
     resolve_device,
@@ -20,6 +23,7 @@ from deepmd.execution.runtime.device import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterable,
         Mapping,
     )
 
@@ -85,11 +89,16 @@ def setup_device(parser: argparse.ArgumentParser, requested: str) -> torch.devic
 
 
 def print_table(
-    filename: str, entries: Mapping[str, Mapping[tuple[int, ...], object]]
+    filename: str,
+    entries: Mapping[str, Mapping[tuple[int, ...], object]],
+    devices: Iterable[str],
 ) -> None:
     """Print the measured entries in the format of the installed launch tables."""
-    print(f"\n# {filename} fragment (merge under the GPU name):")
-    print(f'    "{torch.cuda.get_device_name()}": {{')
+    name = device_table_key(torch.cuda.get_device_name(), devices)
+    print(
+        f"\n# Merge these shape entries into the device and family tables in {filename}."
+    )
+    print(f'    "{name}": {{')
     for family, table in sorted(entries.items()):
         print(f'        "{family}": {{')
         for key, config in sorted(table.items()):

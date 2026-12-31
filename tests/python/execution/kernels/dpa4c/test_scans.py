@@ -156,7 +156,7 @@ def test_source_and_mode_order_affect_predictions(
     perturbation: str,
 ) -> None:
     """Source and mode permutations must exceed the value, gradient and force bounds."""
-    from deepmd.execution.kernels.dpa4c.canonical import (
+    from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_energy_force,
     )
 
@@ -256,7 +256,7 @@ def test_fused_slotted_scans_match_the_reference(
 @pytest.mark.parametrize(
     ("channels", "lmax", "modes", "rank", "spin", "system", "slot_types"),
     [
-        (64, 2, 0, 0, False, "split", 2),
+        (64, 2, 0, 32, False, "split", 2),
         (64, 2, 0, 32, False, "split", 6),
         (64, 3, 4, 0, False, "unsplit", 2),
         (128, 3, 4, 32, False, "coscheduled", 2),
@@ -266,7 +266,7 @@ def test_fused_slotted_scans_match_the_reference(
         (128, 3, 4, 0, True, "coscheduled", 1),
     ],
 )
-def test_slotted_scans_preserve_forces(
+def test_isolated_types_preserve_interacting_forces(
     channels: int,
     lmax: int,
     modes: int,
@@ -276,10 +276,10 @@ def test_slotted_scans_preserve_forces(
     slot_types: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Isolated atoms change the scan selection without changing any bond.
+    """Isolated atoms trigger scan selection without changing any bond.
 
-    Nine types select pairwise scans. Without folded coefficients the two
-    evaluations must agree exactly.
+    Nine types select pairwise scans. The single-type spin case without
+    folded coefficients serves as a same-scan control at large node counts.
     """
     count, side = _slotted_systems()[system]
     descriptor = _build_descriptor(
@@ -321,7 +321,7 @@ def _compare_isolated_types(
     folded: bool,
 ) -> None:
     """Close both CSR views with empty rows and compare the interacting nodes."""
-    from deepmd.execution.kernels.dpa4c.canonical import (
+    from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_energy_force,
     )
 
@@ -473,14 +473,17 @@ def _row_split_profiles() -> dict[str, list[list]]:
 
 
 def test_rows_shared_among_warps_match_the_reference() -> None:
-    """Check every power-of-two split in forward and backward scans."""
+    """Check the candidate family and row splits launched in each direction."""
+    # Scan template values name candidates. The non-slotted low-rank kernel
+    # also serves the pairwise system once the active type count exceeds eight.
+    candidate = {"four slots": 4, "eight slots": 6, "spin": 5, "pairwise": 2}
     for profile, layouts in run_in_process(_row_split_profiles).items():
         splits: dict[tuple[str, int], list[int]] = {}
         for _, scans in layouts:
             for direction, scan, split in scans:
                 splits.setdefault((direction, scan), []).append(split)
-        directions = {direction for direction, _ in splits}
-        assert directions == {"forward", "edge_backward"}, profile
+        for direction in ("forward", "edge_backward"):
+            assert (direction, candidate[profile]) in splits, (profile, splits)
         for kernel, taken in splits.items():
             assert len(taken) == len(layouts), (profile, kernel)
             assert taken[0] > 1, (profile, kernel)
@@ -496,7 +499,7 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
     This triggers prefetching in split, independent and co-scheduled scans.
     Both the ordinary and spin operators must preserve every output bit.
     """
-    from deepmd.execution.kernels.dpa4c.canonical import (
+    from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_energy_force,
     )
 

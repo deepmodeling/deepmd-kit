@@ -17,8 +17,10 @@ from deepmd.execution.kernels.dispatch import (
     backend_device_type,
 )
 from deepmd.execution.kernels.dpa4c.canonical import (
-    dpa4c_canonical_compress_energy_force,
     op_available,
+)
+from deepmd.execution.kernels.dpa4c.readout import (
+    dpa4c_canonical_compress_energy_force,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
     build_compression_artifacts,
@@ -489,6 +491,32 @@ def test_an_empty_graph_has_no_energy(
         assert force_mag.shape == ((0, 3) if spin else (0,))
         assert mask.shape == (0,)
 
+    from deepmd.execution.kernels.dpa4c.tables import (
+        compressed_operator_arguments,
+    )
+
+    tensors = (
+        graph.edge_vec,
+        graph.source,
+        graph.destination_row_ptr,
+        empty,
+        *compressed_operator_arguments(descriptor, moments),
+        int(descriptor.lmax),
+        *descriptor._compression_scalars,
+    )
+    for args in (tensors, _to_cpu(tensors)):
+        values, state = torch.ops.deepmd.dpa4c_canonical_compress(*args)
+        assert values.shape == (0, descriptor.get_dim_out())
+        for backward in (
+            torch.ops.deepmd.dpa4c_canonical_compress_backward,
+            torch.ops.deepmd.dpa4c_canonical_compress_backward_inplace,
+        ):
+            edge, onsite, neighbor = backward(values, state, *args)
+            assert onsite.shape == ((0, 3) if spin else (0,))
+            assert neighbor.shape == ((2, 3) if spin else (0,))
+            torch.testing.assert_close(edge, torch.zeros_like(args[0]))
+            assert not torch.count_nonzero(neighbor)
+
 
 @pytest.mark.parametrize(
     ("frames", "spin", "nodes"),
@@ -506,7 +534,7 @@ def test_out_of_range_forces_mark_their_frame(
     any individual contribution. The on-site term partially cancels it.
     """
     from deepmd.execution.kernels.dpa4c import (
-        canonical,
+        canonical_ops,
     )
 
     descriptor, fitting, graph, atype, moments = _force_case(frames, spin, nodes)
@@ -566,7 +594,7 @@ def test_out_of_range_forces_mark_their_frame(
         # In a dimer each node has only one incoming and one outgoing edge.
         # In the dense clusters a sum overflows before any single term.
         with monkeypatch.context() as patch:
-            patch.setattr(canonical, "_FORCE_FIXED_TOTAL_LIMIT", math.inf)
+            patch.setattr(canonical_ops, "_FORCE_FIXED_TOTAL_LIMIT", math.inf)
             unchecked = evaluate(reference, scale)
         if nodes == 2:
             assert torch.equal(unchecked[0].isnan(), expected[0].isnan())

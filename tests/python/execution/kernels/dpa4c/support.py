@@ -42,6 +42,7 @@ from deepmd.execution.kernels.dpa4c.profile import (
     descriptor_profile,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
+    OperatorTables,
     build_compression_artifacts,
     compressed_operator_arguments,
     contact_edges_input,
@@ -274,7 +275,7 @@ def _fused_arguments(
     rows from ``border``.
     """
     from deepmd.execution.kernels.dpa4c import (
-        canonical,
+        readout,
     )
 
     calls = []
@@ -284,7 +285,7 @@ def _fused_arguments(
             "dpa4c_canonical_compress_energy_force",
             lambda *arguments: calls.append(list(arguments)),
         )
-        canonical.dpa4c_canonical_compress_energy_force(
+        readout.dpa4c_canonical_compress_energy_force(
             descriptor,
             fitting,
             graph,
@@ -382,23 +383,23 @@ def _arguments(
         if artifacts is None:
             stride = 0.002 if graph.edge_vec.is_cuda else 0.01
             artifacts = build_compression_artifacts(descriptor, stride=stride)
-        tables = (
-            artifacts["data"],
-            artifacts["basis_table"],
-            artifacts["basis_matrix"],
-            artifacts["pair_film"],
-            artifacts["pair_mixing"],
-            artifacts["type_embedding"],
-            artifacts["readout_matrices"],
-            artifacts["coupling_meta"],
-            artifacts["coupling_entry"],
-            artifacts["coupling_value"],
-            artifacts["output_mean"],
-            artifacts["output_inv_std"],
-            artifacts["spin_type"][:0] if spin is None else spin,
-            artifacts["spin_pair"],
-            artifacts["spin_type"],
-            contact_edges_input(descriptor),
+        tables = OperatorTables(
+            table=artifacts["data"],
+            basis_table=artifacts["basis_table"],
+            basis_matrix=artifacts["basis_matrix"],
+            pair_film=artifacts["pair_film"],
+            pair_mixing=artifacts["pair_mixing"],
+            type_embedding=artifacts["type_embedding"],
+            readout_matrices=artifacts["readout_matrices"],
+            coupling_meta=artifacts["coupling_meta"],
+            coupling_entry=artifacts["coupling_entry"],
+            coupling_value=artifacts["coupling_value"],
+            output_mean=artifacts["output_mean"],
+            output_inv_std=artifacts["output_inv_std"],
+            spin=artifacts["spin_type"].new_empty(0) if spin is None else spin,
+            spin_pair=artifacts["spin_pair"],
+            spin_type=artifacts["spin_type"],
+            contact_edges=contact_edges_input(descriptor),
         )
         scalars = (
             *(float(value) for value in artifacts["info"]),

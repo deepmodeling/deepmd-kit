@@ -424,7 +424,7 @@ def _launch_backward(
 
 
 @torch.library.custom_op("sezm_cutile::flash_atten_aggregate", mutates_args=())
-def _flash_op(
+def flash_atten_aggregate(
     x_local: Tensor,
     wigner_dt: Tensor,
     rescale: Tensor,
@@ -435,6 +435,11 @@ def _flash_op(
     lmax: int,
     n_head: int,
 ) -> Tensor:
+    """Rotate back, weight by the attention softmax and reduce onto destinations.
+
+    ``order`` and ``row_ptr`` are the destination CSR view the step builds once
+    and every segment consumer shares.
+    """
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
     layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     return _launch_forward(
@@ -450,7 +455,7 @@ def _flash_op(
     )
 
 
-@_flash_op.register_fake
+@flash_atten_aggregate.register_fake
 def _(x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, lmax, n_head):
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
     return x_local.new_empty(
@@ -508,25 +513,6 @@ def _flash_backward_rule(ctx, grad_out):
     return grad_local, grad_wigner, None, grad_alpha, None, None, None, None, None
 
 
-_flash_op.register_autograd(_flash_backward_rule, setup_context=_flash_setup)
-
-
-def flash_atten_aggregate(
-    x_local: Tensor,
-    wigner_dt: Tensor,
-    rescale: Tensor,
-    alpha: Tensor,
-    order: Tensor,
-    row_ptr: Tensor,
-    dst: Tensor,
-    lmax: int,
-    n_head: int,
-) -> Tensor:
-    """Rotate back, weight by the attention softmax and reduce onto destinations.
-
-    ``order`` and ``row_ptr`` are the destination CSR view the step builds once
-    and every segment consumer shares.
-    """
-    return _flash_op(
-        x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, lmax, n_head
-    )
+flash_atten_aggregate.register_autograd(
+    _flash_backward_rule, setup_context=_flash_setup
+)

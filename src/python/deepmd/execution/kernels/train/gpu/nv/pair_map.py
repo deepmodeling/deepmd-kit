@@ -16,7 +16,7 @@ __all__ = ["as_tensor_like", "register_pair_map"]
 def as_tensor_like(value: torch.Tensor | None, ref: torch.Tensor) -> torch.Tensor:
     """Materialize an optional gradient/tangent as a contiguous tensor matching ``ref``."""
     if value is None:
-        return torch.zeros_like(ref)
+        return ref.new_zeros(ref.shape)
     if value.dtype != ref.dtype or value.device != ref.device:
         value = value.to(device=ref.device, dtype=ref.dtype)
     return value.contiguous()

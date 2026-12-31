@@ -194,6 +194,7 @@ class ReferenceInputs:
         value = self.descriptor()
         return value, value.new_zeros((value.shape[0], self.profile.state_width))
 
+    @torch.inference_mode(False)
     def cotangents(
         self,
         descriptor_gradient: torch.Tensor,
@@ -207,9 +208,15 @@ class ReferenceInputs:
         edges as independent leaves reproduces this split. The caller reduces
         the edge gradients onto their source nodes.
         """
+
+        def operand(tensor: torch.Tensor) -> torch.Tensor:
+            # A reference pullback may be invoked from a frozen program.
+            return tensor.clone() if tensor.is_inference() else tensor.detach()
+
         has_spin = self.profile.has_spin
-        value = self.edge_vec.detach().requires_grad_(True)
-        moment = self.tables.spin.detach().requires_grad_(has_spin)
+        value = operand(self.edge_vec).requires_grad_(True)
+        tables = OperatorTables(*map(operand, self.tables))
+        moment = tables.spin.requires_grad_(has_spin)
         edge_moment = (
             moment.detach()[self.edge_index[0].to(torch.long)].requires_grad_(True)
             if has_spin
@@ -218,22 +225,32 @@ class ReferenceInputs:
         pair_energy = value.new_empty((0,), dtype=torch.float64)
         with torch.enable_grad():
             inputs = replace(
-                self, edge_vec=value, tables=self.tables._replace(spin=moment)
+                self,
+                edge_vec=value,
+                edge_index=operand(self.edge_index),
+                edge_mask=operand(self.edge_mask),
+                atype=operand(self.atype),
+                tables=tables,
+                blocks_record=operand(self.blocks_record)
+                if self.blocks_record is not None
+                else None,
             )
             descriptor = inputs.descriptor(edge_moment)
-            objective = (descriptor * descriptor_gradient.to(descriptor.dtype)).sum()
+            seed = operand(descriptor_gradient).to(descriptor.dtype)
+            objective = (descriptor * seed).sum()
             if pair_table is not None and pair_table.numel():
                 assert pair_seed is not None
                 pair_energy = atomic_pair_energies(
                     value,
-                    self.edge_index,
-                    self.atype,
-                    self.edge_mask,
-                    pair_table,
-                    self.atype.shape[0],
+                    inputs.edge_index,
+                    inputs.atype,
+                    inputs.edge_mask,
+                    operand(pair_table),
+                    inputs.atype.shape[0],
                 )
                 objective = (
-                    objective + (pair_energy[:, 0] * pair_seed.reshape(-1)).sum()
+                    objective
+                    + (pair_energy[:, 0] * operand(pair_seed).reshape(-1)).sum()
                 )
             gradients = torch.autograd.grad(
                 objective,

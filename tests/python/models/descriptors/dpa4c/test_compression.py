@@ -19,10 +19,10 @@ from deepmd.execution.kernels.dpa4c.profile import (
     SUPPORTED_CHANNELS,
     SUPPORTED_LMAX,
     descriptor_profile,
+    supports_compression_profile,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
     compression_ineligibility_reason,
-    mega_eligible,
 )
 from deepmd.execution.runtime import (
     env,
@@ -142,22 +142,28 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
 def test_explicit_embedding_overrides_frozen_tables() -> None:
     descriptor = (
         tensor_descriptor(
-            precision="float32", add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0]
+            channels=8,
+            precision="float32",
+            add_chg_spin_ebd=True,
+            default_chg_spin=[0.0, 1.0],
         )
         .eval()
         .requires_grad_(False)
     )
-    graph, types = build_graph(descriptor, *tensor_cluster())
+    # One neighbor per center isolates the embedding from reduction order.
+    coord, types = tensor_cluster()
+    graph, types = build_graph(descriptor, coord[:, :2], types[:, :2])
     graph = attach_edge_csr(graph, len(types))
     embedding = descriptor.type_embedding().detach().clone()
     embedding[0] += 1.0
     expected = descriptor.call_graph(graph, types, type_embedding=embedding).invariant
+    assert not torch.equal(expected, descriptor.call_graph(graph, types).invariant)
     descriptor.enable_compression(0.5)
     for vectors in (False, True):
         actual = descriptor.call_graph(
             graph, types, type_embedding=embedding, return_l1=vectors
         )
-        torch.testing.assert_close(actual.invariant, expected)
+        torch.testing.assert_close(actual.invariant, expected, atol=0.0, rtol=0.0)
 
 
 def test_compression_packs_further_blocks() -> None:
@@ -166,7 +172,7 @@ def test_compression_packs_further_blocks() -> None:
         **{**CONFIG, "rcut": [3.0, 2.5], "precision": "float32", "seed": 23},
         n_blocks=2,
     ).to(env.DEVICE)
-    assert mega_eligible(descriptor)
+    assert supports_compression_profile(descriptor)
     assert compression_ineligibility_reason(descriptor) is None
     training = tensor_descriptor(
         precision="float32", rcut=[3.0, 2.5], n_blocks=2, channels=8
@@ -188,7 +194,7 @@ def test_compression_packs_further_blocks() -> None:
 def test_compression_covers_the_spin_families() -> None:
     """The compressed spin layout matches the descriptor and its ordered pair table."""
     single = DescrptDPA4C(**{**SPIN_CONFIG, "precision": "float32"}).to(env.DEVICE)
-    assert mega_eligible(single)
+    assert supports_compression_profile(single)
     profile = descriptor_profile(
         single.channels, single.lmax, has_spin=True, output_width=single.get_dim_out()
     )

@@ -17,6 +17,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -125,6 +126,7 @@ def _cache_dir() -> str:
 
 
 _MODULES: dict[str, Any] = {}
+_IMPORT_LOCK = threading.Lock()
 
 
 def generated_module(stem: str, source: str) -> Any:
@@ -152,23 +154,27 @@ def generated_module(stem: str, source: str) -> Any:
     """
     digest = hashlib.sha1(source.encode()).hexdigest()[:12]
     name = f"{stem}_{digest}"
-    module = _MODULES.get(name)
-    if module is not None:
+    # Specialization happens once per configuration. A thread must see a
+    # complete module with the same identity as all other callers.
+    with _IMPORT_LOCK:
+        module = _MODULES.get(name)
+        if module is not None:
+            return module
+        directory = _cache_dir()
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"{name}.py")
+        if not os.path.exists(path):
+            with tempfile.TemporaryDirectory(dir=directory) as staging:
+                temporary = os.path.join(staging, f"{name}.py")
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                os.replace(temporary, path)
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+        _MODULES[name] = module
         return module
-    directory = _cache_dir()
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, f"{name}.py")
-    if not os.path.exists(path):
-        temporary = f"{path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write(source)
-        os.replace(temporary, path)
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    _MODULES[name] = module
-    return module
 
 
 class Emitter:

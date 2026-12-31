@@ -23,7 +23,7 @@ import torch
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.canonical import (
+from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
@@ -528,13 +528,13 @@ def test_the_route_tuner_leaves_other_models_alone(
         model = _route_model(neuron=layers)
         route = resolve_canonical_lower(model, device=device)
         assert route.fitting_networks
-        fitting_routes.tune_fitting_routes(model, 0, device, route=route)
+        fitting_routes.tune_fitting_routes(model, route)
         assert not tables
     tune = Mock()
     monkeypatch.setattr(fitting_routes, "_tune_network", tune)
     for model in (_route_model(compressed=False), torch.nn.Linear(2, 2)):
         fitting_routes.tune_fitting_routes(
-            model, 0, device, route=resolve_canonical_lower(model, device=device)
+            model, resolve_canonical_lower(model, device=device)
         )
         tune.assert_not_called()
     model = _route_model()
@@ -650,7 +650,7 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     device = torch.device("cuda", torch.cuda.current_device())
     model = _route_model()
     route = resolve_canonical_lower(model, device=device)
-    fitting_routes.tune_fitting_routes(model, 0, device, route=route)
+    fitting_routes.tune_fitting_routes(model, route)
     learned = model.atomic_model.fused_decomposition()[0]
     fitting = learned.fitting_net.to(device).eval()
     network = fitting_operator_arguments(fitting)

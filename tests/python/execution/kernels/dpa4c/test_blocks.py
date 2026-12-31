@@ -172,8 +172,12 @@ def test_further_blocks_match_the_uncompressed_model(
 def test_block_scan_layout_preserves_every_output(
     channels: int, lmax: int, radial_modes: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Tiles aligned to four rows preserve the panel reduction order exactly."""
-    from deepmd.execution.kernels.dpa4c.canonical import (
+    """Padding and node tiles must preserve the summation order in each panel.
+
+    Extra guard slots change the grid size without adding rows. Tiles start
+    at a multiple of four rows so both two- and four-row panels remain intact.
+    """
+    from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_energy_force,
     )
 

@@ -306,8 +306,7 @@ def _backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
     # not depend on any logit.
     if fscale.numel() > 0:
         fs = fscale.unsqueeze(-1)
-        # Label smoothing gives every focus a strict positive lower bound, so
-        # recovering the unscaled softmax weight is an exact division.
+        # Label smoothing keeps the denominator strictly positive.
         raw_alpha = alpha / fs
         g_alpha = g_weight * fs
         g_fscale = (g_weight * raw_alpha).sum(-1)
@@ -405,19 +404,9 @@ class SO2ConvCuda:
         self._conv = conv
         mixer = conv.radial_degree_mixer
         self._rank = 0 if mixer is None else int(mixer.rank)
-        self.requires_dense_rotation = bool(conv.focus_compete and conv.n_focus > 1)
+        self._compete = bool(conv.focus_compete and conv.n_focus > 1)
+        self.requires_dense_rotation = self._compete and self._rank > 0
         self.runs = wigner_runs.WignerRuns(conv.lmax)
-
-    def radial_features(self, radial_feat: torch.Tensor) -> torch.Tensor:
-        """Project the per-edge radial features, as the reference path does.
-
-        Precomposed coefficients with shape (E, n_kc + C_wide) come from a
-        block without the hidden projection and pass through unchanged.
-        """
-        conv = self._conv
-        if conv.radial_hidden_proj is not None:
-            return conv.radial_hidden_proj(radial_feat)
-        return radial_feat
 
     def prepare_inference_weights(self) -> None:
         """Store both immutable reduction-vector layouts before CPU tracing."""
@@ -449,28 +438,25 @@ class SO2ConvCuda:
     ) -> torch.Tensor:
         """Cross-focus competition weights with shape (E, F).
 
-        The competition reads the ``l = 0`` scalar row of the mixed local
-        feature, which the fused operator computes internally. Reconstructing
-        just that row costs one ``m = 0`` rotation, which is cheap next to the
-        stack but not free; a dedicated kernel would avoid the gathered node
-        feature it materializes. A two-source message adds the destination
-        rows ``x_dst[dst]`` to the gathered source rows.
+        The scalar is rotation invariant. A radial mixer couples the scalar
+        to higher degrees and therefore needs the zonal row of every block.
         """
         conv = self._conv
         lmax, cf = conv.lmax, conv.so2_focus_dim
-        n_deg = lmax + 1
-        rows = [l * l + l for l in range(n_deg)]
-        # The cache holds the Wigner blocks of the largest degree of the
-        # descriptor; the rows up to this block's degree vanish beyond its
-        # (lmax + 1)^2 columns, which match the node features it reads.
-        d_m0 = edge_cache.D_full[:, rows, : n_deg * n_deg]  # (E, lmax+1, D)
-        x_edge = x.index_select(0, edge_cache.src)  # (E, D, C_wide)
-        if x_dst is not None:
-            x_edge = x_edge + x_dst.index_select(0, edge_cache.dst)
-        x_local = torch.bmm(d_m0, x_edge)  # (E, L+1, C_wide)
-        if self._rank == 0:
-            scalar = x_local[:, 0, :] * rad_l0  # (E, C_wide)
+        if not self._rank:
+            scalar = x[:, 0].index_select(0, edge_cache.src)
+            if x_dst is not None:
+                scalar = scalar + x_dst[:, 0].index_select(0, edge_cache.dst)
+            scalar = scalar * rad_l0
         else:
+            n_deg = lmax + 1
+            rows = [l * l + l for l in range(n_deg)]
+            # The cache holds blocks up to the largest degree of the descriptor.
+            d_m0 = edge_cache.D_full[:, rows, : n_deg * n_deg]
+            x_edge = x.index_select(0, edge_cache.src)
+            if x_dst is not None:
+                x_edge = x_edge + x_dst.index_select(0, edge_cache.dst)
+            x_local = torch.bmm(d_m0, x_edge)
             slots = [i * n_deg for i in range(n_deg)]
             kernel_slots = n_deg * n_deg + lmax * lmax
             sel = kc.reshape(kc.shape[0], kernel_slots, self._rank)[
@@ -503,8 +489,7 @@ class SO2ConvCuda:
             destination operand ``destination_message`` with shape
             (N, D, C_wide).
         rad_feat : torch.Tensor
-            Projected radial features with shape (E, lmax+1, C_wide), or the
-            precomposed coefficients with shape (E, n_kc + C_wide).
+            Radial features with shape (E, lmax+1, C).
         q_node : torch.Tensor
             Attention queries with shape (N, F, Cf).
         k_node : torch.Tensor
@@ -523,7 +508,7 @@ class SO2ConvCuda:
         rad_feat, kc, cb, _ = degree_kernel(conv, rad_feat)
         kc = kc.flatten(1)
         rad_l0 = rad_feat[:, 0, :]
-        if self.requires_dense_rotation:
+        if self._compete:
             fscale = self._focus_scale(x, x_dst, edge_cache, rad_l0, kc, cb)
         else:
             fscale = x.new_empty(0)

@@ -160,19 +160,12 @@ def _kernel_and_slope(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluate K(r) and K'(r) / r for the direct operator's FP64 reference.
 
-    The LES closed form uses a distance floor at alpha r = 1e-6 to avoid
-    division by zero. This differs from the Taylor expansion at contact
-    in the differentiable model. SOG uses the operator's base-two rates
-    directly, including the ln(2) factor in the slope.
+    LES uses the model's contact expansion. SOG consumes the operator's
+    base-two rates, including the ln(2) factor in the slope.
     """
     coefficient = coefficient.to(dtype=r_sq.dtype, device=r_sq.device)
     if kernel == _LES:
-        alpha = coefficient[0]
-        r_sq = torch.clamp(r_sq, min=1e-12 / alpha**2)
-        r = torch.sqrt(r_sq)
-        value = torch.erf(alpha * r) / r
-        contact = (2.0 / math.sqrt(math.pi)) * alpha
-        slope = (contact * torch.exp(-(alpha**2) * r_sq) - value) / r_sq
+        value, slope = LESKernel._radial(r_sq, coefficient[0], derivatives=1)
         return value, slope
     amplitude, rate = coefficient.reshape(2, -1)
     weight = torch.exp2(-r_sq[:, None] * rate)
@@ -188,7 +181,7 @@ def _charges_of_frames(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The charges of the interactions in float64, shifted in the constrained channel.
 
-    Returns the charges with shape ``(N, C)``, the weights of the charged
+    Returns the charges with shape ``(N, C)``, the validity of the charged
     nodes and the frame of every node with shape ``(N,)``, and the number of
     charged nodes of every frame, at least one, with shape ``(F,)``.
     """
@@ -197,21 +190,21 @@ def _charges_of_frames(
     # Padding nodes belong to no frame and carry no charge.
     frame = frame_id_from_n_node(n_node_per_frame, n_total=n)
     valid = node_mask & node_validity_mask(n_node_per_frame, n)
-    weight = valid.to(torch.float64)
     q = torch.where(valid[:, None], charge.to(torch.float64), 0.0)
-    count = weight.new_zeros(frame_count).index_add(0, frame, weight)
+    count = q.new_zeros(frame_count).index_add(0, frame, valid.double())
     count = torch.clamp(count, min=1.0)
     if channel >= 0:
-        total = weight.new_zeros(frame_count).index_add(0, frame, q[:, channel])
+        total = q.new_zeros(frame_count).index_add(0, frame, q[:, channel])
         shift = (total - total_charge.to(torch.float64)) / count
         q = q.clone()
-        q[:, channel] = q[:, channel] - shift[frame] * weight
-    return q, weight, frame, count
+        q[:, channel] = q[:, channel] - shift[frame] * valid
+    return q, valid, frame, count
 
 
 def _direct_reference(
     coord: torch.Tensor,
     q: torch.Tensor,
+    valid: torch.Tensor,
     n_node_per_frame: torch.Tensor,
     coefficient: torch.Tensor,
     kernel: int,
@@ -219,7 +212,7 @@ def _direct_reference(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Potential, force and atomic virial over the explicit pairs of every frame."""
     n = coord.shape[0]
-    pairs = unordered_pair_index(n_node_per_frame)
+    pairs = unordered_pair_index(n_node_per_frame, valid)
     src, dst = pairs[0], pairs[1]
     d = coord[src] - coord[dst]
     value, slope = _kernel_and_slope(torch.sum(d * d, dim=-1), coefficient, kernel)
@@ -254,7 +247,7 @@ def _interaction_kernel(coefficient: torch.Tensor, kernel: int) -> Any:
 def _mesh_reference(
     coord: torch.Tensor,
     q: torch.Tensor,
-    weight: torch.Tensor,
+    valid: torch.Tensor,
     n_node_per_frame: torch.Tensor,
     box: torch.Tensor,
     coefficient: torch.Tensor,
@@ -306,7 +299,7 @@ def _mesh_reference(
             d_coord, d_strain = derivatives
             frame_force = -d_coord
             moment = frame_force[:, :, None] * coord[begin:end, None, :]
-            frame_weight = weight[begin:end]
+            frame_weight = valid[begin:end]
             count = torch.clamp(torch.sum(frame_weight), min=1.0)
             rest = (-d_strain[0] - torch.sum(moment, dim=0)) / count
             force[begin:end] = frame_force
@@ -360,15 +353,15 @@ def _reference(
         )
     if frame_count == 0 or coord.shape[0] == 0:
         return _zero_outputs(coord, charge, frame_count)
-    q, weight, frame, count = _charges_of_frames(
+    q, valid, frame, count = _charges_of_frames(
         charge, node_mask, n_node_per_frame, total_charge, channel
     )
-    coord = torch.where(weight[:, None] != 0, coord, 0.0)
     if periodic:
+        coord = torch.where(valid[:, None], coord, 0.0)
         potential, force, atom_virial = _mesh_reference(
             coord,
             q,
-            weight,
+            valid,
             n_node_per_frame,
             box.to(coord.device),
             coefficient,
@@ -379,15 +372,15 @@ def _reference(
         )
     else:
         potential, force, atom_virial = _direct_reference(
-            coord, q, n_node_per_frame, coefficient, kernel, prefactor
+            coord, q, valid, n_node_per_frame, coefficient, kernel, prefactor
         )
     virial = coord.new_zeros(frame_count, 9).index_add(0, frame, atom_virial)
     atom_energy = 0.5 * torch.sum(q * potential, dim=-1, keepdim=True)
-    gradient = potential * weight[:, None]
+    gradient = potential * valid[:, None]
     if channel >= 0:
         mean = coord.new_zeros(frame_count).index_add(0, frame, gradient[:, channel])
         gradient = gradient.clone()
-        gradient[:, channel] = gradient[:, channel] - (mean / count)[frame] * weight
+        gradient[:, channel] = gradient[:, channel] - (mean / count)[frame] * valid
     return (
         atom_energy,
         gradient.to(charge.dtype),

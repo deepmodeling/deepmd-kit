@@ -3,9 +3,8 @@
 # ruff: noqa: ANN001, ANN202
 """Smooth environment matrices for dense neighbor slots and directed edges.
 
-Direct calls can select the registered operators with ``DP_TRITON_INFER``.
-Importing this module also registers the forward and gradient schemas for
-loading exported programs. Model descriptors choose their own implementation.
+This module registers the forward and gradient schemas used by exported
+programs. Model descriptors construct their own environment matrices.
 
 For a neighbor displacement ``d`` with length ``L``, switch ``s`` and
 protection ``p``, the raw row is ``s(L) [1 / q, d / q²]`` with ``q = L + p``.
@@ -40,23 +39,19 @@ from torch.library import (
     wrap_triton,
 )
 
-from deepmd.dpmodel.math.safe_gradient import (
-    safe_for_vector_norm,
-)
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
+    edge_geometry,
     raw_edge_env_mat,
 )
 from deepmd.dpmodel.neighbor.graph.env import edge_env_mat as _edge_env_mat_reference
-from deepmd.execution.kernels.dispatch import (
-    triton_infer_level,
-)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 
 # Constant of the exponential switch ``compute_exp_sw`` (``a = C / rmin``).
 _EXP_SWITCH_C = 20.0
+_EDGE_BLOCK = 256
 
 try:
     import triton
@@ -65,12 +60,6 @@ try:
     TRITON_AVAILABLE = True
 except ImportError:
     TRITON_AVAILABLE = False
-
-__all__ = [
-    "TRITON_AVAILABLE",
-    "edge_env_mat",
-    "env_mat",
-]
 
 
 if TRITON_AVAILABLE:
@@ -85,7 +74,7 @@ if TRITON_AVAILABLE:
         """
         if USE_EXP:
             a = sw_c / rmin
-            inside = (L > 0.0) & (L < rmax)
+            inside = (L >= 0.0) & (L <= rmax)
             lc = tl.minimum(tl.maximum(L, 0.0), rmax)
             xarg = a * (lc - rmin)
             e = tl.exp(xarg)
@@ -406,7 +395,7 @@ def _switch_reference(
     """Eager smooth switch and its derivative (clamped-window semantics)."""
     if use_exp:
         a = _EXP_SWITCH_C / rmin
-        inside = (length > 0.0) & (length < rmax)
+        inside = (length >= 0.0) & (length <= rmax)
         lc = length.clamp(0.0, rmax)
         xarg = a * (lc - rmin)
         e = torch.exp(xarg)
@@ -422,17 +411,45 @@ def _switch_reference(
     return w, dw
 
 
+def _geometry_vjp(
+    d: Tensor,
+    norm: Tensor,
+    length: Tensor,
+    g_raw: Tensor,
+    g_sw: Tensor,
+    rcut: float,
+    rcut_smth: float,
+    protection: float,
+    use_exp_switch: bool,
+) -> Tensor:
+    """Differentiate the raw row in the geometry dtype before narrowing.
+
+    The switch and denominator use the padded length. The unit direction
+    uses the actual norm, with zero derivative at protected contact.
+    """
+    w, wp = _switch_reference(length, rcut_smth, rcut, use_exp_switch)
+    q = length + protection
+    inv_l = torch.where(norm > 0.0, 1.0 / norm, 0.0)
+    g_raw = g_raw.to(d.dtype)
+    radial = g_raw[..., 0] * (wp / q - w / q**2) + g_sw.to(d.dtype) * wp
+    if g_raw.shape[-1] == 1:
+        return (radial * inv_l)[..., None] * d
+    gv = g_raw[..., 1:4]
+    radial = radial + (gv * d).sum(-1) * (wp / q**2 - 2.0 * w / q**3)
+    return (radial * inv_l)[..., None] * d + (w / q**2)[..., None] * gv
+
+
 def _geometry(coord: Tensor, nlist: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Return occupancy, safe indices, displacements and protected slot lengths."""
     nf, nloc, nnei = nlist.shape
     mask = nlist >= 0
     j = torch.where(mask, nlist, torch.zeros_like(nlist))
     ci = coord[:, :nloc]
-    cj = torch.gather(coord, 1, j.reshape(nf, -1, 1).expand(-1, -1, 3)).reshape(
-        nf, nloc, nnei, 3
-    )
-    d = cj - ci[:, :, None, :]
-    length = safe_for_vector_norm(d, axis=-1)
+    cj = torch.gather(
+        coord, 1, j.reshape(nf, nloc * nnei, 1).expand(-1, -1, 3)
+    ).reshape(nf, nloc, nnei, 3)
+    d, length = edge_geometry(cj - ci[:, :, None, :])
+    length = length.squeeze(-1)
     length_safe = torch.where(mask, length, torch.ones_like(length))
     return mask, j, d, length_safe
 
@@ -469,7 +486,11 @@ def _env_mat_reference(
     safe_type = atype.clamp_min(0)
     avg = torch.where(real, mean[safe_type], 0.0)
     std = torch.where(real, stddev[safe_type], 1.0)
-    return (raw * occupied - avg) / std, d * occupied, sw * occupied
+    return (
+        (raw.to(coord.dtype) * occupied - avg) / std,
+        d.to(coord.dtype) * occupied,
+        sw.to(coord.dtype) * occupied,
+    )
 
 
 def _env_mat_grad_coord_reference(
@@ -490,32 +511,25 @@ def _env_mat_grad_coord_reference(
     nf, nloc, nnei = nlist.shape
     nall = coord.shape[1]
     mask, j, d, length_safe = _geometry(coord, nlist)
-    q = length_safe + protection
-    sw_raw, dsw_raw = _switch_reference(length_safe, rcut_smth, rcut, use_exp_switch)
-    w = sw_raw * mask
-    wp = dsw_raw * mask
-    # A protected pair at contact has a zero norm derivative.
-    inv_l = torch.where(mask & (length_safe > 0.0), 1.0 / length_safe, 0.0)
     std = torch.where((atype >= 0)[..., None, None], stddev[atype.clamp_min(0)], 1.0)
-    g_raw = (g_env / std).to(coord.dtype)
-    g0 = g_raw[..., 0]
-    if radial_only:
-        gdot = torch.zeros_like(g0)
-        gv = torch.zeros_like(d)
-    else:
-        gv = g_raw[..., 1:4]
-        gdot = (gv * d).sum(-1)
-    coef = (
-        g0 * (wp / q - w / q**2)
-        + gdot * (wp / q**2 - 2.0 * w / q**3)
-        + g_sw[..., 0].to(coord.dtype) * wp
-    ) * inv_l
-    g_d = coef[..., None] * d + (w / q**2)[..., None] * gv + g_diff.to(coord.dtype)
-    g_d = g_d * mask[..., None]
+    g_d = _geometry_vjp(
+        d,
+        length_safe,
+        length_safe,
+        g_env / std,
+        g_sw[..., 0],
+        rcut,
+        rcut_smth,
+        protection,
+        use_exp_switch,
+    )
+    g_d = torch.where(mask[..., None], g_d + g_diff, 0.0).to(coord.dtype)
 
     grad = torch.zeros(nf, nall, 3, dtype=coord.dtype, device=coord.device)
     grad = grad.scatter_add(
-        1, j.reshape(nf, -1, 1).expand(-1, -1, 3), g_d.reshape(nf, -1, 3)
+        1,
+        j.reshape(nf, nloc * nnei, 1).expand(-1, -1, 3),
+        g_d.reshape(nf, nloc * nnei, 3),
     )
     grad = grad.index_add(
         1, torch.arange(nloc, dtype=torch.int64, device=coord.device), -g_d.sum(2)
@@ -749,91 +763,6 @@ def _fwd_backward(ctx, g_env, g_diff, g_sw):
 _fwd_op.register_autograd(_fwd_backward, setup_context=_fwd_setup_context)
 
 
-def env_mat(
-    coord: Tensor,
-    nlist: Tensor,
-    atype: Tensor,
-    mean: Tensor,
-    stddev: Tensor,
-    rcut: float,
-    rcut_smth: float,
-    radial_only: bool = False,
-    protection: float = 0.0,
-    use_exp_switch: bool = False,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Evaluate a dense environment matrix and its displacement and switch rows.
-
-    Parameters
-    ----------
-    coord : Tensor
-        Extended coordinates with shape (nf, nall, 3) or (nf, nall * 3).
-    nlist : Tensor
-        Neighbor indices with shape (nf, nloc, nnei); ``< 0`` marks padding.
-    atype : Tensor
-        Local atom types with shape (nf, nloc), indexing ``mean`` and
-        ``stddev``. Negative types denote virtual centers with empty rows.
-    mean : Tensor
-        Per-type running average with shape (ntypes, nnei, 4) -- or (ntypes,
-        nnei, 1) when ``radial_only``.
-    stddev : Tensor
-        Per-type running standard deviation, same shape as ``mean``.
-    rcut : float
-        Neighbor cutoff radius, in the coordinate length unit.
-    rcut_smth : float
-        Inner radius where the smooth switch starts to decay.
-    radial_only : bool
-        Whether to emit only the radial channel (shape (..., 1)); otherwise the
-        full quartet (shape (..., 4)).
-    protection : float
-        Additive protection on the inverse distance, guarding division by zero.
-    use_exp_switch : bool
-        Whether to use the exponential switch instead of the quintic one.
-
-    Returns
-    -------
-    tuple of Tensor
-        ``(env_mat, diff, switch)`` with shapes (nf, nloc, nnei, 4 or 1),
-        (nf, nloc, nnei, 3), and (nf, nloc, nnei, 1).
-
-    Notes
-    -----
-    At ``DP_TRITON_INFER >= 1`` a CPU trace records the operator when
-    Triton is installed. Runtime device and precision select its implementation.
-    Scalar parameters are passed directly to avoid a host-to-device copy.
-    """
-    if coord.dim() == 2:
-        coord = coord.reshape(coord.shape[0], -1, 3)
-    if triton_infer_level() >= 1 and TRITON_AVAILABLE:
-        return _fwd_op(
-            coord,
-            nlist,
-            atype,
-            mean,
-            stddev,
-            rcut,
-            rcut_smth,
-            radial_only,
-            protection,
-            use_exp_switch,
-        )
-    return _env_mat_reference(
-        coord,
-        nlist,
-        atype,
-        mean,
-        stddev,
-        rcut,
-        rcut_smth,
-        radial_only,
-        protection,
-        use_exp_switch,
-    )
-
-
-# Edges per Triton program.
-_EDGE_BLOCK = 256
-
-
 def _edge_env_mat_grad_reference(
     edge_vec: Tensor,
     center_type: Tensor,
@@ -851,26 +780,20 @@ def _edge_env_mat_grad_reference(
     emitted switch is zeroed on masked edges, it enters the shared radial
     coefficient only on valid edges (mirroring the fused kernel).
     """
-    d = edge_vec
-    length_raw = safe_for_vector_norm(d, axis=-1)
-    inv_l = torch.where(
-        length_raw > 0.0, 1.0 / length_raw, torch.zeros_like(length_raw)
-    )
+    d, length_raw = edge_geometry(edge_vec)
+    length_raw = length_raw.squeeze(-1)
     valid = edge_mask.bool()
-    length = length_raw + (~valid).to(d.dtype)
-    denom = length + protection
-    sw, dsw = _switch_reference(length, rcut_smth, rcut, False)
-    g_raw = (g_env / dstd[center_type]).to(d.dtype)
-    g0 = g_raw[:, 0]
-    gv = g_raw[:, 1:4]
-    gdot = (gv * d).sum(-1)
-    gsw = torch.where(valid, g_sw[:, 0].to(d.dtype), 0.0)
-    coef = (
-        g0 * (dsw / denom - sw / denom**2)
-        + gdot * (dsw / denom**2 - 2.0 * sw / denom**3)
-        + gsw * dsw
-    ) * inv_l
-    return coef[:, None] * d + (sw / denom**2)[:, None] * gv
+    return _geometry_vjp(
+        d,
+        length_raw,
+        length_raw + (~valid).to(d.dtype),
+        g_env / dstd[center_type],
+        torch.where(valid, g_sw[:, 0], 0.0),
+        rcut,
+        rcut_smth,
+        protection,
+        False,
+    ).to(edge_vec.dtype)
 
 
 def _edge_env_mat_fwd_impl(
@@ -1012,75 +935,3 @@ def _edge_backward(ctx, g_env, g_sw):
 
 
 _edge_fwd_op.register_autograd(_edge_backward, setup_context=_edge_setup_context)
-
-
-def edge_env_mat(
-    edge_vec: Tensor,
-    center_type: Tensor,
-    davg: Tensor,
-    dstd: Tensor,
-    rcut: float,
-    rcut_smth: float,
-    protection: float = 0.0,
-    edge_mask: Tensor | None = None,
-    return_sw: bool = False,
-) -> Tensor | tuple[Tensor, Tensor]:
-    """Evaluate slot-independent environment rows on directed edges.
-
-    Parameters
-    ----------
-    edge_vec : Tensor
-        Relative vectors ``r_src - r_dst`` with shape (E, 3); padding edges must
-        carry a zero vector.
-    center_type : Tensor
-        Center (dst) atom type per edge with shape (E,), indexing the statistics.
-    davg : Tensor
-        Per-center-type mean with shape (ntypes, 4) (slot-independent).
-    dstd : Tensor
-        Per-center-type standard deviation, same shape as ``davg``.
-    rcut : float
-        Neighbor cutoff radius.
-    rcut_smth : float
-        Inner radius where the smooth (quintic) switch starts to decay.
-    protection : float
-        Additive protection on the inverse distance.
-    edge_mask : Tensor or None
-        Boolean valid-edge mask with shape (E,); invalid edges take
-        ``length + 1`` (matching the dense ``length + ~mask`` guard). When
-        ``None`` a zero-length threshold guard is used and the eager reference
-        serves the request.
-    return_sw : bool
-        When ``True``, also return the per-edge smooth switch (E, 1), zeroed on
-        padding edges (the strip type-pair gate consumes it). Mirrors the dense
-        :func:`env_mat`, which always returns the switch.
-
-    Returns
-    -------
-    Tensor
-        The per-edge environment matrix with shape (E, 4); or, when
-        ``return_sw`` is set, the tuple ``(env, sw)`` with ``sw`` of shape
-        (E, 1).
-
-    Notes
-    -----
-    The direct call records the operator at ``DP_TRITON_INFER >= 1`` with
-    Triton installed and an explicit edge mask. The registered backward
-    combines the environment and switch cotangents on the displacement
-    leaf. The caller must mask normalized rows on padding edges.
-    """
-    if triton_infer_level() >= 1 and TRITON_AVAILABLE and edge_mask is not None:
-        env, sw = _edge_fwd_op(
-            edge_vec, center_type, edge_mask, davg, dstd, rcut, rcut_smth, protection
-        )
-        return (env, sw) if return_sw else env
-    return _edge_env_mat_reference(
-        edge_vec,
-        center_type,
-        davg,
-        dstd,
-        rcut,
-        rcut_smth,
-        protection,
-        edge_mask=edge_mask,
-        return_sw=return_sw,
-    )

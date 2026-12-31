@@ -54,7 +54,6 @@ from .shapes import (
 )
 from .tables import (
     compressed_operator_arguments,
-    mega_eligible,
 )
 
 if TYPE_CHECKING:
@@ -123,7 +122,7 @@ def all_shapes_available() -> bool:
 def graph_layout_supported(descriptor: Any) -> bool:
     """Check whether a single reduction can evaluate the frozen tables."""
     return (
-        mega_eligible(descriptor)
+        profile.supports_compression_profile(descriptor)
         and not descriptor.has_message_passing()
         and not descriptor.has_additive_energy()
     )
@@ -303,13 +302,16 @@ class _CompressedDescriptor(torch.autograd.Function):
         descriptor, state = torch.ops.deepmd.dpa4c_graph_compress(
             edge_vec, *operator_args
         )
-        ctx.save_for_backward(state, edge_vec, source_order, source_row_ptr)
-        ctx.operator_args = operator_args
+        tensors = (edge_vec, *operator_args)
+        ctx.save_for_backward(
+            source_order, source_row_ptr, state, *tensors[:_TENSOR_INPUT_COUNT]
+        )
+        ctx.scalars = tensors[_TENSOR_INPUT_COUNT:]
         return descriptor
 
     @staticmethod
     def backward(ctx: Any, descriptor_gradient: torch.Tensor) -> tuple:
-        state, edge_vec, source_order, source_row_ptr = ctx.saved_tensors
+        source_order, source_row_ptr, *tensors = ctx.saved_tensors
         no_pair = descriptor_gradient.new_empty(0)
         (
             edge_gradient,
@@ -318,9 +320,8 @@ class _CompressedDescriptor(torch.autograd.Function):
             _pair_energy,
         ) = torch.ops.deepmd.dpa4c_graph_compress_backward(
             descriptor_gradient.contiguous(),
-            state,
-            edge_vec,
-            *ctx.operator_args,
+            *tensors,
+            *ctx.scalars,
             no_pair,
             no_pair,
         )

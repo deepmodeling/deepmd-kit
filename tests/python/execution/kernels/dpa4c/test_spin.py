@@ -18,12 +18,10 @@ from deepmd.execution.descriptors.dpa4c import (
 )
 from deepmd.execution.kernels.dpa4c.profile import (
     descriptor_profile,
+    supports_compression_profile,
 )
 from deepmd.execution.kernels.dpa4c.reference import (
     from_graph,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    mega_eligible,
 )
 
 from .support import (
@@ -128,7 +126,7 @@ def test_spin_compressed_matches_portable(
         spin_mode=spin_mode,
         **(_CLAMP if clamped else {}),
     )
-    assert mega_eligible(descriptor)
+    assert supports_compression_profile(descriptor)
     graph, atype = _build_graph(
         descriptor,
         canonical=True,
@@ -203,6 +201,18 @@ def test_spin_magnetic_force_splits_into_onsite_and_neighbour(spin_mode: str) ->
     for gradient, reference in zip(actual[1:], expected[1:3], strict=True):
         assert torch.count_nonzero(reference) > 0
         torch.testing.assert_close(gradient, reference, atol=8e-6, rtol=1e-4)
+
+    descriptor.enable_compression(0.5)
+    spin.requires_grad_()
+    from deepmd.execution.kernels.dpa4c.graph_compress import (
+        dpa4c_graph_compress,
+    )
+
+    value = dpa4c_graph_compress(descriptor, graph, atype, spin)
+    with torch.no_grad():
+        spin.add_(0.25)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(value.sum(), spin)
 
 
 @_GPU

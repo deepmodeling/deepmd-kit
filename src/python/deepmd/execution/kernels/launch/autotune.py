@@ -14,9 +14,6 @@ import logging
 from collections import (
     ChainMap,
 )
-from collections.abc import (
-    Callable,
-)
 from contextlib import (
     contextmanager,
 )
@@ -36,9 +33,6 @@ import torch
 from deepmd.cache import (
     BoundedCache,
 )
-from deepmd.dpmodel.serialization import (
-    CANONICAL_LOWER_KIND,
-)
 from deepmd.execution.kernels.dispatch import (
     triton_infer_level,
     tuning_device,
@@ -49,6 +43,7 @@ from deepmd.execution.runtime.device import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterable,
         Iterator,
     )
@@ -59,25 +54,20 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Fully fused canonical programs never execute the Triton graph kernels.
-TRITON_LOWER_KINDS = ("graph",)
-
-# Family name -> (tuner(model, level, device), lowest level, lower kinds or
-# None for all). Keying by name makes repeated registration (e.g. module
-# re-import) idempotent.
-Autotuner = Callable[[torch.nn.Module, int, torch.device], None]
-_AUTOTUNERS: dict[str, tuple[Autotuner, int, frozenset[str] | None]] = {}
-
-
 _Shape = tuple[int, ...]
+
+
+def device_table_key(name: str, keys: Iterable[str]) -> str:
+    """Match the longest whole-token prefix, or use the full name for a new GPU."""
+    matches = (gpu for gpu in keys if name == gpu or name.startswith(f"{gpu} "))
+    return max(matches, key=len, default=name)
 
 
 def device_table[Key, Config](
     name: str, tables: dict[str, dict[Key, Config]]
 ) -> dict[Key, Config]:
-    """Select the longest GPU name prefix ending on a whole token."""
-    matches = (gpu for gpu in tables if name == gpu or name.startswith(f"{gpu} "))
-    return tables.get(max(matches, key=len, default=""), {})
+    """Select the built-in table for a GPU."""
+    return tables.get(device_table_key(name, tables), {})
 
 
 class LaunchTables[Config]:
@@ -214,7 +204,14 @@ def best_launch(
 @torch.no_grad()
 def relative_peak_error(value: torch.Tensor, target: torch.Tensor) -> float:
     """Normalize the maximum absolute error by the reference peak."""
-    return float((value - target).abs().amax() / target.abs().amax().clamp_min(1e-30))
+    if value.shape != target.shape:
+        return float("inf")
+    dtype = torch.promote_types(
+        torch.float32, torch.promote_types(value.dtype, target.dtype)
+    )
+    reference = target.to(dtype)
+    error = (value.to(dtype) - reference).abs().amax()
+    return float(error / reference.abs().amax().clamp_min(1e-30))
 
 
 def launch_matches(
@@ -224,6 +221,8 @@ def launch_matches(
     """Bound the peak error of each output relative to its own reference scale."""
     actual = (outputs,) if isinstance(outputs, torch.Tensor) else outputs
     expected = (reference,) if isinstance(reference, torch.Tensor) else reference
+    if len(actual) != len(expected):
+        return False
     for value, target in zip(actual, expected, strict=True):
         # The training gate sums three bfloat16 products before the final
         # store. Allow for intermediate rounding against the float32 reference.
@@ -233,82 +232,48 @@ def launch_matches(
     return True
 
 
-def register_autotuner(
-    name: str,
-    tuner: Autotuner,
-    min_level: int = 2,
-    lower_kinds: tuple[str, ...] | None = None,
-) -> None:
-    """Register a kernel family's freeze-time tuner.
-
-    Parameters
-    ----------
-    name : str
-        Unique family identifier; a repeated name replaces the prior tuner.
-    tuner : Callable[[torch.nn.Module, int, torch.device], None]
-        Measures the keys ``model`` needs for this family that are not already
-        covered and registers the winners into the family's table. Receives
-        the resolved ``DP_TRITON_INFER`` level and the target CUDA device.
-    min_level : int, optional
-        Lowest ``DP_TRITON_INFER`` level at which the tuner runs, by default 2,
-        that of the Triton launch tables.
-    lower_kinds : tuple[str, ...] or None, optional
-        Lower kinds whose programs call the kernels of the family; a freeze
-        to another lower kind skips the tuner. By default it runs for every
-        lower kind.
-    """
-    _AUTOTUNERS[name] = (
-        tuner,
-        min_level,
-        None if lower_kinds is None else frozenset(lower_kinds),
-    )
-
-
 def run_autotune(
     model: torch.nn.Module, device: torch.device, lower_kind: str | CanonicalRoute
 ) -> None:
-    """Tune every registered kernel family for ``model`` on ``device``.
+    """Measure the launches used by the selected graph or compact evaluator.
 
-    Called by a freeze path after the model is built and before it is traced,
-    so the lookups made while tracing return freshly tuned choices. A no-op
-    off CUDA; each tuner runs from the level it registered with, for the lower
-    kinds it registered with.
-
-    Parameters
-    ----------
-    model : torch.nn.Module
-        The model about to be frozen; tuners walk it for their shape keys.
-    device : torch.device
-        The target CUDA device the artifact will run on.
-    lower_kind : str or CanonicalRoute
-        Ordinary lower kind or the compact evaluator selected for this snapshot.
+    Each tuner fills missing entries for the deployment device before tracing.
+    A measurement failure leaves the built-in defaults available to the trace.
     """
     if not is_nvidia(device) or not torch.cuda.is_available():
         return
-    level = triton_infer_level()
     route = None if isinstance(lower_kind, str) else lower_kind
-    if route is not None:
-        lower_kind = "graph" if route.engine is None else CANONICAL_LOWER_KIND
-    tuners = {
-        name: tuner
-        for name, (tuner, min_level, kinds) in _AUTOTUNERS.items()
-        if level >= min_level and (kinds is None or lower_kind in kinds)
-    }
     if route is not None and route.fitting_networks:
         from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
             tune_fitting_routes,
         )
 
-        tuners["graph_fitting_routes"] = partial(tune_fitting_routes, route=route)
-    for name, tuner in tuners.items():
-        # A tuning failure must degrade to the built-in / default tables rather
-        # than abort the freeze; the frozen artifact stays correct, only its
-        # launch choices are untuned for uncovered keys.
         try:
-            tuner(model, level, device)
+            tune_fitting_routes(model, route)
         except (ImportError, RuntimeError):
             log.warning(
-                "Autotuner %r failed; keeping the default launch choices.",
-                name,
+                "Autotuner graph_fitting_routes failed. Keeping default launches.",
                 exc_info=True,
+            )
+    graph = lower_kind == "graph" if route is None else route.engine is None
+    level = triton_infer_level()
+    if graph and level >= 2:
+        from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+            TRITON_AVAILABLE,
+        )
+
+        if not TRITON_AVAILABLE:
+            return
+        try:
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning import (
+                collect_model_sweep_specs,
+                tune_missing_configs,
+            )
+
+            specs = collect_model_sweep_specs(model, active_only=True)
+            if specs:
+                tune_missing_configs(specs, level=level, device=device)
+        except (ImportError, RuntimeError):
+            log.warning(
+                "DPA4 Triton tuning failed. Keeping default launches.", exc_info=True
             )

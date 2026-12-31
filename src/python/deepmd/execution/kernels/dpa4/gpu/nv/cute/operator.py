@@ -182,8 +182,8 @@ class _CuteSO2ValuePath:
         x_local : torch.Tensor
             Post-focus-compete local features with shape (E, F, D_m, Cf).
         rad_feat : torch.Tensor
-            Projected radial features with shape (E, D_m, C_wide); its ``l = 0``
-            slice is consumed by the attention aggregation.
+            Projected radial features with shape (E, lmax + 1, C_wide).
+            The attention aggregation reads the ``l = 0`` slice.
         """
         conv = self._conv
         if not self._runtime_supported(x, edge_cache, radial_feat):

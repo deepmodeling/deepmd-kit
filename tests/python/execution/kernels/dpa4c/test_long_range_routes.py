@@ -294,7 +294,7 @@ def test_the_route_tuner_measures_the_charge_network(
     monkeypatch.setattr(fitting_routes, "_measure", measure)
     monkeypatch.setenv("DP_NODE_TILE", "512")
     route = resolve_canonical_lower(model, device=env.DEVICE)
-    fitting_routes.tune_fitting_routes(model, 0, env.DEVICE, route=route)
+    fitting_routes.tune_fitting_routes(model, route)
     workload = fitting_routes._workload(route)
     assert workload.largest == 512
     assert set(tables) == {(workload, energy_key), (workload, charge_key)}

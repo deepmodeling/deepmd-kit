@@ -238,6 +238,8 @@ def _assert_close(
         assert value.dtype == (
             torch.float64 if name == "atom_energy" else torch.float32
         )
+        assert value.shape == reference.shape, name
+        assert torch.isfinite(value).all() and torch.isfinite(reference).all(), name
         scale = reference.abs().max().item()
         error = (value.double() - reference.double()).abs().max().item()
         assert error <= tolerance * scale, (name, error, scale)
@@ -245,32 +247,43 @@ def _assert_close(
             assert torch.all(value[-padding:] == 0), name
 
 
-def _check_first_frame(
+def _check_frames(
     system: tuple[torch.Tensor, ...],
     kernel: torch.nn.Module,
-    first: int,
     box: torch.Tensor | None = None,
     spacing: float = 1.0,
 ) -> tuple[torch.Tensor, ...]:
-    """Compare the leading frame with a separate call to the same operator."""
+    """Compare every frame with a separate call to the same operator."""
     coord, charge, node_mask, counts, total_charge = system
     together = latent_charge_sum(
         *system, kernel, 1, COULOMB_CONSTANT, box=box, spacing=spacing
     )
-    alone = latent_charge_sum(
-        coord[:first],
-        charge[:first],
-        node_mask[:first],
-        counts[:1],
-        total_charge[:1],
-        kernel,
-        1,
-        COULOMB_CONSTANT,
-        box=None if box is None else box[:1],
-        spacing=spacing,
-    )
-    for both, single in zip(together, alone, strict=True):
-        torch.testing.assert_close(both[: single.shape[0]], single, rtol=0, atol=0)
+    begin = 0
+    for f, n in enumerate(counts.tolist()):
+        nodes = slice(begin, begin + n)
+        frame = slice(f, f + 1)
+        alone = latent_charge_sum(
+            coord[nodes],
+            charge[nodes],
+            node_mask[nodes],
+            counts[frame],
+            total_charge[frame],
+            kernel,
+            1,
+            COULOMB_CONSTANT,
+            box=None if box is None else box[frame],
+            spacing=spacing,
+        )
+        part = tuple(
+            both[frame] if key == "virial" else both[nodes]
+            for key, both in zip(NAMES, together, strict=True)
+        )
+        # Moving an unaligned frame changes the direct sum's reduction order.
+        if box is None and begin % 32:
+            _assert_close(part, alone)
+        else:
+            torch.testing.assert_close(part, alone, rtol=0, atol=0)
+        begin += n
     return together
 
 
@@ -292,7 +305,7 @@ def test_invariants(kernel_name: str, n_node: list[int]) -> None:
     system = _system(n_node, 2, 0, 11, 0.0)
     coord = system[0]
     first = n_node[0]
-    together = _check_first_frame(system, KERNELS[kernel_name](), first)
+    together = _check_frames(system, KERNELS[kernel_name]())
     _, _, force, atom_virial, virial = together
     # Internal forces sum to zero per frame, and the virial of a frame is
     # sum_i r_i (x) f_i.
@@ -317,7 +330,12 @@ def test_reference_outputs_are_energy_derivatives(
     coord, charge, node_mask, n_node, total_charge = _system(
         [9, 6], 2, 2, 3, 0.0, device="cpu"
     )
-    coord = coord.clone().requires_grad_(True)
+    # Near contact the derivative must follow the same smooth potential as
+    # the energy. A valid site with zero charge can have a nonzero potential.
+    coord[1:4] = 0.0
+    coord[3, 0] = 5e-7
+    charge[4] = 0.0
+    coord = coord.requires_grad_(True)
     charge = charge.double().requires_grad_(True)
     atom_energy, charge_gradient, force, _, _ = _reference_of(
         (coord, charge, node_mask, n_node, total_charge),
@@ -671,7 +689,7 @@ def test_mesh_frames_are_independent() -> None:
     """Every periodic frame is evaluated on its own mesh, bit for bit."""
     n_node = [64, 200]
     system = _system(n_node, 2, 0, 11, 0.0)
-    _check_first_frame(system, KERNELS["sog"](), n_node[0], _cells(2, 9.0), spacing=0.5)
+    _check_frames(system, KERNELS["sog"](), _cells(2, 9.0), spacing=0.5)
 
 
 def _mesh_sizes(box: torch.Tensor, spacing: float) -> list[tuple[int, int, int]]:

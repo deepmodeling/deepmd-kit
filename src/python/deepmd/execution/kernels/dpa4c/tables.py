@@ -16,7 +16,7 @@ mode-mixing caches, the readout projections, and the sparse angular coupling
 tables are materialized once when compression is enabled.
 
 Channels from :math:`C_1` onward contribute only to degree zero. When
-:func:`build_low_rank_table` finds a basis that meets the interpolation error bounds,
+a low-rank basis meets the interpolation error bounds,
 single-type and few-type scans can read it in place of those channels.
 
 Degrees one and two dominate the readout and are contracted in closed form.
@@ -63,6 +63,7 @@ from .profile import (
     DescriptorProfile,
     bispectrum_layout,
     descriptor_profile,
+    supports_compression_profile,
 )
 
 if TYPE_CHECKING:
@@ -107,22 +108,6 @@ _LOW_RANK_SLOPE_LENGTH = 1.0
 _FOLDED_MODES = 4
 
 
-def mega_eligible(descriptor: Any) -> bool:
-    """Check for a supported float32 channel, degree and radial-mode profile.
-
-    Spin widths follow the descriptor profile and symmetry. Subsequent
-    blocks retain the widths of the first block. Device availability and
-    compiled shapes are independent of these table constraints.
-    """
-    return (
-        int(getattr(descriptor, "channels", -1)) in SUPPORTED_CHANNELS
-        and int(getattr(descriptor, "lmax", -1)) in SUPPORTED_LMAX
-        and int(getattr(descriptor, "radial_modes", -1)) in SUPPORTED_RADIAL_MODES
-        and str(getattr(descriptor, "precision", "")).lower() in ("float32", "single")
-        and not bool(getattr(descriptor, "_custom_degree_channels", False))
-    )
-
-
 def compression_ineligibility_reason(descriptor: Any) -> str | None:
     """Return why a DPA4C descriptor cannot build a compressed snapshot.
 
@@ -153,7 +138,7 @@ def compression_ineligibility_reason(descriptor: Any) -> str | None:
             "DPA4C compression requires descriptor precision `float32`, "
             f"got {descriptor.stddev.dtype}"
         )
-    if not mega_eligible(descriptor):
+    if not supports_compression_profile(descriptor):
         if getattr(descriptor, "_custom_degree_channels", False):
             return "DPA4C compression requires the standard degree profile"
         return (
@@ -326,7 +311,7 @@ def _pack_quintic(coefficients: torch.Tensor) -> torch.Tensor:
 
 
 @torch.inference_mode(False)
-@torch.enable_grad()
+@torch.no_grad()
 def _radial_knots(
     descriptor: Any,
     stride: float,
@@ -381,59 +366,38 @@ def _radial_knots(
         dtype=torch.float64,
         device=device,
     )
-    distance = (distance * float(stride)).requires_grad_(True)
+    distance = distance * float(stride)
+    direction = torch.ones_like(distance)
 
-    # === Step 1. Evaluate every tabulated distance map at the table knots ===
-    hidden = radial_embedding.call_hidden(radial_basis(distance[:, None]))
-    values = radial_embedding.call_output(hidden)
-    if radial_mode_head is not None:
-        values = torch.cat([values, radial_mode_head(hidden)], dim=-1)
+    def maps(radius: torch.Tensor) -> torch.Tensor:
+        hidden = radial_embedding.call_hidden(radial_basis(radius[:, None]))
+        values = radial_embedding.call_output(hidden)
+        if radial_mode_head is not None:
+            values = torch.cat([values, radial_mode_head(hidden)], dim=-1)
+        return values
 
-    # === Step 2. Differentiate each output channel independently ===
-    return _differentiate_knots(values, distance)
+    # Each knot depends only on its own distance. A unit tangent therefore
+    # differentiates every row and channel in one forward-mode pass.
+    def value_and_slope(radius: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.func.jvp(maps, (radius,), (direction,))
 
-
-def build_radial_table(
-    descriptor: Any,
-    stride: float = 0.002,
-    *,
-    knots: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tabulate the composed DPA4C radial branch and its mode profiles.
-
-    The table width is ``channels + radial_modes``: the leading block holds the
-    shared radial map read by every degree, and the trailing block holds the
-    shared mode profiles that each ordered type pair mixes.
-
-    Parameters
-    ----------
-    descriptor
-        DPA4C descriptor whose DPA4 radial modules define the table.
-    stride
-        Uniform distance spacing in Å.
-    knots
-        The knot data of the maps at this stride, as ``_radial_knots`` returns
-        it, or ``None`` to evaluate it here.
-
-    Returns
-    -------
-    table
-        Quintic coefficients with shape ``(S, 6 * (channels + radial_modes))``,
-        fp32.
-    info
-        CPU metadata ``[stride, table_max, rcut, eps, degree_floor]``, fp64.
-
-    Raises
-    ------
-    ValueError
-        If ``stride`` is not positive.
-    """
-    if stride <= 0.0:
-        raise ValueError(f"`stride` must be positive, got {stride}")
-    values, first, second = (
-        _radial_knots(descriptor, stride) if knots is None else knots
+    (values, first), (_, second) = torch.func.jvp(
+        value_and_slope, (distance,), (direction,)
     )
-    table = torch.stack(quintic_coefficients(values, first, second, stride), dim=1)
+    return values, first, second
+
+
+def _radial_tables(
+    descriptor: Any,
+    profile: DescriptorProfile,
+    stride: float,
+    knots: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack the direct table, metadata and optional basis from one fp64 spline."""
+    values, first, second = knots
+    coefficients = torch.stack(
+        quintic_coefficients(values, first, second, stride), dim=1
+    )
     info = torch.tensor(
         [
             float(stride),
@@ -445,14 +409,16 @@ def build_radial_table(
         dtype=torch.float64,
         device="cpu",
     )
-    return _pack_quintic(table), info
+    basis, expansion = _low_rank_table(profile, stride, values, first, coefficients)
+    return _pack_quintic(coefficients), info, basis, expansion
 
 
-def build_low_rank_table(
-    descriptor: Any,
-    stride: float = 0.002,
-    *,
-    knots: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+def _low_rank_table(
+    profile: DescriptorProfile,
+    stride: float,
+    values: torch.Tensor,
+    first: torch.Tensor,
+    coefficients: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Tabulate a low-rank basis of the scalar-only radial channels.
 
@@ -482,16 +448,6 @@ def build_low_rank_table(
     The expansion sums the basis functions in increasing order of their
     singular values so that smaller contributions enter first.
 
-    Parameters
-    ----------
-    descriptor
-        DPA4C descriptor whose DPA4 radial modules define the table.
-    stride
-        Uniform distance spacing in Å, equal to that of the radial table.
-    knots
-        The knot data of the maps at this stride, as ``_radial_knots`` returns
-        it, or ``None`` to evaluate it here.
-
     Returns
     -------
     basis_table
@@ -504,33 +460,16 @@ def build_low_rank_table(
         is the sum over ``k`` of ``basis_matrix[k, c]`` times basis function
         ``k``. Empty when no basis is adopted.
 
-    Raises
-    ------
-    ValueError
-        If ``stride`` is not positive.
     """
-    if stride <= 0.0:
-        raise ValueError(f"`stride` must be positive, got {stride}")
-    profile = descriptor_profile(
-        descriptor.channels,
-        descriptor.lmax,
-        descriptor.spin is not None,
-        descriptor.spin_mode,
-    )
 
     def empty() -> tuple[torch.Tensor, torch.Tensor]:
-        # Two distinct tensors, which the descriptor stores as two buffers.
-        device = descriptor.stddev.device
-        return (
-            torch.empty(0, dtype=torch.float32, device=device),
-            torch.empty(0, dtype=torch.float32, device=device),
+        # The table and expansion occupy distinct descriptor buffers.
+        return values.new_empty(0, dtype=torch.float32), values.new_empty(
+            0, dtype=torch.float32
         )
 
-    if profile.basis == 0 or int(descriptor.radial_modes) > _FOLDED_MODES:
+    if not profile.basis or values.shape[1] - profile.channels > _FOLDED_MODES:
         return empty()
-    values, first, second = (
-        _radial_knots(descriptor, stride) if knots is None else knots
-    )
     split = profile.degree_channels[1]
     scalar = slice(split, profile.channels)
     tiny = torch.finfo(torch.float64).tiny
@@ -556,9 +495,6 @@ def build_low_rank_table(
     # === Step 2. Bound value and derivative errors on each interval ===
     # Each quintic is linear in the endpoint data, so the same projection
     # applies to every coefficient, including the curvature terms.
-    coefficients = torch.stack(
-        quintic_coefficients(values, first, second, stride), dim=1
-    )
     direct = coefficients[:, :, scalar]
     basis = (direct / value_scale) @ subspace
     powers = torch.arange(6, device=direct.device, dtype=direct.dtype)[:, None]
@@ -591,34 +527,6 @@ def build_low_rank_table(
         dim=2,
     )
     return _pack_quintic(table), expansion.float().contiguous()
-
-
-def _differentiate_knots(
-    values: torch.Tensor,
-    coordinate: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Differentiate each tabulated channel twice with respect to ``coordinate``."""
-    first_columns = []
-    second_columns = []
-    for channel in range(int(values.shape[1])):
-        (first_channel,) = torch.autograd.grad(
-            values[:, channel].sum(),
-            coordinate,
-            create_graph=True,
-            retain_graph=True,
-        )
-        (second_channel,) = torch.autograd.grad(
-            first_channel.sum(),
-            coordinate,
-            retain_graph=True,
-        )
-        first_columns.append(first_channel)
-        second_columns.append(second_channel)
-    return (
-        values.detach(),
-        torch.stack(first_columns, dim=-1).detach(),
-        torch.stack(second_columns, dim=-1).detach(),
-    )
 
 
 def output_calibration(
@@ -673,8 +581,9 @@ def build_compression_artifacts(
         descriptor.spin_mode,
     )
     knots = _radial_knots(descriptor, stride)
-    table, info = build_radial_table(descriptor, stride, knots=knots)
-    basis_table, basis_matrix = build_low_rank_table(descriptor, stride, knots=knots)
+    table, info, basis_table, basis_matrix = _radial_tables(
+        descriptor, profile, stride, knots
+    )
     with torch.no_grad():
         readout_matrices = _build_readout_matrices(descriptor, profile, device)
     metadata, c_entry, c_value = _coupling_tables(profile)

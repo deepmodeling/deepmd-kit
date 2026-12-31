@@ -71,7 +71,7 @@ if TYPE_CHECKING:
 if CUTILE_AVAILABLE:
     import cuda.tile as ct
 
-__all__ = ["so2_mixing_stack"]
+__all__ = ["pack_weights", "so2_mixing_stack"]
 
 _HEADER = '''# SPDX-License-Identifier: LGPL-3.0-or-later
 """Generated cuTile SO(2) mixing stack: lmax={lmax} Cf={cf} layers={layers} BE={be}."""
@@ -269,9 +269,9 @@ def _module(layout: SO2TileLayout, n_layers: int, block_edges: int) -> ModuleTyp
     return generated_module(stem, _generate(layout, n_layers, block_edges))
 
 
-def pack_weights(
-    w0: Tensor, w1: Tensor, gw: Tensor, layout: SO2TileLayout
-) -> dict[str, Tensor]:
+def _pack_weights(
+    w0: Tensor, w1: Tensor, gw: Tensor, lmax: int, focus_dim: int
+) -> list[Tensor]:
     """Pad the stack weights to power-of-two degree groups and split them to fp16.
 
     The gate projection is expanded into one matrix per degree group whose column
@@ -288,16 +288,16 @@ def pack_weights(
         Per-layer ``m = 0`` and ``|m| = 1`` blocks, ``(n_layers, F, M, M)``.
     gw : Tensor
         Gate projection, ``(n_gated, F, Cf, lmax * Cf)``.
-    layout : SO2TileLayout
-        Configuration geometry.
+    lmax, focus_dim : int
+        Maximum degree and width per focus.
 
     Returns
     -------
-    dict[str, Tensor]
-        fp16 head and tail of the forward weights (``w0``, ``w1``), the gate
-        projections (``g0``, ``g1``), and the transposes the backward needs
-        (``t0``, ``t1``, ``q0``, ``q1``).
+    list[Tensor]
+        Consecutive fp16 head and tail pairs for the two order blocks
+        and the corresponding gate projections.
     """
+    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     n_layers, n_focus = w0.shape[:2]
     cf = layout.focus_dim
     device = w0.device
@@ -309,60 +309,42 @@ def pack_weights(
     gate0[:, :, :, :cf] = torch.eye(cf, device=device, dtype=gw.dtype)
     gate0[:, :, :, cf : layout.n_m0 * cf] = gw
     gate1 = gw.new_zeros(n_layers - 1, n_focus, cf, layout.width_m1)
-    # Degree ``o`` of the ``|m| = 1`` group takes gate ``o mod lmax``, and that
-    # group holds exactly two degrees per order, so the mapping is the gate
-    # projection repeated once.
+    # Both signs of order one use the same degree-to-gate mapping.
     gate1[:, :, :, : layout.n_m1 * cf] = gw.repeat(1, 1, 1, 2)
 
-    packed: dict[str, Tensor] = {}
-    for name, tensor in (
-        ("w0", padded0),
-        ("w1", padded1),
-        ("g0", gate0),
-        ("g1", gate1),
-    ):
-        packed[name + "h"], packed[name + "l"] = split_fp16(tensor)
-    # The backward reads the same four matrices transposed. Narrowing commutes
-    # with transposition elementwise, so the transposed halves are the transposes
-    # of the halves -- bit-identical, at half the number of splits.
-    for source, target in (("w0", "t0"), ("w1", "t1"), ("g0", "q0"), ("g1", "q1")):
-        for half in ("h", "l"):
-            packed[target + half] = packed[source + half].transpose(-1, -2).contiguous()
-    return packed
+    return [
+        half
+        for tensor in (padded0, padded1, gate0, gate1)
+        for half in split_fp16(tensor)
+    ]
 
 
-def _launch_forward(
-    u0: Tensor, packed: dict[str, Tensor], layout: SO2TileLayout
-) -> Tensor:
+# The opaque boundary preserves the fp16 rounding used by both directions.
+pack_weights = torch.library.custom_op("sezm_cutile::pack_weights", mutates_args=())(
+    _pack_weights
+)
+pack_weights.register_fake(_pack_weights)
+
+
+def _launch_forward(u0: Tensor, packed: list[Tensor], layout: SO2TileLayout) -> Tensor:
     """Run the fused stack and return the edge-major ``(E, F, ROW)`` activation."""
     n_focus, n_edge, row = u0.shape
     out = u0.new_empty((n_edge, n_focus, row))
     if n_edge == 0:
         return out
     config = tile_config("mixing_stack_fwd", layout.key, device=u0.device)
-    module = _module(layout, packed["w0h"].shape[0], config.tile)
+    module = _module(layout, packed[0].shape[0], config.tile)
     ct.launch(
         torch.cuda.current_stream(u0.device),
         (math.ceil(n_edge / config.tile), n_focus),
         kernel_variant(module.stack_forward, **config.hints),
-        (
-            u0,
-            out,
-            packed["w0h"],
-            packed["w0l"],
-            packed["w1h"],
-            packed["w1l"],
-            packed["g0h"],
-            packed["g0l"],
-            packed["g1h"],
-            packed["g1l"],
-        ),
+        (u0, out, *packed),
     )
     return out
 
 
 def _launch_backward(
-    u0: Tensor, grad_out: Tensor, packed: dict[str, Tensor], layout: SO2TileLayout
+    u0: Tensor, grad_out: Tensor, packed: list[Tensor], layout: SO2TileLayout
 ) -> Tensor:
     """Return the gradient of the fused stack with respect to its input."""
     n_focus, n_edge, _ = u0.shape
@@ -370,53 +352,35 @@ def _launch_backward(
     if n_edge == 0:
         return grad_in
     config = tile_config("mixing_stack_bwd", layout.key, device=u0.device)
-    module = _module(layout, packed["w0h"].shape[0], config.tile)
+    module = _module(layout, packed[0].shape[0], config.tile)
+    # Transposition commutes with each elementwise split. Only the
+    # coordinate adjoint reads the transposed planes.
+    transposed = [weight.transpose(-1, -2).contiguous() for weight in packed]
     ct.launch(
         torch.cuda.current_stream(u0.device),
         (math.ceil(n_edge / config.tile), n_focus),
         kernel_variant(module.stack_backward, **config.hints),
-        (
-            u0,
-            grad_out,
-            grad_in,
-            packed["w0h"],
-            packed["w0l"],
-            packed["w1h"],
-            packed["w1l"],
-            packed["g0h"],
-            packed["g0l"],
-            packed["g1h"],
-            packed["g1l"],
-            packed["t0h"],
-            packed["t0l"],
-            packed["t1h"],
-            packed["t1l"],
-            packed["q0h"],
-            packed["q0l"],
-            packed["q1h"],
-            packed["q1l"],
-        ),
+        (u0, grad_out, grad_in, *packed, *transposed),
     )
     return grad_in
 
 
 @torch.library.custom_op("sezm_cutile::mixing_stack", mutates_args=())
-def _stack_op(
+def so2_mixing_stack(
     u0: Tensor,
-    w0: Tensor,
-    w1: Tensor,
-    gw: Tensor,
+    packed: list[Tensor],
     lmax: int,
     focus_dim: int,
 ) -> Tensor:
+    """Run the gated SO(2) mixing stack and return the edge-major activation."""
     if u0.shape[1] == 0:
         return u0.new_empty((0, u0.shape[0], u0.shape[2]))
     layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
-    return _launch_forward(u0.contiguous(), pack_weights(w0, w1, gw, layout), layout)
+    return _launch_forward(u0.contiguous(), packed, layout)
 
 
-@_stack_op.register_fake
-def _(u0, w0, w1, gw, lmax, focus_dim):
+@so2_mixing_stack.register_fake
+def _(u0, packed, lmax, focus_dim):
     n_focus, n_edge, row = u0.shape
     return u0.new_empty((n_edge, n_focus, row))
 
@@ -425,9 +389,7 @@ def _(u0, w0, w1, gw, lmax, focus_dim):
 def _stack_bwd_op(
     u0: Tensor,
     grad_out: Tensor,
-    w0: Tensor,
-    w1: Tensor,
-    gw: Tensor,
+    packed: list[Tensor],
     lmax: int,
     focus_dim: int,
 ) -> Tensor:
@@ -437,34 +399,27 @@ def _stack_bwd_op(
     return _launch_backward(
         u0.contiguous(),
         grad_out.contiguous(),
-        pack_weights(w0, w1, gw, layout),
+        packed,
         layout,
     )
 
 
 @_stack_bwd_op.register_fake
-def _(u0, grad_out, w0, w1, gw, lmax, focus_dim):
+def _(u0, grad_out, packed, lmax, focus_dim):
     return torch.empty_like(u0)
 
 
 def _stack_setup(ctx, inputs, output):
-    u0, w0, w1, gw, lmax, focus_dim = inputs
-    ctx.save_for_backward(u0, w0, w1, gw)
+    u0, packed, lmax, focus_dim = inputs
+    ctx.save_for_backward(u0, *packed)
     ctx.meta = (lmax, focus_dim)
 
 
 def _stack_backward_rule(ctx, grad_out):
-    u0, w0, w1, gw = ctx.saved_tensors
+    u0, *packed = ctx.saved_tensors
     lmax, focus_dim = ctx.meta
-    grad_u0 = _stack_bwd_op(u0, grad_out, w0, w1, gw, lmax, focus_dim)
-    return grad_u0, None, None, None, None, None
+    grad_u0 = _stack_bwd_op(u0, grad_out, packed, lmax, focus_dim)
+    return grad_u0, [None] * len(packed), None, None
 
 
-_stack_op.register_autograd(_stack_backward_rule, setup_context=_stack_setup)
-
-
-def so2_mixing_stack(
-    u0: Tensor, w0: Tensor, w1: Tensor, gw: Tensor, lmax: int, focus_dim: int
-) -> Tensor:
-    """Run the gated SO(2) mixing stack and return the edge-major activation."""
-    return _stack_op(u0, w0, w1, gw, lmax, focus_dim)
+so2_mixing_stack.register_autograd(_stack_backward_rule, setup_context=_stack_setup)

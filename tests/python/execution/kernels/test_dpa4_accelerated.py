@@ -499,6 +499,18 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         )
 
 
+def test_launch_validation_preserves_the_reference_shape_and_scale() -> None:
+    """A zero half-precision output must match without accepting broadcasting."""
+    from deepmd.execution.kernels.launch.autotune import (
+        launch_matches,
+    )
+
+    zeros = torch.zeros(3, 4, dtype=torch.float16)
+    assert launch_matches(zeros, zeros)
+    assert not launch_matches(zeros[0].float(), zeros.float())
+    assert not launch_matches((zeros,), (zeros, zeros))
+
+
 def test_launch_tables_follow_the_current_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

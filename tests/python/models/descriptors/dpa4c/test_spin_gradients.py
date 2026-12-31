@@ -18,8 +18,8 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
-    mega_eligible,
+from deepmd.execution.kernels.dpa4c.profile import (
+    supports_compression_profile,
 )
 from deepmd.execution.runtime import (
     env,
@@ -363,7 +363,7 @@ def test_inline_spin_preset_round_trip_trains_the_spin_gate() -> None:
     assert model.atomic_model.descriptor.serialize()["@version"] == 5
     restored = type(model).deserialize(model.serialize()).to("cpu")
     descriptor = restored.atomic_model.descriptor
-    assert mega_eligible(descriptor)
+    assert supports_compression_profile(descriptor)
     coord = torch.tensor([[[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]]], dtype=torch.float32)
     atype = torch.tensor([[0, 1]], dtype=torch.int64)
     spin = torch.tensor([[[1.5, 0.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float32)

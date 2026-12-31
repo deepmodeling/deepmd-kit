@@ -97,6 +97,10 @@ class _Workload:
     fingerprint: tuple[int, ...]
     largest: int
     prepare_block: Callable[[Any], Callable[..., Any]] | None
+    types: int
+    cutoff: float
+    spin: bool
+    pair: bool
 
 
 _ROUTE_TABLES: BoundedCache[tuple[_Workload, tuple], tuple[int, ...]] = BoundedCache()
@@ -167,12 +171,9 @@ def _workload(
     ``None`` for the function measures the head alone on synthetic descriptor
     rows. Direct calls to the native routed operator can also force a choice.
 
-    Measurements are shared by device, fingerprint, run bound, preparation
-    function and network key. These identify the available fitting kernels
-    and the run sizes they serve. The sampled block also depends on the
-    descriptor cutoff, type count, spin and pair potential. Those properties
-    do not partition the cache, so a reused table describes the original
-    samples only. Tracing reads the cached fingerprint without querying CUDA.
+    The cache distinguishes the synthetic compositions, neighborhood and
+    operators in the timed block. Tracing reads the cached fingerprint
+    without querying CUDA.
     """
     from deepmd.execution.kernels.fitting.graph import (
         node_tile,
@@ -182,10 +183,22 @@ def _workload(
     assert route.device is not None
     if fingerprint is None:
         fingerprint = _fingerprint(route.device)
+    learned, pair = route.parts
+    descriptor = learned.descriptor
     largest, prepare_block = route.engine.fitting_workload(
-        route.parts.learned.descriptor, node_tile(), MAX_RUN_NODES
+        descriptor, node_tile(), MAX_RUN_NODES
     )
-    return _Workload(route.device, fingerprint, largest, prepare_block)
+    block = prepare_block is not None
+    return _Workload(
+        route.device,
+        fingerprint,
+        largest,
+        prepare_block,
+        types=min(SYNTHETIC_TYPES, int(descriptor.get_ntypes())),
+        cutoff=float(descriptor.get_rcut()) if block else 0.0,
+        spin=block and getattr(descriptor, "spin", None) is not None,
+        pair=block and pair is not None,
+    )
 
 
 def fitting_routes(route: CanonicalRoute) -> list[list[int]]:
@@ -278,14 +291,13 @@ class _RouteBench:
         )
 
         assert route.parts is not None
-        descriptor = route.parts.learned.descriptor
         device = workload.device
         self.fitting = copy.deepcopy(fitting).to(device).eval()
         self.network = fitting_operator_arguments(self.fitting)
         self.atom_bias = atom_bias.to(device)
         self.device = device
         self.generator = torch.Generator(device=device).manual_seed(SEED)
-        self.types = min(SYNTHETIC_TYPES, int(descriptor.get_ntypes()))
+        self.types = workload.types
         self.atype = torch.randint(
             0, self.types, (workload.largest,), device=device, generator=self.generator
         )
@@ -486,7 +498,7 @@ class _BlockBench(_RouteBench):
         assert route.parts is not None and workload.prepare_block is not None
         learned, pair_potential = route.parts
         device = workload.device
-        self.rcut = float(learned.descriptor.get_rcut())
+        self.rcut = workload.cutoff
         self.one_type = torch.zeros_like(self.atype)
         self.descriptor = copy.deepcopy(learned.descriptor).to(device).eval()
         self.operator = workload.prepare_block(self.descriptor)
@@ -494,7 +506,7 @@ class _BlockBench(_RouteBench):
             None if pair_potential is None else pair_potential.pair_table.to(device)
         )
         self.spin = None
-        if getattr(self.descriptor, "spin", None) is not None:
+        if workload.spin:
             moments = torch.randn(
                 workload.largest, 3, device=device, generator=self.generator
             )
@@ -717,33 +729,8 @@ def _tune_network(
     )
 
 
-def tune_fitting_routes(
-    model: torch.nn.Module,
-    level: int,
-    device: torch.device,
-    *,
-    route: CanonicalRoute,
-) -> None:
-    """Measure the fitting routes of a compact energy model on ``device``.
-
-    The routes of the energy fitting and, for a long-range module that the
-    fused long-range operator evaluates, of its charge network are measured
-    one network at a time. A no-op for a model that does not take a fused
-    fitting-routed canonical operator.
-
-    Parameters
-    ----------
-    model : torch.nn.Module
-        The model about to be frozen.
-    level : int
-        The ``DP_TRITON_INFER`` level, which the measurement does not read.
-    device : torch.device
-        Target supplied by the autotuner. The compact route carries its
-        resolved CUDA index for both measurement and tracing.
-    route : CanonicalRoute
-        Compact execution plan of the deployment snapshot.
-    """
-    del level, device
+def tune_fitting_routes(model: torch.nn.Module, route: CanonicalRoute) -> None:
+    """Measure the fitting networks selected by the compact deployment plan."""
     from deepmd.execution.bindings.vacuum import (
         fused_atom_bias,
     )

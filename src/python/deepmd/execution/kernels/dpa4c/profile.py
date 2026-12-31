@@ -19,6 +19,10 @@ from deepmd.dpmodel.descriptor.dpa4c_nn import (
     derive_bispectrum_ranks,
     derive_degree_channels,
 )
+from deepmd.dpmodel.descriptor.dpa4c_nn.geometry import (
+    SUPPORTED_CHANNELS,
+    SUPPORTED_LMAX,
+)
 from deepmd.dpmodel.descriptor.dpa4c_nn.spin import (
     SpinLayout,
 )
@@ -29,8 +33,6 @@ from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 
-SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
-SUPPORTED_LMAX = (2, 3, 4)
 SUPPORTED_RADIAL_MODES = (0, 2, 4, 8)
 
 #: Heads of the attention, a width the compiled operator specializes on.
@@ -43,6 +45,22 @@ STATE_WIDTH = 16
 # ``low_rank_basis`` on the device side; absent widths admit none.
 _LOW_RANK_BASIS = {64: 32, 128: 32}
 _NATIVE_LOW_RANK_BASIS = {128: 64}
+
+
+def supports_compression_profile(descriptor: Any) -> bool:
+    """Check for a supported float32 channel, degree and radial-mode profile.
+
+    Spin widths follow the descriptor profile and symmetry. Subsequent
+    blocks retain the widths of the first block. Device availability and
+    compiled shapes are independent of these table constraints.
+    """
+    return (
+        int(getattr(descriptor, "channels", -1)) in SUPPORTED_CHANNELS
+        and int(getattr(descriptor, "lmax", -1)) in SUPPORTED_LMAX
+        and int(getattr(descriptor, "radial_modes", -1)) in SUPPORTED_RADIAL_MODES
+        and str(getattr(descriptor, "precision", "")).lower() in ("float32", "single")
+        and not bool(getattr(descriptor, "_custom_degree_channels", False))
+    )
 
 
 @dataclass(frozen=True)
@@ -60,7 +78,8 @@ class DescriptorProfile:
     ranks
         Bispectrum probe rank of each degree from one through ``lmax``.
     moment_width
-        Flat moment width :math:`S=\sum_\ell(2\ell+1)C_\ell`.
+        Geometric width :math:`\sum_\ell(2\ell+1)C_\ell` plus
+        ``spin.moment_width`` for a spin-conditioned descriptor.
     output_width
         Invariant descriptor width consumed by the fitting network.
     bispectrum_base

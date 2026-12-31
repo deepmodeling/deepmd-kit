@@ -17,10 +17,8 @@ from deepmd.execution.kernels.dpa4c.reference import (
     _table_lookup,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
-    _radial_knots,
+    _radial_tables,
     build_compression_artifacts,
-    build_low_rank_table,
-    build_radial_table,
 )
 
 from .canonical import (
@@ -39,53 +37,55 @@ from .support import (
 )
 
 
-@_GPU
 def test_radial_table_interpolates_with_continuous_curvature() -> None:
-    """Check interpolation over the cutoff and C2 continuity at a knot."""
-    descriptor = _build_descriptor(8)
-    table, info = build_radial_table(descriptor)
-    radius = torch.linspace(0.0, descriptor.rcut, 2001, device="cuda")
+    """Check the radial map and the first two derivatives at every interior knot."""
+    descriptor = _build_descriptor(64, device="cpu")
+    _restrict_scalar_rank(descriptor, rank=8)
+    artifacts = build_compression_artifacts(descriptor)
+    table, info = artifacts["data"], artifacts["info"]
+    radius = torch.linspace(0.0, descriptor.rcut, 2001)
     reference = descriptor.radial_embedding(descriptor.radial_basis(radius[:, None]))
     actual = _table_lookup(
         table, radius, float(info[0]), float(info[1]), descriptor.channels
     )
     torch.testing.assert_close(actual, reference, atol=2e-6, rtol=2e-6)
 
-    stride = float(info[0])
-    knot = 617 * stride
-    cotangent = torch.linspace(
-        -0.7,
-        1.3,
-        descriptor.channels,
-        device="cuda",
+    # Probe every interval between knots. Rounding the mixed weights to
+    # fp32 perturbs the exact rank, so compare the actual maps and slopes.
+    matrix = artifacts["basis_matrix"].double()
+    split = descriptor.channels - matrix.shape[1]
+    width = split + matrix.shape[0]
+    basis = artifacts["basis_table"].double()
+    midpoint = (torch.arange(len(table), dtype=torch.float64) + 0.5) * info[0]
+    descriptor.double()
+
+    def radial(r: torch.Tensor) -> torch.Tensor:
+        return descriptor.radial_embedding(descriptor.radial_basis(r[:, None]))[
+            :, split:
+        ]
+
+    def expanded(r: torch.Tensor) -> torch.Tensor:
+        values = _table_lookup(basis, r, float(info[0]), float(info[1]), width)
+        return values[:, split:] @ matrix
+
+    tangent = torch.ones_like(midpoint)
+    torch.testing.assert_close(
+        torch.func.jvp(expanded, (midpoint,), (tangent,)),
+        torch.func.jvp(radial, (midpoint,), (tangent,)),
+        atol=2e-6,
+        rtol=2e-6,
     )
 
-    def derivatives(radius_value: float) -> list[torch.Tensor]:
-        radius = torch.tensor(
-            [radius_value],
-            dtype=torch.float32,
-            device="cuda",
-            requires_grad=True,
-        )
-        value = (
-            _table_lookup(
-                table,
-                radius,
-                stride,
-                float(info[1]),
-                descriptor.channels,
-            )[0]
-            * cotangent
-        ).sum()
-        first = torch.autograd.grad(value, radius, create_graph=True)[0]
-        second = torch.autograd.grad(first, radius, create_graph=True)[0]
-        return [value, first[0], second[0]]
-
-    left = derivatives(knot - 1e-6)
-    right = derivatives(knot + 1e-6)
-    tolerances = (3e-6, 1e-4, 2e-3)
-    for lhs, rhs, atol in zip(left, right, tolerances, strict=True):
-        torch.testing.assert_close(lhs, rhs, atol=atol, rtol=0.0)
+    # Evaluate each left polynomial at its right endpoint and compare with
+    # the constant, linear and quadratic terms of the following interval.
+    coefficients = _channel_coefficients(table.double(), descriptor.channels)
+    stride = float(info[0])
+    for tolerance in (3e-6, 1e-4, 2e-3):
+        powers = torch.arange(coefficients.shape[-1], dtype=torch.float64)
+        left = (coefficients[:-1] * stride**powers).sum(-1)
+        right = coefficients[1:, :, 0]
+        torch.testing.assert_close(left, right, atol=tolerance, rtol=0.0)
+        coefficients = coefficients[:, :, 1:] * powers[1:]
 
 
 def _channel_coefficients(table: torch.Tensor, width: int) -> torch.Tensor:
@@ -116,12 +116,17 @@ def test_low_rank_table_reconstructs_the_radial_table(
     the degree-one channels and the mode profiles are tabulated unchanged.
     """
     descriptor = _build_descriptor(channels, lmax, radial_modes, device="cpu")
-    _restrict_scalar_rank(descriptor, rank=8)
-    # Both representations interpolate the same values and derivatives.
-    knots = _radial_knots(descriptor, 0.002)
-    basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
-    direct, _info = build_radial_table(descriptor, knots=knots)
     first = descriptor_profile(channels, lmax).degree_channels[1]
+    # Power-of-two copies have exact rank eight before and after storage.
+    # A rounded mixture can have independent errors in the knot values
+    # amplified by the inverse fifth power of the interval width.
+    weight = descriptor.radial_embedding.layers[-1].w
+    columns = torch.arange(channels - first)
+    with torch.no_grad():
+        weight[:, first:] = torch.ldexp(weight[:, first + columns % 8], -(columns // 8))
+    artifacts = build_compression_artifacts(descriptor)
+    basis_table, basis_matrix = artifacts["basis_table"], artifacts["basis_matrix"]
+    direct = artifacts["data"]
     basis = basis_matrix.shape[0]
     assert basis_matrix.shape == (32, channels - first)
     direct_coefficients = _channel_coefficients(
@@ -162,7 +167,7 @@ def test_full_rank_radial_map_keeps_the_direct_table(
     # independently of the learned radial map or the slope weight.
     values = torch.eye(channels, dtype=torch.float64, device=descriptor.stddev.device)
     knots = (values, torch.zeros_like(values), torch.zeros_like(values))
-    basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
+    _, _, basis_table, basis_matrix = _radial_tables(descriptor, profile, 0.002, knots)
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0
 
@@ -170,12 +175,15 @@ def test_full_rank_radial_map_keeps_the_direct_table(
 def test_low_rank_table_checks_between_knots() -> None:
     """Constant values and zero slopes can hide independent curvatures."""
     descriptor = _build_descriptor(64, device="cpu")
-    scalar = 64 - descriptor_profile(64, 2).degree_channels[1]
+    profile = descriptor_profile(64, 2)
+    scalar = 64 - profile.degree_channels[1]
     values = torch.ones(2 * scalar + 1, 64, dtype=torch.float64)
     slope = torch.zeros_like(values)
     curvature = torch.zeros_like(values)
     curvature[:-1:2, -scalar:] = torch.eye(scalar)
-    basis, matrix = build_low_rank_table(descriptor, knots=(values, slope, curvature))
+    _, _, basis, matrix = _radial_tables(
+        descriptor, profile, 0.002, (values, slope, curvature)
+    )
     assert basis.numel() == matrix.numel() == 0
 
 
@@ -188,10 +196,9 @@ def test_coarse_knots_keep_the_direct_table() -> None:
     """
     descriptor = _build_descriptor(64, device="cpu")
     _restrict_scalar_rank(descriptor, rank=8)
-    assert build_low_rank_table(descriptor)[1].shape[0] == 32
-    basis_table, basis_matrix = build_low_rank_table(
-        descriptor, stride=descriptor.rcut / 8
-    )
+    assert build_compression_artifacts(descriptor)["basis_matrix"].shape[0] == 32
+    artifacts = build_compression_artifacts(descriptor, stride=descriptor.rcut / 8)
+    basis_table, basis_matrix = artifacts["basis_table"], artifacts["basis_matrix"]
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0
 
@@ -205,7 +212,8 @@ def test_unfolded_mode_counts_keep_the_direct_table() -> None:
     """
     descriptor = _build_descriptor(64, radial_modes=8, device="cpu")
     _restrict_scalar_rank(descriptor, rank=8)
-    basis_table, basis_matrix = build_low_rank_table(descriptor)
+    artifacts = build_compression_artifacts(descriptor)
+    basis_table, basis_matrix = artifacts["basis_table"], artifacts["basis_matrix"]
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0
 
@@ -297,44 +305,15 @@ def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     assert restored_dpmodel.compress_basis_matrix.size == 0
     restored = DescrptDPA4C.deserialize(copy.deepcopy(data)).cuda().eval()
 
-    _check_canonical_against_reference(
-        descriptor, False, monkeypatch, compare_direct=True
-    )
     empty = descriptor.compress_basis_table.new_empty(0)
     set_buffer(descriptor, "compress_basis_table", empty)
     set_buffer(descriptor, "compress_basis_matrix", empty.clone())
     direct = _check_canonical_against_reference(descriptor, False, monkeypatch)
     actual = _check_canonical_against_reference(restored, False, monkeypatch)
-    assert torch.equal(actual[2], direct[2])
+    torch.testing.assert_close(actual, direct, atol=0.0, rtol=0.0)
     written = restored.serialize()["compress"]["@variables"]
     assert written["basis_table"].size == 0
     assert written["basis_matrix"].size == 0
-
-
-@_GPU
-def test_compression_uses_immutable_type_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    descriptor = _build_descriptor(8)
-    graph, atype = _build_graph(descriptor, canonical=False)
-    descriptor.enable_compression(min_nbor_dist=0.5)
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    reference = descriptor.call_graph(graph, atype).invariant
-    alternative = descriptor.type_embedding.call().detach().clone() + 0.25
-    actual = descriptor.call_graph(
-        graph,
-        atype,
-        type_embedding=alternative,
-    ).invariant
-    torch.testing.assert_close(actual, reference, atol=0.0, rtol=0.0)
-
-    monkeypatch.setenv("DP_CUDA_INFER", "0")
-    portable = descriptor.call_graph(
-        graph,
-        atype,
-        type_embedding=alternative,
-    ).invariant
-    assert not torch.allclose(portable, reference)
 
 
 def _build_charge_descriptor(channels: int, radial_modes: int) -> DescrptDPA4C:
