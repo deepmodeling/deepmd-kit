@@ -6,6 +6,7 @@ import unittest
 import warnings
 
 import numpy as np
+import pytest
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
@@ -32,12 +33,16 @@ from ...cases.models.dpa4 import (
 from ...cases.training.config import (
     normalize_model,
 )
+from ..support.dpa4_parity import (
+    perturb_parameters,
+)
 
 
 class TestGetModelDPA4(unittest.TestCase):
     def setUp(self) -> None:
         self.device = env.DEVICE
 
+    @pytest.mark.usefixtures("deterministic_reductions")
     def test_get_model_normalized_config(self) -> None:
         """Direct and normalized presets preserve parameter order and predictions."""
         config = {
@@ -59,11 +64,14 @@ class TestGetModelDPA4(unittest.TestCase):
         )
         for left, right in zip(direct.parameters(), model.parameters(), strict=True):
             torch.testing.assert_close(left, right, rtol=0, atol=0)
+        for candidate in (direct, model):
+            perturb_parameters(candidate.get_descriptor(), seed=3)
         coord, atype, cell = periodic_geometry([0, 0, 0, 1, 1], self.device)
         coord.requires_grad_(True)
         ret = model(coord, atype, cell.reshape(1, 9))
         self.assertEqual(ret["energy"].shape, (1, 1))
         self.assertEqual(ret["force"].shape, (1, 5, 3))
+        self.assertGreater(ret["force"].abs().max().item(), 1e-6)
         expected = direct(coord, atype, cell.reshape(1, 9))
         data = model.serialize()
         self.assertEqual(data["type"], "standard")

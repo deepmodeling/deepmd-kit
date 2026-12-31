@@ -106,7 +106,7 @@ def test_non_spin_atomic_model_ignores_unused_spin(vacuum_ref: bool) -> None:
         "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": vacuum_ref},
         "preset_out_bias": PRESET,
     }
-    model = get_model(config).to(env.DEVICE).eval()
+    model = _initialized_model(config)
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
     )
@@ -120,6 +120,7 @@ def test_non_spin_atomic_model_ignores_unused_spin(vacuum_ref: bool) -> None:
     )
     torch.testing.assert_close(actual["energy"], expected["energy"], rtol=0, atol=0)
     expected_grad = torch.autograd.grad(expected["energy"].sum(), graph.edge_vec)[0]
+    assert expected_grad[graph.edge_mask].norm(dim=-1).min() > 1e-6
     actual_grad = torch.autograd.grad(actual["energy"].sum(), graph.edge_vec)[0]
     torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
 
