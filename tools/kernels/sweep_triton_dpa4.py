@@ -48,7 +48,6 @@ from sweep import (
 )
 
 from deepmd.execution.kernels.dispatch import (
-    kernel_target,
     triton_available,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
@@ -70,6 +69,9 @@ from deepmd.execution.kernels.launch.autotune import (
     CHECK_EDGES,
     best_launch,
     launch_matches,
+)
+from deepmd.execution.runtime.target import (
+    kernel_target,
 )
 
 

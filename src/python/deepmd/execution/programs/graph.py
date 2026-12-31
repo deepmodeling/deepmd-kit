@@ -49,11 +49,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
-    from deepmd.execution.geometry.communication import (
-        RowExchange,
-    )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
+    )
+    from deepmd.execution.runtime.communication import (
+        RowExchange,
     )
 
 _HESSIAN_AXIS_ERROR = "A full Hessian requires a rectangular atom axis."
@@ -256,12 +256,14 @@ class GraphInputs(NamedTuple):
                 )
         if (
             route is not None
-            and route.task.model is model
-            and route.task.device == graph.edge_vec.device
-            and route.task.keys == request
-            and route.task.compute_virial == compute_virial
-            and route.task.do_atomic_virial == do_atomic_virial
-            and route.task.fields.second == second
+            and route.task.matches(
+                model,
+                device=graph.edge_vec.device,
+                request=request,
+                compute_virial=compute_virial,
+                do_atomic_virial=do_atomic_virial,
+                second_derivatives=second,
+            )
             and route.accepts(
                 self, topologies, probes=probes, hessian_layout=hessian_layout
             )

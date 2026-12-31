@@ -112,7 +112,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     archive = model_dir(create=True) / "deeppot_dpa4c_spin_graph.pt2"
@@ -125,7 +125,7 @@ def main() -> None:
     data = {"model": native_spin_weights(config), "model_def_script": config}
 
     print(f"Exporting to {archive}")  # noqa: T201
-    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
 
     md = check_native_spin_metadata(archive, [], message_passing=False)
     assert md["dim_fparam"] == 2

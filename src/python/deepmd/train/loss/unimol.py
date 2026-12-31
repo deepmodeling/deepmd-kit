@@ -29,7 +29,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_scatter_sum,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
 )
 from deepmd.train.loss.base import (
@@ -266,12 +266,12 @@ class UniMolLoss(Loss):
         if mask is not None:
             masked = masked & xp.astype(mask, xp.bool, copy=False)
         rows = xp.nonzero(masked)
-        more_loss = {}
+        metrics = {}
         loss = None
 
         def add(term: Array, weight: float, name: str) -> None:
             nonlocal loss
-            more_loss[name] = term
+            metrics[name] = term
             loss = weight * term if loss is None else loss + weight * term
 
         if self.masked_token_loss > 0:
@@ -329,7 +329,7 @@ class UniMolLoss(Loss):
                 self.delta_pair_repr_norm_loss,
                 "delta_pair_norm_loss",
             )
-        return loss, more_loss
+        return loss, metrics
 
     def frame_transform(
         self, type_map: list[str], stream: str = "default", *, validation: bool = False

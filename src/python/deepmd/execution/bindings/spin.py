@@ -38,20 +38,20 @@ from deepmd.execution.geometry.spin import (
 from deepmd.execution.geometry.virial import (
     CoordinateVirial,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.neighbor.graph_builder import (
+    pad_frames,
+)
+from deepmd.execution.programs.graph import (
     GraphInputs,
     forward_graph,
     internal_graph_output,
-)
-from deepmd.execution.neighbor.graph_builder import (
-    pad_frames,
 )
 from deepmd.execution.runtime import (
     env,
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.geometry.communication import (
+    from deepmd.execution.runtime.communication import (
         RowExchange,
     )
 

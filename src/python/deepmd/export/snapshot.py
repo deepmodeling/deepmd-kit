@@ -37,26 +37,28 @@ from deepmd.execution.bindings.records import (
     enable_mesh_evaluation,
     serialize_model,
 )
+from deepmd.execution.contract import (
+    CanonicalRoute,
+    CanonicalStatus,
+    can_export_selected_graph,
+    resolve_canonical_lower,
+)
 from deepmd.execution.kernels.dispatch import (
-    backend_device,
     cuda_infer_level,
-    kernel_target,
     set_dpa4_export_device,
 )
 from deepmd.execution.programs.archive import (
     LOWER_INPUT_KINDS,
-)
-from deepmd.execution.programs.contract import (
-    CanonicalRoute,
-    CanonicalStatus,
-    model_exports_graph_lower,
-    resolve_canonical_lower,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
+    kernel_target,
 )
 from deepmd.export.aoti import (
     prepare_cuda_freeze,
@@ -70,7 +72,7 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CUDAFreezeProfile,
     )
 
@@ -174,7 +176,7 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         DPAtomicModel,
     )
-    from deepmd.execution.bindings.vacuum import (
+    from deepmd.execution.vacuum import (
         uses_fp64_vacuum,
     )
 
@@ -289,7 +291,7 @@ def resolve_export(
                 if package and route.status is CanonicalStatus.SELECTED
                 else "graph"
             )
-        if lower_kind != CANONICAL_LOWER_KIND and not model_exports_graph_lower(model):
+        if lower_kind != CANONICAL_LOWER_KIND and not can_export_selected_graph(model):
             if model.atomic_model.requires_full_neighbor_list():
                 raise ValueError(
                     f"{type(model).__name__} requires all neighbors within the cutoff "

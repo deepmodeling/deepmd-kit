@@ -71,7 +71,7 @@ def test_training_trace(
     )
     trainer = get_trainer(training_config)
 
-    def mark_tail(task_key: str, step: int, more_loss: dict, lr: float) -> None:
+    def mark_tail(task_key: str, step: int, metrics: dict, lr: float) -> None:
         with torch.profiler.record_function(f"train_tail_{step}"):
             pass
 

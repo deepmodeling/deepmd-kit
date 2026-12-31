@@ -13,13 +13,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
-from deepmd.data.stat_file import (
-    load_required_items,
-    save_items,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -33,7 +26,7 @@ from deepmd.dpmodel.neighbor.env_mat import (
     raw_edge_env_mat,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -52,8 +45,15 @@ from deepmd.dpmodel.stats import (
     StatItem,
     get_hash,
 )
+from deepmd.dpmodel.stats.cache import (
+    load_required_items,
+    save_items,
+)
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 if TYPE_CHECKING:
@@ -182,7 +182,7 @@ class EnvMatStat:
         self.use_exp_switch = bool(getattr(descriptor, "use_exp_switch", False))
 
     def _sample_graph(
-        self, system: dict, pair_excl: PairExcludeMask
+        self, system: dict, pair_excl: PairExclusions
     ) -> tuple[NeighborGraph, Array]:
         """Build the descriptor's bounded neighborhood and flat center types."""
         coord = system["coord"]
@@ -268,7 +268,7 @@ class EnvMatStat:
             pair_excl = self.descriptor.emask
             excluded = system.get("pair_exclude_types", ())
             if len(excluded):
-                pair_excl = PairExcludeMask(
+                pair_excl = PairExclusions(
                     ntypes, [*pair_excl.get_exclude_types(), *excluded]
                 )
             graph, atype = self._sample_graph(system, pair_excl)

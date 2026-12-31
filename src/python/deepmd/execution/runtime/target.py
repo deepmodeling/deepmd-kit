@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Execution targets for live parameters, host traces and device kernels."""
+
+from __future__ import (
+    annotations,
+)
+
+import os
+from contextlib import (
+    contextmanager,
+    nullcontext,
+)
+from contextvars import (
+    ContextVar,
+)
+from typing import (
+    TYPE_CHECKING,
+    NamedTuple,
+)
+
+import torch
+
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
+from deepmd.execution.runtime.policy import (
+    infer_amp_enabled,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+    from contextlib import (
+        AbstractContextManager,
+    )
+
+
+class _Target(NamedTuple):
+    device: torch.device
+    # A deployment traces host examples under the target kernel policy.
+    trace_levels: dict[str, str] | None
+
+
+_target: ContextVar[_Target | None] = ContextVar("kernel_target", default=None)
+
+
+def backend_device(device: torch.device | str | None = None) -> torch.device:
+    """Resolve the execution device independently of CPU tracing tensors."""
+    if device is None:
+        active = _target.get()
+        if active is None:
+            from deepmd.execution.runtime import (
+                env,
+            )
+
+            device = env.DEVICE
+        else:
+            device = active.device
+    elif isinstance(device, str):
+        device = torch.device(device)
+    if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+@torch.compiler.assume_constant_result
+def tuning_device(device: torch.device | None = None) -> int | None:
+    """Return the CUDA index for an eager kernel or a deployment trace."""
+    if not torch.cuda.is_available():
+        return None
+    target = _target.get()
+    if target is not None and (device is None or target.trace_levels is not None):
+        device = target.device
+    if device is not None:
+        if device.type != "cuda":
+            return None
+        if device.index is not None:
+            return device.index
+    return torch.cuda.current_device()
+
+
+def parameter_device() -> torch.device:
+    """Load a tracing snapshot on the host and live parameters on their target."""
+    active = _target.get()
+    if active is not None and active.trace_levels is not None:
+        return torch.device("cpu")
+    return backend_device()
+
+
+def cuda_device(device: torch.device | None) -> AbstractContextManager[None]:
+    """Bind an indexed GPU only when the calling thread needs to switch."""
+    if device is not None and device.type == "cuda" and device.index is not None:
+        if torch.cuda.is_initialized():
+            if torch.cuda.current_device() != device.index:
+                return torch.cuda.device(device)
+        elif torch.cuda.is_available():
+            return torch.cuda.device(device)
+    return nullcontext()
+
+
+@contextmanager
+def kernel_target(
+    device: torch.device, *, trace_levels: dict[str, str] | None = None
+) -> Iterator[None]:
+    """Bind device and optional export settings to the current execution context."""
+    active = _target.get()
+    if trace_levels is None and active is not None:
+        trace_levels = active.trace_levels
+        if device == active.device and trace_levels is None:
+            with cuda_device(device):
+                yield
+            return
+    bind_cuda = trace_levels is None or (
+        device.type == "cuda"
+        and device.index is not None
+        and 0 <= device.index < torch.cuda.device_count()
+    )
+    token = _target.set(_Target(device, trace_levels))
+    try:
+        with cuda_device(device) if bind_cuda else nullcontext():
+            yield
+    finally:
+        _target.reset(token)
+
+
+@torch.compiler.assume_constant_result
+def kernel_setting(name: str) -> str:
+    """Read an operator policy without mutating the process environment."""
+    active = _target.get()
+    if name in (
+        "DP_CUDA_INFER",
+        "DP_CUDA_TRAIN",
+        "DP_TRITON_INFER",
+        "DP_TRITON_TRAIN",
+        "DP_CUTE_INFER",
+        "DP_CUTILE_INFER",
+    ):
+        # Without a bound target the levels also configure CPU reference
+        # wrappers. A bound session always follows its deployment device.
+        if active is not None and not is_nvidia(active.device):
+            return "0"
+        if active is None and not is_nvidia("cuda") and backend_device_type() == "cuda":
+            return "0"
+    if (
+        active is not None
+        and active.trace_levels is not None
+        and name in active.trace_levels
+    ):
+        return active.trace_levels[name]
+    return os.environ.get(name, "0")
+
+
+@torch.compiler.assume_constant_result
+def backend_device_type() -> str:
+    """Return the execution device type for operator selection."""
+    return backend_device().type
+
+
+def use_amp_infer() -> bool:
+    """Select descriptor BF16 autocast for a trace, validation or live prediction."""
+    target = _target.get()
+    if target is not None and target.trace_levels is not None:
+        return infer_amp_enabled(kernel_setting("DP_AMP_INFER"))
+    return infer_amp_enabled()

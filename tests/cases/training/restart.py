@@ -18,7 +18,9 @@ from unittest.mock import (
 import numpy as np
 import torch
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.train.batches import (
     Batch,
 )
@@ -173,14 +175,14 @@ def _record_training(
 ) -> list:
     """Record optimizer batches and optional updates, excluding diagnostic reads."""
     records = []
-    get_data = trainer.get_data
+    next_batch = trainer.next_batch
     train_step = trainer.train_step
 
     def record_data(is_train: bool = True, task_key: str = "Default") -> Batch:
-        batch = get_data(is_train=is_train, task_key=task_key)
+        batch = next_batch(is_train=is_train, task_key=task_key)
         if is_train:
             if data_rng_draws:
-                dp_random.random(data_rng_draws)
+                sampling_rng.random(data_rng_draws)
             fields = tuple(
                 {
                     key: value.detach().to("cpu", copy=True)
@@ -194,7 +196,7 @@ def _record_training(
         return batch
 
     def record_step(task: TrainingTask, step: int) -> TrainStepResult:
-        with patch.object(trainer, "get_data", record_data):
+        with patch.object(trainer, "next_batch", record_data):
             result = train_step(task, step)
         if snapshot is not None:
             records[-1] += (snapshot(trainer, result),)

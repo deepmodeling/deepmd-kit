@@ -19,7 +19,7 @@ from deepmd.config.training import (
     training_budget,
     validate_ema_stage,
 )
-from deepmd.data.stat_file import (
+from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
 )
 

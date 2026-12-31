@@ -20,6 +20,9 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -41,9 +44,6 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.dpmodel.precision import (
     safe_cast_array,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 

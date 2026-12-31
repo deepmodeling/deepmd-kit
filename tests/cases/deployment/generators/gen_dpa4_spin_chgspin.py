@@ -45,13 +45,13 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     archive = model_dir(create=True) / "deeppot_dpa4_spin_chgspin.pt2"
     data = model_record(CHG_SPIN_CONFIG, jitter_seed=_JITTER_SEED)
     print(f"Exporting to {archive}")  # noqa: T201
-    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
     # A runtime condition and its default exercise distinct C++ calls.
     md = check_native_spin_metadata(archive, [], message_passing=True)
     assert md["dim_chg_spin"] == 2

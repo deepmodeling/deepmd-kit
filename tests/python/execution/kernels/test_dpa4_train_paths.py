@@ -32,7 +32,6 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
     SO2Linear,
 )
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
     cuda_train_enabled,
     cuda_train_level,
 )
@@ -51,6 +50,9 @@ from deepmd.execution.runtime.device import (
 from deepmd.execution.runtime.precision import (
     active_triton_level,
     precision_scope,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from ....cases.data.neighbor_lists import (

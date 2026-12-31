@@ -33,10 +33,7 @@ from deepmd.evaluation.inputs import (
     ENERGY_LABELS,
     MAGNETIC_FORCE_LABEL,
 )
-from deepmd.evaluation.metrics import (
-    energy_outputs,
-)
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     forward_graph,
 )
 from deepmd.execution.runtime import (
@@ -50,6 +47,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.execution.runtime.tensor import (
     to_torch_tensor,
+)
+from deepmd.metrics.errors import (
+    energy_outputs,
 )
 from deepmd.train.loss.ener import (
     EnergyLoss,
@@ -82,7 +82,7 @@ if TYPE_CHECKING:
         MatmulPrecisionPolicy,
     )
     from deepmd.train.objective import (
-        ModelWrapper,
+        TrainingObjective,
     )
     from deepmd.train.tasks import (
         TrainingTask,
@@ -263,7 +263,7 @@ class _ValidationBatches:
 def build_full_validators(
     *,
     validating_params: dict[str, Any],
-    wrapper: ModelWrapper,
+    wrapper: TrainingObjective,
     num_steps: int,
     rank: int,
     restart_training: bool,

@@ -48,7 +48,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -58,7 +58,7 @@ def main() -> None:
     data = model_record(SPIN_ZBL_CONFIG, jitter_seed=_JITTER_SEED)
     e_gas_eager = gas_phase_energy(data)
     print(f"Exporting to {archive}")  # noqa: T201
-    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
     check_native_spin_metadata(archive, [], message_passing=True)
 
     with DeepPot(str(archive)) as dp:

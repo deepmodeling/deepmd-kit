@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
@@ -252,7 +252,7 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         a, b = type_slots(graph, atype[0], [1, 1])
         self.assertEqual((a.count[0], b.count[0]), (0, 1))
 
-        masked = apply_pair_exclusion(graph, atype[0], PairExcludeMask(2, [(0, 1)]))
+        masked = apply_pair_exclusion(graph, atype[0], PairExclusions(2, [(0, 1)]))
         slots = mixed_slots(masked, 4, preserve_holes=True)
         self.assertEqual(slots.count[0], 0)
         self.assertEqual(slots.slot[0], 1)
@@ -394,7 +394,7 @@ def test_graph_exclusions_and_canonical_offsets(
         atype,
         box,
         4.0,
-        pair_excl=PairExcludeMask(2, [exclude]),
+        pair_excl=PairExclusions(2, [exclude]),
         canonicalize=True,
     )
     valid = int(graph.edge_mask.sum())

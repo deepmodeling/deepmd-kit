@@ -155,7 +155,7 @@ def _worker_filtered_train(rank: int) -> dict:
     training["seed"] += rank
     trainer = _trainer(config)
     sizes = []
-    fetch = trainer.get_data
+    fetch = trainer.next_batch
 
     def counting_fetch(*args: Any, **kwargs: Any) -> Any:
         batch = fetch(*args, **kwargs)
@@ -165,7 +165,7 @@ def _worker_filtered_train(rank: int) -> dict:
             sizes.append(kept.numel())
         return batch
 
-    trainer.get_data = counting_fetch
+    trainer.next_batch = counting_fetch
     trainer.run()
     return {"sizes": sizes, "weights": _training_weights(rank, trainer)}
 
@@ -295,7 +295,7 @@ def _gradient_config(data: tuple[str, str]) -> dict:
 def _worker_gradients(rank: int, data: tuple[str, str]) -> dict:
     """Retain each rank's local batch for independent single-process replay."""
     trainer = _trainer(_gradient_config(data))
-    inputs, labels = trainer.get_data(is_train=True)
+    inputs, labels = trainer.next_batch(is_train=True)
     return {
         "grads": _backward(trainer, inputs, labels),
         "inputs": {key: value.detach().cpu() for key, value in inputs.items()},
@@ -836,7 +836,7 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
     source = TrainingSource.load(restart_model=path)
     resumed = get_trainer(config, TrainingBindings(source=source))
     if prefetched is not None:
-        fresh = resumed.get_data()
+        fresh = resumed.next_batch()
         torch.testing.assert_close(
             fresh.inputs["coord"], prefetched.inputs["coord"], rtol=0, atol=0
         )
@@ -1100,7 +1100,7 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
     config = _experts_config(data, multi_task=False)
     config["model"]["type_map"] = ["O", "H", "B", "C"]
     trainer = _trainer(config)
-    inputs, labels = trainer.get_data(is_train=True)
+    inputs, labels = trainer.next_batch(is_train=True)
     parameters = {
         name: parameter
         for name, parameter in trainer.wrapper.named_parameters()

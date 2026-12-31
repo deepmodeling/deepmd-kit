@@ -10,7 +10,9 @@ from dataclasses import (
 
 import numpy as np
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.sampling import (
     frames_per_test_chunk,
 )
@@ -24,10 +26,10 @@ def shuffled_rows(
     if copies is not None:
         rows = np.repeat(rows, copies.ravel())
     if shuffle_state is None:
-        dp_random.shuffle(rows)
+        sampling_rng.shuffle(rows)
     else:
         rng = np.random.RandomState(0)
-        rng.set_state(dp_random.numpy_state(shuffle_state))
+        rng.set_state(sampling_rng.numpy_state(shuffle_state))
         rng.shuffle(rows)
     return rows
 

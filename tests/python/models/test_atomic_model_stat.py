@@ -14,10 +14,6 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.data.stat_file import (
-    StatFileSpec,
-    open_stat_file,
-)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
@@ -36,6 +32,10 @@ from deepmd.dpmodel.model import (
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
+    open_stat_file,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,

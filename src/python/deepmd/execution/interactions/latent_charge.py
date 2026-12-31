@@ -10,25 +10,22 @@ from deepmd.dpmodel.long_range import BaseLongRange as BaseLongRangeDP
 from deepmd.dpmodel.long_range.latent_charge import (
     LatentChargeLongRange as LatentChargeLongRangeDP,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-    cached_inference_weights,
-)
-from deepmd.execution.bindings.state import (
-    share_parameters,
-)
 from deepmd.execution.heads import (
     LatentChargeFitting,
 )
-
-from .kernel import (
+from deepmd.execution.layers.module import (
+    Module,
+    cached_inference_weights,
+    share_parameters,
+)
+from deepmd.execution.layers.radial import (
     BaseInteractionKernel,
     LESKernel,
     SOGKernel,
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         ReadoutMode,
     )
 
@@ -129,6 +126,9 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         self, *, fused: bool, composed: bool
     ) -> tuple["ReadoutMode", tuple[torch.nn.Module, ...]] | str:
         """Choose a fused scalar projection or the explicit charge-network pullback."""
+        from deepmd.execution.contract import (
+            ReadoutMode,
+        )
         from deepmd.execution.kernels.fitting.graph import (
             fitting_rejection,
         )
@@ -138,9 +138,6 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
             MAX_ORDER,
             kernel_eligible,
             op_available,
-        )
-        from deepmd.execution.programs.contract import (
-            ReadoutMode,
         )
 
         if not (

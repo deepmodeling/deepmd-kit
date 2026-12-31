@@ -17,10 +17,10 @@ from deepmd.evaluation.dataset import (
 from deepmd.evaluation.energy import (
     EnergyTester,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     SPIN_FULL_VALIDATION_PROFILE,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     merge_weighted_errors,
 )
 

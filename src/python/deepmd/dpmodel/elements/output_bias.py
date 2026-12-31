@@ -24,7 +24,7 @@ from deepmd.dpmodel.charge_state import (
     validate_charge_state,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 
 # Each key has one entry per type. Outputs use nested lists, spin moments
@@ -246,7 +246,7 @@ def remap_preset_out_bias(
     remap_index
         For every new type, the index of the type in the old type map, or a
         negative index for a type absent from the old type map, as returned by
-        :func:`deepmd.dpmodel.elements.type_map.type_indices`.
+        :func:`deepmd.dpmodel.elements.type_map.source_rows_for_target_types`.
 
     Returns
     -------
@@ -272,7 +272,7 @@ def project_preset_out_bias(
     values = canonical_bias(preset, source)
     if values is None or source == target:
         return values
-    return remap_preset_out_bias(values, type_indices(source, target))
+    return remap_preset_out_bias(values, source_rows_for_target_types(source, target))
 
 
 def check_preset_out_bias(

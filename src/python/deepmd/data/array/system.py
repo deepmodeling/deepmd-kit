@@ -16,7 +16,9 @@ from typing import (
 
 import numpy as np
 
-import deepmd.data.random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.columns import (
     assemble_rows,
 )
@@ -38,7 +40,7 @@ from deepmd.data.sampling import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.data.paths import (
+    from deepmd.files.paths import (
         DPPath,
     )
 
@@ -254,7 +256,7 @@ class DeepmdDataSystem:
         if self.mixed_systems:
             return self._get_batch_mixed()
         index = (
-            int(dp_random.choice(self.nsystems, p=self.sys_probs))
+            int(sampling_rng.choice(self.nsystems, p=self.sys_probs))
             if sys_idx is None
             else sys_idx
         )
@@ -268,7 +270,7 @@ class DeepmdDataSystem:
     def state_dict(self) -> dict[str, Any]:
         """Return logical sampling progress for all systems.
 
-        The caller must save the shared ``dp_random`` state separately,
+        The caller must save the shared ``sampling_rng`` state separately,
         once for all training and validation data sources.
         """
         return {
@@ -360,7 +362,7 @@ class DeepmdDataSystem:
         for position in range(size):
             # Advancing a set may reshuffle its rows using the same RNG as
             # system selection. Grouping therefore follows all logical draws.
-            index = int(dp_random.choice(self.nsystems, p=self.sys_probs))
+            index = int(sampling_rng.choice(self.nsystems, p=self.sys_probs))
             systems[position] = index
             directory, selected = self.data_systems[index]._draw_rows(1)
             rows[position] = selected[0]

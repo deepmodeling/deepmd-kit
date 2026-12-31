@@ -33,7 +33,7 @@ def _export_dpa3() -> None:
         read_archive,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     source = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_dpa3_spin.yaml"))
@@ -43,7 +43,7 @@ def _export_dpa3() -> None:
         data["model"]["backbone_model"]["descriptor"]["use_loc_mapping"] = local
         data["model_def_script"]["descriptor"]["use_loc_mapping"] = local
         archive = str(directory / f"{name}.pt2")
-        deserialize_to_file(archive, data, do_atomic_virial=True)
+        export_model_record(archive, data, do_atomic_virial=True)
         assert read_archive(archive).metadata["has_comm_artifact"] is (not local)
 
 

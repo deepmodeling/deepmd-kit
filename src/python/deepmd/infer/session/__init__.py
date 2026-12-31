@@ -31,14 +31,14 @@ if TYPE_CHECKING:
     import ase.neighborlist
     import torch
 
+    from deepmd.batch_size import (
+        AutoBatchSize,
+    )
     from deepmd.config.branches import (
         CheckpointHead,
     )
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
-    )
-    from deepmd.evaluation.budget import (
-        AutoBatchSize,
     )
     from deepmd.infer.session.base import (
         ModelEvaluator,

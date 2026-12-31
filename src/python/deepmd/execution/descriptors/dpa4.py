@@ -26,28 +26,27 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
-from deepmd.execution.bindings.state import (
-    share_parameters,
+from deepmd.execution.contract import (
+    CUDAFreezeProfile,
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
-    use_amp_infer,
 )
 from deepmd.execution.layers.expert_route import (
     ConditionRouter,
     expert_parameter_roles,
 )
+from deepmd.execution.layers.module import (
+    share_parameters,
+)
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
-)
-from deepmd.execution.programs.contract import (
-    CUDAFreezeProfile,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -56,6 +55,9 @@ from deepmd.execution.runtime.precision import (
     hvp_method,
     resolve_amp_mode,
     supports_block_kernels,
+)
+from deepmd.execution.runtime.target import (
+    use_amp_infer,
 )
 
 from . import (
@@ -94,7 +96,7 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     _ffn_cls = EquivariantFFN
     _wigner_cls = WignerDCalculator
     _contact_clamp_cls = ContactClamp
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
 
     @property
     def may_have_unused_parameters(self) -> bool:

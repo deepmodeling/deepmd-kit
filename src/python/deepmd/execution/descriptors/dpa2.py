@@ -5,9 +5,6 @@ from deepmd.dpmodel.descriptor import (
     repformers,
 )
 from deepmd.dpmodel.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2DP
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
@@ -18,11 +15,14 @@ from deepmd.execution.descriptors.dpa1 import (
 from deepmd.execution.descriptors.se_t_tebd import (
     DescrptBlockSeTTebd,
 )
-from deepmd.execution.geometry.communication import (
-    exchange_graph_rows,
+from deepmd.execution.layers.module import (
+    Module,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
+)
+from deepmd.execution.runtime.communication import (
+    exchange_graph_rows,
 )
 
 
@@ -55,7 +55,7 @@ class DescrptBlockRepformers(DescriptorModule, repformers.DescrptBlockRepformers
     """Exchange node features between owners and halo sites before each layer."""
 
     _layer_cls = RepformerLayer
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _exchange_ghosts_graph = staticmethod(exchange_graph_rows)
 
 

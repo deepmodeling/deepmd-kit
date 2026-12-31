@@ -28,24 +28,24 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
+from deepmd.execution.contract import (
+    CanonicalInputs,
+)
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
-    Domain,
-)
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
-)
-from deepmd.execution.programs.contract import (
-    CanonicalInputs,
 )
 from deepmd.execution.programs.layout import (
     graph_tail,
 )
 from deepmd.execution.runtime import (
     torch,
+)
+from deepmd.execution.runtime.communication import (
+    BorderPlan,
+    Domain,
 )
 from deepmd.execution.runtime.tensor import (
     host_tensor,

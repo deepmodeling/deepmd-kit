@@ -38,7 +38,7 @@ from deepmd.execution.kernels.dpa4c import (
     graph_compress,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.infer import (
@@ -193,7 +193,7 @@ def dpa4_models(tmp_path_factory: pytest.TempPathFactory) -> dict:
     _save_pt_checkpoint(model, copy.deepcopy(model_params), checkpoint_path)
     data = {"model": model.serialize()}
     pte_path = str(tmp_path / "dpa4.pte")
-    deserialize_to_file(pte_path, copy.deepcopy(data))
+    export_model_record(pte_path, copy.deepcopy(data))
     with DeepPot(checkpoint_path) as checkpoint:
         reference = checkpoint.eval_embedding(
             _COORDS, _CELLS, _ATYPES, dtype="fp64", **_DPA4_CONDITIONS
@@ -485,7 +485,7 @@ def test_linear_embedding_provider(tmp_path: Path) -> None:
     # A portable declaration cannot supply features missing from the model.
     record["supports_embedding"] = True
     path = str(tmp_path / "pair.pte")
-    deserialize_to_file(path, record, with_comm=False)
+    export_model_record(path, record, with_comm=False)
     assert serialize_from_file(path)["supports_embedding"] is False
     args = (_COORDS[:1], None, np.zeros_like(_ATYPES[0]))
     with pytest.raises(NotImplementedError, match="eval_embedding"):
@@ -568,7 +568,7 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
     assert snapshot["lower_input_kind"] == "graph"
     assert snapshot["bounded_neighbors"]
     path = str(tmp_path / "bounded.pte")
-    deserialize_to_file(path, snapshot, with_comm=False)
+    export_model_record(path, snapshot, with_comm=False)
     assert serialize_from_file(path)["supports_embedding"] is True
     for source in (snapshot, path):
         restored = InferenceSession(source)
@@ -749,12 +749,12 @@ def test_multiblock_canonical_metadata_keeps_the_embedding_graph_generic(
     model_params = normalize_model(config)
     model = get_model(copy.deepcopy(model_params)).eval()
     _perturb(model, seed=5)
-    from deepmd.execution.kernels.dpa4c import (
-        canonical,
-    )
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalRoute,
         CanonicalStatus,
+    )
+    from deepmd.execution.kernels.dpa4c import (
+        canonical,
     )
 
     path = os.path.join(tmp_path, "model.pt")

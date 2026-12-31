@@ -7,6 +7,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -29,9 +32,6 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.dpmodel.pair_tab import (
     PairTab,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .base_atomic_model import (

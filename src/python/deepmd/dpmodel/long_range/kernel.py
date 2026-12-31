@@ -18,6 +18,7 @@ import numpy as np
 
 from deepmd.components import (
     PluginRegistry,
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -31,9 +32,6 @@ from deepmd.dpmodel.binding import (
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 COULOMB_CONSTANT = 14.3996454784255

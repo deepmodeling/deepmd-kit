@@ -9,10 +9,12 @@ import h5py
 import numpy as np
 
 from deepmd.data.paths import (
-    DPH5Path,
-    DPPath,
     is_lmdb,
     process_systems,
+)
+from deepmd.files.paths import (
+    DPH5Path,
+    DPPath,
 )
 
 

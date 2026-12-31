@@ -18,7 +18,7 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.model.ener_model import EnergyModel as EnergyModelDP
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -91,7 +91,7 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
             descriptor["rcut"],
             descriptor["sel"],
             box=self.box,
-            pair_excl=PairExcludeMask(len(self.data["type_map"]), pairs)
+            pair_excl=PairExclusions(len(self.data["type_map"]), pairs)
             if pairs
             else None,
         )
@@ -101,7 +101,7 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
         return model(self.coords, self.atype, self.box, neighbor_list=self.neighbors)
 
     def eval_torch(self, model: Any) -> dict:
-        from deepmd.execution.graph import (
+        from deepmd.execution.programs.graph import (
             GraphInputs,
         )
 

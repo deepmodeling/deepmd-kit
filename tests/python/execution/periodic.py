@@ -10,12 +10,12 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
 )
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
-)
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
+)
+from deepmd.execution.runtime.communication import (
+    BorderPlan,
 )
 
 

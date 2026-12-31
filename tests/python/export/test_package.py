@@ -18,7 +18,7 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CUDAFreezeProfile,
 )
 from deepmd.execution.runtime import (
@@ -130,7 +130,7 @@ def test_communication_artifact_is_optional(
     training = {"optimizer": object(), "ema": object()}
     data["training"] = training
     with outcome:
-        serialization.deserialize_to_file(
+        serialization.export_model_record(
             str(output),
             data,
             lower_kind="graph",

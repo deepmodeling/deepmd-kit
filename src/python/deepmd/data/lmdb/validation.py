@@ -26,7 +26,9 @@ from typing import (
 import msgpack
 import numpy as np
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
     availability_requirement_keys,
@@ -159,7 +161,7 @@ class LmdbTestData:
 
         for nloc, indices in groups.items():
             if shuffle_test:
-                dp_random.shuffle(indices)
+                sampling_rng.shuffle(indices)
             groups[nloc] = indices if keep is None else indices[:keep]
         return groups
 

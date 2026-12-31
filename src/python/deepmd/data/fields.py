@@ -19,12 +19,12 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 DataRequirementSourcePolicy = Literal["tracked", "default", "derived"]
@@ -240,7 +240,9 @@ def validate_atom_types(
         )
 
 
-def type_remap(source: list[str] | None, target: list[str] | None) -> np.ndarray | None:
+def model_indices_for_source_types(
+    source: list[str] | None, target: list[str] | None
+) -> np.ndarray | None:
     """Map source element indices to model rows, marking unsupported elements.
 
     A missing or identical map preserves the stored indices. Negative atom

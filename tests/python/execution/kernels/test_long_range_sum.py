@@ -38,12 +38,7 @@ from deepmd.dpmodel.long_range.latent_charge import (
 from deepmd.dpmodel.neighbor.graph import (
     mesh_dims_of_cells,
 )
-from deepmd.execution.interactions.kernel import (
-    LESKernel,
-    SOGKernel,
-)
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
     operator_available,
 )
 from deepmd.execution.kernels.long_range import (
@@ -51,8 +46,15 @@ from deepmd.execution.kernels.long_range import (
     kernel_operator_arguments,
     latent_charge_sum,
 )
+from deepmd.execution.layers.radial import (
+    LESKernel,
+    SOGKernel,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from .process import (

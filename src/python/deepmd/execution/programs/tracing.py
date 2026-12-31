@@ -27,8 +27,8 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.output_def import (
     get_hessian_name,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
+from deepmd.execution.contract import (
+    ModelParts,
 )
 from deepmd.execution.layers.network import (
     layer_operations,
@@ -37,8 +37,8 @@ from deepmd.execution.programs.compiler import (
     compile_lower,
     topology_inputs,
 )
-from deepmd.execution.programs.contract import (
-    ModelParts,
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.programs.samples import (
     build_graph_sample,

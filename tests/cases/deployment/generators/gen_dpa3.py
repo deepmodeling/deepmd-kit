@@ -23,7 +23,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     base_dir = model_dir(create=True)
@@ -31,7 +31,7 @@ def main() -> None:
 
     pt2_path = os.path.join(base_dir, "deeppot_dpa3.pt2")
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    deserialize_to_file(pt2_path, model_record(config), do_atomic_virial=True)
+    export_model_record(pt2_path, model_record(config), do_atomic_virial=True)
 
     # The multi-rank LAMMPS fixture uses a nested AOTI program to exchange
     # ghost features between ranks instead of mapping them to local atoms.
@@ -39,7 +39,7 @@ def main() -> None:
     config_mpi["descriptor"]["use_loc_mapping"] = False
     pt2_mpi_path = os.path.join(base_dir, "deeppot_dpa3_mpi.pt2")
     print(f"Exporting to {pt2_mpi_path} ...")  # noqa: T201
-    deserialize_to_file(pt2_mpi_path, model_record(config_mpi), do_atomic_virial=True)
+    export_model_record(pt2_mpi_path, model_record(config_mpi), do_atomic_virial=True)
 
     # The model-level exclusion is metadata. The compiled lower and weights
     # match the multi-rank baseline in tests/integration/lammps/mpi/test_graph.py.
@@ -56,7 +56,7 @@ def main() -> None:
     config_mpi_fp32["fitting_net"]["precision"] = "float32"
     pt2_mpi_fp32_path = os.path.join(base_dir, "deeppot_dpa3_mpi_fp32.pt2")
     print(f"Exporting to {pt2_mpi_fp32_path} ...")  # noqa: T201
-    deserialize_to_file(
+    export_model_record(
         pt2_mpi_fp32_path,
         model_record(config_mpi_fp32),
         do_atomic_virial=True,

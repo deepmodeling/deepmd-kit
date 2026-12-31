@@ -29,7 +29,7 @@ from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -380,7 +380,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         magnetic activity and virtual displacement.
         """
         source = self.get_type_map()
-        indices = type_indices(source, type_map)
+        indices = source_rows_for_target_types(source, type_map)
         extended = any(index < 0 for index in indices)
         if not extended:
             spin = self.spin.remap(source, type_map)

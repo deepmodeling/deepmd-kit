@@ -16,7 +16,7 @@ from typing import (
 import numpy as np
 
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -96,7 +96,7 @@ class NeighborSearch:
         self.pair_excl = None
         if pairs:
             width = 2 * ntypes if metadata.get("spin_scheme") == "deepspin" else ntypes
-            self.pair_excl = PairExcludeMask(width, [tuple(pair) for pair in pairs])
+            self.pair_excl = PairExclusions(width, [tuple(pair) for pair in pairs])
         if metadata.get("spin_scheme") == "deepspin":
             self._virtual_scale = torch.as_tensor(
                 metadata["virtual_scale"], dtype=torch.float64, device=device

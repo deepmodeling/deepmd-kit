@@ -7,9 +7,9 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.neighbor.exclusions import AtomExcludeMask as AtomExcludeMaskDP
-from deepmd.dpmodel.neighbor.exclusions import PairExcludeMask as PairExcludeMaskDP
-from deepmd.execution.bindings.module import (
+from deepmd.dpmodel.neighbor.exclusions import AtomExclusions as AtomExclusionsDP
+from deepmd.dpmodel.neighbor.exclusions import PairExclusions as PairExclusionsDP
+from deepmd.execution.layers.module import (
     Module,
 )
 
@@ -27,7 +27,7 @@ def _saved_mask(
     return table
 
 
-class AtomExcludeMask(Module, AtomExcludeMaskDP):
+class AtomExclusions(Module, AtomExclusionsDP):
     """Mask atoms by indexing the persistent type table."""
 
     def _load_from_state_dict(
@@ -41,7 +41,7 @@ class AtomExcludeMask(Module, AtomExcludeMaskDP):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
-class PairExcludeMask(Module, PairExcludeMaskDP):
+class PairExclusions(Module, PairExclusionsDP):
     """Use one symmetric table for neighbor rows and graph edges."""
 
     def _load_from_state_dict(

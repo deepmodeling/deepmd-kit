@@ -35,6 +35,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -53,9 +56,6 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
     DEFAULT_SUPPORT,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 #: Edge of every pair that involves the padding type, in Å. Such edges are

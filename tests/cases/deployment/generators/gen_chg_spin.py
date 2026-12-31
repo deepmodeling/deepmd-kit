@@ -31,7 +31,7 @@ def main() -> None:
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -39,7 +39,7 @@ def main() -> None:
 
     archive = model_dir(create=True) / "chg_spin.pt2"
     print(f"Exporting to {archive}")  # noqa: T201
-    deserialize_to_file(str(archive), model_record(config), do_atomic_virial=True)
+    export_model_record(str(archive), model_record(config), do_atomic_virial=True)
     coord, box, atype = six_atom_inputs()
     sections = {}
     explicit = np.array([[1.0, 2.0]], dtype=np.float64)

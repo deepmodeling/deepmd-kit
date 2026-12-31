@@ -24,7 +24,7 @@ from deepmd.dpmodel.nn.network import (
     silu_transition,
 )
 from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 

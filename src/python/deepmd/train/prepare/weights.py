@@ -10,7 +10,7 @@ from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.model.expert_merge import (
     check_slot_elements,
@@ -79,7 +79,7 @@ def aligned_finetune_state(
     def copy_statistics(
         prefix: str, source: torch.nn.Module, child: torch.nn.Module
     ) -> None:
-        rows = type_indices(source.get_type_map(), child.get_type_map())
+        rows = source_rows_for_target_types(source.get_type_map(), child.get_type_map())
         bias, std = source.remapped_output_stats(rows, child)
         aligned[prefix + "out_bias"] = bias
         aligned[prefix + "out_std"] = std

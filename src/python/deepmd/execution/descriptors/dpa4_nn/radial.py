@@ -17,7 +17,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn import (
 from deepmd.dpmodel.neighbor import (
     cutoff,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 from deepmd.execution.layers.network import (

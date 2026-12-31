@@ -32,6 +32,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
@@ -58,9 +61,6 @@ from deepmd.dpmodel.precision import (
     PRECISION_DICT,
     get_xp_precision,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .activation import (

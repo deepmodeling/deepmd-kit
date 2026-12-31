@@ -37,28 +37,30 @@ from deepmd.dpmodel.descriptor.features import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.execution.bindings.state import (
-    share_parameters,
-)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
-from deepmd.execution.geometry.communication import (
-    RowExchange,
-    exchange_graph_rows,
-)
 from deepmd.execution.kernels.dispatch import (
     fused_operators_enabled,
-    use_amp_infer,
+)
+from deepmd.execution.layers.module import (
+    share_parameters,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
+)
+from deepmd.execution.runtime.communication import (
+    RowExchange,
+    exchange_graph_rows,
 )
 from deepmd.execution.runtime.precision import (
     resolve_amp_mode,
+)
+from deepmd.execution.runtime.target import (
+    use_amp_infer,
 )
 
 from . import (
@@ -79,7 +81,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     _radial = radial
     _mlp_cls = dpa4c_nn.SwiGLUMLP
     _contact_clamp_cls = ContactClamp
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
         """Mark the first radial projection as a sparse-input layer."""

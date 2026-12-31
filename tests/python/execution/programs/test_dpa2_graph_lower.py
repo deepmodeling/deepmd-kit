@@ -26,16 +26,16 @@ from deepmd.execution.descriptors.dpa2 import (
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-    forward_graph,
-)
 from deepmd.execution.heads import (
     EnergyFittingNet,
     InvarFitting,
 )
 from deepmd.execution.programs.executor import (
     ModelExecutor,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -482,11 +482,11 @@ class TestDpa2GraphLower:
         from deepmd.execution.bindings.models import (
             DPModel,
         )
+        from deepmd.execution.contract import (
+            can_export_selected_graph,
+        )
         from deepmd.execution.heads import (
             PropertyFittingNet,
-        )
-        from deepmd.execution.programs.contract import (
-            model_exports_graph_lower,
         )
         from deepmd.train.loss import (
             PropertyLoss,
@@ -502,7 +502,7 @@ class TestDpa2GraphLower:
         ).to(self.device)
         model = DPModel(ds, ft, type_map=self.type_map).to(self.device)
         assert not model_uses_bounded_neighbors(model)
-        assert model_exports_graph_lower(model)
+        assert can_export_selected_graph(model)
 
         compiled_model = deepcopy(model)
         compiled = ModelExecutor(compiled_model)

@@ -11,7 +11,7 @@ from typing import (
     Any,
 )
 
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CUDAFreezeProfile,
 )
 

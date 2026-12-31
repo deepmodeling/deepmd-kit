@@ -28,7 +28,7 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
 )
 
@@ -93,7 +93,7 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         -------
         loss : Array
             The scalar loss to minimize.
-        more_loss : dict[str, Array]
+        metrics : dict[str, Array]
             Additional loss terms/metrics for logging.
         """
 

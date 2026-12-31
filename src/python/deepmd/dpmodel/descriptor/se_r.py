@@ -181,10 +181,10 @@ class DescrptSeR(RadialEmbeddingSE):
             dtype=xp.result_type(self.dstd.dtype, xp.float32),
             device=array_api_compat.device(coord_ext),
         )
-        exclude_mask = self.emask(nlist, atype_ext)
+        keep_mask = self.emask(nlist, atype_ext)
         rr = xp.astype(rr, self.dstd.dtype, copy=False)
         for tt in range(self.ntypes):
-            mm = exclude_mask[:, :, sec[tt] : sec[tt + 1]]
+            mm = keep_mask[:, :, sec[tt] : sec[tt + 1]]
             tr = rr[:, :, sec[tt] : sec[tt + 1], :]
             tr = tr * xp.astype(mm[:, :, :, None], tr.dtype)
             gg = se_embedding(self, (tt,), tr)

@@ -30,10 +30,6 @@ from deepmd.config.multi_task import (
 from deepmd.data.sources import (
     get_neighbor_stat_data,
 )
-from deepmd.data.stat_file import (
-    open_stat_file,
-    stat_file_specs_by_task,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -55,6 +51,10 @@ from deepmd.dpmodel.model.native_spin_model import (
 )
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
+)
+from deepmd.dpmodel.stats.cache import (
+    open_stat_file,
+    stat_file_specs_by_task,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -111,7 +111,7 @@ if TYPE_CHECKING:
         NeighborStatData,
     )
     from deepmd.train.objective import (
-        ModelWrapper,
+        TrainingObjective,
     )
     from deepmd.train.prepare.inheritance import (
         FinetuneRuleItem,
@@ -249,7 +249,7 @@ def _saved_observed_type(params: Mapping[str, Any] | None) -> list[str] | None:
 
 
 def initialize_statistics(
-    wrapper: ModelWrapper,
+    wrapper: TrainingObjective,
     configs: Mapping[str, TrainingTaskConfig],
     source: TrainingSource | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
@@ -341,7 +341,7 @@ def initialize_statistics(
 
 @torch.no_grad()
 def _merge_and_calibrate(
-    wrapper: ModelWrapper, shared_links: dict[str, Any], options: dict[str, Any]
+    wrapper: TrainingObjective, shared_links: dict[str, Any], options: dict[str, Any]
 ) -> None:
     """Measure task outputs with the shared weights and pooled input moments."""
     wrapper.share_params(shared_links, resume=False, **options)
@@ -353,7 +353,7 @@ def _merge_and_calibrate(
 
 
 def _share_statistics(
-    wrapper: ModelWrapper,
+    wrapper: TrainingObjective,
     shared_links: dict[str, Any] | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
     *,
@@ -406,7 +406,7 @@ def _share_statistics(
 
 
 def bind_parameters(
-    wrapper: ModelWrapper,
+    wrapper: TrainingObjective,
     configs: Mapping[str, TrainingTaskConfig],
     source: TrainingSource | None,
     rules: dict[str, FinetuneRuleItem] | None,
@@ -491,7 +491,7 @@ def bind_parameters(
 
 
 def _calibrate_finetune(
-    wrapper: ModelWrapper,
+    wrapper: TrainingObjective,
     rules: Mapping[str, FinetuneRuleItem],
     spin_calibration: set[str],
     *,
@@ -575,7 +575,9 @@ def _validate_hessian_model(model: torch.nn.Module, loss: EnergyLoss) -> None:
                 )
 
 
-def _freeze_descriptors(wrapper: ModelWrapper, source: TrainingSource | None) -> None:
+def _freeze_descriptors(
+    wrapper: TrainingObjective, source: TrainingSource | None
+) -> None:
     """Freeze entire descriptor trees after resolving shared parameter identities."""
     descriptors = [
         module
@@ -802,7 +804,7 @@ def _finetune_binding(
 
 
 def _initialize_finetune_readouts(
-    wrapper: ModelWrapper,
+    wrapper: TrainingObjective,
     rules: Mapping[str, FinetuneRuleItem],
     binding: _FinetuneBinding,
     share_kwargs: dict[str, Any],

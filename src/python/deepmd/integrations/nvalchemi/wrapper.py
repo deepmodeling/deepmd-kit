@@ -52,7 +52,7 @@ from deepmd.dpmodel.elements import (
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
 )
-from deepmd.execution.geometry.communication import (
+from deepmd.execution.runtime.communication import (
     Domain,
 )
 from deepmd.execution.runtime.device import (

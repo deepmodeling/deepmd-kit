@@ -10,15 +10,12 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
-)
-from deepmd.dpmodel.binding import (
-    layers,
 )
 from deepmd.dpmodel.charge_state import (
     CHARGE_OFFSET,
@@ -29,11 +26,14 @@ from deepmd.dpmodel.charge_state import (
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     frame_id_from_n_node,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.network import (
     get_activation_fn,
@@ -48,8 +48,8 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     cast_precision,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .base_descriptor import (
@@ -430,7 +430,7 @@ class DescrptDPA3(BaseDescriptor):
     ) -> None:
         """Remap type embeddings, exclusions and statistics to the target order."""
         self.validate_type_map(type_map, model_with_new_type_stat)
-        remap_index = type_indices(self.type_map, type_map)
+        remap_index = source_rows_for_target_types(self.type_map, type_map)
         self.type_embedding.change_type_map(type_map)
         self.type_map = type_map
         pairs = map_pair_exclude_types(self.exclude_types, remap_index)

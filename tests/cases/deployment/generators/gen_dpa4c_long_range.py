@@ -215,7 +215,7 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
         BaseModel,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     model = BaseModel.deserialize(_model_dict(config))
@@ -238,12 +238,12 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
         "model_def_script": config,
     }
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
+    export_model_record(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
 
 
 def _export_graph(stem: str, config: dict) -> None:
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     data = {
@@ -251,7 +251,7 @@ def _export_graph(stem: str, config: dict) -> None:
         "model_def_script": config,
     }
     print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
-    deserialize_to_file(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")
     _write_ref(f"{stem}.pt2", "graph", config)
 
 

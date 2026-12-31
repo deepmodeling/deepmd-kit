@@ -82,7 +82,7 @@ class DPDriver(dpdata.driver.Driver):
             cannot be mapped to the model.
         """
         from deepmd.data.fields import (
-            type_remap,
+            model_indices_for_source_types,
         )
 
         nframes, natoms = data["coords"].shape[:2]
@@ -116,7 +116,7 @@ class DPDriver(dpdata.driver.Driver):
                 f"Expected {natoms} fixed atom type indices in [0, {len(names)})."
             )
         # A system can list unused elements. Only occupied types need model rows.
-        remap = type_remap(names, self.dp.get_type_map())
+        remap = model_indices_for_source_types(names, self.dp.get_type_map())
         if remap is not None:
             indices = remap[types]
             if indices.size and indices.min() < 0:

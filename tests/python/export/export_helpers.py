@@ -21,7 +21,7 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.execution.graph import (
+    from deepmd.execution.programs.graph import (
         GraphInputs,
     )
     from deepmd.export.inputs import (
@@ -75,7 +75,7 @@ def graph_example(
         GraphLayout,
         build_neighbor_graph,
     )
-    from deepmd.execution.graph import (
+    from deepmd.execution.programs.graph import (
         GraphInputs,
     )
     from deepmd.execution.programs.samples import (
@@ -114,7 +114,7 @@ def graph_example(
 
 def graph_from_sample(sample: TraceInputs) -> GraphInputs:
     """Bind the atom, edge and condition tensors of an ordinary graph sample."""
-    from deepmd.execution.graph import (
+    from deepmd.execution.programs.graph import (
         GraphInputs,
     )
 
@@ -197,7 +197,7 @@ def check_graph_program(
     from deepmd.execution.geometry.batch import (
         build_batch_graph,
     )
-    from deepmd.execution.graph import (
+    from deepmd.execution.programs.graph import (
         GraphInputs,
     )
     from deepmd.export.inputs import (

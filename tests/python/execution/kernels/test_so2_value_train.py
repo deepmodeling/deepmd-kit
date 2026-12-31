@@ -20,9 +20,6 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     SO2ValueTrainCuda,
     float64_available,
@@ -33,6 +30,9 @@ from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from .conditioning import (

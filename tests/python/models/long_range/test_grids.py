@@ -19,7 +19,7 @@ from deepmd.dpmodel.long_range.reciprocal import (
     mesh_energy,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
@@ -140,7 +140,7 @@ def test_build_topologies_periodic_branching() -> None:
     with pytest.raises(ValueError, match="k_max"):
         build_topologies(names, coord, n_node, box, atype=atype)
     # Only the non-periodic sum admits pair exclusions.
-    pair_excl = PairExcludeMask(2, [(0, 1)])
+    pair_excl = PairExclusions(2, [(0, 1)])
     with pytest.raises(NotImplementedError, match="pair_exclude_types"):
         build_topologies(
             names,

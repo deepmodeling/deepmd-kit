@@ -9,9 +9,6 @@ from typing import (
     Any,
 )
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -32,6 +29,9 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .dp_model import (

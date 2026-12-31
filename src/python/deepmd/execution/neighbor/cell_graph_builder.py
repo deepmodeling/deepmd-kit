@@ -29,7 +29,7 @@ from deepmd.execution.neighbor.edge_list import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -172,7 +172,7 @@ def build_neighbor_graph_cell(
     *,
     with_csr: bool = False,
     canonicalize: bool = False,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     compact: bool = False,
 ) -> NeighborGraph:
     """Build a carry-all NeighborGraph with the native CPU cell list.
@@ -198,7 +198,7 @@ def build_neighbor_graph_cell(
     canonicalize : bool
         Whether to reorder every edge field into destination-major form.
         Implies ``with_csr``.
-    pair_excl : PairExcludeMask or None
+    pair_excl : PairExclusions or None
         Model-level ``pair_exclude_types`` mask, applied after the geometric
         search.
     compact : bool

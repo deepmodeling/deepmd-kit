@@ -10,7 +10,7 @@ from ase.neighborlist import (
 )
 
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
@@ -83,7 +83,7 @@ def test_virtual_atoms_and_exclusions(backend: str) -> None:
     )
     types = asarray([-3, 0, 1])
     coord = asarray(np.arange(9, dtype=float).reshape(3, 3) / 10)
-    exclude = PairExcludeMask(2, [(0, 1)])
+    exclude = PairExclusions(2, [(0, 1)])
     for positions, atype, counts, edges in (
         (coord[:1], types[:1], asarray([1]), 0),
         (coord, types, asarray([3]), 2),
@@ -107,7 +107,7 @@ def test_empty_graphs() -> None:
             None,
             1.0,
             n_node=np.array([0, 0]) if packed else None,
-            pair_excl=PairExcludeMask(2, exclude_types=[(0, 1)]),
+            pair_excl=PairExclusions(2, exclude_types=[(0, 1)]),
             compact=packed,
             canonicalize=True,
         )

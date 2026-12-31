@@ -16,6 +16,7 @@ from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
     DPA4_ENERGY_FITTINGS,
     DPA4_TYPES,
+    model_components,
 )
 from deepmd.config.bridging import (
     expand_bridging_method,
@@ -27,7 +28,6 @@ from deepmd.config.model import (
     canonical_fields,
     descriptor_leaves,
     fitting_output_kind,
-    model_components,
     owns_vacuum_reference,
     protect_grid_centers,
     resolve_spin_protection,

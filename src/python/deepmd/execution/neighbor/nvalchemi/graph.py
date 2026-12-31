@@ -16,7 +16,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 import torch
@@ -92,7 +92,7 @@ def build_neighbor_graph_nv(
     *,
     with_csr: bool = False,
     canonicalize: bool = False,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     compact: bool = False,
 ) -> NeighborGraph:
     """Build the full cutoff graph with NVALCHEMI on CPU or NVIDIA CUDA.
@@ -116,7 +116,7 @@ def build_neighbor_graph_nv(
         Whether to reorder every edge field into destination-major form. Implies
         ``with_csr=True``.
     pair_excl
-        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
+        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExclusions`
         applied after the search. By default all geometrically valid edges
         are retained.
     compact

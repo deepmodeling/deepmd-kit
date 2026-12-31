@@ -82,7 +82,7 @@ def _run_compression(
     monkeypatch.setattr(
         "deepmd.execution.programs.archive.read_archive", lambda _: archive
     )
-    monkeypatch.setattr(serialization, "deserialize_to_file", export)
+    monkeypatch.setattr(serialization, "export_model_record", export)
     monkeypatch.setattr(compress_mod, "_measure_min_nbor_dist", scan)
     compress_mod.compress_file(
         input_file="in.pt2",

@@ -8,7 +8,9 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.config import (
     resolve_data_groups,
 )
@@ -100,7 +102,7 @@ def test_numpy_groups_follow_the_training_seed() -> None:
     config = [{"systems": system, "batch_size": size} for size in (1, 2)]
     sequences = []
     for _ in range(2):
-        dp_random.seed(123)
+        sampling_rng.seed(123)
         data = get_data(config, None)
         sequences.append([data.get_batch()["coord"].shape[0] for _ in range(24)])
     assert sequences[0] == sequences[1]

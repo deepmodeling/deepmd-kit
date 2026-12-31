@@ -18,7 +18,7 @@ from deepmd.execution.bindings.records import (
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 from deepmd.execution.programs.samples import (

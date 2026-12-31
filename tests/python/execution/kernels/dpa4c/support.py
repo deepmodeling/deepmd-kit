@@ -31,9 +31,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     op_available,
 )
@@ -52,6 +49,9 @@ from deepmd.execution.neighbor.graph_builder import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 _CPU = pytest.mark.skipif(

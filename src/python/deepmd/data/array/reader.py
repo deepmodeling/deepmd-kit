@@ -19,7 +19,9 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.columns import (
     SetColumns,
     SetRows,
@@ -42,14 +44,16 @@ from deepmd.data.fields import (
     canonical_data_key,
     frame_major_extent,
     frame_type_counts,
+    model_indices_for_source_types,
     source_columns,
-    type_remap,
     validate_atom_types,
 )
 from deepmd.data.paths import (
+    SystemPath,
+)
+from deepmd.files.paths import (
     DPOSPath,
     DPPath,
-    SystemPath,
 )
 
 # Bound both HDF5 point-selection work and decoded storage per active set.
@@ -124,7 +128,7 @@ class DeepmdData:
         self.atom_type = types.astype(np.int32)
         self.natoms = len(self.atom_type)
         self.pbc = not (root / "nopbc").is_file()
-        self.type_idx_map = type_remap(self.type_map, type_map)
+        self.type_idx_map = model_indices_for_source_types(self.type_map, type_map)
         if self.type_idx_map is not None:
             missing_elements = [
                 name
@@ -429,7 +433,7 @@ class DeepmdData:
     def state_dict(self) -> dict[str, Any]:
         """Return compact batch progress, without frame arrays or permutations.
 
-        The shared :mod:`deepmd.data.random` state must be checkpointed
+        The shared :mod:`deepmd.sampling_rng` state must be checkpointed
         separately, once for all readers. Only the state before the active
         set's shuffle is retained here to reconstruct its order lazily.
         """
@@ -466,7 +470,7 @@ class DeepmdData:
             raise ValueError("Missing DeepmdData shuffle state")
         if shuffle_state is not None:
             try:
-                dp_random.numpy_state(shuffle_state)
+                sampling_rng.numpy_state(shuffle_state)
             except (TypeError, ValueError, OverflowError) as error:
                 raise ValueError("Invalid DeepmdData shuffle state") from error
 
@@ -729,7 +733,7 @@ class DeepmdData:
             ):
                 self.batch_set = self._decode_rows(SetRows(self._batch_columns))
         self._batch_shuffle_state = (
-            dp_random.get_state()
+            sampling_rng.get_state()
             if shuffle_state is None
             else copy.deepcopy(shuffle_state)
         )

@@ -13,11 +13,13 @@ from deepmd.dpmodel.neighbor.env_mat import (
 )
 from deepmd.dpmodel.neighbor.graph.env import edge_env_mat as edge_ref
 from deepmd.execution.kernels.dispatch import (
-    backend_device,
     triton_available,
 )
 from deepmd.execution.kernels.environment.gpu.nv import (
     env_mat,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
 )
 
 requires_triton = pytest.mark.skipif(

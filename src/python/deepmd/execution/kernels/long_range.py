@@ -26,13 +26,13 @@ from deepmd.dpmodel.neighbor.graph import (
     node_validity_mask,
     unordered_pair_index,
 )
-from deepmd.execution.interactions.kernel import (
-    LESKernel,
-    SOGKernel,
-)
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
     operator_available,
+)
+from deepmd.execution.layers.radial import (
+    LESKernel,
+    SOGKernel,
 )
 
 __all__ = [

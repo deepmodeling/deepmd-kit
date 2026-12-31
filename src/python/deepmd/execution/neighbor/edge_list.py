@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     )
 
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
     from deepmd.dpmodel.neighbor.graph import (
         GraphLayout,
@@ -251,7 +251,7 @@ def build_neighbor_graph_from_frames(
     ],
     *,
     destination_sorted: bool,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     compact: bool,
     with_csr: bool,
     canonicalize: bool,

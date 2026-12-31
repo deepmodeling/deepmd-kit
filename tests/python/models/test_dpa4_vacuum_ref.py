@@ -32,11 +32,11 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
-from deepmd.execution.bindings.vacuum import (
-    fused_atom_bias,
-)
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.vacuum import (
+    fused_atom_bias,
 )
 from deepmd.infer import (
     DeepPot,

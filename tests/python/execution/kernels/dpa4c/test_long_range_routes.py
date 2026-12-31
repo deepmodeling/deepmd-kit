@@ -10,7 +10,7 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     resolve_canonical_lower,
 )
 from deepmd.execution.runtime import (
@@ -54,9 +54,6 @@ def _network_routes(regime: str) -> dict:
     every route of either network independently. Tiled calls mix per-layer
     and fused charge kernels between the full tile and the tail.
     """
-    from deepmd.execution.bindings.vacuum import (
-        fused_atom_bias,
-    )
     from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_long_range_energy_force,
     )
@@ -70,6 +67,9 @@ def _network_routes(regime: str) -> dict:
     from deepmd.execution.kernels.fitting.graph import (
         FittingArguments,
         fitting_operator_arguments,
+    )
+    from deepmd.execution.vacuum import (
+        fused_atom_bias,
     )
 
     model = _perturbed_model(_compressible_config("les", width=96, charge=(64, 64)))

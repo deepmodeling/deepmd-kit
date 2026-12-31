@@ -16,7 +16,7 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
 )
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CanonicalInputs,
     CUDAFreezeProfile,
 )
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
-    from deepmd.execution.graph import (
+    from deepmd.execution.programs.graph import (
         GraphInputs,
     )
     from deepmd.export.snapshot import (
@@ -119,7 +119,7 @@ class TraceInputs:
 
     def add_communication(self, nloc: int, nghost: int, nswap: int) -> None:
         """Describe a host exchange that copies local row zero into every ghost."""
-        from deepmd.execution.geometry.communication import (
+        from deepmd.execution.runtime.communication import (
             ensure_comm_registered,
         )
 
@@ -331,7 +331,7 @@ def trace_inputs(prepared: PreparedModel, *, with_comm: bool) -> TraceInputs:
         _validate_bounded_sample(graph, meta)
     border = None
     if meta["graph_main_halo"]:
-        from deepmd.execution.geometry.communication import (
+        from deepmd.execution.runtime.communication import (
             ensure_border_exchange_registered,
         )
 

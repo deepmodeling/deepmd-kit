@@ -216,7 +216,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     fitting_modes = observe(model.atomic_model.fitting_net)
     saved = {p: p.detach().clone() for p in model.parameters() if p.requires_grad}
     with preserve_training_data_progress({task.key: task.training_data}):
-        first, second = (trainer.get_data().inputs["coord"] for _ in range(2))
+        first, second = (trainer.next_batch().inputs["coord"] for _ in range(2))
     assert not torch.equal(first, second)
     batches = []
 

@@ -35,10 +35,6 @@ from deepmd.dpmodel.serialization import (
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device,
-    kernel_target,
-)
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     require_nv_available,
 )
@@ -47,6 +43,10 @@ from deepmd.execution.runtime.cxx_op import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
+    kernel_target,
 )
 from deepmd.infer import (
     DeepPot,

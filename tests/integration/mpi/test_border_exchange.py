@@ -9,7 +9,7 @@ from types import (
 import pytest
 import torch
 
-from deepmd.execution.geometry.communication import (
+from deepmd.execution.runtime.communication import (
     BorderPlan,
     supports_exchange,
 )

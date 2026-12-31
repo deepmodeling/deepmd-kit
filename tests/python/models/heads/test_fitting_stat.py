@@ -9,9 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -27,6 +24,9 @@ from deepmd.execution.heads import (
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

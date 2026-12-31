@@ -36,12 +36,14 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_asarray_nodetach,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     set_buffer,
 )
@@ -60,11 +62,14 @@ from deepmd.dpmodel.neighbor.cutoff import (
     resolve_block_cutoffs,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SUPPORT,
     drop_retired_descriptor_options,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.network import (
     resolve_swiglu_hidden_width,
@@ -78,9 +83,6 @@ from deepmd.dpmodel.precision import (
     get_promoted_dtype,
     get_xp_precision,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 from deepmd.dpmodel.sharing import (
     merge_statistic,
@@ -125,14 +127,14 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.data.paths import (
-        DPPath,
-    )
     from deepmd.dpmodel.array_api import (
         Array,
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
+    )
+    from deepmd.files.paths import (
+        DPPath,
     )
 
 
@@ -291,7 +293,7 @@ class DescrptDPA4C(BaseDescriptor):
     _radial = radial
     _mlp_cls = SwiGLUMLP
     _contact_clamp_cls = ContactClamp
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _ENVELOPE_EXPONENT = 5
     # Only relative floors need a stored envelope mass.
     _DEGREE_NORM_FLOOR = 0.25
@@ -609,7 +611,7 @@ class DescrptDPA4C(BaseDescriptor):
             # Number of atoms the measured mass averages; it weights the
             # masses of replicas merged by ``share_params``.
             self.envelope_count = 0.0
-        self.emask = self._pair_exclude_mask_cls(
+        self.emask = self._pair_exclusions_cls(
             self.ntypes, () if exclude_types is None else exclude_types
         )
 
@@ -2055,7 +2057,7 @@ class DescrptDPA4C(BaseDescriptor):
         # apply separately when the edge amplitudes are evaluated.
         exclusions = system.get("pair_exclude_types")
         pair_excl = (
-            self._pair_exclude_mask_cls(self.ntypes, exclusions, like=self.stddev)
+            self._pair_exclusions_cls(self.ntypes, exclusions, like=self.stddev)
             if exclusions
             else None
         )

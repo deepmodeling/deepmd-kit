@@ -59,9 +59,6 @@ from deepmd.evaluation.inputs import (
     evaluate_batch,
     evaluation_batches,
 )
-from deepmd.evaluation.reduction import (
-    WeightedMetrics,
-)
 from deepmd.files import (
     InputFile,
     append_file,
@@ -70,6 +67,9 @@ from deepmd.files import (
 )
 from deepmd.loggers import (
     log_destinations,
+)
+from deepmd.metrics.reduction import (
+    WeightedMetrics,
 )
 
 if TYPE_CHECKING:

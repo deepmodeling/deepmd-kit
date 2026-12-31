@@ -11,7 +11,7 @@ from deepmd.dpmodel.descriptor.se_r import DescrptSeR as DPDescrptSeR
 from deepmd.dpmodel.descriptor.se_t_tebd import DescrptSeTTebd as DPDescrptSeTTebd
 from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
@@ -32,7 +32,7 @@ from deepmd.execution.descriptors.dpa1 import (
 from deepmd.execution.descriptors.hybrid import (
     DescrptHybrid,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     forward_graph,
 )
 from deepmd.execution.runtime import (
@@ -122,7 +122,7 @@ def test_hybrid_ranked_graph() -> None:
         hybrid.get_rcut(),
         hybrid.get_nsel(),
         edge_dtype=PRECISION_DICT.get(hybrid.ranked_edge_precision()),
-        pair_excl=PairExcludeMask(3, [(0, 1)]),
+        pair_excl=PairExclusions(3, [(0, 1)]),
     )
     features = hybrid.call_graph(graph, atype.flatten())
 
@@ -374,7 +374,7 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     # the two type-zero endpoints separated by more than the child cutoff.
     coord = coord[:, [1, 0, 2, 3]]
     atype = np.array([[1, 0, 0, 0]], dtype=np.int64)
-    excl = PairExcludeMask(2, [(0, 1)])
+    excl = PairExclusions(2, [(0, 1)])
     graph_h = build_bounded_graph(
         coord,
         atype,

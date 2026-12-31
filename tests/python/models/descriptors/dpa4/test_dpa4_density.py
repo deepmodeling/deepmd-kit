@@ -14,9 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -25,7 +22,7 @@ from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -39,6 +36,9 @@ from deepmd.dpmodel.stats.envelope import (
 from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 if TYPE_CHECKING:
@@ -252,7 +252,7 @@ def _dense_envelope_mass(
     envelope = C3CutoffEnvelope(rcut=max(radii), exponent=5)
     atype = system["atype"]
     nframes, nloc = atype.shape
-    excluded = PairExcludeMask(ntypes, [*exclude_types, *system["pair_exclude_types"]])
+    excluded = PairExclusions(ntypes, [*exclude_types, *system["pair_exclude_types"]])
     graph = build_neighbor_graph(
         system["coord"].reshape(nframes, nloc, 3),
         atype,

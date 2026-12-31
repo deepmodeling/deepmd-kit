@@ -232,7 +232,7 @@ def test_task_sampling_does_not_change_within_task_batches(
                 for _ in range(draws):
                     trainer.select_task()
                 for key in trainer.tasks:
-                    inputs, labels = trainer.get_data(task_key=key)
+                    inputs, labels = trainer.next_batch(task_key=key)
                     batches.append((inputs["coord"].clone(), labels["energy"].clone()))
         finally:
             trainer.close()

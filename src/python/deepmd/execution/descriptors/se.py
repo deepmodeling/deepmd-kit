@@ -16,8 +16,8 @@ from deepmd.execution.descriptors.base_descriptor import (
 from deepmd.execution.kernels.tabulation import (
     tabulate_points,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
 )
 
 
@@ -70,7 +70,7 @@ class TabulatedSE(EnvironmentDescriptor):
 class SECommon(TabulatedSE):
     """Type-indexed embeddings and statistics shared by SE-A, SE-R and SE-T."""
 
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _angular = False
 
     def enable_compression(

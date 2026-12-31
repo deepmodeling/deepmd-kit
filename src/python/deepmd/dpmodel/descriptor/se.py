@@ -22,6 +22,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -31,7 +34,6 @@ from deepmd.dpmodel.array_api import (
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     set_buffer,
 )
 from deepmd.dpmodel.compression.records import (
@@ -46,13 +48,13 @@ from deepmd.dpmodel.compression.tabulate import (
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph.env import (
     slot_env_mat,
@@ -63,15 +65,15 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
 )
+from deepmd.dpmodel.nn import (
+    layers,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 from deepmd.dpmodel.stats.env_mat import (
     compute_env_stats,
@@ -91,9 +93,6 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.data.paths import (
-        DPPath,
-    )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
@@ -103,12 +102,15 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.nn.network import (
         NetworkCollection,
     )
+    from deepmd.files.paths import (
+        DPPath,
+    )
 
 
 class TypeEmbeddingBlock(DescriptorBlock):
     """Shared scalar and type networks of attention and three-body blocks."""
 
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _table_context = staticmethod(nullcontext)
 
     def _init_environment(
@@ -144,7 +146,7 @@ class TypeEmbeddingBlock(DescriptorBlock):
                 ],
             )
 
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
+        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
         self.embeddings = embedding(1 + type_width if mode == "concat" else 1, 0)
         self.embeddings_strip = embedding(type_width, 1) if mode == "strip" else None
         self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
@@ -325,7 +327,7 @@ def remap_type_embedding(
 ) -> None:
     """Remap an embedding, its environment statistics and any frozen type gates."""
     descriptor.validate_type_map(type_map, source)
-    indices = type_indices(descriptor.type_map, type_map)
+    indices = source_rows_for_target_types(descriptor.type_map, type_map)
     source_block = None
     if source is not None and any(index < 0 for index in indices):
         source_block = source._environment_blocks()[0]
@@ -340,7 +342,7 @@ def remap_type_embedding(
 class SpeciesSE(BaseDescriptor):
     """Species-indexed scalar networks and normalized slots of SE-A, SE-R and SE-T."""
 
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _tabulate_points = staticmethod(tabulate_points)
     uses_neighbor_slots = True
 
@@ -386,7 +388,7 @@ class SpeciesSE(BaseDescriptor):
         self.precision = precision
         self.type_map = type_map
         self.compress = False
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
+        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
 
         # The seed enumerates the Cartesian product with the last species
         # varying fastest. NetworkCollection stores the first species fastest.
@@ -663,7 +665,7 @@ def se_graph_env(
     vacant = rows.vacant()
     keep = None
     if descriptor.emask.get_exclude_types():
-        edge_keep = descriptor.emask.build_edge_exclude_mask(graph.edge_index, atype)
+        edge_keep = descriptor.emask.edge_keep_mask(graph.edge_index, atype)
         keep = xp.astype(xp_take_rows(edge_keep, edges), xp.bool)
         env = env * xp.astype(keep[:, None], env.dtype)
 

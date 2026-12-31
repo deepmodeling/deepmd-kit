@@ -21,7 +21,7 @@ def main() -> None:
         load_dp_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -32,7 +32,7 @@ def main() -> None:
     coord = np.array([[5.9572, 5, 5], [5, 5, 5], [4.76, 5.927, 5]])
     with DeepPot(data) as potential:
         energy, force, virial = potential.eval(coord, 10 * np.eye(3), [1, 0, 1])
-    deserialize_to_file("model.pt2", data, do_atomic_virial=True)
+    export_model_record("model.pt2", data, do_atomic_virial=True)
 
     output = subprocess.check_output(
         ["./infer_water", "model.pt2"],

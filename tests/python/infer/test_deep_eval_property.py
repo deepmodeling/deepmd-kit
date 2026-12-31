@@ -19,7 +19,7 @@ from deepmd.execution.heads import (
     PropertyFittingNet,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 from deepmd.infer import (
     DeepEval,
@@ -51,7 +51,7 @@ def test_property_export(
     model = DPModel(descriptor, fitting, type_map=["foo", "bar"]).to(torch.float64)
     model.eval()
     path = tmp_path / f"model.{suffix}"
-    deserialize_to_file(str(path), {"model": model.serialize()})
+    export_model_record(str(path), {"model": model.serialize()})
 
     coords = np.random.default_rng(0).random([1, 4, 3]) * 3.0
     cells = (np.eye(3) * 10.0).reshape(1, 9)

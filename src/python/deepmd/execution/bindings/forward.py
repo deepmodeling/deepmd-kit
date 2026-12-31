@@ -24,11 +24,8 @@ from deepmd.dpmodel.output_def import (
     get_deriv_name_mag,
     get_reduce_name,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
-from deepmd.execution.bindings.vacuum import (
-    fused_atom_bias,
+from deepmd.execution.contract import (
+    ModelParts,
 )
 from deepmd.execution.geometry.batch import (
     check_owned_frames,
@@ -43,23 +40,28 @@ from deepmd.execution.geometry.topology import (
 from deepmd.execution.geometry.virial import (
     CoordinateVirial,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-    internal_graph_output,
-)
 from deepmd.execution.kernels.dispatch import (
     fused_energy_force_enabled,
-    parameter_device,
 )
-from deepmd.execution.programs.contract import (
-    ModelParts,
+from deepmd.execution.layers.module import (
+    Module,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+    internal_graph_output,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
+from deepmd.execution.runtime.target import (
+    parameter_device,
+)
+from deepmd.execution.vacuum import (
+    fused_atom_bias,
+)
 
 if TYPE_CHECKING:
-    from deepmd.execution.geometry.communication import (
+    from deepmd.execution.runtime.communication import (
         RowExchange,
     )
 

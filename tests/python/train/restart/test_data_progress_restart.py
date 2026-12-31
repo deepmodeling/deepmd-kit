@@ -26,10 +26,12 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.config.input import (
     normalize,
 )
-from deepmd.data import random as dp_random
 from deepmd.data.batch import (
     next_training_batch,
 )
@@ -143,7 +145,7 @@ def test_restart_matches_uninterrupted_training(
                     "prob": 0.6,
                 },
             ]
-    dp_random.seed(19)
+    sampling_rng.seed(19)
     uninterrupted = get_trainer(deepcopy(config))
     if mode in {"ragged", "hessian"}:
         sources = training_readers(uninterrupted.tasks)
@@ -155,7 +157,7 @@ def test_restart_matches_uninterrupted_training(
     assert DATA_PROGRESS_CHECKPOINT_KEY in state
     # Restart construction and fresh validation readers may consume different
     # random draws; none may leak into the resumed training stream.
-    dp_random.seed(9876)
+    sampling_rng.seed(9876)
     restarted = _resume(config, checkpoint)
     assert restarted.start_step == 5
     actual = _record_training(restarted)
@@ -465,11 +467,11 @@ def test_relocated_restart_can_reset_only_data_progress(
     config = _config(system, mode=config_mode)
     config["training"].update(numb_steps=3, save_freq=3, enable_ema=True)
     # The configured seed isolates every data format from the caller's RNG.
-    dp_random.seed(1)
+    sampling_rng.seed(1)
     probe = get_trainer(deepcopy(config))
     first = collect_training_data_progress(training_readers(probe.tasks))
     probe.close()
-    dp_random.seed(999)
+    sampling_rng.seed(999)
     original = get_trainer(deepcopy(config))
     assert collect_training_data_progress(training_readers(original.tasks)) == first
     original.run()
@@ -501,7 +503,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     assert "training.reset_data_progress is true" not in caplog.text
 
     config["training"]["seed"] = 12
-    dp_random.seed(9876)
+    sampling_rng.seed(9876)
     without_progress = _resume(config, without_progress_path)
     expected_lr = without_progress.scheduler.get_last_lr()
     expected_optimizer = deepcopy(without_progress.optimizer.state_dict())
@@ -509,7 +511,7 @@ def test_relocated_restart_can_reset_only_data_progress(
         training_readers(without_progress.tasks)
     )
     expected = _record_training(without_progress)
-    dp_random.seed(9876)
+    sampling_rng.seed(9876)
     config["training"]["reset_data_progress"] = True
     reset = _resume(config, checkpoint)
     assert "training.reset_data_progress is true" in caplog.text
@@ -567,11 +569,11 @@ def test_changed_world_size_preserves_optimizer_without_progress(
     torch.save(state, changed_path)
     config["training"]["numb_steps"] = 6
 
-    dp_random.seed(9876)
+    sampling_rng.seed(9876)
     without_progress = _resume(config, without_progress_path)
     expected_lr = without_progress.scheduler.get_last_lr()
     expected = _record_training(without_progress)
-    dp_random.seed(9876)
+    sampling_rng.seed(9876)
     source = TrainingSource.load(restart_model=str(changed_path))
     initial_slots = deepcopy(source.progress.optimizer["state"])
     changed = get_trainer(*resolve_training(deepcopy(config), source))
@@ -640,7 +642,7 @@ def test_ddp_warmup_preserves_training_progress(
     trainer.wrapper = DDPWrapper(trainer.wrapper)
     trainer.enable_compile = True
     with (
-        patch.object(trainer, "get_data", wraps=trainer.get_data) as get_data,
+        patch.object(trainer, "next_batch", wraps=trainer.next_batch) as next_batch,
         patch.object(torch.nn.parallel, "DistributedDataParallel", DDPWrapper),
         patch.object(dist, "is_initialized", return_value=True),
         patch.object(dist, "get_world_size", return_value=2),
@@ -648,7 +650,7 @@ def test_ddp_warmup_preserves_training_progress(
     ):
         store.return_value.multi_get.return_value = [b"ready", b"ready"]
         trainer._precompile_outside_collectives()
-        assert [call.kwargs["task_key"] for call in get_data.call_args_list] == list(
+        assert [call.kwargs["task_key"] for call in next_batch.call_args_list] == list(
             trainer.tasks
         )
         store.return_value.multi_get.return_value = [b"ready", b"failed"]
@@ -685,7 +687,7 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
 
     class Batches:
         def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
-            dp_random.random(30)
+            sampling_rng.random(30)
             evaluations.append(len(evaluations) + 1)
             yield {"mae_e_per_atom": (float(evaluations[-1]), 1.0)}
 
@@ -697,7 +699,7 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         for step in (1, 2, 4):
             trainer.run_full_validation(display_step=step)
             assert collect.call_count == int(save_best and step >= 2)
-            assert dp_random.get_state() == before["rng"]
+            assert sampling_rng.get_state() == before["rng"]
     assert len(evaluations) == 4
     if save_best:
         (live_path,) = tmp_path.glob("best.ckpt.*-2.t-1.pt")

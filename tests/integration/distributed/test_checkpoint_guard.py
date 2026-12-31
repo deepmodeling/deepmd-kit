@@ -53,7 +53,7 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
     rank = trainer.rank
     # Distinct reader positions detect missing or swapped rank records.
     for _ in range(rank + 1):
-        trainer.get_data()
+        trainer.next_batch()
     ema = boundary == "ema_best"
     if boundary != "regular":
         validator = trainer.ema_full_validator if ema else trainer.full_validator

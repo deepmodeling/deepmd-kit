@@ -20,11 +20,11 @@ from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
     segment_sum,
 )
-from deepmd.execution.programs.fx import (
-    stop_gradient,
-)
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
 )
 
 

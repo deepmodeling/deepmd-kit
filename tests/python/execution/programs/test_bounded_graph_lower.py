@@ -26,11 +26,11 @@ from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
 )
-from deepmd.execution.graph import (
-    forward_graph,
-)
 from deepmd.execution.programs.executor import (
     ModelExecutor,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,

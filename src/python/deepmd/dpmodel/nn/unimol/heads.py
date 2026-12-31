@@ -23,7 +23,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn import (
     layers,
 )
 from deepmd.dpmodel.nn.seed import (

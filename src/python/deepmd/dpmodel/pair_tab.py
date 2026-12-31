@@ -12,7 +12,7 @@ from scipy.interpolate import (
     CubicSpline,
 )
 
-from deepmd.dpmodel.serialization import (
+from deepmd.components import (
     check_version_compatibility,
 )
 

@@ -15,7 +15,7 @@ import lmdb
 import numpy as np
 
 from deepmd.data.fields import (
-    type_remap,
+    model_indices_for_source_types,
 )
 
 from .availability import (
@@ -98,7 +98,7 @@ class LmdbSource:
     def decoder(self, model_types: list[str] | None) -> LmdbDecodeConfig:
         """Map stored types to model rows, retaining unused types in the counts."""
         stored = list(self.stored_types) if self.stored_types is not None else None
-        remap = type_remap(stored, model_types)
+        remap = model_indices_for_source_types(stored, model_types)
         if remap is not None:
             remap.setflags(write=False)
         return LmdbDecodeConfig(

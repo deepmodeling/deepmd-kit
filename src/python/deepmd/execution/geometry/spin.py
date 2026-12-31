@@ -39,7 +39,7 @@ from deepmd.execution.geometry.derivatives import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -143,7 +143,7 @@ def build_site_graph(
     wrap_centers: bool,
     rcut: float,
     limit: int,
-    pair_excl: "PairExcludeMask | None",
+    pair_excl: "PairExclusions | None",
     coord_dtype: torch.dtype,
     edge_dtype: torch.dtype | None,
     candidates: ImageEdges | None = None,

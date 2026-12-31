@@ -39,9 +39,6 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
     cuda_train_enabled,
@@ -55,6 +52,9 @@ from deepmd.execution.kernels.dpa4.so2 import (
 )
 from deepmd.execution.kernels.dpa4.topology import (
     cached_edge_csr,
+)
+from deepmd.execution.layers.module import (
+    Module,
 )
 from deepmd.execution.runtime.precision import (
     active_triton_level,

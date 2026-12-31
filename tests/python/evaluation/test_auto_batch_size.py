@@ -11,7 +11,7 @@ from unittest.mock import (
 import array_api_strict as xp
 import pytest
 
-from deepmd.evaluation.budget import (
+from deepmd.batch_size import (
     AutoBatchSize,
     OutOfMemoryError,
 )

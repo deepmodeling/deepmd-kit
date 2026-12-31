@@ -20,7 +20,7 @@ from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
@@ -450,7 +450,7 @@ def test_provider_applies_exclusions_after_the_limit(
     coord = torch.zeros((1, 4, 3), dtype=torch.float64)
     coord[0, :, 0] = torch.arange(4)
     types = torch.tensor([[0, 1, 0, 0]])
-    pairs = PairExcludeMask(2, [(0, 1)])
+    pairs = PairExclusions(2, [(0, 1)])
     _, extended_types, rows, _ = provider().build(
         coord, types, None, 3.5, [2], pair_excl=pairs
     )

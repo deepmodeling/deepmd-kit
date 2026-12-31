@@ -16,12 +16,12 @@ import pytest
 from deepmd.data.array.reader import (
     DeepmdData,
 )
-from deepmd.data.stat_file import (
-    StatFileSpec,
-    open_stat_file,
-)
 from deepmd.dpmodel.serialization import (
     save_dp_model,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
+    open_stat_file,
 )
 from deepmd.evaluation.compare import (
     evaluate_dataset,
@@ -214,7 +214,7 @@ def test_density_inference(
         serialize_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     model, inputs, labels = sample
@@ -231,7 +231,7 @@ def test_density_inference(
     def check(value: np.ndarray, expected: list | np.ndarray) -> None:
         np.testing.assert_allclose(value, expected, atol=1e-11, rtol=0)
 
-    save = save_dp_model if extension == "dp" else deserialize_to_file
+    save = save_dp_model if extension == "dp" else export_model_record
     path = str(tmp_path / f"model.{extension}")
     save(path, record)
     with DeepEval(path) as dp:

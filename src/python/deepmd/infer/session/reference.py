@@ -16,6 +16,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.batch_size import (
+    AutoBatchSize,
+)
 from deepmd.config.branches import (
     CheckpointHead,
     resolve_checkpoint_head,
@@ -27,9 +30,6 @@ from deepmd.dpmodel.serialization import (
     deserialize_model,
     load_dp_model,
     model_constants,
-)
-from deepmd.evaluation.budget import (
-    AutoBatchSize,
 )
 from deepmd.infer.frames import (
     frame_types,

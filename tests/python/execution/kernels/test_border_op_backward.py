@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from deepmd.execution.geometry.communication import (
+from deepmd.execution.runtime.communication import (
     ensure_comm_registered,
 )
 

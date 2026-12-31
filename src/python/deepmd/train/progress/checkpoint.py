@@ -464,7 +464,9 @@ class TrainingSource:
         source = TrainingSource(self.path, self.mode, script, state)
         return source, tasks[name], name
 
-    def finetune_head(self, head: str) -> tuple[torch.nn.Module, dict[str, Any]]:
+    def restore_finetune_model(
+        self, head: str
+    ) -> tuple[torch.nn.Module, dict[str, Any]]:
         """Return an independent model for type remapping and its source script."""
         if isinstance(self.model_state, _ArchiveModel):
             return deepcopy(self.model_state.model), self.model_params

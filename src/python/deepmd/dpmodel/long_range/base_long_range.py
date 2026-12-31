@@ -13,15 +13,15 @@ from deepmd.components import (
     PluginRegistry,
     PluginVariant,
 )
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

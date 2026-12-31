@@ -10,9 +10,6 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
@@ -38,6 +35,9 @@ from deepmd.dpmodel.model import (
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from ....cases.data.graphs import (

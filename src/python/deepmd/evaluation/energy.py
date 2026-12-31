@@ -29,11 +29,11 @@ from deepmd.evaluation.inputs import (
     ENERGY_LABELS,
     MAGNETIC_FORCE_LABEL,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     compute_energy_type_metrics,
     energy_outputs,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     has_labels,
     label_frames,
 )

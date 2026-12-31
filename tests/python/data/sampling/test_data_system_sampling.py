@@ -8,7 +8,9 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
@@ -63,7 +65,7 @@ def test_filter_reaches_last_copy_weighted_draw(
     assert requirement is not None
     data.add_data_requirements([requirement])
     # The first five draws select the frame below the distance threshold.
-    dp_random.seed(0)
+    sampling_rng.seed(0)
     batch = next_training_batch(data, filter_enabled=True)
     expected = [2.0, 2.0] if batch_size == "mixed:4" else [2.0]
     np.testing.assert_array_equal(batch["coord"][:, 3], expected)
@@ -142,7 +144,7 @@ def test_filter_reads_a_complete_local_pass(
     assert requirement.source_policy == "derived"
     data.add_data_requirements([requirement])
     assert data.get_batch_pass_length() == 2
-    monkeypatch.setattr(dp_random, "shuffle", lambda rows: None)
+    monkeypatch.setattr(sampling_rng, "shuffle", lambda rows: None)
     if valid:
         batch = next_training_batch(data, filter_enabled=True)
         np.testing.assert_allclose(batch["pair_margin"], 2.0 / 0.5)
@@ -171,7 +173,7 @@ def test_repeated_system_draws_do_not_exhaust_the_filter(tmp_path: Path) -> None
     requirement = min_pair_dist_requirement(1.00000001)
     assert requirement is not None
     data.add_data_requirements([requirement])
-    dp_random.seed(2)
+    sampling_rng.seed(2)
     batch = next_training_batch(data, filter_enabled=True)
     assert batch["coord"][0, 3] == 2
     assert [item["set_count"] for item in data.state_dict()["systems"]] == [2, 1]

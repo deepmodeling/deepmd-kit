@@ -56,7 +56,7 @@ def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     potential = infer.DeepPot
     monkeypatch.setenv("DEEPMD_TEST_MODEL_DIR", str(tmp_path))
     monkeypatch.setattr(gen_spin, "prepare_runtime", lambda: None)
-    monkeypatch.setattr(serialization, "deserialize_to_file", export)
+    monkeypatch.setattr(serialization, "export_model_record", export)
     monkeypatch.setattr(
         infer,
         "DeepPot",

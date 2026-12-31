@@ -32,7 +32,7 @@ from deepmd.execution.descriptors.dpa3 import (
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 from deepmd.execution.runtime.env import (

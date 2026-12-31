@@ -44,8 +44,8 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
+from deepmd.execution.contract import (
+    CanonicalInputs,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     all_shapes_available,
@@ -54,8 +54,8 @@ from deepmd.execution.kernels.dpa4c.graph_compress import (
 from deepmd.execution.neighbor.canonical_graph import (
     canonical_graph_from_neighbor_graph,
 )
-from deepmd.execution.programs.contract import (
-    CanonicalInputs,
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.programs.metadata import (
     Communication,

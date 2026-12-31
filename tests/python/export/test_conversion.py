@@ -27,7 +27,7 @@ from deepmd.execution.programs.archive import (
     read_archive,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.export.snapshot import (
@@ -74,7 +74,7 @@ def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
     with mock.patch("torch.load", wraps=torch.load) as read:
         save_dp_model(str(portable), serialize_from_file(str(source)))
     read.assert_called_once_with(str(source), map_location="cpu", weights_only=True)
-    deserialize_to_file(str(target), load_dp_model(str(portable)))
+    export_model_record(str(target), load_dp_model(str(portable)))
     record = serialize_from_file(str(target))
     assert record["model_def_script"] == params
     assert record["min_nbor_dist"] == 0.625
@@ -113,7 +113,7 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     source_model = tmp_path / "model.dp"
     converted_model = tmp_path / "model.pt2"
     save_dp_model(str(source_model), data)
-    deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
+    export_model_record(str(converted_model), load_dp_model(str(source_model)))
     meta = read_archive(str(converted_model)).metadata
     assert meta["lower_input_kind"] == "graph"
     assert meta["bounded_neighbors"] is True
@@ -190,7 +190,7 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
     save_dp_model(str(intermediate_model), source_data)
     assert load_dp_model(str(intermediate_model))["lower_input_kind"] == "graph"
 
-    deserialize_to_file(str(converted_model), load_dp_model(str(intermediate_model)))
+    export_model_record(str(converted_model), load_dp_model(str(intermediate_model)))
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
     assert converted_data["bounded_neighbors"] is False
@@ -243,7 +243,7 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     save_dp_model(str(source_model), {"model": model.serialize()})
 
     source = load_dp_model(str(source_model))
-    deserialize_to_file(str(converted_model), source)
+    export_model_record(str(converted_model), source)
     record = serialize_from_file(str(converted_model))
     bounded = descriptor == "dpa1"
     assert record["lower_input_kind"] == "graph"
@@ -286,7 +286,7 @@ def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
     source_model = tmp_path / "native_spin.dp"
     converted_model = tmp_path / "native_spin.pte"
     save_dp_model(str(source_model), data)
-    deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
+    export_model_record(str(converted_model), load_dp_model(str(source_model)))
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
     assert converted_data["bounded_neighbors"] is False

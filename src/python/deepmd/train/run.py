@@ -88,7 +88,7 @@ from deepmd.train.batches import (
     to_device,
 )
 from deepmd.train.objective import (
-    ModelWrapper,
+    TrainingObjective,
 )
 from deepmd.train.prepare.bias import (
     change_model_out_bias_by_task,
@@ -417,7 +417,7 @@ class Trainer:
 
         # === Step 1. Restore task state and resolve data-dependent schedules ===
         protected = self._check_statistics_paths(bindings, configs)
-        self.wrapper = ModelWrapper(
+        self.wrapper = TrainingObjective(
             self.tasks,
             model_params=self._config["model"],
             matmul_precision=self.matmul_precision,
@@ -787,12 +787,12 @@ class Trainer:
             ]
         )
 
-    def get_data(
+    def next_batch(
         self,
         is_train: bool = True,
         task_key: str = DEFAULT_TASK_KEY,
     ) -> Batch:
-        """Fetch model inputs and labels for one task.
+        """Consume the next training or validation batch for one task.
 
         Parameters
         ----------
@@ -825,8 +825,8 @@ class Trainer:
         return to_device(batch)
 
     @property
-    def _unwrapped(self) -> ModelWrapper:
-        """Return the raw ModelWrapper, unwrapping DDP if active."""
+    def _unwrapped(self) -> TrainingObjective:
+        """Return the raw TrainingObjective, unwrapping DDP if active."""
         if hasattr(self.wrapper, "module"):
             return self.wrapper.module
         return self.wrapper
@@ -1058,7 +1058,7 @@ class Trainer:
         try:
             with self._warmup_context():
                 for task in tasks:
-                    input_dict, label_dict = self.get_data(
+                    input_dict, label_dict = self.next_batch(
                         is_train=True, task_key=task.key
                     )
                     with self._training_context(task.key):
@@ -1209,7 +1209,7 @@ class Trainer:
         if switching:
             self._switch_training_precision(step)
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        batch = self.get_data(is_train=True, task_key=task_key)
+        batch = self.next_batch(is_train=True, task_key=task_key)
         if self._prefetch is not None:
             self._prefetch.prepare(batch)
         if self._element_rows is not None:
@@ -1222,7 +1222,7 @@ class Trainer:
         ):
             self._prefetch.submit()
         with self._training_context(task_key):
-            loss, more_loss, _ = self.wrapper(
+            loss, train_metrics, _ = self.wrapper(
                 **batch.inputs,
                 cur_lr=cur_lr_sched,
                 label=batch.labels,
@@ -1245,7 +1245,9 @@ class Trainer:
         if step_applied and self.tensorboard.should_write(step + 1):
             available = metric_availability(task.loss.training_metrics, batch.labels)
             event = {
-                key: float(value) for key, value in more_loss.items() if available[key]
+                key: float(value)
+                for key, value in train_metrics.items()
+                if available[key]
             }
             self.tensorboard.write_train(task_key, step + 1, event, cur_lr_sched)
         report = self.metric_accumulator is not None or self._should_display(step + 1)
@@ -1255,7 +1257,7 @@ class Trainer:
             learning_rate=cur_lr_sched,
             step_applied=step_applied,
             labels=batch.labels if step_applied and report else None,
-            train_results=more_loss if step_applied and report else None,
+            train_results=train_metrics if step_applied and report else None,
         )
 
     def evaluate_validation(
@@ -1275,8 +1277,8 @@ class Trainer:
 
         metrics = ValidationMetricAccumulator(task.loss)
         for _ii in range(task.valid_numb_batch):
-            val_input, val_label = self.get_data(is_train=False, task_key=task.key)
-            _vloss, vmore, masks = self._unwrapped(
+            val_input, val_label = self.next_batch(is_train=False, task_key=task.key)
+            _vloss, validation_metrics, masks = self._unwrapped(
                 **val_input,
                 cur_lr=learning_rate,
                 label=val_label,
@@ -1285,13 +1287,13 @@ class Trainer:
             metrics.add(
                 {
                     key: value.double() if torch.is_tensor(value) else value
-                    for key, value in vmore.items()
+                    for key, value in validation_metrics.items()
                 },
                 val_input,
                 labels=val_label,
                 masks=masks,
             )
-            del _vloss, vmore, masks
+            del _vloss, validation_metrics, masks
         valid_results = metrics.result()
         self.tensorboard.write_validation(
             task.key, step + 1, observed_metrics(valid_results)

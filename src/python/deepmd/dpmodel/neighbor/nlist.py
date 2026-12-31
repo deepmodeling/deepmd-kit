@@ -21,7 +21,7 @@ from .region import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -60,7 +60,7 @@ def extend_input_and_build_neighbor_list(
     sel: list[int],
     mixed_types: bool = False,
     box: Array | None = None,
-    pair_excl: "PairExcludeMask | None" = None,
+    pair_excl: "PairExclusions | None" = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Return extended positions, types, owners and selected image rows."""
     extended_coord, extended_atype, mapping, _ = extend_coordinates(
@@ -81,7 +81,7 @@ def extend_input_and_build_neighbor_list(
 def apply_pair_exclusion_nlist(
     nlist: Array,
     atype_ext: Array,
-    pair_excl: "PairExcludeMask | None",
+    pair_excl: "PairExclusions | None",
 ) -> Array:
     """Apply model-level pair-type exclusion to a dense neighbor list.
 
@@ -100,7 +100,7 @@ def apply_pair_exclusion_nlist(
         to ``-1`` indicate empty / padding slots.
     atype_ext : Array
         Extended atom types of shape ``(nf, nall)``.
-    pair_excl : PairExcludeMask or None
+    pair_excl : PairExclusions or None
         Exclusion mask object, or ``None`` / empty to skip.
 
     Returns
@@ -165,7 +165,7 @@ def build_neighbor_list(
     rcut: float,
     sel: int | list[int],
     distinguish_types: bool = True,
-    pair_excl: "PairExcludeMask | None" = None,
+    pair_excl: "PairExclusions | None" = None,
 ) -> Array:
     """Select nearest image indices in stable distance order.
 

@@ -24,9 +24,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     parameter_list,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,

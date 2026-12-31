@@ -24,12 +24,12 @@ from deepmd.dpmodel.output_def import (
 from deepmd.execution.kernels.dispatch import (
     cuda_train_level,
 )
-from deepmd.execution.kernels.train.gpu.nv.step import (
+from deepmd.execution.programs.gpu.nv.step import (
+    CudaModelFunction,
     Derivative,
     Head,
     Outputs,
     Terms,
-    TrainingStep,
     bind_batch,
     missing_operators,
     supports_invariant_head,
@@ -56,11 +56,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
-    from deepmd.execution.graph import (
-        GraphInputs,
-    )
     from deepmd.execution.programs.compiler import (
         CompiledRegion,
+    )
+    from deepmd.execution.programs.graph import (
+        GraphInputs,
     )
 
 
@@ -167,7 +167,7 @@ class CUDATrainingEngine(NamedTuple):
                 compiler=compiler,
                 readout=self.readout,
             )
-        values, total, force, virial, force_mag = TrainingStep.apply(
+        values, total, force, virial, force_mag = CudaModelFunction.apply(
             engine.ops,
             inputs,
             terms,

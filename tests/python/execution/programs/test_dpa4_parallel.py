@@ -19,11 +19,11 @@ from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
-)
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
+)
+from deepmd.execution.runtime.communication import (
+    BorderPlan,
 )
 from deepmd.export.graph import (
     trace_graph,

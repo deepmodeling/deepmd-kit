@@ -24,7 +24,7 @@ from deepmd.execution.heads import (
     DOSFittingNet,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 from deepmd.infer import (
     DeepDOS,
@@ -63,7 +63,7 @@ class TestDeepEvalDOS(unittest.TestCase):
         for suffix in (".pte", ".pt2"):
             full = os.path.join(cls._tmpdir.name, "full" + suffix)
             meta_only = os.path.join(cls._tmpdir.name, "meta_only" + suffix)
-            deserialize_to_file(full, {"model": cls.model.serialize()})
+            export_model_record(full, {"model": cls.model.serialize()})
             strip_extra(Path(full), Path(meta_only))
             for key, path in ((suffix, full), ("meta_only" + suffix, meta_only)):
                 cls.dps[key] = DeepEval(path)

@@ -16,10 +16,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.stat_file import (
-    load_required_items,
-    save_items,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -35,13 +31,17 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.sharing import (
     merge_statistic,
 )
+from deepmd.dpmodel.stats.cache import (
+    load_required_items,
+    save_items,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
     )
 
-    from deepmd.data.paths import (
+    from deepmd.files.paths import (
         DPPath,
     )
 

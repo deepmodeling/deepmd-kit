@@ -11,7 +11,7 @@ from functools import (
 import numpy as np
 import torch
 
-from deepmd.evaluation.budget import AutoBatchSize as AutoBatchSizeBase
+from deepmd.batch_size import AutoBatchSize as AutoBatchSizeBase
 from deepmd.execution.runtime import (
     env,
 )

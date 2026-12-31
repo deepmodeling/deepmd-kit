@@ -20,17 +20,22 @@ if TYPE_CHECKING:
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     xp_asarray_nodetach,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     set_buffer,
 )
 from deepmd.dpmodel.math.cartesian_harmonics import (
     packed_l2_to_stf,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -38,9 +43,6 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .bispectrum import (

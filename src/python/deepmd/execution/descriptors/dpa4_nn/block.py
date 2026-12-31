@@ -26,10 +26,10 @@ from torch.utils.checkpoint import (
 from deepmd.dpmodel.descriptor.dpa4_nn.block import (
     SeZMInteractionBlock as SeZMInteractionBlockDP,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
-from deepmd.execution.geometry.communication import (
+from deepmd.execution.runtime.communication import (
     exchange_graph_rows,
 )
 from deepmd.execution.runtime.policy import (
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
-    from deepmd.execution.geometry.communication import (
+    from deepmd.execution.runtime.communication import (
         RowExchange,
     )
 

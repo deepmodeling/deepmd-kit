@@ -18,7 +18,7 @@ from deepmd.dpmodel.fitting.dpa4_ener import (
 from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMNetworkCollection as SeZMNetworkCollectionDP,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 from deepmd.execution.layers.network import (

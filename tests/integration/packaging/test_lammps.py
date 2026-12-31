@@ -26,7 +26,7 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         load_dp_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.resources import (
         resource,
@@ -36,7 +36,7 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     main(["skills", "example", "water"])
     water = tmp_path / "water"
     data = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_sea.yaml"))
-    deserialize_to_file(str(water / "model.pt2"), data, do_atomic_virial=True)
+    export_model_record(str(water / "model.pt2"), data, do_atomic_virial=True)
     # Continue from the packaged static frame to exercise a second force call.
     subprocess.run(
         ["lmp", "-var", "tag", "static", "-log", "static.log"],

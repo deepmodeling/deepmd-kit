@@ -25,9 +25,6 @@ from typing import (
 
 import torch
 
-from deepmd.execution.kernels.dispatch import (
-    kernel_target,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
     _ROTATE_MIX_FWD_DEFAULT,
     _STACK_FP32_DEFAULT,
@@ -52,6 +49,9 @@ from deepmd.execution.kernels.launch.autotune import (
     block_diagonal_wigner,
     launch_matches,
     relative_peak_error,
+)
+from deepmd.execution.runtime.target import (
+    kernel_target,
 )
 
 if TYPE_CHECKING:

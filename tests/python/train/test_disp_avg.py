@@ -144,13 +144,13 @@ def test_display_matches_optimization_metrics(
     with (
         sampling,
         patch.object(trainer.wrapper, "forward", side_effect=record_forward),
-        patch.object(trainer, "get_data", wraps=trainer.get_data) as get_data,
+        patch.object(trainer, "next_batch", wraps=trainer.next_batch) as next_batch,
     ):
         trainer.run()
 
     training_reads = [
         call.kwargs.get("task_key", "Default")
-        for call in get_data.call_args_list
+        for call in next_batch.call_args_list
         if call.kwargs.get("is_train", True)
     ]
     expected_tasks = task_order if multi_task else ["Default"] * 6

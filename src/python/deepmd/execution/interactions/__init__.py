@@ -2,11 +2,11 @@
 """Bind the differentiable implementations of long-range interactions."""
 
 from deepmd.dpmodel import long_range as dp
-
-from .kernel import (
+from deepmd.execution.layers.radial import (
     LESKernel,
     SOGKernel,
 )
+
 from .latent_charge import (
     BaseLongRange,
     LatentChargeLongRange,

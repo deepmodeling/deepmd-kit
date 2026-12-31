@@ -8,15 +8,15 @@ from collections.abc import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
 )
-from deepmd.data.stat_file import (
+from deepmd.dpmodel.stats.cache import (
     load_required_items,
     save_items,
 )
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

@@ -31,12 +31,12 @@ from deepmd.execution.checkpoint import (
     load_model_state,
     select_checkpoint_head,
 )
+from deepmd.execution.contract import (
+    CanonicalStatus,
+    resolve_canonical_lower,
+)
 from deepmd.execution.kernels import (
     register_archive_kernels,
-)
-from deepmd.execution.kernels.dispatch import (
-    backend_device,
-    kernel_target,
 )
 from deepmd.execution.programs.aoti import (
     load_package,
@@ -46,10 +46,6 @@ from deepmd.execution.programs.archive import (
     load_pte,
     place_program,
     read_archive,
-)
-from deepmd.execution.programs.contract import (
-    CanonicalStatus,
-    resolve_canonical_lower,
 )
 from deepmd.execution.programs.metadata import (
     input_metadata,
@@ -64,6 +60,10 @@ from deepmd.execution.runtime.device import (
 from deepmd.execution.runtime.policy import (
     infer_activation_checkpointing,
     validation_policy,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
+    kernel_target,
 )
 from deepmd.infer.graph.program import (
     BoxedGraph,

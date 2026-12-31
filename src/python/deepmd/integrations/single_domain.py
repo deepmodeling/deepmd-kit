@@ -68,10 +68,10 @@ def _freeze(output: str, record: dict[str, Any], *, compress: bool) -> list[str]
             with_comm=False,
         )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
-    return deserialize_to_file(
+    return export_model_record(
         output, record, lower_kind="auto", with_comm=False, do_atomic_virial=True
     )
 
@@ -90,13 +90,13 @@ def _export_input(
     if (path is None and not freeze) or potential.metadata["bounded_neighbors"]:
         return None
 
-    from deepmd.execution.kernels.dispatch import (
-        kernel_target,
-    )
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalStatus,
-        model_exports_graph_lower,
+        can_export_selected_graph,
         resolve_canonical_lower,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
     )
     from deepmd.export.compress import (
         can_auto_compress,
@@ -106,7 +106,7 @@ def _export_input(
     device = potential.session.device
     with kernel_target(device):
         compress = freeze and can_auto_compress(model)
-        if not model_exports_graph_lower(model):
+        if not can_export_selected_graph(model):
             route = resolve_canonical_lower(
                 model, device=device, as_compressed=compress
             )
@@ -153,7 +153,7 @@ def open_single_model(
             cleanup.pop_all()
             return
 
-        from deepmd.execution.kernels.dispatch import (
+        from deepmd.execution.runtime.target import (
             kernel_target,
         )
 

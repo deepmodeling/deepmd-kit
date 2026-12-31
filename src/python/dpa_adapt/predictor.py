@@ -194,8 +194,8 @@ class FittedRegressor:
         """Persist the fitted feature layout together with the estimator."""
         import torch
 
-        from deepmd.dpmodel.serialization import (
-            staged_model_path,
+        from deepmd.files import (
+            staged_file_path,
         )
 
         validate_predictor_path(path)
@@ -217,7 +217,7 @@ class FittedRegressor:
             "condition_manager": self.condition_manager,
             "fparam_dim": self.fparam_dim,
         }
-        with staged_model_path(path) as staged:
+        with staged_file_path(path) as staged:
             torch.save(bundle, staged)
         logging.getLogger(__name__).info("Saved predictor bundle to %s.", path)
         return path

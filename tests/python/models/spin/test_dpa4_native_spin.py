@@ -138,8 +138,8 @@ def test_graph_magnetic_force_and_hessian() -> None:
 
 def test_native_spin_predictions_and_reload() -> None:
     """Only magnetic sites respond to the unmasked input moments."""
-    from deepmd.execution.programs.contract import (
-        model_exports_graph_lower,
+    from deepmd.execution.contract import (
+        can_export_selected_graph,
     )
 
     coord, atype, spin, box = _spin_frame()
@@ -155,7 +155,7 @@ def test_native_spin_predictions_and_reload() -> None:
 
     restored = BaseModel.deserialize(model.serialize()).to(_env.DEVICE).eval()
     assert isinstance(restored, NativeSpinEnergyModel)
-    assert model_exports_graph_lower(restored)
+    assert can_export_selected_graph(restored)
     actual = restored(coord, atype, spin, box=box, do_atomic_virial=True)
     for key in ("energy", "force", "force_mag", "atom_virial"):
         torch.testing.assert_close(actual[key], out[key], rtol=1e-12, atol=1e-12)
@@ -176,11 +176,11 @@ def test_padding_is_not_magnetic_when_last_type_is() -> None:
 
 def test_traced_magnetic_force_backward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Eager evaluation and the training trace preserve both node layouts."""
-    from deepmd.execution.graph import (
-        forward_graph,
-    )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
+    )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
     )
 
     traces = []

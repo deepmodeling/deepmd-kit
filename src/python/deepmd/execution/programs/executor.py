@@ -23,14 +23,14 @@ from deepmd.cache import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.programs.compiler import (
     CompiledRegion,
     input_dtypes,
     pme_mesh_regime,
     trace_precision,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.programs.tracing import (
     GraphArguments,

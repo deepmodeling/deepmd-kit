@@ -24,7 +24,7 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.serialization import (
     network_record,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     cached_inference_weights,
 )
 

@@ -16,12 +16,14 @@ from typing import (
 
 from deepmd.data.paths import (
     DatasetFormat,
-    DPPath,
     is_lmdb,
     process_systems,
 )
 from deepmd.data.sampling import (
     group_probabilities,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 type DataConfig = Mapping[str, Any] | list[Mapping[str, Any]]

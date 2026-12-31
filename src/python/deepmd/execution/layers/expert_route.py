@@ -11,7 +11,7 @@ from deepmd.dpmodel.nn.expert_route import ConditionRouter as ConditionRouterDP
 from deepmd.dpmodel.nn.expert_route import (
     ExpertComponent,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 

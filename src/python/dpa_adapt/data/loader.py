@@ -30,7 +30,7 @@ from deepmd.data.array.columns import (
 from deepmd.data.fields import (
     validate_atom_types,
 )
-from deepmd.data.paths import (
+from deepmd.files.paths import (
     DPPath,
 )
 from dpa_adapt.conditions import (

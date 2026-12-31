@@ -323,7 +323,7 @@ def _long_range_vjp(
     return tuple(next(result) if leaf is not None else None for leaf in leaves)
 
 
-class TrainingStep(torch.autograd.Function):
+class CudaModelFunction(torch.autograd.Function):
     """Own one batch's saved tensors and the optional external derivative graph."""
 
     @staticmethod

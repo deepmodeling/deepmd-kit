@@ -9,9 +9,6 @@ import array_api_strict
 import numpy as np
 import pytest
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeA,
@@ -24,7 +21,7 @@ from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -35,6 +32,9 @@ from deepmd.dpmodel.stats import (
 from deepmd.dpmodel.stats.env_mat import (
     EnvMatStat,
     merge_env_stat,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 
@@ -94,12 +94,12 @@ def _check_input_stats(
         descriptor.get_sel(),
         mixed_types=descriptor.mixed_types(),
         box=sample["box"],
-        pair_excl=PairExcludeMask(2, pair_exclude_types),
+        pair_excl=PairExclusions(2, pair_exclude_types),
     )
     env, _, _ = EnvMat(6.0, 0.5).call(
         coord_ext, atype_ext, nlist, radial_only=radial_only
     )
-    mask = PairExcludeMask(2, exclude_types)(nlist, atype_ext)
+    mask = PairExclusions(2, exclude_types)(nlist, atype_ext)
     env *= mask[..., None]
     assert mean.shape == stddev.shape == (2, *env.shape[2:])
     for i in range(2):

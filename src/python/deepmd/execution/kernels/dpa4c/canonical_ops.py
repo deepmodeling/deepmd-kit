@@ -302,7 +302,7 @@ def _self_swap_exchange(
     n_local: torch.Tensor,
 ) -> Callable[[torch.Tensor], torch.Tensor] | None:
     """Use the common border exchange and its adjoint for a single CPU domain."""
-    from deepmd.execution.geometry.communication import (
+    from deepmd.execution.runtime.communication import (
         BorderPlan,
     )
 

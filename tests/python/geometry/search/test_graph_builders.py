@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -150,7 +150,7 @@ def test_image_edges_and_derivatives(
         atype = torch.cat((atype, atype.new_tensor([[-1]])), dim=1)
         box = box.reshape(1, 3, 3).to(device).requires_grad_()
     coord.requires_grad_()
-    pairs = PairExcludeMask(2, [(0, 1)]) if exclude else None
+    pairs = PairExclusions(2, [(0, 1)]) if exclude else None
     dense = build_neighbor_graph(coord, atype, box, 2.0)
     expected = dense
     if exclude:

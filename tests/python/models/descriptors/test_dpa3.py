@@ -8,9 +8,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DPDescrptDPA3
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
@@ -29,6 +26,9 @@ from deepmd.execution.descriptors.dpa3 import (
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from ....cases.seed import (

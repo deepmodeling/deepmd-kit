@@ -136,7 +136,7 @@ def test_freeze_preserves_dpa1_neighborhood(
         expected = deserialize_model(record)(coord, atype)["energy"]
         assert np.max(np.abs(expected - results[0])) > 1e-6
         changed = str(tmp_path / "perturbed.pte")
-        serialization.deserialize_to_file(changed, record)
+        serialization.export_model_record(changed, record)
         with DeepPot(changed) as potential:
             energy = potential.eval(coord, None, atype[0])[0]
         np.testing.assert_allclose(energy, expected, rtol=1e-10, atol=1e-10)

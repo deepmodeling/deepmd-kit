@@ -25,14 +25,14 @@ from typing import (
 import h5py
 import numpy as np
 
-from deepmd.data.paths import (
-    DPH5Path,
-    DPOSPath,
-    DPPath,
-)
 from deepmd.files import (
     FileIdentity,
     file_identity,
+)
+from deepmd.files.paths import (
+    DPH5Path,
+    DPOSPath,
+    DPPath,
 )
 
 if TYPE_CHECKING:
@@ -268,11 +268,11 @@ def save_items(path: DPPath | None, items: Mapping[str, np.ndarray]) -> None:
     for name, values in items.items():
         item = path / name
         if isinstance(item, DPOSPath):
-            from deepmd.dpmodel.serialization import (
-                staged_model_path,
+            from deepmd.files import (
+                staged_file_path,
             )
 
-            with staged_model_path(str(item)) as staged:
+            with staged_file_path(str(item)) as staged:
                 DPOSPath(staged, mode="a").save_numpy(values)
         else:
             item.save_numpy(values)

@@ -19,14 +19,19 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
     xp_sigmoid,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     set_buffer,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
@@ -42,9 +47,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     get_xp_precision,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .indexing import (

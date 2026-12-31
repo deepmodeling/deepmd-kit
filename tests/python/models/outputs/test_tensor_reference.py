@@ -24,11 +24,11 @@ def test_tensor_prediction(task: str) -> None:
     from deepmd.execution.bindings.records import (
         deserialize_export_model,
     )
-    from deepmd.execution.graph import (
-        GraphInputs,
-    )
     from deepmd.execution.programs.archive import (
         decode_model_record,
+    )
+    from deepmd.execution.programs.graph import (
+        GraphInputs,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,

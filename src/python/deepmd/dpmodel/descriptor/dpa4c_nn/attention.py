@@ -13,19 +13,24 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     xp_asarray_nodetach,
     xp_sigmoid,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     set_buffer,
     set_parameter,
 )
 from deepmd.dpmodel.neighbor.graph import (
     segment_sum,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -42,9 +47,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     is_half_precision,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from ..dpa4_nn.mlp import (

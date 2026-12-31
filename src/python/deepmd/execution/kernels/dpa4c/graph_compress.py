@@ -30,12 +30,14 @@ from typing import (
 import torch
 
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
     bind_operator,
     operator_available,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from . import (

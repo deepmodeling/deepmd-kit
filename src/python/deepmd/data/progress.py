@@ -16,7 +16,9 @@ from typing import (
     Any,
 )
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 
 DATA_PROGRESS_CHECKPOINT_KEY = "data_progress"
 DATA_PROGRESS_VERSION = 1
@@ -31,7 +33,7 @@ def collect_training_data_progress(
         "tasks": {
             key: data.state_dict() for key, data in training_data_by_task.items()
         },
-        "rng": dp_random.get_state(),
+        "rng": sampling_rng.get_state(),
     }
 
 
@@ -56,7 +58,7 @@ def _saved_sources(
             f"The checkpoint lacks {missing} and contains additional tasks {extra}."
         )
     try:
-        dp_random.numpy_state(progress["rng"])
+        sampling_rng.numpy_state(progress["rng"])
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         raise ValueError("Invalid or missing data selection RNG state.") from error
     for key, data in training_data_by_task.items():
@@ -90,7 +92,7 @@ def restore_training_data_progress(
         return
     for data, state in _saved_sources(training_data_by_task, progress):
         data.load_state_dict(state)
-    dp_random.set_state(progress["rng"])
+    sampling_rng.set_state(progress["rng"])
 
 
 @contextmanager

@@ -518,7 +518,7 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
     """Draw ``size`` uniform samples in ``[low, high)`` on ``like``'s device.
 
     PyTorch uses its device generator so ``setup_seed`` replays draws
-    without a host copy. The reference path uses :mod:`deepmd.data.random`.
+    without a host copy. The reference path uses :mod:`deepmd.sampling_rng`.
     The two streams are independent.
 
     Parameters
@@ -543,10 +543,12 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
         return (
             torch.rand(size, dtype=like.dtype, device=like.device) * (high - low) + low
         )
-    from deepmd.data import random as dp_random
+    from deepmd import (
+        sampling_rng,
+    )
 
     xp = array_api_compat.array_namespace(like)
-    drawn = np.asarray(dp_random.random(size)) * (high - low) + low
+    drawn = np.asarray(sampling_rng.random(size)) * (high - low) + low
     return xp.astype(
         xp_asarray_nodetach(xp, drawn, device=array_api_compat.device(like)),
         like.dtype,

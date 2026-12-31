@@ -19,8 +19,8 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -29,7 +29,6 @@ from deepmd.dpmodel.array_api import (
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     set_buffer,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
@@ -46,6 +45,9 @@ from deepmd.dpmodel.neighbor.graph import (
     expand_node_values,
     frame_id_from_n_node,
 )
+from deepmd.dpmodel.nn import (
+    layers,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -58,8 +60,8 @@ from deepmd.dpmodel.precision import (
     cast_precision,
     get_xp_precision,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
+from deepmd.files.paths import (
+    DPPath,
 )
 
 # Vocabulary order fixes embedding rows, ordered pair indices (t_i * V + t_j)

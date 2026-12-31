@@ -145,7 +145,7 @@ def test_shared_les_curvature() -> None:
         PropertyLoss,
     )
     from deepmd.train.objective import (
-        ModelWrapper,
+        TrainingObjective,
     )
     from deepmd.train.tasks import (
         TrainingTask,
@@ -194,7 +194,7 @@ def test_shared_les_curvature() -> None:
     tasks = {
         key: TrainingTask(key, model, objectives[key]) for key, model in models.items()
     }
-    wrapper = ModelWrapper(tasks).train()
+    wrapper = TrainingObjective(tasks).train()
     wrapper.share_params(links, dict.fromkeys(models, 1.0 / len(models)))
     body = set(models["short"].get_descriptor().parameters())
     local = set(models["short"].get_fitting_net().parameters())

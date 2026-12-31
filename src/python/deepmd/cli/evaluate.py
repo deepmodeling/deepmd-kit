@@ -115,7 +115,9 @@ def _configured_systems(
 
 
 def _test(args: argparse.Namespace) -> None:
-    from deepmd.data import random as dp_random
+    from deepmd import (
+        sampling_rng,
+    )
     from deepmd.data.paths import (
         system_files,
     )
@@ -153,7 +155,7 @@ def _test(args: argparse.Namespace) -> None:
                 config,
             )
         if args.rand_seed is not None:
-            dp_random.seed(args.rand_seed % (2**32))
+            sampling_rng.seed(args.rand_seed % (2**32))
         details = (
             DetailFiles(Path(args.detail_file), (*manifests, *logs))
             if args.detail_file is not None

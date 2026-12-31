@@ -27,6 +27,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_asarray_nodetach,
@@ -51,7 +54,7 @@ from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     apply_pair_exclusion,
@@ -77,9 +80,6 @@ from deepmd.dpmodel.precision import (
     get_promoted_dtype,
     get_xp_precision,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 from deepmd.dpmodel.spin import (
     validate_spin_mode,
@@ -148,9 +148,6 @@ if TYPE_CHECKING:
         Mapping,
     )
 
-    from deepmd.data.paths import (
-        DPPath,
-    )
     from deepmd.dpmodel.array_api import (
         Array,
     )
@@ -159,6 +156,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.nn.expert_route import (
         ExpertCondition,
+    )
+    from deepmd.files.paths import (
+        DPPath,
     )
 
 
@@ -636,7 +636,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     _ffn_cls = EquivariantFFN
     _wigner_cls = WignerDCalculator
     _contact_clamp_cls = ContactClamp
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     LATEST_VERSION: float = 1.5
 
     def __init__(
@@ -1021,7 +1021,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
 
         # === Excluded type pairs ===
-        self.emask = self._pair_exclude_mask_cls(
+        self.emask = self._pair_exclusions_cls(
             self.ntypes, () if exclude_types is None else exclude_types
         )
 

@@ -16,7 +16,7 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
     forward_graph,
 )

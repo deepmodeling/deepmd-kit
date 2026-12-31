@@ -2,14 +2,14 @@
 import unittest
 
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     map_atom_exclude_types,
     map_pair_exclude_types,
+    transfer_rows_and_has_new_types,
 )
 
 
 class TestTypeIndexMap(unittest.TestCase):
-    def test_get_index_between_two_maps(self) -> None:
+    def test_transfer_rows_and_new_types(self) -> None:
         for elements, expected in (
             (["O", "H", "C"], ([0, 1, 2], False)),
             (["C", "O", "H"], ([2, 0, 1], False)),
@@ -18,7 +18,7 @@ class TestTypeIndexMap(unittest.TestCase):
         ):
             with self.subTest(elements=elements):
                 self.assertEqual(
-                    get_index_between_two_maps(["O", "H", "C"], elements), expected
+                    transfer_rows_and_has_new_types(["O", "H", "C"], elements), expected
                 )
 
     def test_map_exclude_types(self) -> None:

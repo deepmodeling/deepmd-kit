@@ -13,16 +13,16 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
-from deepmd.execution.kernels.dpa4c import (
-    graph_compress,
-    profile,
-)
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CanonicalInputs,
     CanonicalStatus,
     ReadoutMode,
     resolve_canonical_lower,
+)
+from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
+from deepmd.execution.kernels.dpa4c import (
+    graph_compress,
+    profile,
 )
 from deepmd.execution.programs.metadata import (
     Communication,
@@ -156,7 +156,7 @@ def test_compressed_graph_export(
 ) -> None:
     """A compressed program with empty optional tables retains physical derivatives."""
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -172,7 +172,7 @@ def test_compressed_graph_export(
     expected = model(coord, atype, do_atomic_virial=True)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     path = str(tmp_path / "compressed.pte")
-    deserialize_to_file(path, {"model": model.serialize()}, lower_kind="graph")
+    export_model_record(path, {"model": model.serialize()}, lower_kind="graph")
     with DeepPot(path, auto_batch_size=False) as deployed:
         assert deployed.session.metadata["graph_edge_dtype"] == "float32"
         assert "charge_state_constants" not in deployed.session.metadata
@@ -234,7 +234,7 @@ def test_charge_state_with_comm_is_rejected_before_compilation(
     )
 
     with pytest.raises(ValueError, match="independent constants"):
-        serialization.deserialize_to_file(
+        serialization.export_model_record(
             "unused.pt2",
             {"model": model.serialize()},
             lower_kind="graph",
@@ -406,7 +406,7 @@ def test_compression_preflight_checks_canonical_operator_availability(
     model = get_model(config).to("cpu").eval()
     # The generic single-block operator is not part of this deployment.
     monkeypatch.setattr(graph_compress, "op_available", lambda spin=False: False)
-    from deepmd.execution.kernels.dispatch import (
+    from deepmd.execution.runtime.target import (
         kernel_target,
     )
 

@@ -28,9 +28,6 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
 from deepmd.execution.descriptors.dpa4_nn.so2 import (
     SO2Convolution,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     op_available,
 )
@@ -42,6 +39,9 @@ from deepmd.execution.kernels.dpa4.topology import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from .conditioning import (

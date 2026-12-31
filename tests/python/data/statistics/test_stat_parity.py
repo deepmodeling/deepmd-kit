@@ -11,18 +11,18 @@ from typing import (
 import numpy as np
 import pytest
 
-from deepmd.data.paths import (
-    DPPath,
-)
-from deepmd.data.stat_file import (
-    StatFileSpec,
-    open_stat_file,
-)
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
+    open_stat_file,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

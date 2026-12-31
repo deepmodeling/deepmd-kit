@@ -9,7 +9,7 @@ from typing import (
     Any,
 )
 
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
     WeightedMetrics,
     accumulate_weighted,

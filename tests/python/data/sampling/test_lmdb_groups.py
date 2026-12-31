@@ -11,7 +11,9 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.group import (
     GroupedDataSystem,
     iter_data_sources,
@@ -49,7 +51,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
     def test_unseeded_distributed_groups_share_source_choices(self) -> None:
         sequences = []
         for rank in range(2):
-            dp_random.seed(17 + rank)
+            sampling_rng.seed(17 + rank)
             data = get_data(
                 {
                     "systems": [self.first, self.second],

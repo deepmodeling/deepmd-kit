@@ -192,7 +192,7 @@ class SpinEnerModelTest(ModelTest):
             raw = model.forward_common_atomic_graph(graph, types, **conditions)
             output = model._translate_eager_call(raw, inputs["atype"].ravel())
         else:
-            from deepmd.execution.graph import (
+            from deepmd.execution.programs.graph import (
                 GraphInputs,
             )
 

@@ -25,7 +25,7 @@ from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     flatten_topologies,
 )
-from deepmd.execution.programs.fx import (
+from deepmd.execution.runtime.fx import (
     differentiable_graph,
     graph_decompositions,
 )

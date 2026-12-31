@@ -25,7 +25,7 @@ from deepmd.dpmodel.descriptor.hybrid import (
     DescrptHybrid,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ def element_banks(model: Any) -> list[tuple[list[Any], list[int]]]:
         own = atomic_model.get_type_map()
         if sorted(own) != sorted(type_map):
             continue
-        order = type_indices(own, type_map)
+        order = source_rows_for_target_types(own, type_map)
         for component in (
             *atomic_model.descriptor.iter_leaf_descriptors(),
             atomic_model.fitting_net,

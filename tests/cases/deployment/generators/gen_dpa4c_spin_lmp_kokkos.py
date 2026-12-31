@@ -28,7 +28,7 @@ def _build_model_data() -> dict:
     from deepmd.execution.bindings.models import (
         BaseModel,
     )
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         resolve_canonical_lower,
     )
 
@@ -85,7 +85,7 @@ def main() -> None:
         DEVICE,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     if DEVICE.type != "cuda":
@@ -96,7 +96,7 @@ def main() -> None:
     data = _build_model_data()
     path = str(model_dir(create=True) / "deeppot_dpa4c_spin_lmp_kokkos.pt2")
     print(f"Exporting {path}")  # noqa: T201
-    deserialize_to_file(path, data, do_atomic_virial=True, lower_kind="dpa_canonical")
+    export_model_record(path, data, do_atomic_virial=True, lower_kind="dpa_canonical")
     _check_metadata(path)
 
 

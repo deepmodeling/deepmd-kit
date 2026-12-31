@@ -50,10 +50,10 @@ def _eval_bounded_reference(
 def _export_bounded_reference(path: str, data: dict) -> None:
     """Export the single-rank oracle without unused per-atom virial backward passes."""
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
-    deserialize_to_file(
+    export_model_record(
         path,
         {**copy.deepcopy(data), "bounded_neighbors": True},
         do_atomic_virial=False,
@@ -67,7 +67,7 @@ def main(*, base_only: bool = False) -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -126,7 +126,7 @@ def main(*, base_only: bool = False) -> None:
     base_dir = model_dir(create=True)
     pt2_path = str(base_dir / "deeppot_dpa2.pt2")
     data = {**model_record(config), "bounded_neighbors": True}
-    deserialize_to_file(pt2_path, data, do_atomic_virial=True)
+    export_model_record(pt2_path, data, do_atomic_virial=True)
     write_dpa_reference(pt2_path, "dpa2", __file__)
     if base_only:
         return
@@ -139,7 +139,7 @@ def main(*, base_only: bool = False) -> None:
     bounded_path = str(base_dir / "deeppot_dpa2_graph_bounded_ref.pt2")
     graph_path = str(base_dir / "deeppot_dpa2_graph.pt2")
     _export_bounded_reference(bounded_path, data)
-    deserialize_to_file(graph_path, data, do_atomic_virial=True)
+    export_model_record(graph_path, data, do_atomic_virial=True)
 
     # Neither graph truncates these neighborhoods. Multi-hop messages can
     # partition the total virial differently, so each deployment retains
@@ -176,7 +176,7 @@ def main(*, base_only: bool = False) -> None:
     graph_config["fitting_net"]["numb_aparam"] = 1
     data = {**model_record(graph_config), "bounded_neighbors": False}
     aparam_path = str(base_dir / "deeppot_dpa2_graph_aparam.pt2")
-    deserialize_to_file(aparam_path, data, do_atomic_virial=True)
+    export_model_record(aparam_path, data, do_atomic_virial=True)
     with DeepPot(aparam_path) as potential:
         aparam = np.full((1, len(atype), 1), 0.25, dtype=np.float64)
         energy, forces, _ = potential.eval(coord, box, atype, aparam=aparam)

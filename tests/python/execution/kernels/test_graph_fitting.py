@@ -11,9 +11,6 @@ from deepmd.dpmodel.fitting.ener_fitting import EnergyFittingNet as ReferenceFit
 from deepmd.execution.heads.ener_fitting import (
     EnergyFittingNet,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.fitting.graph import (
     ACT_CODES,
     FittingArguments,
@@ -28,6 +25,9 @@ from deepmd.execution.runtime.device import (
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 

@@ -32,17 +32,17 @@ from deepmd.execution.bindings.unimol import (
     descriptor_from_unimol_checkpoint,
     split_unimol_state_dict,
 )
-from deepmd.execution.graph import (
-    forward_graph,
-)
 from deepmd.execution.programs.archive import (
     load_pte,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,
@@ -376,7 +376,7 @@ class TestUniMolTorch(unittest.TestCase):
         model = self.build_torch_model(5).to(DEVICE)
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "model.pte")
-            deserialize_to_file(path, {"model": model.serialize()})
+            export_model_record(path, {"model": model.serialize()})
             program, records = load_pte(path)
         loaded = program.module()
         coord, atype = self.inputs()

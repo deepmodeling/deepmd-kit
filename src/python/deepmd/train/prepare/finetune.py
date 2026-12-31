@@ -137,7 +137,7 @@ def _pretrained_model(
     rule: FinetuneRuleItem,
 ) -> torch.nn.Module:
     """Materialize only the selected branch, independently for each type map."""
-    pretrained, script = source.finetune_head(rule.model_branch)
+    pretrained, script = source.restore_finetune_model(rule.model_branch)
     pretrained = pretrained.to(env.DEVICE)
     rule.warn_config_mismatch(params, script)
     # A type change mutates the descriptor, statistics and fitting in place.

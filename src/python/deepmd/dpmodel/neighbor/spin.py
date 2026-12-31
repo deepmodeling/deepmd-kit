@@ -45,7 +45,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -327,7 +327,7 @@ def build_site_graph(
     *,
     rcut: float,
     limit: int,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     coord_dtype: Any,
     edge_dtype: Any | None,
     candidates: ImageEdges | None = None,

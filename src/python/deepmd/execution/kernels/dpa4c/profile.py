@@ -26,11 +26,11 @@ from deepmd.dpmodel.descriptor.dpa4c_nn.geometry import (
 from deepmd.dpmodel.descriptor.dpa4c_nn.spin import (
     SpinLayout,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 SUPPORTED_RADIAL_MODES = (0, 2, 4, 8)

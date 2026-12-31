@@ -32,11 +32,9 @@ from deepmd.data.samples import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.serialization import (
-    staged_model_path,
-)
 from deepmd.files import (
     check_output_paths,
+    staged_file_path,
 )
 from deepmd.loggers import (
     log_destinations,
@@ -316,6 +314,6 @@ def change_bias(
         if run_state is None
         else {"model": model_state_dict, **run_state}
     )
-    with staged_model_path(output_path) as staged:
+    with staged_file_path(output_path) as staged:
         torch.save(updated, staged)
     log.info(f"Saved model to {output_path}")

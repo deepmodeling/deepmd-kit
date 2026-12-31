@@ -19,8 +19,8 @@ if TYPE_CHECKING:
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -73,14 +73,14 @@ from deepmd.dpmodel.precision import (
     get_xp_precision,
     numpy_dtype,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .base_atomic_model import (

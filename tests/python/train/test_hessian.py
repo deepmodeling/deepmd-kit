@@ -11,7 +11,7 @@ import torch
 from deepmd.config.input import (
     normalize,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     forward_graph,
 )
 from deepmd.train.workflow import (
@@ -52,7 +52,7 @@ def test_projected_hessian_training(preset: str) -> None:
         EnergyLoss,
     )
     from deepmd.train.objective import (
-        ModelWrapper,
+        TrainingObjective,
         forward_hessian_objective,
     )
     from deepmd.train.tasks import (
@@ -133,7 +133,7 @@ def test_projected_hessian_training(preset: str) -> None:
         "find_virial": 1.0,
     }
 
-    def supervised(curvature: float, options: dict | None) -> ModelWrapper:
+    def supervised(curvature: float, options: dict | None) -> TrainingObjective:
         objective = EnergyLoss(
             starter_learning_rate=1.0,
             start_pref_e=1.0,
@@ -147,7 +147,7 @@ def test_projected_hessian_training(preset: str) -> None:
             hvp=options,
         )
         task = TrainingTask(DEFAULT_TASK_KEY, model, objective)
-        return ModelWrapper({task.key: task}).train()
+        return TrainingObjective({task.key: task}).train()
 
     baseline = supervised(0.0, None)
     center = model(coord, atype)
@@ -268,7 +268,7 @@ def test_molecular_hvp_dropout(
 
     trainer = get_trainer(normalize(config))
     try:
-        batch = trainer.get_data()
+        batch = trainer.next_batch()
         batch.labels["hvp_probe"].fill_(1.0)
         batch.labels["hvp"].zero_()
         _, metrics, _ = trainer.wrapper(**batch.inputs, label=batch.labels, cur_lr=1e-3)
@@ -290,7 +290,7 @@ def test_bounded_hvp_reselects_displaced_neighbors(
     trainer = get_trainer(config)
     try:
         model = trainer.tasks["Default"].model
-        batch = trainer.get_data()
+        batch = trainer.next_batch()
         coord, atype = batch.inputs["coord"], batch.inputs["atype"]
         assert (atype < 0).any()
         # The central O switches between the H atoms at -1 and +1 angstrom.
@@ -339,7 +339,7 @@ def test_compiled_mixed_hessian_step(
     config["training"]["enable_compile"] = True
     trainer = get_trainer(config)
     try:
-        inputs, labels = trainer.get_data()
+        inputs, labels = trainer.next_batch()
         assert (inputs["atype"] < 0).any()
         task = trainer.tasks["Default"]
         model = task.model

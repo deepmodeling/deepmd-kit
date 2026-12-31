@@ -77,11 +77,11 @@ class ConditionManager:
         return self.transform(conditions)
 
     def save(self, path: str) -> None:
-        from deepmd.dpmodel.serialization import (
-            staged_model_path,
+        from deepmd.files import (
+            staged_file_path,
         )
 
-        with staged_model_path(path) as staged, open(staged, "wb") as f:
+        with staged_file_path(path) as staged, open(staged, "wb") as f:
             pickle.dump({"scalers": self._scalers, "keys": self._keys}, f)
 
     @classmethod

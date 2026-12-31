@@ -38,8 +38,8 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     from deepmd.execution.bindings.state import (
         ModelState,
     )
-    from deepmd.execution.programs.contract import (
-        model_exports_graph_lower,
+    from deepmd.execution.contract import (
+        can_export_selected_graph,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,
@@ -122,7 +122,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         assert frozen.get_min_nbor_dist() == model.get_min_nbor_dist()
         script = json.loads(frozen.get_model_def_script())
         assert script["descriptor"] == config["descriptor"]
-        assert model_exports_graph_lower(frozen)
+        assert can_export_selected_graph(frozen)
         assert model_uses_bounded_neighbors(frozen) == bounded
         assert frozen.get_var_name() == model.get_var_name()
         assert model_output_kind(frozen) == kind

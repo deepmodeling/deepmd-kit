@@ -8,7 +8,7 @@ from torch.nn.functional import (
 from deepmd.dpmodel.nn import (
     unimol,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 

@@ -19,7 +19,9 @@ import numpy as np
 import pytest
 import torch
 
-import deepmd.data.random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.config.multi_task import (
     preprocess_shared_params,
 )
@@ -678,8 +680,8 @@ def test_compile_multitask_correctness(
 
         for system, nframes, natoms in sequence:
             for key in tasks:
-                with patch.object(dp_random, "choice", return_value=system):
-                    inputs, labels = eager.get_data(is_train=True, task_key=key)
+                with patch.object(sampling_rng, "choice", return_value=system):
+                    inputs, labels = eager.next_batch(is_train=True, task_key=key)
                 assert inputs["atype"].shape == (nframes, natoms)
                 assert not labels["find_virial"] and not labels["find_atom_ener"]
                 compare_training_step(compiled, eager, inputs, labels, task_key=key)

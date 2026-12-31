@@ -23,17 +23,17 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
+from deepmd.execution.contract import (
+    graph_edge_dtype,
+)
 from deepmd.execution.programs.archive import (
     read_archive,
-)
-from deepmd.execution.programs.contract import (
-    graph_edge_dtype,
 )
 from deepmd.execution.programs.metadata import (
     program_metadata,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.export.snapshot import (
@@ -200,7 +200,7 @@ def test_dpa4_cuda_export_layout(
     expected: str,
 ) -> None:
     """The same FP32 descriptor can serve heads with different graph interfaces."""
-    from deepmd.execution.programs import (
+    from deepmd.execution import (
         contract,
     )
 
@@ -288,7 +288,7 @@ def test_virtual_spin_metadata(
 def test_deserialize_rejects_unknown_lower_kind(tmp_path: Path) -> None:
     """The target serializer owns validation of its supported lower ABIs."""
     with pytest.raises(ValueError, match="Unsupported lower_kind 'unknown'"):
-        deserialize_to_file(
+        export_model_record(
             str(tmp_path / "model.pt2"),
             model_record(DPA1_CONFIG),
             lower_kind="unknown",

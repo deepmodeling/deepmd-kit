@@ -49,7 +49,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
     from .graph import (
@@ -156,7 +156,7 @@ def build_neighbor_graph_ase(
     n_node: Array | None = None,
     with_csr: bool = False,
     canonicalize: bool = False,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     compact: bool = False,
 ) -> NeighborGraph:
     """Build a full neighbor graph using the ASE cell list.
@@ -170,7 +170,7 @@ def build_neighbor_graph_ase(
     Exclude negative types at both endpoints. Omit the cell for nonperiodic frames.
 
     Layout and CSR options follow :func:`build_neighbor_graph`. Apply the
-    optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
+    optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExclusions`
     after the search, with compaction as in :func:`apply_pair_exclusion`.
     """
     i_all, j_all, shifts, frame_ids, counts, coord = _search_frames(

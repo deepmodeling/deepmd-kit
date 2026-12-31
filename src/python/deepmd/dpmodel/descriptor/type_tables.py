@@ -14,6 +14,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
@@ -36,7 +39,7 @@ from deepmd.dpmodel.elements.prior import (
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     remap_type_rows,
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -48,9 +51,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .dpa4_nn.variables import (
@@ -87,7 +87,7 @@ class TypeSelection:
     def __init__(self, source: list[str] | None, target: list[str]) -> None:
         if source is None:
             raise ValueError("A unique source type map is required for fine-tuning.")
-        self.indices = type_indices(source, target)
+        self.indices = source_rows_for_target_types(source, target)
         missing = sorted(
             name for name, i in zip(target, self.indices, strict=True) if i < 0
         )

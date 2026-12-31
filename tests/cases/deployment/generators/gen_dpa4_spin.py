@@ -65,7 +65,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     directory = model_dir(create=True)
@@ -77,7 +77,7 @@ def main() -> None:
     descrpt_excl = data["model"]["descriptor"]["config"]["exclude_types"]
     assert not descrpt_excl, f"Unexpected descriptor exclusions: {descrpt_excl!r}"
     print(f"Exporting to {base}")  # noqa: T201
-    deserialize_to_file(str(base), data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(str(base), data, do_atomic_virial=True, lower_kind="graph")
     check_native_spin_metadata(base, [], message_passing=True)
     e_base = _eval_and_write_ref(base, include_lammps=True)
 

@@ -62,11 +62,11 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     is_nv_available,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.runtime import (
     env,
@@ -78,7 +78,7 @@ from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 from deepmd.infer import (
     DeepPot,
@@ -248,7 +248,7 @@ def test_live_models(tmp_path: Path) -> None:
     portable = tmp_path / "graph.dp"
     save_dp_model(str(portable), data)
     pte = tmp_path / "model.pte"
-    deserialize_to_file(str(pte), data, lower_kind="graph", with_comm=False)
+    export_model_record(str(pte), data, lower_kind="graph", with_comm=False)
     with torch.inference_mode():
         live = DeePMDModelWrapper(model, device="cpu", compute_stress=True)
     with live:

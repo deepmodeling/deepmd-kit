@@ -20,6 +20,9 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd.execution.contract import (
+    resolve_canonical_lower,
+)
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
@@ -41,9 +44,6 @@ from deepmd.execution.kernels.fitting.graph import (
     SWIGLU,
     FittingArguments,
     fitting_operator_arguments,
-)
-from deepmd.execution.programs.contract import (
-    resolve_canonical_lower,
 )
 
 from .dpa4c.support import release_graph_template  # noqa: F401
@@ -397,7 +397,7 @@ def _frozen_route_kernels(directory: str) -> None:
         package,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     os.environ["DP_CUDA_INFER"] = "2"
@@ -437,7 +437,7 @@ def _frozen_route_kernels(directory: str) -> None:
         with patch.object(
             package, "compile_lower_package", wraps=package.compile_lower_package
         ) as compile_calls:
-            deserialize_to_file(
+            export_model_record(
                 archive,
                 {"model": model.serialize()},
                 do_atomic_virial=True,
@@ -608,7 +608,7 @@ def test_the_route_tuner_times_the_first_block_of_several(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Capture the first block for tuning without dropping blocks from the model."""
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalStatus,
     )
 

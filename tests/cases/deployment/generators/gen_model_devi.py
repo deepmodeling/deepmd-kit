@@ -64,7 +64,7 @@ def main() -> None:
     }
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -80,7 +80,7 @@ def main() -> None:
         cfg["fitting_net"].update(seed=seed, neuron=[width] * 3)
         archive = str(directory / f"model_devi_md{index}.pt2")
         print(f"Exporting to {archive}")  # noqa: T201
-        deserialize_to_file(archive, model_record(cfg), do_atomic_virial=True)
+        export_model_record(archive, model_record(cfg), do_atomic_virial=True)
         with DeepPot(archive) as dp:
             predictions.append(
                 dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, atomic=True)

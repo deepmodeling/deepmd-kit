@@ -22,6 +22,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     statically_compatible_shape,
@@ -33,11 +36,13 @@ from deepmd.dpmodel.array_api import (
     xp_sigmoid,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     parameter_list,
     set_buffer,
     set_parameter,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -48,9 +53,6 @@ from deepmd.dpmodel.precision import (
     get_promoted_dtype,
     get_xp_precision,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .activation import (

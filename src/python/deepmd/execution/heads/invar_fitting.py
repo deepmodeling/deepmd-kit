@@ -12,23 +12,21 @@ from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as InvarFittingDP
 from deepmd.dpmodel.stats.parameters import (
     merge_parameter_moments,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
-from deepmd.execution.bindings.state import (
-    share_parameters,
-)
 from deepmd.execution.layers.expert_route import (
     ConditionRouter,
     expert_parameter_roles,
+)
+from deepmd.execution.layers.module import (
+    Module,
+    share_parameters,
 )
 from deepmd.execution.layers.network import (
     NativeLayer,
     NetworkCollection,
     layer_operations,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    AtomExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    AtomExclusions,
 )
 
 
@@ -37,7 +35,7 @@ class FittingModule(Module):
 
     finetune_constants = ("default_fparam_tensor",)
     _network_collection = NetworkCollection
-    _atom_exclude_mask_cls = AtomExcludeMask
+    _atom_exclusions_cls = AtomExclusions
     router_cls = ConditionRouter
     parameter_roles = expert_parameter_roles
 

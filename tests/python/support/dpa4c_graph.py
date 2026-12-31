@@ -6,12 +6,12 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 
 

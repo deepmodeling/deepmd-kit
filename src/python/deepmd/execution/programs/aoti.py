@@ -17,7 +17,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.execution.kernels.dispatch import (
+from deepmd.execution.runtime.target import (
     cuda_device,
 )
 

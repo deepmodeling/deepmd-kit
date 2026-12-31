@@ -200,7 +200,7 @@ class TestSpinEnerLower(_SpinEner, unittest.TestCase):
 
     def eval_torch(self, model: Any) -> dict:
         from deepmd.execution.geometry.spin import build_spin_graph as build_torch_graph
-        from deepmd.execution.graph import (
+        from deepmd.execution.programs.graph import (
             GraphInputs,
         )
 

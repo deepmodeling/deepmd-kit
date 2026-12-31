@@ -18,7 +18,9 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.reader import (
     DeepmdData,
 )
@@ -136,7 +138,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
             [DataRequirementItem("density", 1, special_shape="frame_major")]
         )
         with (
-            patch.object(dp_random, "choice", side_effect=[0, 1]),
+            patch.object(sampling_rng, "choice", side_effect=[0, 1]),
             self.assertRaisesRegex(ValueError, "extent"),
         ):
             data.get_batch()
@@ -176,7 +178,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
                 np.save(directory / "box.npy", np.tile(np.eye(3).ravel(), (NFRAMES, 1)))
                 np.save(directory / "grid.npy", points)
                 np.save(directory / "density.npy", density[rows])
-            with patch.object(dp_random, "shuffle", interleave):
+            with patch.object(sampling_rng, "shuffle", interleave):
                 data = self.build_data()
                 dense = data.get_test()
                 for key in ("grid", "density"):

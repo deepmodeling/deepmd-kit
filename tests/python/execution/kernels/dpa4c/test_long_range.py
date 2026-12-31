@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     ReadoutMode,
     resolve_canonical_lower,
 )
+from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
 
 from ....support.long_range import (
     _fused_config,

@@ -21,7 +21,7 @@ import torch
 from deepmd.data.progress import (
     collect_training_data_progress,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     forward_graph,
 )
 from deepmd.train.batches import (
@@ -159,7 +159,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
     training_config["training"]["validation_data"]["numb_btch"] = 2
 
     def make_batches(trainer: Any, mode: str) -> list[Batch]:
-        raw = [trainer.get_data(is_train=False), trainer.get_data(is_train=False)]
+        raw = [trainer.next_batch(is_train=False), trainer.next_batch(is_train=False)]
         task = trainer.tasks["Default"]
         natoms = [int((batch.inputs["atype"] >= 0).sum()) for batch in raw]
         assert all(count > 0 for count in natoms)
@@ -216,7 +216,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
         return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
     )
     with (
-        patch.object(trainer, "get_data", side_effect=missing_batches),
+        patch.object(trainer, "next_batch", side_effect=missing_batches),
         patch.object(trainer, "save_checkpoint"),
     ):
         trainer.run()
@@ -239,7 +239,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
         n_atoms_0 = int((zero_batches[0].inputs["atype"] >= 0).sum())
         n_atoms_1 = int((zero_batches[1].inputs["atype"] >= 0).sum())
         trainer.wrapper.eval()
-        with patch.object(trainer, "get_data", side_effect=zero_batches):
+        with patch.object(trainer, "next_batch", side_effect=zero_batches):
             stats = trainer.evaluate_validation(trainer.tasks["Default"], 0, 1e-3)
         assert stats is not None
         assert stats["rmse_e"] == (0.0, float(n_frames_0))
@@ -263,7 +263,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
         return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
     )
     with (
-        patch.object(trainer, "get_data", side_effect=bad_batches),
+        patch.object(trainer, "next_batch", side_effect=bad_batches),
         pytest.raises(RuntimeError, match="NaN detected at batch 1: validation RMSE"),
     ):
         trainer.run()

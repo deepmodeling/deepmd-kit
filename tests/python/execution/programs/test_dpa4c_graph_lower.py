@@ -19,11 +19,11 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.graph import (
-    forward_graph,
-)
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,

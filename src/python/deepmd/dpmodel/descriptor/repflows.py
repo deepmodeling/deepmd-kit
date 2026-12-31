@@ -12,9 +12,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     statically_compatible_shape,
@@ -24,7 +21,6 @@ from deepmd.dpmodel.array_api import (
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     parameter_list,
 )
@@ -37,7 +33,7 @@ from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -54,6 +50,9 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     mixed_slots,
 )
+from deepmd.dpmodel.nn import (
+    layers,
+)
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
     get_activation_fn,
@@ -66,6 +65,9 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.dpmodel.stats.env_mat import (
     compute_env_stats,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .descriptor import (
@@ -963,7 +965,7 @@ class DescrptBlockRepflows(DescriptorBlock):
     """
 
     _layer_cls = RepFlowLayer
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
 
     def __init__(
         self,
@@ -1048,7 +1050,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         self.update_residual_init = update_residual_init
         self.act = get_activation_fn(self.activation_function)
 
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
+        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
         self.env_protection = env_protection
         self.precision = precision
 
@@ -1224,7 +1226,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         # slot-dependent statistics. Their switch vanishes in every reduction.
         keep = None
         if self.emask.get_exclude_types():
-            keep = self.emask.build_edge_exclude_mask(graph.edge_index, atype) != 0
+            keep = self.emask.edge_keep_mask(graph.edge_index, atype) != 0
         group = mixed_slots(graph, n_nodes, keep=keep)
         rows = slot_env_mat(
             graph,

@@ -35,10 +35,12 @@ from deepmd.cache import (
 )
 from deepmd.execution.kernels.dispatch import (
     triton_infer_level,
-    tuning_device,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    tuning_device,
 )
 
 if TYPE_CHECKING:
@@ -48,7 +50,7 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalRoute,
     )
 

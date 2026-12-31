@@ -73,7 +73,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -82,7 +82,7 @@ def main() -> None:
     archive = model_dir(create=True) / "deeppot_dpa4_zbl_graph.pt2"
     data = model_record(ZBL_CONFIG, jitter_seed=_JITTER_SEED)
     print(f"Exporting to {archive}")  # noqa: T201
-    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
     md, names = archive_entries(archive)
     assert md["type_map"] == ZBL_CONFIG["type_map"]
     assert md["lower_input_kind"] == "graph"

@@ -4,9 +4,6 @@
 from collections.abc import (
     Iterable,
 )
-from types import (
-    ModuleType,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -90,18 +87,6 @@ class AtomicComponent(PluginVariant, PluginRegistry):
         rows corresponding to elements in the batch need gradient reduction.
         """
         return [], []
-
-
-def layers(owner: Any) -> ModuleType:
-    """Select the network constructors of a component or its class."""
-    provider = getattr(owner, "_network_layers", None)
-    if provider is not None:
-        return provider()
-    from deepmd.dpmodel.nn import (
-        network,
-    )
-
-    return network
 
 
 def set_buffer(owner: Any, name: str, value: Any, *, persistent: bool = True) -> None:

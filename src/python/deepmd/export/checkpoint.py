@@ -87,7 +87,7 @@ def export_checkpoint(
             with_comm=with_comm,
         )
 
-    keys = serialization.deserialize_to_file(
+    keys = serialization.export_model_record(
         output,
         serialize_model(module, params),
         lower_kind=lower_kind,

@@ -280,17 +280,17 @@ def test_export_head_identity(multi_pt: Path, pair: str, tmp_path: Path) -> None
         serialize_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
         restore_export_head,
     )
 
     water_pte = tmp_path / "water.pte"
-    deserialize_to_file(
+    export_model_record(
         str(water_pte), serialize_model(*restore_export_head(str(multi_pt), head="h2o"))
     )
     single_pte = tmp_path / "single.pte"
     config = {**model_params(seed=1), "type_map": ["O", "H"]}
-    deserialize_to_file(
+    export_model_record(
         str(single_pte), serialize_model(get_model(dict(config)).eval(), config)
     )
     source = evaluate_dataset(multi_pt, pair, head="water", device="cpu")

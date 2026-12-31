@@ -45,7 +45,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 ALL_PAIRS = "all_pairs"
@@ -147,7 +147,7 @@ def build_pair_graph(
     n_node: Array,
     atype: Array,
     node_mask: Array | None = None,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
 ) -> PairGraph:
     """Build the :data:`ALL_PAIRS` topology of flat node coordinates.
 
@@ -176,7 +176,7 @@ def build_pair_graph(
     xp = array_api_compat.array_namespace(coord)
     index = unordered_pair_index(n_node, node_mask)
     if pair_excl is not None:
-        keep = pair_excl.build_edge_exclude_mask(index, atype)
+        keep = pair_excl.edge_keep_mask(index, atype)
         index = xp.take(index, xp.reshape(xp.nonzero(keep)[0], (-1,)), axis=1)
     src, dst = index[0, ...], index[1, ...]
     vec = xp.take(coord, src, axis=0) - xp.take(coord, dst, axis=0)

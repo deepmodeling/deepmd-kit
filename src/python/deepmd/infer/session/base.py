@@ -46,11 +46,11 @@ if TYPE_CHECKING:
 
     import ase.neighborlist
 
+    from deepmd.batch_size import (
+        AutoBatchSize,
+    )
     from deepmd.dpmodel.output_def import (
         ModelOutputDef,
-    )
-    from deepmd.evaluation.budget import (
-        AutoBatchSize,
     )
 
 

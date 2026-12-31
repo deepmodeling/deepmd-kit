@@ -8,12 +8,6 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.data.paths import (
-    DPPath,
-)
-from deepmd.data.stat_file import (
-    load_observed_types,
-)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
@@ -31,6 +25,12 @@ from deepmd.dpmodel.fitting.invar_fitting import (
 )
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
+)
+from deepmd.dpmodel.stats.cache import (
+    load_observed_types,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

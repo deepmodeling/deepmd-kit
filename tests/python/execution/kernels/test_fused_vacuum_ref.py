@@ -24,14 +24,14 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.heads.ener_fitting import (
     EnergyFittingNet,
 )
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.runtime import (
     env,

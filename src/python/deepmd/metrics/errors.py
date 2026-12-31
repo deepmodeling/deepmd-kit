@@ -15,7 +15,7 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     has_labels,
     label_frames,
 )

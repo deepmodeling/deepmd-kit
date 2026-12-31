@@ -302,11 +302,11 @@ def _write_array(path: str, values: np.ndarray) -> None:
     """Publish prediction arrays independently of earlier output links."""
     import numpy as np
 
-    from deepmd.dpmodel.serialization import (
-        staged_model_path,
+    from deepmd.files import (
+        staged_file_path,
     )
 
-    with staged_model_path(path) as staged:
+    with staged_file_path(path) as staged:
         np.save(staged, values)
 
 

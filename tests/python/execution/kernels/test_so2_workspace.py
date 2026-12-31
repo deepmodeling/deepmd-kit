@@ -8,16 +8,16 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.execution.kernels.dispatch import (
-    backend_device,
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
     TRITON_AVAILABLE,
     so2_stack,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
+    backend_device_type,
 )
 
 requires_triton = pytest.mark.skipif(

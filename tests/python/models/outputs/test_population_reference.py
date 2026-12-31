@@ -175,12 +175,12 @@ def test_population_inference(model: DPModel, tmp_path: Path, extension: str) ->
         serialize_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     record = serialize_model(model.eval(), RECORD["model"])
     expected = RECORD["expected"]
-    save = save_dp_model if extension == "dp" else deserialize_to_file
+    save = save_dp_model if extension == "dp" else export_model_record
     path = str(tmp_path / f"model.{extension}")
     save(path, record)
     with DeepEval(path, auto_batch_size=False) as dp:

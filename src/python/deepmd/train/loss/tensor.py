@@ -25,7 +25,7 @@ from deepmd.dpmodel.output_def import (
     TENSOR_OUTPUT_KINDS,
     readout_names,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
     has_labels,
     label_frames,

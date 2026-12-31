@@ -13,9 +13,6 @@ import torch
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4c.canonical import (
     op_available,
 )
@@ -30,6 +27,9 @@ from deepmd.execution.neighbor.canonical_graph import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from .....cases.models.dpa4c import (

@@ -11,7 +11,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.execution.bindings import (
+from deepmd.execution import (
     vacuum,
 )
 

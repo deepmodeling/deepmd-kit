@@ -20,9 +20,6 @@ from deepmd.components import (
     PluginVariant,
     check_graph_implementation,
 )
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -49,11 +46,11 @@ from deepmd.dpmodel.elements.output_bias import (
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
     map_pair_exclude_types,
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    AtomExcludeMask,
-    PairExcludeMask,
+    AtomExclusions,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -74,6 +71,9 @@ from deepmd.dpmodel.stats.samples import (
     StatSampler,
     map_stat_sampler,
 )
+from deepmd.files.paths import (
+    DPPath,
+)
 
 
 class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic model"):
@@ -93,8 +93,8 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     uses_neighbor_slots = False
     uses_output_scale = False
-    _atom_exclude_mask_cls = AtomExcludeMask
-    _pair_exclude_mask_cls = PairExcludeMask
+    _atom_exclusions_cls = AtomExclusions
+    _pair_exclusions_cls = PairExclusions
     _stat_keys = ("out_bias", "out_std")
     out_bias: Array
     out_std: Array
@@ -291,12 +291,12 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         compute_or_load_out_stat: bool,
     ) -> list[str] | None:
         """Set the displayed elements and return the current sample's bias coverage."""
-        from deepmd.data.stat_file import (
-            load_observed_types,
-            save_observed_types,
-        )
         from deepmd.dpmodel.stats.bias import (
             collect_observed_types,
+        )
+        from deepmd.dpmodel.stats.cache import (
+            load_observed_types,
+            save_observed_types,
         )
 
         # A composition passes its metadata to input-only children. Only the
@@ -581,7 +581,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         if not exclude_types:
             self.atom_excl = None
         elif getattr(self, "atom_excl", None) is None:
-            self.atom_excl = self._atom_exclude_mask_cls(
+            self.atom_excl = self._atom_exclusions_cls(
                 self.get_ntypes(), exclude_types, like=getattr(self, "out_bias", None)
             )
         else:
@@ -594,7 +594,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         if not exclude_types:
             self.pair_excl = None
         elif getattr(self, "pair_excl", None) is None:
-            self.pair_excl = self._pair_exclude_mask_cls(
+            self.pair_excl = self._pair_exclusions_cls(
                 self.get_ntypes(), exclude_types, like=getattr(self, "out_bias", None)
             )
         else:
@@ -609,7 +609,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
         """Check the target element set before a composition modifies any child."""
-        type_indices(self.type_map, type_map)
+        source_rows_for_target_types(self.type_map, type_map)
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -620,7 +620,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         statistics, unseen rows inherit the target calibration when supplied
         and otherwise start with zero bias and unit standard deviation.
         """
-        remap_index = type_indices(self.type_map, type_map)
+        remap_index = source_rows_for_target_types(self.type_map, type_map)
         self.type_map = list(type_map)
         # Each component remaps its own exclusions from its original type order.
         BaseAtomicModel.reinit_atom_exclude(
@@ -954,7 +954,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             graph.edge_mask
         ):
             return
-        keep = self.pair_excl.build_edge_exclude_mask(graph.edge_index, atype)
+        keep = self.pair_excl.edge_keep_mask(graph.edge_index, atype)
         excluded = np.count_nonzero(graph.edge_mask.astype(bool) & (keep == 0))
         if excluded:
             raise AssertionError(

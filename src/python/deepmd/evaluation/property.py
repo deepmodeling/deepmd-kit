@@ -32,7 +32,7 @@ from deepmd.evaluation.inputs import (
     POPULATION_LABEL,
     QUERY_GRID,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     compute_error_stat,
     contributing_sites,
     observed_frames,

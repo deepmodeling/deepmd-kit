@@ -56,15 +56,20 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     xp_asarray_nodetach,
     xp_matmul,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     set_buffer,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -74,9 +79,6 @@ from deepmd.dpmodel.precision import (
     PRECISION_DICT,
     get_promoted_dtype,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .activation import (

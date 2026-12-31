@@ -15,14 +15,14 @@ from deepmd.execution.descriptors import (
     DescrptDPA1,
     DescrptSeAttenV2,
 )
-from deepmd.execution.graph import (
-    forward_graph,
-)
 from deepmd.execution.heads import (
     InvarFitting,
 )
 from deepmd.execution.programs.executor import (
     ModelExecutor,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,

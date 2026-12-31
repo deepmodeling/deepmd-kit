@@ -9,8 +9,8 @@ from functools import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -21,7 +21,6 @@ from deepmd.dpmodel.array_api import (
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     parameter_list,
 )
@@ -32,7 +31,7 @@ from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -52,6 +51,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     subslots,
 )
+from deepmd.dpmodel.nn import (
+    layers,
+)
 from deepmd.dpmodel.nn.network import (
     get_activation_fn,
 )
@@ -61,11 +63,11 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.stats.env_mat import (
     compute_env_stats,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .attention import (
@@ -1372,7 +1374,7 @@ class DescrptBlockRepformers(DescriptorBlock):
     """
 
     _layer_cls = RepformerLayer
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
 
     def __init__(
         self,
@@ -1449,7 +1451,7 @@ class DescrptBlockRepformers(DescriptorBlock):
         self.direct_dist = direct_dist
         self.act = get_activation_fn(self.activation_function)
         self.smooth = smooth
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
+        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
         self.env_protection = env_protection
         self.precision = precision
         self.trainable_ln = trainable_ln
@@ -1729,9 +1731,8 @@ class DescrptBlockRepformers(DescriptorBlock):
     ) -> tuple[Array, Array, Array, Array, Array]:
         del comm_dict, type_embedding
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
-        exclude_mask = self.emask(nlist, atype_ext)
-        exclude_mask = xp.astype(exclude_mask, xp.bool)
-        nlist = xp.where(exclude_mask, nlist, xp.full_like(nlist, -1))
+        keep_mask = xp.astype(self.emask(nlist, atype_ext), xp.bool)
+        nlist = xp.where(keep_mask, nlist, xp.full_like(nlist, -1))
         # nf x nloc x nnei x 4
         dmatrix, diff, sw = self.env_mat.call(
             coord_ext,

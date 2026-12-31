@@ -59,7 +59,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -68,7 +68,7 @@ def finalize_neighbor_graph(
     n_nodes: int,
     *,
     atype: Array,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     compact: bool,
     with_csr: bool,
     canonicalize: bool = False,
@@ -329,7 +329,7 @@ def build_neighbor_graph(
     *,
     with_csr: bool = False,
     canonicalize: bool = False,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     compact: bool = False,
     n_sources: int | None = None,
 ) -> NeighborGraph:
@@ -360,7 +360,7 @@ def build_neighbor_graph(
         Whether to reorder every edge field into destination-major form. Implies
         ``with_csr=True``.
     pair_excl
-        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
+        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExclusions`
         for model-level ``pair_exclude_types``. When given,
         :func:`apply_pair_exclusion` is applied after the geometric search. ``None``
         (default) leaves all geometrically valid edges present.
@@ -484,7 +484,7 @@ def build_bounded_graph(
     coord_dtype: Any | None = None,
     method: str = "auto",
     preserve_holes: bool = False,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     with_csr: bool = False,
     n_sources: int | None = None,
 ) -> NeighborGraph:
@@ -610,7 +610,7 @@ def ranked_image_graph(
     rcut: float,
     sel: list[int],
     *,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     edge_dtype: Any,
     coord_dtype: Any,
     sort_neighbors: bool,
@@ -661,7 +661,7 @@ def ranked_image_graph(
 def finalize_ranked_graph(
     graph: NeighborGraph,
     atype: Array,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     sort_neighbors: bool,
     distance: Array | None = None,
@@ -693,7 +693,7 @@ def build_external_graph(
     sel: list[int],
     *,
     neighbor_list: NeighborList | NewPrimitiveNeighborList | ImageEdges,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     edge_dtype: Any,
     coord_dtype: Any,
     sort_neighbors: bool,

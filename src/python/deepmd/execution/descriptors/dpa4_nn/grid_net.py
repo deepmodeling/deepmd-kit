@@ -18,12 +18,12 @@ from deepmd.dpmodel.descriptor.dpa4_nn import (
     grid_net,
     projection,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
     triton_train_level,
+)
+from deepmd.execution.layers.module import (
+    Module,
 )
 from deepmd.execution.runtime.precision import (
     supports_block_kernels,

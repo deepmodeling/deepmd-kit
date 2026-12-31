@@ -60,9 +60,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     destination_operand,
 )
 from deepmd.execution.kernels.dispatch import (
-    backend_device,
     bind_operator,
-    use_amp_infer,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv import (
     supports_inference,
@@ -81,6 +79,10 @@ from deepmd.execution.kernels.dpa4.topology import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
+    use_amp_infer,
 )
 
 __all__ = [

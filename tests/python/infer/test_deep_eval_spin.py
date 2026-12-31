@@ -21,7 +21,7 @@ from deepmd.execution.runtime import (
     env,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 from deepmd.infer import (
     DeepPot,
@@ -250,7 +250,7 @@ def conditioned_spin(tmp_path_factory: pytest.TempPathFactory) -> SpinCase:
 
 def _freeze(case: SpinCase, suffix: str) -> Path:
     output = case.path.with_suffix(suffix)
-    deserialize_to_file(str(output), copy.deepcopy(case.record))
+    export_model_record(str(output), copy.deepcopy(case.record))
     return output
 
 

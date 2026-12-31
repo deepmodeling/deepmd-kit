@@ -18,11 +18,11 @@ import numpy as np
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
-from deepmd.execution.graph import (
-    forward_graph,
-)
 from deepmd.execution.neighbor.graph_builder import (
     compact_rectangular_graph,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     torch,
@@ -59,13 +59,13 @@ from deepmd.infer.graph.replay import (
 if TYPE_CHECKING:
     import ase.neighborlist
 
+    from deepmd.batch_size import (
+        AutoBatchSize,
+    )
     from deepmd.dpmodel.output_def import (
         OutputVariableDef,
     )
-    from deepmd.evaluation.budget import (
-        AutoBatchSize,
-    )
-    from deepmd.execution.geometry.communication import (
+    from deepmd.execution.runtime.communication import (
         Domain,
     )
 

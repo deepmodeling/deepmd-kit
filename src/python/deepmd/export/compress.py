@@ -48,7 +48,7 @@ log = logging.getLogger(__name__)
 
 def can_auto_compress(model: BaseModel) -> bool:
     """Select stat-free compression only when both snapshot and export are supported."""
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         ModelParts,
     )
 
@@ -227,17 +227,17 @@ def compress_model(
         serialize_model,
         unfolded_bias,
     )
+    from deepmd.execution.contract import (
+        model_supports_embedding,
+    )
     from deepmd.execution.neighbor.statistics import (
         NeighborStat,
-    )
-    from deepmd.execution.programs.contract import (
-        model_supports_embedding,
     )
     from deepmd.execution.runtime import (
         torch,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     # === Step 1. Resolve the domain required by the compression tables. ===
@@ -283,7 +283,7 @@ def compress_model(
         source_features and compressed["supports_embedding"]
     )
     log.info("Exporting compressed model...")
-    keys = deserialize_to_file(
+    keys = export_model_record(
         output,
         compressed,
         do_atomic_virial=do_atomic_virial,

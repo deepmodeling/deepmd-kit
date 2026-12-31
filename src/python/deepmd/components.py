@@ -47,6 +47,27 @@ def canonical_descriptor_type(tag: str) -> str:
     return tag
 
 
+def model_components(data: dict) -> tuple[str, dict | None]:
+    """Resolve the model family and descriptor for construction and selection."""
+    kind = data.get("type", "standard")
+    if kind in DPA4_TYPES:
+        return "standard", {"type": "dpa4", **data.get("descriptor", {})}
+    return kind, data.get("descriptor")
+
+
+def check_version_compatibility(
+    current_version: int,
+    maximum_supported_version: int,
+    minimal_supported_version: int = 1,
+) -> None:
+    """Reject component records outside the reader's inclusive version range."""
+    if not minimal_supported_version <= current_version <= maximum_supported_version:
+        raise ValueError(
+            f"Current version {current_version} is not compatible with supported versions "
+            f"[{minimal_supported_version}, {maximum_supported_version}]."
+        )
+
+
 def j_get_type(data: dict[str, Any], class_name: str) -> str:
     """Read the component tag required for registry selection."""
     if "type" not in data:

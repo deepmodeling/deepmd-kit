@@ -12,9 +12,6 @@ from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     SO3GridNet,
     prepare_sphere_grid,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     grid_pair,
 )
@@ -23,6 +20,9 @@ from deepmd.execution.kernels.dpa4.sphere_grid import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 pytestmark = pytest.mark.usefixtures("portable_baseline")

@@ -617,7 +617,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         config = self._config(self._dpa1(), lmdb_path=path)
         config["training"]["training_data"]["min_pair_dist"] = 0.5
         trainer = self._trainer(config)
-        inputs, labels = trainer.get_data()
+        inputs, labels = trainer.next_batch()
         counts = inputs["n_node"].tolist()
         self.assertEqual(sorted(counts), [6, 9])
         self.assertEqual(inputs["atype"].shape, (15,))
@@ -637,7 +637,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         trainer = self._trainer(config)
         task = trainer.tasks["Default"]
         data = task.training_data
-        trainer.get_data()
+        trainer.next_batch()
         progress = data.state_dict()
         prefetch = BatchPrefetch(data, task.model)
         self.addCleanup(prefetch.close)
@@ -646,7 +646,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         geometry = batch.inputs.pop("prepared_batch")
         next_progress = data.state_dict()
         data.load_state_dict(progress)
-        expected = trainer.get_data()
+        expected = trainer.next_batch()
         self.assertEqual(next_progress, data.state_dict())
         torch.testing.assert_close(batch, expected)
         direct = expected.geometry(task.model)

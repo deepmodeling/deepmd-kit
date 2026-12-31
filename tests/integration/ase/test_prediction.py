@@ -26,7 +26,7 @@ from deepmd.dpmodel.serialization import (
     load_dp_model,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.infer import (
@@ -191,7 +191,7 @@ def test_frame_derivatives_without_atomic_virial(tmp_path: Path) -> None:
     """Both clients can use a frame virial without an atomic decomposition."""
     case = get_cases()["se_e2_a"]
     no_av_path = tmp_path / "se_e2_a_no_av.pte"
-    deserialize_to_file(
+    export_model_record(
         str(no_av_path),
         serialize_from_file(case.get_model(".pte")),
         do_atomic_virial=False,

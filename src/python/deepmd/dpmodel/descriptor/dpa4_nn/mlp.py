@@ -12,13 +12,18 @@ from typing import (
 
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -27,9 +32,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .activation import (

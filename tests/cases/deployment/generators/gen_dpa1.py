@@ -101,14 +101,14 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     base_dir = model_dir(create=True)
     archive = str(base_dir / "deeppot_dpa1.pt2")
     # Vacant slots participate in the attention normalization.
     data = {**dpa1_data(attn_layer=2), "bounded_neighbors": True}
-    deserialize_to_file(archive, data, do_atomic_virial=True)
+    export_model_record(archive, data, do_atomic_virial=True)
     write_dpa_reference(archive, "dpa1", __file__)
 
     # The attention-free model sums the same physical pairs in both
@@ -120,12 +120,12 @@ def main() -> None:
         ):
             data = dpa1_data(attn_layer=0, numb_aparam=width)
             comparison = base_dir / f"{stem}.pt2"
-            deserialize_to_file(
+            export_model_record(
                 str(comparison),
                 {**copy.deepcopy(data), "bounded_neighbors": False},
                 do_atomic_virial=True,
             )
-            deserialize_to_file(
+            export_model_record(
                 str(reference),
                 {**data, "bounded_neighbors": True},
                 do_atomic_virial=True,

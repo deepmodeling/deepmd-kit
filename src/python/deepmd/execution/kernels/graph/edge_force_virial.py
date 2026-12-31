@@ -19,7 +19,6 @@ from deepmd.dpmodel.neighbor.graph import (
     segment_sum,
 )
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
     bind_operator,
     fused_operators_enabled,
     operator_available,
@@ -28,6 +27,9 @@ from deepmd.execution.kernels.dispatch import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 __all__ = [

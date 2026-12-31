@@ -2,7 +2,7 @@
 """Tests for PyTorch inference via the DeepPot / InferenceSession interface.
 
 Verifies the full pipeline:
-    model.serialize() → deserialize_to_file(.pte) → DeepPot(.pte) → eval()
+    model.serialize() → export_model_record(.pte) → DeepPot(.pte) → eval()
 """
 
 import json
@@ -51,7 +51,7 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.infer import (
@@ -113,7 +113,7 @@ def _introspection_model(
 def _introspection_archive(directory: Path, descriptor: str) -> EnergyArchive:
     model = _introspection_model(descriptor)
     path = directory / "model.pte"
-    deserialize_to_file(
+    export_model_record(
         str(path), {"model": model.serialize(), "bounded_neighbors": True}
     )
     return EnergyArchive(path, model, model.get_descriptor().get_dim_out())
@@ -132,7 +132,7 @@ def dpa1(tmp_path_factory: pytest.TempPathFactory) -> EnergyArchive:
 @pytest.fixture(scope="module")
 def compiled_sea(sea: EnergyArchive, tmp_path_factory: pytest.TempPathFactory) -> Path:
     path = tmp_path_factory.mktemp("compiled") / "model.pt2"
-    deserialize_to_file(
+    export_model_record(
         str(path), {"model": sea.model.serialize()}, do_atomic_virial=True
     )
     return path
@@ -293,7 +293,7 @@ def test_output_capabilities_and_atomic_shorthand(
     )
 
     no_av_path = tmp_path / "no_atomic_virial.pte"
-    deserialize_to_file(
+    export_model_record(
         str(no_av_path),
         {"model": sea.model.serialize(), "bounded_neighbors": True},
         do_atomic_virial=False,
@@ -509,7 +509,7 @@ def test_cpu_package_on_cuda(sea: EnergyArchive, tmp_path: Path) -> None:
     """A package compiled for the CPU retains its device on a CUDA host."""
     path = tmp_path / "cpu.pt2"
     with mock.patch("deepmd.execution.runtime.env.DEVICE", torch.device("cpu")):
-        deserialize_to_file(
+        export_model_record(
             str(path), {"model": sea.model.serialize()}, do_atomic_virial=True
         )
     args = _five_atoms()
@@ -558,7 +558,7 @@ def test_bounded_conditioned_inference(tmp_path: Path) -> None:
     )
     for suffix in (".pte", ".pt2"):
         path = str(tmp_path / f"conditioned{suffix}")
-        deserialize_to_file(path, {"model": model.serialize()}, do_atomic_virial=True)
+        export_model_record(path, {"model": model.serialize()}, do_atomic_virial=True)
         with DeepPot(path) as dp:
             assert dp.get_dim_fparam() == 1
             assert dp.get_dim_aparam() == 2
@@ -947,7 +947,7 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.path = str(Path(directory.name) / "model.pt2")
-        deserialize_to_file(cls.path, cls.model_data, do_atomic_virial=True)
+        export_model_record(cls.path, cls.model_data, do_atomic_virial=True)
         cls.dp = DeepPot(cls.path)
         cls.addClassCleanup(cls.dp.close)
 
@@ -1052,7 +1052,7 @@ class TestGraphInputLayout(unittest.TestCase):
         atom_types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "model.pt2")
-            deserialize_to_file(
+            export_model_record(
                 path, {"model": model.serialize()}, lower_kind="graph", with_comm=False
             )
             with DeepPot(path) as dp:
@@ -1177,7 +1177,7 @@ def test_compressed_charge_state(
 
     model.get_descriptor().enable_compression(0.5)
     path = tmp_path / "model.pt2"
-    deserialize_to_file(
+    export_model_record(
         str(path),
         {"model": model.serialize()},
         lower_kind="auto" if route == "dpa_canonical" else "graph",

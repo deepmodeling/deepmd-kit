@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""File identity checks and publication of complete dataset directories."""
+"""File identity and publication of files and complete datasets."""
 
 import os
 import shutil
@@ -186,6 +186,23 @@ def publish_dataset(entries: Mapping[Path, Path | None], parent: Path) -> None:
             RuntimeWarning,
             stacklevel=2,
         )
+
+
+@contextmanager
+def staged_file_path(
+    destination: str | Path, *, filename: str | None = None
+) -> Iterator[str]:
+    """Publish a file atomically after all writers have closed it.
+
+    Staging in the destination directory keeps the rename on one filesystem.
+    Archive writers can specify a fixed filename when the format derives
+    internal entry names from the path.
+    """
+    target = Path(destination)
+    with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+        staged = Path(directory) / (filename or target.name)
+        yield str(staged)
+        staged.replace(target)
 
 
 @contextmanager

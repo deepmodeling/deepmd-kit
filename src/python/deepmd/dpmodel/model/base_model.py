@@ -13,8 +13,6 @@ from typing import (
 from deepmd.components import (
     PluginRegistry,
     PluginVariant,
-)
-from deepmd.config.model import (
     model_components,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (

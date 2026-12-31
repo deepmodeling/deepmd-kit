@@ -50,7 +50,7 @@ def pair_keep_table(
     return keep
 
 
-class AtomExcludeMask(NativeOP):
+class AtomExclusions(NativeOP):
     """Look up the keep mask for each atom type."""
 
     type_mask: Array
@@ -109,8 +109,12 @@ class AtomExcludeMask(NativeOP):
         return xp.reshape(xp.take(table, xp.reshape(atype, (-1,)), axis=0), atype.shape)
 
 
-class PairExcludeMask(NativeOP):
-    """Look up symmetric type exclusions for neighbor rows and graph edges."""
+class PairExclusions(NativeOP):
+    """Symmetric exclusions for neighbor rows and graph edges.
+
+    Membership tests identify excluded pairs. Both mask queries return
+    one for allowed pairs and zero for excluded pairs.
+    """
 
     type_mask: Array
 
@@ -189,7 +193,8 @@ class PairExcludeMask(NativeOP):
         -------
         Array
             An int32 mask with the shape of ``nlist``, zero for excluded
-            pairs and one for all other pairs.
+            pairs and one for all other pairs. Vacant slots return one.
+            Their neighbor indices determine whether they are valid.
         """
         xp = array_api_compat.array_namespace(nlist, atype_ext)
         if not self._exclude_types:
@@ -219,21 +224,22 @@ class PairExcludeMask(NativeOP):
         type_j = xp.reshape(type_j, (nf, nloc, nnei))
         return self._lookup(type_i[:, :, None], type_j)
 
-    def build_edge_exclude_mask(self, edge_index: Array, atype: Array) -> Array:
-        """Graph-native pair exclusion: per-edge keep mask (1 keep, 0 exclude).
+    def edge_keep_mask(self, edge_index: Array, atype: Array) -> Array:
+        """Return the type-pair keep mask for graph edges.
 
         Parameters
         ----------
         edge_index
-            (2, E) [src, dst]; src = neighbor, dst = center; into [0, N).
+            Neighbor and center indices with shape (2, E).
         atype
-            (N,) flat local node types (clamped >= 0).
+            Flat node types with shape (N,). Each endpoint must index a
+            nonnegative atom type.
 
         Returns
         -------
-        mask
-            (E,) int. ``type_mask[atype[dst]*(ntypes+1) + atype[src]]``.
-
+        Array
+            An int32 mask with shape (E,), one for allowed pairs and zero
+            for excluded pairs. A graph also requires a valid edge slot.
         """
         xp = array_api_compat.array_namespace(atype)
         if not self._exclude_types:

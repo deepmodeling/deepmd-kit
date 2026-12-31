@@ -12,8 +12,8 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -52,8 +52,8 @@ from deepmd.dpmodel.precision import (
     cast_precision,
     get_xp_precision,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .base_descriptor import (
@@ -270,7 +270,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         keep = None
         if self.emask.get_exclude_types():
             edges = xp.stack([src, geometry.dst], axis=0)
-            keep = xp.astype(self.emask.build_edge_exclude_mask(edges, atype), xp.bool)
+            keep = xp.astype(self.emask.edge_keep_mask(edges, atype), xp.bool)
         rows = angular_rows(
             geometry.dst,
             slots.count,

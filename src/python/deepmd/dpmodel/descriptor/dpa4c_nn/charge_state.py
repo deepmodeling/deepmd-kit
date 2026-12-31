@@ -33,6 +33,9 @@ from typing import (
     Any,
 )
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
 )
@@ -44,9 +47,6 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from ..dpa4_nn.mlp import (

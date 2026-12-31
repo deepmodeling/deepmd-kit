@@ -15,7 +15,7 @@ from deepmd.config.training import (
     is_finite_number,
     validate_full_validation_task,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     ENERGY_FULL_VALIDATION_PROFILE,
     FULL_VALIDATION_PROFILES,
     SPIN_FULL_VALIDATION_PROFILE,

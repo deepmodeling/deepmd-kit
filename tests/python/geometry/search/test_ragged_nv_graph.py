@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -110,7 +110,7 @@ def _build_nv_reference(
     n_node: torch.Tensor,
     box: torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     *,
     with_csr: bool = False,
 ) -> NeighborGraph:
@@ -459,7 +459,7 @@ def test_cuda_pair_exclusion_parity(
     coord, atype, n_node, box, rcut, _ = _make_ragged_batch(
         regime, dtype, torch.device("cuda"), seed=31
     )
-    pair_excl = PairExcludeMask(3, [(0, 1), (1, 0)])
+    pair_excl = PairExclusions(3, [(0, 1), (1, 0)])
     actual = build_ragged_neighbor_graph(
         "nv", coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
     )

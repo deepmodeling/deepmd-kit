@@ -7,7 +7,7 @@ from io import (
 
 import torch
 
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
 )
 from deepmd.train.reporting.curve import (

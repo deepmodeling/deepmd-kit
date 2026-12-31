@@ -36,7 +36,7 @@ from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -412,7 +412,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         current = self.get_type_map()
         if current is None:
             raise ValueError("A type_map is required to remap descriptor types.")
-        indices = type_indices(current, type_map)
+        indices = source_rows_for_target_types(current, type_map)
         if self.use_econf_tebd:
             validate_econf_types(type_map)
         source = model_with_new_type_stat

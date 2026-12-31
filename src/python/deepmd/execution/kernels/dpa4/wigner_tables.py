@@ -18,7 +18,7 @@ from torch._subclasses.fake_tensor import (
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     build_m_major_index,
 )
-from deepmd.execution.kernels.dispatch import (
+from deepmd.execution.runtime.target import (
     parameter_device,
 )
 

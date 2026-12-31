@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         GeneralFitting,
     )
 
-from deepmd.dpmodel.serialization import (
+from deepmd.components import (
     check_version_compatibility,
 )
 

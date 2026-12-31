@@ -19,21 +19,21 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
-from deepmd.execution.bindings.vacuum import (
-    fused_atom_bias,
-    uses_fp64_vacuum,
-)
-from deepmd.execution.geometry.batch import (
-    check_owned_frames,
-)
-from deepmd.execution.graph import (
-    GraphInputs,
-)
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CanonicalRoute,
     CanonicalStatus,
     ReadoutMode,
     resolve_canonical_lower,
+)
+from deepmd.execution.geometry.batch import (
+    check_owned_frames,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+)
+from deepmd.execution.vacuum import (
+    fused_atom_bias,
+    uses_fp64_vacuum,
 )
 
 
@@ -63,10 +63,10 @@ class CanonicalEnergy(EnergyOutput):
     ) -> dict[str, torch.Tensor]:
         """Evaluate a compact canonical deployment graph.
 
-        :func:`~deepmd.execution.programs.contract.resolve_canonical_lower`
+        :func:`~deepmd.execution.contract.resolve_canonical_lower`
         selects either a fused engine or the model's graph forward on a
         ``NeighborGraph`` view of the compact graph. The deployment order
-        follows :class:`~deepmd.execution.programs.contract.CanonicalInputs`.
+        follows :class:`~deepmd.execution.contract.CanonicalInputs`.
 
         Parameters
         ----------
@@ -117,7 +117,7 @@ class CanonicalEnergy(EnergyOutput):
             frame is non-periodic.
         halo_send, halo_swaps
             Send list and swap table for message passing across domains of
-            one frame. See :class:`~deepmd.execution.geometry.communication.BorderPlan`.
+            one frame. See :class:`~deepmd.execution.runtime.communication.BorderPlan`.
             A direct call on a complete frame may omit both.
         n_global
             Global owned atom counts with shape ``(nf,)``, int64, for
@@ -166,13 +166,13 @@ class CanonicalEnergy(EnergyOutput):
         **graph_inputs: torch.Tensor | None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate a bound route on its compact graph and optional frame inputs."""
-        from deepmd.execution.geometry.communication import (
-            BorderPlan,
-        )
         from deepmd.execution.neighbor.canonical_graph import (
             CanonicalGraph,
             neighbor_graph_from_canonical,
             validate_canonical_graph_shapes,
+        )
+        from deepmd.execution.runtime.communication import (
+            BorderPlan,
         )
 
         if (halo_send is None) != (halo_swaps is None):

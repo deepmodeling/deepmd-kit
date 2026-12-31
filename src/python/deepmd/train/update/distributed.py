@@ -26,7 +26,7 @@ from deepmd.execution.neighbor.contact_clamp import (
 
 if TYPE_CHECKING:
     from deepmd.train.objective import (
-        ModelWrapper,
+        TrainingObjective,
     )
 
 
@@ -350,7 +350,7 @@ def synchronize_contact_edges(clamps: list[ContactClamp]) -> None:
 
 
 def distribute(
-    wrapper: "ModelWrapper",
+    wrapper: "TrainingObjective",
     sharding: ShardingPolicy,
     device: torch.device,
 ) -> tuple[torch.nn.Module, ElementRowReduction | None]:

@@ -12,9 +12,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -24,13 +21,13 @@ from deepmd.dpmodel.binding import (
     set_buffer,
 )
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     map_atom_ener,
     map_atom_exclude_types,
     remap_type_rows,
+    transfer_rows_and_has_new_types,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    AtomExcludeMask,
+    AtomExclusions,
 )
 from deepmd.dpmodel.nn.expert_route import (
     ExpertComponent,
@@ -56,6 +53,9 @@ from deepmd.dpmodel.stats import (
 )
 from deepmd.dpmodel.stats.parameters import (
     parameter_moments,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .base_fitting import (
@@ -180,7 +180,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         ``mixed_types`` and excludes the case embedding.
     """
 
-    _atom_exclude_mask_cls = AtomExcludeMask
+    _atom_exclusions_cls = AtomExclusions
     _network_collection = NetworkCollection
     _variable_names = (
         "bias_atom_e",
@@ -268,7 +268,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         self.prec = PRECISION_DICT[self.precision.lower()]
         self.use_aparam_as_mask = use_aparam_as_mask
         self.mixed_types = mixed_types
-        self.emask = self._atom_exclude_mask_cls(self.ntypes, exclude_types)
+        self.emask = self._atom_exclusions_cls(self.ntypes, exclude_types)
         self.remove_vaccum_contribution = remove_vaccum_contribution
         self.vacuum_ref = vacuum_ref
         self._init_moe(moe, charge_spin=False)
@@ -596,7 +596,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         statistics only and does not determine any fitting rows.
         """
         self.validate_type_map(type_map)
-        remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+        remap_index, has_new_type = transfer_rows_and_has_new_types(
+            self.type_map, type_map
+        )
         self.remap_element_slots(type_map)
         self.type_map = list(type_map)
         self.ntypes = self.nets.ntypes = len(type_map)
@@ -1216,8 +1218,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             xp.take(bias_atom_e, xp.reshape(atype, (-1,)), axis=0),
             (nf, nloc, net_dim_out),
         )
-        exclude_mask = xp.astype(self.emask(atype), xp.bool)
-        outs = xp.where(exclude_mask[:, :, None], outs, xp.zeros_like(outs))
+        keep_mask = xp.astype(self.emask(atype), xp.bool)
+        outs = xp.where(keep_mask[:, :, None], outs, xp.zeros_like(outs))
         results[self.var_name] = outs
         if return_middle_output:
             results["middle_output"] = middle_outs

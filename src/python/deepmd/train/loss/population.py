@@ -20,7 +20,7 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.evaluation.inputs import (
     POPULATION_LABEL,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
     label_frames,
 )

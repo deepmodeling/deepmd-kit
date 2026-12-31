@@ -27,7 +27,7 @@ from deepmd.evaluation.dataset import (
     ChunkContext,
     ModelTester,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     observed_frames,
 )
 

@@ -35,11 +35,11 @@ if TYPE_CHECKING:
     import numpy as np
     import torch
 
+    from deepmd.batch_size import (
+        AutoBatchSize,
+    )
     from deepmd.config.branches import (
         CheckpointHead,
-    )
-    from deepmd.evaluation.budget import (
-        AutoBatchSize,
     )
     from deepmd.infer.session import (
         ModelInput,

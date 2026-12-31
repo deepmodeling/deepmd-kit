@@ -18,9 +18,6 @@ from deepmd.dpmodel.descriptor import (
 )
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DescrptSeAttenV2DP
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     GraphLowerState,
@@ -28,11 +25,14 @@ from deepmd.execution.descriptors.base_descriptor import (
 from deepmd.execution.descriptors.se import (
     TabulatedSE,
 )
+from deepmd.execution.layers.module import (
+    Module,
+)
 from deepmd.execution.layers.network import (
     TypeEmbedNet,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
 )
 
 
@@ -55,7 +55,7 @@ class NeighborGatedAttention(Module, attention.NeighborGatedAttention):
 class DescrptBlockSeAtten(DescriptorModule, attention.DescrptBlockSeAtten):
     """Embedding and attention state shared by DPA1 and DPA2 RepInit."""
 
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _table_context = staticmethod(torch.no_grad)
     _attention_cls = NeighborGatedAttention
 

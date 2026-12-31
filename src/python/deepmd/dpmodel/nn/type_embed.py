@@ -4,6 +4,9 @@
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -17,8 +20,8 @@ from deepmd.dpmodel.elements.configuration import (
     normalized_electronic_configuration_embedding,
 )
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     remap_type_rows,
+    transfer_rows_and_has_new_types,
 )
 from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
@@ -31,9 +34,6 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 
@@ -332,7 +332,7 @@ class TypeEmbedNet(NativeOP):
         """
         if self.type_map is None:
             raise ValueError("Remapping types requires the source type_map.")
-        indices, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+        indices, has_new_type = transfer_rows_and_has_new_types(self.type_map, type_map)
         if self.use_econf_tebd:
             econf, _ = get_econf_tebd(type_map, precision=self.precision)
             set_buffer(self, "econf_tebd", econf)

@@ -24,7 +24,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     compute_error_stat,
 )
 from dpa_adapt.data.loader import (

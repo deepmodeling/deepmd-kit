@@ -44,7 +44,7 @@ from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 

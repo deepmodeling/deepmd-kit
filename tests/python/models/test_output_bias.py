@@ -14,7 +14,7 @@ from deepmd.dpmodel.elements.output_bias import (
     remap_preset_out_bias,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 
 
@@ -126,7 +126,9 @@ class TestRemapPresetOutBias(unittest.TestCase):
             ["N", "F"],
             ["H"],
         ):
-            remapped = remap_preset_out_bias(preset, type_indices(old_map, new_map))
+            remapped = remap_preset_out_bias(
+                preset, source_rows_for_target_types(old_map, new_map)
+            )
             self.assertEqual(
                 remapped["energy"], [reference.get(name) for name in new_map]
             )
@@ -138,7 +140,7 @@ class TestRemapPresetOutBias(unittest.TestCase):
             REFERENCE_SPIN_KEY: [2.0, None, 4.0],
         }
         remapped = remap_preset_out_bias(
-            preset, type_indices(old_map, ["Fe", "N", "O"])
+            preset, source_rows_for_target_types(old_map, ["Fe", "N", "O"])
         )
         self.assertEqual(remapped["energy"], [[3.0], None, [1.0]])
         self.assertEqual(remapped[REFERENCE_SPIN_KEY], [4.0, None, 2.0])

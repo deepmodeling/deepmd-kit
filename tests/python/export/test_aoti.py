@@ -11,7 +11,7 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CUDAFreezeProfile,
 )
 from deepmd.export import (

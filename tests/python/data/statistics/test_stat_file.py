@@ -16,21 +16,21 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.data.paths import (
-    DPH5Path,
-    DPPath,
+from deepmd.dpmodel.stats.bias import (
+    compute_output_stats,
 )
-from deepmd.data.stat_file import (
+from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     load_required_items,
     open_stat_file,
     stat_file_specs_by_task,
 )
-from deepmd.dpmodel.stats.bias import (
-    compute_output_stats,
-)
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.files.paths import (
+    DPH5Path,
+    DPPath,
 )
 
 from ....cases.models.energy import (

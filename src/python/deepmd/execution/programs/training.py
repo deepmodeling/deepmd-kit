@@ -23,11 +23,11 @@ from torch.fx.experimental.proxy_tensor import (
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device,
-)
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     ModelParts,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
 )
 
 if TYPE_CHECKING:
@@ -37,11 +37,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.output_def import (
         OutputRequest,
     )
-    from deepmd.execution.graph import (
-        GraphInputs,
-    )
     from deepmd.execution.programs.compiler import (
         CompiledRegion,
+    )
+    from deepmd.execution.programs.graph import (
+        GraphInputs,
     )
 
 
@@ -65,6 +65,26 @@ class TrainingRequest(NamedTuple):
     fields: OutputRequest
     compute_virial: bool
     do_atomic_virial: bool
+
+    def matches(
+        self,
+        model: torch.nn.Module,
+        *,
+        device: torch.device,
+        request: frozenset[str] | None,
+        compute_virial: bool,
+        do_atomic_virial: bool,
+        second_derivatives: bool,
+    ) -> bool:
+        """Match the bound model and physical request before inspecting the batch."""
+        return (
+            self.model is model
+            and self.device == device
+            and self.keys == request
+            and self.compute_virial == compute_virial
+            and self.do_atomic_virial == do_atomic_virial
+            and self.fields.second == second_derivatives
+        )
 
 
 class TrainingEngine(Protocol):

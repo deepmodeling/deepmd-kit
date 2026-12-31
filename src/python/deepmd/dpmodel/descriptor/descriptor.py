@@ -12,9 +12,6 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -31,6 +28,9 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.stats import (
     StatItem,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

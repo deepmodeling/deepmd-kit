@@ -103,7 +103,7 @@ class TestDPZBLModel(unittest.TestCase):
 
     def test_frozen_open_and_periodic_predictions(self) -> None:
         from deepmd.export.serialization import (
-            deserialize_to_file,
+            export_model_record,
         )
         from deepmd.infer import (
             DeepPot,
@@ -120,7 +120,7 @@ class TestDPZBLModel(unittest.TestCase):
         keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         path = os.path.join(tmp, "zbl.pt2")
-        deserialize_to_file(path, {"model": model.serialize()}, do_atomic_virial=True)
+        export_model_record(path, {"model": model.serialize()}, do_atomic_virial=True)
         with DeepPot(path, auto_batch_size=False) as frozen:
             energies = []
             for cell in (None, periodic):

@@ -16,7 +16,7 @@ from deepmd.data.fields import (
     validate_atom_types,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
@@ -87,7 +87,7 @@ def _element_indices(
     label: str,
     error: type[ValueError | DPADataError],
 ) -> list[int]:
-    indices = type_indices(checkpoint, names)
+    indices = source_rows_for_target_types(checkpoint, names)
     missing = [name for name, i in zip(names, indices, strict=True) if i < 0]
     if missing:
         raise error(

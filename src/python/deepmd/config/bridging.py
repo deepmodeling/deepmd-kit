@@ -38,7 +38,7 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
@@ -116,7 +116,9 @@ def warn_descriptor_exclusions(data: dict, parent: dict | None) -> None:
         source = parent.get("type_map")
         target = data.get("type_map")
         if source and target and source != target:
-            pairs = map_pair_exclude_types(pairs, type_indices(source, target))
+            pairs = map_pair_exclude_types(
+                pairs, source_rows_for_target_types(source, target)
+            )
         shared.update(frozenset(pair) for pair in pairs)
     if any(frozenset(pair) not in shared for pair in local):
         warnings.warn(

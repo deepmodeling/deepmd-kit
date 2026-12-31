@@ -50,7 +50,7 @@ from deepmd.execution.runtime.device import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 __all__ = [
@@ -413,7 +413,7 @@ def build_single_frame_graph_nv(
     node_index: torch.Tensor,
     box: torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     with_csr: bool,
 ) -> NeighborGraph:
@@ -461,7 +461,7 @@ def try_build_flat_neighbor_graph_nv(
     n_node: torch.Tensor,
     box: torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     with_csr: bool,
 ) -> NeighborGraph | None:
@@ -489,7 +489,7 @@ def _finalize_graph(
     pairs: _SearchResult,
     edge_vec: torch.Tensor,
     atype: torch.Tensor,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     with_csr: bool,
 ) -> NeighborGraph:

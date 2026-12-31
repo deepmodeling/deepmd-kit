@@ -17,11 +17,11 @@ import torch
 from deepmd.dpmodel.serialization import (
     model_to_array_records,
 )
+from deepmd.execution.contract import (
+    CanonicalRoute,
+)
 from deepmd.execution.programs.archive import (
     ArchiveRecords,
-)
-from deepmd.execution.programs.contract import (
-    CanonicalRoute,
 )
 from deepmd.execution.programs.metadata import (
     program_metadata,

@@ -23,9 +23,6 @@ def test_observed_types(
 ) -> None:
     """Declared elements override model metadata but never bias validation."""
     torch = pytest.importorskip("torch")
-    from deepmd.data.paths import (
-        DPPath,
-    )
     from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
@@ -37,6 +34,9 @@ def test_observed_types(
     )
     from deepmd.export.serialization import (
         serialize_from_file,
+    )
+    from deepmd.files.paths import (
+        DPPath,
     )
     from deepmd.infer import (
         DeepPot,

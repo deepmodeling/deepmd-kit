@@ -72,7 +72,7 @@ def serialize_model(
     from deepmd.dpmodel.model.base_model import (
         model_uses_bounded_neighbors,
     )
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         model_supports_embedding,
     )
 
@@ -182,7 +182,7 @@ def _deserialize_weights(
 
 def restore_feature_model(record: dict[str, Any]) -> tuple[torch.nn.Module, bool]:
     """Resolve feature support before applying the deployment neighborhood."""
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         model_supports_embedding,
     )
 
@@ -228,7 +228,7 @@ def _restore_training_bias(model: torch.nn.Module, record: dict) -> None:
     from deepmd.dpmodel.elements.output_bias import (
         preset_assigns,
     )
-    from deepmd.execution.bindings.vacuum import (
+    from deepmd.execution.vacuum import (
         static_vacuum_bias,
     )
 

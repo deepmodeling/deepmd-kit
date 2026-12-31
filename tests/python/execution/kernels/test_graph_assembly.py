@@ -8,9 +8,6 @@ from deepmd.dpmodel.neighbor.graph import (
     build_edge_csr,
 )
 from deepmd.dpmodel.neighbor.graph import edge_force_virial as scatter
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.graph.edge_force_virial import (
     canonical_edge_force_virial,
     edge_force_virial,
@@ -21,6 +18,9 @@ from deepmd.execution.runtime.cxx_op import (
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 pytestmark = pytest.mark.skipif(

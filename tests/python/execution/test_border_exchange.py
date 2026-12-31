@@ -4,13 +4,13 @@
 import pytest
 import torch
 
-from deepmd.execution.geometry.communication import (
+from deepmd.execution.runtime import (
+    env,
+)
+from deepmd.execution.runtime.communication import (
     BorderPlan,
     exchange_graph_rows,
     supports_exchange,
-)
-from deepmd.execution.runtime import (
-    env,
 )
 
 from ...cases.data.exchange import (

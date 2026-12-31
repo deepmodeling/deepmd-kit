@@ -16,7 +16,9 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -264,7 +266,7 @@ def test_stored_index_uses_original_frame_positions(tmp_path: Path) -> None:
         np.testing.assert_array_equal(
             train.decode_batch([3, 2, 1, 0])["find_force"], [0, 1, 1, 0]
         )
-    dp_random.seed(124)
+    sampling_rng.seed(124)
     test = LmdbTestData(path, ["O", "H"], shuffle_test=True, max_frames=3)
     test.add_data_requirements(req)
     assert sum(map(len, test.nloc_groups.values())) == 5

@@ -17,11 +17,11 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.descriptors.dpa1 import (
     DescrptDPA1,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.heads import (
     InvarFitting,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.runtime import (
     env,

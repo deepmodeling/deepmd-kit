@@ -56,6 +56,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
+from deepmd.execution.runtime.target import (
+    backend_device_type,
+)
 
 from ....cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
@@ -81,7 +84,7 @@ from .conditioning import (
 
 pytestmark = pytest.mark.usefixtures("portable_baseline")
 requires_cuda = pytest.mark.skipif(
-    not is_nvidia(dispatch.backend_device_type()), reason="Requires an NVIDIA GPU"
+    not is_nvidia(backend_device_type()), reason="Requires an NVIDIA GPU"
 )
 
 
@@ -556,11 +559,11 @@ def test_launch_tables_follow_the_current_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A measured launch overrides its device default without altering another GPU."""
-    from deepmd.execution.kernels.dispatch import (
-        kernel_target,
-    )
     from deepmd.execution.kernels.launch.autotune import (
         LaunchTables,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
     )
 
     names = ("GPU A extra", "GPU AB")
@@ -601,7 +604,7 @@ def test_launch_tables_follow_the_current_device(
 @pytest.mark.parametrize("operation", ["load", "share"])
 def test_packed_weights_follow_replaced_parameters(operation: str) -> None:
     """The next inference uses both weight planes of the replacement model."""
-    from deepmd.execution.bindings.state import (
+    from deepmd.execution.layers.module import (
         share_parameters,
     )
 

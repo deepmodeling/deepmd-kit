@@ -13,7 +13,9 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.columns import (
     SetRows,
 )
@@ -91,22 +93,24 @@ def test_reader_resume_multiple_rounds(
     path = _write_system(tmp_path / "data", hdf5=hdf5, nsets=nsets, copies=copies)
     original = DeepmdData(path)
     original.add_data_requirements([DataRequirementItem("energy", 1)])
-    dp_random.seed(482)
+    sampling_rng.seed(482)
     for _ in range(consumed):
         original.get_batch(batch_size)
     progress = original.state_dict()
-    rng_state = dp_random.get_state()
-    expected = [(original.get_batch(batch_size), dp_random.random()) for _ in range(17)]
+    rng_state = sampling_rng.get_state()
+    expected = [
+        (original.get_batch(batch_size), sampling_rng.random()) for _ in range(17)
+    ]
 
     for restored in (original, DeepmdData(path)):
         restored.load_state_dict(progress)
         if restored is not original:
             # Requirements can be installed after logical state restoration.
             restored.add_data_requirements([DataRequirementItem("energy", 1)])
-        dp_random.set_state(rng_state)
+        sampling_rng.set_state(rng_state)
         for batch, random_value in expected:
             _assert_batch_equal(restored.get_batch(batch_size), batch)
-            assert dp_random.random() == random_value
+            assert sampling_rng.random() == random_value
 
 
 @pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])
@@ -118,7 +122,7 @@ def test_restore_is_lazy_and_invalidates_changed_requirements(
     data.get_batch(2)
     progress = data.state_dict()
     original_order = data.get_test()["coord"].copy()
-    before = dp_random.get_state()
+    before = sampling_rng.get_state()
     data.add_data_requirements([DataRequirementItem("energy", 1)])
     with (
         patch.object(data, "_load_set", side_effect=AssertionError("decoded set")),
@@ -132,7 +136,7 @@ def test_restore_is_lazy_and_invalidates_changed_requirements(
 
     test = data.get_test()
     np.testing.assert_array_equal(test["coord"], original_order)
-    assert dp_random.get_state() == before
+    assert sampling_rng.get_state() == before
     for batch in (data.get_batch(2), test):
         np.testing.assert_array_equal(batch["energy"][:, 0], batch["coord"][:, 0] * 10)
 
@@ -196,7 +200,7 @@ def test_batch_order_matches_canonical_shuffle(tmp_path, copies):
     """Index-only batching retains the established shuffle/RNG semantics."""
     path = _write_system(tmp_path / "data", nsets=3, copies=copies)
     data = DeepmdData(path)
-    dp_random.seed(716)
+    sampling_rng.seed(716)
     rng = np.random.RandomState(716)
     for index in range(6):
         source = index % 3
@@ -207,7 +211,7 @@ def test_batch_order_matches_canonical_shuffle(tmp_path, copies):
         # An oversized request preserves the short set boundary.
         batch = data.get_batch(1000)
         np.testing.assert_array_equal(batch["coord"][:, 0], source * 100 + rows)
-        assert dp_random.random() == rng.random_sample()
+        assert sampling_rng.random() == rng.random_sample()
 
 
 @pytest.mark.parametrize("hdf5,batch_size", [(False, 2), (True, "mixed:3")])
@@ -223,16 +227,16 @@ def test_system_resume_random_choices(tmp_path, hdf5, batch_size):
         for index in range(2)
     ]
     original = DeepmdDataSystem(paths, batch_size, sys_probs=[0.3, 0.7])
-    dp_random.seed(918)
+    sampling_rng.seed(918)
     for _ in range(13):
         original.get_batch()
     progress = original.state_dict()
-    rng_state = dp_random.get_state()
+    rng_state = sampling_rng.get_state()
     expected = [original.get_batch() for _ in range(19)]
     restored = DeepmdDataSystem(paths, batch_size, sys_probs=[0.3, 0.7])
     with patch.object(DeepmdData, "_load_set", side_effect=AssertionError("decoded")):
         restored.load_state_dict(progress)
-    dp_random.set_state(rng_state)
+    sampling_rng.set_state(rng_state)
     for batch in expected:
         _assert_batch_equal(restored.get_batch(), batch)
 
@@ -247,22 +251,22 @@ def test_system_resume_restores_exact_probabilities_after_roundoff(
     ]
     # Put the first random draw exactly on a selection threshold. Even a
     # one-ULP probability difference then changes the selected system.
-    dp_random.seed(1)
-    threshold = float(dp_random.random())
+    sampling_rng.seed(1)
+    threshold = float(sampling_rng.random())
     saved_probs = np.array([threshold, 1 - threshold])
     rounded_threshold = np.nextafter(threshold, np.inf)
     recomputed_probs = np.array([rounded_threshold, 1 - rounded_threshold])
-    dp_random.seed(1)
-    assert dp_random.choice(2, p=saved_probs) == 1
-    dp_random.seed(1)
-    assert dp_random.choice(2, p=recomputed_probs) == 0
+    sampling_rng.seed(1)
+    assert sampling_rng.choice(2, p=saved_probs) == 1
+    sampling_rng.seed(1)
+    assert sampling_rng.choice(2, p=recomputed_probs) == 0
 
     original = DeepmdDataSystem(paths, batch_size, sys_probs=saved_probs.tolist())
     state = original.state_dict()
-    dp_random.seed(1)
-    rng_state = dp_random.get_state()
+    sampling_rng.seed(1)
+    rng_state = sampling_rng.get_state()
     expected = [original.get_batch() for _ in range(20)]
-    expected_rng_state = dp_random.get_state()
+    expected_rng_state = sampling_rng.get_state()
 
     restored = DeepmdDataSystem(paths, batch_size, sys_probs=recomputed_probs.tolist())
     with patch.object(DeepmdData, "_load_set", side_effect=AssertionError("decoded")):
@@ -271,10 +275,10 @@ def test_system_resume_restores_exact_probabilities_after_roundoff(
     # The restored probabilities must not alias the caller's checkpoint.
     state["sys_probs"][0] = 0
     np.testing.assert_array_equal(restored.sys_probs, saved_probs)
-    dp_random.set_state(rng_state)
+    sampling_rng.set_state(rng_state)
     for batch in expected:
         _assert_batch_equal(restored.get_batch(), batch)
-    assert dp_random.get_state() == expected_rng_state
+    assert sampling_rng.get_state() == expected_rng_state
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -288,15 +292,15 @@ def test_system_resume_preserves_exactly_matching_probability_dtype(tmp_path, dt
     probabilities = list(np.full(3, 1 / 3, dtype=dtype))
     original = DeepmdDataSystem(paths, 2, sys_probs=probabilities)
     state = original.state_dict()
-    dp_random.seed(193)
-    rng_state = dp_random.get_state()
+    sampling_rng.seed(193)
+    rng_state = sampling_rng.get_state()
     expected = [original.get_batch() for _ in range(20)]
 
     restored = DeepmdDataSystem(paths, 2, sys_probs=probabilities)
     restored.load_state_dict(state)
     assert restored.sys_probs.dtype == dtype
     np.testing.assert_array_equal(restored.sys_probs, probabilities)
-    dp_random.set_state(rng_state)
+    sampling_rng.set_state(rng_state)
     for batch in expected:
         _assert_batch_equal(restored.get_batch(), batch)
 
@@ -360,7 +364,7 @@ def test_checkpoint_is_compact_and_detached(tmp_path: Path) -> None:
     lengths = []
     for nframes, name in zip(sizes, ("small", "large"), strict=True):
         data = DeepmdData(_write_system(tmp_path / name, nframes=nframes))
-        dp_random.seed(17)
+        sampling_rng.seed(17)
         data.get_batch(2)
         state = data.state_dict()
         assert state["set_size"] == nframes

@@ -101,11 +101,11 @@ def _eval(
 
 def test_runtime_graph_method() -> None:
     """Eager and compiled calls honor the configured search and an eager override."""
-    from deepmd.execution.graph import (
-        forward_graph,
-    )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
+    )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
     )
 
     model = _make_model().train()

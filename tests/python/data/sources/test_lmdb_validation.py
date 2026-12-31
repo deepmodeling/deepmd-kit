@@ -16,7 +16,9 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -94,9 +96,9 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
 
 def test_test_data_shuffle_uses_global_seed(tmp_path: Path) -> None:
     path = _create_mixed_nloc_lmdb(str(tmp_path / "shuffled"))
-    dp_random.seed(123)
+    sampling_rng.seed(123)
     first = LmdbTestData(path, ["O", "H"], shuffle_test=True)
-    dp_random.seed(123)
+    sampling_rng.seed(123)
     second = LmdbTestData(path, ["O", "H"], shuffle_test=True)
     assert first.nloc_groups.keys() == second.nloc_groups.keys()
     assert not np.array_equal(first.nloc_groups[6], np.arange(4))

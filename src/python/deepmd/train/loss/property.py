@@ -19,7 +19,7 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
     label_frames,
 )

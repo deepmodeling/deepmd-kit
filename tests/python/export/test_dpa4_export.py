@@ -33,11 +33,11 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.contract import (
+    resolve_canonical_lower,
+)
 from deepmd.execution.programs.archive import (
     read_archive,
-)
-from deepmd.execution.programs.contract import (
-    resolve_canonical_lower,
 )
 from deepmd.execution.runtime import env as _env
 from deepmd.execution.runtime.device import (
@@ -47,7 +47,7 @@ from deepmd.export.checkpoint import (
     export_checkpoint,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 
 from ...cases.data import (
@@ -236,7 +236,7 @@ def test_compact_canonical_eligibility(
     monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
 ) -> None:
     """Only unbounded FP32 models without parameters or excluded pairs are eligible."""
-    from deepmd.execution.programs import (
+    from deepmd.execution import (
         contract,
     )
 
@@ -287,7 +287,7 @@ def test_dpa4_cuda_aoti_trace_sample(
         lambda device, *, compact: True,
     )
     monkeypatch.setattr(
-        "deepmd.execution.geometry.communication.ensure_comm_registered", lambda: None
+        "deepmd.execution.runtime.communication.ensure_comm_registered", lambda: None
     )
     from deepmd.export.inputs import (
         trace_inputs,
@@ -324,8 +324,10 @@ def test_dpa4_export_matches_eager(
 ) -> None:
     """Select operators for the target and replay dynamic graphs against eager CPU."""
     from deepmd.execution.kernels.dispatch import (
-        kernel_target,
         operator_available,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
     )
 
     triton = backend == "triton"
@@ -411,7 +413,7 @@ def test_dpa4_freeze_to_pt2(tmp_path: Path) -> None:
     model = BaseModel.deserialize(record).to("cpu").eval()
     record["descriptor"]["config"]["sel"] = [1]
     pt2_path = str(tmp_path / "dpa4.pt2")
-    deserialize_to_file(pt2_path, {"model": record})
+    export_model_record(pt2_path, {"model": record})
 
     with zipfile.ZipFile(pt2_path) as archive:
         assert "model/data/deepmd/forward_lower_with_comm.pt2" in archive.namelist()
@@ -452,7 +454,7 @@ def test_dpa4_nlist_deserialize_rejected(tmp_path: Path) -> None:
     model = build_response_model()
     output = tmp_path / "nlist.pte"
     with pytest.raises(ValueError, match="requires all neighbors within the cutoff"):
-        deserialize_to_file(
+        export_model_record(
             str(output), {"model": model.serialize()}, lower_kind="nlist"
         )
     assert not output.exists()
@@ -575,7 +577,7 @@ def test_native_spin_chg_spin_graph_freeze(tmp_path: Path) -> None:
     model = build_response_model(COMBINED_CHG_SPIN_CONFIG)
     data = {"model": model.serialize()}
     model_file = tmp_path / "dpa4_spin_chg_graph.pt2"
-    deserialize_to_file(str(model_file), data, lower_kind="graph")
+    export_model_record(str(model_file), data, lower_kind="graph")
 
     md = read_archive(str(model_file)).metadata
     assert md["is_spin"] is True

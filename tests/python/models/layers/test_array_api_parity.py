@@ -173,15 +173,17 @@ class TestXpUniform(unittest.TestCase):
 
     def test_numpy_fallback_replays_under_the_project_seed(self) -> None:
         """The fallback uses deepmd's seeded generator, not a fresh one."""
-        from deepmd.data import random as dp_random
+        from deepmd import (
+            sampling_rng,
+        )
 
         like = np.zeros(3, dtype=np.float64)
-        self.addCleanup(dp_random.set_state, dp_random.get_state())
-        dp_random.seed(777)
+        self.addCleanup(sampling_rng.set_state, sampling_rng.get_state())
+        sampling_rng.seed(777)
         a = xp_uniform(like, 64, -1.0, 1.0)
-        dp_random.seed(777)
+        sampling_rng.seed(777)
         b = xp_uniform(like, 64, -1.0, 1.0)
-        dp_random.seed(778)
+        sampling_rng.seed(778)
         c = xp_uniform(like, 64, -1.0, 1.0)
 
         assert a.shape == (64,)

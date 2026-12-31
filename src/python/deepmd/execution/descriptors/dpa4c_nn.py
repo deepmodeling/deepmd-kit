@@ -9,7 +9,7 @@ import torch
 
 from deepmd.dpmodel.descriptor import dpa4c_nn as reference
 from deepmd.dpmodel.descriptor.dpa4_nn.mlp import SwiGLUMLP as SwiGLUMLPDP
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 

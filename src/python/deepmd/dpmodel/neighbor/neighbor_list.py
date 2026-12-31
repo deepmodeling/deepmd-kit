@@ -14,7 +14,7 @@ from deepmd.dpmodel.neighbor.nlist import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -34,7 +34,7 @@ class NeighborList:
         rcut: float,
         sel: list[int],
         *,
-        pair_excl: "PairExcludeMask | None" = None,
+        pair_excl: "PairExclusions | None" = None,
     ) -> tuple[Array, Array, Array, Array]:
         """Build the extended system and a candidate neighbor list.
 
@@ -52,7 +52,7 @@ class NeighborList:
             The sum of sel sets the mixed neighbor limit. The model applies
             per-type quotas to the selected row. The model ranks oversized
             rows after provider exclusions, then truncates by distance.
-        pair_excl : PairExcludeMask or None, optional
+        pair_excl : PairExclusions or None, optional
             When provided, excluded type pairs are erased from the returned
             neighbor list (entries set to ``-1``) by calling
             :func:`~deepmd.dpmodel.neighbor.nlist.apply_pair_exclusion_nlist`.

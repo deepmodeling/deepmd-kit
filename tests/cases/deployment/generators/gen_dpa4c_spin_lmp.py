@@ -23,12 +23,12 @@ from .native_spin import (
 
 def export(cfg: dict, path: str) -> None:
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     data = {"model": native_spin_weights(cfg), "model_def_script": cfg}
     print(f"Exporting {path}")  # noqa: T201
-    deserialize_to_file(path, data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(path, data, do_atomic_virial=True, lower_kind="graph")
     metadata = check_native_spin_metadata(path, [], message_passing=False)
     for key in ("fparam", "aparam"):
         assert metadata[f"dim_{key}"] == cfg["fitting_net"].get(f"numb_{key}", 0)

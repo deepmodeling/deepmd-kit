@@ -42,9 +42,6 @@ from deepmd.data.group import (
 from deepmd.data.samples import (
     make_stat_sampler,
 )
-from deepmd.data.stat_file import (
-    StatFileSpec,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -57,6 +54,9 @@ from deepmd.dpmodel.elements.output_bias import (
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
     parse_spin_scheme,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
 )
 from deepmd.evaluation.inputs import (
     QUERY_GRID,
@@ -269,14 +269,16 @@ def load_readers(
     register_reader: Callable[[Any], None],
 ) -> dict[str, tuple[Any, Any | None]]:
     """Open readers in task order before initializing model parameters."""
-    from deepmd.data import random as dp_random
+    from deepmd import (
+        sampling_rng,
+    )
     from deepmd.data.sources import (
         get_data,
     )
 
     if seed is not None:
         seed32 = seed % (2**32)
-        dp_random.seed([rank, seed32] if distributed else seed32)
+        sampling_rng.seed([rank, seed32] if distributed else seed32)
     readers = {}
     for config in configs:
         type_map = list(config.model_params["type_map"])
@@ -348,7 +350,7 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
     Generalized forces and full Hessians require rectangular batches. Under
     mix:N the batch layout also determines the nominal step count of an epoch.
     """
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         model_supports_ragged_batches,
     )
 

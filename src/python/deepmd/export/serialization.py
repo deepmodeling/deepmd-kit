@@ -14,9 +14,6 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.serialization import (
-    staged_model_path,
-)
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
@@ -27,6 +24,9 @@ from deepmd.execution.programs.archive import (
 )
 from deepmd.export import (
     resolve_export_path,
+)
+from deepmd.files import (
+    staged_file_path,
 )
 from deepmd.pretrained import (
     resolve_model_path,
@@ -71,7 +71,7 @@ def serialize_from_file(model_file: str) -> dict:
     return read_archive(model_file).model_record()
 
 
-def deserialize_to_file(
+def export_model_record(
     model_file: str,
     data: dict,
     do_atomic_virial: bool = True,
@@ -129,7 +129,7 @@ def deserialize_to_file(
     )
     # PyTorch derives the common root of the program and records from the
     # staged filename. Encoding and publication do not use compiler state.
-    with staged_model_path(model_file, filename="model.pt2") as path:
+    with staged_file_path(model_file, filename="model.pt2") as path:
         with snapshot.kernel_policy():
             prepared = prepare_model(
                 snapshot, do_atomic_virial=do_atomic_virial, with_comm=with_comm

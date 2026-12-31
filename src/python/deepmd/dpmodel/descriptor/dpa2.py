@@ -11,23 +11,20 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    layers,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -46,6 +43,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
 )
+from deepmd.dpmodel.nn import (
+    layers,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -56,8 +56,8 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     cast_precision,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .attention import (
@@ -543,7 +543,7 @@ class DescrptDPA2(SelectableDescriptor):
     ) -> None:
         """Remap type embeddings, exclusions and statistics to the target order."""
         self.validate_type_map(type_map, model_with_new_type_stat)
-        remap_index = type_indices(self.type_map, type_map)
+        remap_index = source_rows_for_target_types(self.type_map, type_map)
         self.type_embedding.change_type_map(type_map)
         self.type_map = type_map
         pairs = map_pair_exclude_types(self.exclude_types, remap_index)

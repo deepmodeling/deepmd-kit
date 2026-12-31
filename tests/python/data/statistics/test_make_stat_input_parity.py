@@ -25,9 +25,6 @@ from deepmd.data.group import (
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
 )
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.data.progress import (
     collect_training_data_progress,
 )
@@ -43,6 +40,9 @@ from deepmd.dpmodel.stats.bias import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from ....cases.data.columns import (

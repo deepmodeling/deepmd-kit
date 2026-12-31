@@ -32,7 +32,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -381,7 +381,7 @@ def owned_node_indices(
 def apply_pair_exclusion(
     graph: NeighborGraph,
     atype: Array,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     compact: bool = False,
 ) -> NeighborGraph:
@@ -398,7 +398,7 @@ def apply_pair_exclusion(
     atype
         Flat node types with shape (N,). Virtual nodes have no active edges.
     pair_excl
-        The ``PairExcludeMask`` holding the excluded (ti, tj) set.
+        The ``PairExclusions`` holding the excluded (ti, tj) set.
     compact
         If true, drop masked edges and return a dynamic edge axis.
         Ranked neighborhoods require the default fixed slot positions.
@@ -421,7 +421,7 @@ def apply_pair_exclusion(
         raise ValueError("Pair exclusions must preserve ranked neighbor positions.")
     xp = array_api_compat.array_namespace(graph.edge_mask)
     keep = (
-        pair_excl.build_edge_exclude_mask(
+        pair_excl.edge_keep_mask(
             graph.edge_index, xp.maximum(atype, xp.zeros_like(atype))
         )
         if atype.shape[0]

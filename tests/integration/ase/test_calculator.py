@@ -460,7 +460,7 @@ def test_checkpoint_default_warns_without_export(
 def test_automatic_freeze_reuses_kernel_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
 ) -> None:
-    from deepmd.execution.kernels.dispatch import (
+    from deepmd.execution.runtime.target import (
         kernel_setting,
     )
     from deepmd.export import (

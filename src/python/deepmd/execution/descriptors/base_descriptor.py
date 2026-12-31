@@ -12,10 +12,8 @@ from deepmd.dpmodel.descriptor import BaseDescriptor as BaseDescriptorDP
 from deepmd.dpmodel.descriptor.descriptor import (
     DescriptorOp,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
-)
-from deepmd.execution.bindings.state import (
     share_parameters,
 )
 

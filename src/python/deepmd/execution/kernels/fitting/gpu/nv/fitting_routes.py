@@ -39,12 +39,12 @@ if TYPE_CHECKING:
         Callable,
     )
 
+    from deepmd.execution.contract import (
+        CanonicalRoute,
+    )
     from deepmd.execution.kernels.fitting.graph import (
         FittingArguments,
         FittingLayout,
-    )
-    from deepmd.execution.programs.contract import (
-        CanonicalRoute,
     )
 
 log = logging.getLogger(__name__)
@@ -731,7 +731,7 @@ def _tune_network(
 
 def tune_fitting_routes(model: torch.nn.Module, route: CanonicalRoute) -> None:
     """Measure the fitting networks selected by the compact deployment plan."""
-    from deepmd.execution.bindings.vacuum import (
+    from deepmd.execution.vacuum import (
         fused_atom_bias,
     )
 

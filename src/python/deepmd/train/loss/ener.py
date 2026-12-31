@@ -34,11 +34,11 @@ from deepmd.evaluation.inputs import (
     MAGNETIC_FORCE_LABEL,
     VIRIAL_LABEL,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     ENERGY_FULL_VALIDATION_PROFILE,
     symmetrize_virial,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
     has_labels,
     label_frames,
@@ -415,7 +415,7 @@ class EnergyLoss(ScheduledLoss):
 
         ratio = learning_rate / self.starter_learning_rate
         loss = 0
-        more_loss = {}
+        metrics = {}
         if self.has_e:
             frames = label_frames(label_dict, "energy")
             if self.enable_atom_ener_coeff:
@@ -435,12 +435,12 @@ class EnergyLoss(ScheduledLoss):
                 "e",
                 inverse,
                 nonempty,
-                more_loss,
+                metrics,
                 mae,
             )
         if self.requires_force:
             loss += self._force_loss(
-                ratio, natoms, model_dict, label_dict, frame_id, more_loss, mae
+                ratio, natoms, model_dict, label_dict, frame_id, metrics, mae
             )
         if self.has_fm:
             # Magnetic supervision is independent of atomic-energy exclusions.
@@ -450,7 +450,7 @@ class EnergyLoss(ScheduledLoss):
             prediction = work_precision(model_dict["force_mag"])
             diff = xp.reshape(target, (-1, 3)) - xp.reshape(prediction, (-1, 3))
             loss += prefactor(*self._fm, ratio) * self._atomic_loss(
-                mask_rows(diff, nodes), nodes, frames, "fm", more_loss, mae
+                mask_rows(diff, nodes), nodes, frames, "fm", metrics, mae
             )
         if self.has_v:
             loss += prefactor(*self._v, ratio) * self._extensive_loss(
@@ -460,7 +460,7 @@ class EnergyLoss(ScheduledLoss):
                 "v",
                 inverse,
                 nonempty,
-                more_loss,
+                metrics,
                 mae,
             )
         if self.has_ae:
@@ -470,7 +470,7 @@ class EnergyLoss(ScheduledLoss):
             prediction = work_precision(model_dict["atom_energy"])
             diff = xp.reshape(target, (-1, 1)) - xp.reshape(prediction, (-1, 1))
             loss += prefactor(*self._ae, ratio) * self._atomic_loss(
-                mask_rows(diff, nodes), nodes, frames, "ae", more_loss
+                mask_rows(diff, nodes), nodes, frames, "ae", metrics
             )
         if self.has_h:
             loss += prefactor(*self._h, ratio) * self._hessian_loss(
@@ -480,12 +480,12 @@ class EnergyLoss(ScheduledLoss):
                 inverse,
                 nonempty,
                 frame_id,
-                more_loss,
+                metrics,
                 mae,
             )
 
-        more_loss["rmse"] = xp.sqrt(loss)
-        return loss, more_loss
+        metrics["rmse"] = xp.sqrt(loss)
+        return loss, metrics
 
     def _extensive_loss(
         self,

@@ -18,7 +18,7 @@ from deepmd.config.branches import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     finite_difference_hvp,
     forward_graph,
 )
@@ -83,8 +83,8 @@ def forward_hessian_objective(
     )
 
 
-class ModelWrapper(ModelState):
-    """Compute the objective of a registered branch without exporting its graph."""
+class TrainingObjective(ModelState):
+    """Evaluate a task and return its loss, detached metrics and validation masks."""
 
     def __init__(
         self,

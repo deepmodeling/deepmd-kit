@@ -16,7 +16,7 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
@@ -109,7 +109,7 @@ def test_periodic_tie_at_the_mixed_limit(
     if backend == "cpu":
         coord.requires_grad_()
     provider = default_nlist.DefaultNeighborList()
-    pairs = PairExcludeMask(2, [(0, 1)])
+    pairs = PairExclusions(2, [(0, 1)])
     monkeypatch.setattr(search, "supports_cell_list", lambda *args, **kwargs: False)
     dense = provider.build(coord, types, box, 1.0, [2], pair_excl=pairs)
     monkeypatch.setattr(search, "supports_cell_list", lambda *args, **kwargs: True)

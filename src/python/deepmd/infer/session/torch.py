@@ -29,10 +29,6 @@ from deepmd.execution.bindings.records import (
     restore_feature_model,
     serialize_model,
 )
-from deepmd.execution.kernels.dispatch import (
-    cuda_device,
-    kernel_target,
-)
 from deepmd.execution.programs.archive import (
     decode_model_record,
 )
@@ -50,6 +46,10 @@ from deepmd.execution.runtime.precision import (
 )
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
+)
+from deepmd.execution.runtime.target import (
+    cuda_device,
+    kernel_target,
 )
 from deepmd.infer.graph.evaluator import (
     GraphEvaluator,

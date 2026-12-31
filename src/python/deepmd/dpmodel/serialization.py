@@ -1,13 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import datetime
 import json
-import tempfile
 from collections.abc import (
     Callable,
-    Iterator,
-)
-from contextlib import (
-    contextmanager,
 )
 from itertools import (
     count,
@@ -28,6 +23,9 @@ import yaml
 from deepmd import (
     __version__,
 )
+from deepmd.files import (
+    staged_file_path,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.model.base_model import (
@@ -35,19 +33,6 @@ if TYPE_CHECKING:
     )
 
 CANONICAL_LOWER_KIND = "dpa_canonical"
-
-
-def check_version_compatibility(
-    current_version: int,
-    maximum_supported_version: int,
-    minimal_supported_version: int = 1,
-) -> None:
-    """Reject component records outside the reader's inclusive version range."""
-    if not minimal_supported_version <= current_version <= maximum_supported_version:
-        raise ValueError(
-            f"Current version {current_version} is not compatible with supported versions "
-            f"[{minimal_supported_version}, {maximum_supported_version}]."
-        )
 
 
 def model_constants(model: Any) -> dict[str, Any]:
@@ -275,23 +260,6 @@ def _read_variable(dataset: h5py.Dataset) -> np.ndarray:
     return value
 
 
-@contextmanager
-def staged_model_path(
-    destination: str, *, filename: str | None = None
-) -> Iterator[str]:
-    """Publish a model atomically after all writers have closed it.
-
-    Staging in the destination directory keeps the rename on one filesystem.
-    Archive writers can specify a fixed filename when the format derives
-    internal entry names from the path.
-    """
-    target = Path(destination)
-    with tempfile.TemporaryDirectory(dir=target.parent) as directory:
-        staged = Path(directory) / (filename or target.name)
-        yield str(staged)
-        staged.replace(target)
-
-
 def save_dp_model(filename: str, model_dict: dict) -> None:
     """Save an inference model in the native HDF5 or YAML format.
 
@@ -314,7 +282,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
     }
     if filename_extension == ".dp":
         index = count()
-        with staged_model_path(filename) as staged, h5py.File(staged, "w") as f:
+        with staged_file_path(filename) as staged, h5py.File(staged, "w") as f:
 
             def save_variable(value: Any) -> str:
                 name = f"variable_{next(index):04d}"
@@ -334,7 +302,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
             f.attrs["json"] = json.dumps(save_dict, separators=(",", ":"))
     elif filename_extension in {".yaml", ".yml"}:
         model_dict = model_to_array_records(model_dict)
-        with staged_model_path(filename) as staged, open(staged, "w") as f:
+        with staged_file_path(filename) as staged, open(staged, "w") as f:
             yaml.safe_dump(
                 {
                     **extra_dict,

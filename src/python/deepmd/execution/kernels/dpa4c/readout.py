@@ -21,11 +21,11 @@ from .tables import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.geometry.communication import (
-        BorderPlan,
-    )
     from deepmd.execution.neighbor.canonical_graph import (
         CanonicalGraph,
+    )
+    from deepmd.execution.runtime.communication import (
+        BorderPlan,
     )
 
 

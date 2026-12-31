@@ -4,6 +4,9 @@ from typing import (
     ClassVar,
 )
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_matmul,
@@ -18,9 +21,6 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     cast_precision,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .general_fitting import (

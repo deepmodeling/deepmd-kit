@@ -29,9 +29,6 @@ from deepmd.execution.geometry.topology import (
 from deepmd.execution.geometry.virial import (
     CoordinateVirial,
 )
-from deepmd.execution.kernels.dispatch import (
-    kernel_target,
-)
 from deepmd.execution.kernels.graph.edge_force_virial import (
     frame_scalar_sum,
     frame_scalar_sum_available,
@@ -47,6 +44,9 @@ from deepmd.execution.runtime import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    kernel_target,
 )
 
 

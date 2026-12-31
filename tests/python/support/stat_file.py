@@ -14,12 +14,12 @@ from typing import (
 import h5py
 import numpy as np
 
-from deepmd.data.stat_file import (
-    StatFileSpec,
-    open_stat_file,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
+    open_stat_file,
 )
 
 

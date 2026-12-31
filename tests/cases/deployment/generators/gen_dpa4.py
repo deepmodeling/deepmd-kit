@@ -93,7 +93,7 @@ def main() -> None:
         BaseModel,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
         serialize_from_file,
     )
     from deepmd.infer import (
@@ -117,7 +117,7 @@ def main() -> None:
         "model": weights,
         "model_def_script": config,
     }
-    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
     portable = serialize_from_file(str(archive))
     assert portable["lower_input_kind"] == "graph"
     restored = BaseModel.deserialize(portable["model"]).to("cpu").eval()

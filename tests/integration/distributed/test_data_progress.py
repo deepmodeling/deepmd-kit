@@ -16,7 +16,9 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.progress import (
     preserve_training_data_progress,
 )
@@ -123,7 +125,7 @@ def _ddp_restart_worker(
             numb_steps=8, change_bias_after_training=True, enable_ema=True
         )
     _check_task_draws(config, sampling)
-    dp_random.seed([rank, 19])
+    sampling_rng.seed([rank, 19])
     trainer = get_trainer(deepcopy(config))
     readers = training_readers(trainer.tasks)
     with preserve_training_data_progress(readers):
@@ -156,7 +158,7 @@ def _ddp_restart_worker(
             )
             assert sequence == expected_keys.tolist()
     dist.barrier()
-    dp_random.seed([rank, 9876])
+    sampling_rng.seed([rank, 9876])
     restarted = get_trainer(
         deepcopy(config),
         TrainingBindings(source=TrainingSource.load(restart_model="model.ckpt-5.pt")),
@@ -214,10 +216,10 @@ def _ddp_event_worker(rank: int) -> dict[int, float]:
         numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
     )
     trainer = get_trainer(config)
-    get_data = trainer.get_data
+    next_batch = trainer.next_batch
 
     def read(is_train: bool = True, task_key: str = "Default") -> Batch:
-        batch = get_data(is_train=is_train, task_key=task_key)
+        batch = next_batch(is_train=is_train, task_key=task_key)
         if is_train and rank == 1:
             batch.labels["find_force"] = False
         return batch
@@ -232,7 +234,7 @@ def _ddp_event_worker(rank: int) -> dict[int, float]:
         write_event(task_key, step, {**metrics, "probe": 2.0 + 2 * rank}, lr)
 
     with (
-        patch.object(trainer, "get_data", read),
+        patch.object(trainer, "next_batch", read),
         patch.object(trainer.tensorboard, "write_train", record),
     ):
         trainer.run()

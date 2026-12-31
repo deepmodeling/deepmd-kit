@@ -283,7 +283,7 @@ def test_ema_retention(
 
 @pytest.mark.parametrize("metric", ["e", "v"])
 def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
-    from deepmd.evaluation.metrics import (
+    from deepmd.metrics.errors import (
         ENERGY_FULL_VALIDATION_PROFILE,
     )
     from deepmd.train.reporting.selection import (

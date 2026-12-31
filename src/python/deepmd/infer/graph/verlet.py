@@ -43,7 +43,7 @@ from deepmd.execution.runtime.device import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -60,7 +60,7 @@ class VerletCache:
         rcut: float,
         skin: float,
         device: torch.device,
-        pair_excl: PairExcludeMask | None = None,
+        pair_excl: PairExclusions | None = None,
         *,
         method: str = "vesin",
     ) -> None:
@@ -274,7 +274,7 @@ class VerletPairs:
         return dst, src, shifts, None
 
     def rebuild(
-        self, skin: float, pair_excl: PairExcludeMask | None, types: np.ndarray | None
+        self, skin: float, pair_excl: PairExclusions | None, types: np.ndarray | None
     ) -> bool:
         """Refresh destination-sorted candidates without retaining borrowed rows."""
         result = self._search(self.rcut + skin)
@@ -283,7 +283,7 @@ class VerletPairs:
         dst, src, shifts, rows = result
         if pair_excl is not None:
             atype = torch.as_tensor(types, dtype=torch.int64, device=self.device)
-            keep = pair_excl.build_edge_exclude_mask(torch.stack((src, dst)), atype)
+            keep = pair_excl.edge_keep_mask(torch.stack((src, dst)), atype)
             select = torch.nonzero(keep, as_tuple=True)[0]
             dst, src, shifts = (a.index_select(0, select) for a in (dst, src, shifts))
             rows = None

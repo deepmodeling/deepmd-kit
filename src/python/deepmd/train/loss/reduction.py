@@ -39,7 +39,7 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     as_mask,
 )
 

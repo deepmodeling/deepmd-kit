@@ -9,7 +9,7 @@ from itertools import (
 import numpy as np
 import pytest
 
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     Diagnostic,
 )
 from deepmd.train.loss import (

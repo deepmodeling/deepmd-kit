@@ -26,7 +26,7 @@ from deepmd.evaluation.dataset import (
 from deepmd.evaluation.inputs import (
     model_conditions,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     compute_error_stat,
 )
 from dpa_adapt.data.errors import (

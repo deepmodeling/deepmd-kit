@@ -14,9 +14,6 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -46,6 +43,9 @@ from deepmd.dpmodel.precision import (
     RESERVED_PRECISION_DICT,
     coordinate_dtype,
     get_xp_precision,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

@@ -14,7 +14,7 @@ import torch
 from deepmd.execution.programs.compat import (
     configure_inductor,
 )
-from deepmd.execution.programs.fx import (
+from deepmd.execution.runtime.fx import (
     differentiable_graph,
     graph_decompositions,
 )

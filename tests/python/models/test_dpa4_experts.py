@@ -69,7 +69,7 @@ from deepmd.export.checkpoint import (
     export_checkpoint,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 from deepmd.infer import (
     DeepPot,
@@ -606,7 +606,7 @@ def test_frame_states_compile_once_for_several_frames() -> None:
 def test_export_refuses_a_router(tmp_path: Path) -> None:
     model = get_model(model_params(EXPERTS))
     with pytest.raises(ValueError, match="moe-merge"):
-        deserialize_to_file(str(tmp_path / "model.pt2"), {"model": model.serialize()})
+        export_model_record(str(tmp_path / "model.pt2"), {"model": model.serialize()})
 
 
 def test_spin_free_branch_holds_its_own_state() -> None:
@@ -762,7 +762,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError, match="moe-merge"):
-        deserialize_to_file(str(tmp_path / "router.pt2"), {"model": hybrid.serialize()})
+        export_model_record(str(tmp_path / "router.pt2"), {"model": hybrid.serialize()})
 
     checkpoint = tmp_path / "hybrid_moe.pt"
     save_checkpoint(checkpoint, hybrid, hybrid_params)

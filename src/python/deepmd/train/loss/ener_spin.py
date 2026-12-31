@@ -5,7 +5,7 @@ from typing import (
     Self,
 )
 
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     SPIN_FULL_VALIDATION_PROFILE,
 )
 from deepmd.train.loss.base import (

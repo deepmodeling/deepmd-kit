@@ -14,9 +14,9 @@ import torch
 from deepmd.dpmodel.neighbor import (
     exclusions,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    AtomExcludeMask,
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    AtomExclusions,
+    PairExclusions,
 )
 from deepmd.execution.runtime import (
     env,
@@ -35,8 +35,8 @@ def _no_tensor_numpy() -> AbstractContextManager:
 
 def test_type_map_change_preserves_device() -> None:
     """A type remap keeps registered masks on the device chosen by the parent."""
-    atoms = AtomExcludeMask(2, [0]).to("meta")
-    pairs = PairExcludeMask(2, [(0, 1)], like=atoms.type_mask)
+    atoms = AtomExclusions(2, [0]).to("meta")
+    pairs = PairExclusions(2, [(0, 1)], like=atoms.type_mask)
     atoms.reinit(3, [1])
     pairs.reinit(3, [(1, 2)])
     for mask, size in ((atoms, 3), (pairs, 16)):
@@ -46,8 +46,8 @@ def test_type_map_change_preserves_device() -> None:
 
 
 def test_padding_cannot_be_an_excluded_type() -> None:
-    atoms = AtomExcludeMask(2, [0])
-    pairs = PairExcludeMask(2, [(0, 1)])
+    atoms = AtomExclusions(2, [0])
+    pairs = PairExclusions(2, [(0, 1)])
     for index in (-1, 2):
         with pytest.raises(ValueError, match="Excluded type"):
             atoms.reinit(2, [index])
@@ -65,7 +65,7 @@ def test_padding_cannot_be_an_excluded_type() -> None:
             pairs.load_state_dict({"type_mask": table.flatten()})
 
 
-class TestAtomExcludeMask(unittest.TestCase):
+class TestAtomExclusions(unittest.TestCase):
     def test_exclusion_mask(self) -> None:
         nf = 2
         nt = 3
@@ -84,9 +84,9 @@ class TestAtomExcludeMask(unittest.TestCase):
             ]
         ).reshape([nf, -1])
         np.testing.assert_equal(
-            exclusions.AtomExcludeMask(nt, exclude_types)(atype), expected_mask
+            exclusions.AtomExclusions(nt, exclude_types)(atype), expected_mask
         )
-        des = AtomExcludeMask(nt, exclude_types=exclude_types)
+        des = AtomExclusions(nt, exclude_types=exclude_types)
         assert "type_mask" in des.state_dict()
         mask = des(torch.as_tensor(atype, device=env.DEVICE))
         np.testing.assert_equal(mask.detach().cpu().numpy(), expected_mask)
@@ -95,7 +95,7 @@ class TestAtomExcludeMask(unittest.TestCase):
         np.testing.assert_equal(numpy_mask, expected_mask)
 
 
-class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
+class TestPairExclusions(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
 
@@ -111,9 +111,9 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 [1, 1, 1, 1, 1, 0, 1],
             ]
         ).reshape(self.nf, self.nloc, sum(self.sel))
-        reference = exclusions.PairExcludeMask(self.nt, exclude_types)
+        reference = exclusions.PairExclusions(self.nt, exclude_types)
         np.testing.assert_equal(reference(self.nlist, self.atype_ext), expected_mask)
-        des = PairExcludeMask(self.nt, exclude_types=exclude_types)
+        des = PairExclusions(self.nt, exclude_types=exclude_types)
         assert "type_mask" in des.state_dict()
         mask = des(
             torch.as_tensor(self.nlist, device=env.DEVICE),
@@ -128,12 +128,12 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
         )
 
 
-def test_build_edge_exclude_mask_with_numpy_inputs() -> None:
-    des = PairExcludeMask(2)
-    des.load_state_dict(PairExcludeMask(2, [[1, 0]]).state_dict())
+def test_edge_keep_mask_with_numpy_inputs() -> None:
+    des = PairExclusions(2)
+    des.load_state_dict(PairExclusions(2, [[1, 0]]).state_dict())
     edge_index = np.array([[0, 1, 2, 3], [1, 0, 3, 2]], dtype=np.int64)
     atype = np.array([0, 1, 0, 0], dtype=np.int32)
 
     with _no_tensor_numpy():
-        numpy_mask = des.build_edge_exclude_mask(edge_index, atype)
+        numpy_mask = des.edge_keep_mask(edge_index, atype)
     np.testing.assert_equal(numpy_mask, np.array([0, 0, 1, 1], dtype=np.int32))

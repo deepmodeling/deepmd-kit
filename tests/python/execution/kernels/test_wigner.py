@@ -14,9 +14,6 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
 from deepmd.execution.descriptors.dpa4_nn.wignerd import (
     WignerDCalculator,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     wigner_runs,
 )
@@ -25,6 +22,9 @@ from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from .so2 import (

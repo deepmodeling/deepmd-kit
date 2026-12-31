@@ -77,10 +77,10 @@ def export_yaml(source: str, target: str) -> None:
         load_dp_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
-    deserialize_to_file(target, load_dp_model(source), do_atomic_virial=True)
+    export_model_record(target, load_dp_model(source), do_atomic_virial=True)
 
 
 def archive_entries(path: str | Path) -> tuple[dict, set[str]]:

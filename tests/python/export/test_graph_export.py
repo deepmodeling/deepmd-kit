@@ -10,7 +10,7 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 from deepmd.execution.runtime import (

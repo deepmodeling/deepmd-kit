@@ -4,12 +4,12 @@ from typing import (
     ClassVar,
 )
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .general_fitting import (

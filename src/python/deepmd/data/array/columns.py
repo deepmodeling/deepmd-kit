@@ -32,7 +32,7 @@ from deepmd.data.fields import (
     expand_atomic_labels,
     frame_point_count,
 )
-from deepmd.data.paths import (
+from deepmd.files.paths import (
     DPH5Path,
     DPPath,
 )

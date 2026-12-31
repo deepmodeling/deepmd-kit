@@ -15,6 +15,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -23,7 +26,6 @@ from deepmd.dpmodel.array_api import (
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     set_buffer,
     set_parameter,
@@ -60,6 +62,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     vacant_rows,
 )
+from deepmd.dpmodel.nn import (
+    layers,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -70,9 +75,6 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .descriptor import (
@@ -1014,8 +1016,8 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
 
         # Preserve the unmasked matrix for the returned directional channels.
         dmatrix = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
-        exclude_mask = xp.reshape(keep, (nf * nloc, nnei, 1))
-        rr = dmatrix * xp.astype(exclude_mask, dmatrix.dtype)
+        keep_mask = xp.reshape(keep, (nf * nloc, nnei, 1))
+        rr = dmatrix * xp.astype(keep_mask, dmatrix.dtype)
         ss = rr[..., 0:1]
         moment_basis = rr
         if self.lmax > 1:
@@ -1139,7 +1141,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         xp = array_api_compat.array_namespace(atype)
         edges, slot, count = slots
         if self.emask.get_exclude_types():
-            keep = self.emask.build_edge_exclude_mask(graph.edge_index, safe_atype)
+            keep = self.emask.edge_keep_mask(graph.edge_index, safe_atype)
             (retained,) = xp.nonzero(xp_take_rows(keep, edges))
             edges = xp_take_rows(edges, retained)
             slot = xp_take_rows(slot, retained)

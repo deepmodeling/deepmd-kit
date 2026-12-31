@@ -12,13 +12,6 @@ from deepmd.dpmodel import atomic_model as dp
 from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotential as InnerPotentialDP,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
-from deepmd.execution.bindings.vacuum import (
-    can_fold_vacuum_in_fp64,
-    static_vacuum_bias,
-)
 from deepmd.execution.descriptors import (
     BaseDescriptor,
 )
@@ -28,20 +21,27 @@ from deepmd.execution.heads import (
 from deepmd.execution.interactions import (
     BaseLongRange,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    AtomExcludeMask,
-    PairExcludeMask,
+from deepmd.execution.layers.module import (
+    Module,
+)
+from deepmd.execution.neighbor.exclusions import (
+    AtomExclusions,
+    PairExclusions,
 )
 from deepmd.execution.runtime.precision import (
     descriptor_amp_context,
+)
+from deepmd.execution.vacuum import (
+    can_fold_vacuum_in_fp64,
+    static_vacuum_bias,
 )
 
 
 class BaseAtomicModel(Module, dp.BaseAtomicModel, registry=dp.BaseAtomicModel):
     """Evaluate masked and calibrated atomic predictions on a neighbor graph."""
 
-    _atom_exclude_mask_cls = AtomExcludeMask
-    _pair_exclude_mask_cls = PairExcludeMask
+    _atom_exclusions_cls = AtomExclusions
+    _pair_exclusions_cls = PairExclusions
     forward = dp.BaseAtomicModel.forward_common_atomic_graph
 
     def _get_forward_wrapper_func(

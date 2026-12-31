@@ -25,12 +25,12 @@ from deepmd.execution.checkpoint import (
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-    forward_graph,
-)
 from deepmd.execution.programs.executor import (
     ModelExecutor,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,

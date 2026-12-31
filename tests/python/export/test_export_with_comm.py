@@ -27,7 +27,7 @@ from deepmd.execution.bindings.records import (
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 from deepmd.execution.programs.layout import (
@@ -46,7 +46,7 @@ from deepmd.export.inputs import (
     graph_inputs,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 
 from ...cases.data.exchange import (
@@ -117,7 +117,7 @@ def test_border_program_round_trip(
         )
 
         path = str(tmp_path / "test_dpa3.pt2")
-        deserialize_to_file(path, data, do_atomic_virial=True)
+        export_model_record(path, data, do_atomic_virial=True)
         border_path = tmp_path / "border.pt2"
         with zipfile.ZipFile(path) as archive:
             assert {name.partition("/")[0] for name in archive.namelist()} == {"model"}

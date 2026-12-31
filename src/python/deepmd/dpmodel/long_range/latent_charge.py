@@ -10,8 +10,8 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -41,11 +41,11 @@ from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from .base_long_range import (

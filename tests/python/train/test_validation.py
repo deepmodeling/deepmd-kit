@@ -13,23 +13,23 @@ import torch
 from deepmd.data.sources import (
     iter_test_systems,
 )
-from deepmd.evaluation.metrics import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-)
-from deepmd.evaluation.reduction import (
-    merge_weighted_errors,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.metrics.errors import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+)
+from deepmd.metrics.reduction import (
+    merge_weighted_errors,
+)
 from deepmd.train.loss.ener import (
     EnergyLoss,
 )
 from deepmd.train.objective import (
-    ModelWrapper,
+    TrainingObjective,
 )
 from deepmd.train.reporting.metrics import (
     ValidationMetricAccumulator,
@@ -109,7 +109,7 @@ def test_full_validation_inherits_comparison_and_records_it(
     assert [item.key for item in loss.label_requirement] == ["force"]
     data.add_data_requirements(loss.label_requirement)
     task = TrainingTask("Default", energy_model, loss, validation_data=data)
-    wrapper = ModelWrapper({task.key: task})
+    wrapper = TrainingObjective({task.key: task})
     params = {
         "full_validation": True,
         "ema_full_validation": True,
@@ -186,7 +186,7 @@ def test_energy_ranking_with_exclusions(
                 "save_best": True,
                 "full_val_file": str(tmp_path / "val.log"),
             },
-            wrapper=ModelWrapper({task.key: task}),
+            wrapper=TrainingObjective({task.key: task}),
             num_steps=2,
             rank=0,
             restart_training=False,

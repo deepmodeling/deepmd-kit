@@ -7,6 +7,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_matmul,
@@ -25,9 +28,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
     cast_precision,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .general_fitting import (

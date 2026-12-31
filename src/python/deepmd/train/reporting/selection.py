@@ -31,11 +31,11 @@ import numpy as np
 from deepmd.data.progress import (
     preserve_training_data_progress,
 )
-from deepmd.evaluation.metrics import (
+from deepmd.metrics.errors import (
     ENERGY_FULL_VALIDATION_PROFILE,
     FullValidationMetricProfile,
 )
-from deepmd.evaluation.reduction import (
+from deepmd.metrics.reduction import (
     weighted_average,
 )
 from deepmd.train.progress.storage import (

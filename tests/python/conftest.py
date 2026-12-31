@@ -7,14 +7,16 @@ from collections.abc import (
 
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 
 
 @pytest.fixture
 def preserve_data_rng() -> Iterator[None]:
     """Restore the incoming stream even when a sampling assertion fails."""
-    state = dp_random.get_state()
+    state = sampling_rng.get_state()
     try:
         yield
     finally:
-        dp_random.set_state(state)
+        sampling_rng.set_state(state)

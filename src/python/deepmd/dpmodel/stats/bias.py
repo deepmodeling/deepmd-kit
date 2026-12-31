@@ -12,19 +12,16 @@ from collections.abc import (
 
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
-from deepmd.data.stat_file import (
-    load_output_stats,
-    save_output_stats,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.elements.output_bias import (
     make_preset_out_bias,
     override_assigned_bias,
+)
+from deepmd.dpmodel.stats.cache import (
+    load_output_stats,
+    save_output_stats,
 )
 from deepmd.dpmodel.stats.output import (
     broadcast_output_scale,
@@ -40,6 +37,9 @@ from deepmd.dpmodel.stats.output import (
 from deepmd.dpmodel.stats.samples import (
     StatSample,
     StatSampler,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 log = logging.getLogger(__name__)

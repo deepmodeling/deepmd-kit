@@ -22,7 +22,7 @@ def main() -> None:
         load_dp_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     from ..case import (
@@ -36,7 +36,7 @@ def main() -> None:
         ("deeppot_sea.pt2", True),
         ("deeppot_sea_no_atomic_virial.pt2", False),
     ):
-        deserialize_to_file(str(directory / name), data, do_atomic_virial=atomic)
+        export_model_record(str(directory / name), data, do_atomic_virial=atomic)
 
     # The independent predictions retain the precision of the YAML records.
     case = Case(DEPLOYMENT_EXPECTED / "deeppot-testcase.yaml")

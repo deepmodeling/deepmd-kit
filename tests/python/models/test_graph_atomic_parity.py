@@ -12,7 +12,7 @@ from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
@@ -145,7 +145,7 @@ def test_pair_exclusions() -> None:
     with pytest.raises(AssertionError, match="excluded"):
         model(coord, atype, box, neighbor_list=raw)
 
-    def lower(mask: PairExcludeMask | None) -> np.ndarray:
+    def lower(mask: PairExclusions | None) -> np.ndarray:
         graph = build_neighbor_graph(
             coord, atype, box, model.get_rcut(), pair_excl=mask
         )

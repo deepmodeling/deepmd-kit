@@ -18,14 +18,14 @@ def main() -> None:
         decode_model_record,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     directory = model_dir(create=True)
     reference = REFERENCE / "tensor"
     for task in ("dipole", "polar"):
         data = decode_model_record((reference / f"{task}.json").read_text())
-        deserialize_to_file(str(directory / f"deeptensor_{task}.pt2"), data)
+        export_model_record(str(directory / f"deeptensor_{task}.pt2"), data)
 
 
 if __name__ == "__main__":

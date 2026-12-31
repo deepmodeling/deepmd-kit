@@ -349,7 +349,7 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
     from deepmd.execution.bindings.factory import (
         get_model,
     )
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalStatus,
         resolve_canonical_lower,
     )

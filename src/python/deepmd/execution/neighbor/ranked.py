@@ -46,7 +46,7 @@ from deepmd.execution.neighbor.vesin.search import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
 
@@ -72,7 +72,7 @@ class AdaptiveNeighborList(NeighborList):
         rcut: float,
         sel: list[int],
         *,
-        pair_excl: PairExcludeMask | None = None,
+        pair_excl: PairExclusions | None = None,
     ) -> tuple[Any, Any, Any, Any]:
         """Build extended image coordinates and the selected rows."""
         return self.resolve(coord, atype).build(
@@ -135,7 +135,7 @@ def build_ranked_graph(
     rcut: float,
     sel: list[int],
     *,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     edge_dtype: torch.dtype | None,
     coord_dtype: torch.dtype,
     sort_neighbors: bool,

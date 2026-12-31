@@ -9,7 +9,7 @@ from deepmd.dpmodel.array_api import (
 )
 
 
-def type_indices(source: list[str], target: list[str]) -> list[int]:
+def source_rows_for_target_types(source: list[str], target: list[str]) -> list[int]:
     """Index source rows in target order, with negative indices for unseen types.
 
     A transfer can append one fresh row per target to its source table. The
@@ -25,12 +25,12 @@ def type_indices(source: list[str], target: list[str]) -> list[int]:
     return [indices.get(name, i - len(target)) for i, name in enumerate(target)]
 
 
-def get_index_between_two_maps(
+def transfer_rows_and_has_new_types(
     old_map: list[str],
     new_map: list[str],
 ) -> tuple[list[int], bool]:
     """Return transfer indices and whether the target requires fresh rows."""
-    indices = type_indices(old_map, new_map)
+    indices = source_rows_for_target_types(old_map, new_map)
     return indices, any(i < 0 for i in indices)
 
 

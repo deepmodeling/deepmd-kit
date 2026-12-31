@@ -18,7 +18,7 @@ from typing import (
 
 import torch
 
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     forward_graph,
 )
 from deepmd.train.workflow import (

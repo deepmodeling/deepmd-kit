@@ -406,11 +406,11 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
     from deepmd.execution.bindings.factory import (
         get_model,
     )
-    from deepmd.execution.graph import (
-        forward_graph,
-    )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
+    )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
     )
 
     config = {

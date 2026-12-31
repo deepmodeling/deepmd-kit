@@ -31,7 +31,7 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.graph import (
+from deepmd.execution.programs.graph import (
     forward_graph,
 )
 from deepmd.execution.runtime.env import (
@@ -650,7 +650,7 @@ def test_compiled_zbl(water: dict) -> None:
     water["training"].update(numb_steps=2, save_freq=1)
     with paired_trainers(water) as (eager, compiled):
         assert_compiled_training_matches_eager(
-            compiled, eager, *eager.get_data(), outputs=("energy", "force", "virial")
+            compiled, eager, *eager.next_batch(), outputs=("energy", "force", "virial")
         )
         compiled.run()
 
@@ -681,7 +681,7 @@ def test_compiled_silu_validation(water: dict) -> None:
     with paired_trainers(water) as (eager, compiled):
         eager.wrapper.eval()
         compiled.wrapper.eval()
-        inputs, _ = eager.get_data()
+        inputs, _ = eager.next_batch()
         reference = eager.tasks["Default"].model(**inputs)
         executor = compiled.tasks["Default"].executor
         actual = forward_graph(executor.model, **inputs, executor=executor)
@@ -715,7 +715,7 @@ def test_compiled_dpa4_gradients(water: dict, descriptor: dict) -> None:
         start_pref_v=1.0, limit_pref_v=1.0, start_pref_ae=1.0, limit_pref_ae=1.0
     )
     with paired_trainers(water) as (eager, compiled):
-        assert_compiled_training_matches_eager(compiled, eager, *eager.get_data())
+        assert_compiled_training_matches_eager(compiled, eager, *eager.next_batch())
 
 
 def test_epoch_length_and_training_batch(water: dict) -> None:
@@ -728,7 +728,7 @@ def test_epoch_length_and_training_batch(water: dict) -> None:
     config, _ = resolve_training(water)
     trainer = get_trainer(config)
     assert trainer.num_steps == math.ceil(nframes / 3)
-    inputs, labels = trainer.get_data()
+    inputs, labels = trainer.next_batch()
     coord = inputs["coord"]
     assert inputs["atype"].dtype in (torch.int32, torch.int64)
     assert labels["energy"].numel() == 1
@@ -749,7 +749,7 @@ def _filtered_trainer(water: dict, threshold: float) -> training_module.Trainer:
 def test_min_pair_distance_filter(water: dict) -> None:
     """Derive a separating threshold from geometry and train on the retained frames."""
     probe = _filtered_trainer(water, 1e-3)
-    inputs, labels = probe.get_data()
+    inputs, labels = probe.next_batch()
     probe.close()
     assert labels["pair_margin"].numel() == 8
     distances = compute_min_pair_margin_batch(
@@ -761,12 +761,12 @@ def test_min_pair_distance_filter(water: dict) -> None:
     threshold = float(np.median(distances))
     assert (distances < threshold).any()
     trainer = _filtered_trainer(water, threshold)
-    inputs, labels = trainer.get_data()
+    inputs, labels = trainer.next_batch()
     kept = labels["pair_margin"].reshape(-1)
     assert (kept >= 1.0).all()
     assert 0 < kept.numel() < 8
     assert inputs["coord"].shape[0] == labels["energy"].shape[0] == kept.numel()
-    _, validation = trainer.get_data(is_train=False)
+    _, validation = trainer.next_batch(is_train=False)
     assert "pair_margin" not in validation
     trainer.run()
     assert Path("model.ckpt-1.pt").is_file()
@@ -780,7 +780,7 @@ def test_bridge_filter_is_opt_in(water: dict) -> None:
     for threshold in (0.0, 0.9):
         trainer = _filtered_trainer(water, threshold)
         try:
-            _, labels = trainer.get_data()
+            _, labels = trainer.next_batch()
             assert ("pair_margin" in labels) == (threshold > 0.0)
         finally:
             trainer.close()
@@ -962,9 +962,9 @@ def test_compiled_batch_shapes(water: dict, descriptor: str) -> None:
 
     with paired_trainers(water) as (eager, compiled):
         shapes = []
-        with patch("deepmd.data.array.system.dp_random.choice", side_effect=[0, 1, 0]):
+        with patch("deepmd.sampling_rng.choice", side_effect=[0, 1, 0]):
             for _ in range(3):
-                inputs, labels = eager.get_data()
+                inputs, labels = eager.next_batch()
                 shapes.append(inputs["atype"].shape)
                 compare_training_step(compiled, eager, inputs, labels)
         assert shapes[0] == shapes[2]
@@ -991,9 +991,9 @@ def test_compiled_varying_nframes_with_params(water: dict) -> None:
     water["training"]["training_data"].update(systems=systems, batch_size=[2, 3])
     water["training"]["validation_data"]["systems"] = systems[:1]
     with paired_trainers(water) as (eager, compiled):
-        with patch("deepmd.data.array.system.dp_random.choice", side_effect=[0, 1, 0]):
+        with patch("deepmd.sampling_rng.choice", side_effect=[0, 1, 0]):
             for nframes, natoms in [(2, 8), (3, 4), (2, 8)]:
-                inputs, labels = eager.get_data()
+                inputs, labels = eager.next_batch()
                 assert inputs["atype"].shape == (nframes, natoms)
                 assert inputs["fparam"].shape == (nframes, 2)
                 assert inputs["aparam"].shape == (nframes, 3 * natoms)

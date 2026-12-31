@@ -17,14 +17,14 @@ from deepmd.dpmodel.descriptor.dpa4_nn import (
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
 )
 from deepmd.execution.kernels.dpa4.topology import (
     cached_edge_csr,
+)
+from deepmd.execution.layers.module import (
+    Module,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,

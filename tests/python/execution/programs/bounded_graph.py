@@ -25,12 +25,12 @@ from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-    forward_graph,
-)
 from deepmd.execution.heads import (
     InvarFitting,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,

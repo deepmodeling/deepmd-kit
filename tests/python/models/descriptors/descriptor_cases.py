@@ -17,11 +17,11 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
 )
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.programs.archive import (
     symbolic_shapes,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.runtime import (
     env,

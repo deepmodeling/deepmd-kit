@@ -31,19 +31,19 @@ from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
     model_constants,
 )
-from deepmd.execution.geometry.communication import (
-    supports_exchange,
-)
-from deepmd.execution.kernels.dispatch import (
-    backend_device,
+from deepmd.execution.contract import (
+    CanonicalRoute,
+    graph_edge_dtype,
+    model_supports_embedding,
 )
 from deepmd.execution.programs.archive import (
     COMPACT_INDEX_LAYOUT,
 )
-from deepmd.execution.programs.contract import (
-    CanonicalRoute,
-    graph_edge_dtype,
-    model_supports_embedding,
+from deepmd.execution.runtime.communication import (
+    supports_exchange,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
 )
 
 log = logging.getLogger(__name__)

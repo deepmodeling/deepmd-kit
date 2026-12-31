@@ -28,7 +28,7 @@ from deepmd.execution.neighbor.canonical_graph import (
 if TYPE_CHECKING:
     import numpy as np
 
-    from deepmd.execution.geometry.communication import (
+    from deepmd.execution.runtime.communication import (
         Domain,
     )
     from deepmd.infer.graph.replay import (

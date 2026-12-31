@@ -286,7 +286,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     directory = model_dir(create=True)
@@ -299,7 +299,7 @@ def main() -> None:
             archive = directory / f"{stem}.pt2"
             model = _build_model(family, spin, n_blocks, conditioned)
             print(f"Exporting to {archive}")  # noqa: T201
-            deserialize_to_file(
+            export_model_record(
                 str(archive),
                 {"model": model.serialize()},
                 lower_kind="dpa_canonical",

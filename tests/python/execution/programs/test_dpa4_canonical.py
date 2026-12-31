@@ -14,11 +14,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
-)
-from deepmd.execution.graph import (
-    GraphInputs,
+from deepmd.execution.contract import (
+    CanonicalInputs,
 )
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
@@ -30,11 +27,14 @@ from deepmd.execution.neighbor.vesin.search import (
 from deepmd.execution.programs.archive import (
     read_archive,
 )
-from deepmd.execution.programs.contract import (
-    CanonicalInputs,
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.communication import (
+    BorderPlan,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -232,7 +232,7 @@ def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         expand_model_preset,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -271,7 +271,7 @@ def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     monkeypatch.setenv("DP_TRITON_INFER", "2")
     path = tmp_path / "sphere.pt2"
-    deserialize_to_file(
+    export_model_record(
         str(path), {"model": model.serialize()}, lower_kind="auto", with_comm=False
     )
     metadata = read_archive(str(path)).metadata
@@ -323,7 +323,7 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
 def spin_archive(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Freeze the compact native-spin model once for both deployment clients."""
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
 
     archive = tmp_path_factory.mktemp("spin") / "model.pt2"
@@ -331,7 +331,7 @@ def spin_archive(tmp_path_factory: pytest.TempPathFactory) -> Path:
         policy.delenv("DP_CUDA_INFER", raising=False)
         policy.setenv("DP_AMP_INFER", "0")
         model = _model("spin")
-        deserialize_to_file(
+        export_model_record(
             str(archive),
             {"model": model.serialize()},
             lower_kind="auto",

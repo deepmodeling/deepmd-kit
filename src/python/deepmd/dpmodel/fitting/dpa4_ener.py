@@ -13,6 +13,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -20,11 +23,13 @@ from deepmd.dpmodel.array_api import (
     xp_matmul,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     parameter_list,
     set_buffer,
     set_parameter,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
@@ -44,9 +49,6 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .general_fitting import (

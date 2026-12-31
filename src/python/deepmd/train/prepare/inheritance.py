@@ -47,11 +47,11 @@ from deepmd.config.model import (
     resolve_task_options,
 )
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     map_atom_exclude_types,
     map_pair_exclude_types,
     resolve_atom_ener,
-    type_indices,
+    source_rows_for_target_types,
+    transfer_rows_and_has_new_types,
 )
 from deepmd.dpmodel.nn.experts import (
     element_names,
@@ -472,7 +472,7 @@ class FinetuneRuleItem:
 
     def __post_init__(self) -> None:
         if self.source_types != self.type_map:
-            self.indices, self.has_new_type = get_index_between_two_maps(
+            self.indices, self.has_new_type = transfer_rows_and_has_new_types(
                 self.source_types, self.type_map
             )
 
@@ -504,7 +504,7 @@ class FinetuneRuleItem:
             return None
         if old == self.source_types and new == self.type_map:
             return self.indices
-        return type_indices(old, new)
+        return source_rows_for_target_types(old, new)
 
 
 def _inherit_element_slots(

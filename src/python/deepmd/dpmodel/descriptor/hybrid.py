@@ -16,8 +16,8 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -51,8 +51,8 @@ from deepmd.dpmodel.neighbor.nlist import (
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
+from deepmd.files.paths import (
+    DPPath,
 )
 
 if TYPE_CHECKING:

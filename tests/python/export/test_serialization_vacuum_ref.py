@@ -16,8 +16,6 @@ from deepmd.execution.bindings.models import (
     BaseModel,
 )
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-    kernel_setting,
     set_dpa4_export_device,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
@@ -28,6 +26,10 @@ from deepmd.execution.kernels.launch import (
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
+    kernel_setting,
 )
 from deepmd.export.snapshot import (
     _cpu_reference_descriptors,

@@ -32,15 +32,15 @@ from deepmd.evaluation.dataset import (
 from deepmd.evaluation.energy import (
     EnergyTester,
 )
-from deepmd.evaluation.metrics import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-)
-from deepmd.evaluation.reduction import (
-    merge_weighted_errors,
-    weighted_average,
-)
 from deepmd.infer import (
     DeepEval,
+)
+from deepmd.metrics.errors import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+)
+from deepmd.metrics.reduction import (
+    merge_weighted_errors,
+    weighted_average,
 )
 
 from ...cases.data.lmdb import (

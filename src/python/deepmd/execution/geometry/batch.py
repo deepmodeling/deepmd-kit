@@ -22,7 +22,7 @@ from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -224,7 +224,7 @@ def build_bounded_batch(
     rcut: float,
     limit: int,
     *,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     edge_dtype: torch.dtype | None,
     grid: torch.Tensor,
     query_type: int,

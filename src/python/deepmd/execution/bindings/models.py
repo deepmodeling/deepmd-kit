@@ -34,14 +34,14 @@ from deepmd.execution.bindings.spin import (
 from deepmd.execution.descriptors import (
     BaseDescriptor,
 )
-from deepmd.execution.graph import (
-    internal_graph_output,
-)
 from deepmd.execution.heads import (
     BaseFitting,
 )
 from deepmd.execution.programs.canonical import (
     CanonicalEnergy,
+)
+from deepmd.execution.programs.graph import (
+    internal_graph_output,
 )
 
 

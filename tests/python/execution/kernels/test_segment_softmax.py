@@ -8,9 +8,6 @@ from __future__ import (
 import pytest
 import torch
 
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
     TRITON_AVAILABLE,
 )
@@ -23,6 +20,9 @@ from deepmd.execution.kernels.dpa4.topology import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from .conditioning import (

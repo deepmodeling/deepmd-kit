@@ -164,7 +164,7 @@ def test_frozen_charge_survives_selection_and_initialization(tmp_path: Path) -> 
     torch.save({"model": state.state_dict()}, path)
     source = TrainingSource.from_path(path, mode="finetune")
     selected, _, name = source.select_finetune_head("ion")
-    restored, _ = selected.finetune_head(name)
+    restored, _ = selected.restore_finetune_model(name)
     initialized = get_model(frozen).cpu()
     TrainingSource.from_path(path, mode="init").restore_weights(
         ModelState({"charged": initialized, "neutral": get_model(frozen)})

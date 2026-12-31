@@ -18,8 +18,8 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
+from deepmd.components import (
+    check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -34,7 +34,7 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
     common_default,
 )
 from deepmd.dpmodel.elements.type_map import (
-    type_indices,
+    source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
@@ -63,15 +63,15 @@ from deepmd.dpmodel.neighbor.short_range import (
 from deepmd.dpmodel.precision import (
     coordinate_dtype,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.stats.env_mat import (
     pair_exclusion_stat_path,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
     map_stat_sampler,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 from ..output_def import (
@@ -337,7 +337,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     def _child_type_indices(self, child_types: list[str]) -> list[int]:
         """Return child rows in the composition's element order."""
         if len(set(child_types)) == len(child_types):
-            return type_indices(child_types, self.type_map)
+            return source_rows_for_target_types(child_types, self.type_map)
         # Repeated names in a component refer to its last matching row.
         last = {name: index for index, name in enumerate(child_types)}
         return [last.get(name, -1) for name in self.type_map]

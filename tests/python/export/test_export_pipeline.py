@@ -22,7 +22,7 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
 )
 
 from .export_helpers import (
@@ -111,7 +111,7 @@ class TestExportPipeline:
         model = get_model(config).to(DEVICE).eval()
         path = str(tmp_path / "model.pte")
         # A selection request retains the descriptor's finite slot semantics.
-        deserialize_to_file(
+        export_model_record(
             path,
             {"model": model.serialize()},
             lower_kind="nlist",

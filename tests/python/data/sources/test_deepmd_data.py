@@ -14,7 +14,9 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.reader import (
     DeepmdData,
 )
@@ -118,7 +120,7 @@ def test_shuffled_test_labels_follow_source_frames(
         tmp_path / "system.h5" if hdf5 else tmp_path, np.array([1, 0]), sets
     )
 
-    monkeypatch.setattr(dp_random, "shuffle", np.random.RandomState(1).shuffle)
+    monkeypatch.setattr(sampling_rng, "shuffle", np.random.RandomState(1).shuffle)
     data = DeepmdData(str(path), shuffle_test=True)
     data.add_data_requirements(
         [

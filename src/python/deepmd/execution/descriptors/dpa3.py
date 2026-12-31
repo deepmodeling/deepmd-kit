@@ -7,21 +7,21 @@ from deepmd.dpmodel.descriptor import (
     repflows,
 )
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3DP
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     EnvironmentDescriptor,
 )
-from deepmd.execution.geometry.communication import (
-    exchange_graph_rows,
+from deepmd.execution.layers.module import (
+    Module,
 )
 from deepmd.execution.layers.network import (
     TypeEmbedNet,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
+)
+from deepmd.execution.runtime.communication import (
+    exchange_graph_rows,
 )
 
 
@@ -50,7 +50,7 @@ class DescrptBlockRepflows(DescriptorModule, repflows.DescrptBlockRepflows):
     """Exchange RepFlow node features between owners and their halo sites."""
 
     _layer_cls = RepFlowLayer
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _exchange_ghosts_graph = staticmethod(exchange_graph_rows)
 
 

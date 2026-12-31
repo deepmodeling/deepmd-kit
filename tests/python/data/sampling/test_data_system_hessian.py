@@ -19,7 +19,9 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
@@ -72,7 +74,7 @@ class TestMixedBatchHessian(unittest.TestCase):
         for order in ((0, 1), (1, 0), (0, 0), (1, 1)):
             with (
                 self.subTest(order=order),
-                patch.object(dp_random, "choice", side_effect=order),
+                patch.object(sampling_rng, "choice", side_effect=order),
             ):
                 batch = self.ds.get_batch()
                 sizes = np.asarray(NATOMS)[list(order)]

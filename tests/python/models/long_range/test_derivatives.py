@@ -8,7 +8,7 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.interactions.kernel import (
+from deepmd.execution.layers.radial import (
     LESKernel,
     SOGKernel,
 )

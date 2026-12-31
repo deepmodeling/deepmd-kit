@@ -18,10 +18,6 @@ from deepmd.config.arguments.model import (
     model_args,
 )
 from deepmd.config.factory import get_model as get_model_dp
-from deepmd.data.stat_file import (
-    StatFileSpec,
-    open_stat_file,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -30,6 +26,10 @@ from deepmd.dpmodel.neighbor.nlist import (
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
+    open_stat_file,
 )
 
 from ...cases.data.graphs import (

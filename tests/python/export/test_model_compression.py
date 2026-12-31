@@ -15,7 +15,7 @@ from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.serialization import (
     deserialize_model,
@@ -47,7 +47,7 @@ from deepmd.export.compress import (
     compress_model,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.infer import (
@@ -83,7 +83,7 @@ def _se_a_model() -> EnergyModel:
 def frozen_se_a(tmp_path_factory: pytest.TempPathFactory) -> str:
     """Freeze one model carrying its measured distance among the variables."""
     path = str(tmp_path_factory.mktemp("se_a") / "frozen.pte")
-    deserialize_to_file(
+    export_model_record(
         path, {"model": _se_a_model().serialize(), "@variables": {"min_nbor_dist": 0.5}}
     )
     assert serialize_from_file(path)["min_nbor_dist"] == 0.5
@@ -209,7 +209,7 @@ def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
             rcut: float,
             sel: list[int],
             *,
-            pair_excl: PairExcludeMask | None = None,
+            pair_excl: PairExclusions | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             rows = atype.new_tensor([[[-1, 2, 1, -1], [-1, 2, 0, -1], [-1, 0, 1, -1]]])
             return coord, atype, rows, atype.new_tensor([[0, 1, 2]])

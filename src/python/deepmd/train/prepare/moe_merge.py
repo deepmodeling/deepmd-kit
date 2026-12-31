@@ -7,11 +7,11 @@ individual weight increments. Other elements use only the shared weights.
 
 import logging
 
-from deepmd.dpmodel.serialization import (
-    staged_model_path,
-)
 from deepmd.execution.runtime import (
     torch,
+)
+from deepmd.files import (
+    staged_file_path,
 )
 from deepmd.train.progress.storage import (
     check_checkpoint_output,
@@ -116,7 +116,7 @@ def moe_merge(
     record["model_def_script"] = params
     result = deserialize_export_model(record)
     state = ModelState(result, model_params=params).state_dict()
-    with staged_model_path(output) as staged:
+    with staged_file_path(output) as staged:
         torch.save({"model": state}, staged)
     log.info(
         "Saved merged model to %s. Elements retaining individual weight increments: %s.",

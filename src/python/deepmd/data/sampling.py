@@ -10,7 +10,9 @@ from collections.abc import (
 
 import numpy as np
 
-from deepmd.data import random as dp_random
+from deepmd import (
+    sampling_rng,
+)
 
 log = logging.getLogger(__name__)
 
@@ -190,7 +192,7 @@ def data_child_seeds(seed: int | None, count: int) -> list[int]:
     if not count:
         return []
     if seed is None:
-        seed = int(dp_random.choice(2**32))
+        seed = int(sampling_rng.choice(2**32))
     return [
         int(child.generate_state(1, dtype=np.uint64)[0])
         for child in np.random.SeedSequence(seed).spawn(count)

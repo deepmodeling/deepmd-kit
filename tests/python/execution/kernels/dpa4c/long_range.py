@@ -9,14 +9,14 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
 from deepmd.execution.kernels.dpa4c.canonical import (
     long_range_op_available,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from ....support.long_range import (

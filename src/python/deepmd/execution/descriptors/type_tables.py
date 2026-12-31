@@ -11,7 +11,7 @@ import torch
 from deepmd.dpmodel.descriptor import (
     type_tables,
 )
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 

@@ -13,14 +13,14 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.execution.geometry.communication import (
-    BorderPlan,
-)
-from deepmd.execution.graph import (
-    GraphInputs,
-)
 from deepmd.execution.neighbor.csr import (
     validate_graph_csr_for_export,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+)
+from deepmd.execution.runtime.communication import (
+    BorderPlan,
 )
 
 if TYPE_CHECKING:

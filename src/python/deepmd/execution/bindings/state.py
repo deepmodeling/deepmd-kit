@@ -24,65 +24,14 @@ from deepmd.config.multi_task import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
 )
-from deepmd.dpmodel.nn.network import (
-    WeightedLayer,
-)
 from deepmd.dpmodel.sharing import (
     get_atomic_model_attr,
-)
-from deepmd.execution.bindings.module import (
-    Module,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     require_checkpoint_contact_records,
 )
 
 log = logging.getLogger(__name__)
-
-
-def _weights(module: torch.nn.Module) -> dict[str, torch.Tensor]:
-    """Include frozen linear and normalization weights stored as buffers."""
-    weights = dict(module.named_parameters(remove_duplicate=False))
-    for path, layer in module.named_modules(remove_duplicate=False):
-        if isinstance(layer, WeightedLayer) and not layer.trainable:
-            weights.update(layer.named_buffers(prefix=path, recurse=False))
-    return weights
-
-
-def share_parameters(target: torch.nn.Module, source: torch.nn.Module) -> None:
-    """Bind the registered weights of matching modules, preserving local state.
-
-    Each parameter slot keeps its position in the target. Replacing a module
-    instead would also replace its buffers, training mode and execution caches.
-    """
-    weights = _weights(source)
-    local = _weights(target)
-    if weights.keys() != local.keys():
-        raise ValueError(
-            "Shared modules require matching parameter names. "
-            f"Unmatched slots: {sorted(weights.keys() ^ local.keys())}."
-        )
-    for name, value in weights.items():
-        current = local[name]
-        if (
-            type(current) is not type(value)
-            or current.shape != value.shape
-            or current.dtype != value.dtype
-            or current.requires_grad != value.requires_grad
-        ):
-            raise ValueError(
-                f"Shared parameter {name!r} requires matching shape, "
-                f"precision and trainability. Expected {tuple(value.shape)}, "
-                f"{value.dtype}, requires_grad={value.requires_grad}, got "
-                f"{tuple(current.shape)}, {current.dtype}, "
-                f"requires_grad={current.requires_grad}."
-            )
-    for module in target.modules():
-        if isinstance(module, Module):
-            module._clear_inference_weights()
-    for name, value in weights.items():
-        path, _, slot = name.rpartition(".")
-        setattr(target.get_submodule(path), slot, value)
 
 
 def _shared_component(model: torch.nn.Module, name: str) -> tuple[str, Any]:

@@ -16,12 +16,14 @@ from deepmd.dpmodel.neighbor.graph import (
     K_GRID,
 )
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
     fused_energy_force_enabled,
     operator_available,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 
 from . import (
@@ -38,15 +40,15 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.execution.geometry.communication import (
-        BorderPlan,
+    from deepmd.execution.contract import (
+        CanonicalRoute,
+        ModelParts,
     )
     from deepmd.execution.neighbor.canonical_graph import (
         CanonicalGraph,
     )
-    from deepmd.execution.programs.contract import (
-        CanonicalRoute,
-        ModelParts,
+    from deepmd.execution.runtime.communication import (
+        BorderPlan,
     )
 
 NAME = "dpa4c"
@@ -89,14 +91,14 @@ def _canonical_layout(
         The source ordering and fitting networks consumed by the operator,
         or the first condition that prevents the model from using it.
     """
-    from deepmd.execution.kernels.fitting.graph import (
-        fitting_rejection,
-    )
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalRoute,
         CanonicalStatus,
         ReadoutMode,
         resolve_readout,
+    )
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_rejection,
     )
 
     if not is_nvidia(device):
@@ -244,7 +246,7 @@ def check_canonical(
         ``REJECTED`` with a diagnostic when compressed deployment cannot
         safely fall back, or ``FALLBACK`` otherwise.
     """
-    from deepmd.execution.programs.contract import (
+    from deepmd.execution.contract import (
         CanonicalRoute,
         CanonicalStatus,
     )
@@ -343,11 +345,11 @@ def evaluate(
     torch.Tensor,
 ]:
     """Evaluate compressed DPA4C through the canonical engine interface."""
+    from deepmd.execution.contract import (
+        ReadoutMode,
+    )
     from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
         fitting_routes,
-    )
-    from deepmd.execution.programs.contract import (
-        ReadoutMode,
     )
 
     assert route.parts is not None

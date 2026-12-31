@@ -56,7 +56,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
 
     Topology = PairGraph | KGrid | MeshGrid
@@ -109,7 +109,7 @@ def build_topologies(
     node_mask: Array | None = None,
     *,
     atype: Array,
-    pair_excl: PairExcludeMask | None = None,
+    pair_excl: PairExclusions | None = None,
     topology_params: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Topology]:
     """Build the topologies an atomic model declares, beside its neighbor graph.

@@ -40,7 +40,7 @@ from deepmd.execution.neighbor.vesin.graph import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
+        PairExclusions,
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
@@ -194,7 +194,7 @@ def build_rectangular_neighbor_graph(
     atype: torch.Tensor,
     box: torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     with_csr: bool = False,
 ) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
@@ -237,7 +237,7 @@ def build_ragged_neighbor_graph(
     n_node: torch.Tensor,
     box: torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     with_csr: bool = False,
 ) -> NeighborGraph:
@@ -262,7 +262,7 @@ def build_ragged_neighbor_graph(
         Simulation cell with shape ``(nf, 3, 3)``, or ``None`` for non-periodic.
     rcut : float
         Cutoff radius.
-    pair_excl : PairExcludeMask or None
+    pair_excl : PairExclusions or None
         Model-level pair exclusion, folded into the edge mask at build time.
     with_csr : bool, default: False
         Whether to attach destination/source CSR views.
@@ -291,7 +291,7 @@ def build_neighbor_graph_for_method(
     atype: np.ndarray | torch.Tensor,
     box: np.ndarray | torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     with_csr: bool = False,
     canonicalize: bool = False,
@@ -344,7 +344,7 @@ def inference_search_device(method: str, device: torch.device) -> torch.device |
     return torch.device("cpu") if method == "cell" else device
 
 
-def guarantees_reciprocal_edges(method: str, pair_excl: PairExcludeMask | None) -> bool:
+def guarantees_reciprocal_edges(method: str, pair_excl: PairExclusions | None) -> bool:
     """Check whether every retained pair has both image directions.
 
     Dense ghost subtraction can round one member of a pair across the cutoff
@@ -359,7 +359,7 @@ def build_inference_graph(
     atype: np.ndarray | torch.Tensor,
     box: np.ndarray | torch.Tensor | None,
     rcut: float,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     *,
     automatic: bool,
     canonical: bool,
@@ -447,7 +447,7 @@ def canonical_graph_for_inference(
     method: str,
     node_count: int,
     *,
-    pair_excl: PairExcludeMask | None,
+    pair_excl: PairExclusions | None,
     requires_reciprocal: bool,
 ) -> CanonicalGraph:
     """Pack a single-domain search result after transfer to the model device."""

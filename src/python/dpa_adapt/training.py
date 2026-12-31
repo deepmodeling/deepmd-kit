@@ -34,8 +34,8 @@ from deepmd.data.paths import (
     system_files,
 )
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     map_pair_exclude_types,
+    source_rows_for_target_types,
 )
 from deepmd.files import (
     check_output_paths,
@@ -158,7 +158,7 @@ def adaptation_inputs(
     source_types = params["type_map"]
     indices = None
     if source_types != type_map:
-        indices, _ = get_index_between_two_maps(source_types, type_map)
+        indices = source_rows_for_target_types(source_types, type_map)
     descriptor = project_network(
         "descriptor",
         copy.deepcopy(params["descriptor"]),

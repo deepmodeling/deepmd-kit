@@ -13,15 +13,15 @@ from deepmd.execution.descriptors.se import (
 from deepmd.execution.layers.network import (
     TypeEmbedNet,
 )
-from deepmd.execution.neighbor.exclude_mask import (
-    PairExcludeMask,
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
 )
 
 
 class DescrptBlockSeTTebd(DescriptorModule, se_t_tebd.DescrptBlockSeTTebd):
     """Three-body embedding block shared by SE-T-TEBD and DPA2."""
 
-    _pair_exclude_mask_cls = PairExcludeMask
+    _pair_exclusions_cls = PairExclusions
     _table_context = staticmethod(torch.no_grad)
 
 

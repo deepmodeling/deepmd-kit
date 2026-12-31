@@ -13,9 +13,6 @@ from typing import (
 from deepmd.components import (
     FITTING_TYPE_ALIASES,
 )
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -31,6 +28,9 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
+)
+from deepmd.files.paths import (
+    DPPath,
 )
 
 

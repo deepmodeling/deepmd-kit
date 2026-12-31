@@ -18,6 +18,11 @@ from deepmd.dpmodel.serialization import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.contract import (
+    CanonicalInputs,
+    CanonicalRoute,
+    CanonicalStatus,
+)
 from deepmd.execution.kernels.dpa4c import (
     canonical,
 )
@@ -32,11 +37,6 @@ from deepmd.execution.neighbor.canonical_graph import (
 )
 from deepmd.execution.neighbor.vesin.search import (
     is_vesin_torch_available,
-)
-from deepmd.execution.programs.contract import (
-    CanonicalInputs,
-    CanonicalRoute,
-    CanonicalStatus,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,

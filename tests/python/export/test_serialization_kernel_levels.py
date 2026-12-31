@@ -15,7 +15,7 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
-from deepmd.execution.kernels.dispatch import (
+from deepmd.execution.runtime.target import (
     kernel_setting,
 )
 from deepmd.export import (

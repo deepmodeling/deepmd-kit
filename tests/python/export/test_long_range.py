@@ -22,17 +22,17 @@ from deepmd.execution.bindings.records import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.contract import (
+    CanonicalStatus,
+    ReadoutMode,
+    resolve_canonical_lower,
+)
 from deepmd.execution.kernels import long_range as long_range_kernels
 from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.execution.programs.archive import (
     decode_model_record,
     pme_mesh_spacing,
     read_archive,
-)
-from deepmd.execution.programs.contract import (
-    CanonicalStatus,
-    ReadoutMode,
-    resolve_canonical_lower,
 )
 from deepmd.execution.programs.layout import (
     graph_fields,
@@ -47,7 +47,7 @@ from deepmd.export.compress import (
     compress_model,
 )
 from deepmd.export.serialization import (
-    deserialize_to_file,
+    export_model_record,
     serialize_from_file,
 )
 from deepmd.export.snapshot import (
@@ -91,7 +91,7 @@ from ..support.torch_module import (
 def _freeze(
     path: pathlib.Path, config: dict, model: torch.nn.Module, lower_kind: str
 ) -> DeepPot:
-    deserialize_to_file(
+    export_model_record(
         str(path),
         {"model": model.serialize(), "model_def_script": config},
         do_atomic_virial=True,
@@ -250,9 +250,9 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     assert recorded["model"]["long_range"]["k_grid_mode"] == grid_mode
     if grid_mode == "fixed":
         assert recorded["model"]["long_range"]["k_grid_bounds"] == [14, 14, 14]
-    ft_model, _ = TrainingSource.from_path(str(frozen), mode="finetune").finetune_head(
-        "Default"
-    )
+    ft_model, _ = TrainingSource.from_path(
+        str(frozen), mode="finetune"
+    ).restore_finetune_model("Default")
     assert ft_model.atomic_model.long_range.k_grid_mode == grid_mode
     if grid_mode == "fixed":
         np.testing.assert_array_equal(
@@ -361,7 +361,7 @@ def test_frozen_type_follows_deployed_mesh_and_preserves_source(
 
     # Fine-tuning and restore_network=True recover the source training definition.
     ft_source = TrainingSource.from_path(str(frozen), mode="finetune")
-    ft_model, ft_params = ft_source.finetune_head("Default")
+    ft_model, ft_params = ft_source.restore_finetune_model("Default")
     assert ft_params["long_range"]["k_grid_mode"] == grid_mode
     assert ft_model.atomic_model.long_range.k_grid_mode == grid_mode
     if grid_mode == "fixed":
@@ -471,7 +471,7 @@ def test_mixed_tables_restore_frame_charge(tmp_path: pathlib.Path) -> None:
     path = str(tmp_path / "mixed.pte")
     compress_model(copy.deepcopy(reference), path, model_def_script=config)
     source = TrainingSource.from_path(path, mode="finetune")
-    restored, _ = source.finetune_head("Default")
+    restored, _ = source.restore_finetune_model("Default")
     restored.to(env.DEVICE).eval()
     coord = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=np.float64)
     types = np.array([[0, 1, 1]])
@@ -624,7 +624,7 @@ def test_compressed_model_requires_fused_long_range(tmp_path: pathlib.Path) -> N
     assert resolve_canonical_lower(model).status is not CanonicalStatus.REJECTED
     model.atomic_model.enable_compression(0.5)
     with pytest.raises(ValueError, match=reason):
-        deserialize_to_file(
+        export_model_record(
             str(tmp_path / "three_channels.pt2"),
             {"model": model.serialize(), "model_def_script": config},
             lower_kind="auto",

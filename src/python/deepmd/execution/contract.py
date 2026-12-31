@@ -36,20 +36,20 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
-from deepmd.execution.geometry.communication import (
-    supports_exchange,
-)
-from deepmd.execution.kernels.dispatch import (
-    backend_device,
-    kernel_target,
-)
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_index_bytes,
     canonical_index_dtype,
 )
+from deepmd.execution.runtime.communication import (
+    supports_exchange,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.target import (
+    backend_device,
+    kernel_target,
 )
 
 if TYPE_CHECKING:
@@ -203,7 +203,7 @@ def model_supports_ragged_batches(model: Any) -> bool:
     return getattr(model, "ragged_batches", False) and model.can_use_full_neighbors()
 
 
-def model_exports_graph_lower(model: Any) -> bool:
+def can_export_selected_graph(model: Any) -> bool:
     """Whether the selected head and its atomic implementation can be traced."""
     atomic = model.atomic_model
     if (
@@ -405,7 +405,7 @@ def resolve_canonical_lower(
 
     if (
         can_evaluate
-        and (live or model_exports_graph_lower(model))
+        and (live or can_export_selected_graph(model))
         and is_nvidia(target)
         and bool(atomic.supports_canonical_graph())
         and model.get_dim_fparam() == 0

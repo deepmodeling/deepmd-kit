@@ -13,11 +13,11 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4_nn import (
     norm,
 )
-from deepmd.execution.bindings.module import (
-    Module,
-)
 from deepmd.execution.kernels.dispatch import (
     triton_train_level,
+)
+from deepmd.execution.layers.module import (
+    Module,
 )
 from deepmd.execution.runtime.precision import (
     supports_block_kernels,

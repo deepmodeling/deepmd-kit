@@ -14,18 +14,23 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
 )
 from deepmd.dpmodel.binding import (
-    layers,
     module_list,
     set_parameter,
 )
 from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
+)
+from deepmd.dpmodel.nn import (
+    layers,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -38,9 +43,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     precision_name,
-)
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
 )
 
 from .norm import (

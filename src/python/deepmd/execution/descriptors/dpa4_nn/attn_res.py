@@ -10,7 +10,7 @@ from typing import (
 )
 
 from deepmd.dpmodel.descriptor.dpa4_nn.attn_res import DepthAttnRes as DepthAttnResDP
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 

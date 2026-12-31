@@ -1066,7 +1066,7 @@ def test_magnetic_force_is_live_after_finetune(
     trainer = get_trainer(*resolve_training(target, source))
     try:
         task = trainer.tasks["Default"]
-        inputs, _ = trainer.get_data()
+        inputs, _ = trainer.next_batch()
         nickel = inputs["atype"] == 0
         before = task.model(**inputs)
         torch.testing.assert_close(before["mask_mag"], nickel.unsqueeze(-1))

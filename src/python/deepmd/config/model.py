@@ -123,14 +123,6 @@ def resolve_task_options(branch: dict) -> None:
             branch[key] = value
 
 
-def model_components(data: dict) -> tuple[str, dict | None]:
-    """Resolve the model family and descriptor for construction and selection."""
-    kind = data.get("type", "standard")
-    if kind in DPA4_TYPES:
-        return "standard", {"type": "dpa4", **data.get("descriptor", {})}
-    return kind, data.get("descriptor")
-
-
 def fitting_type_of(data: dict[str, Any]) -> str:
     """Return the fitting component name declared or implied by a model config."""
     default = "dpa4_ener" if data.get("type") in DPA4_TYPES else "ener"

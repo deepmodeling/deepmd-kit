@@ -6,7 +6,7 @@ from typing import (
 )
 
 from deepmd.dpmodel import fitting as dp
-from deepmd.execution.bindings.module import (
+from deepmd.execution.layers.module import (
     Module,
 )
 from deepmd.execution.layers.unimol import (

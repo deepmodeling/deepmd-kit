@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -37,9 +37,9 @@ def test_edge_mask_and_compaction(backend: str) -> None:
     xp = np if backend == "numpy" else pytest.importorskip("torch")
     graph = attach_edge_csr(_graph(xp), 4)
     types = xp.asarray([0, 1, 0, 0])
-    exclusion = PairExcludeMask(2, [(0, 1)])
+    exclusion = PairExclusions(2, [(0, 1)])
     assert apply_pair_exclusion(graph, types, None) is graph
-    assert apply_pair_exclusion(graph, types, PairExcludeMask(2, [])) is graph
+    assert apply_pair_exclusion(graph, types, PairExclusions(2, [])) is graph
     masked = apply_pair_exclusion(graph, types, exclusion)
     np.testing.assert_array_equal(masked.edge_mask, [0, 1, 1, 0, 0])
     repeated = apply_pair_exclusion(masked, types, exclusion)
@@ -65,9 +65,9 @@ def test_exclusion_keeps_slot_and_image_indices(backend: str) -> None:
     xp = np if backend == "numpy" else pytest.importorskip("torch")
     rows = xp.asarray([[[1, 2, 3, -1], [0, 3, -1, -1]]] * 2)
     types = xp.asarray([[0, 1, 0, 1], [0, 1, 0, 0]])
-    exclude = PairExcludeMask(2, [(0, 1)])
+    exclude = PairExclusions(2, [(0, 1)])
     assert apply_pair_exclusion_nlist(rows, types, None) is rows
-    assert apply_pair_exclusion_nlist(rows, types, PairExcludeMask(2, [])) is rows
+    assert apply_pair_exclusion_nlist(rows, types, PairExclusions(2, [])) is rows
     padded = exclude.call(xp.asarray([[[1], [0], [-1]]]), xp.asarray([[0, 1, -4]]))
     np.testing.assert_array_equal(padded, [[[0], [0], [1]]])
     kept = apply_pair_exclusion_nlist(rows, types, exclude)
@@ -82,5 +82,5 @@ def test_exclusion_keeps_slot_and_image_indices(backend: str) -> None:
         apply_pair_exclusion_nlist(kept, types, exclude), kept
     )
     np.testing.assert_array_equal(
-        apply_pair_exclusion_nlist(rows, types, PairExcludeMask(4, [(2, 3)])), rows
+        apply_pair_exclusion_nlist(rows, types, PairExclusions(4, [(2, 3)])), rows
     )

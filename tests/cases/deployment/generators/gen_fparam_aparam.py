@@ -40,7 +40,7 @@ def main() -> None:
         load_dp_model,
     )
     from deepmd.export.serialization import (
-        deserialize_to_file,
+        export_model_record,
     )
     from deepmd.infer import (
         DeepPot,
@@ -52,8 +52,8 @@ def main() -> None:
     coord, box, atype, fparam, aparam = oxygen_inputs()
     source = load_dp_model(str(DEPLOYMENT_INPUTS / "fparam_aparam.yaml"))
     conditioned = _with_default(source, fparam)
-    deserialize_to_file(str(archive), source, do_atomic_virial=True)
-    deserialize_to_file(str(default_archive), conditioned, do_atomic_virial=True)
+    export_model_record(str(archive), source, do_atomic_virial=True)
+    export_model_record(str(default_archive), conditioned, do_atomic_virial=True)
 
     with DeepPot(str(archive)) as dp:
         explicit = dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, atomic=True)

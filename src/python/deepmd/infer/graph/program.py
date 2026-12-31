@@ -23,18 +23,14 @@ from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
     OutputVariableDef,
 )
-from deepmd.execution.bindings.module import (
-    TensorVersions,
-    tensor_versions,
-)
-from deepmd.execution.kernels.dispatch import (
-    cuda_device,
-    kernel_target,
-)
-from deepmd.execution.programs.contract import (
+from deepmd.execution.contract import (
     CanonicalInputs,
     CanonicalRoute,
     resolve_canonical_lower,
+)
+from deepmd.execution.layers.module import (
+    TensorVersions,
+    tensor_versions,
 )
 from deepmd.execution.runtime import (
     torch,
@@ -45,6 +41,10 @@ from deepmd.execution.runtime.precision import (
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
     graph_session_type,
+)
+from deepmd.execution.runtime.target import (
+    cuda_device,
+    kernel_target,
 )
 
 if TYPE_CHECKING:
@@ -59,17 +59,17 @@ if TYPE_CHECKING:
         AOTICompiledModel,
     )
 
+    from deepmd.batch_size import (
+        AutoBatchSize,
+    )
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
-    from deepmd.evaluation.budget import (
-        AutoBatchSize,
-    )
-    from deepmd.execution.geometry.communication import (
-        Domain,
-    )
-    from deepmd.execution.graph import (
+    from deepmd.execution.programs.graph import (
         GraphInputs,
+    )
+    from deepmd.execution.runtime.communication import (
+        Domain,
     )
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
