@@ -4,6 +4,9 @@
 from copy import (
     deepcopy,
 )
+from dataclasses import (
+    replace,
+)
 
 import numpy as np
 import pytest
@@ -135,8 +138,9 @@ def test_candidates_cover_both_displaced_sites() -> None:
         cell=torch.diag(positions.new_tensor([9.6, 8.3, 8.7])),
         conditions={"spin": moments},
     )
+    model = _virtual_model()
     evaluate = execution.bind(
-        _virtual_model(),
+        model,
         execution.Request(("energy", "force", "force_mag", "virial")),
         positions.device,
     )
@@ -144,5 +148,11 @@ def test_candidates_cover_both_displaced_sites() -> None:
     short = with_candidates(evaluate, *build_candidates(frames, 4.0))(frames)
     assert (short["force_mag"] - direct["force_mag"]).abs().max() > 1e-7
     expanded = with_candidates(evaluate, *build_candidates(frames, 4.5))(frames)
+    # A change in the moments alone brings the image into the physical cutoff.
+    with infer.open_session(model, device="cpu", neighbor_skin=0.2) as session:
+        predict = session.prepare(outputs=tuple(direct))
+        predict(replace(frames, conditions={"spin": 0.2 * moments}))
+        reused = predict(frames)
     for name in direct:
         torch.testing.assert_close(expanded[name], direct[name], rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(reused[name], direct[name], rtol=1e-12, atol=1e-12)

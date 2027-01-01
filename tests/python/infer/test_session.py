@@ -62,6 +62,8 @@ class FrameProperty(torch.nn.Module):
             result = DirectValues()
             if direct_outputs:
                 result.outputs["descriptor"] = positions[:, 0, :1] * self.scale
+                if frames.pbc:
+                    result.output_validity["descriptor"] = positions[:, 0, 0] != 3
             if features:
                 result.features["descriptor"] = positions
                 result.feature_validity["descriptor"] = frames.atom_types >= 0
@@ -120,6 +122,9 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
         assert all(start >= 2 and count < 3 for start, count in model.calls[2:])
         np.testing.assert_array_equal(result.outputs["descriptor"][:, 0], np.arange(5))
         np.testing.assert_array_equal(result.features["descriptor"], positions)
+        np.testing.assert_array_equal(
+            result.outputs.valid("descriptor"), [True, True, True, False, True]
+        )
         with pytest.raises(torch.OutOfMemoryError):
             session.predict(frames, outputs=names, batch_size=3)
         model.capacity = 0
@@ -179,3 +184,99 @@ def test_loaded_source_does_not_reopen_the_checkpoint(tmp_path: Path) -> None:
     np.testing.assert_allclose(
         result["energy"], [-0.327412338804217], atol=1e-11, rtol=1e-11
     )
+
+
+def test_neighbor_reuse_tracks_motion_and_cell_changes() -> None:
+    """Retain images across a cutoff crossing and rebuild after a cell contraction."""
+    from ...cases.paths import (
+        REFERENCE,
+    )
+
+    path = REFERENCE / "pt_expt" / "hybrid.pt"
+    cell = 16.0 * np.eye(3)
+    positions = np.zeros((2, 3))
+    frames = AtomicFrames(positions, [0, 1], ("C", "N"), pbc=True, cell=cell)
+    with (
+        infer.open_session(path, device="cpu") as fresh,
+        infer.open_session(path, device="cpu", neighbor_skin=0.5) as trajectory,
+    ):
+        # A 6.6 Å pair starts outside the candidate radius. At fixed separation
+        # a 9 Å cell introduces another image inside the physical cutoff.
+        for distance, side in ((6.6, 16), (6.2, 16), (5.99, 16), (4.5, 16), (4.5, 9)):
+            positions[1, 0] = distance
+            cell[0, 0] = side
+            outputs = ("energy", "force", "virial")
+            expected = fresh.predict(frames, outputs=outputs)
+            actual = trajectory.predict(frames, outputs=outputs)
+            for name in outputs:
+                np.testing.assert_allclose(
+                    actual[name], expected[name], rtol=1e-11, atol=1e-11
+                )
+
+
+def test_prepared_conditions_follow_the_selected_computation() -> None:
+    """The descriptor ignores fitting data, and only real atomic rows need values."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    from ...cases.models.energy import (
+        energy_model_params,
+    )
+
+    model = get_model(energy_model_params()).eval()
+    positions = torch.eye(3, dtype=torch.float64)
+    types = torch.tensor([0, 1, -1])
+    parameters = positions.new_ones((1, 3, 1))
+    frame = positions.new_zeros((1, 1))
+    inputs = AtomicFrames(
+        positions, types, conditions={"fparam": frame, "aparam": parameters}
+    )
+    with infer.open_session(model, device="cpu") as session:
+        evaluate = session.prepare(outputs=("energy",))
+        reference = evaluate(inputs)
+        parameters[:, 2] = torch.nan
+        torch.testing.assert_close(evaluate(inputs)["energy"], reference["energy"])
+        for parameter in (frame, parameters):
+            parameter.flatten()[0] = torch.inf
+            with pytest.raises(ValueError, match="finite"):
+                evaluate(inputs)
+            parameter.flatten()[0] = 0
+        frame.fill_(torch.nan)
+        descriptor = session.prepare(features=("descriptor",))(inputs)
+        assert torch.isfinite(descriptor["descriptor"]).all()
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_borrowed_type_map_is_bound_to_the_session(training: bool) -> None:
+    """A remapped parameter row cannot be used with a previous element index."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    from ...cases.models.dpa1 import (
+        DPA1_CONFIG,
+    )
+
+    model = get_model({**DPA1_CONFIG, "type_map": ["Ni", "O"]}).cpu().train(training)
+    frames = AtomicFrames(np.eye(3), [0, 1, 0], type_map=("Ni", "O"))
+    tensors = AtomicFrames(torch.eye(3, dtype=torch.float64), torch.tensor([0, 1, 0]))
+    names = ("energy", "force")
+    with infer.open_session(model, neighbor_skin=0.4, device="cpu") as session:
+        prepared = session.prepare(outputs=names)
+        initial = session.predict(frames, outputs=names)
+        model.change_type_map(["O", "Ni"])
+        with infer.open_session(model, device="cpu") as fresh:
+            for action in (
+                lambda: prepared(tensors),
+                lambda: session.prepare(features=("descriptor",)),
+                session.type_embeddings,
+                lambda: session.predict(frames, outputs=names),
+            ):
+                with pytest.raises(ValueError, match="type map changed"):
+                    action()
+                current = fresh.predict(frames, outputs=names)
+                for name in names:
+                    np.testing.assert_allclose(
+                        current[name], initial[name], atol=1e-10, rtol=1e-10
+                    )

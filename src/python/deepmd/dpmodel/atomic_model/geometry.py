@@ -456,19 +456,10 @@ def build_batch_graph(
     n_sources
         Number of atom columns preceding any query points.
     """
-    if candidates is not None:
-        if method is not None or neighbor_list is not None or n_sources is not None:
-            raise ValueError("Candidate images require a single atom-only search.")
-        if atomic.requires_complete_frames():
-            raise ValueError("Molecular frames do not accept candidate images.")
-        graph = candidates(
-            atomic,
-            coord,
-            atype,
-            box,
-            bounded_neighbors and not atomic.requires_full_neighbors(),
-        )
-        return _rectangular_nodes(graph, atype)
+    if candidates is not None and (
+        method is not None or neighbor_list is not None or n_sources is not None
+    ):
+        raise ValueError("Candidate images require a single atom-only search.")
     if neighbor_list is not None:
         if method is not None:
             raise ValueError(
@@ -485,7 +476,9 @@ def build_batch_graph(
                 "A full neighbor graph requires every component to support "
                 "a mixed-type neighborhood without selection limits."
             )
-        if method in (None, "dense"):
+        if candidates is not None:
+            graph = candidates(atomic, coord, atype, box, False)
+        elif method in (None, "dense"):
             graph = build_neighbor_graph(
                 coord,
                 atype,
@@ -507,23 +500,29 @@ def build_batch_graph(
         return _rectangular_nodes(graph, atype)
 
     spec = BoundedGeometry.from_atomic(atomic, preserve_holes=preserve_holes)
-    search_method = "auto" if method is None else method
-    graph, types, index = assemble_bounded_graph(
-        spec,
-        coord,
-        atype,
-        box,
-        lambda c, a, b, ns: build_ranked_graph(
+    if candidates is not None and not spec.has_local_edges:
+        raise ValueError(
+            "Complete molecules without local terms do not use candidates."
+        )
+
+    def build_local(
+        positions: Array, types: Array, cell: Array | None, sources: int | None
+    ) -> NeighborGraph:
+        if candidates is not None:
+            return candidates(atomic, positions, types, cell, True)
+        return build_ranked_graph(
             atomic,
-            c,
-            a,
-            b,
+            positions,
+            types,
+            cell,
             neighbor_list=neighbor_list,
             preserve_holes=preserve_holes,
-            n_sources=ns,
-            method=search_method,
-        ),
-        n_sources=n_sources,
+            n_sources=sources,
+            method="auto" if method is None else method,
+        )
+
+    graph, types, index = assemble_bounded_graph(
+        spec, coord, atype, box, build_local, n_sources=n_sources
     )
     assert index is not None
     return graph, types, index

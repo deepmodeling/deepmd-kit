@@ -30,8 +30,10 @@ from deepmd.structures import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
         Mapping,
+        Sequence,
     )
 
     import torch
@@ -50,10 +52,13 @@ def _condition(
     name: str,
     spec: QuantitySpec,
     observed: ObservedValues,
-    model: torch.nn.Module,
+    default_value: Callable[[str], Sequence[float] | None],
 ) -> np.ndarray:
     """Expand shared values on their declared axis before selecting frames."""
     values = observed.values
+    kinds = "biuf" if spec.value_kind == "flag" else "iuf"
+    if values.dtype.kind not in kinds:
+        raise ValueError(f"Expected numeric {name}, got {values.dtype}")
     mask = observed.frame_present
     sizes = {"xyz": 3, "atom": frames.positions.shape[-2]}
     if "point" in spec.axes:
@@ -81,11 +86,7 @@ def _condition(
         if "atom" in spec.axes:
             mask = mask | (frames.atom_types < 0)
     if mask is not None and not mask.all():
-        default = None
-        if name == "fparam":
-            default = model.get_default_fparam()
-        elif name == "charge_spin":
-            default = model.get_default_chg_spin()
+        default = default_value(name)
         if default is None:
             raise ValueError(
                 f"Missing {name} for some input rows and no default is defined"
@@ -109,18 +110,18 @@ def bind_frames(
     frames: AtomicFrames,
     type_map: tuple[str, ...],
     requirements: FrameRequirements,
-    model: torch.nn.Module,
+    default_value: Callable[[str], Sequence[float] | None],
 ) -> AtomicFrames:
     """Resolve elements and conditions before splitting a host batch."""
     if not isinstance(frames.positions, np.ndarray):
         raise TypeError("Use session.prepare for device tensors")
-    if frames.type_map == type_map and not frames.conditions:
+    if not frames.conditions and frames.type_map == type_map:
         return frames
     types = remap_atom_types(
         frames.atom_types, frames.type_map, type_map, slot_offsets=frames.slot_offsets
     )
     conditions = {
-        name: _condition(frames, name, spec, observed, model)
+        name: _condition(frames, name, spec, observed, default_value)
         for name, spec in requirements.conditions.items()
         if (observed := frames.conditions.get(name)) is not None
     }
@@ -164,15 +165,16 @@ def device_frames(
     device: torch.device,
     precision: torch.dtype,
 ) -> AtomicFrames:
-    """Transfer one rectangular group, broadcasting shared types and cells in place."""
+    """Transfer one rectangular group while preserving shared types and cells."""
     nf = frames.nframes
 
     def tensor(values: np.ndarray) -> torch.Tensor:
         return host_tensor(values, device=device, dtype=precision)
 
-    positions = tensor(frames.positions).reshape(nf, -1, 3)
+    positions = tensor(frames.positions)
     types = host_tensor(frames.atom_types, device=device)
     if frames.slot_offsets is not None:
+        positions = positions.reshape(nf, -1, 3)
         types = types.reshape(positions.shape[:-1])
     conditions = {}
     for name, observed in frames.conditions.items():
@@ -184,10 +186,10 @@ def device_frames(
         conditions[name] = values
     return AtomicFrames(
         positions=positions,
-        atom_types=types.expand(positions.shape[:-1]),
+        atom_types=types,
         type_map=frames.type_map,
         pbc=periodic,
-        cell=tensor(frames.cell).expand(nf, 3, 3) if periodic else None,
+        cell=tensor(frames.cell) if periodic else None,
         conditions=conditions,
     )
 
@@ -224,7 +226,7 @@ class HostResults:
         offsets: np.ndarray | None,
         axis: int,
     ) -> None:
-        values = tensor.detach().cpu().numpy()
+        values = tensor.numpy(force=True)
         capacity = self.frames.nframes
         if offsets is not None:
             # A tensor response can have component axes before its row axis.
@@ -232,10 +234,17 @@ class HostResults:
             values = values.reshape(*values.shape[:axis], -1, *values.shape[axis + 2 :])
             rows = slice(offsets[rows.start], offsets[rows.stop])
             capacity = int(offsets[-1])
+        if rows.start == 0 and rows.stop == capacity:
+            # Host outputs may alias inputs or borrowed parameters. A device
+            # transfer already creates an independent host allocation.
+            target[name] = values.copy() if tensor.device.type == "cpu" else values
+            return
         if name not in target:
             shape = list(values.shape)
             shape[axis] = capacity
-            target[name] = np.empty(shape, dtype=values.dtype)
+            # A missing mask in any other batch denotes full validity there.
+            allocate = np.ones if target is self.validity else np.empty
+            target[name] = allocate(shape, dtype=values.dtype)
         target[name][(slice(None),) * axis + (rows,)] = values
 
     def put(self, rows: slice, batch: ModelOutputs) -> None:
@@ -250,7 +259,9 @@ class HostResults:
                     if spec.axes[row] == "point"
                     else self.frames.slot_offsets
                 )
-            self._write(self.validity, name, batch.valid(name), rows, offsets, 0)
+            mask = batch.validity_mask(name)
+            if mask is not None:
+                self._write(self.validity, name, mask, rows, offsets, 0)
             contributors = batch.contributions(name)
             if contributors is not None:
                 self._write(
@@ -263,18 +274,22 @@ class HostResults:
                 )
             if spec.axes.count("atom") == 2 and self._variable_atoms:
                 blocks = self.blocks.setdefault(name, [])
-                blocks.extend(block.detach().cpu().numpy().copy() for block in value)
+                blocks.extend(block.numpy(force=True).copy() for block in value)
             else:
                 axis = row if offsets is not None else 0
                 self._write(self.values, name, value, rows, offsets, axis)
 
     def result(self) -> ModelOutputs:
-        values = {name: tuple(blocks) for name, blocks in self.blocks.items()}
-        return ModelOutputs(
-            {
-                name: values[name] if name in values else self.values[name]
+        values = self.values
+        if self.blocks:
+            values = {
+                name: tuple(self.blocks[name])
+                if name in self.blocks
+                else self.values[name]
                 for name in self.specs
-            },
+            }
+        return ModelOutputs(
+            values,
             self.specs,
             self.validity,
             contributions=self.contributions,

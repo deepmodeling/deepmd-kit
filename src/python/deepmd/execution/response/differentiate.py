@@ -94,6 +94,33 @@ def _prepare_frames(
                 f"Expected atom types in model order {names}, got {frames.type_map}"
             )
         valid = valid & (types < len(names))
+    # Only the selected consumers determine which conditions are read. Include
+    # their finite-value checks in the same device reduction as the geometry.
+    for name, spec in computation.frame_requirements.conditions.items():
+        if name not in ("fparam", "aparam"):
+            continue
+        supplied = frames.conditions.get(name)
+        if supplied is None:
+            continue
+        values = supplied.values
+        if (
+            not isinstance(values, torch.Tensor)
+            or values.device != positions.device
+            or values.is_complex()
+            or (values.dtype == torch.bool and spec.value_kind != "flag")
+        ):
+            raise ValueError(f"Expected numeric {name} on {positions.device}")
+        if name == "aparam":
+            rows = (*types.shape, spec.axes[-1])
+            if values.numel() != types.numel() * spec.axes[-1]:
+                raise ValueError(
+                    f"Expected aparam with shape {rows}, got {values.shape}"
+                )
+            valid = valid & (
+                (types < 0) | torch.isfinite(values.reshape(rows)).all(dim=-1)
+            )
+        else:
+            valid = valid & torch.isfinite(values).all()
     # The strain pullback multiplies every gradient by its original position.
     # A nonfinite vacant row would contaminate the sum even with zero force.
     real = (types >= 0)[..., None]
@@ -129,7 +156,7 @@ def _prepare_frames(
         conditions = {**conditions, "spin": spin}
     xp_check_all(
         valid,
-        f"Expected finite positions and moments and valid indices in type map {names} or -1",
+        f"Expected finite positions, moments and active fparam/aparam values with indices in type map {names} or -1",
     )
     if types.is_inference():
         types = types.clone()

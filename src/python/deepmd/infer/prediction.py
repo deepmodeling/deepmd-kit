@@ -16,6 +16,7 @@ from copy import (
 from dataclasses import (
     dataclass,
     field,
+    replace,
 )
 from itertools import (
     chain,
@@ -44,8 +45,12 @@ from deepmd.cache import (
     BoundedCache,
 )
 from deepmd.device import (
+    host_tensor,
     parameter_placement,
     resolve_device,
+)
+from deepmd.execution.geometry.verlet import (
+    Verlet,
 )
 from deepmd.execution.runtime import (
     torch,
@@ -61,12 +66,16 @@ from deepmd.execution.runtime.target import (
 )
 from deepmd.files import (
     InputFile,
+    check_output_paths,
 )
 from deepmd.infer.arrays import (
     HostResults,
     bind_frames,
     device_frames,
     groups,
+)
+from deepmd.loggers import (
+    log_destinations,
 )
 from deepmd.pretrained import (
     resolve_model_path,
@@ -101,6 +110,8 @@ if TYPE_CHECKING:
 
 type Result = ModelOutputs | Prediction
 type BatchSize = int | Literal["auto"]
+
+_POINT_LIMIT = 4096
 
 
 def _ordered_names(
@@ -140,30 +151,109 @@ class Prepared:
 
     def __call__(self, frames: AtomicFrames, **inputs: Any) -> Result:
         """Evaluate device tensors without transferring or splitting the frames."""
+        return self._run(frames, None, **inputs)
+
+    def _run(
+        self, frames: AtomicFrames, host: AtomicFrames | None, **inputs: Any
+    ) -> Result:
         session = self._session
         session._require_open()
-        session._check_conditions(frames)
+        if host is None:
+            session._check_conditions(frames)
         with (
             kernel_target(session.device),
             session._matmul.applied(training=False),
         ):
-            return self._evaluate(frames, **inputs)
+            if session._neighbors is None:
+                return self._evaluate(frames, **inputs)
+            offsets = (
+                None if session.deployed else self._evaluate.computation.site_offsets
+            )
+            rows = session._neighbors.candidates(frames, host, offsets)
+            if session.deployed:
+                return self._evaluate(
+                    frames,
+                    offsets=rows[0],
+                    source=rows[1],
+                    image_shifts=rows[2],
+                    **inputs,
+                )
+            from deepmd.execution.geometry.candidates import (
+                with_candidates,
+            )
+
+            return with_candidates(self._evaluate, *rows)(frames, **inputs)
+
+
+def _point_blocks(
+    evaluate: Prepared, frames: AtomicFrames, periodic: bool, *, adaptive: bool
+) -> ModelOutputs:
+    """Transfer the atoms once and fill the point axis in its original order."""
+    conditions = dict(frames.conditions)
+    grid = conditions.pop("grid").values.reshape(frames.nframes, -1, 3)
+    session = evaluate._session
+    atoms = device_frames(
+        replace(frames, conditions=conditions, point_offsets=None),
+        periodic,
+        session.device,
+        session.precision,
+    )
+
+    def block(size: int, start: int) -> tuple[int, ModelOutputs]:
+        points = host_tensor(
+            grid[:, start : start + size],
+            device=session.device,
+            dtype=session.precision,
+        )
+        inputs = replace(atoms, conditions={**atoms.conditions, "grid": points})
+        return size, evaluate(inputs)
+
+    total = grid.shape[1]
+    values = {}
+    masks = {}
+    start = 0
+    if adaptive:
+        budget = AutoBatchSize(_POINT_LIMIT, device=session.device, silent=True)
+    while start < total:
+        limit = min(total - start, _POINT_LIMIT)
+        if adaptive:
+            size, part = budget.execute(block, start, 1, max_nframes=limit)
+            if not size:
+                continue
+        else:
+            size, part = block(limit, start)
+        if size == total:
+            return part
+        segment = slice(start, start + size)
+        for name, value in part.items():
+            shape = (frames.nframes, total)
+            if name not in values:
+                values[name] = value.new_empty((*shape, *value.shape[2:]))
+            values[name][:, segment] = value
+            if (mask := part.validity_mask(name)) is not None:
+                if name not in masks:
+                    masks[name] = mask.new_ones(shape)
+                masks[name][:, segment] = mask
+        start += size
+    return ModelOutputs(values, part.specs, masks)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Session:
     """One selected task, with reusable functions for different output requests.
 
-    When borrowed is true, model parameters are read directly on each call.
-    A device transfer creates an independent snapshot. The caller must finish
-    any outstanding reads before modifying borrowed state.
+    A same-device model lends its parameters and buffers. If a module is
+    training, the session isolates its evaluation mode and Python attributes
+    while retaining tensor identity. A device transfer takes a snapshot.
+    Finish outstanding reads before updating borrowed tensors in place.
+    Open a new session after changing the model's element order.
     """
 
     task: str | None
     type_map: tuple[str, ...]
     device: torch.device
     precision: torch.dtype
-    borrowed: bool
+    _owner: torch.nn.Module | None = field(repr=False)
     deployed: bool
     source_file: InputFile | None
     reference_columns: Mapping[str, str]
@@ -172,19 +262,55 @@ class Session:
     feature_specs: Mapping[str, QuantitySpec]
     _source: torch.nn.Module | Package | None = field(repr=False)
     _resources: ExitStack = field(repr=False)
+    _neighbors: Verlet | None = field(repr=False)
     _matmul: MatmulPrecisionPolicy = field(repr=False)
-    _bindings: BoundedCache[execution.Request, Prepared] = field(
+    _bindings: BoundedCache[tuple[tuple[str, ...], tuple[str, ...]], Prepared] = field(
         default_factory=BoundedCache, repr=False
     )
 
     def _require_open(self) -> None:
         if self._source is None:
             raise RuntimeError("The prediction session is closed")
+        if self._owner is not None:
+            names = tuple(self._owner.get_type_map())
+            if names != self.type_map:
+                raise ValueError(
+                    f"Model type map changed from {self.type_map} to {names}. "
+                    "Open a new prediction session."
+                )
+
+    @property
+    def borrowed(self) -> bool:
+        """Whether the session reads tensors owned by its caller."""
+        return self._owner is not None
+
+    @property
+    def output_kind(self) -> str:
+        """Physical readout of the selected task, independent of its label names."""
+        self._require_open()
+        if self.deployed:
+            kind = self._source.info.output_kind
+            if kind is None:
+                raise ValueError(
+                    "Deployment has no output_kind declaration for testing."
+                )
+            return kind
+        return self._source.output_kind
+
+    @property
+    def selected_types(self) -> tuple[int, ...]:
+        """Model type indices for compact atomic references, empty for all types."""
+        self._require_open()
+        if self.deployed:
+            return self._source.info.selected_types
+        return tuple(self._source.get_sel_type())
 
     def close(self) -> None:
         """Release cached bindings and stop accepting new evaluations."""
         self._bindings.clear()
+        object.__setattr__(self, "_owner", None)
         object.__setattr__(self, "_source", None)
+        object.__setattr__(self, "_neighbors", None)
         self._resources.close()
 
     def __enter__(self) -> Self:
@@ -228,29 +354,43 @@ class Session:
         self._require_open()
         if target is not None and target != self.device:
             raise ValueError(f"Expected execution on {self.device}, got {target}")
-        request = execution.Request(
-            outputs=_ordered_names(outputs, self.output_specs, "output"),
-            features=_ordered_names(features, self.feature_specs, "feature"),
+        names = (
+            _ordered_names(outputs, self.output_specs, "output"),
+            _ordered_names(features, self.feature_specs, "feature"),
         )
-        if request not in self._bindings:
+        if names not in self._bindings:
+            request = execution.Request(outputs=names[0], features=names[1])
             if self.deployed:
                 from deepmd import (
                     deploy,
                 )
 
                 evaluate = deploy.load(
-                    self._source, request=request, target=self.device
+                    self._source,
+                    request=request,
+                    target=self.device,
+                    layout="candidates" if self._neighbors is not None else "padded",
                 )
             else:
                 evaluate = execution.bind(self._source, request, self.device)
-            self._bindings[request] = Prepared(self, evaluate)
-        return self._bindings[request]
+            self._bindings[names] = Prepared(self, evaluate)
+        return self._bindings[names]
 
     def _check_conditions(self, frames: AtomicFrames) -> None:
         if frames.conditions and (
             unknown := frames.conditions.keys() - self.input_specs.keys()
         ):
             raise ValueError(f"Unknown model conditions {sorted(unknown)}")
+
+    def _condition_default(self, name: str) -> Sequence[float] | None:
+        """Read only the default needed for missing rows in this call."""
+        if self.deployed:
+            return self._source.info.default_values.get(name)
+        if name == "fparam":
+            return self._source.get_default_fparam()
+        if name == "charge_spin":
+            return self._source.get_default_chg_spin()
+        return None
 
     def iter_batches(
         self,
@@ -267,23 +407,50 @@ class Session:
                 f"Expected a positive frame count or 'auto', got {batch_size!r}"
             )
         self._check_conditions(frames)
+        requirements = evaluate.frame_requirements
         frames = bind_frames(
-            frames, self.type_map, evaluate.frame_requirements, self._source
+            frames, self.type_map, requirements, self._condition_default
+        )
+
+        grid = frames.conditions.get("grid")
+        independent = grid is not None and getattr(
+            self._source, "independent_points", False
         )
 
         def compute(count: int, start: int) -> tuple[int, Result]:
             selected = (
                 frames
                 if count == frames.nframes
-                else frames.take(slice(start, start + count))
+                else frames.take(
+                    slice(start, start + count), conditions=requirements.conditions
+                )
             )
+            if independent and (
+                points > _POINT_LIMIT or (batch_size == "auto" and count == 1)
+            ):
+                return count, _point_blocks(
+                    evaluate,
+                    selected,
+                    periodic,
+                    adaptive=batch_size == "auto" and count == 1,
+                )
             inputs = device_frames(selected, periodic, self.device, self.precision)
-            return count, evaluate(inputs)
+            return count, evaluate._run(inputs, selected)
 
         if batch_size == "auto" and evaluate._batch_size is None:
             evaluate._batch_size = AutoBatchSize(device=self.device, silent=True)
         start = 0
         for end, width, periodic in groups(frames):
+            if independent:
+                offsets = frames.point_offsets
+                points = (
+                    grid.values.shape[-2]
+                    if offsets is None
+                    else int(offsets[start + 1] - offsets[start])
+                )
+                if not points:
+                    raise ValueError(f"Frame {start} requires at least one query point")
+                width += min(points, _POINT_LIMIT)
             fixed = (
                 evaluate._evaluate.entry(periodic).frame_count if self.deployed else 0
             )
@@ -331,17 +498,19 @@ class Session:
         only uncommitted frames after a recoverable allocation failure.
         """
         physical = HostResults(frames)
-        representations = HostResults(frames)
+        joint = outputs is not None and features is not None
+        if joint:
+            representations = HostResults(frames)
         for rows, batch in self.iter_batches(
             frames, outputs=outputs, features=features, batch_size=batch_size
         ):
-            if isinstance(batch, Prediction):
+            if joint:
                 physical.put(rows, batch.outputs)
                 representations.put(rows, batch.features)
             else:
                 physical.put(rows, batch)
             del batch
-        if outputs is not None and features is not None:
+        if joint:
             return Prediction(physical.result(), representations.result())
         return physical.result()
 
@@ -361,16 +530,18 @@ def open_session(
     An in-memory model already represents a selected task. A session on
     the same device borrows it without modifying its mode or parameters.
     For a deployment, expected pins the generation to a known identity.
+    A positive neighbor_skin in Å enables reuse of covered atomic candidate
+    rows. It requires a local model or a deployment accepting candidate rows.
     """
     if task is not None and (not isinstance(task, str) or not task.strip()):
         raise ValueError(f"Expected a task name, got {task!r}")
     if not math.isfinite(neighbor_skin) or neighbor_skin < 0:
         raise ValueError("neighbor_skin must be finite and nonnegative")
-    if neighbor_skin:
-        raise ValueError("This execution target does not support neighbor reuse")
     file = None
     if isinstance(source, (str, os.PathLike)):
         path = resolve_model_path(Path(source), suffixes=(".pt", ".pt2"))
+        if logs := log_destinations():
+            check_output_paths(logs, [path])
         if path.endswith(".pt"):
             source = checkpoint.read(path)
         else:
@@ -378,7 +549,7 @@ def open_session(
     if isinstance(source, (torch.nn.Module, checkpoint.Checkpoint)):
         if expected is not None:
             raise ValueError("A deployment identity requires a .pt2 archive")
-        return _open_model(source, task, device)
+        return _open_model(source, task, device, neighbor_skin)
 
     from deepmd.deploy.package import (
         Package,
@@ -393,6 +564,10 @@ def open_session(
                 f"Expected a model or deployment, got {type(source).__name__}"
             )
         info = source.info
+        if neighbor_skin and info.virtual_scale is not None:
+            raise ValueError(
+                "Deployment candidate reuse requires a program without virtual sites"
+            )
         if expected is not None and expected != info.identity:
             raise ValueError(f"Expected deployment {expected!r}, got {info.identity!r}")
         if task is not None and task != info.task:
@@ -417,17 +592,18 @@ def open_session(
             type_map=info.type_map,
             device=target,
             precision=getattr(torch, dtypes.pop()),
-            borrowed=False,
+            _owner=None,
             deployed=True,
             source_file=file,
             reference_columns=MappingProxyType(info.reference_columns),
-            input_specs=MappingProxyType({}),
+            input_specs=MappingProxyType(info.input_specs),
             output_specs=MappingProxyType(info.output_specs),
             feature_specs=MappingProxyType({}),
             _source=source,
             _matmul=MatmulPrecisionPolicy(
                 False, device=target, eval_precision="highest"
             ),
+            _neighbors=Verlet(info.cutoff, neighbor_skin) if neighbor_skin else None,
             _resources=resources.pop_all(),
         )
 
@@ -436,8 +612,9 @@ def _open_model(
     source: checkpoint.Checkpoint | torch.nn.Module,
     task: str | None,
     device: str | torch.device | None,
+    neighbor_skin: float,
 ) -> Session:
-    borrowed = False
+    owner = None
     file = None
     if isinstance(source, checkpoint.Checkpoint):
         name = source.tasks.resolve(task)
@@ -459,17 +636,16 @@ def _open_model(
         if device is None and "DEVICE" not in os.environ and len(states) == 1:
             device = next(iter(states))
         target = resolve_device(device)
-        borrowed = not states.difference({target})
-        if not borrowed:
+        if states.difference({target}):
             model = deepcopy(source).to(target).eval()
-        elif any(module.training for module in source.modules()):
-            # The module modes are private, while every weight and statistic
-            # retains the original tensor identity across in-place updates.
-            state = chain(source.parameters(), source.buffers())
-            model = deepcopy(source, {id(t): t for t in state}).eval()
         else:
-            model = source
+            owner = model = source
+            if any(module.training for module in source.modules()):
+                state = chain(source.parameters(), source.buffers())
+                model = deepcopy(source, {id(t): t for t in state}).eval()
 
+    if neighbor_skin and not hasattr(model, "get_rcut"):
+        raise ValueError("Neighbor reuse requires a model with a local cutoff")
     precision = os.environ.get("DP_INTERFACE_PREC", "high").lower()
     if precision not in ("high", "low"):
         raise ValueError(f"Expected DP_INTERFACE_PREC=high or low, got {precision!r}")
@@ -478,7 +654,7 @@ def _open_model(
         type_map=tuple(model.get_type_map()),
         device=target,
         precision=torch.float32 if precision == "low" else torch.float64,
-        borrowed=borrowed,
+        _owner=owner,
         deployed=False,
         source_file=file,
         reference_columns=MappingProxyType(getattr(model, "reference_columns", {})),
@@ -487,5 +663,6 @@ def _open_model(
         feature_specs=MappingProxyType(model.feature_specs),
         _source=model,
         _resources=ExitStack(),
+        _neighbors=Verlet(model.get_rcut(), neighbor_skin) if neighbor_skin else None,
         _matmul=MatmulPrecisionPolicy(False, device=target),
     )
