@@ -1,70 +1,67 @@
 ---
 name: project-goals
-description: Identify the scientific results, data integrity and compatibility that DeePMD-kit users rely on.
+description: Define the scientific, data and compatibility guarantees to preserve when changing or reviewing DeePMD-kit.
 ---
 
 # Project goals
 
-## Data and evaluation
+Researchers can train an atomistic model on their own data, check it
+against observations and use it in a simulation. They can trace a result
+to the input structure, selected task, model state and physical conditions.
 
-Each sample retains its source, frame, atom order, element mapping, cell,
-units, conditions and labels through conversion, batching and evaluation.
-Identical coordinates can describe distinct spin or electronic states.
-Missing labels, measured zeros and padding have distinct meanings. A
-change in batch boundaries preserves the selected samples and the totals
-and valid counts used for each reported metric.
+## Keep samples and observables identifiable
 
-Invalid input fails before it can silently change a prediction or damage
-a source. Publishing a dataset or model preserves the last usable version
-until its replacement is complete and readable by the intended consumer.
+Preserve source, frame, atom and query point order, element mapping,
+boundary conditions, units and label availability. The same geometry can
+represent different charge or spin states. For each named output, keep
+the sites that contribute to a sum distinct from those where a prediction
+is valid and those with observations. A site excluded from an atomic energy
+sum can still feel a force.
 
-## Predictions and derivatives
+Read DeePMD NPY and conforming LMDB datasets directly. Standalone
+`dp test` evaluates every original frame of each selected source once,
+in order, regardless of training repetitions. A measured zero counts.
+A missing label contributes neither an error nor a count. Changing batch
+boundaries preserves the totals and denominators of reported metrics.
 
-For the same model, inputs and requested outputs, supported execution
-paths agree within the accuracy of their precision and physical
-approximations. Energies, forces, virials and tensor outputs obey the
-model's symmetry, periodicity and derivative conventions. Unused storage
-does not affect predictions. Vacant neighbor slots follow the model's
-[saved neighborhood convention](../../../doc/troubleshooting/model-compatibility.md#reproduce-an-earlier-prediction).
-Training through a derivative requires correct gradients with respect
-to the trainable parameters.
+## Preserve the physics across implementations
 
-PyTorch `.pt` checkpoints preserve the model definition and weights.
-For supported models, checkpoints from earlier runs work directly for
-prediction and fine-tuning. The same task, physical inputs, atom mapping
-and neighbor selection reproduce the original predictions.
-Frozen models preserve the predictions promised by their export settings.
-Portable `.dp` models support reference evaluation with NumPy without
-importing PyTorch. The [native engine interfaces](../../../doc/development/cmake.md#add-a-cuda-training-engine)
-let extensions register a program, accept supported requests and leave
-other batches to the general implementation.
+For identical tasks and inputs, supported implementations agree within
+the accuracy of the selected precision and physical approximations.
+Preserve symmetries, neighborhood rules and reference states. Forces are
+negative coordinate gradients of total energy. Virials include the
+response to deforming positions and cell together. Training through
+either response requires its derivatives with respect to participating
+parameters. Reject unsupported requests explicitly. Never substitute
+finite differences for a requested exact derivative.
 
-## Training and continuation
+Return results in the client's order and units. Across partitions, return
+each contribution to its owner exactly once, including contributions
+through remote features. Apply forces once, after all ranks
+accept the required results and exchanges. A rejected attempt leaves host
+forces unchanged. If a failure makes the state of a host write uncertain,
+stop the simulation.
 
-A shared parameter has one identity and one optimizer state. Tasks retain
-their own conditions and any statistics that depend on their neighborhoods.
-Each update uses every participating rank's contribution. A parameter
-absent from the loss remains distinct from one whose gradient is zero.
+## Preserve model identity and training progress
+
+Accept the core model, task, data and training sections of ordinary
+v3 `pt-expt` `input.json` files unchanged. Report unsupported settings.
+Restore the effective model definition and statistics saved in the source.
+Supported v3 `pt-expt` `.pt` files work directly for prediction, `dp test`,
+fine-tuning and freezing. Initialization and fine-tuning start fresh
+optimization. A frozen `.pt2` runs its declared deployment entries only.
+Keep the `.pt` to transfer weights or freeze again. Deployment packages
+carry no cross-version compatibility guarantee.
+
+A shared parameter has one optimizer state. An inactive parameter stays
+untouched even when an active parameter with zero gradient would change.
 A skipped update consumes its batch without advancing the learning rate
-or the moving average of the weights.
+or weight average.
 
-A full checkpoint from the same version restores sampling, random state,
-model buffers, optimizer, schedule and any active scaling or averaging
-state. With unchanged data, settings and process count, restart resumes at
-the next unconsumed batch, including with prefetching. Under deterministic
-execution, the next update matches uninterrupted training. Otherwise,
-differences must stay within the measured variation of equivalent runs.
-
-Initialization loads compatible weights. [Fine-tuning](../../../doc/train/finetuning.md)
-transfers selected parameters to a target task. Both start with a fresh
-optimizer, schedule and sampling sequence. Reordering elements preserves
-the association between each retained species and its learned parameters.
-
-## Simulation
-
-A client receives outputs in its own atom order and units. Partitioning
-returns ghost contributions to their owners and counts each contribution
-to global observables once. Rebuilding neighbors, reusing a plan or
-replacing a buffer preserves the physical result. Ranks follow a compatible
-communication sequence through retries and recoverable failures. The
-runtime respects the caller's buffer lifetimes and stream ordering.
+Restart requires a full v4 checkpoint. With unchanged data, settings and
+rank count, restore the random state and resume at the next unconsumed
+batch. Prefetched work may have advanced its own random streams beyond
+the committed position. Under deterministic execution the next
+update matches uninterrupted training. If the rank count changes, retain
+model and optimizer state and schedule progress, reset sampling and tell
+the user. A failed save preserves the last usable checkpoint.

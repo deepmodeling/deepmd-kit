@@ -1,69 +1,81 @@
 ---
 name: empirical-research
-description: Design discriminating experiments for DeePMD-kit correctness, compatibility and performance claims.
+description: Design and assess evidence for DeePMD-kit correctness, compatibility, delivery and performance claims during development and review.
 ---
 
 # Empirical research
 
-## Isolate the cause
+Choose checks for the behavior that can change and the claims at stake.
 
-State the expected result, a plausible alternative explanation and an
-observation that distinguishes them. Record the revision, loaded package
-and libraries, device, precision, model, inputs and random seeds. Verify
-that the intended path ran. Reduce the case until removing another
-condition loses the failure. Vary one condition at a time.
+## Choose a result that could prove the claim wrong
 
-Reproduce a defect before correcting it. Repeat it and a nearby control through
-the affected user entry point with matching code, libraries and plugins.
-For a reuse failure, compare a sequence of changing inputs with fresh
-sessions at the same inputs. For distributed work, compare ranks and
-their collective order across repeated steps, including a change confined
-to one rank.
+Identify a plausible wrong implementation and the smallest input that
+would distinguish it. For a defect, reproduce it through the affected
+entry point, vary one cause at a time and repeat the case and a nearby
+control after the fix. Run related tests. Verify the tasks, kernels and
+devices exercised and check which cases were skipped.
 
-## Choose an independent reference
+Record the revision, loaded package and libraries, command, model,
+effective settings, inputs, seeds and precision needed to reproduce the
+result. Separate observations from explanations and name any untested
+conditions. Keep a regression test when removing it would leave a
+credible failure undetected. Combine tests that detect the same failure.
 
-Derive the check from the physical definition or the consumer's contract.
-Forces follow the negative energy gradient. Vary the centered difference
-step to separate truncation error from cancellation. Keep the contributing
-neighbors and physical branch fixed on both sides. Test distance ties,
-capacity limits and cutoff crossings separately against the model's
-selection and continuity rules.
+## Use an independent reference
 
-For a virial, strain the cell at fixed fractional coordinates. For force
-training, perturb a weight that affects the loss. Set tolerances from
-precision and reference error. Report the worst sample, component and
-error with units.
+Check identities, order, masks and counts exactly. For numerical results,
+check finiteness and set tolerances from precision, approximation error
+and reference uncertainty. Report the worst discrepancy with units and
+its frame, site and component. Agreement between clients that share a
+kernel establishes consistency. Accuracy needs independent evidence.
 
-Compare predictions from a saved checkpoint with results recorded
-when it was written. Match the task, physical inputs, atom order and
-the client's neighbor construction. The [hybrid checkpoint](../../../tests/cases/reference/pt_expt/README.md)
-written by `pt_expt` tests distances on both sides of a component cutoff.
-For fine-tuning, verify the transferred parameters before the first
-update and exercise a training step with the target data.
+Check forces against negative centered differences of energy at several
+step sizes in a smooth region. Test cutoff crossings and distance ties
+separately against the selection rules. For virials, deform the cell at
+fixed fractional coordinates and fixed Cartesian magnetic moments. For
+force training, perturb a weight and compare the resulting loss slope
+with its gradient. Check an optimizer update too. Matching forces alone
+can hide a missing mixed derivative.
 
-For restart, let both runs select their own next batch and compare
-sample identities, outputs, gradients and updated state.
-Agreement between paths that share a kernel establishes consistency within
-that comparison. An independent check is needed to establish accuracy.
+To check an evaluation metric, change a single label. Predictions must
+stay fixed. Locate the changed residual and recompute the metric from
+the original rows and valid counts. An average can hide swapped frames.
+
+## Test what survives the handoff
+
+For compatibility, use an original checkpoint and its reference outputs.
+During transfer, verify inherited values and neighborhood semantics
+before calibration and the first update.
+
+For restart, let uninterrupted and resumed runs select their own next
+batch. Compare sample identities, random transforms, gradients and
+updated state. Supplying the same batch to both can hide a broken sampler.
+
+For session reuse, swap atom ownership without changing row counts.
+Compare by atom identity with fresh evaluations. Include an empty
+partition when testing collective communication.
+
+For distribution changes, exercise the final installed artifact outside
+the checkout with its declared dependencies. For deployment changes,
+compare a frozen program with its source on
+the same task and inputs. Check the actual client against that same
+program, including unit conversions. Measure errors against labels
+separately. For a failed write, reopen the prior artifact.
+
+For CI changes, verify that every required case runs on its intended
+artifact and resource class. Measure queueing, setup and execution
+separately. Compare the critical path and resource use before and after
+rescheduling the same work.
 
 ## Measure equal work
 
-Match hardware, software, weights, batch, geometry, communication and
-requested outputs. Check predictions and required gradients first. Trace
-the executed path and profile the limiting work. Remove instrumentation
-for timing. Separate startup, compilation and warm-up. Interleave repeated
-runs, synchronize at measurement boundaries and include rebuilds in full
-steps. Distributed timing includes the slowest rank.
+Match hardware, precision, inputs, requested outputs, derivatives and
+communication. Verify numerical agreement and trace the implementation
+before timing. Separate startup, compilation and warm-up from steady
+state. Interleave repeated runs without profiling, synchronize at timing
+boundaries and include rebuilds and the slowest rank in complete steps.
 
-Retain raw measurements. Report repetitions, median, variation, tail
-latency, throughput and peak allocated and reserved memory. Distinguish
-kernel timings from complete steps. A difference within baseline variation
-leaves a speedup unproven.
-
-## Keep evidence that distinguishes failures
-
-Retain a test when its removal would leave a credible failure undetected.
-Prefer a deterministic public operation and an independent assertion.
-Combine equivalent cases and keep distinct failure modes. Verify test
-collection, skips, device use and actual outputs. Report what the evidence
-establishes, any conflicting observations and what remains unverified.
+Keep raw measurements. Report repetitions, median, variation, tail
+latency, throughput and peak memory as relevant. A faster kernel alone
+cannot establish a faster step. Differences within baseline variation
+leave a speedup unproven.
