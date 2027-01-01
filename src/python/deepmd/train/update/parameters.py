@@ -88,7 +88,7 @@ class _Sites:
 
 
 class EnergyReadouts:
-    """Bind the value and derivative selections for each unique fitting parameter."""
+    """Bind each energy parameter to its value and response selections."""
 
     def __init__(self, model: torch.nn.Module) -> None:
         names = model.get_type_map()
@@ -108,6 +108,7 @@ class EnergyReadouts:
         for parameter, indices in sources.items():
             if len(indices) < 2 * self._ntypes:
                 groups.setdefault(tuple(sorted(indices)), []).append(parameter)
+        self.inactive = groups.pop((), ())
         self._groups = groups
         self.count = 2 * (self._ntypes + 1) if groups else 0
         self.value_only = {
@@ -281,6 +282,8 @@ class ElementRows:
         until all ranks agree on the union.
         """
         readout = self._readouts[key]
+        for parameter in readout.inactive:
+            parameter.grad = None
         if key not in self._lookups and not readout.count:
             return
         local_count = readout.count + (self.count if flags is None else 0)

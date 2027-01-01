@@ -153,20 +153,32 @@ def learned_contributors(
 def energy_parameter_types(
     model: BaseAtomicModel,
 ) -> Iterator[tuple[Array, set[str], set[str]]]:
-    """Trace fitting dependencies through the atomic energy sum.
+    """Trace parameter dependencies through the atomic energy sum.
 
     Element names preserve the association across terms with different type
     orders. With a geometry-dependent coefficient, differentiating the
     product also requires the undifferentiated child energy.
     """
-    for term, included, variable in learned_contributors(model):
+    terms = tuple(learned_contributors(model))
+    elements = set(model.get_type_map())
+    limited = any(not elements.issubset(centers) for _, centers, _ in terms)
+    for term, included, variable in terms:
         if not term.fitting_output_def().is_energy():
             continue
         names = term.get_type_map()
+        declared = set()
         for parameter, values, responses in term.fitting_net.parameter_types():
+            declared.add(parameter)
             direct = {names[i] for i in values} & included
             response = {names[i] for i in responses} & included
             yield parameter, direct, response | direct if variable else response
+        if limited:
+            # The rest of the term, including its descriptor, can contribute
+            # only through its own output centers. Include unrestricted terms
+            # in this union to preserve parameters shared across references.
+            for parameter in term.parameters():
+                if parameter not in declared:
+                    yield parameter, included, included
 
 
 def _excluded_pair_names(

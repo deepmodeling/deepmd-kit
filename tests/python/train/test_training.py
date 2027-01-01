@@ -63,6 +63,9 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ...cases.models.dpa4 import (
+    dpa4_model_config,
+)
 from ...cases.models.energy import (
     energy_model_params,
 )
@@ -1040,6 +1043,34 @@ def test_compiled_restart(water: dict) -> None:
     reference["training"].update(save_ckpt="reload/eager", disp_file="reload/eager.out")
     with closing(Trainer(reference)) as eager:
         eager.wrapper.load_state_dict(actual["model"], strict=True)
+
+
+@pytest.mark.parametrize("excluded", [False, True], ids=["zero_weight", "no_centers"])
+def test_inactive_term_has_no_update(water: dict, excluded: bool) -> None:
+    """An unused learned term has neither optimizer slots nor AdamW decay."""
+    children = [dpa4_model_config(), dpa4_model_config()]
+    if excluded:
+        _create_small_system("hydrogen", natoms_o=0, natoms_h=4, nframes=2)
+        water["training"]["training_data"]["systems"] = ["hydrogen"]
+        children[0]["atom_exclude_types"] = [1]
+    water["model"] = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "models": children,
+        "weights": [1.0 if excluded else 0.0, 1.0],
+        "preset_out_bias": {"energy": [0.0, 0.0]},
+    }
+    water["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    with closing(Trainer(*resolve_training(water))) as trainer:
+        task = trainer.tasks["Default"]
+        dormant, active = task.model.atomic_model.models
+        before = [p.detach().clone() for p in dormant.parameters()]
+        assert trainer.train_step(task, 0).step_applied
+        assert any(p in trainer.optimizer.state for p in active.descriptor.parameters())
+        for p, initial in zip(dormant.parameters(), before, strict=True):
+            assert p.grad is None
+            assert p not in trainer.optimizer.state
+            torch.testing.assert_close(p, initial, rtol=0, atol=0)
 
 
 def test_nonfinite_mae_rejected_before_update(water: dict) -> None:
