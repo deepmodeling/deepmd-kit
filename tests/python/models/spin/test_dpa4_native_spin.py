@@ -218,8 +218,9 @@ def test_traced_magnetic_force_backward(monkeypatch: pytest.MonkeyPatch) -> None
     n_node = real_atom.sum(dim=1)
     for training in (False, True):
         model.train(training)
+        executor = compiled if training else None
         result = forward_graph(
-            model, coord, atype, box=box, spin=spin, executor=compiled
+            model, coord, atype, box=box, spin=spin, executor=executor
         )
         ragged = forward_graph(
             model,
@@ -228,7 +229,7 @@ def test_traced_magnetic_force_backward(monkeypatch: pytest.MonkeyPatch) -> None
             n_node=n_node,
             box=box,
             spin=spin[real_atom],
-            executor=compiled,
+            executor=executor,
         )
         if training:
             assert len(traces) == 1 and traces[0].call_count == 2
