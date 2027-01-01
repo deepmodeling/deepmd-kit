@@ -118,7 +118,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
             self.addCleanup(data.close)
             counts = data.get_epoch_batch_counts(world_size=2)
             np.testing.assert_array_equal(counts, [1, 1])
-            self.assertEqual(compute_total_numb_batch(counts, data.sys_probs), 2)
+            self.assertEqual(compute_total_numb_batch(counts, data.epoch_shares), 2)
 
     def test_neighbor_statistics_visit_both_lmdbs(self) -> None:
         config = {"systems": [self.first, self.parent], "batch_size": 1}

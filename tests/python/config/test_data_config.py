@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Shared dataset configuration and sampling contracts."""
 
+from fractions import (
+    Fraction,
+)
 from pathlib import (
     Path,
 )
 
-import numpy as np
 import pytest
 
 from deepmd import (
@@ -30,17 +32,19 @@ pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
 def test_group_probabilities_do_not_equalize_unweighted_groups() -> None:
-    np.testing.assert_allclose(group_probabilities([2, 8], [None, None]), [0.2, 0.8])
-    np.testing.assert_allclose(group_probabilities([2, 8], [0.6, 0.4]), [0.6, 0.4])
-    np.testing.assert_allclose(
-        group_probabilities([2, 3, 9], [0.6, None, None]), [0.6, 0.1, 0.3]
+    assert group_probabilities([2, 8], [None, None]) == (Fraction(1, 5), Fraction(4, 5))
+    assert group_probabilities([2, 8], [0.6, 0.4]) == (Fraction(3, 5), Fraction(2, 5))
+    assert group_probabilities([2, 3, 9], [0.6, None, None]) == (
+        Fraction(3, 5),
+        Fraction(1, 10),
+        Fraction(3, 10),
     )
-    np.testing.assert_allclose(group_probabilities([2, 8], [1.0, None]), [1.0, 0.0])
+    assert group_probabilities([2, 8], [1.0, None]) == (1, 0)
 
 
 def test_block_weights_scale_system_sizes_within_each_block() -> None:
     inner = system_probabilities([1, 2, 7], auto_prob="prob_sys_size;0:1:0.5;1:3:0.5")
-    np.testing.assert_allclose(inner, [0.5, 1.0 / 9.0, 3.5 / 9.0])
+    assert inner == (Fraction(1, 2), Fraction(1, 9), Fraction(7, 18))
     with pytest.raises(ValueError, match="Overlapping sampling block"):
         system_probabilities([1, 1, 1], auto_prob="prob_sys_size;0:2:0.5;1:3:0.5")
 
@@ -75,7 +79,7 @@ def test_multi_lmdb_accepts_size_and_uniform_auto_prob(
 def test_empty_groups_cannot_receive_positive_probability() -> None:
     with pytest.raises(ValueError, match="must contain batches"):
         group_probabilities([0, 8], [0.5, 0.5])
-    np.testing.assert_allclose(group_probabilities([0, 8], [None, None]), [0, 1])
+    assert group_probabilities([0, 8], [None, None]) == (0, 1)
 
 
 def test_single_lmdb_groups_retain_internal_auto_prob() -> None:

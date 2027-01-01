@@ -8,6 +8,9 @@ from concurrent.futures import wait as futures_wait
 from concurrent.futures.process import (
     BrokenProcessPool,
 )
+from fractions import (
+    Fraction,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -208,7 +211,7 @@ class LmdbBatchIterator:
         return self._cursor.uniform_sampling_mass
 
     @property
-    def uniform_nominal_mass(self) -> float:
+    def uniform_nominal_mass(self) -> Fraction:
         """Return the nominal selection weight for the pending pass."""
         return self._cursor.uniform_nominal_mass
 

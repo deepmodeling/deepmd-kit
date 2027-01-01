@@ -26,13 +26,15 @@ from deepmd.data.sampling import (
     compute_total_numb_batch,
     data_child_seeds,
     group_probabilities,
-    normalized_weights,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
         Sequence,
+    )
+    from fractions import (
+        Fraction,
     )
 
     from deepmd.data.fields import (
@@ -130,7 +132,7 @@ class GroupedDataSystem:
         self._ntypes = max(source.get_ntypes() for source in sources)
         self.mixed_type = any(source.mixed_type for source in sources)
 
-    def _planned_probabilities(self) -> np.ndarray:
+    def _planned_probabilities(self) -> tuple[Fraction, ...]:
         """Compute pass probabilities from every child's current consumed position."""
         return group_probabilities(
             [
@@ -145,7 +147,18 @@ class GroupedDataSystem:
         """Return the active pass's probabilities, or plan them from current cursors."""
         if self._remaining and self._probabilities is not None:
             return self._probabilities
-        return self._planned_probabilities()
+        return np.asarray(self._planned_probabilities(), dtype=np.float64)
+
+    @property
+    def epoch_shares(self) -> tuple[Fraction, ...]:
+        """Compose unrounded nominal shares at the start of the schedule."""
+        return tuple(
+            probability * share
+            for child, probability in zip(
+                self.children, self._planned_probabilities(), strict=True
+            )
+            for share in child.epoch_shares
+        )
 
     @property
     def nbatches(self) -> list[int]:
@@ -154,17 +167,8 @@ class GroupedDataSystem:
 
     @property
     def sys_probs(self) -> np.ndarray:
-        """Return global probabilities without duplicating child sampling state."""
-        return np.concatenate(
-            [
-                probability * normalized_weights(np.asarray(child.sys_probs))
-                if probability
-                else np.zeros(len(child.sys_probs), dtype=np.float64)
-                for child, probability in zip(
-                    self.children, self.component_probabilities, strict=True
-                )
-            ]
-        )
+        """Report nominal probabilities in the flattened source order."""
+        return np.asarray(self.epoch_shares, dtype=np.float64)
 
     def _batch_context(self, batch: dict[str, Any], child: int) -> dict[str, Any]:
         """Apply the selected source's policy while retaining its layout and labels."""
@@ -187,8 +191,8 @@ class GroupedDataSystem:
 
     def _start_pass(self) -> None:
         probabilities = self._planned_probabilities()
-        self._probabilities = probabilities
-        self._cdf = _cumulative_probabilities(probabilities)
+        self._probabilities = np.asarray(probabilities, dtype=np.float64)
+        self._cdf = _cumulative_probabilities(self._probabilities)
         self._pass_length = self._planned_pass_length(probabilities)
         self._remaining = self._pass_length
 
@@ -209,11 +213,11 @@ class GroupedDataSystem:
         assert self._cdf is not None
         cdf = self._cdf
         if self._uniform:
-            probabilities = group_probabilities(
+            masses = np.asarray(
                 [child.uniform_sampling_mass for child in self.children],
-                self._assigned_probabilities,
+                dtype=np.float64,
             )
-            cdf = _cumulative_probabilities(probabilities)
+            cdf = _cumulative_probabilities(masses)
         index = int(np.searchsorted(cdf, self._rng.random(), side="right"))
         batch = self.children[index].get_batch()
         self._remaining -= 1
@@ -301,7 +305,9 @@ class GroupedDataSystem:
             else _cumulative_probabilities(self._probabilities)
         )
 
-    def _planned_pass_length(self, probabilities: np.ndarray | None = None) -> int:
+    def _planned_pass_length(
+        self, probabilities: tuple[Fraction, ...] | None = None
+    ) -> int:
         weights = (
             self._planned_probabilities() if probabilities is None else probabilities
         )
@@ -316,11 +322,13 @@ class GroupedDataSystem:
             return self._planned_pass_length()
         return self._pass_length
 
-    def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
+    def get_epoch_batch_counts(self, world_size: int) -> list[int | Fraction]:
         """Expose local optimizer workloads, including each leaf's sharding."""
-        return np.concatenate(
-            [child.get_epoch_batch_counts(world_size) for child in self.children]
-        )
+        return [
+            count
+            for child in self.children
+            for count in child.get_epoch_batch_counts(world_size)
+        ]
 
     def has_eligible_frame(self) -> bool:
         """Check only sources reachable by the group sampler."""

@@ -23,112 +23,66 @@ from deepmd.numeric import (
 log = logging.getLogger(__name__)
 
 
-def _decimal_distribution(values: np.ndarray) -> np.ndarray | None:
-    """Recover decimal shares only if they form a complete distribution.
-
-    Narrow floats can put 57 / 0.57 just above 100. When decimal shares
-    do not sum to one, keep the supplied ratios, including the binary
-    ratio of rounded thirds.
-    """
-    shares = [Fraction(str(value)) for value in values]
-    if sum(shares) != 1:
-        return None
-    return np.array(shares, dtype=np.float64)
-
-
-def normalized_weights(values: np.ndarray) -> np.ndarray:
-    """Normalize ratios for double-precision calculations and group draws."""
-    if values.dtype.kind == "f" and values.dtype.itemsize < 8:
-        decimal = _decimal_distribution(values)
-        if decimal is not None:
-            return decimal
-    weights = values.astype(np.float64, copy=False)
-    peak = weights.max(initial=0.0)
-    if peak > 1 and peak > np.finfo(np.float64).max / weights.size:
-        weights = weights / peak
-    total = math.fsum(weights)
+def _shares(weights: Sequence[Fraction]) -> tuple[Fraction, ...]:
+    """Normalize a positive total without rounding any component."""
+    total = sum(weights)
     if total <= 0:
         raise ValueError("Sampler weights must sum to a positive value.")
-    return weights / total
+    return tuple(weight / total for weight in weights)
 
 
-def _probability_vector(values: Sequence[float | None]) -> np.ndarray:
-    """Keep the precision of explicit shares when adding unassigned slots."""
-    if isinstance(values, np.ndarray):
-        if values.dtype.kind not in "iuf" or values.ndim != 1:
-            raise ValueError(
-                "Sampling probabilities must be one-dimensional real numbers."
-            )
-        if not np.all(np.isfinite(values)):
-            raise ValueError("Sampling probabilities must be finite.")
-        return values if values.dtype.kind == "f" else values.astype(np.float64)
-    known = [value for value in values if value is not None and value >= 0]
-    dtype = np.asarray(known).dtype
-    return np.array(
-        [-1.0 if value is None or value < 0 else value for value in values],
-        dtype=dtype if dtype.kind == "f" else np.float64,
-    )
+def _assign_shares(
+    sizes: Sequence[int | Fraction],
+    probabilities: Sequence[float | None],
+) -> tuple[Fraction, ...]:
+    """Apportion unassigned mass according to nominal source sizes.
 
-
-def process_sys_probs(
-    sys_probs: Sequence[float], nbatch: Sequence[int] | np.ndarray
-) -> np.ndarray:
-    """Fill unspecified probabilities in proportion to the batch counts.
-
-    Non-negative entries specify absolute probabilities. Negative entries
-    share the remaining probability in proportion to their batch counts.
-    A fully assigned probability vector does not depend on batch counts.
+    Budgets depend on decimal shares, including their remainder. Rounding
+    to a binary threshold before subtracting or multiplying can add a whole
+    batch when the requested coverage is an integer.
     """
-    if not isinstance(sys_probs, np.ndarray) and not all(
-        is_finite_number(value) for value in sys_probs
-    ):
-        raise ValueError("Sampling probabilities must be finite real numbers.")
-    return _fill_probabilities(_probability_vector(sys_probs), nbatch)
-
-
-def _fill_probabilities(
-    probabilities: np.ndarray, nbatch: Sequence[float] | np.ndarray
-) -> np.ndarray:
-    if np.any(probabilities > 1):
+    if len(sizes) != len(probabilities):
+        raise ValueError("Group sizes and probabilities must have the same length.")
+    assigned = [Fraction(0) if p is None else Fraction(str(p)) for p in probabilities]
+    unassigned = [i for i, value in enumerate(probabilities) if value is None]
+    remaining = 1 - sum(assigned)
+    known = np.asarray([p for p in probabilities if p is not None])
+    tolerance = float(np.finfo(known.dtype).eps) if known.dtype.kind == "f" else 0.0
+    if remaining < -tolerance or any(value > 1 for value in assigned):
         raise ValueError("The sum of assigned probabilities must not exceed 1.")
-    assigned = probabilities >= 0
-    assigned_sum = math.fsum(probabilities[assigned])
-    precision = float(np.finfo(probabilities.dtype).eps)
-    tolerance = max(1e-8, precision)
-    if assigned_sum > 1.0 + tolerance:
-        raise ValueError("The sum of assigned probabilities must not exceed 1.")
-    result = np.where(assigned, probabilities, 0.0)
-    remaining = max(0.0, 1.0 - assigned_sum)
-    # A rounded sum just below one can create a spurious sampled source
-    # whose reciprocal probability dominates the entire epoch. Check the
-    # round-trip decimals only at this boundary, preserving explicit weights.
-    if 0 < remaining <= precision and not assigned.all():
-        if _decimal_distribution(probabilities[assigned]) is not None:
-            remaining = 0.0
-    if remaining > 0 and (remaining > tolerance or not assigned.all()):
-        sizes = np.asarray(nbatch, dtype=np.float64)
-        if probabilities.shape != sizes.shape:
-            raise ValueError(
-                "Sampling probabilities and batch counts must have the same length."
-            )
-        if not np.all(np.isfinite(sizes)) or np.any(sizes < 0):
-            raise ValueError("Batch counts must be finite and non-negative.")
-        if sizes[~assigned].any():
-            result[~assigned] = remaining * normalized_weights(sizes[~assigned])
+    # The shortest decimal strings for rounded thirds may sum just below
+    # one despite filling the draw interval. A genuine remainder still
+    # exists when the input sum is the predecessor of one.
+    if remaining and math.fsum(known) >= 1:
+        return _shares(
+            [
+                Fraction(float(p)) if p is not None else Fraction(0)
+                for p in probabilities
+            ]
+        )
+    if remaining > 0:
+        total_size = sum(sizes[i] for i in unassigned)
+        if total_size:
+            for i in unassigned:
+                assigned[i] = remaining * sizes[i] / total_size
         elif remaining > tolerance:
             raise ValueError(
                 "The remaining probability requires at least one unassigned, "
                 "nonempty dataset."
             )
-    total = math.fsum(result)
-    if total <= 0:
-        raise ValueError("Sampling probabilities must contain a positive entry.")
-    # Preserve absolute probabilities that already sum to one at input
-    # precision. Renormalizing them can move an exact draw boundary.
-    return result if abs(total - 1.0) <= precision else result / total
+    return _shares(assigned)
 
 
-def sampling_blocks(auto_prob: str) -> list[tuple[int, int, float]]:
+def process_sys_probs(
+    sys_probs: Sequence[float], nbatch: Sequence[int]
+) -> tuple[Fraction, ...]:
+    """Fill negative system shares in proportion to their batch counts."""
+    if not all(is_finite_number(value) for value in sys_probs):
+        raise ValueError("Sampling probabilities must be finite real numbers.")
+    return _assign_shares(nbatch, [None if value < 0 else value for value in sys_probs])
+
+
+def sampling_blocks(auto_prob: str) -> list[tuple[int, int, Fraction]]:
     """Parse disjoint weighted ranges before dataset discovery or filtering."""
     style, *specs = auto_prob.split(";")
     if style != "prob_sys_size":
@@ -148,7 +102,7 @@ def sampling_blocks(auto_prob: str) -> list[tuple[int, int, float]]:
             raise ValueError(
                 f"Expected a finite non-negative block weight, got {spec!r}."
             )
-        blocks.append((start, end, weight))
+        blocks.append((start, end, Fraction(value)))
     previous = 0
     for start, end, _ in sorted(blocks):
         if start < previous:
@@ -165,7 +119,7 @@ def block_probabilities(
     *,
     system_ids: np.ndarray | None = None,
     nsystems: int | None = None,
-) -> tuple[list[tuple[int, int]], np.ndarray]:
+) -> list[tuple[int, int, Fraction]]:
     """Distribute block weights over systems in their original index order.
 
     Array readers count batches. LMDB readers count retained frames in
@@ -173,12 +127,9 @@ def block_probabilities(
     no weight. The remaining half-open ranges share unit probability.
     """
     specs = sampling_blocks(auto_prob)
-    counts = np.asarray(sizes, dtype=np.float64)
+    counts = np.asarray(sizes, dtype=np.int64)
     if not specs:
-        total = counts.sum()
-        if not total:
-            return [], np.zeros_like(counts)
-        return [(0, len(counts))], counts / total
+        return [(0, len(counts), Fraction(1))] if counts.any() else []
 
     blocks = []
     weights = []
@@ -199,22 +150,22 @@ def block_probabilities(
         weights.append(weight)
     if empty:
         log.info("Ignoring empty blocks %s when normalizing sampling weights.", empty)
-    probabilities = np.zeros(len(counts), dtype=np.float64)
-    if not blocks:
-        return [], probabilities
-    mass = np.asarray(weights, dtype=np.float64)
-    if not mass.any():
+    total = sum(weights)
+    if blocks and not total:
         raise ValueError("At least one nonempty sampling block needs positive weight.")
-    for (start, end), probability in zip(blocks, normalized_weights(mass), strict=True):
-        sizes_in_block = counts[start:end]
-        probabilities[start:end] = sizes_in_block / sizes_in_block.sum() * probability
-    return blocks, probabilities
+    return [
+        (start, end, weight / total)
+        for (start, end), weight in zip(blocks, weights, strict=True)
+    ]
 
 
-def uniform_sampling_weights(batch_nframes: Sequence[float] | np.ndarray) -> np.ndarray:
+def uniform_sampling_weights(
+    batch_nframes: Sequence[int] | np.ndarray,
+) -> tuple[Fraction, ...]:
     """Return inverse batch sizes, excluding streams that supply no frames."""
-    sizes = np.asarray(batch_nframes, dtype=np.float64)
-    return np.divide(1.0, sizes, out=np.zeros_like(sizes), where=sizes > 0)
+    return tuple(
+        Fraction(1, int(size)) if size else Fraction(0) for size in batch_nframes
+    )
 
 
 def system_probabilities(
@@ -222,8 +173,8 @@ def system_probabilities(
     *,
     sys_probs: Sequence[float] | None = None,
     auto_prob: str = "prob_sys_size",
-    batch_nframes: Sequence[float] | np.ndarray | None = None,
-) -> np.ndarray:
+    batch_nframes: Sequence[int] | np.ndarray | None = None,
+) -> tuple[Fraction, ...]:
     """Resolve batch probabilities, correcting uniform sampling for frame counts.
 
     ``batch_nframes`` gives the mean frames per batch of each native stream.
@@ -250,17 +201,19 @@ def system_probabilities(
         if sizes.shape != (nsystems,):
             raise ValueError("Expected one mean batch size per system.")
         weights = uniform_sampling_weights(np.where(np.asarray(nbatches) > 0, sizes, 0))
-        return normalized_weights(weights) if weights.any() else weights
-    _, probabilities = block_probabilities(auto_prob, nbatches)
-    return probabilities
+        return _shares(weights) if any(weights) else weights
+    probabilities = [Fraction(0)] * nsystems
+    for start, end, share in block_probabilities(auto_prob, nbatches):
+        counts = nbatches[start:end]
+        total = int(sum(counts))
+        probabilities[start:end] = [share * int(count) / total for count in counts]
+    return tuple(probabilities)
 
 
 def group_probabilities(
-    sizes: Sequence[float] | np.ndarray, probabilities: Sequence[float | None]
-) -> np.ndarray:
+    sizes: Sequence[int | Fraction], probabilities: Sequence[float | None]
+) -> tuple[Fraction, ...]:
     """Assign group probabilities, sharing any remainder by group size."""
-    if len(sizes) != len(probabilities):
-        raise ValueError("Group sizes and probabilities must have the same length.")
     for index, probability in enumerate(probabilities):
         if probability is None:
             continue
@@ -269,10 +222,8 @@ def group_probabilities(
                 f"Data group {index} prob must be finite and non-negative "
                 f"or omitted, got {probability!r}."
             )
-    resolved = normalized_weights(
-        _fill_probabilities(_probability_vector(probabilities), sizes)
-    )
-    if np.any((np.asarray(sizes) == 0) & (resolved > 0)):
+    resolved = _assign_shares(sizes, probabilities)
+    if any(not size and share for size, share in zip(sizes, resolved, strict=True)):
         raise ValueError("A data group with positive probability must contain batches.")
     return resolved
 
@@ -313,63 +264,14 @@ def frames_per_test_chunk(
 
 
 def compute_total_numb_batch(
-    numb_batches: Sequence[float] | np.ndarray,
-    sampler_weights: np.ndarray,
+    numb_batches: Sequence[int | Fraction],
+    sampler_weights: Sequence[Fraction],
 ) -> int:
-    """Compute the draw count needed to cover every sampled system in expectation.
-
-    Normalize the weights to probabilities p and return
-    ``ceil(max(numb_batches[i] / p[i]))`` over positive probabilities.
-    Training epochs use the possibly fractional workload per rank. A reader
-    pass counts actual local draws, including copies and short batches.
-    """
-    supplied = np.asarray(sampler_weights)
-    if supplied.ndim != 1:
-        raise ValueError("Sampler weights must be 1D.")
-    if supplied.size == 0:
-        raise ValueError("Sampler weights are empty.")
-    if not np.all(np.isfinite(supplied)):
-        raise ValueError("Sampler weights must be finite.")
-    if np.any(supplied < 0.0):
-        raise ValueError("Sampler weights must be non-negative.")
-    probs = normalized_weights(supplied)
-    nbatches = np.asarray(numb_batches, dtype=np.float64)
-    if nbatches.ndim != 1:
-        raise ValueError("Number of batches must be 1D.")
-    if nbatches.size == 0:
-        raise ValueError("Number of batches is empty.")
-    if not np.all(np.isfinite(nbatches)):
-        raise ValueError("Number of batches must be finite.")
-    if np.any(nbatches < 0.0):
-        raise ValueError("Number of batches must be non-negative.")
-    if nbatches.shape[0] != probs.shape[0]:
-        raise ValueError("Number of batches and sampler weights must match.")
-    valid = probs > 0.0
-    if not np.any(valid):
-        raise ValueError(
-            "Sampler probabilities must contain at least one positive entry."
+    """Round the maximum per-source coverage up once, ignoring zero shares."""
+    return math.ceil(
+        max(
+            Fraction(count) / share
+            for count, share in zip(numb_batches, sampler_weights, strict=True)
+            if share
         )
-    work = nbatches[valid]
-    if len(work) == 1:
-        return math.ceil(work[0])
-    total = math.fsum(work)
-    # For size-proportional sampling every stream takes the same number
-    # of draws in expectation. Dividing back by a rounded probability can
-    # put that integer just above the boundary for the next draw.
-    if total and np.allclose(
-        probs[valid], work / total, rtol=4 * np.finfo(np.float64).eps, atol=0
-    ):
-        # Per-rank workloads can each carry a division rounding error.
-        nearest = round(total)
-        if nearest and abs(total - nearest) <= math.ulp(total):
-            return nearest
-        return math.ceil(total)
-    # Division can round in either direction at an integer boundary.
-    # For example, 57 / 0.57 rounds above 100.
-    shares = probs[valid]
-    draws = np.max(work / shares)
-    candidate = math.floor(draws)
-    if not candidate:
-        return math.ceil(draws)
-    covered = np.all(work / candidate <= shares)
-    return candidate if covered else candidate + 1
+    )

@@ -76,15 +76,12 @@ def compute_block_targets(
             return []
         return [([ids[index]], target) for index in retained]
 
-    blocks, probabilities = block_probabilities(
+    blocks = block_probabilities(
         auto_prob_style, system_nframes, system_ids=system_ids, nsystems=nsystems
     )
-    # Sum the per-system probabilities in source order. Taking the normalized
-    # block weight directly can round differently at ceil and round boundaries
-    # and change the integer quotas of a resumed pass.
     quotas = [
-        (start, end, sum(system_nframes[start:end]), sum(probabilities[start:end]))
-        for start, end in blocks
+        (start, end, sum(system_nframes[start:end]), probability)
+        for start, end, probability in blocks
     ]
     total = math.ceil(
         max((size / prob for _, _, size, prob in quotas if prob > 0), default=0.0)
@@ -349,7 +346,7 @@ class _LmdbBatchPlan(Sequence[list[int]]):
 
     def frame_counts(self) -> np.ndarray:
         """Return ordered frame counts without materializing frame-index lists."""
-        return np.diff(self._offsets)[self._order].astype(np.float64)
+        return np.diff(self._offsets)[self._order]
 
     def repeat_to(self, count: int) -> "_LmdbBatchPlan":
         """Repeat batch IDs in pass order while sharing all frame indices."""
@@ -568,7 +565,7 @@ class LmdbBatchSampler:
         return len(self.batches())
 
     def batch_frame_counts(self) -> np.ndarray:
-        """Return frames per optimizer step, averaged across ranks."""
+        """Return the total frame count of each step across all ranks."""
         batches = self.batches()
         if self._batch_frame_counts is None:
             self._batch_frame_counts = batches.frame_counts()
@@ -635,7 +632,7 @@ class DistributedLmdbBatchSampler(LmdbBatchSampler):
         padding = -self._global_count % self.world_size
         padded = batches.repeat_to(self._global_count + padding)
         counts = padded.frame_counts().reshape(-1, self.world_size)
-        self._batch_frame_counts = counts.mean(axis=1)
+        self._batch_frame_counts = counts.sum(axis=1)
         return padded[self.rank :: self.world_size]
 
     @property

@@ -224,7 +224,7 @@ def test_node_summary_does_not_take_checkpoint_ownership(
     _configure_rank(monkeypatch, 2)
     set_log_handles(logging.INFO)
     data = SimpleNamespace(
-        get_epoch_batch_counts=lambda world_size: [10], sys_probs=[1.0]
+        get_epoch_batch_counts=lambda world_size: [10], epoch_shares=(1,)
     )
     schedule = resolve_step_schedule(
         {"numb_epoch": 2},

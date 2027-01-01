@@ -333,6 +333,13 @@ def test_sparse_systems_match_dense_sampling(tmp_path: Path, uniform: bool) -> N
             np.testing.assert_array_equal(counts, [4, 4] if uniform else [5, 5])
 
 
+def test_block_targets_keep_exact_decimal_quotas() -> None:
+    assert compute_block_targets("prob_sys_size;0:1:0.57;1:2:0.43", 2, [57, 1]) == [
+        ([0], 57),
+        ([1], 43),
+    ]
+
+
 def test_uniform_targets_balance_retained_systems() -> None:
     assert compute_block_targets("prob_uniform", 3, [1, 0, 9]) == [([0], 5), ([2], 5)]
     assert compute_block_targets("prob_uniform", 2, [9, 9]) == []

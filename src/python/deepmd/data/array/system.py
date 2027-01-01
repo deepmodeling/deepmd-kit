@@ -6,6 +6,9 @@ import warnings
 from collections.abc import (
     Iterator,
 )
+from fractions import (
+    Fraction,
+)
 from functools import (
     cached_property,
 )
@@ -185,7 +188,7 @@ class DeepmdDataSystem:
         sys_probs: list[float] | None = None,
         auto_prob_style: str = "prob_sys_size",
     ) -> None:
-        probabilities = system_probabilities(
+        self.epoch_shares = system_probabilities(
             self.nbatches,
             sys_probs=sys_probs,
             auto_prob=auto_prob_style,
@@ -196,6 +199,14 @@ class DeepmdDataSystem:
             ),
         )
 
+        dtype = (
+            np.asarray(sys_probs).dtype
+            if sys_probs is not None
+            else np.dtype(np.float64)
+        )
+        probabilities = np.asarray(
+            self.epoch_shares, dtype=dtype if dtype.kind == "f" else np.float64
+        )
         if np.any((probabilities > 0) & (np.asarray(self.nbatches) == 0)):
             raise ValueError(
                 "A system with positive probability needs positive numb_copy."
@@ -223,26 +234,26 @@ class DeepmdDataSystem:
     def mean_batch_nframes(self) -> np.ndarray:
         """Return native mean batch sizes for per-system selection."""
         if self.mixed_systems:
-            return (np.asarray(self.nbatches) > 0).astype(np.float64)
+            return (np.asarray(self.nbatches) > 0).astype(np.int64)
         return np.asarray(
             [
                 min(system.population.occurrences, size)
                 for system, size in zip(self.data_systems, self.batch_size, strict=True)
             ],
-            dtype=np.float64,
+            dtype=np.int64,
         )
 
     @cached_property
     def uniform_sampling_mass(self) -> float:
-        """Return the summed systems-per-frame weights of the native streams."""
-        if self.mixed_systems:
-            return float(np.count_nonzero(self.nbatches) / self.batch_size[0])
-        return float(uniform_sampling_weights(self.mean_batch_nframes).sum())
+        """Select the fixed-width source with its nominal frame weight."""
+        return float(self.uniform_nominal_mass)
 
-    @property
-    def uniform_nominal_mass(self) -> float:
-        """Return the systems-per-frame weight averaged over native passes."""
-        return self.uniform_sampling_mass
+    @cached_property
+    def uniform_nominal_mass(self) -> Fraction:
+        """Allocate the same frame share to every sampleable system."""
+        if self.mixed_systems:
+            return Fraction(int(np.count_nonzero(self.nbatches)), self.batch_size[0])
+        return sum(uniform_sampling_weights(self.mean_batch_nframes), Fraction(0))
 
     def get_batch(self, sys_idx: int | None = None) -> dict[str, Any]:
         """Draw one training batch using the precomputed system probabilities.
@@ -425,13 +436,13 @@ class DeepmdDataSystem:
         ]
         if not any(counts):
             return 0
-        draws = compute_total_numb_batch(counts, self.sys_probs)
+        draws = compute_total_numb_batch(counts, self.epoch_shares)
         draws_per_batch = int(self.batch_size[0]) if self.mixed_systems else 1
         return (draws + draws_per_batch - 1) // draws_per_batch
 
-    def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
+    def get_epoch_batch_counts(self, world_size: int) -> list[Fraction]:
         """Return optimizer workloads for the replicated NumPy data reader."""
-        return np.asarray(self.nbatches, dtype=np.float64) / world_size
+        return [Fraction(count, world_size) for count in self.nbatches]
 
     def print_summary(self, name: str) -> None:
         """Report the per-system workload and batch-selection probabilities."""

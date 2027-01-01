@@ -22,7 +22,7 @@ class SamplingData:
     def get_model_sampling_size(self) -> int:
         return self.size
 
-    sys_probs = np.ones(1)
+    epoch_shares = (1,)
 
     def get_epoch_batch_counts(self, world_size: int) -> list[float]:
         return [self.size / world_size]

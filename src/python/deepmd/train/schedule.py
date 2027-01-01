@@ -76,7 +76,7 @@ def _epoch_lengths(
         data = task.training_data
         lengths.append(
             compute_total_numb_batch(
-                data.get_epoch_batch_counts(world_size), data.sys_probs
+                data.get_epoch_batch_counts(world_size), data.epoch_shares
             )
         )
     if broadcast is not None:

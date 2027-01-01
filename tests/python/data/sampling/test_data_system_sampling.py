@@ -2,6 +2,9 @@
 """Copy-weighted training passes for NumPy and HDF5 readers."""
 
 import warnings
+from fractions import (
+    Fraction,
+)
 from pathlib import (
     Path,
 )
@@ -35,6 +38,7 @@ from deepmd.data.sampling import (
     compute_total_numb_batch,
     group_probabilities,
     process_sys_probs,
+    system_probabilities,
 )
 from deepmd.data.sources import (
     DataSelection,
@@ -162,7 +166,7 @@ def test_epoch_length_excludes_empty_systems(tmp_path: Path) -> None:
         assert data.get_batch_pass_length() == 15
         for ranks, expected in ((1, 15), (2, 8), (5, 3)):
             counts = data.get_epoch_batch_counts(ranks)
-            assert compute_total_numb_batch(counts, data.sys_probs) == expected
+            assert compute_total_numb_batch(counts, data.epoch_shares) == expected
     mixed = DeepmdDataSystem(paths, "mixed:2", auto_prob_style="prob_uniform")
     np.testing.assert_array_equal(mixed.sys_probs, [0.5, 0.5, 0])
     assert mixed.uniform_sampling_mass == 1
@@ -183,35 +187,39 @@ def test_decimal_probabilities_at_draw_boundaries(dtype: type) -> None:
         assert grouped[-1] == 0
         assert compute_total_numb_batch(counts, grouped) == 100
     for share, length in ((0.57, 100), (0.56999, 101)):
-        weights = np.array([share, 1 - share], dtype=dtype)
+        weights = process_sys_probs(np.array([share, -1], dtype=dtype), [57, 1])
         assert compute_total_numb_batch([57, 1], weights) == length
     # The normalized share falls below 0.57 by less than one float32 ULP.
-    weights = np.array([10_000_003, 7_543_862], dtype=dtype)
+    weights = system_probabilities([10_000_003, 7_543_862])
     assert compute_total_numb_batch([57, 1], weights) == 101
-    large = np.array([0.6, 0.4], dtype=dtype)
+    large = process_sys_probs(np.array([0.6, 0.4], dtype=dtype), [6_000_001, 1])
     assert compute_total_numb_batch([6_000_001, 1], large) == 10_000_002
     thirds = np.array([1 / 3, 2 / 3], dtype=dtype)
-    for weights in (thirds, group_probabilities([1, 2], thirds)):
+    for weights in (system_probabilities([1, 2]), group_probabilities([1, 2], thirds)):
         assert compute_total_numb_batch([20_000_000, 40_000_000], weights) == 60_000_000
         assert compute_total_numb_batch([20_000_000, 40_000_001], weights) == 60_000_002
     below = np.nextafter(dtype(0.93), dtype(0))
-    assert compute_total_numb_batch([93, 1], np.array([below, 1 - below])) == 101
+    assert (
+        compute_total_numb_batch([93, 1], process_sys_probs([below, -1], [93, 1]))
+        == 101
+    )
     tiny = np.finfo(dtype).eps / 4
     explicit = process_sys_probs(np.array([1, tiny, -1], dtype=dtype), [1, 1, 1])
-    assert explicit[1] == tiny
-    np.testing.assert_array_equal(
-        process_sys_probs([*thirds, -1], [1, 1, 1])[:2], thirds
-    )
+    assert dtype(explicit[1]) == tiny
+    resolved = process_sys_probs([*thirds, -1], [1, 1, 1])
+    np.testing.assert_array_equal(np.array(resolved[:2], dtype=dtype), thirds)
+    assert resolved[-1] == 0
+    assert compute_total_numb_batch([1, 1, 1], resolved) == 3
     predecessor = np.nextafter(dtype(1), dtype(0))
     remainder = process_sys_probs(np.array([predecessor, -1], dtype=dtype), [1, 1])
-    assert remainder[1] == 1 - predecessor
+    assert remainder[1] == 1 - Fraction(str(predecessor))
 
 
 def test_probability_remainder_is_not_rounded_away() -> None:
     assigned = 0.999999999
     shares = group_probabilities([1, 1], [assigned, None])
-    assert shares[1] == 1 - assigned
-    assert compute_total_numb_batch([1, 1], shares) == int(np.ceil(1 / (1 - assigned)))
+    assert shares[1] == Fraction(1, 1_000_000_000)
+    assert compute_total_numb_batch([1, 1], shares) == 1_000_000_000
 
 
 def test_unassigned_group_with_no_remainder_is_excluded(tmp_path: Path) -> None:
@@ -221,7 +229,7 @@ def test_unassigned_group_with_no_remainder_is_excluded(tmp_path: Path) -> None:
     assert group.component_probabilities[-1] == 0
     assert group.get_batch_pass_length() == 600
     assert (
-        compute_total_numb_batch(group.get_epoch_batch_counts(1), group.sys_probs)
+        compute_total_numb_batch(group.get_epoch_batch_counts(1), group.epoch_shares)
         == 200
     )
 
@@ -238,8 +246,14 @@ def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
     counts = group.get_epoch_batch_counts(world_size=1)
     np.testing.assert_array_equal(counts, [2, 1, 2])
     np.testing.assert_allclose(group.sys_probs, [0.27, 0.18, 0.55])
-    assert compute_total_numb_batch(counts, group.sys_probs) == 8
+    assert compute_total_numb_batch(counts, group.epoch_shares) == 8
     assert group.get_batch_pass_length() == 23
+
+    # Joint probability 0.01 * 0.35 must not round below 0.0035.
+    first = DeepmdDataSystem([path, path], 1, sys_probs=[0.35, 0.65])
+    group = GroupedDataSystem([first, second], [0.01, 0.99], seed=0)
+    assert group.epoch_shares[0] == Fraction(35, 10000)
+    assert compute_total_numb_batch([35, 1, 1], group.epoch_shares) == 10000
 
 
 @pytest.mark.parametrize("valid", [False, True])

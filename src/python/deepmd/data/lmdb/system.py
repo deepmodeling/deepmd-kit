@@ -5,6 +5,9 @@ from collections.abc import (
     Callable,
     Iterator,
 )
+from fractions import (
+    Fraction,
+)
 from functools import (
     cached_property,
 )
@@ -191,13 +194,15 @@ class LmdbDataSystem:
         return self._batch_iterator.uniform_sampling_mass
 
     @property
-    def uniform_nominal_mass(self) -> float:
+    def uniform_nominal_mass(self) -> Fraction:
         """Return the nominal selection weight for the pending pass."""
         return self._batch_iterator.uniform_nominal_mass
 
-    def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
+    epoch_shares = (Fraction(1),)
+
+    def get_epoch_batch_counts(self, world_size: int) -> list[int]:
         """Return the actual local workload after distributed batch padding."""
-        return np.asarray([len(self._sampler)], dtype=np.float64)
+        return [len(self._sampler)]
 
     @property
     def pair_filter_enabled(self) -> bool:

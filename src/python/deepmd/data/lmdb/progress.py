@@ -2,12 +2,13 @@
 """Consumption-based sampling progress for LMDB iterators."""
 
 import copy
+from fractions import (
+    Fraction,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
-
-import numpy as np
 
 from deepmd.data.fields import (
     SampledFrameTransform,
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
     )
+
+    import numpy as np
 
     from deepmd.data.lmdb.reader import (
         LmdbDataReader,
@@ -122,19 +125,24 @@ class BatchCursor:
             return 0.0
         self.peek_indices()
         assert self._counts is not None
-        return nsystems / float(self._counts[self._batch_index])
+        return (
+            nsystems * self._sampler.world_size / int(self._counts[self._batch_index])
+        )
 
     @property
-    def uniform_nominal_mass(self) -> float:
+    def uniform_nominal_mass(self) -> Fraction:
         """Divide retained systems by the mean frames per step of the pending pass.
 
         Distributed runs average frame counts across ranks first.
         """
         nsystems = self._reader.sampling_nsystems
         if not nsystems:
-            return 0.0
+            return Fraction(0)
         self._sampler.set_epoch(self._epoch)
-        return nsystems / float(np.mean(self._sampler.batch_frame_counts()))
+        counts = self._sampler.batch_frame_counts()
+        return Fraction(
+            nsystems * self._sampler.world_size * len(counts), int(counts.sum())
+        )
 
     def _sampling_config(self) -> dict[str, Any]:
         """Describe sampling without building a pass or reading any frames."""

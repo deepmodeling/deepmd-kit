@@ -127,7 +127,7 @@ def _worker_epoch_schedule(rank: int, data: tuple[str, str]) -> dict:
     try:
         reader = trainer.tasks["Default"].training_data
         local = compute_total_numb_batch(
-            reader.get_epoch_batch_counts(dist.get_world_size()), reader.sys_probs
+            reader.get_epoch_batch_counts(dist.get_world_size()), reader.epoch_shares
         )
         return {"local": local, "steps": trainer.num_steps}
     finally:
