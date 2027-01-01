@@ -86,6 +86,21 @@ def column_names(
     return names
 
 
+def _matches_shape(
+    dimensions: tuple[int, ...], row: int | None, shapes: tuple[tuple[int, ...], ...]
+) -> bool:
+    """Accept structured values, a flat frame or contiguous component channels."""
+    if dimensions in shapes or (prod(dimensions),) in shapes:
+        return True
+    # A row can have one explicit scalar channel or a flattened tensor.
+    # Components on opposite sides of a row axis cannot be merged in place.
+    if row == 0:
+        return (dimensions[0], prod(dimensions[1:])) in shapes
+    if row == len(dimensions) - 1:
+        return (prod(dimensions[:-1]), dimensions[-1]) in shapes
+    return False
+
+
 def _decode(
     key: str,
     spec: QuantitySpec,
@@ -141,10 +156,7 @@ def _decode(
         shapes += ((1,),)
     if source.format == "lmdb" and len(shape) > 1 and shape[0] == 1:
         shapes += (shape[1:],)
-    if row is not None and not components:
-        # A scalar per slot or point may carry an explicit singleton channel.
-        shapes += tuple(item[:-1] for item in shapes if item[-1:] == (1,))
-    if dimensions in shapes or (prod(dimensions),) in shapes:
+    if _matches_shape(dimensions, row, shapes):
         block = values.reshape(count, *dimensions)
         if row:
             block = np.moveaxis(block, row + 1, 1)
@@ -153,9 +165,7 @@ def _decode(
         present = np.isin(data["atype"], selected) & (data["atype"] != -1)
         sizes = present.sum(axis=1)
         compact = (*components[:row], sizes[0], *components[row:])
-        if np.all(sizes == sizes[0]) and (
-            compact in shapes or (prod(compact),) in shapes
-        ):
+        if np.all(sizes == sizes[0]) and _matches_shape(compact, row, shapes):
             expanded = np.zeros(
                 (count, present.shape[1], *components), dtype=values.dtype
             )

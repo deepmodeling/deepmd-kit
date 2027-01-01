@@ -150,6 +150,34 @@ def test_cross_source_layouts_and_compact_labels(tmp_path: Path) -> None:
                 )
 
 
+def test_tensor_channels_preserve_row_order(tmp_path: Path) -> None:
+    """Restore Cartesian components without merging the source slot axis."""
+    tensors = np.arange(54).reshape(2, 3, 9)
+    types = np.array([0, 1, 0])
+    write_system(
+        tmp_path,
+        types,
+        [
+            {"coord": np.zeros((2, 9)), "atomic_polarizability": values}
+            for values in (tensors, tensors[:, [0, 2]], tensors.transpose(0, 2, 1))
+        ],
+    )
+    name = "atomic_polarizability"
+    with open_dataset(tmp_path) as dataset:
+        read = dataset.reader(
+            columns={name: QuantitySpec(("atom", "xyz", "xyz"))},
+            selected_types={name: [0]},
+        )
+        result = read(FrameSelection(0, [3, 0])).columns[name]
+        with pytest.raises(ValueError, match=r"atomic_polarizability.*frame 4"):
+            read(FrameSelection(0, [4]))
+    np.testing.assert_array_equal(result.row_present, [[1, 0, 1], [1, 1, 1]])
+    expected = np.concatenate((tensors[1, [0, 2]], tensors[0]))
+    np.testing.assert_array_equal(
+        result.values[result.row_present], expected.reshape(5, 3, 3)
+    )
+
+
 def test_shared_axes_and_packed_conditions() -> None:
     cell = np.eye(3, dtype=np.float64)
     pbc = [True, True, False]
