@@ -204,6 +204,12 @@ class InvarFitting(GeneralFitting):
                 weights["expert_weight"] = layer.expert_weight
         return weights
 
+    def _affine_descriptor(self) -> bool:
+        return all(
+            self.input_projection(index) in network.additive_layers()
+            for index, network in enumerate(self.nets)
+        )
+
     def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
         """Match each network to the atom types that read its projections."""
         for index, types in network_types(

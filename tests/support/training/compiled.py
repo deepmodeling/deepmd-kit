@@ -21,6 +21,10 @@ from unittest.mock import (
 
 import torch
 
+from deepmd.execution.compile.state import (
+    slot_values,
+    state_signature,
+)
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
@@ -149,14 +153,22 @@ def compare_training_step(
     task_key: str = "Default",
     outputs: tuple[str, ...] = _ENERGY_OUTPUTS,
 ) -> None:
-    """Reuse one executor cache entry across batches and advance both models."""
+    """Reuse one trace per state layout across batches and advance both models."""
     executor = compiled.tasks[task_key].executor
-    previous = next(iter(executor._graphs.values()), None)
+    cache = executor._graphs
+    previous = dict(cache)
+    state = state_signature(slot_values(executor._slots))
     assert_compiled_training_matches_eager(
         compiled, eager, inputs, labels, task_key=task_key, outputs=outputs
     )
-    (current,) = executor._graphs.values()
-    assert previous is None or current is previous
+    (current,) = (key for key in cache if key.state == state)
+    assert cache.keys() == previous.keys() | {current}
+    assert all(cache[key] is trace for key, trace in previous.items())
+    assert {key.state for key in cache} <= {
+        state_signature(slot_values(task.executor._slots))
+        for task in compiled.tasks.values()
+        if task.executor._graphs is cache
+    }
     for trainer in (eager, compiled):
         assert apply_gradients(trainer)
     torch.testing.assert_close(

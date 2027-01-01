@@ -254,7 +254,8 @@ def normalize_coord(
     if cell.dtype != xp.float64:
         cell = xp.astype(cell, xp.float64)
         inverse = None
-    wrapped = value - cell_indices(value, cell, inverse=inverse) @ cell
+    wraps = cell_indices(value, cell, inverse=inverse)
+    wrapped = value - image_translations(wraps, cell[..., None, :, :])
     return xp.astype(wrapped, coord.dtype, copy=False)
 
 
@@ -275,12 +276,8 @@ def to_face_distance(
         above the face spanned by the other two lattice vectors.
     """
     xp = array_api_compat.array_namespace(cell)
-    volume = cell_volume(cell)
-    heights = []
-    for i, j in ((1, 2), (2, 0), (0, 1)):
-        normal = xp.linalg.cross(cell[..., i, :], cell[..., j, :], axis=-1)
-        heights.append(volume / xp.linalg.vector_norm(normal, axis=-1))
-    return xp.stack(heights, axis=-1)
+    normals, volume = cell_cofactors(cell)
+    return xp.abs(volume)[..., None] / xp.linalg.vector_norm(normals, axis=-1)
 
 
 def cell_volume(cell: Array) -> Array:

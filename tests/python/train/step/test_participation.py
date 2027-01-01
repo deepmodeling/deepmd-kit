@@ -40,6 +40,7 @@ from deepmd.train.session.loop import (
 from deepmd.train.session.workflow import (
     resolve_training,
 )
+from tests.cases.compositions.long_range import _config as long_range_config
 from tests.cases.compositions.virtual_spin import (
     SPIN_DPA3_DATA,
 )
@@ -118,6 +119,124 @@ def test_absent_center_state(water: dict, family: str) -> None:
                     assert parameter not in state
                     assert torch.equal(parameter, before[parameter])
             assert nets[1].layers[0].w.grad.abs().max() > 0
+
+
+@pytest.mark.parametrize("quantity", ["energy", "force", "virial"])
+@pytest.mark.parametrize("activation", ["linear", "tanh"])
+@pytest.mark.usefixtures("deterministic_reductions")
+def test_angular_block_participation(
+    water: dict, quantity: str, activation: str
+) -> None:
+    """A single H neighbor forms a diagonal pair even at zero residual."""
+    _create_small_system("data", natoms_o=0, natoms_h=2, nframes=1)
+    np.save("data/set.000/box.npy", (np.eye(3) * 10).reshape(1, 9))
+    np.save("data/set.000/coord.npy", [[1.0, 1.0, 1.0, 2.0, 1.0, 1.0]])
+    model = se_a_water_model()
+    model["fitting_net"]["activation_function"] = activation
+    angular = {"type": "se_e3", "sel": [2, 1], "rcut": 3.0, "seed": 1}
+    model["descriptor"] = {
+        "type": "hybrid",
+        "list": [
+            angular,
+            dict(angular, rcut=0.8),
+            dict(angular, exclude_types=[[1, 1]]),
+        ],
+    }
+    model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model, force=quantity == "force")
+    if quantity == "virial":
+        config["loss"].update(
+            start_pref_e=0, limit_pref_e=0, start_pref_v=1, limit_pref_v=1
+        )
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        task = trainer.tasks["Default"]
+        descriptor = task.model.atomic_model.descriptor
+        real, vacant, excluded = descriptor.iter_leaf_descriptors()
+        # The short branch has one normalized vacant O row. The excluded
+        # H edge occupies its slot and prevents the same vacancy contribution.
+        vacant.davg[1, 1, 1] = 0.25
+        excluded.davg[1, 2, 1] = 0.25
+        batch = trainer.next_batch()
+        labels = dict(batch.labels)
+        labels[quantity] = forward_graph(
+            task.model, **batch.inputs, request=frozenset(("energy", quantity))
+        )[quantity].detach()
+        with patch.object(
+            trainer, "next_batch", return_value=Batch(batch.inputs, labels)
+        ):
+            assert trainer.train_step(task, 0).step_applied
+        active = {(real, (1, 1))}
+        if quantity == "energy" or activation != "linear":
+            active.add((vacant, (0, 0)))
+        for leaf in (real, vacant, excluded):
+            for pair in ((0, 0), (0, 1), (1, 1)):
+                weight = leaf.embeddings[pair].layers[0].w
+                if (leaf, pair) in active:
+                    assert weight in trainer.optimizer.state
+                    assert torch.equal(weight.grad, torch.zeros_like(weight))
+                else:
+                    assert weight.grad is None and weight not in trainer.optimizer.state
+
+
+@pytest.mark.parametrize(
+    ("distance", "excluded"), [(2.0, False), (6.0, False), (2.0, True)]
+)
+def test_interaction_response(water: dict, distance: float, excluded: bool) -> None:
+    """Only the charge path reads the backbone beyond the local cutoff."""
+    _create_small_system("data", natoms_o=1, natoms_h=1, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[0.0, 0.0, 0.0, distance, 0.0, 0.0]])
+    model = long_range_config(constraint=None)
+    if excluded:
+        model["pair_exclude_types"] = [[0, 1]]
+    model["type_map"] = ["O", "H"]
+    model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model, force=True)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        atomic = task.model.atomic_model
+        applied = trainer.train_step(task, 0).step_applied
+        state = trainer.optimizer.state
+        if excluded:
+            assert not applied and not state
+            return
+        assert applied
+        for component in (atomic.descriptor, atomic.long_range.charge_net):
+            assert any(
+                p in state and p.grad.abs().max() > 0 for p in component.parameters()
+            )
+        local = any(p in state for p in atomic.fitting_net.parameters())
+        assert local == (distance < model["descriptor"]["rcut"])
+
+
+@pytest.mark.parametrize("neutral", [False, True])
+def test_charge_constraint_rows(water: dict, neutral: bool) -> None:
+    """Only the charge correction can couple isolated O to the H-H force."""
+    _create_small_system("data", natoms_o=1, natoms_h=2, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 7.0, 0.0, 0.0]])
+    model = long_range_config(constraint={"source": "neutral"} if neutral else None)
+    model["type_map"] = ["O", "H"]
+    model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    model["pair_exclude_types"] = [[0, 1]]
+    model["fitting_net"]["moe"] = {
+        "n_experts": 0,
+        "element": ["O", "H"],
+        "mat_prob": 0.0,
+    }
+    config = _decay_config(model, force=True)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        atomic = task.model.atomic_model
+        assert trainer.train_step(task, 0).step_applied
+        state = trainer.optimizer.state
+        table = atomic.descriptor.type_embedding.adam_type_embedding
+        assert state[table]["step"].tolist() == [int(neutral), 1, 0]
+        for layer in atomic.fitting_net.nets[0].layers:
+            assert state[layer.element_weight]["step"].tolist() == [0, 1]
+        bias = atomic.long_range.charge_net.nets[0].output_layer.b
+        assert (bias in state) == (not neutral)
 
 
 def _paired_config(model: dict, quantity: str) -> dict:

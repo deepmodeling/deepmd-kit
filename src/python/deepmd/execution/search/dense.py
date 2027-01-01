@@ -29,7 +29,8 @@ from deepmd.dpmodel.neighbor.local.graph import (
     pad_and_guard_edges,
 )
 from deepmd.dpmodel.neighbor.local.images import (
-    image_bounds,
+    batch_image_bounds,
+    frame_image_bounds,
     image_order,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
@@ -149,14 +150,22 @@ def extend_coord_with_ghosts(
     else:
         coord = xp.reshape(coord, (nf, nloc, 3))
         cell = xp.reshape(cell, (nf, 3, 3))
+        bounds = None
         if nbuff is None:
-            nbuff = image_bounds(cell, rcut)
+            bounds = frame_image_bounds(cell, rcut)
+            nbuff = batch_image_bounds(bounds)
         shift_idx = image_shifts(nbuff)
         ns, _ = shift_idx.shape
         nall = ns * nloc
         shift_vec = image_translations(shift_idx, cell[:, None, :, :])
         extend_coord = coord[:, None, :, :] + shift_vec[:, :, None, :]
-        extend_atype = xp.tile(atype[:, :, xp.newaxis], (1, ns, 1))
+        # A shared image table can extend past a frame's physical shell.
+        # Subtraction at a face may round such a displacement onto the cutoff.
+        if bounds is None:
+            extend_atype = xp.tile(atype[:, None, :], (1, ns, 1))
+        else:
+            within = xp.all(xp.abs(shift_idx)[None] <= bounds[:, None], axis=-1)
+            extend_atype = xp.where(within[..., None], atype[:, None, :], -1)
         extend_aidx = xp.tile(aidx[:, :, xp.newaxis], (1, ns, 1))
 
     return (

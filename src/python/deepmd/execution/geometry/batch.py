@@ -52,12 +52,6 @@ from deepmd.dpmodel.neighbor.local.sites import (
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_indices,
 )
-from deepmd.execution.geometry.candidates import (
-    search_image_graph,
-)
-from deepmd.execution.geometry.csr import (
-    attach_edge_csr,
-)
 from deepmd.execution.search import method as graph_builder
 from deepmd.execution.search.dense import (
     build_bounded_graph,
@@ -607,20 +601,6 @@ def _build_full_batch_graph(
     if method == "auto" and not atype.numel():
         method = "dense"
     method = graph_builder.resolve_graph_builder(method, coord.device, nf=nf)
-    if method in ("ase", "cell", "vesin"):
-        if n_node is not None:
-            coord, atype, _ = graph_builder.pad_frames(coord, atype, n_node)
-        graph = search_image_graph(
-            model.atomic_model,
-            coord.reshape(*atype.shape, 3),
-            atype,
-            None if box is None else box.reshape(nf, 3, 3),
-            method,
-        )
-        if with_csr:
-            graph = attach_edge_csr(graph, atype.numel())
-        graph, types, index = graph_builder.compact_rectangular_graph(graph, atype)
-        return BatchGraph(graph, types, index if n_node is None else None)
     if n_node is not None:
         graph = graph_builder.build_ragged_neighbor_graph(
             method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr

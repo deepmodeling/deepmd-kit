@@ -24,7 +24,7 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.execution.geometry.candidates import (
-    build_neighbor_graph_from_frames,
+    search_image_graph,
 )
 
 if TYPE_CHECKING:
@@ -217,29 +217,15 @@ def build_neighbor_graph_cell(
     """
     require_cell_search()
 
-    def search(
-        _frame: int, positions: torch.Tensor, cell: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return cell_search_ijs(positions, cell, rcut)
-
-    # The native search uses double-precision Cartesian endpoints and
-    # int64 images. Reconstruct from those same endpoints before rounding
-    # the displacement, even for a pair separated by many lattice periods.
-    edge_dtype = coord.dtype
-    if box is not None:
-        edge_dtype = torch.promote_types(coord.dtype, box.dtype)
-        coord, box = coord.double(), box.double()
-    graph = build_neighbor_graph_from_frames(
+    return search_image_graph(
         coord,
         atype,
         box,
-        layout,
-        search,
-        destination_sorted=True,
+        rcut,
+        "cell",
+        layout=layout,
         pair_excl=pair_excl,
         compact=compact,
         with_csr=with_csr,
         canonicalize=canonicalize,
     )
-    graph.edge_vec = graph.edge_vec.to(edge_dtype)
-    return graph

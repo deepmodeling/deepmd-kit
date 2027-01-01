@@ -63,6 +63,14 @@ class BaseLongRange(Module, PluginVariant, PluginRegistry, registry="long_range"
         """Whether the interaction reads Cartesian features of shape (N, 3, C)."""
         return False
 
+    def _couples_frame(self) -> bool:
+        """Whether a single interaction reads features across the entire frame."""
+        return True
+
+    def _cancelled_parameters(self) -> set[Array]:
+        """Return parameters eliminated by exact constraints on the interaction."""
+        return set()
+
     @abstractmethod
     def uses_charge_spin(self) -> bool:
         """Whether the module reads the frame-level charge/spin condition."""

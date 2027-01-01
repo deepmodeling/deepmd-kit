@@ -26,9 +26,9 @@ from deepmd.atomistic.neighbors import (
 )
 from deepmd.execution.geometry.candidates import (
     ImageCandidates,
-    build_neighbor_graph_from_frames,
     frame_pairs,
     image_search_radius,
+    search_image_graph,
 )
 from deepmd.execution.runtime.target import (
     is_nvidia,
@@ -194,16 +194,6 @@ class VesinNeighborSearch:
         return ii, jj, geometry
 
 
-def _wrapped_coordinates(coord: torch.Tensor, box: torch.Tensor | None) -> torch.Tensor:
-    # Vesin represents lattice shifts with bounded integer indices. Use
-    # the same wrapped endpoints for search and differentiable reconstruction.
-    if box is None or not coord.numel():
-        return coord
-    cells = box.reshape(-1, 3, 3)
-    wrapped = normalize_coord(coord.reshape(cells.shape[0], -1, 3), cells)
-    return wrapped.reshape_as(coord)
-
-
 def build_neighbor_graph_vesin(
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -257,18 +247,14 @@ def build_neighbor_graph_vesin(
             sorted=(with_csr or canonicalize) and coord.device.type == "cpu"
         )
 
-    def search_frame(
-        frame: int, positions: torch.Tensor, cell: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return search.compute(positions, cell, rcut, frame=frame)
-
-    return build_neighbor_graph_from_frames(
-        _wrapped_coordinates(coord, box),
+    return search_image_graph(
+        coord,
         atype,
         box,
-        layout,
-        search_frame,
-        destination_sorted=search.sorted,
+        rcut,
+        "vesin",
+        search=search,
+        layout=layout,
         pair_excl=pair_excl,
         compact=compact,
         with_csr=with_csr,

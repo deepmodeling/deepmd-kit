@@ -238,27 +238,24 @@ def build_rectangular_neighbor_graph(
 ) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
     """Search physical atoms and retain the map back to the original frame slots.
 
-    The detached single-frame NV search wraps the rectangular coordinates
-    before selecting real atoms to preserve cutoff ties.
+    The single-frame NV search uses the compacted node count directly.
     """
     if method == "nv" and ragged.supports_flat_nv_search(coord, atype, box, rcut):
         mask = atype >= 0
         index = torch.nonzero(mask.reshape(-1)).flatten()
         types = select_nodes(atype.reshape(-1), index)
-        if len(atype) == 1 and index.numel():
-            graph = ragged.build_single_frame_graph_nv(
-                coord, types, index, box, rcut, pair_excl, with_csr=with_csr
-            )
-        else:
-            graph = ragged.try_build_flat_neighbor_graph_nv(
-                select_nodes(coord.reshape(atype.numel(), 3), index),
-                types,
-                mask.sum(dim=1),
-                box,
-                rcut,
-                pair_excl,
-                with_csr=with_csr,
-            )
+        counts = (
+            index.new_full((1,), index.numel()) if len(atype) == 1 else mask.sum(dim=1)
+        )
+        graph = ragged.try_build_flat_neighbor_graph_nv(
+            select_nodes(coord.reshape(atype.numel(), 3), index),
+            types,
+            counts,
+            box,
+            rcut,
+            pair_excl,
+            with_csr=with_csr,
+        )
         if graph is not None:
             return graph, types, index
 

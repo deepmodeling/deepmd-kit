@@ -391,7 +391,7 @@ class CompiledRegion:
         graph = self._graphs.get(key)
         # AOTAutograd may specialize lazily. A retained long-range pullback
         # needs each of its saved tensors for every subsequent invocation.
-        with live_graph_tracing, retain_saved_tensors:
+        with live_graph_tracing(), retain_saved_tensors:
             if graph is not None:
                 return graph(*actual)
             with _trace_mode(grad_enabled=grad_enabled):

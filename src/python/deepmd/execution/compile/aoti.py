@@ -30,6 +30,7 @@ from torch._inductor.custom_graph_pass import (
     get_custom_graph_passes,
     get_hash_for_files,
 )
+from torch.fx.experimental import _config as symbolic_config
 
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
@@ -147,8 +148,20 @@ def _inductor_autotune_log_options() -> dict[str, Any]:
     }
 
 
-# Cutoff compaction produces data-dependent dimensions during Dynamo capture.
-live_graph_tracing = torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+# Reuse the thread-local patches across lazy compilations and cache hits.
+_dynamic_outputs = torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+_independent_axes = symbolic_config.patch(use_duck_shape=False)
+
+
+@contextmanager
+def live_graph_tracing() -> Iterator[None]:
+    """Capture cutoff compaction without tying unrelated axes by sample size.
+
+    Node and edge counts can coincide with each other or a fixed state
+    dimension on the first batch. Only graph operations constrain their sizes.
+    """
+    with _dynamic_outputs, _independent_axes:
+        yield
 
 
 class _DynamicGraphPass(CustomGraphPass):
@@ -562,7 +575,6 @@ def compile_program(
     neighbor rows and reference outputs accompany the executable to the
     publication check. A generator must return all operator dependencies.
     """
-    from torch.fx.experimental import _config as symbolic_config
     from torch.fx.experimental.proxy_tensor import (
         make_fx,
     )

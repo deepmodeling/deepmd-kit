@@ -362,6 +362,20 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Yield center types that read each conditional network for values and responses."""
         return iter(())
 
+    def _parameter_blocks(self) -> Iterator[tuple[Iterable[Any], bool]]:
+        """Yield geometry-dependent parameter groups and their static availability."""
+        return iter(())
+
+    def _block_support(
+        self, graph: NeighborGraph, atype: Array, incident: Array | None
+    ) -> Iterator[tuple[Array, Array, Array]]:
+        """Yield value, isolated reference and response masks in parameter block order.
+
+        An affine fitting passes the observed edge variations in ``incident``.
+        A nonlinear fitting also reads the block value in its derivative.
+        """
+        return iter(())
+
     def leaf_graphs(
         self, graph: NeighborGraph
     ) -> Iterator[tuple["BaseDescriptor", NeighborGraph]]:

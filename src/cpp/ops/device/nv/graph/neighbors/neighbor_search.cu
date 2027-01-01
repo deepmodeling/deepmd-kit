@@ -117,17 +117,29 @@ __device__ __forceinline__ bool can_run_native_meta(
   }
 }
 
-// Store one reciprocal column and bound its integer image range.
-__device__ __forceinline__ double reciprocal_column(
-    double* out, double x, double y, double z, double inv_vol, double rcut) {
-  const double bx = x * inv_vol;
-  const double by = y * inv_vol;
-  const double bz = z * inv_vol;
-  out[0] = bx;
-  out[1] = by;
-  out[2] = bz;
-  const double norm = sqrt(bx * bx + by * by + bz * bz);
-  return rcut > 0.0 ? ceil(norm * rcut + 1e-9) : 0.0;
+// A contiguous Cartesian row in ATen reduces lanes (x, z) before y.
+// Rounding the squares separately preserves equality at a closed cutoff.
+__device__ float square(float x) { return __fmul_rn(x, x); }
+__device__ double square(double x) { return __dmul_rn(x, x); }
+
+template <typename T>
+__device__ T norm3(T x, T y, T z) {
+  return sqrt(square(x) + square(z) + square(y));
+}
+
+// Antisymmetrize the two cross products as in cell_cofactors. The factor
+// of two cancels in both the reciprocal basis and the face distances.
+__device__ double minor_twice(double a, double b, double c, double d) {
+  return fma(a, b, -__dmul_rn(c, d)) - fma(c, d, -__dmul_rn(a, b));
+}
+
+__device__ double reciprocal_column(
+    double* out, double x, double y, double z, double volume, double rcut) {
+  out[0] = x / volume;
+  out[1] = y / volume;
+  out[2] = z / volume;
+  const double height = fabs(volume) / norm3(x, y, z);
+  return ceil(rcut / height);
 }
 
 template <typename scalar_t, typename NNodeT, bool PERIODIC>
@@ -180,12 +192,12 @@ __global__ void __launch_bounds__(256, 2)
       const double a2y = static_cast<double>(c[7]);
       const double a2z = static_cast<double>(c[8]);
 
-      const double c0x = a1y * a2z - a1z * a2y;
-      const double c0y = a1z * a2x - a1x * a2z;
-      const double c0z = a1x * a2y - a1y * a2x;
-      const double vol = a0x * c0x + a0y * c0y + a0z * c0z;
-      const double inv_vol = (vol != 0.0) ? (1.0 / vol) : 0.0;
-      if (!isfinite(vol) || vol == 0.0 || !isfinite(inv_vol)) {
+      const double c0x = minor_twice(a1y, a2z, a1z, a2y);
+      const double c0y = minor_twice(a1z, a2x, a1x, a2z);
+      const double c0z = minor_twice(a1x, a2y, a1y, a2x);
+      const double vol =
+          __dmul_rn(a0x, c0x) + __dmul_rn(a0z, c0z) + __dmul_rn(a0y, c0y);
+      if (!isfinite(vol) || vol == 0.0 || !isfinite(1.0 / vol)) {
         l_bad |= kInvalidCellOrShift;
         double* inv_out = inv_cell + static_cast<int64_t>(f) * 9;
 #pragma unroll
@@ -206,46 +218,35 @@ __global__ void __launch_bounds__(256, 2)
         double* inv_out = inv_cell + static_cast<int64_t>(f) * 9;
         // Compute reciprocal columns b_k = c_k / vol sequentially to minimize
         // live FP64 register pressure.
-        const double sr0_d =
-            reciprocal_column(inv_out, c0x, c0y, c0z, inv_vol, rcut);
-        const double sr1_d = reciprocal_column(
-            inv_out + 3, a2y * a0z - a2z * a0y, a2z * a0x - a2x * a0z,
-            a2x * a0y - a2y * a0x, inv_vol, rcut);
-        const double sr2_d = reciprocal_column(
-            inv_out + 6, a0y * a1z - a0z * a1y, a0z * a1x - a0x * a1z,
-            a0x * a1y - a0y * a1x, inv_vol, rcut);
+        const double sx = reciprocal_column(inv_out, c0x, c0y, c0z, vol, rcut);
+        const double sy =
+            reciprocal_column(inv_out + 3, minor_twice(a2y, a0z, a2z, a0y),
+                              minor_twice(a2z, a0x, a2x, a0z),
+                              minor_twice(a2x, a0y, a2y, a0x), vol, rcut);
+        const double sz =
+            reciprocal_column(inv_out + 6, minor_twice(a0y, a1z, a0z, a1y),
+                              minor_twice(a0z, a1x, a0x, a1z),
+                              minor_twice(a0x, a1y, a0y, a1x), vol, rcut);
 
+        // The matrix kernel indexes one of each pair of opposite shifts
+        // and the origin. FP64 represents every admissible product exactly
+        // and cannot wrap an oversized stencil back into the int32 range.
+        const double total = (2 * sx + 1) * (2 * sy + 1) * (2 * sz + 1);
+        const double half = (total + 1) * 0.5;
         const int64_t f3 = static_cast<int64_t>(f) * 3;
-        if (!isfinite(sr0_d) || !isfinite(sr1_d) || !isfinite(sr2_d) ||
-            sr0_d > 1e5 || sr1_d > 1e5 || sr2_d > 1e5) {
+        if (!(half >= 1 && half <= INT32_MAX)) {
           l_bad |= kInvalidCellOrShift;
           shift_range[f3 + 0] = 0;
           shift_range[f3 + 1] = 0;
           shift_range[f3 + 2] = 0;
           num_half_shifts[f] = 1;
         } else {
-          const int64_t s0 = static_cast<int64_t>(sr0_d);
-          const int64_t s1 = static_cast<int64_t>(sr1_d);
-          const int64_t s2 = static_cast<int64_t>(sr2_d);
-          shift_range[f3 + 0] = static_cast<int32_t>(s0);
-          shift_range[f3 + 1] = static_cast<int32_t>(s1);
-          shift_range[f3 + 2] = static_cast<int32_t>(s2);
-
-          const int64_t k1 = 2 * s1 + 1;
-          const int64_t k2 = 2 * s2 + 1;
-          const int64_t total_sh = (2 * s0 + 1) * k1 * k2;
-          const int64_t half_sh = s0 * k1 * k2 + s1 * k2 + s2 + 1;
-          if (half_sh > static_cast<int64_t>(INT32_MAX)) {
-            l_bad |= kInvalidCellOrShift;
-            num_half_shifts[f] = 1;
-          } else {
-            num_half_shifts[f] = static_cast<int32_t>(half_sh);
-          }
-          l_max_half_sh = static_cast<uint64_t>(half_sh);
-          if (n_f > 0) {
-            l_max_work =
-                static_cast<uint64_t>(n_f) * static_cast<uint64_t>(total_sh);
-          }
+          shift_range[f3 + 0] = static_cast<int32_t>(sx);
+          shift_range[f3 + 1] = static_cast<int32_t>(sy);
+          shift_range[f3 + 2] = static_cast<int32_t>(sz);
+          num_half_shifts[f] = static_cast<int32_t>(half);
+          l_max_half_sh = static_cast<uint64_t>(half);
+          l_max_work = l_widest * static_cast<uint64_t>(total);
         }
 
         // Exact circumsphere of the unit parallelepiped [0, 1]^3:
@@ -339,6 +340,23 @@ __global__ void __launch_bounds__(256, 2)
 
 // === Per-atom batch_idx, phantom check, and periodic coordinate wrap ===
 
+// Project the residual from the nearest lattice plane. Cancellation
+// between skew components can put an exact face just below its integer,
+// whereas a point strictly inside an orthogonal cell must stay inside.
+template <class T>
+__device__ double winding(
+    double x, double y, double z, const T* row, const double* normal) {
+  const double n = nearbyint(x * normal[0] + y * normal[1] + z * normal[2]);
+  const double a = (x - __dmul_rn(n, row[0])) * normal[0];
+  const double b = (y - __dmul_rn(n, row[1])) * normal[1];
+  const double c = (z - __dmul_rn(n, row[2])) * normal[2];
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double tolerance =
+      fmin(8 * eps * (fabs(a) + fabs(c) + fabs(b)), sqrt(eps));
+  const double residual = __dadd_rn(__dadd_rn(a, c), b);
+  return fabs(residual) <= tolerance ? n : n + floor(residual);
+}
+
 template <typename scalar_t, typename AtypeT, bool PERIODIC, bool WRITE_WRAP>
 __global__ void __launch_bounds__(256)
     prep_atoms_and_wrap_kernel(const scalar_t* __restrict__ coord,
@@ -376,23 +394,17 @@ __global__ void __launch_bounds__(256)
       const double ryd = static_cast<double>(ry);
       const double rzd = static_cast<double>(rz);
 
-      const double w0 = floor(rxd * inv_c[0] + ryd * inv_c[1] + rzd * inv_c[2]);
-      const double w1 = floor(rxd * inv_c[3] + ryd * inv_c[4] + rzd * inv_c[5]);
-      const double w2 = floor(rxd * inv_c[6] + ryd * inv_c[7] + rzd * inv_c[8]);
-
       const scalar_t* c = cell + static_cast<int64_t>(f) * 9;
-      const double nx = rxd - (w0 * static_cast<double>(c[0]) +
-                               w1 * static_cast<double>(c[3]) +
-                               w2 * static_cast<double>(c[6]));
-      const double ny = ryd - (w0 * static_cast<double>(c[1]) +
-                               w1 * static_cast<double>(c[4]) +
-                               w2 * static_cast<double>(c[7]));
-      const double nz = rzd - (w0 * static_cast<double>(c[2]) +
-                               w1 * static_cast<double>(c[5]) +
-                               w2 * static_cast<double>(c[8]));
-      coord_norm[i3 + 0] = static_cast<scalar_t>(nx);
-      coord_norm[i3 + 1] = static_cast<scalar_t>(ny);
-      coord_norm[i3 + 2] = static_cast<scalar_t>(nz);
+      const double w0 = winding(rxd, ryd, rzd, c, inv_c);
+      const double w1 = winding(rxd, ryd, rzd, c + 3, inv_c + 3);
+      const double w2 = winding(rxd, ryd, rzd, c + 6, inv_c + 6);
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const double shift =
+            fma(w2, double(c[6 + k]), fma(w1, double(c[3 + k]), w0 * c[k]));
+        coord_norm[i3 + k] =
+            static_cast<scalar_t>(double(coord[i3 + k]) - shift);
+      }
       if constexpr (WRITE_WRAP) {
         wrap_shift[i3 + 0] = w0;
         wrap_shift[i3 + 1] = w1;
@@ -418,15 +430,15 @@ __device__ __forceinline__ bool eval_pair_pbc(
     scalar_t svx,
     scalar_t svy,
     scalar_t svz,
-    scalar_t rcut_sq,
+    scalar_t rcut,
     scalar_t& dx,
     scalar_t& dy,
     scalar_t& dz) {
   const int64_t j3 = static_cast<int64_t>(j) * 3;
-  dx = (coord_norm[j3 + 0] - rx) + svx;
-  dy = (coord_norm[j3 + 1] - ry) + svy;
-  dz = (coord_norm[j3 + 2] - rz) + svz;
-  return (dx * dx + dy * dy + dz * dz) <= rcut_sq;
+  dx = (coord_norm[j3 + 0] + svx) - rx;
+  dy = (coord_norm[j3 + 1] + svy) - ry;
+  dz = (coord_norm[j3 + 2] + svz) - rz;
+  return norm3(dx, dy, dz) <= rcut;
 }
 
 template <typename scalar_t>
@@ -436,7 +448,7 @@ __device__ __forceinline__ bool eval_pair_nopbc(
     scalar_t rx,
     scalar_t ry,
     scalar_t rz,
-    scalar_t rcut_sq,
+    scalar_t rcut,
     scalar_t& dx,
     scalar_t& dy,
     scalar_t& dz) {
@@ -444,7 +456,7 @@ __device__ __forceinline__ bool eval_pair_nopbc(
   dx = coord_norm[j3 + 0] - rx;
   dy = coord_norm[j3 + 1] - ry;
   dz = coord_norm[j3 + 2] - rz;
-  return (dx * dx + dy * dy + dz * dz) <= rcut_sq;
+  return norm3(dx, dy, dz) <= rcut;
 }
 
 // The count and fill passes visit the same warp-wide batches of candidates.
@@ -459,7 +471,6 @@ __device__ __forceinline__ void visit_neighbors(
     const int32_t* __restrict__ shift_range,
     const scalar_t* __restrict__ cell_bound,
     scalar_t rcut,
-    scalar_t rcut_sq,
     const int64_t* types,
     CellView cells,
     const Visit& visit) {
@@ -490,11 +501,10 @@ __device__ __forceinline__ void visit_neighbors(
         j = cells.atoms ? cells.atoms[slot] : slot;
         if (!(primary && i == j)) {
           if constexpr (PERIODIC) {
-            hit = eval_pair_pbc(coord_norm, j, rx, ry, rz, sx, sy, sz, rcut_sq,
-                                dx, dy, dz);
+            hit = eval_pair_pbc(coord_norm, j, rx, ry, rz, sx, sy, sz, rcut, dx,
+                                dy, dz);
           } else {
-            hit =
-                eval_pair_nopbc(coord_norm, j, rx, ry, rz, rcut_sq, dx, dy, dz);
+            hit = eval_pair_nopbc(coord_norm, j, rx, ry, rz, rcut, dx, dy, dz);
           }
         }
       }
@@ -509,7 +519,8 @@ __device__ __forceinline__ void visit_neighbors(
         const auto* c = cell + int64_t(f) * 9;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-          shift[k] = ix * c[k] + iy * c[3 + k] + iz * c[6 + k];
+          shift[k] = fma(scalar_t(iz), c[6 + k],
+                         fma(scalar_t(iy), c[3 + k], scalar_t(ix) * c[k]));
         }
       }
       const int bin = start + index;
@@ -559,9 +570,9 @@ __device__ __forceinline__ void visit_neighbors(
           const scalar_t fx = static_cast<scalar_t>(ix);
           const scalar_t fy = static_cast<scalar_t>(iy);
           const scalar_t fz = static_cast<scalar_t>(iz);
-          svx = fx * a0x + fy * a1x + fz * a2x;
-          svy = fx * a0y + fy * a1y + fz * a2y;
-          svz = fx * a0z + fy * a1z + fz * a2z;
+          svx = fma(fz, a2x, fma(fy, a1x, fx * a0x));
+          svy = fma(fz, a2y, fma(fy, a1y, fx * a0y));
+          svz = fma(fz, a2z, fma(fy, a1z, fx * a0z));
           const scalar_t cdx = (chx - rx) + svx;
           const scalar_t cdy = (chy - ry) + svy;
           const scalar_t cdz = (chz - rz) + svz;
@@ -576,8 +587,8 @@ __device__ __forceinline__ void visit_neighbors(
           scalar_t dx = 0, dy = 0, dz = 0;
           bool hit = false;
           if (active && !(zero_sh && j == i)) {
-            hit = eval_pair_pbc(coord_norm, j, rx, ry, rz, svx, svy, svz,
-                                rcut_sq, dx, dy, dz);
+            hit = eval_pair_pbc(coord_norm, j, rx, ry, rz, svx, svy, svz, rcut,
+                                dx, dy, dz);
           }
           visit(hit && (!types || types[j] >= 0), j, f, dx, dy, dz, ix, iy, iz);
         }
@@ -590,14 +601,14 @@ __device__ __forceinline__ void visit_neighbors(
         const scalar_t z0 = fx * a0z;
         for (int iy = -sy; iy <= sy; ++iy) {
           const scalar_t fy = static_cast<scalar_t>(iy);
-          const scalar_t x1 = x0 + fy * a1x;
-          const scalar_t y1 = y0 + fy * a1y;
-          const scalar_t z1 = z0 + fy * a1z;
+          const scalar_t x1 = fma(fy, a1x, x0);
+          const scalar_t y1 = fma(fy, a1y, y0);
+          const scalar_t z1 = fma(fy, a1z, z0);
           for (int iz = -sz; iz <= sz; ++iz) {
             const scalar_t fz = static_cast<scalar_t>(iz);
-            const scalar_t svx = x1 + fz * a2x;
-            const scalar_t svy = y1 + fz * a2y;
-            const scalar_t svz = z1 + fz * a2z;
+            const scalar_t svx = fma(fz, a2x, x1);
+            const scalar_t svy = fma(fz, a2y, y1);
+            const scalar_t svz = fma(fz, a2z, z1);
             const scalar_t cdx = (chx - rx) + svx;
             const scalar_t cdy = (chy - ry) + svy;
             const scalar_t cdz = (chz - rz) + svz;
@@ -655,8 +666,7 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS, 4)
   }
   int count = 0;
   visit_neighbors<PERIODIC>(i, coord_norm, batch_idx, batch_ptr, cell,
-                            shift_range, cell_bound, cutoff, cutoff * cutoff,
-                            types, cells,
+                            shift_range, cell_bound, cutoff, types, cells,
                             [&](bool hit, int, int, scalar_t, scalar_t,
                                 scalar_t, int, int, int) { count += hit; });
   count = deepmd::warp_reduce(count);
@@ -704,7 +714,7 @@ __global__ void __launch_bounds__(SEARCH_BLOCK_THREADS, 4)
 
   visit_neighbors<PERIODIC>(
       i, coord_norm, batch_idx, batch_ptr, cell, shift_range, cell_bound,
-      cutoff, cutoff * cutoff, types, cells,
+      cutoff, types, cells,
       [&](bool hit, int j, int frame, scalar_t dx, scalar_t dy, scalar_t dz,
           int ix, int iy, int iz) {
         const unsigned mask = __ballot_sync(FULL_MASK, hit);

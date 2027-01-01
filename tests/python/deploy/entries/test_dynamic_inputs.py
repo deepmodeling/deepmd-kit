@@ -179,4 +179,6 @@ def test_bounded_dpa2_without_site_virials(tmp_path: Path) -> None:
         frames = AtomicFrames(xyz, types, pbc=cell is not None, cell=cell)
         result = frozen(frames)
         assert tuple(result) == outputs
-        assert_energy_response(result, forward_graph(model, xyz, types, box=cell))
+        assert_energy_response(
+            result, forward_graph(model, xyz, types, box=cell), outputs
+        )

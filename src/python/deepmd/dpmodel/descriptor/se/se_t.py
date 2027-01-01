@@ -2,6 +2,8 @@
 import itertools
 from collections.abc import (
     Callable,
+    Iterable,
+    Iterator,
 )
 
 import array_api_compat
@@ -31,14 +33,24 @@ from deepmd.dpmodel.descriptor.se.embedding import (
     se_embedding,
     se_graph_env,
 )
+from deepmd.dpmodel.neighbor.environment.matrix import (
+    normalize_slot_rows,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.dpmodel.neighbor.local.ownership import (
     RowExchange,
 )
+from deepmd.dpmodel.neighbor.local.selection import (
+    type_slots,
+)
 from deepmd.tensors.array_api import (
     Array,
+    xp_take_rows,
+)
+from deepmd.tensors.segments import (
+    segment_sum,
 )
 
 
@@ -151,6 +163,51 @@ class DescrptSeT(SpeciesSE):
         """Normalize by the configured pair count, with zero weight for empty blocks."""
         left, right = self.sel[ti], self.sel[tj]
         return 1.0 / left / right if left and right else 0.0
+
+    def _parameter_blocks(self) -> Iterator[tuple[Iterable[Array], bool]]:
+        for pair in itertools.combinations_with_replacement(range(self.ntypes), 2):
+            yield self.embeddings[pair].parameters(), bool(self._pair_scale(*pair))
+
+    def _block_support(
+        self, graph: NeighborGraph, atype: Array, incident: Array | None
+    ) -> Iterator[tuple[Array, Array, Array]]:
+        """Select angular networks at actual and isolated centers.
+
+        Start with every slot vacant. An occupied slot replaces its normalized
+        vacancy with one real row unless excluded, even if the vector happens
+        to vanish. Grouping equal vacancies preserves presence. Two species
+        form a block exactly where both have rows, including the diagonal.
+        """
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        zero = xp.zeros(
+            (),
+            dtype=get_xp_precision(xp, self.precision),
+            device=array_api_compat.device(graph.edge_vec),
+        )
+        empty = normalize_slot_rows(zero, self.davg, self.dstd)
+        vacant = xp.astype(xp.any(empty[..., 1:] != 0, axis=-1), xp.int64)
+        keep = self.emask.edge_keep_mask(graph.edge_index, atype)
+        centers = xp.where(atype >= 0, atype, 0)
+        actual, isolated, varying = [], [], []
+        for species, group in enumerate(type_slots(graph, atype, self.sel)):
+            start, end = self.sel_cumsum[species : species + 2]
+            counts = xp_take_rows(xp.sum(vacant[:, start:end], axis=1), centers)
+            dst = xp_take_rows(graph.edge_index[1], group.edges)
+            index = xp_take_rows(atype, dst) * vacant.shape[1] + start + group.slot
+            replaced = xp_take_rows(xp.reshape(vacant, (-1,)), index)
+            real = xp.astype(xp_take_rows(keep, group.edges), xp.int64)
+            change = segment_sum(real - replaced, dst, atype.shape[0])
+            actual.append(counts + change > 0)
+            isolated.append(counts > 0)
+            if incident is not None:
+                moved = real * xp_take_rows(incident, group.edges)
+                varying.append(segment_sum(moved, dst, atype.shape[0]) > 0)
+        for i, j in itertools.combinations_with_replacement(range(self.ntypes), 2):
+            present = actual[i] & actual[j]
+            response = present
+            if incident is not None:
+                response = present & (varying[i] | varying[j])
+            yield present, isolated[i] & isolated[j], response
 
     @cast_precision
     def call(

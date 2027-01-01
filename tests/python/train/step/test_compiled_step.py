@@ -17,6 +17,10 @@ import torch
 from deepmd.atomistic.frames import (
     AtomicFrames,
 )
+from deepmd.execution.compile.state import (
+    slot_values,
+    state_signature,
+)
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
@@ -63,7 +67,7 @@ from tests.support.training.compiled import (
 def test_compile_multitask_correctness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: str
 ) -> None:
-    """A common trace is valid only for heads sharing both learned components."""
+    """Shared components admit a common cache with separate traces for aliases."""
     monkeypatch.chdir(tmp_path)
     descriptor = (
         {**_descriptor_dpa1, "attn_layer": 0}
@@ -141,6 +145,10 @@ def test_compile_multitask_correctness(
             for task in compiled.tasks.values():
                 assert task.model.get_fitting_net().case_embd.shape == (2,)
 
+        layouts = {
+            key: state_signature(slot_values(task.executor._slots))
+            for key, task in compiled.tasks.items()
+        }
         for system, nframes, natoms in sequence:
             for key in tasks:
                 with patch.object(sampling_rng, "choice", return_value=system):
@@ -148,6 +156,19 @@ def test_compile_multitask_correctness(
                 assert inputs["atype"].shape == (nframes, natoms)
                 assert not labels["find_virial"] and not labels["find_atom_ener"]
                 compare_training_step(compiled, eager, inputs, labels, task_key=key)
+                executor = compiled.tasks[key].executor
+                assert state_signature(slot_values(executor._slots)) == layouts[key]
+
+        if shared == "both":
+            tied, split = first._graphs
+            assert tied._replace(state=split.state) == split
+            assert [slot[1:] for slot in tied.state] == [
+                slot[1:] for slot in split.state
+            ]
+            assert len({slot[0] for slot in tied.state}) < len(
+                {slot[0] for slot in split.state}
+            )
+            assert first._graphs[tied] is not second._graphs[split]
 
 
 def test_compiled_bridge_records_contacts(water: dict) -> None:

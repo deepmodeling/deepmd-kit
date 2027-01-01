@@ -21,6 +21,9 @@ from deepmd import (
 from deepmd.atomistic.frames import (
     AtomicFrames,
 )
+from deepmd.deploy.loader import (
+    Evaluator,
+)
 from deepmd.dpmodel import (
     build,
 )
@@ -69,7 +72,7 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     coord = np.array(
         [
             [0.0, 0.0, 0.0],
-            [1.1, 0.2, 0.1],
+            [1.11, 0.2, 0.1],
             [0.3, 1.4, 0.2],
             [1.2, 1.1, 0.8],
         ],
@@ -85,24 +88,6 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     # Dropping vacant slots changes the energy well beyond the parity tolerance.
     full_energy = forward_graph(reference, positions, types)["energy"].numpy(force=True)
     assert np.max(np.abs(expected_energy - full_energy)) > 1e-6
-
-    step = 5e-5
-    shifts = np.eye(coord[0].size).reshape(-1, *coord.shape[1:])
-    delta = np.concatenate([shifts, -shifts]) * step
-    displaced = (coord[:, None] + delta).reshape(-1, *coord.shape[1:])
-    displaced_energy = (
-        atomic_energy_reference(
-            reference,
-            torch.from_numpy(displaced),
-            types.repeat_interleave(len(delta), dim=0),
-            None,
-        )["energy_redu"]
-        .numpy(force=True)
-        .reshape(len(coord), 2, -1)
-    )
-    expected_force = (
-        (displaced_energy[:, 1] - displaced_energy[:, 0]) / (2.0 * step)
-    ).reshape(coord.shape)
 
     reference.restore_neighborhood(True)
     path = tmp_path / "slots.pt2"
@@ -124,12 +109,52 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     np.testing.assert_allclose(
         actual["energy"], expected_energy[:, 0], rtol=1e-10, atol=1e-10
     )
-    np.testing.assert_allclose(actual["force"], expected_force, rtol=1e-10, atol=1e-10)
-    expected_virial = expected_force.transpose(0, 2, 1) @ coord
-    np.testing.assert_allclose(
-        actual["virial"], expected_virial, rtol=1e-10, atol=1e-10
-    )
+    # The finite differences stay on one branch of the distance ordering.
+    shifts = np.eye(coord[0].size).reshape(-1, *coord.shape[1:])
+    for step in (1e-4, 5e-5):
+        delta = np.concatenate([shifts, -shifts]) * step
+        displaced = (coord[:, None] + delta).reshape(-1, *coord.shape[1:])
+        displaced_energy = (
+            atomic_energy_reference(
+                reference,
+                torch.from_numpy(displaced),
+                types.repeat_interleave(len(delta), dim=0),
+                None,
+            )["energy_redu"]
+            .numpy(force=True)
+            .reshape(len(coord), 2, -1)
+        )
+        expected_force = (
+            (displaced_energy[:, 1] - displaced_energy[:, 0]) / (2.0 * step)
+        ).reshape(coord.shape)
+        np.testing.assert_allclose(
+            actual["force"], expected_force, rtol=1e-10, atol=1e-10
+        )
+        expected_virial = expected_force.transpose(0, 2, 1) @ coord
+        np.testing.assert_allclose(
+            actual["virial"], expected_virial, rtol=1e-10, atol=1e-10
+        )
+    _check_tied_slots(reference, frozen)
     _check_selected_dimers(reference, path, selected)
+
+
+def _check_tied_slots(model: EnergyModel, frozen: Evaluator) -> None:
+    """An equidistant excluded hydrogen reserves its rank before masking."""
+    positions = torch.tensor(
+        [[[-1, 0, 0], [1, 0, 0], [0, 0, 0]], [[1, 0, 0], [-1, 0, 0], [0, 0, 0]]],
+        dtype=torch.float64,
+    )
+    types = torch.tensor([[0, 1, 0], [1, 0, 0]])
+    # Atom 2 sees atoms 0 and 1 at exactly 1 Å. Their input order determines
+    # whether the surviving oxygen occupies the first or second column.
+    slots = types.new_full((2, 3, sum(model.get_sel())), -1)
+    slots[0, 0, 0] = slots[1, 1, 0] = 2
+    slots[0, 2, 0] = 0
+    slots[1, 2, 1] = 1
+    atomic = model.atomic_model.forward_common_atomic(positions, types, slots)
+    expected = atomic["energy"].sum(dim=(1, 2))
+    actual = frozen(AtomicFrames(positions, types))
+    torch.testing.assert_close(actual["energy"], expected, rtol=1e-10, atol=1e-10)
 
 
 def _check_selected_dimers(
@@ -174,6 +199,11 @@ def _check_selected_dimers(
         assert set(selected.input_specs) == {"frames", *rows}
         with pytest.raises(ValueError, match="stable_ids"):
             selected(frames, **rows, stable_ids=torch.arange(2))
+        for invalid in (-2, 2, types.numel()):
+            malformed = rows["source"].clone()
+            malformed[0] = invalid
+            with pytest.raises(ValueError, match="Invalid selected rows"):
+                selected(frames, **{**rows, "source": malformed})
         empty = selected(
             AtomicFrames(positions[:, :0], types[:, :0], pbc=True, cell=cell),
             offsets=rows["offsets"][:1],

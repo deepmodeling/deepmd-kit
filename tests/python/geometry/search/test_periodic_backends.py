@@ -112,11 +112,12 @@ def test_nv_single_frame_preserves_periodic_cutoff() -> None:
     box = torch.eye(3, dtype=coord.dtype, device=coord.device).unsqueeze(0) * 13
     if not ragged.has_ragged_kernels():
         pytest.skip("The native ragged NV decoder is required.")
+    ops = torch.ops.deepmd
     with patch.object(
-        ragged, "build_single_frame_graph_nv", wraps=ragged.build_single_frame_graph_nv
-    ) as single:
+        ops, "ragged_neighbor_edges", wraps=ops.ragged_neighbor_edges
+    ) as fill:
         batch = build_batch_graph(model, "nv", coord, atype, box, None)
-    single.assert_called_once()
+    fill.assert_called_once()
     expected = build_neighbor_graph_nv(
         coord[:, ::2], atype[:, ::2], box, model.get_rcut()
     )

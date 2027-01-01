@@ -314,7 +314,6 @@ def _compile(
         return {**outputs, **masks, **contributors}
 
     check, reference, check_neighbors = _verification(evaluate, frames.pbc)
-    evaluate = bind_boundary(evaluate, periodic=frames.pbc)
     # Bound the frame axis of complete batches or the row axis of a domain.
     # Independent finite maxima on both axes overflow in the product for
     # the packed node count used by data-dependent selections.
@@ -354,23 +353,24 @@ def _compile(
         if spec.row_axis is not None:
             shape[1] = torch.export.Dim("points", min=1) if name == "grid" else natoms
         shapes.append(shape)
-    return compile_program(
-        calculate,
-        tuple(args),
-        tuple(shapes),
-        evaluate,
-        input_names=(
-            "positions",
-            "atom_types",
-            *(("cell",) if frames.pbc else ()),
-            *neighbor_names,
-            *names,
-        ),
-        check=check,
-        reference=reference,
-        fixed=fixed,
-        neighbors=check_neighbors,
-    )
+    with bind_boundary(evaluate, periodic=frames.pbc):
+        return compile_program(
+            calculate,
+            tuple(args),
+            tuple(shapes),
+            evaluate,
+            input_names=(
+                "positions",
+                "atom_types",
+                *(("cell",) if frames.pbc else ()),
+                *neighbor_names,
+                *names,
+            ),
+            check=check,
+            reference=reference,
+            fixed=fixed,
+            neighbors=check_neighbors,
+        )
 
 
 def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:

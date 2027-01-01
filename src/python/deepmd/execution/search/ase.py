@@ -133,7 +133,13 @@ def _search_frames(
             continue
         cell = None if box_np is None else box_np[frame]
         positions = coord_np[start:end][keep]
-        i, j, image = ase_search_ijs(positions, cell, rcut)
+        eps = np.finfo(positions.dtype).eps
+        extent = 0.0
+        if cell is not None:
+            eps = max(eps, np.finfo(cell.dtype).eps)
+            extent = float(np.abs(cell).sum(axis=0).max())
+        radius = candidate_radius(rcut, eps=eps, extent=extent)
+        i, j, image = ase_search_ijs(positions, cell, radius)
         centers.append(keep[i])
         neighbors.append(keep[j])
         shifts.append(np.asarray(image, dtype=np.int64).reshape(-1, 3))
@@ -184,6 +190,7 @@ def build_neighbor_graph_ase(
         frame_ids,
         counts,
         layout=layout,
+        cutoff=rcut,
     )
     # ASE emits ascending centers. Restoring the ascending real-atom
     # indices and concatenating frames in order preserve that property.

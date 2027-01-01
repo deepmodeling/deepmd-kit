@@ -25,7 +25,6 @@ import torch
 
 from deepmd.atomistic.cell import (
     image_translations,
-    normalize_coord,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
@@ -58,7 +57,6 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
-    "build_single_frame_graph_nv",
     "has_ragged_kernels",
     "rectangular_image_pairs",
     "supports_flat_nv_search",
@@ -97,7 +95,7 @@ class _SearchResult(NamedTuple):
     edge_index: torch.Tensor
     edge_vec: torch.Tensor | None
     mask: torch.Tensor
-    rows: torch.Tensor
+    rows: torch.Tensor | None
     count: int
     batch: torch.Tensor
     winding: torch.Tensor | None
@@ -111,7 +109,7 @@ class _SearchResult(NamedTuple):
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
         ],
         *,
-        rows: torch.Tensor,
+        rows: torch.Tensor | None,
         count: int,
         batch: torch.Tensor,
         winding: torch.Tensor | None,
@@ -147,7 +145,7 @@ def _reconstruct_differentiable_edge_vec(
         cell_d = cell.to(torch.float64)
         cell_per_atom_d = cell_d.index_select(0, batch_idx_i64)
         coord_norm_grad = (
-            coord_d - (pairs.winding.unsqueeze(1) @ cell_per_atom_d).squeeze(1)
+            coord_d - image_translations(pairs.winding, cell_per_atom_d)
         ).to(dtype=coord_flat.dtype)
     else:
         coord_norm_grad = coord_flat
@@ -206,7 +204,7 @@ def _search_and_decode_nv_matrix(
     )
     return _SearchResult.from_kernel(
         payload,
-        rows=row_ptr,
+        rows=None,
         count=int(e_valid),
         batch=batch_idx,
         winding=winding,
@@ -253,6 +251,7 @@ def _search_pairs(
     rcut: float,
     with_images: bool,
     *,
+    candidates: bool = False,
     allow_matrix: bool = True,
 ) -> _SearchResult | None:
     """Run the native search or decode a Toolkit-Ops matrix when requested."""
@@ -282,7 +281,7 @@ def _search_pairs(
         n_node,
         cell_detached,
         rcut,
-        with_images,
+        periodic,
     )
 
     wrap_shift = wrap_shift_raw if periodic else None
@@ -297,13 +296,19 @@ def _search_pairs(
         raise RuntimeError(
             f"NV graph requires sum(n_node) to match the {len(coord_flat)} coordinates"
         )
-    if has_phantom or bad_flag & _INVALID_CELL_OR_SHIFT:
+    if bad_flag & _INVALID_CELL_OR_SHIFT:
+        raise ValueError("Invalid periodic cell or unsupported NV image range")
+    if has_phantom:
         return None
 
     # Empty batches finish validation before the count pass selects a search.
     if search == _MATRIX_OR_EMPTY and coord_flat.shape[0]:
         if not allow_matrix:
             return None
+        if not candidates:
+            # Only the distance search is strict. The physical shift limits
+            # already cover every admissible image of the normalized inputs.
+            rcut = image_search_radius(rcut, coord_flat.dtype, cell)
         return _search_and_decode_nv_matrix(
             coord_norm,
             cell_detached,
@@ -314,7 +319,7 @@ def _search_pairs(
             int(widest),
             int(max_half_sh),
             rcut,
-            with_images,
+            with_images or periodic,
             winding=wrap_shift,
         )
 
@@ -349,7 +354,9 @@ def rectangular_image_pairs(
     """Return candidate images on the original padded axis of wrapped frames."""
     nf, width = types.shape
     count = types.new_full((nf,), width, dtype=torch.int64)
-    result = _search_pairs(centers.reshape(-1, 3), types, count, cell, radius, True)
+    result = _search_pairs(
+        centers.reshape(-1, 3), types, count, cell, radius, True, candidates=True
+    )
     if result is not None:
         return _image_pairs(result)
     # The native count detects padding. Search occupied rows only and
@@ -372,52 +379,6 @@ def _image_pairs(
     return dst, src, images
 
 
-def build_single_frame_graph_nv(
-    coord: torch.Tensor,
-    types: torch.Tensor,
-    node_index: torch.Tensor,
-    box: torch.Tensor | None,
-    rcut: float,
-    pair_excl: PairExclusions | None,
-    *,
-    with_csr: bool,
-) -> NeighborGraph:
-    """Decode a detached single-frame NV matrix directly on its physical axis."""
-    # Both wrapping and the order of (r_j + shift) - r_i in the matrix
-    # search affect cutoff ties. Normalize before selecting physical slots.
-    cell = box.reshape(1, 3, 3).contiguous() if box is not None else None
-    positions = coord.reshape(1, -1, 3)
-    if cell is not None:
-        positions = normalize_coord(positions, cell)
-    positions = positions.reshape(-1, 3)
-    n = node_index.numel()
-    if n != positions.shape[0]:
-        positions = positions.index_select(0, node_index)
-
-    # One nonempty frame needs no scan to determine its width or offsets.
-    pairs = _search_and_decode_nv_matrix(
-        *search_tensors(positions.contiguous(), cell),
-        node_index.new_zeros(n, dtype=torch.int32),
-        torch.arange(2, device=coord.device, dtype=torch.int32) * n,
-        shift_range=None,
-        num_half_shifts=None,
-        widest=n,
-        max_half_sh=0,
-        rcut=image_search_radius(rcut, coord.dtype, cell),
-        with_images=cell is not None,
-    )
-    return _finalize_graph(
-        node_index.new_full((1,), n),
-        pairs,
-        positions,
-        cell,
-        rcut,
-        types,
-        pair_excl,
-        with_csr=with_csr,
-    )
-
-
 def try_build_flat_neighbor_graph_nv(
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -436,52 +397,41 @@ def try_build_flat_neighbor_graph_nv(
         and (coord_flat.requires_grad or (cell is not None and cell.requires_grad))
     )
 
-    radius = image_search_radius(rcut, coord.dtype, cell)
+    # Native count and fill apply the physical cutoff in a single dtype.
+    # A mixed-precision search needs a wider candidate set before rebuilding
+    # the original endpoints. The matrix provider also uses a strict cutoff.
+    mixed = cell is not None and coord.dtype != cell.dtype
+    radius = image_search_radius(rcut, coord.dtype, cell) if mixed else rcut
     points, lattice = search_tensors(coord_flat, cell)
     pairs = _search_pairs(
-        points, atype, n_node, lattice, radius, need_grad or cell is not None
+        points, atype, n_node, lattice, radius, need_grad or mixed, candidates=mixed
     )
     if pairs is None:
         return None
-    return _finalize_graph(
-        n_node.to(torch.int64),
-        pairs,
-        coord_flat,
-        cell,
-        rcut,
-        atype,
-        pair_excl,
-        with_csr=with_csr,
-    )
-
-
-def _finalize_graph(
-    n_node: torch.Tensor,
-    pairs: _SearchResult,
-    coord: torch.Tensor,
-    cell: torch.Tensor | None,
-    rcut: float,
-    atype: torch.Tensor,
-    pair_excl: PairExclusions | None,
-    *,
-    with_csr: bool,
-) -> NeighborGraph:
     edge_vec = pairs.edge_vec
     if edge_vec is None:
-        edge_vec = _reconstruct_differentiable_edge_vec(coord, cell, pairs)
-    keep = full_image_mask(edge_vec[: pairs.count], cell, pairs.shift, rcut)
+        edge_vec = _reconstruct_differentiable_edge_vec(coord_flat, cell, pairs)
+    mask = pairs.mask
+    rows = pairs.rows
+    if mixed or rows is None:
+        keep = full_image_mask(
+            edge_vec[: pairs.count], cell, pairs.shift, pairs.frame, rcut
+        )
+        mask = torch.cat((keep, mask[pairs.count :]))
+        rows = None
     graph = NeighborGraph(
-        n_node=n_node,
+        n_node=n_node.to(torch.int64),
         edge_index=pairs.edge_index,
         edge_vec=edge_vec,
-        edge_mask=torch.cat((keep, pairs.mask[pairs.count :])),
+        edge_mask=mask,
     )
     return finalize_neighbor_graph(
-        order_full_neighbors(graph, len(pairs.rows) - 1),
-        len(pairs.rows) - 1,
+        order_full_neighbors(graph, len(coord_flat)),
+        len(coord_flat),
         atype=atype,
         pair_excl=pair_excl,
         compact=False,
         with_csr=with_csr,
         canonicalize=with_csr and pair_excl is None,
+        destination_row_ptr=rows,
     )

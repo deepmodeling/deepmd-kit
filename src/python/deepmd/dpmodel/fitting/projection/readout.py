@@ -84,6 +84,10 @@ class BaseFitting(Module, AtomicComponent, registry="fitting"):
         """Whether the head needs a descriptor for each isolated reference atom."""
         return False
 
+    def _affine_descriptor(self) -> bool:
+        """Whether the response reads only descriptor variations at fixed conditions."""
+        return False
+
     @abstractmethod
     def forward(self, *args: Any, **kwargs: Any) -> dict[str, Array]:
         """Predict the quantities declared by this fitting network."""

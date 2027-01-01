@@ -6,8 +6,9 @@ from __future__ import (
 )
 
 import math
-from copy import (
-    deepcopy,
+from contextlib import (
+    ExitStack,
+    contextmanager,
 )
 from typing import (
     TYPE_CHECKING,
@@ -51,6 +52,7 @@ from deepmd.tensors.array_api import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
 
     from deepmd.execution.binding.evaluator import (
@@ -657,7 +659,8 @@ class _WaveGeometry:
         )
 
 
-def bind_boundary(evaluate: Evaluator, *, periodic: bool) -> Evaluator:
+@contextmanager
+def bind_boundary(evaluate: Evaluator, *, periodic: bool) -> Iterator[None]:
     """Bind an isolated calculation to its actual boundary before tracing.
 
     The open program needs only the pair sum. The periodic program reads
@@ -670,30 +673,37 @@ def bind_boundary(evaluate: Evaluator, *, periodic: bool) -> Evaluator:
         MeshEnergy,
     )
 
-    def needs_boundary(term: torch.nn.Module) -> bool:
-        return isinstance(term, LatentChargeLongRange) and term.periodic
-
     model = evaluate.model
-    if not isinstance(model, torch.nn.Module) or not any(
-        map(needs_boundary, model.modules())
-    ):
-        return evaluate
-    bound = deepcopy(evaluate)
-    for term in bound.model.modules():
-        if not needs_boundary(term):
-            continue
-        if not periodic:
-            term.periodic = False
-        elif term.k_grid_mode == "pme":
-            term.periodic_geometry = _MeshGeometry(
-                term.mesh_spacing(), bound.target.device
-            )
-            term.reciprocal_energy = MeshEnergy(
-                term.kernel, term.charge_net.dim_out, term.pme_order
-            )
+    if not isinstance(model, torch.nn.Module):
+        yield
+        return
+
+    # Selected operations are keyed by live layer identity. Specialize only
+    # the long-range terms of the isolated model, restoring inherited methods
+    # as well as instance attributes before verifying the next boundary.
+    def specialize(term: LatentChargeLongRange, name: str, value: object) -> None:
+        if name in vars(term):
+            restore.callback(setattr, term, name, vars(term)[name])
         else:
-            params = term.topology_params()[K_GRID]
-            term.periodic_geometry = _WaveGeometry(
-                params["k_max"], params.get("bounds"), bound.target.device
-            )
-    return bound
+            restore.callback(delattr, term, name)
+        setattr(term, name, value)
+
+    device = evaluate.target.device
+    with ExitStack() as restore:
+        for term in model.modules():
+            if not isinstance(term, LatentChargeLongRange) or not term.periodic:
+                continue
+            if not periodic:
+                specialize(term, "periodic", False)
+                continue
+            if term.k_grid_mode == "pme":
+                geometry = _MeshGeometry(term.mesh_spacing(), device)
+                energy = MeshEnergy(
+                    term.kernel, term.charge_net.dim_out, term.pme_order
+                )
+                specialize(term, "reciprocal_energy", energy)
+            else:
+                params = term.topology_params()[K_GRID]
+                geometry = _WaveGeometry(params["k_max"], params.get("bounds"), device)
+            specialize(term, "periodic_geometry", geometry)
+        yield

@@ -28,18 +28,36 @@ def image_reach(extent: Array) -> Array:
     candidates use int64 shifts without enumerating the image table.
     """
     xp = array_api_compat.array_namespace(extent)
-    # A narrowing cast before the reduction can turn an oversized reach
-    # negative and let a smaller frame hide it.
-    reach = xp.ceil(xp.max(extent, axis=0))
+    return _integer_bounds(xp.max(extent, axis=0))
+
+
+def _integer_bounds(extent: Array) -> Array:
+    xp = array_api_compat.array_namespace(extent)
+    # Saturate before narrowing so an oversized reach cannot wrap negative.
+    reach = xp.ceil(extent)
     fits = (reach >= 0) & (reach < float(2**63))
     bounds = xp.astype(xp.where(fits, reach, 0.0), xp.int64)
     return xp.where(fits, bounds, 2**63 - 1)
 
 
-def image_bounds(cell: Array, rcut: float) -> Array:
-    """Bound translations on each lattice axis across all frames of a batch."""
+def frame_image_bounds(cell: Array, rcut: float) -> Array:
+    """Return physical shift limits with shape (nf, 3), independent of batching."""
     xp = array_api_compat.array_namespace(cell)
-    cell = xp.reshape(cell, (-1, 3, 3))
-    if cell.shape[0] == 0:
-        return xp.zeros((3,), dtype=xp.int64, device=array_api_compat.device(cell))
-    return image_reach(rcut / to_face_distance(cell))
+    cells = xp.astype(xp.reshape(cell, (-1, 3, 3)), xp.float64, copy=False)
+    height = to_face_distance(cells)
+    # Scalar division can multiply by a rounded reciprocal, promoting an
+    # integer quotient to the next shell before the ceiling operation.
+    return _integer_bounds(xp.full_like(height, rcut) / height)
+
+
+def image_bounds(cell: Array, rcut: float) -> Array:
+    """Bound the shared image table for a batch of cells."""
+    return batch_image_bounds(frame_image_bounds(cell, rcut))
+
+
+def batch_image_bounds(bounds: Array) -> Array:
+    """Return the allocation extent for a table shared by all frames."""
+    xp = array_api_compat.array_namespace(bounds)
+    if bounds.shape[0] == 0:
+        return xp.zeros((3,), dtype=xp.int64, device=array_api_compat.device(bounds))
+    return xp.max(bounds, axis=0)

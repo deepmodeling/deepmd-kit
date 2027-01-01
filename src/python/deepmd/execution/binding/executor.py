@@ -262,7 +262,7 @@ class ModelExecutor:
                 }
             )
             with (
-                live_graph_tracing,
+                live_graph_tracing(),
                 retain_saved_tensors if use_joint else nullcontext(),
                 nullcontext() if outer_grad else torch.no_grad(),
             ):

@@ -239,7 +239,7 @@ def test_full_graph_low_limit(tmp_path: Path) -> None:
     assert not frozen.package.info.bounded_neighbors
     coord, atype, *_ = four_atom_spin_inputs()
     positions, types = torch.from_numpy(coord), torch.from_numpy(atype)
-    expected = wide(positions, types, do_atomic_virial=True)
+    expected = forward_graph(wide, positions, types, do_atomic_virial=True)
     assert expected["force"].abs().max() > 1e-6
     actual = frozen(AtomicFrames(positions, types))
     assert_energy_response(actual, expected, rtol=1e-4, atol=1e-5)

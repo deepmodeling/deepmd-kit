@@ -37,6 +37,9 @@ from deepmd.execution.compile import aoti as compilers
 from deepmd.execution.geometry.candidates import (
     build_candidates,
 )
+from deepmd.execution.geometry.frames import (
+    forward_graph,
+)
 from deepmd.execution.kernels.matching.registration import (
     has_op,
     torch_operators_only,
@@ -521,8 +524,8 @@ def test_native_spin_conditions(tmp_path: Path, device_name: str) -> None:
             positions, types, pbc=True, cell=cell, conditions=conditions
         )
         result = evaluate(frames)
-        expected = model(
-            positions, types, box=cell, do_atomic_virial=True, **conditions
+        expected = forward_graph(
+            model, positions, types, box=cell, do_atomic_virial=True, **conditions
         )
         assert_energy_response(result, expected, outputs, atol=1e-9, rtol=1e-9)
         assert abs(expected["energy"][0] - expected["energy"][1]) > 1e-6

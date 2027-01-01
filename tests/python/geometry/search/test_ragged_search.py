@@ -799,3 +799,66 @@ def test_neighbor_scan_partial_block() -> None:
     assert (maximum, total) == (4, 10)
     assert rows[0] == 0 and rows[-1] == total
     torch.testing.assert_close(rows.diff(), counts.long())
+
+
+@pytest.mark.cuda_ci
+@_REQUIRES_CUDA_OPS
+@_REQUIRES_CUDA_NV
+@pytest.mark.parametrize("method", ["dense", "nv"])
+@pytest.mark.parametrize(
+    ("length", "shell", "x"), [(17.0, 1, 17.0), (17.0, 1, -1e-18), (91 / 64, 3, -1e-18)]
+)
+def test_periodic_image_shells(
+    method: str, length: float, shell: int, x: float
+) -> None:
+    """The per-frame shell must survive a wider batch and an exact face tie."""
+    # In FP64, 17 * (1600 * (1 / 27200)) is just below one.
+    # The exact face wraps to zero. A negative infinitesimal wraps to
+    # the upper endpoint. At 91/64, multiplying by a rounded reciprocal
+    # puts an exact three-shell cutoff just above three.
+    cutoff = length * shell
+    coord = torch.tensor([[0, 0, 0], [x, 0, 0]], device="cuda", dtype=torch.float64)
+    atype = torch.zeros(2, device="cuda", dtype=torch.long)
+    cell = torch.diag_embed(coord.new_tensor([[length, 40, 40], [length / 2, 40, 40]]))
+    wrapped = [0.0, 0.0 if x == length else length]
+    expected = []
+    for src in range(2):
+        for dst in range(2):
+            for shift in range(-shell, shell + 1):
+                dx = wrapped[src] + length * shift - wrapped[dst]
+                if (src != dst or shift) and abs(dx) <= cutoff:
+                    expected.append((src, dst, dx))
+    for nf in (1, 2):
+        graph = build_ragged_neighbor_graph(
+            method, coord, atype, atype.new_tensor([2, 0][:nf]), cell[:nf], cutoff, None
+        )
+        src, dst = graph.edge_index[:, graph.edge_mask].tolist()
+        dx = graph.edge_vec[graph.edge_mask, 0].tolist()
+        assert sorted(zip(src, dst, dx, strict=True)) == sorted(expected)
+
+
+@pytest.mark.cuda_ci
+@_REQUIRES_CUDA_OPS
+@_REQUIRES_CUDA_NV
+def test_nv_image_count_limit() -> None:
+    """Reject excessive per-frame image counts before launching Toolkit-Ops."""
+    coord = torch.zeros((1, 3), dtype=torch.float64, device="cuda")
+    types = torch.zeros(1, dtype=torch.long, device="cuda")
+    counts = types.new_ones(1)
+    cell = torch.eye(3, dtype=coord.dtype, device=coord.device)[None]
+    with patch("nvalchemiops.torch.neighbors.neighbor_list") as search:
+        for length in (1e-3, 1e-23):
+            with pytest.raises(ValueError, match="image"):
+                build_ragged_neighbor_graph(
+                    "nv", coord, types, counts, cell * length, 1.0, None
+                )
+            with pytest.raises(ValueError, match="image"):
+                build_neighbor_graph_nv(coord[None], types[None], cell * length, 1.0)
+        search.assert_not_called()
+
+    # Scaling the cutoff with the lattice preserves six self images.
+    for scale in (1.0, 2.0**-32):
+        graph = build_ragged_neighbor_graph(
+            "nv", coord, types, counts, cell * scale, scale, None
+        )
+        assert int(graph.edge_mask.sum()) == 6

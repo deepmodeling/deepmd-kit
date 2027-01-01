@@ -279,8 +279,8 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
         return torch.autograd.grad(loss, parameters, allow_unused=True)
 
     rng = np.random.default_rng(13)
-    # Frame counts avoid small structural widths (1, 2, 3, 4, 8) so the first
-    # call hits no duck-shape coincidence with static feature dimensions.
+    # The first 5 x 4 nodes coincide with the fixed gram_index length.
+    # The following batches vary the node count independently of that buffer.
     compile_counts = []
     for nframes, nloc, cell in ((5, 4, 3.2), (7, 5, 3.4), (11, 6, 3.6)):
         coord = torch.tensor(

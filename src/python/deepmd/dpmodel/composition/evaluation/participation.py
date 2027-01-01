@@ -113,22 +113,65 @@ def learned_contributors(
                 yield term, elements & allowed, variable or weights is None
 
 
-def parameter_types(
+@dataclass(frozen=True)
+class ParameterPath:
+    """Element support for a local value, its response and a frame interaction."""
+
+    parameter: Array
+    values: set[str]
+    responses: set[str]
+    interaction: set[str]
+    block: tuple[BaseDescriptor, int] | None = None
+
+
+def parameter_paths(
     term: DPAtomicModel,
     included: set[str],
-) -> Iterator[tuple[Array, set[str], set[str]]]:
-    """Map the centers reading each parameter into the parent element names."""
+) -> Iterator[ParameterPath]:
+    """Declare each use separately so shared parameters retain every route."""
     names = term.get_type_map()
     declared = set()
     for component in (*term.descriptor.iter_leaf_descriptors(), term.fitting_net):
+        # The interaction reads descriptors directly, independently of the
+        # short-range energy fitting and its additive constants.
+        descriptor = component is not term.fitting_net
+        shared = term.has_long_range() and descriptor
+        conditional = set()
+        if descriptor:
+            blocks = component._parameter_blocks()
+            for index, (parameters, enabled) in enumerate(blocks):
+                active = included if enabled else set()
+                for parameter in parameters:
+                    conditional.add(parameter)
+                    yield ParameterPath(
+                        parameter,
+                        active,
+                        active,
+                        active if shared else set(),
+                        (component, index),
+                    )
         for parameter, values, responses in component.parameter_types():
-            declared.add(parameter)
+            conditional.add(parameter)
             direct = {names[i] for i in values} & included
             response = {names[i] for i in responses} & included
-            yield parameter, direct, response
+            interaction = direct if shared else set()
+            yield ParameterPath(parameter, direct, response, interaction)
+        declared.update(conditional)
+        for parameter in component.parameters():
+            declared.add(parameter)
+            if parameter not in conditional:
+                yield ParameterPath(
+                    parameter, included, included, included if shared else set()
+                )
+    if term.long_range is not None:
+        cancelled = term.long_range._cancelled_parameters()
+        for parameter in term.long_range.parameters():
+            declared.add(parameter)
+            active = set() if parameter in cancelled else included
+            yield ParameterPath(parameter, set(), set(), active)
     for parameter in term.parameters():
         if parameter not in declared:
-            yield parameter, included, included
+            yield ParameterPath(parameter, included, included, set())
 
 
 @dataclass(frozen=True)
@@ -140,9 +183,7 @@ class ElementBank:
     term: int
     mat_prob: float
     propagated: list[tuple[list[Any], tuple[float, ...]]]
-    exclusions: Any | None
-    frame_wide: bool
-    centers: tuple[bool, ...]
+    leaf: int
     edge_radius: float | None = None
 
 
@@ -155,22 +196,16 @@ def element_banks(model: Any) -> list[ElementBank]:
     # The backbone consumes both real and virtual types in a paired graph.
     type_map = model.atomic_model.get_type_map()
     found = []
-    for term, (atomic_model, included, _) in enumerate(
+    for term, (atomic_model, _, _) in enumerate(
         learned_contributors(model.atomic_model)
     ):
         own = atomic_model.get_type_map()
         order = source_rows_for_target_types(own, type_map)
-        for component in (
+        components = (
             *atomic_model.descriptor.iter_leaf_descriptors(),
             atomic_model.fitting_net,
-        ):
-            # A long-range interaction can mix the descriptor outputs of
-            # distinct centers even after the final local readout.
-            frame_wide = (
-                component is not atomic_model.fitting_net
-                and atomic_model.has_long_range()
-            )
-            centers = tuple(name in included for name in type_map)
+        )
+        for leaf, component in enumerate(components):
             if component is not atomic_model.fitting_net:
                 for table, radii, edge_radius in component.table_dependencies():
                     found.append(
@@ -179,17 +214,15 @@ def element_banks(model: Any) -> list[ElementBank]:
                             [index + 1 for index in order],
                             term,
                             0.0,
-                            [([table], () if frame_wide else radii)],
-                            component.emask,
-                            frame_wide,
-                            centers,
+                            [([table], radii)],
+                            leaf,
                             edge_radius,
                         )
                     )
             banks, slots = component.element_banks()
             if not banks:
                 continue
-            paths = [] if frame_wide else component.propagated_element_banks()
+            paths = component.propagated_element_banks()
             mapped = [slots[index] if index >= 0 else 0 for index in order]
             found.append(
                 ElementBank(
@@ -198,9 +231,7 @@ def element_banks(model: Any) -> list[ElementBank]:
                     term,
                     component.moe["mat_prob"],
                     paths,
-                    component.emask if paths else None,
-                    frame_wide,
-                    centers,
+                    leaf,
                 )
             )
     return found

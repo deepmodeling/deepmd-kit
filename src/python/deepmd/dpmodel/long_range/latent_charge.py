@@ -469,6 +469,25 @@ class LatentChargeLongRange(BaseLongRange):
             return (self._reciprocal_topology(),)
         return (ALL_PAIRS, self._reciprocal_topology())
 
+    def _couples_frame(self) -> bool:
+        return self.periodic or self.charge_constraint is not None
+
+    def _cancelled_parameters(self) -> set[Array]:
+        """Uniform redistribution cancels a shared additive charge offset.
+
+        Adding b to every valid charge increases the frame correction by b.
+        A multi-channel parameter still contributes through unconstrained
+        channels, and element-specific offsets need not be uniform.
+        """
+        net = self.charge_net
+        if self.charge_constraint is None or net.dim_out != 1 or not net.mixed_types:
+            return set()
+        return {
+            parameter
+            for parameter, values, responses in net.parameter_types()
+            if values and not responses
+        }
+
     def uses_charge_spin(self) -> bool:
         # A folded state stands in for the condition.
         return (

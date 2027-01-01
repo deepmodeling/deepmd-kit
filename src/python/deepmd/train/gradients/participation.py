@@ -5,8 +5,15 @@ from __future__ import (
     annotations,
 )
 
+from dataclasses import (
+    dataclass,
+)
+from functools import (
+    cached_property,
+)
 from typing import (
     TYPE_CHECKING,
+    NamedTuple,
 )
 
 import torch
@@ -15,7 +22,7 @@ from deepmd.dpmodel.composition.evaluation.participation import (
     element_banks,
     learned_contributors,
     learned_neighborhoods,
-    parameter_types,
+    parameter_paths,
     response_graphs,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
@@ -24,6 +31,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
 )
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_indices,
+)
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
+    ALL_PAIRS,
 )
 from deepmd.dpmodel.nn.experts.routing import (
     element_frames,
@@ -39,6 +49,22 @@ if TYPE_CHECKING:
     from deepmd.execution.geometry.batch import (
         BatchGraph,
     )
+
+
+@dataclass(frozen=True)
+class _Neighborhood:
+    """One learned term and the actual inputs of each descriptor leaf."""
+
+    descriptor: torch.nn.Module
+    paired: bool
+    graph: NeighborGraph
+    types: torch.Tensor
+    enabled: torch.Tensor | None
+    switches: tuple[tuple[NeighborGraph, torch.Tensor], ...]
+
+    @cached_property
+    def leaves(self) -> tuple[tuple[torch.nn.Module, NeighborGraph], ...]:
+        return tuple(response_graphs(self.descriptor, self.graph, paired=self.paired))
 
 
 class _Sites:
@@ -100,6 +126,55 @@ class _Sites:
         restored = self.types.new_zeros(self.types.shape, dtype=torch.bool)
         restored.view(-1)[batch.node_index] = mask
         return restored
+
+    def _partners(
+        self, selected: torch.Tensor, exclusions: torch.nn.Module | None
+    ) -> torch.Tensor:
+        """Find sites with a distinct selected partner without forming all pairs."""
+        if exclusions is None:
+            if self.frame_id is None:
+                count = selected.sum(dim=1, keepdim=True)
+            else:
+                counts = self.types.new_zeros(self.frames)
+                counts.scatter_add_(0, self.frame_id, selected.to(counts.dtype))
+                count = counts[self.frame_id]
+            return count > selected.long()
+
+        # Count selected partners by frame and element, then discard the
+        # site itself only when its diagonal type pair is permitted.
+        keep = exclusions.table
+        frames = self.frame_id
+        if frames is None:
+            frames = torch.arange(
+                self.frames, dtype=torch.int64, device=self.types.device
+            )[:, None]
+        index = frames * len(keep) + self.types.masked_fill(~selected, 0)
+        counts = self.types.new_zeros(self.frames * len(keep))
+        counts.scatter_add_(0, index.flatten(), selected.flatten().to(counts.dtype))
+        allowed = (counts.view(self.frames, 1, -1) * keep).sum(dim=2)
+        own = selected & keep.diagonal()[self.types].bool()
+        return allowed[frames, self.types] > own.long()
+
+    def interaction_centers(
+        self,
+        interaction: torch.nn.Module,
+        exclusions: torch.nn.Module | None,
+        centers: torch.Tensor,
+        observed: torch.Tensor,
+        derivative: torch.Tensor,
+    ) -> torch.Tensor:
+        """Select both endpoints, including reads through constrained charges."""
+        if interaction.required_topologies() != (ALL_PAIRS,):
+            return self.expand(self.collapse(observed & centers)) & centers
+        endpoints = self._partners(centers, exclusions) & centers
+        if interaction._couples_frame():
+            # A charge variation at any site affects every interacting pair.
+            frames = self.collapse(observed & endpoints) | (
+                self.collapse(derivative & centers) & self.collapse(endpoints)
+            )
+            return self.expand(frames) & centers
+        selected = (observed | derivative) & endpoints
+        return selected | (self._partners(selected, exclusions) & centers)
 
     def selections(
         self,
@@ -187,10 +262,8 @@ class _Sites:
 
     def response_centers(
         self,
-        term: torch.nn.Module,
         batch: BatchGraph,
-        graph: NeighborGraph,
-        types: torch.Tensor,
+        neighborhood: _Neighborhood,
         responses: torch.Tensor,
         positions: dict[str, torch.Tensor | bool],
     ) -> torch.Tensor:
@@ -200,14 +273,10 @@ class _Sites:
         the previous features of its source and retains the center residual.
         Magnetic responses can read a local moment without an edge.
         """
-        if term.has_long_range():
-            return self.expand(self.collapse(responses))
         observed = responses.flatten()
         centers = torch.zeros_like(observed)
-        for descriptor, child in response_graphs(
-            term.descriptor, graph, paired=self.pairs is not None
-        ):
-            layers = descriptor.response_layers(child, types)
+        for descriptor, child in neighborhood.leaves:
+            layers = descriptor.response_layers(child, neighborhood.types)
             if layers is None:
                 return self.expand(self.collapse(responses))
             src, dst = child.edge_index
@@ -227,11 +296,20 @@ class _Sites:
         return centers.view_as(responses)
 
 
+class _Selection(NamedTuple):
+    """Supervised centers grouped by the part of the energy that reads them."""
+
+    value: torch.Tensor
+    response: torch.Tensor
+    interaction: torch.Tensor | None
+
+
 class _Dependencies:
     """Keep value and response paths separate until each term has selected sites."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    def __init__(self, model: torch.nn.Module, device: torch.device) -> None:
         names = model.atomic_model.get_type_map()
+        self.exclusions = model.atomic_model.pair_excl
         self.virtual_scale = (
             model.virtual_scale_mask if model.site_offsets is not None else None
         )
@@ -239,30 +317,163 @@ class _Dependencies:
         self.terms = [term for term, _, _ in terms]
         self.variable = any(variable for _, _, variable in terms)
         self.width = len(names) + 1
+        self.kinds = 3 if any(term.has_long_range() for term in self.terms) else 2
+        self.site_count = self.kinds * self.width * len(terms)
+        self.count = self.site_count
+        self.blocks = {}
+        self.centers = {}
         sources: dict[torch.nn.Parameter, set[int]] = {}
         response_parameters = set()
-        self.value_only = set()
+        self.routes = {}
         for index, (term, included, variable) in enumerate(terms):
-            for parameter, values, responses in parameter_types(term, included):
+            for path in parameter_paths(term, included):
+                parameter = path.parameter
                 if not parameter.requires_grad:
                     continue
-                if not responses:
-                    self.value_only.add((index, parameter))
-                if responses or (variable and values):
+                if path.responses or path.interaction or (variable and path.values):
                     response_parameters.add(parameter)
                 indices = sources.setdefault(parameter, set())
-                for kind, elements in enumerate((values, responses)):
-                    offset = (2 * index + kind) * self.width
+                if path.block is not None and path.values:
+                    leaf, block = path.block
+                    blocks = self.blocks.setdefault(index, {}).setdefault(leaf, {})
+                    if block not in blocks:
+                        blocks[block] = self.count
+                        self.count += 1
+                    indices.add(blocks[block])
+                    continue
+                for kind, elements in enumerate(
+                    (path.values, path.responses, path.interaction)
+                ):
+                    if not elements:
+                        continue
+                    self.routes.setdefault((index, parameter), set()).add(kind)
+                    offset = (self.kinds * index + kind) * self.width
                     indices.update(
                         offset + i for i, name in enumerate(names) if name in elements
                     )
+            if (
+                index in self.blocks
+                or term.has_long_range()
+                or not included.issuperset(names)
+            ):
+                self.centers[index] = torch.tensor(
+                    [*(name in included for name in names), False],
+                    dtype=torch.bool,
+                    device=device,
+                )
         self.no_response = sources.keys() - response_parameters
         groups: dict[tuple[int, ...], list[torch.nn.Parameter]] = {}
         for parameter, indices in sources.items():
             groups.setdefault(tuple(sorted(indices)), []).append(parameter)
         self.inactive = set(groups.pop((), ()))
         self._groups = groups
-        self.count = 2 * self.width * len(terms) if groups else 0
+        if not groups:
+            self.count = self.site_count = 0
+
+    def mark_sites(
+        self,
+        flags: torch.Tensor,
+        layout: _Sites,
+        batch: BatchGraph | None,
+        neighborhoods: tuple[_Neighborhood, ...],
+        observed: dict[str, torch.Tensor | bool],
+        atomic_outputs: set[str] | None,
+    ) -> list[_Selection]:
+        """Bind observations to value, response and interaction paths per term."""
+        direct, response = layout.selections(observed, atomic_outputs)
+        present = flags[: self.site_count].view(-1, self.kinds, self.width)
+        selections = []
+        for term, component in enumerate(self.terms):
+            value, derivative = direct, response
+            if batch is not None and atomic_outputs is None:
+                neighborhood = neighborhoods[term]
+                if observed.keys() - {"energy", "atom_energy"}:
+                    derivative = layout.response_centers(
+                        batch, neighborhood, response, observed
+                    )
+                if neighborhood.enabled is not None:
+                    active = layout.restore(neighborhood.enabled, batch)
+                    varying = layout.switch_centers(
+                        batch, neighborhood.switches, response, observed
+                    )
+                    derivative = derivative & active
+                    value = (direct | varying) & active
+            interaction = None
+            if component.has_long_range():
+                interaction = layout.interaction_centers(
+                    component.long_range,
+                    self.exclusions,
+                    self.centers[term][layout.types],
+                    value | response,
+                    derivative,
+                )
+            selection = _Selection(value, derivative, interaction)
+            selections.append(selection)
+            if not self.count:
+                continue
+            for kind, mask in enumerate(selection):
+                if mask is not None:
+                    present[term, kind, layout.types.masked_fill(~mask, -1)] = 1
+            if term in self.blocks:
+                if batch is None:
+                    raise RuntimeError(
+                        "Parameter block selection requires the forward graph"
+                    )
+                self.mark_blocks(
+                    flags,
+                    term,
+                    layout,
+                    batch,
+                    neighborhoods[term],
+                    selection,
+                    response,
+                    observed,
+                )
+        return selections
+
+    def mark_blocks(
+        self,
+        flags: torch.Tensor,
+        term: int,
+        layout: _Sites,
+        batch: BatchGraph,
+        neighborhood: _Neighborhood,
+        selection: _Selection,
+        response: torch.Tensor,
+        positions: dict[str, torch.Tensor | bool],
+    ) -> None:
+        """Intersect each block with the centers that read its output."""
+        component = self.terms[term]
+        centers = self.centers[term][layout.types]
+        value = selection.value
+        if selection.interaction is not None:
+            value = value | selection.interaction
+        selected = (centers & value).flatten()
+        derivative = (centers & selection.response).flatten()
+        if batch.node_index is not None:
+            selected = selected[batch.node_index]
+            derivative = derivative[batch.node_index]
+        fitting = component.fitting_net
+        for leaf, child in neighborhood.leaves:
+            blocks = self.blocks[term].get(leaf)
+            if not blocks:
+                continue
+            incident = None
+            if fitting._affine_descriptor():
+                src, dst = child.edge_index
+                if batch.node_index is not None:
+                    src, dst = batch.node_index[src], batch.node_index[dst]
+                incident = layout.incident_edges(
+                    child, src, dst, response.flatten(), positions
+                )
+            support = leaf._block_support(child, neighborhood.types, incident)
+            for block, (actual, isolated, varying) in enumerate(support):
+                if block not in blocks:
+                    continue
+                active = (selected & actual) | (derivative & varying)
+                if fitting.needs_vacuum_descriptor():
+                    active |= selected & isolated
+                flags[blocks[block]] |= active.any()
 
     def discard_inactive_gradients(self, flags: torch.Tensor) -> None:
         """Remove gradients materialized by batched projections on unused sites."""
@@ -330,51 +541,43 @@ class ElementRows:
         models: torch.nn.ModuleDict,
         device: torch.device,
     ) -> None:
-        self._readouts = {key: _Dependencies(model) for key, model in models.items()}
+        self._readouts = {
+            key: _Dependencies(model, device) for key, model in models.items()
+        }
         self._models = {}
-        self._exclusions = {}
         self._atomic_outputs = {}
-        self._centers = {}
         references = {}
         for key, model in models.items():
             banks = element_banks(model)
             if model.atomic_model.fitting_output_def().is_energy():
                 self._models[key] = model.atomic_model
             else:
+                if self._readouts[key].blocks:
+                    self._models[key] = model.atomic_model
                 self._atomic_outputs[key] = {
                     name
                     for name, spec in model.output_specs.items()
                     if "atom" in spec.axes
                 }
-            for component, bank in enumerate(banks):
+            for bank in banks:
                 paths = {}
                 for parameters, radii in bank.propagated:
                     self._models[key] = model.atomic_model
-                    self._exclusions[key, component] = bank.exclusions
                     for parameter in parameters:
                         # A router reused across layers reaches the union
                         # through the longest path, declared first.
                         paths.setdefault(
-                            parameter, (component, radii, bank.edge_radius)
+                            parameter, (bank.leaf, radii, bank.edge_radius)
                         )
-                if not all(bank.centers) and (key, bank.term) not in self._centers:
-                    self._centers[key, bank.term] = torch.tensor(
-                        [*bank.centers, False], dtype=torch.bool, device=device
-                    )
                 for parameter in bank.parameters:
                     if not parameter.requires_grad:
                         continue
-                    if bank.frame_wide:
-                        source = "frame"
-                    elif (bank.term, parameter) in self._readouts[key].value_only:
-                        source = "value"
-                    else:
-                        source = "site"
+                    sources = self._readouts[key].routes.get((bank.term, parameter), ())
                     route = (
                         key,
                         bank.term,
                         bank.mat_prob,
-                        source,
+                        tuple(sorted(sources)),
                         paths.get(parameter),
                         tuple(bank.slots),
                     )
@@ -470,35 +673,23 @@ class ElementRows:
                     for name, mask in positions.items()
                     if (name == "hvp") == (index > 0)
                 }
-            direct, response = layout.selections(
-                observed, self._atomic_outputs.get(key)
-            )
             neighborhoods = ()
             if batch is not None:
-                neighborhoods = tuple(
-                    learned_neighborhoods(self._models[key], batch.graph, batch.atype)
+                inputs = learned_neighborhoods(
+                    self._models[key], batch.graph, batch.atype
                 )
-            selections = {}
-            for term, component in enumerate(readout.terms):
-                value, derivative = direct, response
-                if neighborhoods and key not in self._atomic_outputs:
-                    graph, nodes, enabled, switches = neighborhoods[term]
-                    if observed.keys() - {"energy", "atom_energy"}:
-                        derivative = layout.response_centers(
-                            component, batch, graph, nodes, response, observed
-                        )
-                    if enabled is not None:
-                        active = layout.restore(enabled, batch)
-                        varying = layout.switch_centers(
-                            batch, switches, response, observed
-                        )
-                        derivative = derivative & active
-                        value = (direct | varying) & active
-                selections[term] = value, derivative
-                if readout.count:
-                    present = local[: readout.count].view(-1, 2, readout.width)
-                    for kind, mask in enumerate((value, derivative)):
-                        present[term, kind, layout.types.masked_fill(~mask, -1)] = 1
+                neighborhoods = tuple(
+                    _Neighborhood(term.descriptor, layout.pairs is not None, *data)
+                    for term, data in zip(readout.terms, inputs, strict=True)
+                )
+            selections = readout.mark_sites(
+                local,
+                layout,
+                batch,
+                neighborhoods,
+                observed,
+                self._atomic_outputs.get(key),
+            )
             if key in self._lookups:
                 self._mark_rows(
                     rows, key, layout, selections, observed, draws, batch, neighborhoods
@@ -515,22 +706,27 @@ class ElementRows:
         flags: torch.Tensor,
         key: str,
         layout: _Sites,
-        selections: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        selections: list[_Selection],
         positions: dict[str, torch.Tensor | bool],
         draws: tuple[torch.Tensor | None, ...] | None,
         batch: BatchGraph | None,
-        neighborhoods: tuple,
+        neighborhoods: tuple[_Neighborhood, ...],
     ) -> None:
         term_sites = {}
         projections = {}
         for term, probability, source, path, lookup in self._lookups[key]:
-            direct, response = selections[term]
-            if term not in term_sites:
-                sites = direct | response
-                centers = self._centers.get((key, term))
-                selected = sites if centers is None else sites & centers[layout.types]
-                term_sites[term] = selected, layout.collapse(selected)
-            selected, frames = term_sites[term]
+            if (term, source) not in term_sites:
+                if not source:
+                    continue
+                masks = selections[term]
+                selected = masks[source[0]]
+                for kind in source[1:]:
+                    selected = selected | masks[kind]
+                centers = self._readouts[key].centers.get(term)
+                if centers is not None:
+                    selected = selected & centers[layout.types]
+                term_sites[term, source] = selected, layout.collapse(selected)
+            selected, frames = term_sites[term, source]
             keep = element_frames(
                 draws[term] if draws is not None else None, probability
             )
@@ -539,25 +735,23 @@ class ElementRows:
             if path is not None and (
                 self._readouts[key].variable
                 or path[2] is not None
-                or (key, term) in self._centers
+                or term in self._readouts[key].centers
                 or positions.keys() - {"energy"}
                 or key in self._atomic_outputs
             ):
-                component, radii, edge_radius = path
-                if component not in projections:
-                    graph, types, _, _ = neighborhoods[term]
-                    projections[component] = _Projection(
+                leaf, radii, edge_radius = path
+                route = term, leaf, source
+                if route not in projections:
+                    descriptor, graph = neighborhoods[term].leaves[leaf]
+                    projections[route] = _Projection(
                         graph,
-                        types,
-                        self._exclusions[key, component],
+                        neighborhoods[term].types,
+                        descriptor.emask,
                         batch.node_index,
-                        nodes.expand_as(selected) if source == "frame" else selected,
+                        selected,
                     )
-                selected = projections[component].sources(radii, edge_radius)
-            if source != "frame" or path is not None:
-                nodes = nodes & selected
-            if source == "value":
-                nodes = nodes & direct
+                selected = projections[route].sources(radii, edge_radius)
+            nodes = nodes & selected
             flags[lookup[layout.types.masked_fill(~nodes, -1)]] = 1
 
     def select(

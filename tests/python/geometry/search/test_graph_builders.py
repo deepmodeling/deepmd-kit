@@ -151,7 +151,7 @@ def test_cell_pair_identity() -> None:
 @pytest.mark.native_cpu_ci
 @requires_cell
 def test_cell_cutoff_preserves_cartesian_endpoints_across_frames() -> None:
-    """The endpoint difference rounds to 12 before subtracting a cell of 10."""
+    """Raw Cartesian candidates and wrapped physical displacements round differently."""
     for frames, width in ((1, 2), (2, 2), (1, 3)):
         coord = torch.zeros((frames, width, 3), dtype=torch.float64)
         coord[:, 0, 0] = 1.0 - 2**-51
@@ -162,6 +162,22 @@ def test_cell_cutoff_preserves_cartesian_endpoints_across_frames() -> None:
         box = (
             (10 * torch.eye(3, dtype=coord.dtype)).repeat(frames, 1, 1).requires_grad_()
         )
+        # On the supplied endpoints the difference rounds to exactly 12
+        # before subtracting the lattice vector of length 10.
+        for points, cell in zip(coord, box, strict=True):
+            dst, src, shifts = cell_graph_builder.cell_search_ijs(points[:2], cell, 2.0)
+            raw = points[src] - points[dst] + shifts.to(points) @ cell
+            assert dst.tolist() == [0, 1] and src.tolist() == [1, 0]
+            assert raw[:, 0].tolist() == [2.0, -2.0]
+
+        # Wrapping 13 to 3 first gives 2 + 2**-51, outside the closed ball.
+        outside = build_neighbor_graph_for_method(
+            "cell", coord, types, box, 2.0, None, canonicalize=True
+        )
+        assert not outside.edge_mask.any()
+        coord = coord.detach().clone()
+        coord[:, 0, 0] = 1.0
+        coord.requires_grad_()
         graph = build_neighbor_graph_for_method(
             "cell", coord, types, box, 2.0, None, canonicalize=True
         )

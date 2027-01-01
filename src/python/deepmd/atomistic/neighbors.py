@@ -109,7 +109,9 @@ def validate_selected_rows(
     limit = sum(neighbor_slots)
     rows = torch.arange(offsets.shape[0], dtype=torch.int64, device=types.device)
     index = torch.arange(source.shape[0], dtype=torch.int64, device=types.device)
-    dst = index // limit
+    # Nonnegative record indices allow truncating integer division. It keeps
+    # the row index explicit before vectorized gather bounds checks in Inductor.
+    dst = torch.div(index, limit, rounding_mode="trunc")
     hole = source == -1
     # Validate all values together, substituting the center before any
     # gather so even a malformed index is safe on asynchronous devices.

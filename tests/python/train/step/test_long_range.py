@@ -292,9 +292,11 @@ def _shared_potential_config() -> dict:
 
 
 @pytest.mark.usefixtures("deterministic_reductions")
-@pytest.mark.parametrize("component", ["charge_net", "kernel"])
+@pytest.mark.parametrize(
+    ("component", "channels"), [("charge_net", 1), ("charge_net", 2), ("kernel", 1)]
+)
 def test_shared_interaction_component(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str, channels: int
 ) -> None:
     """Only the referenced network shares parameters and input moments on restart."""
     from tests.cases.training.restart import (
@@ -312,6 +314,8 @@ def test_shared_interaction_component(
     model = config["model"]
     shared = model["shared_dict"]
     interaction = shared.pop(model.pop("long_range"))
+    if channels > 1:
+        interaction["channels"] = channels
     fitting = shared.pop("my_fitting")
     shared["common"] = (
         interaction["charge_net"] if component == "charge_net" else {"type": "les"}
@@ -352,8 +356,14 @@ def test_shared_interaction_component(
     left, right = a.long_range, b.long_range
     common = set(getattr(left, component).parameters())
     assert common and common == set(left.parameters()).intersection(right.parameters())
-    assert all(resumed.optimizer.state[p]["step"] == 1 for p in common)
     x, y = left.charge_net, right.charge_net
+    # Neutrality removes the shared offset only when every channel is
+    # constrained. A second channel still reads the same bias parameter.
+    for parameter in common:
+        if channels == 1 and parameter is x.nets[0].output_layer.b:
+            assert parameter not in resumed.optimizer.state
+        else:
+            assert resumed.optimizer.state[parameter]["step"] == 1
     assert x.default_fparam_tensor.item() == 2 and y.default_fparam_tensor.item() == 6
     if component == "charge_net":
         assert type(left.kernel) is not type(right.kernel)

@@ -73,15 +73,19 @@ def test_dpa4_mesh_and_cluster(tmp_path: Path) -> None:
     perturb_parameters(model, 103)
     xyz, types, cell = (torch.from_numpy(value) for value in _periodic_case())
     direct = forward_graph(model, xyz, types, box=cell)
+    expected = forward_graph(model, xyz, types, do_atomic_virial=True)
     assert direct["force"].abs().max() > 1e-6
     frozen = freeze_frames(model, tmp_path / "periodic.pt2", periodic="pme")
     assert model.atomic_model.long_range.k_grid_mode == "ragged"
-    expected = forward_graph(model, xyz, types, do_atomic_virial=True)
+    restored = forward_graph(model, xyz, types, box=cell)
+    for name in ("energy", "force", "virial"):
+        torch.testing.assert_close(restored[name], direct[name], rtol=0, atol=0)
     assert_energy_response(frozen(AtomicFrames(xyz, types)), expected)
     model.atomic_model.long_range.use_mesh_evaluation()
     mesh = forward_graph(model, xyz, types, box=cell, do_atomic_virial=True)
     actual = frozen(AtomicFrames(xyz, types, cell=cell, pbc=True))
     assert_energy_response(actual, mesh)
+    assert_energy_response(frozen(AtomicFrames(xyz, types)), expected)
     torch.testing.assert_close(
         actual["energy"],
         direct["energy"].reshape_as(actual["energy"]),

@@ -19,6 +19,9 @@ from deepmd.atomistic.cell import (
 from deepmd.atomistic.neighbors import (
     NeighborList,
 )
+from deepmd.dpmodel.neighbor.local.images import (
+    frame_image_bounds,
+)
 from deepmd.dpmodel.neighbor.local.selection import (
     finalize_neighbor_graph,
 )
@@ -126,6 +129,17 @@ def batch_neighbor_matrix(
 
     device = positions.device
     periodic = cell is not None
+    if periodic and shift_range is None:
+        # A naive matrix counts one of each pair of opposite shifts plus
+        # the origin. Check the product before any narrowing or allocation.
+        bounds = frame_image_bounds(cell, rcut)
+        total = (2 * bounds.double() + 1).prod(dim=-1)
+        half = (total + 1) * 0.5
+        max_half_sh = int(half.amax()) if half.numel() else 0
+        if max_half_sh > 2**31 - 1:
+            raise ValueError("NV periodic image count exceeds the signed int32 range")
+        shift_range = bounds.int()
+        num_half_shifts = half.int()
     layout = (device, len(positions), len(batch_ptr), widest, periodic, rcut)
     if capacity is None:
         capacity = initial_nv_capacity(rcut)

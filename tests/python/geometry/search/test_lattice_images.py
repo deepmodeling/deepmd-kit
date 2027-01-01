@@ -396,7 +396,12 @@ class TestFromDenseQuartet(unittest.TestCase):
 
 @pytest.mark.parametrize(
     ("method", "periodic", "exclude"),
-    [("dense", False, (0, 1)), ("dense", True, (0, 0)), ("ase", False, (0, 1))],
+    [
+        ("dense", False, (0, 1)),
+        ("dense", True, (0, 0)),
+        ("ase", False, (0, 1)),
+        ("ase", True, (0, 0)),
+    ],
 )
 def test_graph_exclusions_and_canonical_offsets(
     method: str, periodic: bool, exclude: tuple[int, int]
