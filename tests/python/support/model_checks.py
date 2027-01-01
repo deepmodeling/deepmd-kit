@@ -146,12 +146,12 @@ class ModelTestCase(ModelMetadata):
             self._assert_predictions(single, middle, atol)
             nlist = rng.permutation(nlist, axis=-1)
 
-        # The restored model builds its own neighborhood. The original evaluates
-        # the same periodic images in a different slot order.
+        # The restored model builds its own neighborhood. The original
+        # ranks the same physical images from shuffled candidate rows.
         self._assert_predictions(
             expected, self.forward_wrapper(self.restored)(**inputs, **options), atol
         )
-        neighbors = FixedNeighbors(coord, atype, nlist, mapping)
+        neighbors = FixedNeighbors(coord, atype, nlist, mapping, selected=False)
         self._assert_predictions(
             expected, self._external_prediction(self.module, inputs, neighbors), atol
         )

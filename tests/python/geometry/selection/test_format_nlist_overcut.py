@@ -46,7 +46,7 @@ def test_overcut_matches_canonical() -> None:
     assert (np.linalg.norm(displacement, axis=1) > rcut).any()
     for rows in (extended.slots, extended.slots[..., ::-1]):
         provider = FixedNeighbors(
-            extended.positions, extended.types, rows, extended.owners
+            extended.positions, extended.types, rows, extended.owners, selected=False
         )
         actual = model(coord, atype, cell, neighbor_list=provider)
         for key in ("energy", "atom_energy"):
