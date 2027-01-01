@@ -5,6 +5,9 @@ import json
 import subprocess
 import sys
 import textwrap
+from dataclasses import (
+    replace,
+)
 from pathlib import (
     Path,
 )
@@ -64,7 +67,18 @@ def test_show_deployment_without_torch(
         for name in ("second", "first")
     )
     path = tmp_path / "model.pt2"
-    write(path, Manifest("model", "water", ("O", "H"), 6.0, entries), (b"A", b"B"))
+    domain = replace(
+        entries[0],
+        layout="domain",
+        inputs=frame_inputs("float64", periodic=False, candidates=True),
+        edge_count=0,
+        exchange={"energy": "frame_sum"},
+    )
+    write(
+        path,
+        Manifest("model", "water", ("O", "H"), 6.0, (domain, entries[1])),
+        (b"A", b"B"),
+    )
     result = subprocess.run(
         [
             sys.executable,
@@ -82,6 +96,7 @@ def test_show_deployment_without_torch(
     assert fields["type-map"] == ["O", "H"]
     deployment = fields["deployment"]
     assert deployment["cutoff"] == 6.0
+    assert deployment["entries"][0]["exchange"] == {"energy": "frame_sum"}
     assert [entry["entry_id"] for entry in deployment["entries"]] == ["second", "first"]
     main(["show", str(path), "deployment", "--task", "water", "-v", "ERROR"])
     text = capsys.readouterr().out

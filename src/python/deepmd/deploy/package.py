@@ -221,17 +221,20 @@ class Package:
         return self._archive.open(self._root + entry.program)
 
 
-def _encode(value: object) -> dict:
+def as_record(value: object) -> Any:
+    """Convert an immutable deployment declaration to plain JSON-compatible values."""
     if is_dataclass(value):
         return {
-            field.name: item
+            field.name: as_record(item)
             for field in fields(value)
             if (item := getattr(value, field.name)) is not None
             or field.default is MISSING
         }
     if isinstance(value, Mapping):
-        return dict(value)
-    raise TypeError(f"Unsupported deployment value {type(value)}")
+        return {key: as_record(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(map(as_record, value))
+    return value
 
 
 def _immutable(value: Any) -> Any:
@@ -251,9 +254,7 @@ def write(path: Path, info: Manifest, programs: tuple[bytes, ...]) -> None:
     )
 
     with PT2ArchiveWriter(str(path)) as archive:
-        archive.write_string(
-            _MANIFEST, json.dumps(info, default=_encode, allow_nan=False)
-        )
+        archive.write_string(_MANIFEST, json.dumps(as_record(info), allow_nan=False))
         for entry, program in zip(info.entries, programs, strict=True):
             archive.write_bytes(entry.program, program)
 

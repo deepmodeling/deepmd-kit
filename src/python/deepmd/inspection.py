@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 from dataclasses import (
-    asdict,
     dataclass,
 )
 from itertools import (
@@ -220,6 +219,7 @@ def deployment_report(
 ) -> dict[str, Any]:
     """Describe the selected program without binding a runtime or loading weights."""
     from deepmd.deploy.package import (
+        as_record,
         inspect,
     )
 
@@ -233,6 +233,6 @@ def deployment_report(
         fields["deployment"] = {
             "task": info.task,
             "cutoff": info.cutoff,
-            "entries": [asdict(entry) for entry in info.entries],
+            "entries": [as_record(entry) for entry in info.entries],
         }
     return {"multitask": False, "tasks": {info.task or DEFAULT_TASK_KEY: fields}}
