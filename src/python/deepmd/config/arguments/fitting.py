@@ -17,6 +17,7 @@ from deepmd.config.model import (
     FITTING_FIELD_ALIASES,
 )
 from deepmd.dpmodel.fitting import (
+    BaseFitting,
     DipoleFitting,
     DOSFittingNet,
     EnergyFittingNet,
@@ -79,7 +80,7 @@ doc_fitting_unimol_pretrain = (
     "denoising and pairwise distance prediction."
 )
 
-fitting_args_plugin = ArgsPlugin()
+fitting_args_plugin = ArgsPlugin(BaseFitting)
 
 
 _ACTIVATION = (

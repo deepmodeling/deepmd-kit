@@ -111,9 +111,11 @@ represent, override `validate_compression()` to raise `NotImplementedError`
 with the reason. Automatic freezing, explicit compression and compositions
 all respect this check.
 
-In an empty working directory, create `extension/pyproject.toml`. The
-`deepmd.components` entry point name matches the descriptor type in
-the training input.
+In an empty working directory, create `extension/pyproject.toml`.
+Use an entry point in `deepmd.components.descriptor` for each accepted
+descriptor name. The canonical name and its aliases must point to the same
+declaration in the same distribution. The categories `model`, `descriptor`,
+`fitting`, `long_range` and `interaction_kernel` have separate names.
 
 ```toml
 [build-system]
@@ -125,27 +127,26 @@ name = "bounded-center"
 version = "0.1"
 dependencies = ["deepmd-kit"]
 
-[project.entry-points."deepmd.components"]
-bounded_center = "bounded_center"
+[project.entry-points."deepmd.components.descriptor"]
+bounded_center = "bounded_center:declaration"
 
 [tool.setuptools]
 py-modules = ["bounded_center"]
 ```
 
-Save the following module as `extension/bounded_center.py`. It reuses
-the DPA4C input schema and deserializer. The serialized type identifies
-the extension on reload. This example registers a PyTorch implementation.
-For NumPy evaluation of a portable `.dp` file, also register a definition
-with `deepmd.dpmodel.descriptor.BaseDescriptor`.
+Save the following module as `extension/bounded_center.py`.
+The declaration reuses the DPA4C field factory and supplies the class that
+implements the transformation. The serialized type identifies the extension
+on reload. A descriptor overriding `call` must also implement `call_graph`
+so that graph evaluation uses the same equation.
 
 ```python
 import torch
 
-from deepmd.config.arguments.descriptor import descrpt_args_plugin, descrpt_dpa4c_args
-from deepmd.execution.descriptors import BaseDescriptor, DescrptDPA4C
+from deepmd.dpmodel import Component, lookup
+from deepmd.execution.descriptors import DescrptDPA4C
 
 
-@BaseDescriptor.register("bounded_center")
 class BoundedCenter(DescrptDPA4C):
     def build_center_type_features(
         self,
@@ -160,8 +161,18 @@ class BoundedCenter(DescrptDPA4C):
         return {**super().serialize(), "type": "bounded_center"}
 
 
-descrpt_args_plugin.register("bounded_center")(descrpt_dpa4c_args)
+declaration = Component(
+    "descriptor",
+    "bounded_center",
+    BoundedCenter,
+    lookup("descriptor", "dpa4c").fields,
+)
 ```
+
+To offer an alias, add it to the declaration's `aliases` tuple and give it
+the same entry point target in `pyproject.toml`. DeePMD-kit saves the canonical
+name. A name already used by a built-in component or a second distribution
+in the same category causes a lookup error identifying both providers.
 
 Install the extension from its parent directory in the environment with
 DeePMD-kit installed. Extract a fresh example so the training outputs

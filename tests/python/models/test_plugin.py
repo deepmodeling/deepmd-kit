@@ -1,24 +1,21 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""A component is discovered by its requested type and registers its own schema."""
+"""Component declaration, composition and reload from an installed distribution."""
 
 import json
 import subprocess
 import sys
-from importlib import (
-    metadata,
+from contextlib import (
+    redirect_stdout,
+)
+from io import (
+    StringIO,
 )
 from pathlib import (
     Path,
 )
-from unittest.mock import (
-    Mock,
-    patch,
-)
 
-
-def test_descriptor_loads_selected_component() -> None:
-    """Use a fresh interpreter to exercise first use without resetting modules."""
-    subprocess.run([sys.executable, __file__, "descriptor"], check=True)
+import numpy as np
+import pytest
 
 
 def test_atomic_extension_folds_its_own_vacuum_energy() -> None:
@@ -53,43 +50,61 @@ def test_atomic_extension_folds_its_own_vacuum_energy() -> None:
     torch.testing.assert_close(fitting.bias_atom_e, expected)
 
 
-def test_training_loads_selected_component(tmp_path: Path) -> None:
-    """An entry point can supply both a descriptor and its training schema."""
+def test_installed_components(tmp_path: Path) -> None:
+    """Use the same alias in two categories and reload by canonical name."""
+    from ...cases.data.columns import (
+        write_system,
+    )
     from ...cases.training.config import (
         _make_config,
         se_a_water_model,
     )
 
-    config = _make_config(numb_steps=1, model=se_a_water_model())
-    config["model"]["descriptor"]["type"] = "external_alias"
-    config["model"]["info"] = {"type": "unused"}
+    package = Path(__file__).parents[2] / "cases/models/extension"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-index",
+            "--no-deps",
+            "--no-build-isolation",
+            "--target",
+            "installed",
+            str(package),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    coords = np.array([[0, 0, 0, 1.0, 0, 0], [0, 0, 0, 1.2, 0, 0]])
+    labels = np.array([[1.0, -3.0], [4.0, 1.0]])
+    write_system(
+        tmp_path / "samples",
+        np.array([0, 1]),
+        [{"coord": coords, "responses": labels}],
+        type_map=["O", "H"],
+    )
+    (tmp_path / "samples/nopbc").touch()
+    model = se_a_water_model()
+    model["descriptor"]["type"] = "external_alias"
+    model["fitting_net"] = {"type": "external_alias"}
+    model["info"] = {"type": "unused"}
+    config = _make_config("samples", numb_steps=1, model=model)
+    del config["training"]["validation_data"]
+    config["training"]["training_data"]["batch_size"] = 2
+    config["loss"] = {"type": "property", "loss_func": "mse"}
     (tmp_path / "input.json").write_text(json.dumps(config))
-    subprocess.run([sys.executable, __file__, "train"], cwd=tmp_path, check=True)
-    assert (tmp_path / "model.ckpt-1.pt").is_file()
-
-
-def _register_descriptor() -> None:
-    from deepmd.config.arguments.descriptor import (
-        descrpt_args_plugin,
-        descrpt_se_a_args,
+    for action in ("train", "test"):
+        subprocess.run([sys.executable, __file__, action], cwd=tmp_path, check=True)
+    results = np.stack(
+        [np.loadtxt(tmp_path / f"result.property.out.{i}") for i in range(len(coords))]
     )
-    from deepmd.execution.descriptors import (
-        BaseDescriptor,
-    )
-
-    # Plugin initialization can itself query a built-in class.
-    @BaseDescriptor.register("external")
-    class ExternalDescriptor(BaseDescriptor.get_class_by_type("se_e2_a")):
-        def serialize(self) -> dict:
-            return {**super().serialize(), "type": "external"}
-
-    descrpt_args_plugin.register("external", alias=["external_alias"])(
-        descrpt_se_a_args
-    )
+    np.testing.assert_allclose(results[:, :, 0], labels)
+    np.testing.assert_allclose(results[:, :, 1], np.load(tmp_path / "predictions.npy"))
 
 
-def _check_descriptor(plugin: Mock) -> None:
-    import pytest
+def _check_descriptor() -> None:
     import torch
 
     from deepmd.execution.descriptors import (
@@ -103,15 +118,12 @@ def _check_descriptor(plugin: Mock) -> None:
     assert BaseDescriptor.get_class_by_type("se_t") is BaseDescriptor.get_class_by_type(
         "se_e3"
     )
-    plugin.load.assert_not_called()
 
     external = BaseDescriptor(type="external", **params)
     assert isinstance(external, DescrptSeA)
     with pytest.raises(ValueError, match="se_a"):
         BaseDescriptor.register("se_a")(type(external))
     assert BaseDescriptor.get_class_by_type("se_a") is DescrptSeA
-    with pytest.raises(RuntimeError, match=r"Multiple entry points.*unused"):
-        BaseDescriptor.get_class_by_type("unused")
 
     from deepmd.execution.bindings.factory import (
         get_model,
@@ -168,13 +180,6 @@ def _check_descriptor(plugin: Mock) -> None:
 
     with pytest.raises(TypeError, match="call_graph"):
         BaseDescriptor.register("missing_graph")(MissingGraph)
-
-    class CallOnlyOverride(DescrptSeA):
-        def call(self, *args: object, **kwargs: object) -> tuple:
-            return super().call(*args, **kwargs)
-
-    with pytest.raises(TypeError, match="call_graph"):
-        BaseDescriptor.register("call_only_override")(CallOnlyOverride)
 
 
 def test_graph_only_descriptor_omits_explicit_slot_call() -> None:
@@ -278,53 +283,65 @@ def test_graph_only_descriptor_omits_explicit_slot_call() -> None:
 
 
 if __name__ == "__main__":
-    plugin = Mock()
-    plugin.name = "external_alias" if sys.argv[1] == "train" else "external"
-    plugin.load.side_effect = _register_descriptor
-    unused = Mock()
-    unused.name = "unused"
-    duplicate = metadata.EntryPoint(
-        name="unused", value="other_module", group="deepmd.components"
+    sys.path.insert(0, str(Path("installed").resolve()))
+    from deepmd import (
+        dpmodel,
     )
-    builtin = Mock()
-    builtin.name = "ener"
-    entry_points = metadata.entry_points
+    from deepmd.cli.main import (
+        main,
+    )
 
-    def _discover(**kwargs: str) -> object:
-        if kwargs.get("group") == "deepmd.components":
-            return [plugin, unused, duplicate, builtin]
-        return entry_points(**kwargs)
-
-    with patch.object(metadata, "entry_points", _discover):
-        import deepmd.execution  # noqa: F401
-        from deepmd.config.input import (
-            gen_json,
-        )
-        from deepmd.dpmodel.descriptor import DescrptSeA as NumPySeA
-        from deepmd.dpmodel.descriptor.base_descriptor import (
-            BaseDescriptor as NumPyDescriptor,
-        )
-
-        assert NumPyDescriptor.get_class_by_type("se_e2_a") is NumPySeA
-        gen_json()
+    if sys.argv[1] == "train":
+        with redirect_stdout(StringIO()):
+            main(["doc-train-input", "--out-type", "json"])
         assert "torch" not in sys.modules
-        plugin.load.assert_not_called()
+        assert "sample_model" not in sys.modules
+        selected = dpmodel.lookup("fitting", "external_alias")
+        assert selected is dpmodel.lookup("fitting", "paired")
+        assert "sample_model.descriptor" not in sys.modules
+        with pytest.raises(KeyError, match=r"descriptor.*paired"):
+            dpmodel.lookup("descriptor", "paired")
+        with pytest.raises(
+            ValueError, match=r"descriptor.*se_r.*deepmd-kit.*sample-model"
+        ):
+            dpmodel.lookup("descriptor", "se_e2_r")
+        with pytest.raises(
+            ValueError, match=r"model.*native_spin.*deepmd-kit.*sample-model"
+        ):
+            dpmodel.lookup("model", "native_spin")
+        with pytest.raises(TypeError, match="call_graph"):
+            dpmodel.lookup("descriptor", "call_only")
+        with pytest.raises(TypeError, match=r"interaction_kernel.*mislabeled"):
+            dpmodel.lookup("interaction_kernel", "mislabeled")
+        main(["train", "input.json"])
+        _check_descriptor()
+    else:
+        import torch
 
-        if sys.argv[1] == "train":
-            from deepmd.cli.main import (
-                main,
-            )
-
-            main(["train", "input.json"])
-        else:
-            _check_descriptor(plugin)
-
-        from deepmd.execution.bindings.models import (
-            BaseModel,
-            EnergyModel,
+        from deepmd.execution.bindings.factory import (
+            get_model,
+            restore_checkpoint_head,
         )
 
-        assert BaseModel.get_plugins()["ener"] is EnergyModel
-        plugin.load.assert_called_once_with()
-        unused.load.assert_not_called()
-        builtin.load.assert_not_called()
+        path = "model.ckpt-1.pt"
+        model, _, params = restore_checkpoint_head(path)
+        assert params["descriptor"]["type"] == "external"
+        assert params["fitting_net"]["type"] == "paired"
+        assert params["fitting_net"]["label"] == "responses"
+        paired = dpmodel.lookup("fitting", "paired")
+        readout = model.get_fitting_net()
+        assert type(readout) is paired.constructor
+        initial = get_model(params).get_fitting_net()
+        assert any(
+            not torch.equal(before, after)
+            for before, after in zip(
+                initial.parameters(), readout.parameters(), strict=True
+            )
+        )
+        device = next(model.parameters()).device
+        coords = np.load("samples/set.000/coord.npy").reshape(2, 2, 3)
+        coord = torch.as_tensor(coords, device=device)
+        atype = torch.tensor([[0, 1], [0, 1]], device=device)
+        prediction = model(coord, atype)["responses"]
+        np.save("predictions.npy", prediction.detach().cpu().numpy())
+        main(["test", "-m", path, "-s", "samples", "-d", "result"])

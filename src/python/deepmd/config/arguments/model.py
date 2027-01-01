@@ -19,17 +19,19 @@ from deepmd.config.branches import (
 )
 from deepmd.config.model import (
     LINEAR_MODEL_TYPES,
-    fitting_output_kind,
     learned_model_defaults,
 )
 from deepmd.config.output_bias import (
     bundled_preset_out_bias_tables,
 )
-from deepmd.dpmodel.descriptor import (
-    BaseDescriptor,
+from deepmd.dpmodel import (
+    Component,
 )
 from deepmd.dpmodel.descriptor.se import (
     SpeciesSE,
+)
+from deepmd.dpmodel.model import (
+    BaseModel,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
     CONTACT_RESOLUTION,
@@ -118,7 +120,7 @@ def spin_args() -> list[Argument]:
     ]
 
 
-model_args_plugin = ArgsPlugin()
+model_args_plugin = ArgsPlugin(BaseModel)
 _TABLE_DOC = (
     "The first column gives the separation in Å. The remaining columns give "
     "energies in eV for unordered pairs in type-index order. With two types, "
@@ -384,9 +386,8 @@ def _bridging_method_args() -> list[Argument]:
     ]
 
 
-def _mixed_descriptor(name: str) -> bool:
-    cls = BaseDescriptor.find_class_by_type(name)
-    return cls is None or not issubclass(cls, SpeciesSE)
+def _mixed_descriptor(component: Component) -> bool:
+    return not issubclass(component.constructor, SpeciesSE)
 
 
 def _learned_model_args(kind: str, *, linear: bool = False) -> Argument:
@@ -401,9 +402,12 @@ def _learned_model_args(kind: str, *, linear: bool = False) -> Argument:
         fitting = ComponentVariant(
             fitting_args_plugin,
             default_tag="dpa4_ener",
-            allowed=lambda name: (
-                name in DPA4_ENERGY_FITTINGS
-                or (not linear and fitting_output_kind(name) == "property")
+            allowed=lambda head: (
+                head.name in DPA4_ENERGY_FITTINGS
+                or (
+                    not linear
+                    and getattr(head.constructor, "output_kind", None) == "property"
+                )
             ),
             doc=""
             if linear
@@ -418,7 +422,9 @@ def _learned_model_args(kind: str, *, linear: bool = False) -> Argument:
         fitting = ComponentVariant(
             fitting_args_plugin,
             default_tag="ener",
-            allowed=lambda name: fitting_output_kind(name) in (None, "ener"),
+            allowed=lambda head: (
+                getattr(head.constructor, "output_kind", None) in (None, "ener")
+            ),
         )
         doc = "Predict a differentiable scalar energy for a mixed-type environment."
     else:

@@ -18,7 +18,6 @@ from dargs.dargs import (
 
 from deepmd.config.arguments.plugin import (
     ArgsPlugin,
-    ComponentVariant,
     argument_scope,
 )
 from deepmd.config.arguments.training import (
@@ -567,33 +566,6 @@ def test_nested_plugin_defaults() -> None:
         direct_leaf = plugins.get_argument("leaf")
         assert not direct_leaf.doc
         assert direct_leaf.normalize_value({}) == {"items": [3]}
-
-
-def test_discovered_argument_alias(monkeypatch: pytest.MonkeyPatch) -> None:
-    plugins = ArgsPlugin()
-    field = Argument("model", dict, sub_variants=[ComponentVariant(plugins)])
-    restricted = Argument(
-        "model",
-        dict,
-        sub_variants=[ComponentVariant(plugins, allowed=lambda tag: tag != "energy")],
-    )
-
-    def load(tag: str) -> bool:
-        assert tag == "e"
-
-        @plugins.register("energy")
-        def energy() -> Argument:
-            return Argument("energy", dict, alias=["e"])
-
-        return True
-
-    monkeypatch.setattr("deepmd.config.arguments.plugin.load_component", load)
-    assert field.normalize_value({"type": "e"}) == {"type": "energy"}
-    assert field.normalize_value({"type": "e"}) == {"type": "energy"}
-    with pytest.raises(ArgumentError, match="invalid choice"):
-        restricted.normalize_value({"type": "e"})
-    with pytest.raises(ValueError, match="Duplicate"):
-        plugins.register("e")(list)
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Component registries and discovery of installed extensions."""
+"""Component construction and class registration."""
 # copied from https://github.com/deepmodeling/dpdata/blob/a3e76d75de53f6076254de82d18605a010dc3b00/dpdata/plugin.py
 
 import difflib
@@ -9,12 +9,6 @@ from abc import (
 from collections.abc import (
     Callable,
     Mapping,
-)
-from functools import (
-    cache,
-)
-from importlib import (
-    metadata,
 )
 from types import (
     MappingProxyType,
@@ -75,29 +69,6 @@ def j_get_type(data: dict[str, Any], class_name: str) -> str:
     return data["type"]
 
 
-@cache
-def _component_loaders() -> dict[str, list[Callable[[], object]]]:
-    """Index installed components without importing their implementations."""
-    loaders = {}
-    for entry in metadata.entry_points(group="deepmd.components"):
-        loaders.setdefault(entry.name, []).append(cache(entry.load))
-    return loaders
-
-
-def load_component(name: str) -> bool:
-    """Import the entry point selected by a component name, if installed."""
-    loaders = _component_loaders().get(name)
-    if loaders is None:
-        return False
-    if len(loaders) > 1:
-        raise RuntimeError(
-            f"Multiple entry points provide deepmd.components name {name!r}. "
-            "Install only one provider for this component."
-        )
-    loaders[0]()
-    return True
-
-
 class VariantMeta(ABCMeta):
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
         """Select a concrete component before removing configuration metadata."""
@@ -154,8 +125,8 @@ class PluginRegistry:
     A base class declares a family with ``registry="descriptor"``. A runtime
     class can use ``registry=BaseDescriptor`` to implement that family's
     definitions. Each entry in ``_implementations`` binds a definition to
-    one runtime class for all its names. Extensions can also register
-    directly on a runtime without changing the portable definitions.
+    one runtime class for all its names. Installed model components
+    provide a declaration shared by schema selection and construction.
     """
 
     _aliases: ClassVar[dict[str, tuple[str, ...]]] = {}
@@ -231,10 +202,21 @@ class PluginRegistry:
         """Resolve a built-in or installed component when available."""
         if class_type is None:
             return None
-        component = cls._lookup(class_type)
-        if component is None and load_component(class_type):
+        from deepmd.dpmodel.registry import (
+            find,
+        )
+
+        declaration = find(cls._registry_name, class_type)
+        if declaration is None:
             return cls._lookup(class_type)
-        return component
+        constructor = declaration.constructor
+        if constructor in cls._implementations:
+            return cls._implementations[constructor]
+        # An installed class can be the executable implementation itself.
+        # Its consumer can require additional methods on the graph path.
+        if cls._definitions is not None and cls._validate_plugin is not None:
+            cls._validate_plugin(constructor)
+        return constructor
 
     @classmethod
     def get_class_by_type(cls, class_type: str) -> type:

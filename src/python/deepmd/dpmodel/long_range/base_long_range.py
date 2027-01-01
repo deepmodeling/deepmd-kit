@@ -25,7 +25,7 @@ from deepmd.files.paths import (
 )
 
 
-class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long range"):
+class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long_range"):
     """Long-range contribution to the atomic energy of a descriptor-fitting model.
 
     A long-range module declares the topologies (:meth:`required_topologies`),

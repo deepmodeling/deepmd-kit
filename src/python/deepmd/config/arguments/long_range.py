@@ -8,7 +8,11 @@ from dargs import (
 from deepmd.dpmodel.fitting.invar_fitting import (
     valid_output_width,
 )
+from deepmd.dpmodel.long_range import (
+    BaseLongRange,
+)
 from deepmd.dpmodel.long_range.kernel import (
+    BaseInteractionKernel,
     LESKernel,
     SOGKernel,
 )
@@ -32,8 +36,8 @@ from .plugin import (
     ComponentVariant,
 )
 
-long_range_args_plugin = ArgsPlugin()
-interaction_kernel_args_plugin = ArgsPlugin()
+long_range_args_plugin = ArgsPlugin(BaseLongRange)
+interaction_kernel_args_plugin = ArgsPlugin(BaseInteractionKernel)
 
 
 @interaction_kernel_args_plugin.register(

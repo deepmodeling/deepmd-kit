@@ -9,6 +9,9 @@ from dargs import (
 from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
 )
+from deepmd.dpmodel.descriptor import (
+    BaseDescriptor,
+)
 
 from ..plugin import (
     ArgsPlugin,
@@ -34,13 +37,15 @@ from .unimol import (
     descrpt_unimol_args,
 )
 
-descrpt_args_plugin = ArgsPlugin()
+descrpt_args_plugin = ArgsPlugin(BaseDescriptor)
 
 
 def descrpt_variant_type_args(exclude_hybrid: bool = False) -> Variant:
     return ComponentVariant(
         descrpt_args_plugin,
-        allowed=(lambda name: name != "hybrid") if exclude_hybrid else None,
+        allowed=(lambda component: component.name != "hybrid")
+        if exclude_hybrid
+        else None,
         doc="Descriptor type.",
     )
 

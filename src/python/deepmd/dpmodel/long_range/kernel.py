@@ -38,7 +38,7 @@ COULOMB_CONSTANT = 14.3996454784255
 r"""Coulomb constant :math:`e^2 / (4 \pi \varepsilon_0)` in eV Å."""
 
 
-class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction kernel"):
+class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction_kernel"):
     """Pair interaction kernel :math:`K(r)` in Å⁻¹ with its own parameters.
 
     Parameters
