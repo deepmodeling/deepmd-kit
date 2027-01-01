@@ -229,6 +229,15 @@ physical frame. In Python, select `layout="domain"` in
 `image_shifts` to the prepared session or loaded evaluator. The host
 coordinates the ranks in both interfaces.
 
+For one complete frame with no padding, a native client can query
+`dp_single_domain` or C++ `Program::single_domain` with a `DP_CANDIDATES`
+entry ID. If the program offers a matching domain entry for consistent
+arithmetic across rank counts, the query returns its description, valid
+until the program closes. Bind that ID explicitly and provide a size-one
+partition with all rows owned and no copies. A null result on success
+means there is no preference. Keep the candidates entry for batches or
+vacant slots. The query never changes an existing session.
+
 ### Prepare the group and rows
 
 Before any rank submits, confirm that all ranks are ready and agree on

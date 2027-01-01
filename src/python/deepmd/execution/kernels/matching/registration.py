@@ -153,6 +153,20 @@ def bind_operator(
         )
 
 
+def lower_deployment_operators(
+    graph: torch.fx.GraphModule, operators: tuple[str, ...]
+) -> None:
+    """Apply bound kernels that require the complete response graph."""
+    if not operators:
+        return
+    from deepmd.execution.kernels.device.nv.dpa4.cuda import (
+        channel_projection,
+    )
+
+    if channel_projection.OPERATOR in operators:
+        channel_projection.lower(graph)
+
+
 def register_archive_kernels() -> None:
     """Register deployment operators without constructing their descriptors.
 
@@ -160,6 +174,7 @@ def register_archive_kernels() -> None:
     their fake implementations here for exported program placement.
     """
     from deepmd.execution.kernels.device.nv.dpa4.cuda import (  # noqa: F401
+        channel_projection,
         edge_radial,
         grid_pair,
         so2_conv,

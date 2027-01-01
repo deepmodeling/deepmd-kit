@@ -153,9 +153,17 @@ void Model::bind(DP_Device device,
                         "No external-neighbor entry supports the device, "
                         "boundary and requested outputs.");
   }
-  if (selected != entry) {
-    auto next = deepmd::Session(program, selected->entry_id, device);
+  if (selected != matched_entry) {
+    // A single Kokkos rank packs one physical frame without padding.
+    // Match the caller's request first, then reuse the distributed arithmetic
+    // only when the program declares an equivalent domain calculation.
+    const auto* domain = layout == DP_CANDIDATES && device.kind == DP_CUDA
+                             ? program.single_domain(selected->entry_id)
+                             : nullptr;
+    const auto* bound = domain ? domain : selected;
+    auto next = deepmd::Session(program, bound->entry_id, device);
     session.emplace(std::move(next));
-    entry = selected;
+    matched_entry = selected;
+    entry = bound;
   }
 }

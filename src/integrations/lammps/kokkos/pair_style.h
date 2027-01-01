@@ -42,6 +42,7 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
   Indices charge, ids, first_type;
   std::vector<Indices> type_maps;
   AtomMapping mapping;
+  uint64_t generation = 0;
   bool compact = false;
   double candidate_radius = 0.;
   int64_t edge_count = 0;

@@ -9,6 +9,7 @@ void register_cuda_operators(torch::Library& definitions,
                              torch::Library& cuda,
                              torch::Library& autograd,
                              torch::Library& training) {
+  register_cuda_channel_projection(definitions, cuda);
   register_cuda_contact_record(cuda);
   register_cuda_graph(cuda);
   register_cuda_frame_sum(cuda);

@@ -675,6 +675,12 @@ def resolve_equations(
 
 def _bind_kernels(source: Evaluator, *, deployment: bool) -> Evaluator:
     """Specialize the selected equations without changing the reference calculation."""
+    from deepmd.dpmodel.composition.terms.learned import (
+        DPAtomicModel,
+    )
+    from deepmd.execution.binding.tracing import (
+        needs_joint_trace,
+    )
     from deepmd.execution.kernels.matching.composition import (
         match,
     )
@@ -703,6 +709,10 @@ def _bind_kernels(source: Evaluator, *, deployment: bool) -> Evaluator:
             choose,
             device=result.target.device,
             deployment_operators=operators,
+            domain=deployment
+            and result.target.layout == "domain"
+            and type(result.compact_sites) is DPAtomicModel
+            and not needs_joint_trace(model),
         )
     )
     return replace(

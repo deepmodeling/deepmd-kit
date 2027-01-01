@@ -433,6 +433,16 @@ DP_API DP_Status dp_describe(const DP_Program* program,
                              DP_ProgramInfo* info,
                              DP_Error* error);
 
+/** Query a DP_CANDIDATES entry for a matching DP_DOMAIN calculation.
+ * For one complete, unpadded frame, a host may use this entry with a
+ * size-one partition to share the arithmetic of a distributed run.
+ * Returns DP_OK and NULL when there is no preference. A non-NULL entry
+ * is borrowed until dp_close. The query neither binds nor loads code. */
+DP_API DP_Status dp_single_domain(const DP_Program* program,
+                                  const char* candidate_id,
+                                  const DP_EntryInfo** domain,
+                                  DP_Error* error);
+
 /** Bind exactly one declared entry. CPU has index zero. */
 DP_API DP_Status dp_create_session(const DP_Program* program,
                                    const char* entry_id,

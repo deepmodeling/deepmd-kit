@@ -4,6 +4,7 @@
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 
 #include <functional>
+#include <optional>
 
 #include "runtime/program/program.h"
 #include "runtime/storage/atom_slots.h"
@@ -12,9 +13,10 @@ namespace deepmd::runtime {
 
 using Tensors = std::vector<at::Tensor>;
 
-const DP_EntryInfo& select_entry(const DP_ProgramInfo& info,
-                                 const char* id,
-                                 DP_Device device);
+const DP_EntryInfo& select_entry(
+    const DP_ProgramInfo& info,
+    const char* id,
+    std::optional<DP_Device> device = std::nullopt);
 
 struct Runner {
   std::function<Tensors(const Tensors&)> installed;

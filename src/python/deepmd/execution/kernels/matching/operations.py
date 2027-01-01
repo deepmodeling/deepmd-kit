@@ -58,6 +58,7 @@ def choose(
     *,
     device: torch.device | None = None,
     deployment_operators: set[str] | None = None,
+    domain: bool = False,
     reference: bool = False,
 ) -> Callable:
     """Return a callable that reads the original parameters and execution mode."""
@@ -111,6 +112,7 @@ def choose(
                 device=device,
                 deployment=deployment_operators is not None,
                 operators=deployment_operators,
+                domain=domain,
             )
         return partial(component.call_graph, functions=functions)
     if type(component) is DescrptDPA3:

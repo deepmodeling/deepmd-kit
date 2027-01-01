@@ -46,6 +46,7 @@ from deepmd.dpmodel.neighbor.environment.cutoff import (
     C3CutoffEnvelope,
 )
 from deepmd.execution.kernels.device.nv.dpa4.cuda import (
+    channel_projection,
     edge_radial,
     grid_pair,
     so2_conv,
@@ -106,6 +107,82 @@ pytestmark = pytest.mark.usefixtures("kernel_device")
 requires_cuda = pytest.mark.skipif(
     not is_nvidia(backend_device_type()), reason="Requires an NVIDIA GPU"
 )
+
+
+@pytest.mark.cuda_ci
+@requires_cuda
+@pytest.mark.parametrize("channels", [(64, 32), (17, 19)])
+def test_channel_projection_rows(channels: tuple[int, int]) -> None:
+    """Changing row layout preserves each dot and its input adjoint."""
+    if not hasattr(torch.ops.deepmd, channel_projection.OPERATOR):
+        pytest.skip("Requires the CUDA channel projection")
+    project = torch.ops.deepmd.dpa4_channel_projection
+    device = default_device()
+    generator = torch.Generator(device=device).manual_seed(45)
+    inner, width = channels
+    x, w, g = (
+        torch.randn(shape, generator=generator, device=device, dtype=torch.float32)
+        for shape in ((65, inner), (inner, width), (65, width))
+    )
+    for values, weight in ((x, w), (g, w.T)):
+        actual = project(values, weight, False)
+        reference = values.double() @ weight.double()
+        bound = values.double().abs() @ weight.double().abs()
+        bound *= values.shape[-1] * torch.finfo(values.dtype).eps
+        assert torch.all((actual - reference).abs() <= bound)
+        assert torch.equal(project(weight.T, values.T, True), actual.T)
+        for subset in (slice(0), slice(3, 4), slice(1, None, 3)):
+            rows = values[subset]
+            result = project(rows[None], weight[None], False)
+            assert torch.equal(result[0], actual[subset])
+
+
+@pytest.mark.cuda_ci
+@requires_cuda
+def test_frozen_channel_maps() -> None:
+    """Only fixed channel maps in an already native graph are lowered."""
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    if not hasattr(torch.ops.deepmd, channel_projection.OPERATOR):
+        pytest.skip("Requires the CUDA channel projection")
+    project = torch.ops.deepmd.dpa4_channel_projection.default
+    device = default_device()
+    weight = torch.nn.Parameter(
+        torch.ones(5, 7, device=device, dtype=torch.float32), requires_grad=False
+    )
+    order = torch.arange(5, device=device).flip(0)
+    x = weight.new_ones(9, 5)
+
+    def maps(
+        rows: torch.Tensor, index: torch.Tensor, other: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        return (
+            rows @ weight,
+            weight.t() @ rows.t(),
+            torch.bmm(rows[None], weight.index_select(0, order)[None]),
+            rows @ other,
+            rows @ weight.index_select(0, index),
+            rows.t() @ rows,
+            torch.bmm(rows.expand(2, -1, -1), weight.expand(2, -1, -1)),
+        )
+
+    def native(
+        rows: torch.Tensor, index: torch.Tensor, other: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        return (*maps(rows, index, other), project(rows, other, False))
+
+    args = (x, order.clone(), weight.detach().clone())
+    for fn in (maps, native):
+        graph = make_fx(fn, tracing_mode="symbolic", _allow_non_fake_inputs=True)(*args)
+        channel_projection.lower(graph)
+        graph.graph.lint()
+        outputs = next(n for n in graph.graph.nodes if n.op == "output").args[0]
+        assert [v.target == project for v in outputs] == (
+            [False] * 7 if fn is maps else [True] * 3 + [False] * 4 + [True]
+        )
+        torch.testing.assert_close(graph(*args), fn(*args))
 
 
 @pytest.mark.cuda_ci

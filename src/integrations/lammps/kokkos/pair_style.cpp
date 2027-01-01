@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "pair_style.h"
 
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -18,6 +20,41 @@ using namespace LAMMPS_NS;
 
 namespace {
 using Range = Kokkos::RangePolicy<LMPDeviceType>;
+
+// Periodic images on a single rank already reference their owners. Row
+// transfers have no copies, and a frame reduction has just one summand.
+DP_Partition local_partition(int64_t owned, uint64_t generation) {
+  DP_Partition local{};
+  local.size = 1;
+  local.owned_count = owned;
+  local.generation = generation;
+  local.read_rows = [](void*, const DP_View*, DP_Buffer* copies,
+                       const DP_Stream*) -> DP_Status {
+    return copies->layout.shape[0] ? DP_INVALID_ARGUMENT : DP_OK;
+  };
+  local.add_to_owners = [](void*, const DP_View* copies, DP_Buffer*,
+                           const DP_Stream*) -> DP_Status {
+    return copies->layout.shape[0] ? DP_INVALID_ARGUMENT : DP_OK;
+  };
+  local.frame_sum = [](void*, const DP_View* share, DP_Buffer* whole,
+                       const DP_Stream* stream) -> DP_Status {
+    const auto& layout = share->layout;
+    const auto count = std::accumulate(layout.shape, layout.shape + layout.rank,
+                                       size_t{1}, std::multiplies<>());
+    const auto bytes =
+        count * (layout.dtype == DP_FLOAT32 ? sizeof(float) : sizeof(double));
+    const auto handle = static_cast<cudaStream_t>(stream->handle);
+    return cudaMemcpyAsync(whole->data, share->data, bytes,
+                           cudaMemcpyDeviceToDevice, handle) == cudaSuccess
+               ? DP_OK
+               : DP_RUNTIME_ERROR;
+  };
+  local.agree = [](void*, DP_Status status, DP_Status* common) -> DP_Status {
+    *common = status;
+    return DP_OK;
+  };
+  return local;
+}
 
 template <class View>
 void reserve(View& values, size_t count, const char* name) {
@@ -395,8 +432,17 @@ deepmd::Result PairDeepMDKokkos::submit_member(
       }
     }
   }
-  return inputs.evaluate(*model.session, request, neighbors,
-                         mapping.exchange.partition(), &stream);
+  const auto* partition = mapping.exchange.partition();
+  if (!partition && model.entry->layout == DP_DOMAIN) {
+    if (comm->nprocs != 1 || mapping.owned != n) {
+      throw deepmd::Error(DP_INVALID_ARGUMENT,
+                          "A local domain must own every submitted row.");
+    }
+    const auto local = local_partition(n, ++generation);
+    return inputs.evaluate(*model.session, request, neighbors, &local, &stream);
+  }
+  return inputs.evaluate(*model.session, request, neighbors, partition,
+                         &stream);
 }
 
 const HostOutput& PairDeepMDKokkos::read_member(int index,

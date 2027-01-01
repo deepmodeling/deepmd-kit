@@ -835,6 +835,45 @@ DP_Program::DP_Program(const char* path)
     : archive(std::make_shared<deepmd::runtime::Archive>(path)),
       info(archive->describe()) {}
 
+const DP_EntryInfo* DP_Program::single_domain(
+    const DP_EntryInfo& candidate) const {
+  if (candidate.device_kind != DP_CUDA || candidate.frame_count > 1 ||
+      candidate.slot_count || candidate.edge_count ||
+      !source(candidate).operation.empty() || limits(candidate).reciprocal()) {
+    return nullptr;
+  }
+
+  // A distributed host binds in declaration order. A request for fewer
+  // outputs could use an earlier domain even if only a later one matches
+  // the full signature. Never skip a domain on the requested boundary.
+  const auto* end = info.entries + info.entry_count;
+  const auto* domain = std::find_if(info.entries, end, [&](const auto& entry) {
+    return entry.layout == DP_DOMAIN && entry.boundary == candidate.boundary;
+  });
+  if (domain == end || domain->slot_count || domain->edge_count) {
+    return nullptr;
+  }
+
+  // The archive has one device and task. Compare the full ordered signatures,
+  // including defaults, masks and precision. Domain programs cannot enforce
+  // limits on the size of a complete molecule.
+  const auto& records = archive->manifest.at("entries");
+  const auto& frame = records.at(&candidate - info.entries);
+  const auto& part = records.at(domain - info.entries);
+  const auto& computation = source(*domain);
+  const auto& ops = computation.dependencies;
+  if (std::find(ops.begin(), ops.end(), "dpa4_channel_projection") ==
+          ops.end() ||
+      computation.torch_version != source(candidate).torch_version ||
+      part.contains("remote_sources") || limits(*domain).restricted_size() ||
+      limits(candidate).restricted_size() ||
+      frame.at("inputs") != part.at("inputs") ||
+      frame.at("outputs") != part.at("outputs")) {
+    return nullptr;
+  }
+  return domain;
+}
+
 const deepmd::runtime::FrameLimits& DP_Program::limits(
     const DP_EntryInfo& entry) const {
   return archive->limits[&entry - info.entries];

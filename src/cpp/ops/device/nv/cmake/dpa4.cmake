@@ -37,6 +37,7 @@ function(deepmd_dpa4_sources)
   target_sources(
     deepmd_torch
     PRIVATE device/nv/dpa4/so2_conv/so2_conv.cu
+            device/nv/dpa4/rows/channel_projection.cu
             device/nv/dpa4/grid/pair.cu
             device/nv/dpa4/geometry/zonal_scatter.cu
             device/nv/dpa4/geometry/edge_radial.cu

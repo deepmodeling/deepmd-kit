@@ -54,8 +54,12 @@ deepmd::Program open_water(const std::string& directory) {
 }
 
 void packed(const deepmd::Program& program) {
-  deepmd::Session session(program,
-                          entry(program, DP_OPEN, DP_CANDIDATES).entry_id, cpu);
+  const auto* id = entry(program, DP_OPEN, DP_CANDIDATES).entry_id;
+  check(!program.single_domain(id), "Unexpected domain preference for water");
+  reject(DP_INVALID_ARGUMENT,
+         [&] { program.single_domain(entry(program, DP_OPEN).entry_id); });
+  reject(DP_UNSUPPORTED, [&] { program.single_domain(""); });
+  deepmd::Session session(program, id, cpu);
   deepmd::Session single(program, entry(program, DP_OPEN).entry_id, cpu);
   // Include an isolated atom and pairs outside the cutoff. The second
   // frame starts at slot 3 in the original input, but at 5 after padding.

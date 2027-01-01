@@ -38,6 +38,7 @@ struct FrameLimits {
   int64_t max_atoms = INT64_MAX;
 
   bool reciprocal() const { return !meshes.empty() || !waves.empty(); }
+  bool restricted_size() const { return min_atoms || max_atoms < INT64_MAX; }
 };
 
 std::optional<int64_t> row_axis(const DP_Quantity& spec);
@@ -53,6 +54,7 @@ inline bool in_range(int64_t value, const DP_IndexRange& range) {
 struct DP_Program {
   explicit DP_Program(const char* path);
   std::shared_ptr<deepmd::runtime::Archive> archive;
+  const DP_EntryInfo* single_domain(const DP_EntryInfo& candidate) const;
   const deepmd::runtime::FrameLimits& limits(const DP_EntryInfo& entry) const;
   const deepmd::runtime::EntrySource& source(const DP_EntryInfo& entry) const;
   std::vector<at::Tensor> constants(const DP_EntryInfo& entry,

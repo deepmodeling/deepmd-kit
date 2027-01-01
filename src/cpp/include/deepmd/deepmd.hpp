@@ -63,6 +63,13 @@ class Program {
     return info_;
   }
 
+  /** Borrow the preferred single-domain entry, or nullptr if absent. */
+  const DP_EntryInfo* single_domain(const char* candidate_id) const {
+    const DP_EntryInfo* domain;
+    detail::check(dp_single_domain, program_.get(), candidate_id, &domain);
+    return domain;
+  }
+
  private:
   friend class Session;
   std::unique_ptr<DP_Program, detail::Close> program_;

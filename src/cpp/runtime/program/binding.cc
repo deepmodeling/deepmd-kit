@@ -150,7 +150,7 @@ void bind_cuda_frames(Runner& runner,
 
 const DP_EntryInfo& select_entry(const DP_ProgramInfo& info,
                                  const char* id,
-                                 DP_Device device) {
+                                 std::optional<DP_Device> device) {
   const auto* end = info.entries + info.entry_count;
   const auto* entry = std::find_if(info.entries, end, [id](const auto& item) {
     return std::strcmp(id, item.entry_id) == 0;
@@ -159,7 +159,7 @@ const DP_EntryInfo& select_entry(const DP_ProgramInfo& info,
     throw Failure(DP_UNSUPPORTED,
                   std::string("Unknown deployment entry: ") + id);
   }
-  if (entry->device_kind != device.kind) {
+  if (device && entry->device_kind != device->kind) {
     throw Failure(DP_UNSUPPORTED,
                   std::string("Unsupported device for entry: ") + id);
   }
@@ -170,8 +170,7 @@ Runner bind(const DP_Program& program,
             const DP_EntryInfo& entry,
             int device_index) {
   const auto& limits = program.limits(entry);
-  if (entry.layout == DP_DOMAIN &&
-      (limits.min_atoms || limits.max_atoms < INT64_MAX)) {
+  if (entry.layout == DP_DOMAIN && limits.restricted_size()) {
     throw Failure(DP_UNSUPPORTED,
                   "Molecular frame limits require complete frames.");
   }

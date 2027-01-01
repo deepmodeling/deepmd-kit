@@ -6,6 +6,8 @@ class Library;
 }
 
 namespace deepmd {
+void register_cuda_channel_projection(torch::Library& definitions,
+                                      torch::Library& cuda);
 void register_cuda_contact_record(torch::Library& cuda);
 void register_cuda_graph(torch::Library& cuda);
 void register_cuda_frame_sum(torch::Library& cuda);

@@ -34,6 +34,7 @@ struct Model {
   explicit Model(const std::string& path) : program(path) {}
   deepmd::Program program;
   std::vector<int> types;
+  const DP_EntryInfo* matched_entry = nullptr;
   const DP_EntryInfo* entry = nullptr;
   const DP_EntryInfo* conditions = nullptr;
   std::optional<deepmd::Session> session;

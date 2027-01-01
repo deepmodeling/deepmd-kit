@@ -37,6 +37,7 @@ from deepmd.dpmodel.neighbor.topology.reciprocal import (
     PME_MESH,
 )
 from deepmd.execution.kernels.matching.registration import (
+    lower_deployment_operators,
     torch_operators_only,
 )
 from deepmd.execution.runtime.torch_version import (
@@ -590,6 +591,7 @@ def compile_program(
         traced = make_fx(
             calculate, tracing_mode="symbolic", _allow_non_fake_inputs=True
         )(*inputs)
+        lower_deployment_operators(traced, evaluate.operators)
         exported = torch.export.export(
             traced,
             inputs,

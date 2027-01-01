@@ -131,6 +131,21 @@ DP_Status dp_describe(const DP_Program* program,
   });
 }
 
+DP_Status dp_single_domain(const DP_Program* program,
+                           const char* candidate_id,
+                           const DP_EntryInfo** domain,
+                           DP_Error* error) {
+  return checked(error, [&] {
+    require(domain, "Missing domain entry destination.");
+    *domain = nullptr;
+    require(program && candidate_id, "Expected a program and candidate ID.");
+    const auto& entry =
+        deepmd::runtime::select_entry(program->info, candidate_id);
+    require(entry.layout == DP_CANDIDATES, "Expected a candidates entry.");
+    *domain = program->single_domain(entry);
+  });
+}
+
 DP_Status dp_create_session(const DP_Program* program,
                             const char* entry_id,
                             DP_Device device,

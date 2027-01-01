@@ -721,6 +721,7 @@ def select_functions(
     device: torch.device,
     deployment: bool = False,
     canonical: bool = False,
+    domain: bool = False,
     operators: set[str] | None = None,
 ) -> DPA4Functions:
     """Select operations by exact equation type, keeping the parameter owners live."""
@@ -763,6 +764,24 @@ def select_functions(
                 dependencies = getattr(operation, "operators", ())
             if operators is not None:
                 operators.update(dependencies)
+        if (
+            domain
+            and operators
+            and not training
+            and target.cuda_infer >= 1
+            and device.type == "cuda"
+            and type(module) is DescrptDPA4
+            and get_xp_precision(torch, module.precision) is torch.float32
+        ):
+            from deepmd.execution.kernels.device.nv.dpa4.cuda import (
+                channel_projection,
+            )
+            from deepmd.execution.kernels.matching.registration import (
+                operator_available,
+            )
+
+            if operator_available(channel_projection.OPERATOR, device=device):
+                operators.add(channel_projection.OPERATOR)
     return DPA4Functions(
         layers=MappingProxyType(layers),
         geometry=None if geometry is None else geometry.build,
