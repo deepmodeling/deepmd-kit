@@ -5,6 +5,31 @@ from typing import (
     Any,
 )
 
+from deepmd.components import (
+    canonical_descriptor_type,
+)
+from deepmd.dpmodel.registry import (
+    installed_component,
+)
+
+# Level one shares the element embedding without the interaction blocks.
+DESCRIPTOR_SHARING = dict.fromkeys(
+    ("se_atten", "se_atten_v2", "se_e3_tebd", "dpa2", "dpa3", "unimol"), (0, 1)
+)
+FITTING_SHARING = {"unimol_pretrain": ()}
+
+
+def shared_levels(kind: str, name: str | None) -> tuple[int, ...]:
+    """Determine which portions of a component can have shared parameters."""
+    if name is None:
+        return (0,)
+    extension = installed_component(kind, name)
+    if extension is not None:
+        return extension.constructor.shared_levels
+    if kind == "descriptor":
+        return DESCRIPTOR_SHARING.get(canonical_descriptor_type(name), (0,))
+    return FITTING_SHARING.get(name, (0,))
+
 
 def merge_statistic(base: Any, local: Any, ratio: float | None) -> Any:
     """Accumulate a task's contribution relative to the first sampled task.

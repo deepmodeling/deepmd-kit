@@ -60,6 +60,9 @@ from deepmd.dpmodel.precision import (
     cast_precision,
     get_xp_precision,
 )
+from deepmd.dpmodel.sharing import (
+    DESCRIPTOR_SHARING,
+)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -175,7 +178,7 @@ class DescrptUniMol(BaseDescriptor):
         Serialized backbone layers supplied by :meth:`deserialize`.
     """
 
-    shared_levels = (0, 1)
+    shared_levels = DESCRIPTOR_SHARING["unimol"]
     _gaussian_cls = GaussianLayer
     _projection_cls = NonLinearHead
     _encoder_cls = TransformerEncoderWithPair

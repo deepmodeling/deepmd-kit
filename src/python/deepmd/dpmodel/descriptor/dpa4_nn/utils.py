@@ -18,24 +18,12 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.dpmodel.options.dpa4 import (
+    normalize_mode,
+)
 from deepmd.dpmodel.precision import (
     is_half_precision,
 )
-
-ATTN_RES_MODES = ("none", "independent", "dependent")
-RADIAL_SO2_MODES = ("none", "degree", "degree_channel")
-SO3_READOUT_MODES = ("none", "glu", "mlp")
-
-
-def normalize_mode(
-    name: str, value: str, choices: tuple[str, ...] = ATTN_RES_MODES
-) -> str:
-    """Normalize a descriptor mode and check its supported values."""
-    mode = str(value).lower()
-    if mode not in choices:
-        allowed = ", ".join(map(repr, choices))
-        raise ValueError(f"`{name}` must be one of {allowed}, got {value!r}")
-    return mode
 
 
 def parse_depth_attn_res(full_attn_res: str, block_attn_res: str) -> tuple[str, str]:

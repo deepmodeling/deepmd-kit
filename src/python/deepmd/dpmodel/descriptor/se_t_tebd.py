@@ -52,6 +52,9 @@ from deepmd.dpmodel.precision import (
     cast_precision,
     get_xp_precision,
 )
+from deepmd.dpmodel.sharing import (
+    DESCRIPTOR_SHARING,
+)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -468,7 +471,7 @@ class DescrptSeTTebd(BaseDescriptor):
     """
 
     _block_cls = DescrptBlockSeTTebd
-    shared_levels = (0, 1)
+    shared_levels = DESCRIPTOR_SHARING["se_e3_tebd"]
     _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 

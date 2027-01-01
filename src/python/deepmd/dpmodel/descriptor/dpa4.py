@@ -78,6 +78,17 @@ from deepmd.dpmodel.nn.parameters import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
+from deepmd.dpmodel.options.dpa4 import (
+    DEFAULT_ENV_EXP,
+    DEFAULT_RADIAL_MLP,
+    DEFAULT_S2_ACTIVATION,
+    DEFAULT_SANDWICH_NORM,
+    DEFAULT_SEL,
+    SO3_READOUT_MODES,
+    normalize_mode,
+    radial_mixing,
+    validate_dpa4_options,
+)
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
     get_promoted_dtype,
@@ -126,11 +137,8 @@ from .dpa4_nn.indexing import (
 )
 from .dpa4_nn.so2 import (
     attention_layout,
-    radial_mixing,
 )
 from .dpa4_nn.utils import (
-    SO3_READOUT_MODES,
-    normalize_mode,
     parse_depth_attn_res,
 )
 from .dpa4_nn.variables import (
@@ -148,7 +156,6 @@ from .features import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Mapping,
     )
 
     from deepmd.dpmodel.array_api import (
@@ -163,13 +170,6 @@ if TYPE_CHECKING:
     from deepmd.files.paths import (
         DPPath,
     )
-
-
-DEFAULT_ENV_EXP = (7, 5)
-DEFAULT_SEL = 256
-DEFAULT_RADIAL_MLP = (0,)
-DEFAULT_SANDWICH_NORM = (False, True, True, False)
-DEFAULT_S2_ACTIVATION = (False, True)
 
 
 def _integer(name: str, value: int) -> int:
@@ -2724,13 +2724,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             "moe": self.moe,
         }
 
-    @staticmethod
-    def validate_config(config: Mapping[str, Any]) -> None:
-        """Check the radial factorization of a normalized descriptor."""
-        radial_mixing(
-            config.get("radial_so2_mode", "degree_channel"),
-            config.get("radial_so2_rank", 1),
-        )
+    validate_config = staticmethod(validate_dpa4_options)
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> DescrptDPA4:

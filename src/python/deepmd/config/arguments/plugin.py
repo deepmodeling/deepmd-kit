@@ -29,12 +29,12 @@ from dargs import (
 )
 
 from deepmd.components import (
-    PluginRegistry,
     model_components,
 )
 from deepmd.dpmodel.registry import (
     Component,
-    find,
+    class_registry,
+    installed_component,
 )
 
 _Factory = Callable[[], Argument | list[Argument]]
@@ -94,23 +94,33 @@ def _copy_argument(template: Argument) -> Argument:
 class ArgsPlugin:
     """Register factories returning a whole argument or its dictionary fields."""
 
-    def __init__(self, base: type[PluginRegistry] | None = None) -> None:
-        self.kind = base._registry_name if base is not None else None
-        self.constructors = base.get_plugins() if base is not None else {}
-        self.validate = base._validate_plugin if base is not None else None
+    def __init__(self, kind: str | None = None) -> None:
+        self.kind = kind
         self._entries: dict[str, _Registration] = {}
-        self._names: set[str] = set()
+        self._names: dict[str, str] = {}
+
+    def canonical_name(self, name: str) -> str | None:
+        """Return the canonical spelling of a built-in choice."""
+        return self._names.get(name)
+
+    def names(self, name: str) -> tuple[str, ...]:
+        """Return all spellings of a built-in choice, or the input name alone."""
+        canonical = self.canonical_name(name)
+        if canonical is None:
+            return (name,)
+        return (canonical, *self._entries[canonical][1])
 
     @cached_property
     def components(self) -> dict[str, Component]:
         """Pair public options with the corresponding built-in model classes."""
         assert self.kind is not None
+        constructors = class_registry(self.kind).get_plugins()
         declarations = {}
         for name, (factory, aliases, _) in self._entries.items():
             key = model_components({"type": name})[0] if self.kind == "model" else name
-            if key in self.constructors:
+            if key in constructors:
                 component = Component(
-                    self.kind, name, self.constructors[key], factory, aliases
+                    self.kind, name, constructors[key], factory, aliases
                 )
                 declarations.update(dict.fromkeys(component.names, component))
         return declarations
@@ -127,9 +137,9 @@ class ArgsPlugin:
         def register_arguments(factory: _Factory) -> _Factory:
             aliases = tuple(alias or ())
             names = (name, *aliases)
-            if len(set(names)) != len(names) or self._names.intersection(names):
+            if len(set(names)) != len(names) or self._names.keys() & set(names):
                 raise ValueError(f"Duplicate argument name or alias in {names!r}.")
-            self._names.update(names)
+            self._names.update(dict.fromkeys(names, name))
             self._entries[name] = factory, aliases, doc
             return factory
 
@@ -148,13 +158,13 @@ class ArgsPlugin:
 
     @argument_scope()
     def get_all_argument(
-        self, allowed: Callable[[Component], bool] | None = None
+        self, allowed: Callable[[str], bool] | None = None
     ) -> list[Argument]:
         """Evaluate selected factories in registration order."""
         return [
             self.get_argument(name)
             for name in self._entries
-            if allowed is None or allowed(self.components[name])
+            if allowed is None or allowed(name)
         ]
 
 
@@ -195,7 +205,7 @@ class ComponentVariant(Variant):
         *,
         default_tag: str = "",
         doc: str = "",
-        allowed: Callable[[Component], bool] | None = None,
+        allowed: Callable[[str], bool] | None = None,
     ) -> None:
         self._kind = registry.kind
         self._allowed = allowed
@@ -211,11 +221,11 @@ class ComponentVariant(Variant):
         """Resolve the selected declaration before dargs traverses its fields."""
         tag = argdict.get(self.flag_name, self.default_tag)
         if self._kind is not None and isinstance(tag, str) and tag:
-            component = find(self._kind, tag)
+            component = installed_component(self._kind, tag)
             if (
                 component is not None
                 and component.name not in self.choice_dict
-                and (self._allowed is None or self._allowed(component))
+                and (self._allowed is None or self._allowed(component.name))
             ):
                 self.extend_choices(
                     [_argument(component.name, component.fields, component.aliases)]

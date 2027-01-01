@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Smooth descriptors and attention-based variants."""
 
-from collections.abc import (
-    Callable,
-)
-
 from dargs import (
     Argument,
 )
@@ -12,18 +8,9 @@ from dargs import (
 from deepmd.config.model import (
     DESCRIPTOR_FIELD_ALIASES,
 )
-from deepmd.dpmodel.descriptor import (
-    DescrptDPA1,
-    DescrptSeA,
-    DescrptSeAttenV2,
-    DescrptSeR,
-    DescrptSeT,
-    DescrptSeTTebd,
-)
 
 from ..common import (
     ACTIVATION_CHOICES,
-    component_field,
 )
 from . import (
     fields,
@@ -96,23 +83,24 @@ def _axis_neuron(kind: str) -> Argument:
     )
 
 
-def _network(field: Callable[..., Argument]) -> list[Argument]:
+def _network() -> list[Argument]:
     return [
-        field(
+        Argument(
             "activation_function",
             str,
+            optional=True,
+            default="tanh",
             doc=f"Embedding activation. Supported values are {ACTIVATION_CHOICES}",
         ),
-        field("resnet_dt", bool, doc=fields.RESNET_DT),
+        Argument("resnet_dt", bool, optional=True, default=False, doc=fields.RESNET_DT),
     ]
 
 
 def descrpt_se_a_args() -> list[Argument]:
-    field = component_field(DescrptSeA)
     return [
         *_embedding(mixed_types=False),
         _axis_neuron("se_e2_a"),
-        *_network(field),
+        *_network(),
         Argument(
             "type_one_side",
             bool,
@@ -124,42 +112,60 @@ def descrpt_se_a_args() -> list[Argument]:
             ),
         ),
         fields.precision(),
-        *fields.initialization(field),
-        *fields.environment(field, exclusion_note=_RADIAL_EXCLUSIONS),
-        field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
+        *fields.initialization(),
+        *fields.environment(exclusion_note=_RADIAL_EXCLUSIONS),
+        Argument(
+            "set_davg_zero",
+            bool,
+            optional=True,
+            default=False,
+            doc=fields.SET_DAVG_ZERO,
+        ),
     ]
 
 
 def descrpt_se_t_args() -> list[Argument]:
-    field = component_field(DescrptSeT)
     return [
         *_embedding(mixed_types=False),
-        *_network(field),
+        *_network(),
         fields.precision(),
-        *fields.initialization(field),
-        field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
-        *fields.environment(field),
+        *fields.initialization(),
+        Argument(
+            "set_davg_zero",
+            bool,
+            optional=True,
+            default=False,
+            doc=fields.SET_DAVG_ZERO,
+        ),
+        *fields.environment(),
     ]
 
 
 def descrpt_se_r_args() -> list[Argument]:
-    field = component_field(DescrptSeR)
     return [
         *_embedding(mixed_types=False),
-        *_network(field),
-        field(
+        *_network(),
+        Argument(
             "type_one_side",
             bool,
+            optional=True,
+            default=True,
             doc="Must be true. The radial descriptor selects the network by neighbor type.",
         ),
         fields.precision(),
-        *fields.initialization(field),
-        *fields.environment(field, exclusion_note=_RADIAL_EXCLUSIONS),
-        field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
+        *fields.initialization(),
+        *fields.environment(exclusion_note=_RADIAL_EXCLUSIONS),
+        Argument(
+            "set_davg_zero",
+            bool,
+            optional=True,
+            default=False,
+            doc=fields.SET_DAVG_ZERO,
+        ),
     ]
 
 
-def _attention(field: Callable[..., Argument], kind: str) -> list[Argument]:
+def _attention(kind: str) -> list[Argument]:
     return [
         *_embedding(mixed_types=True),
         _axis_neuron(kind),
@@ -169,36 +175,60 @@ def _attention(field: Callable[..., Argument], kind: str) -> list[Argument]:
             optional=True,
             doc="Maximum angular degree of the aggregated moments, from 1 through 4.",
         ),
-        *_network(field),
-        field("type_one_side", bool, doc=fields.TYPE_ONE_SIDE),
+        *_network(),
+        Argument(
+            "type_one_side",
+            bool,
+            optional=True,
+            default=False,
+            doc=fields.TYPE_ONE_SIDE,
+        ),
         fields.precision(),
-        *fields.initialization(field),
-        *fields.environment(field),
-        field("attn", int, doc="Hidden width of each attention layer."),
-        field(
+        *fields.initialization(),
+        *fields.environment(),
+        Argument(
+            "attn",
+            int,
+            optional=True,
+            default=128,
+            doc="Hidden width of each attention layer.",
+        ),
+        Argument(
             "attn_layer",
             int,
+            optional=True,
+            default=2,
             doc=(
                 "Number of attention layers. In strip mode, compression tabulates "
                 "the type embedding for any layer count and the radial embedding "
                 "only when ``attn_layer`` is zero."
             ),
         ),
-        field(
-            "attn_dotr", bool, doc="Weight attention by the cosine of the bond angle."
+        Argument(
+            "attn_dotr",
+            bool,
+            optional=True,
+            default=True,
+            doc="Weight attention by the cosine of the bond angle.",
         ),
-        field(
+        Argument(
             "attn_mask",
             bool,
+            optional=True,
+            default=False,
             doc="Must be false. Masking the attention diagonal is unsupported.",
         ),
     ]
 
 
-def _attention_embedding(field: Callable[..., Argument]) -> list[Argument]:
+def _attention_embedding() -> list[Argument]:
     return [
-        field(
-            "trainable_ln", bool, doc="Train the layer normalization shift and scale."
+        Argument(
+            "trainable_ln",
+            bool,
+            optional=True,
+            default=True,
+            doc="Train the layer normalization shift and scale.",
         ),
         Argument(
             "ln_eps",
@@ -207,25 +237,33 @@ def _attention_embedding(field: Callable[..., Argument]) -> list[Argument]:
             default=None,
             doc="Regularization constant for layer normalization.",
         ),
-        field("tebd_dim", int, doc=fields.TEBD_DIM),
-        field("use_econf_tebd", bool, doc=fields.USE_ECONF),
-        field("use_tebd_bias", bool, doc=fields.TEBD_BIAS),
+        Argument("tebd_dim", int, optional=True, default=8, doc=fields.TEBD_DIM),
+        Argument(
+            "use_econf_tebd", bool, optional=True, default=False, doc=fields.USE_ECONF
+        ),
+        Argument(
+            "use_tebd_bias", bool, optional=True, default=False, doc=fields.TEBD_BIAS
+        ),
     ]
 
 
-def _attention_output(field: Callable[..., Argument]) -> list[Argument]:
+def _attention_output() -> list[Argument]:
     return [
-        field(
+        Argument(
             "scaling_factor",
             float,
+            optional=True,
+            default=1.0,
             doc=(
                 "Scale the query-key dot product by ``1 / sqrt(d * scaling_factor)``, "
                 "where d is the width of one attention head."
             ),
         ),
-        field(
+        Argument(
             "normalize",
             bool,
+            optional=True,
+            default=True,
             doc="Normalize each query, key and value vector before computing attention.",
         ),
         Argument(
@@ -234,18 +272,31 @@ def _attention_output(field: Callable[..., Argument]) -> list[Argument]:
             optional=True,
             doc="Override the query-key multiplier derived from ``scaling_factor``.",
         ),
-        field("concat_output_tebd", bool, doc=fields.CONCAT_TEBD),
+        Argument(
+            "concat_output_tebd",
+            bool,
+            optional=True,
+            default=True,
+            doc=fields.CONCAT_TEBD,
+        ),
     ]
 
 
 def descrpt_se_atten_args() -> list[Argument]:
-    field = component_field(DescrptDPA1)
     return [
-        *_attention(field, "se_atten"),
-        field("tebd_input_mode", str, doc=fields.TEBD_INPUT_MODE),
-        field(
+        *_attention("se_atten"),
+        Argument(
+            "tebd_input_mode",
+            str,
+            optional=True,
+            default="concat",
+            doc=fields.TEBD_INPUT_MODE,
+        ),
+        Argument(
             "stripped_type_embedding",
             bool,
+            optional=True,
+            default=None,
             doc=(
                 "Prefer ``tebd_input_mode``. A non-null value here overrides it. "
                 "``true`` selects ``strip`` and ``false`` selects ``concat``."
@@ -262,37 +313,50 @@ def descrpt_se_atten_args() -> list[Argument]:
         Argument(
             "set_davg_zero", bool, optional=True, default=True, doc=_ATTENTION_MEAN
         ),
-        *_attention_embedding(field),
-        *_attention_output(field),
+        *_attention_embedding(),
+        *_attention_output(),
     ]
 
 
 def descrpt_se_e3_tebd_args() -> list[Argument]:
-    field = component_field(DescrptSeTTebd)
     return [
         *_embedding(mixed_types=True),
-        field("tebd_dim", int, doc=fields.TEBD_DIM),
-        field(
+        Argument("tebd_dim", int, optional=True, default=8, doc=fields.TEBD_DIM),
+        Argument(
             "tebd_input_mode",
             str,
+            optional=True,
+            default="concat",
             doc=(
                 "In ``concat`` mode the embedding network reads the bond angle and "
                 "both neighbor type embeddings. In ``strip`` mode the type network "
                 "modulates the angular embedding."
             ),
         ),
-        *_network(field),
-        field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
-        *fields.environment(field),
-        field(
+        *_network(),
+        Argument(
+            "set_davg_zero", bool, optional=True, default=True, doc=fields.SET_DAVG_ZERO
+        ),
+        *fields.environment(),
+        Argument(
             "smooth",
             bool,
+            optional=True,
+            default=True,
             doc="Apply both neighbors' smooth cutoff factors to stripped type embeddings.",
         ),
         fields.precision(),
-        *fields.initialization(field),
-        field("concat_output_tebd", bool, doc=fields.CONCAT_TEBD),
-        field("use_econf_tebd", bool, doc=fields.USE_ECONF),
+        *fields.initialization(),
+        Argument(
+            "concat_output_tebd",
+            bool,
+            optional=True,
+            default=True,
+            doc=fields.CONCAT_TEBD,
+        ),
+        Argument(
+            "use_econf_tebd", bool, optional=True, default=False, doc=fields.USE_ECONF
+        ),
         Argument(
             "use_tebd_bias", bool, optional=True, default=True, doc=fields.TEBD_BIAS
         ),
@@ -300,10 +364,11 @@ def descrpt_se_e3_tebd_args() -> list[Argument]:
 
 
 def descrpt_se_atten_v2_args() -> list[Argument]:
-    field = component_field(DescrptSeAttenV2)
     return [
-        *_attention(field, "se_atten_v2"),
-        field("set_davg_zero", bool, doc=_ATTENTION_MEAN),
-        *_attention_embedding(field),
-        *_attention_output(field),
+        *_attention("se_atten_v2"),
+        Argument(
+            "set_davg_zero", bool, optional=True, default=False, doc=_ATTENTION_MEAN
+        ),
+        *_attention_embedding(),
+        *_attention_output(),
     ]

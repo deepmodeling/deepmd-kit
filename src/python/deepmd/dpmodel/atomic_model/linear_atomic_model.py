@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import math
 from collections.abc import (
     Callable,
     Iterator,
@@ -7,9 +6,6 @@ from collections.abc import (
 )
 from dataclasses import (
     replace,
-)
-from numbers import (
-    Real,
 )
 from typing import (
     Any,
@@ -67,6 +63,9 @@ from deepmd.dpmodel.neighbor.nlist import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SMIN_ALPHA,
 )
+from deepmd.dpmodel.options.composition import (
+    resolve_linear_weights,
+)
 from deepmd.dpmodel.precision import (
     coordinate_dtype,
 )
@@ -101,32 +100,6 @@ from .pairtab_atomic_model import (
     neighbor_distances,
     pair_distances,
 )
-
-
-def resolve_linear_weights(weights: str | list[float], count: int) -> list[float]:
-    """Resolve the portable weight specification once for both evaluation paths."""
-    if not count:
-        raise ValueError("A linear energy model requires at least one component.")
-    if isinstance(weights, str):
-        if weights == "sum":
-            return [1.0] * count
-        if weights == "mean":
-            return [1.0 / count] * count
-    elif isinstance(weights, list) and len(weights) == count:
-        for index, value in enumerate(weights):
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, Real)
-                or not math.isfinite(value)
-            ):
-                raise ValueError(
-                    f"Expected a finite numeric weight at index {index}, got {value!r}."
-                )
-        return [float(value) for value in weights]
-    raise ValueError(
-        "Expected weights='sum', 'mean' or one numeric weight per "
-        f"component ({count} total), got {weights!r}."
-    )
 
 
 def _atomic_terms(model: BaseAtomicModel | None) -> Iterator[BaseAtomicModel]:

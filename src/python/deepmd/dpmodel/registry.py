@@ -24,6 +24,9 @@ if TYPE_CHECKING:
         Argument,
     )
 
+    from deepmd.components import (
+        PluginRegistry,
+    )
     from deepmd.config.arguments.plugin import (
         ArgsPlugin,
     )
@@ -93,6 +96,24 @@ def _builtins(kind: str) -> "ArgsPlugin | None":
     return registry
 
 
+@cache
+def class_registry(kind: str) -> type["PluginRegistry"]:
+    """Import the implementation only when a caller needs a constructor."""
+    if kind == "descriptor":
+        from deepmd.dpmodel.descriptor import BaseDescriptor as base
+    elif kind == "fitting":
+        from deepmd.dpmodel.fitting import BaseFitting as base
+    elif kind == "model":
+        from deepmd.dpmodel.model import BaseModel as base
+    elif kind == "long_range":
+        from deepmd.dpmodel.long_range import BaseLongRange as base
+    elif kind == "interaction_kernel":
+        from deepmd.dpmodel.long_range import BaseInteractionKernel as base
+    else:
+        raise ValueError(f"Unknown model component category {kind!r}.")
+    return base
+
+
 @dataclass(frozen=True)
 class _Provider:
     """Identify an installed declaration independently of its aliases.
@@ -133,13 +154,14 @@ def _describe_provider(owner: type | Component | _Provider | None) -> str:
 def _owner(registry: "ArgsPlugin", name: str) -> Component | _Provider | None:
     """Require unique ownership before importing any matching package."""
     kind = registry.kind
+    assert kind is not None
     declaration = registry.components.get(name)
     entries = _installed().get((kind, name))
     if not entries:
         return declaration
     # Compositions also select internal constructors that have no public
     # input fields. These names are reserved in the same category.
-    builtin = declaration or registry.constructors.get(name)
+    builtin = declaration or class_registry(kind).get_plugins().get(name)
     if builtin is not None or len(entries) > 1:
         providers = sorted(map(_describe_provider, entries))
         if builtin is not None:
@@ -165,8 +187,9 @@ def _load(registry: "ArgsPlugin", provider: _Provider) -> Component:
             f"{_describe_provider(provider)} must declare a Component in "
             f"{entry.group} for {entry.name!r}."
         )
-    if registry.validate is not None:
-        registry.validate(declaration.constructor)
+    validate = class_registry(declaration.kind)._validate_plugin
+    if validate is not None:
+        validate(declaration.constructor)
     return declaration
 
 
@@ -198,6 +221,17 @@ def find(kind: str, name: str) -> Component | None:
                 f"{_describe_provider(owner)}, got {_describe_provider(candidate)}."
             )
     return declaration
+
+
+@cache
+def installed_component(kind: str, name: str) -> Component | None:
+    """Resolve installed names without loading built-in module implementations."""
+    registry = _builtins(kind)
+    if registry is None:
+        return None
+    if any((kind, tag) in _installed() for tag in registry.names(name)):
+        return find(kind, name)
+    return None
 
 
 def lookup(kind: str, name: str) -> Component:

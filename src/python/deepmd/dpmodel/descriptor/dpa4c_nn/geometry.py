@@ -9,13 +9,15 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from deepmd.dpmodel.options.dpa4 import (
+    SUPPORTED_CHANNELS,
+    SUPPORTED_LMAX,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Sequence,
     )
-
-SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
-SUPPORTED_LMAX = (2, 3, 4)
 
 
 def derive_degree_channels(channels: object, lmax: object) -> list[int]:

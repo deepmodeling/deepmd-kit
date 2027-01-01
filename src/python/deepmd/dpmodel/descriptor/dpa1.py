@@ -39,6 +39,9 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     cast_precision,
 )
+from deepmd.dpmodel.sharing import (
+    DESCRIPTOR_SHARING,
+)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -181,7 +184,7 @@ class DescrptDPA1(SelectableDescriptor):
     """
 
     _block_cls = DescrptBlockSeAtten
-    shared_levels = (0, 1)
+    shared_levels = DESCRIPTOR_SHARING["se_atten"]
     _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 

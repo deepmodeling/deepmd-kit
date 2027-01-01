@@ -56,6 +56,9 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     cast_precision,
 )
+from deepmd.dpmodel.sharing import (
+    DESCRIPTOR_SHARING,
+)
 from deepmd.dpmodel.stats.env_mat import (
     ParentNeighborhood,
     compute_group_env_stats,
@@ -374,7 +377,7 @@ class DescrptDPA2(SelectableDescriptor):
     _repinit_cls = DescrptBlockSeAtten
     _repinit_three_body_cls = DescrptBlockSeTTebd
     _repformers_cls = DescrptBlockRepformers
-    shared_levels = (0, 1)
+    shared_levels = DESCRIPTOR_SHARING["dpa2"]
     _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 

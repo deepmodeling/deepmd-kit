@@ -48,6 +48,9 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     cast_precision,
 )
+from deepmd.dpmodel.sharing import (
+    DESCRIPTOR_SHARING,
+)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -248,7 +251,7 @@ class DescrptDPA3(BaseDescriptor):
     """
 
     _repflows_cls = DescrptBlockRepflows
-    shared_levels = (0, 1)
+    shared_levels = DESCRIPTOR_SHARING["dpa3"]
     _type_embedding_cls = TypeEmbedNet
 
     def supports_ranked_neighbors(self) -> bool:

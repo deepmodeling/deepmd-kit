@@ -6,6 +6,9 @@ from typing import (
     Any,
 )
 
+from deepmd.components import (
+    DPA4_TYPES,
+)
 from deepmd.config.bridging import (
     bridge_index,
     concise_bridging_options,
@@ -24,21 +27,22 @@ from deepmd.config.model import (
     validate_model_input,
     validate_srtab,
 )
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    resolve_linear_weights,
-)
-from deepmd.dpmodel.descriptor import (
-    BaseDescriptor,
-)
 from deepmd.dpmodel.elements.output_bias import (
     canonical_bias,
     project_preset_out_bias,
 )
-from deepmd.dpmodel.fitting.general_fitting import (
+from deepmd.dpmodel.options.composition import (
+    resolve_linear_weights,
+)
+from deepmd.dpmodel.options.dpa4 import (
+    validate_dpa4_options,
+)
+from deepmd.dpmodel.options.fitting import (
+    check_property_name,
     default_fparam_array,
 )
-from deepmd.dpmodel.fitting.property_fitting import (
-    check_property_name,
+from deepmd.dpmodel.registry import (
+    installed_component,
 )
 from deepmd.options import (
     is_reserved_task,
@@ -112,9 +116,13 @@ def _check_branch(
     # Transferred experts retain source slots even when target elements differ.
     expert_types = None if pretrained else elements
     for index, leaf in enumerate(descriptor_leaves(descriptor)):
-        cls = BaseDescriptor.find_class_by_type(leaf.get("type"))
-        if cls is not None:
-            cls.validate_config(leaf)
+        kind = leaf.get("type")
+        if kind in DPA4_TYPES:
+            validate_dpa4_options(leaf)
+        elif kind:
+            extension = installed_component("descriptor", kind)
+            if extension is not None:
+                extension.constructor.validate_config(leaf)
         suffix = "" if leaf is descriptor else f".list[{index}]"
         validate_moe_configuration(leaf, expert_types, f"{path}.descriptor{suffix}")
     fitting = branch.get("fitting_net", {})

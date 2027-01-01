@@ -7,9 +7,6 @@ from collections.abc import (
     Callable,
     Sequence,
 )
-from numbers import (
-    Integral,
-)
 from typing import (
     Any,
 )
@@ -51,6 +48,10 @@ from deepmd.dpmodel.nn.network import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
+from deepmd.dpmodel.options.fitting import (
+    default_fparam_array,
+    valid_hidden_widths,
+)
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
@@ -67,46 +68,10 @@ from deepmd.dpmodel.stats.parameters import (
 from deepmd.files.paths import (
     DPPath,
 )
-from deepmd.numeric import (
-    is_real_scalar,
-)
 
 from .base_fitting import (
     BaseFitting,
 )
-
-
-def valid_hidden_widths(neuron: list[int], *, allow_auto: bool = False) -> bool:
-    """Hidden layers need positive widths after resolving automatic sizes."""
-    return all(
-        isinstance(width, Integral)
-        and not isinstance(width, bool)
-        and width >= (0 if allow_auto else 1)
-        for width in neuron
-    )
-
-
-def default_fparam_array(
-    default_fparam: list[float] | None, numb_fparam: int, precision: str
-) -> np.ndarray | None:
-    """Check the frame width and representability in fitting precision."""
-    if default_fparam is None:
-        return None
-    if not all(map(is_real_scalar, default_fparam)):
-        raise ValueError(
-            f"default_fparam must contain real numbers, got {default_fparam}."
-        )
-    with np.errstate(over="ignore"):
-        values = np.array(default_fparam, dtype=get_xp_precision(np, precision.lower()))
-    if values.shape != (numb_fparam,):
-        raise ValueError(
-            f"Expected default_fparam with shape ({numb_fparam},), got {values.shape}."
-        )
-    if not np.isfinite(values).all():
-        raise ValueError(
-            f"default_fparam must be finite in {precision}, got {default_fparam}."
-        )
-    return values
 
 
 def fold_case_columns(layer: NativeLayer, case: np.ndarray) -> int:

@@ -43,6 +43,11 @@ from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
+from deepmd.dpmodel.options.interactions import (
+    CHARGE_NET_NEURON,
+    CHARGE_TARGET_SOURCES,
+    PME_ORDER,
+)
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
 )
@@ -64,15 +69,6 @@ from .reciprocal import (
     charge_energy,
     prepare_reciprocal,
 )
-
-CHARGE_TARGET_SOURCES = ("neutral", "charge_spin", "fparam")
-"""Sources of the total charge a constrained channel sums to."""
-
-CHARGE_NET_NEURON = [64, 64]
-"""Default hidden widths of the charge network."""
-
-PME_ORDER = 8
-"""Default order of the B-splines that spread the charges to the mesh."""
 
 PME_SPACING_FRACTION = 0.75
 """Default mesh spacing as a fraction of the Nyquist spacing at the cutoff."""
@@ -324,7 +320,7 @@ class LatentChargeLongRange(BaseLongRange):
             The seed of the energy fitting.
         """
         charge_net_config = {
-            "neuron": CHARGE_NET_NEURON,
+            "neuron": list(CHARGE_NET_NEURON),
             "activation_function": fitting.activation_function,
             "resnet_dt": fitting.resnet_dt,
             "precision": fitting.precision,

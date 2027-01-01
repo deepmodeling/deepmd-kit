@@ -34,9 +34,6 @@ from deepmd.config.model import (
     learned_model_defaults,
     validate_interaction_output,
 )
-from deepmd.dpmodel.atomic_model.inner_potential import (
-    InnerPotential,
-)
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
@@ -48,6 +45,9 @@ from deepmd.dpmodel.neighbor.short_range import (
     clamp_fraction,
     contact_support,
     truncation_fraction,
+)
+from deepmd.dpmodel.options.interactions import (
+    SUPPORTED_INNER_MODES,
 )
 
 # Contact settings are consumed by the expansion itself.
@@ -231,10 +231,10 @@ def expand_bridging_method(
 def resolve_bridging_options(inner_cfg: dict) -> dict:
     """Fill omitted contact settings while preserving an explicit null clamp."""
     method = inner_cfg.get("mode", inner_cfg.get("method"))
-    if method is not None and str(method).upper() not in InnerPotential.SUPPORTED_MODES:
+    if method is not None and str(method).upper() not in SUPPORTED_INNER_MODES:
         field = "inner_potential.mode" if "mode" in inner_cfg else "bridging_method"
         raise ValueError(
-            f"Unknown {field} {method!r}. Choose from {InnerPotential.SUPPORTED_MODES}."
+            f"Unknown {field} {method!r}. Choose from {SUPPORTED_INNER_MODES}."
         )
     clamp = inner_cfg.get("clamp", DEFAULT_CLAMP)
     return {

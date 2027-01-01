@@ -39,6 +39,9 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_TRUNCATION,
     truncation_fraction,
 )
+from deepmd.dpmodel.options.interactions import (
+    SUPPORTED_INNER_MODES,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     scalar_energy_output_def,
@@ -279,7 +282,6 @@ class InnerPotential:
         and positive.
     """
 
-    SUPPORTED_MODES = ("ZBL", "NLH")
     pair_table: Array
 
     def __init__(
@@ -291,7 +293,7 @@ class InnerPotential:
     ) -> None:
         super().__init__()
         mode = str(mode).upper()
-        if mode not in self.SUPPORTED_MODES:
+        if mode not in SUPPORTED_INNER_MODES:
             raise ValueError(
                 f"Unknown InnerPotential mode {mode!r}. Expected zbl or nlh."
             )

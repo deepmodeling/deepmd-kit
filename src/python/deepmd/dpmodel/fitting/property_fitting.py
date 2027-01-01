@@ -13,6 +13,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
 )
+from deepmd.dpmodel.options.fitting import (
+    check_property_name,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
@@ -20,12 +23,6 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
 )
-
-
-def check_property_name(name: str) -> None:
-    """Reserve atom validity and frame counts for model metadata."""
-    if name in {"mask", "n_node"}:
-        raise ValueError(f"property_name {name!r} is reserved for model metadata.")
 
 
 @InvarFitting.register("property")

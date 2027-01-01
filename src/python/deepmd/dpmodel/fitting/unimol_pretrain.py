@@ -45,6 +45,9 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.precision import (
     safe_cast_array,
 )
+from deepmd.dpmodel.sharing import (
+    FITTING_SHARING,
+)
 
 
 @BaseFitting.register("unimol_pretrain")
@@ -86,7 +89,7 @@ class UniMolPretrainFitting(BaseFitting):
     """
 
     output_kind: ClassVar[str] = "unimol_pretrain"
-    shared_levels = ()
+    shared_levels = FITTING_SHARING["unimol_pretrain"]
     _norm_fields = ("x_norm", "delta_pair_norm")
     # Token logits and geometry predictions have no per-element offset.
     calibrate_output = None

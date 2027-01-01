@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Input fields shared across descriptor families."""
 
-from collections.abc import (
-    Callable,
-)
-
 from dargs import (
     Argument,
 )
@@ -75,15 +71,17 @@ def precision() -> Argument:
     return Argument("precision", str, optional=True, default="default", doc=PRECISION)
 
 
-def default_chg_spin(field: Callable[..., Argument], note: str = "") -> Argument:
+def default_chg_spin(note: str = "") -> Argument:
     def check(pair: list[float] | None) -> bool:
         if pair is not None:
             validate_charge_state(pair)
         return True
 
-    return field(
+    return Argument(
         "default_chg_spin",
         list[float],
+        optional=True,
+        default=None,
         extra_check=check,
         doc=(
             "With ``add_chg_spin_ebd`` enabled, use this ``[charge, multiplicity]`` "
@@ -94,19 +92,21 @@ def default_chg_spin(field: Callable[..., Argument], note: str = "") -> Argument
     )
 
 
-def environment(
-    field: Callable[..., Argument], *, exclusion_note: str = ""
-) -> list[Argument]:
+def environment(*, exclusion_note: str = "") -> list[Argument]:
     return [
-        field(
+        Argument(
             "exclude_types",
             list[list[int]],
+            optional=True,
+            default=[],
             extra_check=valid_pairs,
             doc=EXCLUDE_TYPES + exclusion_note,
         ),
-        field(
+        Argument(
             "env_protection",
             float,
+            optional=True,
+            default=0.0,
             doc=(
                 "Finite, nonnegative distance in Å added to the radial denominator. "
                 "Zero disables protection against division by zero. DeepSpin uses "
@@ -116,10 +116,8 @@ def environment(
     ]
 
 
-def initialization(
-    field: Callable[..., Argument], *, trainable_doc: str = TRAINABLE
-) -> list[Argument]:
+def initialization(*, trainable_doc: str = TRAINABLE) -> list[Argument]:
     return [
-        field("trainable", bool, doc=trainable_doc),
+        Argument("trainable", bool, optional=True, default=True, doc=trainable_doc),
         Argument("seed", [int, None], optional=True, doc=SEED),
     ]

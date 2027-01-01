@@ -228,11 +228,8 @@ def preprocess_shared_params(
     from deepmd.config.model import (
         fitting_type_of,
     )
-    from deepmd.dpmodel.descriptor import (
-        BaseDescriptor,
-    )
-    from deepmd.dpmodel.fitting import (
-        BaseFitting,
+    from deepmd.dpmodel.sharing import (
+        shared_levels,
     )
 
     branches = task_models(model_config)
@@ -259,13 +256,9 @@ def preprocess_shared_params(
                     "Specify the fitting type in shared_dict."
                 )
 
-            cls = BaseFitting.find_class_by_type(types.pop())
-            if cls is not None:
-                levels = cls.shared_levels
+            levels = shared_levels("fitting", types.pop())
         elif field == "descriptor" and isinstance(shared_dict[name], dict):
-            cls = BaseDescriptor.find_class_by_type(shared_dict[name].get("type"))
-            if cls is not None:
-                levels = cls.shared_levels
+            levels = shared_levels("descriptor", shared_dict[name].get("type"))
         # A single reference copies the declaration without binding parameters.
         if not levels:
             if len(references) > 1:

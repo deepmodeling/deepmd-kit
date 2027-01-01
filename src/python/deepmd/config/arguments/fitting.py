@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Fitting network variants for the supported prediction tasks."""
 
-from collections.abc import (
-    Callable,
-)
-
 from dargs import (
     Argument,
     Variant,
@@ -16,28 +12,14 @@ from deepmd.components import (
 from deepmd.config.model import (
     FITTING_FIELD_ALIASES,
 )
-from deepmd.dpmodel.fitting import (
-    BaseFitting,
-    DipoleFitting,
-    DOSFittingNet,
-    EnergyFittingNet,
-    InvarFitting,
-    PolarFitting,
-    PropertyFittingNet,
-    SeZMEnergyFittingNet,
-    UniMolPretrainFitting,
-)
-from deepmd.dpmodel.fitting.general_fitting import (
+from deepmd.dpmodel.options.fitting import (
     valid_hidden_widths,
-)
-from deepmd.dpmodel.fitting.invar_fitting import (
     valid_output_width,
 )
 
 from .common import (
     ACTIVATION_CHOICES,
     PRECISION_CHOICES,
-    component_field,
 )
 from .experts import (
     moe_argument,
@@ -80,7 +62,7 @@ doc_fitting_unimol_pretrain = (
     "denoising and pairwise distance prediction."
 )
 
-fitting_args_plugin = ArgsPlugin(BaseFitting)
+fitting_args_plugin = ArgsPlugin("fitting")
 
 
 _ACTIVATION = (
@@ -102,23 +84,33 @@ _RCOND = (
 _SEED = "Parameter initialization seed."
 
 
-def _conditioning(
-    field: Callable[..., Argument], *, atomic: bool = True
-) -> list[Argument]:
+def _conditioning(*, atomic: bool = True) -> list[Argument]:
     """Declare the frame, atom and task inputs accepted by a fitting."""
     inputs = [
-        field("numb_fparam", int, doc="Number of frame parameters in `fparam.npy`."),
+        Argument(
+            "numb_fparam",
+            int,
+            optional=True,
+            default=0,
+            doc="Number of frame parameters in `fparam.npy`.",
+        ),
     ]
     if atomic:
         inputs.append(
-            field(
-                "numb_aparam", int, doc="Number of parameters per atom in `aparam.npy`."
+            Argument(
+                "numb_aparam",
+                int,
+                optional=True,
+                default=0,
+                doc="Number of parameters per atom in `aparam.npy`.",
             )
         )
     inputs.append(
-        field(
+        Argument(
             "default_fparam",
             list[float],
+            optional=True,
+            default=None,
             doc=(
                 "Defaults for systems without ``fparam.npy``. Supply one value per "
                 "frame parameter in file column order. Each value must be finite "
@@ -127,9 +119,11 @@ def _conditioning(
         )
     )
     inputs.append(
-        field(
+        Argument(
             "dim_case_embd",
             int,
+            optional=True,
+            default=0,
             doc="Task embedding width. For a task indicator use the number of branches.",
         )
     )
@@ -137,13 +131,15 @@ def _conditioning(
 
 
 def fitting_widths(
-    kind: str, field: Callable[..., Argument] = Argument, **options: object
+    kind: str, *, default: tuple[int, ...] = (120, 120, 120)
 ) -> Argument:
     """Declare ordinary fitting layers, including the latent charge readout."""
     alias = FITTING_FIELD_ALIASES.get(kind, {}).get("neuron")
-    return field(
+    return Argument(
         "neuron",
         list[int],
+        optional=True,
+        default=list(default),
         alias=[alias] if alias else (),
         extra_check=valid_hidden_widths,
         extra_check_errmsg="each hidden width must be a positive integer",
@@ -151,7 +147,6 @@ def fitting_widths(
             "Positive hidden layer widths. Equal widths allow a skip connection. "
             "Use an empty list for a linear readout."
         ),
-        **options,
     )
 
 
@@ -170,7 +165,6 @@ def _trainable(doc: str = _TRAINABLE) -> Argument:
 
 
 def _energy_reference() -> list[Argument]:
-    field = component_field(InvarFitting)
     return [
         Argument(
             "atom_ener",
@@ -183,10 +177,12 @@ def _energy_reference() -> list[Argument]:
             "types and to all types in a shared network. To prescribe isolated-atom "
             "energies, use ``model.preset_out_bias`` with ``vacuum_ref``.",
         ),
-        field("vacuum_ref", bool, doc=doc_vacuum_ref),
-        field(
+        Argument("vacuum_ref", bool, optional=True, default=False, doc=doc_vacuum_ref),
+        Argument(
             "use_aparam_as_mask",
             bool,
+            optional=True,
+            default=False,
             doc="Omit atomic parameters from the fitting input. This option does "
             "not exclude atoms from the prediction.",
         ),
@@ -199,13 +195,14 @@ def _energy_reference() -> list[Argument]:
 )
 def fitting_density() -> list[Argument]:
     # Grid points have no atomic parameters or per-element output shifts.
-    field = component_field(InvarFitting)
     return [
-        *_conditioning(field, atomic=False),
-        fitting_widths("density", optional=True, default=[120, 120, 120]),
-        field("activation_function", str, doc=_ACTIVATION),
+        *_conditioning(atomic=False),
+        fitting_widths("density"),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
         _precision(),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
         _trainable(),
         _seed(),
     ]
@@ -213,15 +210,16 @@ def fitting_density() -> list[Argument]:
 
 @fitting_args_plugin.register("ener", doc=doc_ener)
 def fitting_ener() -> list[Argument]:
-    field = component_field(EnergyFittingNet)
     return [
-        *_conditioning(field),
-        fitting_widths("ener", field),
-        field("activation_function", str, doc=_ACTIVATION),
+        *_conditioning(),
+        fitting_widths("ener"),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
         _precision(),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
         _trainable(),
-        field("rcond", [float, None], doc=_RCOND),
+        Argument("rcond", [float, None], optional=True, default=None, doc=_RCOND),
         _seed(),
         *_energy_reference(),
     ]
@@ -236,9 +234,8 @@ def fitting_ener() -> list[Argument]:
     ),
 )
 def fitting_sezm_ener() -> list[Argument]:
-    field = component_field(SeZMEnergyFittingNet)
     return [
-        *_conditioning(field),
+        *_conditioning(),
         Argument(
             "neuron",
             list[int],
@@ -254,11 +251,15 @@ def fitting_sezm_ener() -> list[Argument]:
                 "frame parameters, atomic parameters and task embeddings."
             ),
         ),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("precision", str, doc=_PRECISION),
-        field(
+        Argument(
+            "activation_function", str, optional=True, default="silu", doc=_ACTIVATION
+        ),
+        Argument("precision", str, optional=True, default="float32", doc=_PRECISION),
+        Argument(
             "resnet_dt",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "GLU layers do not use a residual step size. The latent charge "
                 "network inherits this setting unless overridden in ``charge_net``."
@@ -267,12 +268,14 @@ def fitting_sezm_ener() -> list[Argument]:
         _trainable(
             "A list enables training of the network only if every entry is true."
         ),
-        component_field(InvarFitting)("rcond", [float, None], doc=_RCOND),
-        field("seed", [int, None], doc=_SEED),
+        Argument("rcond", [float, None], optional=True, default=None, doc=_RCOND),
+        Argument("seed", [int, None], optional=True, default=None, doc=_SEED),
         *_energy_reference(),
-        field(
+        Argument(
             "case_film_embd",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "When ``dim_case_embd`` is positive, use the task embedding to "
                 "scale and shift hidden features. The embedding then contributes "
@@ -284,19 +287,24 @@ def fitting_sezm_ener() -> list[Argument]:
 
 @fitting_args_plugin.register("dos", doc=doc_dos)
 def fitting_dos() -> list[Argument]:
-    field = component_field(DOSFittingNet)
     return [
-        *_conditioning(field),
-        fitting_widths("dos", field),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("precision", str, doc=_PRECISION),
-        field("resnet_dt", bool, doc=_RESNET_DT),
-        field("trainable", [list[bool], bool], doc=_TRAINABLE),
-        field("rcond", [float, None], doc=_RCOND),
+        *_conditioning(),
+        fitting_widths("dos"),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
+        Argument("precision", str, optional=True, default="float64", doc=_PRECISION),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
+        Argument(
+            "trainable", [list[bool], bool], optional=True, default=True, doc=_TRAINABLE
+        ),
+        Argument("rcond", [float, None], optional=True, default=None, doc=_RCOND),
         _seed(),
-        field(
+        Argument(
             "numb_dos",
             int,
+            optional=True,
+            default=300,
             extra_check=valid_output_width,
             extra_check_errmsg="must be a positive integer",
             doc="Number of points on the density-of-states grid.",
@@ -308,12 +316,13 @@ def fitting_dos() -> list[Argument]:
     "population", doc="Spin-resolved atomic electron populations."
 )
 def fitting_population() -> list[Argument]:
-    field = component_field(InvarFitting)
     return [
-        *_conditioning(field),
-        fitting_widths("population", optional=True, default=[128, 128, 128]),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        *_conditioning(),
+        fitting_widths("population", default=(128, 128, 128)),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
         _precision(),
         _seed(),
         _trainable(),
@@ -325,29 +334,36 @@ def fitting_population() -> list[Argument]:
     doc="Predict an invariant property with ``task_dim`` components per frame.",
 )
 def fitting_property() -> list[Argument]:
-    field = component_field(PropertyFittingNet)
     return [
-        *_conditioning(field),
-        fitting_widths("property", optional=True, default=[120, 120, 120]),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        *_conditioning(),
+        fitting_widths("property"),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
         _precision(),
         _seed(),
-        field(
+        Argument(
             "task_dim",
             int,
+            optional=True,
+            default=1,
             extra_check=valid_output_width,
             extra_check_errmsg="must be a positive integer",
             doc="Number of output components per property.",
         ),
-        field(
+        Argument(
             "intensive",
             bool,
+            optional=True,
+            default=False,
             doc="Average the atomic predictions over the frame. If false, sum them.",
         ),
-        field(
+        Argument(
             "distinguish_types",
             bool,
+            optional=True,
+            default=True,
             doc="Compute output statistics separately for each atom type.",
         ),
         Argument(
@@ -355,23 +371,28 @@ def fitting_property() -> list[Argument]:
             str,
             doc="Label filename without the ``.npy`` extension, for example ``gap`` for ``gap.npy``.",
         ),
-        field("trainable", [list[bool], bool], doc=_TRAINABLE),
+        Argument(
+            "trainable", [list[bool], bool], optional=True, default=True, doc=_TRAINABLE
+        ),
     ]
 
 
 @fitting_args_plugin.register("polar", doc=doc_polar)
 def fitting_polar() -> list[Argument]:
-    field = component_field(PolarFitting)
     return [
-        *_conditioning(field),
-        fitting_widths("polar", field),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        *_conditioning(),
+        fitting_widths("polar"),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
         _precision(),
         _trainable(),
-        field(
+        Argument(
             "fit_diag",
             bool,
+            optional=True,
+            default=True,
             doc="Fit only diagonal coefficients before rotation into the laboratory frame.",
         ),
         Argument(
@@ -381,19 +402,26 @@ def fitting_polar() -> list[Argument]:
             default=1.0,
             doc="Polarizability scale, shared or specified in type-map order.",
         ),
-        field("shift_diag", bool, doc="Apply a shift to the diagonal polarizability."),
+        Argument(
+            "shift_diag",
+            bool,
+            optional=True,
+            default=True,
+            doc="Apply a shift to the diagonal polarizability.",
+        ),
         _seed(),
     ]
 
 
 @fitting_args_plugin.register("dipole", doc=doc_dipole)
 def fitting_dipole() -> list[Argument]:
-    field = component_field(DipoleFitting)
     return [
-        *_conditioning(field),
-        fitting_widths("dipole", field),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        *_conditioning(),
+        fitting_widths("dipole"),
+        Argument(
+            "activation_function", str, optional=True, default="tanh", doc=_ACTIVATION
+        ),
+        Argument("resnet_dt", bool, optional=True, default=True, doc=_RESNET_DT),
         _precision(),
         _trainable(),
         _seed(),
@@ -402,29 +430,62 @@ def fitting_dipole() -> list[Argument]:
 
 @fitting_args_plugin.register("unimol_pretrain", doc=doc_fitting_unimol_pretrain)
 def fitting_unimol_pretrain() -> list[Argument]:
-    field = component_field(UniMolPretrainFitting)
     return [
-        field("n_token", int, doc="Vocabulary size of the element prediction head."),
-        field(
+        Argument(
+            "n_token",
+            int,
+            optional=True,
+            default=31,
+            doc="Vocabulary size of the element prediction head.",
+        ),
+        Argument(
             "attention_heads",
             int,
+            optional=True,
+            default=64,
             doc=(
                 "Number of attention channels per pair. For coordinate or distance "
                 "prediction, match ``descriptor.encoder_attention_heads``."
             ),
         ),
-        field(
+        Argument(
             "max_atoms",
             int,
+            optional=True,
+            default=256,
             doc=(
                 "Maximum number of real atoms per molecule. For the distance head, "
                 "use the same value as ``descriptor.max_atoms``."
             ),
         ),
-        field("activation_function", str, doc=_ACTIVATION),
-        field("mask_token_head", bool, doc="Predict masked elements."),
-        field("coord_head", bool, doc="Predict denoised coordinates."),
-        field("dist_head", bool, doc="Predict interatomic distances."),
+        Argument(
+            "activation_function",
+            str,
+            optional=True,
+            default="gelu_erf",
+            doc=_ACTIVATION,
+        ),
+        Argument(
+            "mask_token_head",
+            bool,
+            optional=True,
+            default=True,
+            doc="Predict masked elements.",
+        ),
+        Argument(
+            "coord_head",
+            bool,
+            optional=True,
+            default=True,
+            doc="Predict denoised coordinates.",
+        ),
+        Argument(
+            "dist_head",
+            bool,
+            optional=True,
+            default=True,
+            doc="Predict interatomic distances.",
+        ),
         _precision(),
         Argument("seed", [int, list, None], optional=True, doc=_SEED),
     ]

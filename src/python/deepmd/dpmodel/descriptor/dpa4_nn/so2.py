@@ -44,6 +44,10 @@ from deepmd.dpmodel.nn import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
+from deepmd.dpmodel.options.dpa4 import (
+    normalize_mode,
+    radial_mixing,
+)
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -99,9 +103,7 @@ from .so3 import (
     SO3Linear,
 )
 from .utils import (
-    RADIAL_SO2_MODES,
     init_trunc_normal_fan_in_out,
-    normalize_mode,
 )
 from .variables import (
     check_layout,
@@ -488,15 +490,6 @@ class SO2Linear(NativeOP):
         names = ("weight_m0", "bias0") if self.mlp_bias else ("weight_m0",)
         restore_weights(self, variables, *names)
         restore_parameter_list(self, variables, "weight_m")
-
-
-def radial_mixing(mode: str, rank: int) -> tuple[str, int]:
-    """Resolve the radial SO(2) layout before constructing any degree blocks."""
-    mode = normalize_mode("radial_so2_mode", mode, RADIAL_SO2_MODES)
-    rank = int(rank)
-    if rank < 0:
-        raise ValueError("`radial_so2_rank` must be non-negative")
-    return mode, rank
 
 
 class DynamicRadialDegreeMixer(NativeOP):

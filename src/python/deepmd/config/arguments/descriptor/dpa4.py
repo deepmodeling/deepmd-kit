@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA4 and DPA4C descriptor settings."""
 
-from collections.abc import (
-    Callable,
-)
-
 from dargs import (
     Argument,
 )
@@ -12,29 +8,21 @@ from dargs import (
 from deepmd.config.model import (
     DESCRIPTOR_FIELD_ALIASES,
 )
-from deepmd.dpmodel.descriptor.dpa4 import (
+from deepmd.dpmodel.options.dpa4 import (
+    ATTN_RES_MODES,
     DEFAULT_ENV_EXP,
     DEFAULT_RADIAL_MLP,
     DEFAULT_S2_ACTIVATION,
     DEFAULT_SANDWICH_NORM,
-    DescrptDPA4,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
-    ATTN_RES_MODES,
+    DEFAULT_SEL,
     RADIAL_SO2_MODES,
     SO3_READOUT_MODES,
-)
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
-from deepmd.dpmodel.descriptor.dpa4c_nn.geometry import (
     SUPPORTED_CHANNELS,
     SUPPORTED_LMAX,
 )
 
 from ..common import (
     ACTIVATION_CHOICES,
-    component_field,
     valid_pairs,
 )
 from ..experts import (
@@ -66,23 +54,30 @@ _GRID_PATHS = (
 )
 
 
-def _radial_basis(field: Callable[..., Argument]) -> list[Argument]:
+def _radial_basis() -> list[Argument]:
     return [
-        field(
+        Argument(
             "basis_type",
             str,
+            optional=True,
+            default="bessel",
             doc=(
                 "Use ``bessel`` or ``gaussian`` to train the frequencies or centers. "
                 "Use ``bessel/fix`` or ``gaussian/fix`` to keep them fixed."
             ),
         ),
-        field("n_radial", int, doc="Number of radial basis functions."),
+        Argument(
+            "n_radial",
+            int,
+            optional=True,
+            default=16,
+            doc="Number of radial basis functions.",
+        ),
     ]
 
 
 def descrpt_dpa4c_args() -> list[Argument]:
     """Return the DPA4C descriptor arguments."""
-    field = component_field(DescrptDPA4C)
     return [
         Argument("sel", str, optional=True, doc=_FULL_NEIGHBORS),
         Argument(
@@ -97,69 +92,84 @@ def descrpt_dpa4c_args() -> list[Argument]:
                 "its own cutoff for messages."
             ),
         ),
-        field(
+        Argument(
             "channels",
             int,
+            optional=True,
+            default=32,
             doc=(
                 "Width of scalar and edge features. For standard profiles, "
                 f"choose from {', '.join(map(str, SUPPORTED_CHANNELS))}."
             ),
         ),
-        field(
+        Argument(
             "lmax",
             int,
+            optional=True,
+            default=2,
             doc=f"Maximum angular degree. Choose from {', '.join(map(str, SUPPORTED_LMAX))}.",
         ),
-        *_radial_basis(field),
-        field(
+        *_radial_basis(),
+        Argument(
             "radial_modes",
             int,
+            optional=True,
+            default=0,
             doc=(
                 "Number of shared radial profiles that each ordered pair of atom "
                 "types mixes with its own coefficients. At zero, each pair rescales "
                 "one shared radial function."
             ),
         ),
-        field(
+        Argument(
             "n_blocks",
             int,
+            optional=True,
+            default=1,
             doc=(
                 "Number of message-passing blocks, at least one. Each block adds "
                 "one hop to the receptive field. Use ``rcut`` to set each hop's range."
             ),
         ),
-        field(
+        Argument(
             "exclude_types",
             list[list[int]],
+            optional=True,
+            default=[],
             extra_check=valid_pairs,
             doc=fields.EXCLUDE_TYPES,
         ),
         Argument(
             "precision", str, optional=True, default="float32", doc=fields.PRECISION
         ),
-        field("trainable", bool, doc=fields.TRAINABLE),
-        field(
+        Argument("trainable", bool, optional=True, default=True, doc=fields.TRAINABLE),
+        Argument(
             "add_chg_spin_ebd",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Condition the central type embedding and the hidden state of "
                 "the ordered type-pair encoder on the frame. " + fields.CHARGE_SPIN
             ),
         ),
         fields.default_chg_spin(
-            field,
             " The default also applies to isolated atoms without an explicit "
             "reference condition. Compression requires a default and supports "
             "one condition per request.",
         ),
-        field(
+        Argument(
             "density_floor",
             float,
+            optional=True,
+            default=0.0,
             doc=_DENSITY_FLOOR + "Use zero for a fixed floor.",
         ),
-        field(
+        Argument(
             "degree_channels",
             [list[int], None],
+            optional=True,
+            default=None,
             doc=(
                 "Supply 3 to 5 positive integer widths, one per degree starting "
                 "at zero. The first sets ``channels`` and must be a multiple of 8. "
@@ -169,47 +179,62 @@ def descrpt_dpa4c_args() -> list[Argument]:
                 "spin and compression."
             ),
         ),
-        field(
+        Argument(
             "swiglu_width_multiple",
             int,
+            optional=True,
+            default=8,
             doc=(
                 "Round SwiGLU hidden widths up to a multiple of this positive "
                 "integer in the radial and pair encoders and, when enabled, the "
                 "charge and spin multiplicity embedding."
             ),
         ),
-        field("seed", [int, None], doc=fields.SEED),
+        Argument("seed", [int, None], optional=True, default=None, doc=fields.SEED),
     ]
 
 
 def descrpt_se_zm_args() -> list[Argument]:
     """Return the DPA4 descriptor arguments."""
-    field = component_field(DescrptDPA4)
 
-    def mode(name: str, choices: tuple[str, ...], doc: str) -> Argument:
+    def mode(
+        name: str, choices: tuple[str, ...], doc: str, *, default: str = "none"
+    ) -> Argument:
         allowed = ", ".join(map(repr, choices))
-        return field(
+        return Argument(
             name,
             str,
+            optional=True,
+            default=default,
             extra_check=lambda x: x in choices,
             extra_check_errmsg=f"must be one of {allowed}",
             doc=doc + " Use lowercase mode names.",
         )
 
     return [
-        field("sel", [int, list[int], str], doc=_FULL_NEIGHBORS),
-        field(
+        Argument(
+            "sel",
+            [int, list[int], str],
+            optional=True,
+            default=DEFAULT_SEL,
+            doc=_FULL_NEIGHBORS,
+        ),
+        Argument(
             "rcut",
             [float, list[float]],
+            optional=True,
+            default=6.0,
             doc=(
                 "Supply one positive cutoff in Å for all blocks or one per block "
                 "in any order. The largest cutoff sets the range of the neighbor "
                 "graph. With zero blocks, supply a scalar."
             ),
         ),
-        field(
+        Argument(
             "parity",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Enforce equivariance under reflections as well as rotations (O(3)). "
                 "DPA4.5 presets enable this option. Native-spin models always enforce it."
@@ -228,8 +253,14 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "weaker suppression."
             ),
         ),
-        field("channels", int, doc="Channels per spherical harmonic coefficient."),
-        *_radial_basis(field),
+        Argument(
+            "channels",
+            int,
+            optional=True,
+            default=64,
+            doc="Channels per spherical harmonic coefficient.",
+        ),
+        *_radial_basis(),
         Argument(
             "radial_mlp",
             list[int],
@@ -240,9 +271,11 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "The output projection covers all degrees up to the initial node degree."
             ),
         ),
-        field(
+        Argument(
             "edge_norm",
             [bool, list[bool]],
+            optional=True,
+            default=True,
             extra_check=lambda x: isinstance(x, bool) or len(x) == 3,
             extra_check_errmsg="must be a boolean or three booleans [radial, film, focus]",
             doc=(
@@ -253,34 +286,42 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "post-normalization is enabled, it then uses a unit variance floor."
             ),
         ),
-        field(
+        Argument(
             "density_floor",
             [float, None],
+            optional=True,
+            default=None,
             doc=_DENSITY_FLOOR
             + "Each cutoff has its own mean. The measured floor initializes the "
             "trainable attention null mass, with ``eps`` added in the denominator. "
             "Use ``null`` for a fixed geometric floor at each cutoff.",
         ),
-        field(
+        Argument(
             "use_env_seed",
             bool,
+            optional=True,
+            default=True,
             doc=(
                 "Use local geometry to modulate the initial scalar features and "
                 "initialize any higher degrees. Disabling this leaves only atom-local "
                 "scalar features before message passing. Native spin requires this option."
             ),
         ),
-        field(
+        Argument(
             "random_gamma",
             bool,
+            optional=True,
+            default=True,
             doc=(
                 "Sample an independent roll about each edge's local +Z axis on "
                 "each training pass. Inference and Hessian-vector products use a fixed frame."
             ),
         ),
-        field(
+        Argument(
             "edge_cartesian",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "In blocks of message-passing degree 1 or 2, use a global-frame "
                 "Cartesian rank-2 tensor product on each edge. This bypasses radial "
@@ -288,9 +329,11 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "grid products. Other blocks keep the SO(2) path."
             ),
         ),
-        field(
+        Argument(
             "node_cartesian",
             [str, int],
+            optional=True,
+            default="none",
             doc=(
                 "In blocks of message-passing degree 1 or 2, couple the aggregated "
                 "message to the destination node with a Cartesian rank-2 tensor "
@@ -300,17 +343,21 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "symmetrized product. Use 0 or ``none`` to disable this option."
             ),
         ),
-        field(
+        Argument(
             "lmax",
             int,
+            optional=True,
+            default=3,
             doc=(
                 "Maximum degree for every block without ``l_schedule``. With zero "
                 "blocks, this sets the initial degree before adding ``extra_node_l``."
             ),
         ),
-        field(
+        Argument(
             "l_schedule",
             list[int],
+            optional=True,
+            default=None,
             doc=(
                 "A nonempty list sets each block's degree and overrides ``lmax`` "
                 "and ``n_blocks``. An empty list selects zero blocks and retains "
@@ -318,18 +365,22 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "both ``full_attn_res`` and ``block_attn_res`` to ``none``."
             ),
         ),
-        field(
+        Argument(
             "mmax",
             [int, None],
+            optional=True,
+            default=1,
             doc=(
                 "Without ``m_schedule``, the maximum absolute SO(2) order ``|m|`` "
                 "is the smaller of ``mmax`` and the block's degree. Set ``mmax`` "
                 "to ``null`` to use each block's degree."
             ),
         ),
-        field(
+        Argument(
             "kmax",
             int,
+            optional=True,
+            default=1,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
             doc=(
@@ -340,17 +391,21 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "allowing odd couplings."
             ),
         ),
-        field(
+        Argument(
             "m_schedule",
             list[int],
+            optional=True,
+            default=None,
             doc=(
                 "Supply one maximum absolute order per block, from zero through "
                 "that block's degree. This list overrides ``mmax``."
             ),
         ),
-        field(
+        Argument(
             "extra_node_l",
             int,
+            optional=True,
+            default=0,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
             doc=(
@@ -359,23 +414,29 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "``extra_node_l``, or ``lmax + extra_node_l`` with zero blocks."
             ),
         ),
-        field(
+        Argument(
             "n_blocks",
             int,
+            optional=True,
+            default=3,
             doc=(
                 "Number of interaction blocks without ``l_schedule``. With zero "
                 "blocks, use a scalar ``rcut`` and enable ``use_env_seed`` to include "
                 "local geometry even in scalar features."
             ),
         ),
-        field(
+        Argument(
             "so2_norm",
             bool,
+            optional=True,
+            default=False,
             doc="Apply equivariant RMS normalization between SO(2) mixing layers.",
         ),
-        field(
+        Argument(
             "mixing_layers",
             [int, list[int]],
+            optional=True,
+            default=4,
             alias=[DESCRIPTOR_FIELD_ALIASES["dpa4"]["mixing_layers"]],
             doc=(
                 "Set one mixing depth for all blocks or one per block. Zero keeps "
@@ -397,10 +458,13 @@ def descrpt_se_zm_args() -> list[Argument]:
             "each SO(2) order, use ``degree`` for one kernel shared by all channels "
             "or ``degree_channel`` for a kernel per channel. Cartesian edges bypass "
             "this mixing.",
+            default="degree_channel",
         ),
-        field(
+        Argument(
             "radial_so2_rank",
             int,
+            optional=True,
+            default=1,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be non-negative",
             doc=(
@@ -408,17 +472,27 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "``degree_channel``. Zero uses the full per-channel kernel."
             ),
         ),
-        field("n_focus", int, doc="Number of parallel SO(2) focus streams."),
-        field(
+        Argument(
+            "n_focus",
+            int,
+            optional=True,
+            default=1,
+            doc="Number of parallel SO(2) focus streams.",
+        ),
+        Argument(
             "focus_dim",
             int,
+            optional=True,
+            default=0,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
             doc="Width of one focus stream. Zero selects ``channels``.",
         ),
-        field(
+        Argument(
             "n_atten_head",
             int,
+            optional=True,
+            default=1,
             doc=(
                 "Use zero for a mass-normalized envelope-weighted sum. A positive head count enables "
                 "gated softmax attention and must divide the width of one focus "
@@ -426,27 +500,35 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "A ``focus_dim`` of zero selects ``channels``."
             ),
         ),
-        field(
+        Argument(
             "atten_f_mix",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Combine all focus streams before attention, giving a width of "
                 "``n_focus`` times the width of one stream."
             ),
         ),
-        field(
+        Argument(
             "atten_v_proj",
             bool,
+            optional=True,
+            default=False,
             doc="Project attention values separately for each degree.",
         ),
-        field(
+        Argument(
             "atten_o_proj",
             bool,
+            optional=True,
+            default=False,
             doc="Project the gated attention output separately for each degree.",
         ),
-        field(
+        Argument(
             "ffn_neurons",
             int,
+            optional=True,
+            default=0,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
             doc=(
@@ -455,16 +537,20 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "or ``8 * channels / 3`` with GLU, rounded up to a multiple of 32."
             ),
         ),
-        field(
+        Argument(
             "grid_mlp",
             [bool, list[bool]],
+            optional=True,
+            default=False,
             extra_check=lambda x: isinstance(x, bool) or len(x) == 3,
             extra_check_errmsg="must be a boolean or three booleans [node_wise, message_node, ffn]",
             doc="Apply a pointwise polynomial network on the grid. " + _GRID_PATHS,
         ),
-        field(
+        Argument(
             "grid_branch",
             [int, list[int]],
+            optional=True,
+            default=0,
             extra_check=lambda x: (
                 (isinstance(x, int) and x >= 0)
                 or (
@@ -480,26 +566,32 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "the branches and overrides ``grid_mlp`` on that path. " + _GRID_PATHS
             ),
         ),
-        field(
+        Argument(
             "env_seed_embed_dim",
             int,
+            optional=True,
+            default=0,
             doc=(
                 "Width of the initial environment embedding. Zero selects "
                 "``min(channels, 128)``. Supply a positive width to override it."
             ),
         ),
-        field(
+        Argument(
             "use_element_prior",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Condition type embeddings on periodic-table properties. Supply "
                 "one element symbol per type in ``type_map``. Features are standardized "
                 "over the full periodic table before selecting these elements."
             ),
         ),
-        field(
+        Argument(
             "ffn_blocks",
             [int, list[int]],
+            optional=True,
+            default=1,
             doc=(
                 "Number of FFN layers in each block. Supply one positive integer "
                 "for all blocks or one per block. For example, ``[1, 1, 2, 2]`` "
@@ -516,18 +608,22 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "before and after the SO(2) and FFN operations."
             ),
         ),
-        field(
+        Argument(
             "mlp_bias",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Enable biases for scalar outputs, activation gates, query projections "
                 "and environment embeddings. SO(2) attention logits and output gates "
                 "remain bias-free."
             ),
         ),
-        field(
+        Argument(
             "layer_scale",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Learn a residual scale per channel in each FFN and per focus "
                 "channel in each SO(2) mixing layer. Scales start at 1e-3."
@@ -561,32 +657,42 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "Grid sizes are automatic. The final scalar FFN is unchanged."
             ),
         ),
-        field(
+        Argument(
             "ffn_so3_grid",
             bool,
+            optional=True,
+            default=False,
             doc="Use a Wigner-D SO(3) grid for the block FFN, overriding ``s2_activation[1]``.",
         ),
-        field(
+        Argument(
             "node_wise_s2",
             bool,
+            optional=True,
+            default=False,
             doc="Multiply source and destination features pointwise on a spherical grid per edge.",
         ),
-        field(
+        Argument(
             "node_wise_so3",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Combine source and destination features on a Wigner-D SO(3) grid "
                 "per edge, overriding ``node_wise_s2``."
             ),
         ),
-        field(
+        Argument(
             "message_node_s2",
             bool,
+            optional=True,
+            default=False,
             doc="Multiply the aggregated message and destination features on a spherical grid.",
         ),
-        field(
+        Argument(
             "message_node_so3",
             bool,
+            optional=True,
+            default=False,
             doc=(
                 "Combine the aggregated message and destination features on a "
                 "Wigner-D SO(3) grid, overriding ``message_node_s2``."
@@ -599,18 +705,22 @@ def descrpt_se_zm_args() -> list[Argument]:
             "degrees before extracting scalars, use ``glu`` for a quadratic product "
             "or ``mlp`` for a pointwise polynomial network on an SO(3) grid.",
         ),
-        field(
+        Argument(
             "readout_kmax",
             [int, None],
+            optional=True,
+            default=None,
             doc=(
                 "Maximum absolute frame order of the SO(3) readout grid. Use "
                 "``null`` to inherit ``kmax`` or a non-negative integer to override "
                 "it. The readout degree caps the order."
             ),
         ),
-        field(
+        Argument(
             "readout_layers",
             int,
+            optional=True,
+            default=1,
             extra_check=lambda x: x >= 1,
             extra_check_errmsg="must be >= 1",
             doc=(
@@ -619,14 +729,18 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "layer uses only scalars."
             ),
         ),
-        field(
+        Argument(
             "readout_norm",
             bool,
+            optional=True,
+            default=False,
             doc="Apply equivariant RMS normalization before readout independently of block normalization.",
         ),
-        field(
+        Argument(
             "lebedev_quadrature",
             [bool, list[bool]],
+            optional=True,
+            default=True,
             extra_check=lambda x: isinstance(x, bool) or len(x) == 2,
             extra_check_errmsg="must be a boolean or two booleans [so2_enabled, ffn_enabled]",
             doc=(
@@ -635,32 +749,36 @@ def descrpt_se_zm_args() -> list[Argument]:
                 "Disabled paths use a tensor-product grid."
             ),
         ),
-        field(
+        Argument(
             "activation_function",
             str,
+            optional=True,
+            default="silu",
             doc=(
                 "Base activation for the embedding networks, SO(2) gates and FFNs. "
                 f"Supported activations are {ACTIVATION_CHOICES} "
                 "See ``s2_activation`` for overrides."
             ),
         ),
-        field(
+        Argument(
             "glu_activation",
             bool,
+            optional=True,
+            default=True,
             doc=(
                 "Use gated linear units (GLU) in the FFNs. The block FFN always "
                 "uses GLU when ``s2_activation[1]`` or ``ffn_so3_grid`` is enabled. "
                 "The readout retains the configured value."
             ),
         ),
-        field(
+        Argument(
             "add_chg_spin_ebd",
             bool,
+            optional=True,
+            default=False,
             doc="Add the frame condition to the type embedding. " + fields.CHARGE_SPIN,
         ),
-        fields.default_chg_spin(
-            field, " The default also applies during ``.pt2`` inference."
-        ),
+        fields.default_chg_spin(" The default also applies during ``.pt2`` inference."),
         Argument(
             "exclude_types",
             list[list[int]],
@@ -669,12 +787,18 @@ def descrpt_se_zm_args() -> list[Argument]:
             extra_check=valid_pairs,
             doc=fields.EXCLUDE_TYPES,
         ),
-        field("precision", str, doc=fields.PRECISION),
-        field(
-            "eps", float, doc="Regularization constant for division and normalization."
+        Argument(
+            "precision", str, optional=True, default="float32", doc=fields.PRECISION
         ),
-        field("trainable", bool, doc=fields.TRAINABLE),
-        field("seed", [int, None], doc=fields.SEED),
+        Argument(
+            "eps",
+            float,
+            optional=True,
+            default=1e-07,
+            doc="Regularization constant for division and normalization.",
+        ),
+        Argument("trainable", bool, optional=True, default=True, doc=fields.TRAINABLE),
+        Argument("seed", [int, None], optional=True, default=None, doc=fields.SEED),
         moe_argument(
             "Mix experts in the block and readout FFNs. Routing depends on the "
             "task and, when enabled, the element and the frame's charge and spin "

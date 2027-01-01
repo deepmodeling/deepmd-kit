@@ -5,28 +5,18 @@ from dargs import (
     Argument,
 )
 
-from deepmd.dpmodel.fitting.invar_fitting import (
+from deepmd.dpmodel.options.fitting import (
     valid_output_width,
 )
-from deepmd.dpmodel.long_range import (
-    BaseLongRange,
-)
-from deepmd.dpmodel.long_range.kernel import (
-    BaseInteractionKernel,
-    LESKernel,
-    SOGKernel,
-)
-from deepmd.dpmodel.long_range.latent_charge import (
+from deepmd.dpmodel.options.interactions import (
     CHARGE_NET_NEURON,
     CHARGE_TARGET_SOURCES,
     PME_ORDER,
-    LatentChargeLongRange,
 )
 
 from .common import (
     ACTIVATION_CHOICES,
     PRECISION_CHOICES,
-    component_field,
 )
 from .fitting import (
     fitting_widths,
@@ -36,8 +26,8 @@ from .plugin import (
     ComponentVariant,
 )
 
-long_range_args_plugin = ArgsPlugin(BaseLongRange)
-interaction_kernel_args_plugin = ArgsPlugin(BaseInteractionKernel)
+long_range_args_plugin = ArgsPlugin("long_range")
+interaction_kernel_args_plugin = ArgsPlugin("interaction_kernel")
 
 
 @interaction_kernel_args_plugin.register(
@@ -49,12 +39,11 @@ interaction_kernel_args_plugin = ArgsPlugin(BaseInteractionKernel)
     ),
 )
 def interaction_kernel_les() -> list[Argument]:
-    field = component_field(LESKernel)
     doc_alpha = "Positive inverse width alpha in Å⁻¹."
     doc_trainable = "Whether alpha is trained."
     return [
-        field("alpha", float, doc=doc_alpha),
-        field("trainable", bool, doc=doc_trainable),
+        Argument("alpha", float, optional=True, default=1.0, doc=doc_alpha),
+        Argument("trainable", bool, optional=True, default=True, doc=doc_trainable),
     ]
 
 
@@ -69,7 +58,6 @@ def interaction_kernel_les() -> list[Argument]:
     ),
 )
 def interaction_kernel_sog() -> list[Argument]:
-    field = component_field(SOGKernel)
     doc_amplitude = (
         "Supply one amplitude in Å⁻¹ for all Gaussians or one per width. "
         "Negative amplitudes are allowed. Explicit widths require amplitudes.\n\n"
@@ -85,12 +73,36 @@ def interaction_kernel_sog() -> list[Argument]:
     doc_width_ratio = "Ratio of successive default widths. Must exceed one."
     doc_trainable = "Train the amplitudes and widths."
     return [
-        field("amplitude", [float, list[float], type(None)], doc=doc_amplitude),
-        field("width", [list[float], type(None)], doc=doc_width),
-        field("n_gaussian", int, doc=doc_n_gaussian),
-        field("base_width", float, doc=doc_base_width),
-        field("width_ratio", float, doc=doc_width_ratio),
-        field("trainable", bool, doc=doc_trainable),
+        Argument(
+            "amplitude",
+            [float, list[float], type(None)],
+            optional=True,
+            default=None,
+            doc=doc_amplitude,
+        ),
+        Argument(
+            "width",
+            [list[float], type(None)],
+            optional=True,
+            default=None,
+            doc=doc_width,
+        ),
+        Argument("n_gaussian", int, optional=True, default=12, doc=doc_n_gaussian),
+        Argument(
+            "base_width",
+            float,
+            optional=True,
+            default=2.180230445405648,
+            doc=doc_base_width,
+        ),
+        Argument(
+            "width_ratio",
+            float,
+            optional=True,
+            default=1.6297670882677646,
+            doc=doc_width_ratio,
+        ),
+        Argument("trainable", bool, optional=True, default=True, doc=doc_trainable),
     ]
 
 
@@ -127,9 +139,7 @@ def latent_charge_net_args() -> list[Argument]:
     )
     doc_seed = "Parameter initialization seed for the charge network."
     return [
-        fitting_widths(
-            "latent_charge", optional=True, default=CHARGE_NET_NEURON.copy()
-        ),
+        fitting_widths("latent_charge", default=CHARGE_NET_NEURON),
         Argument(
             "activation_function", str, optional=True, doc=doc_activation_function
         ),
@@ -172,7 +182,6 @@ def charge_target_args() -> list[Argument]:
 
 def periodic_interaction_args() -> list[Argument]:
     """Reciprocal-space settings shared by periodic long-range modules."""
-    field = component_field(LatentChargeLongRange)
     doc_periodic = (
         "Include periodic images for frames with a cell. The reciprocal sum "
         "omits the zero mode and the free-space self interaction of each "
@@ -213,19 +222,47 @@ def periodic_interaction_args() -> list[Argument]:
         f"Defaults to {PME_ORDER}. Requires ``periodic: true``."
     )
     return [
-        field("periodic", bool, doc=doc_periodic),
-        field("kspace_tolerance", float, doc=doc_kspace_tolerance),
-        field(
+        Argument("periodic", bool, optional=True, default=False, doc=doc_periodic),
+        Argument(
+            "kspace_tolerance",
+            float,
+            optional=True,
+            default=1e-08,
+            doc=doc_kspace_tolerance,
+        ),
+        Argument(
             "k_grid_mode",
             [str, None],
+            optional=True,
+            default=None,
             doc=doc_k_grid_mode,
             extra_check=lambda x: x in (None, "ragged", "fixed", "pme"),
             extra_check_errmsg="must be 'ragged', 'fixed' or 'pme'",
         ),
-        field("k_grid_bounds", list[int], doc=doc_k_grid_bounds),
-        field("decouple_k_grid", bool, doc=doc_decouple_k_grid),
-        field("pme_spacing", [float, None], doc=doc_pme_spacing),
-        field("pme_order", [int, None], doc=doc_pme_order),
+        Argument(
+            "k_grid_bounds",
+            list[int],
+            optional=True,
+            default=None,
+            doc=doc_k_grid_bounds,
+        ),
+        Argument(
+            "decouple_k_grid",
+            bool,
+            optional=True,
+            default=False,
+            doc=doc_decouple_k_grid,
+        ),
+        Argument(
+            "pme_spacing",
+            [float, None],
+            optional=True,
+            default=None,
+            doc=doc_pme_spacing,
+        ),
+        Argument(
+            "pme_order", [int, None], optional=True, default=None, doc=doc_pme_order
+        ),
     ]
 
 

@@ -19,12 +19,12 @@ from deepmd.dpmodel.descriptor.dpa4c_nn import (
     derive_bispectrum_ranks,
     derive_degree_channels,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn.geometry import (
-    SUPPORTED_CHANNELS,
-    SUPPORTED_LMAX,
-)
 from deepmd.dpmodel.descriptor.dpa4c_nn.spin import (
     SpinLayout,
+)
+from deepmd.dpmodel.options.dpa4 import (
+    SUPPORTED_CHANNELS,
+    SUPPORTED_LMAX,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,

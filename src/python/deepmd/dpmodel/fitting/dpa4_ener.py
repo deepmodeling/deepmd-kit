@@ -50,6 +50,9 @@ from deepmd.dpmodel.nn.network import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
+from deepmd.dpmodel.options.fitting import (
+    valid_hidden_widths,
+)
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -59,7 +62,6 @@ from .general_fitting import (
     ElementRows,
     fitting_input_width,
     fold_case_columns,
-    valid_hidden_widths,
 )
 from .invar_fitting import (
     InvarFitting,

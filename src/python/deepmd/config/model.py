@@ -150,14 +150,25 @@ def fitting_output_kind(
     tag: str | None, *, fitting_base: type | None = None
 ) -> str | None:
     """Read the output declared in the caller's component registry."""
-    if fitting_base is None:
-        from deepmd.dpmodel.fitting import (
-            BaseFitting,
-        )
+    if fitting_base is not None:
+        component = fitting_base.find_class_by_type(tag)
+        return getattr(component, "output_kind", None)
+    if tag is None:
+        return None
+    from deepmd.config.arguments.fitting import (
+        fitting_args_plugin,
+    )
+    from deepmd.dpmodel.registry import (
+        installed_component,
+    )
 
-        fitting_base = BaseFitting
-    component = fitting_base.find_class_by_type(tag)
-    return getattr(component, "output_kind", None)
+    canonical = fitting_args_plugin.canonical_name(tag)
+    if canonical is not None:
+        return "ener" if canonical in DPA4_ENERGY_FITTINGS else canonical
+    declaration = installed_component("fitting", tag)
+    if declaration is None:
+        return None
+    return getattr(declaration.constructor, "output_kind", None)
 
 
 def validate_interaction_output(data: dict, output: str | None) -> None:

@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from numbers import (
-    Integral,
-)
 from typing import (
     Any,
     ClassVar,
@@ -12,6 +9,9 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.options.fitting import (
+    valid_output_width,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -25,11 +25,6 @@ from deepmd.dpmodel.precision import (
 from .general_fitting import (
     GeneralFitting,
 )
-
-
-def valid_output_width(width: object) -> bool:
-    """Readout components occupy a nonempty output axis."""
-    return isinstance(width, Integral) and not isinstance(width, bool) and width > 0
 
 
 @GeneralFitting.register("invar")
