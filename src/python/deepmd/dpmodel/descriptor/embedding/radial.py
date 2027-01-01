@@ -181,9 +181,7 @@ class RadialBasis(Module):
             vanishes smoothly at ``rcut``; otherwise it is the raw basis.
         """
         xp = array_api_compat.array_namespace(r)
-        freqs = xp_asarray_nodetach(
-            xp, self.adam_freqs[...], device=array_api_compat.device(r)
-        )
+        freqs = xp_asarray_nodetach(xp, self.adam_freqs[...], device=r.device)
         # === Step 1. Radial basis ===
         # Shape: (N, 1) * (1, n_radial) -> (N, n_radial)
         if self.basis_family == "bessel":

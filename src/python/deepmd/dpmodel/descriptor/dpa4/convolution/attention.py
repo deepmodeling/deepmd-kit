@@ -94,7 +94,7 @@ def segment_envelope_gated_softmax(
     xp = array_api_compat.array_namespace(logits)
     n_edge, n_focus, n_head = logits.shape
     n_channel = n_focus * n_head
-    device = array_api_compat.device(logits)
+    device = logits.device
     input_dtype = logits.dtype
     promote = is_half_precision(input_dtype)
     compute_dtype = xp.float32 if promote else input_dtype

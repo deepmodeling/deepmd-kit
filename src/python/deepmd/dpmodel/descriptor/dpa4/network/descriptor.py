@@ -1557,7 +1557,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         edge_mask = graph.edge_mask
 
         xp = array_api_compat.array_namespace(edge_vec)
-        device = array_api_compat.device(edge_vec)
+        device = edge_vec.device
 
         # === Step 2. Type embedding (l=0) ===
         type_ebed = xp.reshape(

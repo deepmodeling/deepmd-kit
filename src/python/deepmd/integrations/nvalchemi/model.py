@@ -394,6 +394,10 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             or not torch.distributed.is_initialized()
         ):
             return super().make_neighbor_hooks(max_neighbors, neighbor_list_method)
+        from nvalchemi.dynamics import (
+            DynamicsStage,
+        )
+
         from .halo import (
             DomainNeighbors,
         )
@@ -402,6 +406,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         return [
             DomainNeighbors(
                 config,
+                stage=DynamicsStage.BEFORE_COMPUTE,
                 skin=config.skin,
                 max_neighbors=max_neighbors,
                 method=neighbor_list_method,

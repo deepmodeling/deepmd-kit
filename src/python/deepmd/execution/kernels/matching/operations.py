@@ -42,6 +42,7 @@ from deepmd.execution.kernels.readout.fitting import (
     evaluate_fitting,
 )
 from deepmd.execution.runtime.precision import (
+    _autocast_dtype,
     _descriptor_autocast,
 )
 
@@ -56,9 +57,12 @@ def choose(
     equation: Callable,
     *,
     device: torch.device | None = None,
-    deployment: bool = False,
+    deployment_operators: set[str] | None = None,
+    reference: bool = False,
 ) -> Callable:
     """Return a callable that reads the original parameters and execution mode."""
+    if reference and type(component) not in (DescrptDPA4, DescrptDPA4C, DescrptHybrid):
+        return equation
     if type(component) is EnergyFittingNet:
         if (
             getattr(equation, "__func__", None) is not EnergyFittingNet.call_graph
@@ -79,22 +83,36 @@ def choose(
     ):
         return equation if component.manages_amp else partial(_descriptor, component)
     if type(component) is DescrptDPA4C:
+        if reference:
+            return partial(
+                component.call_graph, edge_dtype=_autocast_dtype(component.training)
+            )
         from deepmd.execution.kernels.dpa4c.selection import (
             bind_descriptor,
         )
 
         return partial(bind_descriptor(component), component)
     if type(component) is DescrptDPA4:
-        from deepmd.execution.kernels.dpa4.selection import (
-            bind_descriptor,
-        )
+        if reference:
+            from deepmd.dpmodel.descriptor.dpa4.network.functions import (
+                DPA4Functions,
+            )
 
-        if device is None:
-            device = next(component.parameters()).device
-        implementation = bind_descriptor(
-            component, device=device, deployment=deployment
-        )
-        return partial(implementation, component)
+            functions = DPA4Functions(autocast_dtype=_autocast_dtype)
+        else:
+            from deepmd.execution.kernels.dpa4.selection import (
+                select_functions,
+            )
+
+            if device is None:
+                device = next(component.parameters()).device
+            functions = select_functions(
+                component,
+                device=device,
+                deployment=deployment_operators is not None,
+                operators=deployment_operators,
+            )
+        return partial(component.call_graph, functions=functions)
     if type(component) is DescrptDPA3:
         from deepmd.execution.kernels.device.nv.graph.gather import (
             gather_features,
@@ -103,7 +121,13 @@ def choose(
         return partial(_descriptor, component, gather=gather_features)
     if type(component) is DescrptHybrid:
         children = tuple(
-            choose(child, child, device=device, deployment=deployment)
+            choose(
+                child,
+                child,
+                device=device,
+                deployment_operators=deployment_operators,
+                reference=reference,
+            )
             for child in component.descrpt_list
         )
         return partial(component, children=children)

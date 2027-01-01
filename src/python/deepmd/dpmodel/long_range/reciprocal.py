@@ -270,7 +270,7 @@ def _bspline_weights(xp: Any, t: Array, order: int) -> Array:
         return weights
     t = t[..., None]
     zero = xp.zeros_like(t)
-    columns = xp.arange(order, dtype=t.dtype, device=array_api_compat.device(t))
+    columns = xp.arange(order, dtype=t.dtype, device=t.device)
     for n in range(3, order + 1):
         # For x = t + n - 1 - j, the lower-order splines at x and x - 1
         # occupy columns j - 1 and j of the preceding stencil.
@@ -308,7 +308,7 @@ def _stencil(
         The flat mesh indices and the weights, both with shape
         ``(N, order**3)``.
     """
-    device = array_api_compat.device(frac)
+    device = frac.device
     n_node = frac.shape[0]
     u = xp.stack([frac[:, d] * n for d, n in enumerate(dims)], axis=-1)
     base = xp.floor(u)
@@ -403,9 +403,7 @@ class MeshOperator(NamedTuple):
         channels = source.shape[1]
         n1, n2, n3 = self.dims
         size = nf * channels * n1 * n2 * n3
-        grid = xp.zeros(
-            (size,), dtype=source.dtype, device=array_api_compat.device(source)
-        )
+        grid = xp.zeros((size,), dtype=source.dtype, device=source.device)
         spread = source[:, :, None] * self.weight[:, None, :]
         grid = xp_add_at(grid, self.target, xp.reshape(spread, (-1,)))
         grid = xp.reshape(grid, (nf * channels, n1, n2, n3))
@@ -521,7 +519,7 @@ def _prepare_uniform_mesh(
     node_mask: Array | None,
 ) -> MeshOperator | ContactOperator:
     xp = array_api_compat.array_namespace(like)
-    device = array_api_compat.device(like)
+    device = like.device
     dtype = like.dtype
     periodic_node = xp.take(mesh.mask, frame_id, axis=0)
     contact = xp.astype(periodic_node, dtype)[:, None] * _contact(kernel, like, dipoles)

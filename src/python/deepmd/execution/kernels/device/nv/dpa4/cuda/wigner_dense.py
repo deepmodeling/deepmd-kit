@@ -33,13 +33,11 @@ from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (
     wigner_monomial_coefficients,
 )
 from deepmd.execution.kernels.device.nv.dpa4.cuda.availability import (
+    bind_inference,
     supports_inference,
 )
 from deepmd.execution.kernels.dpa4.wigner_tables import (
     WignerTables,
-)
-from deepmd.execution.kernels.matching.registration import (
-    bind_operator,
 )
 
 __all__ = [
@@ -62,7 +60,7 @@ _PRUNE_TOL = 1e-9
 
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_wigner_dense")
+    return supports_inference(OPERATORS)
 
 
 def wigner_dense_tables(lmax: int) -> WignerTables:
@@ -169,13 +167,13 @@ def _backward(ctx: Any, g_d: torch.Tensor, g_dt: torch.Tensor) -> tuple:
     return g_quat, None, None, None, None, None
 
 
-bind_operator(
+OPERATORS = bind_inference(
     "dpa4_wigner_dense",
     _forward_fake,
+    _backward_fake,
     backward=_backward,
     setup_context=_setup_context,
 )
-bind_operator("dpa4_wigner_dense_backward", _backward_fake)
 
 
 class WignerDenseCuda:
@@ -185,6 +183,8 @@ class WignerDenseCuda:
     context; the call path only migrates the finished tables, so tracing the
     model never re-enters the fit.
     """
+
+    operators = OPERATORS
 
     def __init__(self, lmax: int) -> None:
         self.lmax = int(lmax)

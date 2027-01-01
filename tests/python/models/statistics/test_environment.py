@@ -8,6 +8,7 @@ from pathlib import (
 import array_api_strict
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
@@ -93,6 +94,8 @@ def _check_input_stats(
     )
     mean, stddev = descriptor.get_stat_mean_and_stddev()
 
+    mean = mean.cpu().numpy()
+    stddev = stddev.cpu().numpy()
     if descriptor_type is DescrptDPA1:
         for values in (mean, stddev):
             np.testing.assert_array_equal(
@@ -201,7 +204,7 @@ def test_cached_statistics_distinguish_radial_parameters(tmp_path: Path) -> None
         u = (3.5 - smooth) / (rcut - smooth)
         switch = 1 - 10 * u**3 + 15 * u**4 - 6 * u**5
         expected = switch / (2 * (3.5 + protection))
-        np.testing.assert_allclose(mean[..., 0], expected, rtol=1e-14)
+        np.testing.assert_allclose(mean[..., 0].cpu().numpy(), expected, rtol=1e-14)
 
 
 def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample() -> None:
@@ -228,9 +231,9 @@ def test_isolated_center_and_absent_type() -> None:
     assert block.stats["r_0"].number == 3
     assert block.stats["a_0"].number == 9
     assert block.stats["r_1"].number == block.stats["a_1"].number == 0
-    np.testing.assert_array_equal(block.mean, 0.0)
-    np.testing.assert_array_equal(block.stddev[0], 1e-2)
-    np.testing.assert_array_equal(block.stddev[1], 1e-1)
+    np.testing.assert_array_equal(block.mean.cpu().numpy(), 0.0)
+    np.testing.assert_array_equal(block.stddev[0].cpu().numpy(), 1e-2)
+    np.testing.assert_array_equal(block.stddev[1].cpu().numpy(), 1e-1)
 
 
 def test_merge_excluded_slots_with_fixed_scale() -> None:
@@ -263,8 +266,8 @@ def test_merge_excluded_slots_with_fixed_scale() -> None:
     merge_env_stat(base, link, model_prob=0.5)
     # Each sample has four slots. Only the base contributes two unit values.
     assert base.stats["r_0"].number == 6
-    np.testing.assert_allclose(base.mean[0, :, 0], 2.0 / 6)
-    np.testing.assert_array_equal(base.stddev, 0.3)
+    np.testing.assert_allclose(base.mean[0, :, 0].cpu().numpy(), 2.0 / 6)
+    np.testing.assert_array_equal(base.stddev.cpu().numpy(), 0.3)
 
 
 def test_duplicate_sample_doubles_counts() -> None:
@@ -280,7 +283,9 @@ def test_duplicate_sample_doubles_counts() -> None:
     assert counts
     for key, count in counts.items():
         assert base.stats[key].number == 2 * count
-    np.testing.assert_allclose(base.get_stat_mean_and_stddev(), expected)
+    torch.testing.assert_close(
+        base.get_stat_mean_and_stddev(), expected, rtol=1e-7, atol=0
+    )
 
 
 def test_hybrid_subquota_sees_third_neighbor_in_stats_and_cache(tmp_path: Path) -> None:
@@ -341,8 +346,11 @@ def test_hybrid_subquota_sees_third_neighbor_in_stats_and_cache(tmp_path: Path) 
         lambda: pytest.fail("Widest child cache must be reused by standalone [2, 1]"),
         cache,
     )
-    np.testing.assert_allclose(
-        standalone_wide.get_stat_mean_and_stddev(), second.get_stat_mean_and_stddev()
+    torch.testing.assert_close(
+        standalone_wide.get_stat_mean_and_stddev(),
+        second.get_stat_mean_and_stddev(),
+        rtol=1e-7,
+        atol=0,
     )
 
     # Re-reading the hybrid from the cache skips sampling completely.
@@ -359,8 +367,11 @@ def test_hybrid_subquota_sees_third_neighbor_in_stats_and_cache(tmp_path: Path) 
     for actual, expected in zip(
         restored.descrpt_list, hybrid.descrpt_list, strict=True
     ):
-        np.testing.assert_allclose(
-            actual.get_stat_mean_and_stddev(), expected.get_stat_mean_and_stddev()
+        torch.testing.assert_close(
+            actual.get_stat_mean_and_stddev(),
+            expected.get_stat_mean_and_stddev(),
+            rtol=1e-7,
+            atol=0,
         )
 
     # A hybrid with a wider sibling uses a distinct cache entry for child 0.
@@ -374,8 +385,11 @@ def test_hybrid_subquota_sees_third_neighbor_in_stats_and_cache(tmp_path: Path) 
     # Deserializing a hybrid preserves existing weight statistics without recomputation.
     saved = DescrptHybrid.deserialize(hybrid.serialize())
     for actual, expected in zip(saved.descrpt_list, hybrid.descrpt_list, strict=True):
-        np.testing.assert_array_equal(
-            actual.get_stat_mean_and_stddev(), expected.get_stat_mean_and_stddev()
+        torch.testing.assert_close(
+            actual.get_stat_mean_and_stddev(),
+            expected.get_stat_mean_and_stddev(),
+            rtol=0,
+            atol=0,
         )
 
 
@@ -452,7 +466,7 @@ def test_hybrid_model_vs_descriptor_exclusions_and_padding() -> None:
     for actual, expected in zip(
         model_excl.descrpt_list, unpadded.descrpt_list, strict=True
     ):
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             actual.get_stat_mean_and_stddev(),
             expected.get_stat_mean_and_stddev(),
             rtol=1e-15,
@@ -505,4 +519,6 @@ def test_angular_scale_is_invariant_to_bond_orientation() -> None:
         }
         descriptor.compute_input_stats([sample])
         _, scale = descriptor.get_stat_mean_and_stddev()
-        np.testing.assert_allclose(scale[..., 1:], 1.0 / np.sqrt(6), rtol=1e-14)
+        np.testing.assert_allclose(
+            scale[..., 1:].cpu().numpy(), 1.0 / np.sqrt(6), rtol=1e-14
+        )

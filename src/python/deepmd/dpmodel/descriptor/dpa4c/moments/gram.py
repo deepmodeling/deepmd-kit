@@ -11,7 +11,6 @@ from typing import (
     Any,
 )
 
-import array_api_compat
 import numpy as np
 
 from deepmd.tensors.array_api import (
@@ -111,7 +110,7 @@ def half_gram(
     xp: Any,
 ) -> Array:
     """Return the Frobenius-isometric upper-triangular channel Gram."""
-    device = array_api_compat.device(block)
+    device = block.device
     width = block.shape[-1]
     gram = xp.reshape(
         xp.matmul(xp.permute_dims(block, (0, 2, 1)), block),

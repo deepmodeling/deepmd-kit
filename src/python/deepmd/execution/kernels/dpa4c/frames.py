@@ -67,6 +67,7 @@ from deepmd.execution.kernels.matching.registration import (
     operator_available,
 )
 from deepmd.execution.kernels.readout.fitting import (
+    FittingArguments,
     FittingLayout,
     fitting_layout,
     node_tile,
@@ -105,6 +106,19 @@ if TYPE_CHECKING:
 _DESCRIPTOR = ("dpa4c_graph_compress", "dpa4c_graph_compress_backward")
 
 
+def _cuda_projection(
+    fitting: FittingArguments, bias: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """Encode the weight count independently of the hidden layer count."""
+    weights, biases, residuals, head, offset, bias, activation = fitting.canonical_head(
+        bias
+    )
+    layout = torch.tensor(
+        [activation, len(weights), *residuals], dtype=torch.int64, device="cpu"
+    )
+    return layout, *weights, *biases, head, offset, bias
+
+
 @dataclass(frozen=True, slots=True)
 class FrameEnergy:
     """Evaluate one graph with live fitting weights and frozen radial tables."""
@@ -117,62 +131,70 @@ class FrameEnergy:
     operator = "dpa4c_frames"
 
     def constants(self) -> tuple[torch.Tensor, ...]:
-        desc = self.parts.learned.descriptor
-        fitting = self.fitting.pack()
-        layout = [int(desc.lmax), fitting.activation, node_tile()]
-        extra = ()
-        if desc.compress_data.is_cuda:
-            pair = self.parts.pair
-            extra = (
-                desc.compress_blocks,
-                desc.compress_data.new_empty(0) if pair is None else pair.pair_table,
-            )
-        if self.charge is not None:
-            module = self.parts.learned.long_range
-            # No dynamic conditions are present. The constraint supplies
-            # the same total charge for every frame.
-            total, channel = charge_constraint_arguments(module, 1, desc.compress_data)
-            kernel, coefficients, spacing, prefactor = interaction_parameters(module)
-            head = self.charge.pack()
-            extra += (
-                torch.tensor(
-                    [
-                        int(module.periodic),
-                        kernel,
-                        channel,
-                        module.pme_order,
-                        head.activation,
-                        *head.residuals,
-                    ],
-                    dtype=torch.int64,
-                    device="cpu",
-                ),
-                torch.tensor([prefactor, spacing], dtype=torch.float64, device="cpu"),
-                total,
-                coefficients,
-                *head.weights,
-                *head.biases,
-                head.head_weight,
-                head.head_bias,
-                module.charge_net.bias_atom_e[:, 0].double().contiguous(),
-            )
-        # The launcher reads scalars. Both loaders retain them on the host.
-        return (
+        """Pack backward sheets only for an immutable response program."""
+        response = any(name not in ("energy", "atom_energy") for name in self.outputs)
+        return self._state(prepack=response)
+
+    def _state(self, *, prepack: bool) -> tuple[torch.Tensor, ...]:
+        learned, pair = self.parts
+        desc = learned.descriptor
+        cuda = desc.compress_data.is_cuda
+        fitting = self.fitting.pack(prepack=cuda and prepack)
+        bias = fused_atom_bias(self.atomic, learned)
+        state = (
             *compressed_operator_arguments(desc),
             torch.tensor(
                 (*desc._compression_scalars, *desc.block_rcut[1:]),
                 dtype=torch.float64,
                 device="cpu",
             ),
+        )
+        if not cuda:
+            return (
+                *state,
+                torch.tensor(
+                    [
+                        int(desc.lmax),
+                        fitting.activation,
+                        node_tile(),
+                        *fitting.residuals,
+                    ],
+                    dtype=torch.int64,
+                    device="cpu",
+                ),
+                *fitting.weights,
+                *fitting.biases,
+                fitting.head_weight,
+                fitting.head_bias,
+                bias.double().contiguous(),
+            )
+        state += (
             torch.tensor(
-                [*layout, *fitting.residuals], dtype=torch.int64, device="cpu"
+                [int(desc.lmax), node_tile()], dtype=torch.int64, device="cpu"
             ),
-            *fitting.weights,
-            *fitting.biases,
-            fitting.head_weight,
-            fitting.head_bias,
-            fused_atom_bias(self.atomic, self.parts.learned).double().contiguous(),
-            *extra,
+            *_cuda_projection(fitting, bias),
+            desc.compress_blocks,
+            desc.compress_data.new_empty(0) if pair is None else pair.pair_table,
+        )
+        if self.charge is None:
+            return state
+        module = learned.long_range
+        # The constraint supplies the same total charge for every frame.
+        total, channel = charge_constraint_arguments(module, 1, desc.compress_data)
+        kernel, coefficients, spacing, prefactor = interaction_parameters(module)
+        return (
+            *state,
+            torch.tensor(
+                [int(module.periodic), kernel, channel, module.pme_order],
+                dtype=torch.int64,
+                device="cpu",
+            ),
+            torch.tensor([prefactor, spacing], dtype=torch.float64, device="cpu"),
+            total,
+            coefficients,
+            *_cuda_projection(
+                self.charge.pack(prepack=prepack), module.charge_net.bias_atom_e[:, 0]
+            ),
         )
 
     @torch.no_grad()
@@ -199,7 +221,7 @@ class FrameEnergy:
             if name in ("atom_energy", "force", "atom_virial", "force_mag")
         )
         names = (*self.outputs, *(f"valid:{name}" for name in sites))
-        values = torch.ops.deepmd.dpa4c_frames(args, self.constants(), names)
+        values = torch.ops.deepmd.dpa4c_frames(args, self._state(prepack=False), names)
         count = len(self.outputs)
         return DirectValues(
             outputs=dict(zip(self.outputs, values[:count], strict=True)),

@@ -13,14 +13,12 @@ from typing import (
 import torch
 
 from deepmd.execution.kernels.device.nv.dpa4.cuda.availability import (
+    bind_inference,
     supports_inference,
 )
 from deepmd.execution.kernels.dpa4.wigner_tables import (
     cached_wigner_runs,
     wigner_run_tables,
-)
-from deepmd.execution.kernels.matching.registration import (
-    bind_operator,
 )
 
 if TYPE_CHECKING:
@@ -31,7 +29,7 @@ if TYPE_CHECKING:
 
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_wigner_runs")
+    return supports_inference(OPERATORS)
 
 
 def _runs_fake(
@@ -77,13 +75,13 @@ def _runs_backward(ctx: Any, grad_runs: torch.Tensor) -> tuple:
     return g_quat, None, None, None
 
 
-bind_operator(
+OPERATORS = bind_inference(
     "dpa4_wigner_runs",
     _runs_fake,
+    _runs_backward_fake,
     backward=_runs_backward,
     setup_context=_runs_setup_context,
 )
-bind_operator("dpa4_wigner_runs_backward", _runs_backward_fake)
 
 
 class WignerRuns:
@@ -94,6 +92,8 @@ class WignerRuns:
     hold the zonal rows. A shared build accumulates cotangents from all
     consumers before differentiating with respect to the edge quaternions.
     """
+
+    operators = OPERATORS
 
     def __init__(self, lmax: int) -> None:
         self.lmax = int(lmax)

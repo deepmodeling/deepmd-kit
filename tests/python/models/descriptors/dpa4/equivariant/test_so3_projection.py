@@ -3,6 +3,7 @@
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (
     WignerDCalculator,
@@ -60,7 +61,7 @@ def test_frame_projection(lmax: int, mmax: int, kmax: int) -> None:
     # Accumulated float64 error in the Wigner-D products reaches 1e-12 at l=6.
     np.testing.assert_allclose(y[:, legal], x[:, legal], atol=1e-11, rtol=1e-11)
     np.testing.assert_array_equal(y[:, ~legal], 0.0)
-    np.testing.assert_array_equal(projector.to_grid_mat[:, ~legal], 0.0)
+    np.testing.assert_array_equal(projector.to_grid_mat.cpu().numpy()[:, ~legal], 0.0)
 
 
 def test_zonal_column() -> None:
@@ -72,10 +73,9 @@ def test_zonal_column() -> None:
     zonal = WignerDCalculator(6, precision="float64").forward_zonal(
         edge_quaternion, lmin=1
     )
-    np.testing.assert_allclose(projector.to_grid_mat[:, 0], 1.0, atol=1e-14, rtol=1e-14)
-    np.testing.assert_allclose(
-        projector.to_grid_mat[:, 1:], zonal, atol=1e-14, rtol=1e-14
-    )
+    matrix = projector.to_grid_mat.cpu().numpy()
+    np.testing.assert_allclose(matrix[:, 0], 1.0, atol=1e-14, rtol=1e-14)
+    np.testing.assert_allclose(matrix[:, 1:], zonal, atol=1e-14, rtol=1e-14)
 
 
 def test_zonal_projection_starts_with_even_degree() -> None:
@@ -109,6 +109,10 @@ def test_projection_record() -> None:
     assert data["config"] == config
     assert not data["@variables"]
     restored = SO3GridProjector.deserialize(data)
-    np.testing.assert_array_equal(restored.to_grid_mat, projector.to_grid_mat)
-    np.testing.assert_array_equal(restored.from_grid_mat, projector.from_grid_mat)
+    torch.testing.assert_close(
+        restored.to_grid_mat, projector.to_grid_mat, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        restored.from_grid_mat, projector.from_grid_mat, rtol=0, atol=0
+    )
     assert restored.frame_set == projector.frame_set

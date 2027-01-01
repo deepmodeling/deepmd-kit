@@ -38,6 +38,9 @@ def _halo_prediction(rank: int) -> None:
         DomainConfig,
         ShardedBatch,
     )
+    from nvalchemi.hooks import (
+        HookContext,
+    )
     from nvalchemi.neighbors import (
         compute_neighbors,
     )
@@ -99,6 +102,14 @@ def _halo_prediction(rank: int) -> None:
                     torch.testing.assert_close(
                         result[key], reference[key], atol=1e-10, rtol=1e-10
                     )
+
+            # An empty staging buffer still owns its matrix capacity.
+            buffer = Batch.empty_like(whole)
+            (hook,) = model.make_neighbor_hooks()
+            hook(HookContext(batch=buffer), hook.stage)
+            assert buffer.neighbor_matrix.shape == whole.neighbor_matrix.shape
+            buffer.put(whole, torch.tensor([True], device=model.device))
+            torch.testing.assert_close(model(buffer), reference)
 
             # Reenter the first group while another group uses the same
             # wrapper. Neither scope owns the other group's halo routing.
@@ -379,7 +390,6 @@ def _open_clusters(
     data = AtomicData.from_atoms(atoms, device=DEVICE, dtype=torch.float64)
     data.charge = data.positions.new_ones((1, 1))
     data.spin = data.positions.new_ones((1, 1))
-    owned = (data.positions[:, 0] >= 12) == rank
     source = three_block_model("plain", config, device=DEVICE)
     with ExitStack() as resources:
         model = resources.enter_context(DeePMDModelWrapper(source, compute_stress=True))
@@ -389,8 +399,10 @@ def _open_clusters(
             grid_dims=(2, 1, 1),
             require_nondegenerate=True,
         )
-        whole, origin = open_box(Batch.from_data_list([data]), margin=model.rcut)
+        whole, origin = open_box(Batch.from_data_list([data]), margin=20.0)
         torch.testing.assert_close(whole.positions + origin, data.positions)
+        x = whole.positions[:, 0].clone()
+        split = whole.cell[0, 0, 0] / 2
         compute_neighbors(whole, config=model.model_config.neighbor_config)
         expected = model(whole)
         wrappers = (model,)
@@ -416,25 +428,30 @@ def _open_clusters(
 
         for wrapper in wrappers:
             with DistributedModel(wrapper, domain) as distributed:
-                shard = ShardedBatch.from_batch(
-                    whole if not rank else None, mesh, domain
-                )
-                result = distributed(shard)
-                assert shard.n_owned == len(shard.padded_batch.positions)
-                torch.testing.assert_close(
-                    result["energy"], expected["energy"], atol=1e-10, rtol=1e-10
-                )
-                torch.testing.assert_close(
-                    result["forces"],
-                    expected["forces"][owned],
-                    atol=1e-10,
-                    rtol=1e-10,
-                )
-                assert not result["stress"].any()
-                with wrapper.narrowed_outputs({"forces"}):
-                    force_only = distributed(shard)
-                assert set(force_only) == {"forces"}
-                torch.testing.assert_close(force_only["forces"], result["forces"])
+                # Rigid translations empty each rank in turn without changing
+                # the open-system reference or admitting ghosts at the split.
+                for shift in (0, 15, 0, -15, 0):
+                    whole.positions[:, 0] = x + shift
+                    owned = (whole.positions[:, 0] >= split) == rank
+                    shard = ShardedBatch.from_batch(
+                        whole if not rank else None, mesh, domain
+                    )
+                    result = distributed(shard)
+                    assert shard.n_owned == len(shard.padded_batch.positions)
+                    torch.testing.assert_close(
+                        result["energy"], expected["energy"], atol=1e-10, rtol=1e-10
+                    )
+                    torch.testing.assert_close(
+                        result["forces"],
+                        expected["forces"][owned],
+                        atol=1e-10,
+                        rtol=1e-10,
+                    )
+                    assert not result["stress"].any()
+                    with wrapper.narrowed_outputs({"forces"}):
+                        force_only = distributed(shard)
+                    assert set(force_only) == {"forces"}
+                    torch.testing.assert_close(force_only["forces"], result["forces"])
 
 
 def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) -> None:

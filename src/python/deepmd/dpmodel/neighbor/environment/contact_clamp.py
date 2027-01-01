@@ -332,7 +332,7 @@ class ContactClamp(Module):
             xp,
             self.edges,
             dtype=distance.dtype,
-            device=array_api_compat.device(distance),
+            device=distance.device,
         )
         edge = xp.take(
             xp.reshape(table, (-1,)), self.pair_index(center_type, neighbor_type)

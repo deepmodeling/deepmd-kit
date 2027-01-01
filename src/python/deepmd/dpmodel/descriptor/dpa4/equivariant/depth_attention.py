@@ -181,7 +181,7 @@ class DepthAttnRes(Module):
         if len(sources) == 1:
             return source0
         xp = array_api_compat.array_namespace(source0)
-        device = array_api_compat.device(source0)
+        device = source0.device
         # The node count is kept as a size, not converted to a Python integer,
         # so that a traced graph serves every batch.
         batch_size = source0.shape[0]

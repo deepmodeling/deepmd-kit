@@ -116,7 +116,7 @@ def attention_tiles(
     # Short neighborhoods share a block. Only the last query block can be
     # incomplete. Repeating its last center preserves the key range below.
     size = _BLOCK_SIZE
-    col = xp.arange(size, dtype=xp.int64, device=array_api_compat.device(dst))
+    col = xp.arange(size, dtype=xp.int64, device=dst.device)
     pos = xp.reshape(xp_index_iota(edges)[::size, None] + col, (-1,))
     valid = pos < edges.shape[0]
     index = xp.where(valid, pos, xp.full_like(pos, edges.shape[0] - 1))

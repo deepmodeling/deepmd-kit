@@ -34,6 +34,7 @@ from deepmd.execution.geometry.csr import (
 )
 from deepmd.tensors.array_api import (
     xp_index_iota,
+    xp_prefix_sum,
     xp_take_along_axis,
     xp_take_first_n,
     xp_take_rows,
@@ -95,7 +96,7 @@ def _pad_rows(rows: Array, limit: int) -> Array:
         (*rows.shape[:-1], limit - width),
         -1,
         dtype=rows.dtype,
-        device=array_api_compat.device(rows),
+        device=rows.device,
     )
     return xp.concat((rows, padding), axis=-1)
 
@@ -183,7 +184,7 @@ def format_nlist(
     nf, nloc, width = nlist.shape
     positions = _image_positions(extended_coord)
     centers = positions[:, :nloc, :]
-    center = xp.arange(nloc, dtype=nlist.dtype, device=array_api_compat.device(nlist))
+    center = xp.arange(nloc, dtype=nlist.dtype, device=nlist.device)
     valid = (
         (nlist >= 0) & (nlist < positions.shape[1]) & (nlist != center[None, :, None])
     )
@@ -325,7 +326,7 @@ def _tie_break_order(
     """
     xp = array_api_compat.array_namespace(edges)
     if not edges.shape[0]:
-        return xp.empty((0,), dtype=xp.int64, device=array_api_compat.device(edges))
+        return xp.empty((0,), dtype=xp.int64, device=edges.device)
     owner = xp.astype(xp_take_rows(owners, edges), xp.int64, copy=False)
     if shifts is None:
         if bool(
@@ -401,7 +402,7 @@ def rank_candidate_rows(
         Indices into the candidate stream and zero-based ranks in each row.
     """
     xp = array_api_compat.array_namespace(distance)
-    device = array_api_compat.device(distance)
+    device = distance.device
     if not distance.shape[0] or not limit:
         empty = xp.empty((0,), dtype=xp.int64, device=device)
         return empty, empty
@@ -496,7 +497,7 @@ def _center_order(
 def _row_ptr(dst: Array, n_nodes: int) -> Array:
     """Locate row boundaries in an ascending stream of center indices."""
     xp = array_api_compat.array_namespace(dst)
-    nodes = xp.arange(n_nodes + 1, dtype=dst.dtype, device=array_api_compat.device(dst))
+    nodes = xp.arange(n_nodes + 1, dtype=dst.dtype, device=dst.device)
     return xp.searchsorted(dst, nodes)
 
 
@@ -510,7 +511,7 @@ def _center_rows(graph: NeighborGraph, dst: Array, n_nodes: int) -> Array:
 def _masked_positions(mask: Array, rows: Array) -> tuple[Array, Array]:
     """Count surviving edges before each edge and each row boundary."""
     xp = array_api_compat.array_namespace(mask)
-    prefix = xp.cumulative_sum(xp.astype(mask, xp.int64), include_initial=True)
+    prefix = xp_prefix_sum(xp.astype(mask, xp.int64))
     return prefix[:-1], xp_take_rows(prefix, rows)
 
 
@@ -805,7 +806,7 @@ def vacant_intervals(
     rank = xp_take_rows(padded, position - owner)
     end = xp.where(final, width, rank)
     following = xp.where(final, 0, rank + 1)
-    origin = xp.zeros((1,), dtype=rank.dtype, device=array_api_compat.device(rank))
+    origin = xp.zeros((1,), dtype=rank.dtype, device=rank.device)
     start = xp.concat((origin, following))[:-1]
     return owner, start, end
 
@@ -841,7 +842,7 @@ def vacant_rows(
 
     def prefix(mask: Array) -> Array:
         flags = xp.astype(xp.reshape(mask, (-1,)), xp.int64)
-        return xp.cumulative_sum(flags, include_initial=True)
+        return xp_prefix_sum(flags)
 
     # A gap [lo, hi) intersects the runs starting before hi, except those
     # ending before lo. Prefix counts give both bounds on the run index.
@@ -892,7 +893,7 @@ def finalize_neighbor_graph(
     """
     if pair_excl is not None:
         xp = array_api_compat.array_namespace(graph.edge_mask)
-        types = xp.asarray(atype, device=array_api_compat.device(graph.edge_mask))
+        types = xp.asarray(atype, device=graph.edge_mask.device)
         filtered = apply_pair_exclusion(
             graph, xp.reshape(types, (-1,)), pair_excl, compact=compact
         )
@@ -951,9 +952,7 @@ def ranked_image_graph(
     if distance is not None and not mixed_types:
         occupied = xp.isfinite(distance)
     graph = NeighborGraph(
-        n_node=xp.full(
-            (nf,), nloc, dtype=xp.int64, device=array_api_compat.device(atype)
-        ),
+        n_node=xp.full((nf,), nloc, dtype=xp.int64, device=atype.device),
         edge_index=xp.stack((src, dst)),
         edge_vec=vectors,
         edge_mask=xp.ones_like(src, dtype=xp.bool) if occupied is None else occupied,

@@ -311,7 +311,7 @@ class InvariantReadout(Module):
         quartic
             Projected ``|Q_b v_a|^2`` values with shape ``(N, K_2 * K_1)``.
         """
-        device = array_api_compat.device(projected[0])
+        device = projected[0].device
         coupling = xp_asarray_nodetach(
             xp,
             self.bispectrum_coupling,

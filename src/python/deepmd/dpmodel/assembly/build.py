@@ -15,7 +15,7 @@ from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
     assign_case_codes,
 )
-from deepmd.dpmodel.composition.evaluation.selection import (
+from deepmd.dpmodel.composition.evaluation.model import (
     BaseModel,
 )
 from deepmd.dpmodel.composition.models.spin_types import (

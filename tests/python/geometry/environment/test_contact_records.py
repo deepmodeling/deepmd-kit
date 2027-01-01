@@ -9,6 +9,7 @@ from unittest.mock import (
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     CONTACT_RESOLUTION,
@@ -30,7 +31,7 @@ from tests.support.pytest.targets import (
 
 def test_one_frame_support_is_a_running_minimum_that_ignores_padding() -> None:
     clamp = ContactClamp(TYPE_MAP, support=1)
-    start = np.asarray(clamp.edges).copy()
+    start = clamp.edges.clone()
     oh = 0.4 * _edge(clamp, 0, 1)
     # Only the first contact is real, unmasked and below its covalent distance.
     _observe(
@@ -41,12 +42,12 @@ def test_one_frame_support_is_a_running_minimum_that_ignores_padding() -> None:
         [0, 0, 0, 0],
         mask=[True, False, True, True],
     )
-    edges = np.asarray(clamp.edges)
+    edges = clamp.edges
     assert edges[0, 1] == oh and edges[1, 0] == oh
     assert edges[1, 1] == start[1, 1]
     assert edges[2, 2] == start[2, 2]
-    np.testing.assert_array_equal(edges[3, :], start[3, :])
-    np.testing.assert_array_equal(edges[:, 3], start[:, 3])
+    torch.testing.assert_close(edges[3, :], start[3, :], rtol=0, atol=0)
+    torch.testing.assert_close(edges[:, 3], start[:, 3], rtol=0, atol=0)
     # A longer contact of a later batch changes nothing.
     _observe(clamp, [2 * oh], [1], [0], [0])
     assert _edge(clamp, 0, 1) == oh
@@ -62,7 +63,9 @@ def test_contact_support_uses_distinct_distance_bins() -> None:
     assert _edge(clamp, 0, 1) == 0.70 == _edge(clamp, 1, 0)
     _observe(clamp, [0.55], [0], [1], [0])
     assert _edge(clamp, 0, 1) == 0.60
-    np.testing.assert_array_equal(np.asarray(clamp.contacts)[0, 1], [0.50, 0.55, 0.60])
+    np.testing.assert_array_equal(
+        clamp.contacts[0, 1].cpu().numpy(), [0.50, 0.55, 0.60]
+    )
 
 
 def test_observe_edges_reads_types_and_frames_from_the_graph() -> None:
@@ -87,7 +90,7 @@ def test_observe_edges_reads_types_and_frames_from_the_graph() -> None:
     with pytest.raises(ValueError, match="active center frames"):
         clamp.observe_edges(*graph, nframes=2)
     clamp.observe_edges(*graph)
-    np.testing.assert_array_equal(clamp.contacts[0, 2], [0.3, 0.4])
+    np.testing.assert_array_equal(clamp.contacts[0, 2].cpu().numpy(), [0.3, 0.4])
     assert _edge(clamp, 0, 2) == pytest.approx(0.4)
     assert _edge(clamp, 2, 0) == pytest.approx(0.4)
 
@@ -96,7 +99,7 @@ def test_merged_records_keep_independent_slots_in_either_rank_order() -> None:
     """A duplicate on another rank cannot cancel a restored independent slot."""
     clamp = ContactClamp(TYPE_MAP, support=3)
     a, b = 0.50000575, 0.500006
-    records = np.stack([clamp.contacts, clamp.contacts])
+    records = np.stack([clamp.contacts.cpu().numpy()] * 2)
     records[0, 0, 0] = [a, b, 0.8]
     records[1, 0, 0] = [b, 0.8, 0.9]
     for order in (records, records[::-1]):
@@ -118,10 +121,10 @@ def test_merged_records_equal_one_record_of_all_batches() -> None:
         center[0], neighbor[0] = 0, 1
         _observe(whole, distance, center, neighbor, frame)
         _observe(ranks[index], distance, center, neighbor, frame)
-    records = np.stack([np.asarray(rank.contacts) for rank in ranks])
+    records = np.stack([rank.contacts.cpu().numpy() for rank in ranks])
     for order in (records, records[::-1]):
         merged = ContactClamp(TYPE_MAP, support=3).merged(order)
-        np.testing.assert_array_equal(merged, whole.contacts)
+        np.testing.assert_array_equal(merged, whole.contacts.cpu().numpy())
 
 
 def test_replaying_a_contact_leaves_the_record_unchanged() -> None:
@@ -130,13 +133,13 @@ def test_replaying_a_contact_leaves_the_record_unchanged() -> None:
     clamp = ContactClamp(TYPE_MAP, support=3)
     for frame, separation in enumerate(contacts):
         _observe(clamp, [separation], [0], [1], [frame])
-    record = np.array(clamp.contacts, copy=True)
+    record = clamp.contacts.clone()
     edge = _edge(clamp, 0, 1)
     assert edge == contacts[3]
     # Equal bins count once across batches, including the reverse pair.
     for separation in (*contacts, contacts[0] + 1e-9):
         _observe(clamp, [separation], [1], [0], [0])
-        np.testing.assert_array_equal(np.asarray(clamp.contacts), record)
+        torch.testing.assert_close(clamp.contacts, record, rtol=0, atol=0)
         assert _edge(clamp, 0, 1) == edge
 
 
@@ -150,9 +153,7 @@ def test_the_record_does_not_depend_on_the_order_or_split_of_the_contacts() -> N
         split = ContactClamp(TYPE_MAP, support=3)
         for chunk in np.array_split(order, 3):
             _observe(split, values[chunk], zeros[chunk], zeros[chunk] + 1, chunk)
-        np.testing.assert_array_equal(
-            np.asarray(split.contacts), np.asarray(whole.contacts)
-        )
+        torch.testing.assert_close(split.contacts, whole.contacts, rtol=0, atol=0)
 
 
 def test_serialize_roundtrip_keeps_the_record_and_the_edges() -> None:
@@ -162,10 +163,8 @@ def test_serialize_roundtrip_keeps_the_record_and_the_edges() -> None:
     assert restored.inner == 0.7
     assert restored.support == 2
     assert restored.type_map == TYPE_MAP
-    np.testing.assert_array_equal(np.asarray(restored.edges), np.asarray(clamp.edges))
-    np.testing.assert_array_equal(
-        np.asarray(restored.contacts), np.asarray(clamp.contacts)
-    )
+    torch.testing.assert_close(restored.edges, clamp.edges, rtol=0, atol=0)
+    torch.testing.assert_close(restored.contacts, clamp.contacts, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -187,8 +186,6 @@ def test_support_must_be_a_positive_integer(support: float) -> None:
 
 
 def _require_cuda_record(name: str) -> None:
-    import torch
-
     from deepmd.execution.kernels.matching.registration import (
         has_op,
     )
@@ -210,8 +207,6 @@ class TestTorchClamp:
         return ContactClamp(TYPE_MAP, inner=0.75, support=support).to("cpu")
 
     def test_training_and_evaluation_match_the_contact_profile(self) -> None:
-        import torch
-
         reference = ContactClamp(TYPE_MAP, inner=0.75, support=3)
         _observe(reference, [0.2, 0.3, 0.5], [0] * 3, [1] * 3, [0, 1, 2])
         clamp = self._clamp()
@@ -229,13 +224,16 @@ class TestTorchClamp:
                 torch.from_numpy(neighbor),
             )
             np.testing.assert_array_equal(actual.numpy(), expected)
-            np.testing.assert_array_equal(clamp.contacts.numpy(), reference.contacts)
+            torch.testing.assert_close(
+                clamp.contacts.to(reference.contacts.device),
+                reference.contacts,
+                rtol=0,
+                atol=0,
+            )
 
     def test_observe_matches_array_minima_and_updates_buffers_in_place(
         self,
     ) -> None:
-        import torch
-
         rng = np.random.default_rng(2)
         distance = rng.uniform(0.3, 2.0, 50)
         center = rng.integers(-1, 3, 50)
@@ -252,27 +250,42 @@ class TestTorchClamp:
         )
         assert clamp.edges is buffers["edges"]
         assert clamp.contacts is buffers["contacts"]
-        np.testing.assert_array_equal(clamp.contacts.numpy(), reference.contacts)
-        np.testing.assert_array_equal(clamp.edges.numpy(), reference.edges)
+        torch.testing.assert_close(
+            clamp.contacts.to(reference.contacts.device),
+            reference.contacts,
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            clamp.edges.to(reference.edges.device),
+            reference.edges,
+            rtol=0,
+            atol=0,
+        )
 
     @pytest.mark.parametrize("device", DEVICES)
     def test_contact_bin_boundary_and_restored_slots(self, device: str) -> None:
         """A represented boundary gives equal bins but cannot erase a restored slot."""
-        import torch
-
         if device == "cuda":
             _require_cuda_record("contact_record")
         distances = np.array([0.50000575, 0.500006])
         reference = ContactClamp(TYPE_MAP, support=2)
         _observe(reference, distances, [0, 0], [0, 0], [0, 1])
         # Both binary64 values multiplied by 1e6 fall below 500006.
-        np.testing.assert_array_equal(reference.contacts[0, 0], [distances[0], np.inf])
+        np.testing.assert_array_equal(
+            reference.contacts[0, 0].cpu().numpy(), [distances[0], np.inf]
+        )
         clamp = self._clamp(2).to(device)
         values = torch.from_numpy(distances).to(device)
         types = torch.zeros_like(values, dtype=torch.long)
         batch = values, types, types, values > 0, torch.arange(2, device=device)
         clamp.observe(*batch, record=record_contacts)
-        np.testing.assert_array_equal(clamp.contacts.cpu().numpy(), reference.contacts)
+        torch.testing.assert_close(
+            clamp.contacts.to(reference.contacts.device),
+            reference.contacts,
+            rtol=0,
+            atol=0,
+        )
         assert clamp.edges[0, 0] == clamp.start[0, 0]
 
         state = self._clamp(2).state_dict()
@@ -290,8 +303,6 @@ class TestTorchClamp:
         self, device: str, graph: bool
     ) -> None:
         """A batch bin competes only with the first saved slot in its bin."""
-        import torch
-
         if device == "cuda":
             _require_cuda_record("contact_record.graph" if graph else "contact_record")
         clamp = self._clamp(3).to(device)
@@ -332,8 +343,6 @@ class TestTorchClamp:
     @pytest.mark.parametrize("support", [1, 3, 8])
     def test_cuda_distinct_frame_minima(self, support: int) -> None:
         """Repeated frames, reversed pairs and bin boundaries agree exactly."""
-        import torch
-
         _require_cuda_record("contact_record")
         clamp = self._clamp(support).cuda()
         rng = np.random.default_rng(2)
@@ -364,8 +373,6 @@ class TestTorchClamp:
     @pytest.mark.parametrize("precision", ["float32", "float64"])
     def test_cuda_graph_contacts(self, precision: str) -> None:
         """Graph gathers and norm rounding preserve the recorded bins."""
-        import torch
-
         _require_cuda_record("contact_record.graph")
         clamp = self._clamp().cuda()
         rng = np.random.default_rng(23)
@@ -390,7 +397,12 @@ class TestTorchClamp:
             np.array([True]),
             np.array([0]),
         )
-        np.testing.assert_array_equal(clamp.contacts.cpu().numpy(), reference.contacts)
+        torch.testing.assert_close(
+            clamp.contacts.to(reference.contacts.device),
+            reference.contacts,
+            rtol=0,
+            atol=0,
+        )
         types = torch.as_tensor(rng.integers(-1, 4, 256), device="cuda")
         frame = torch.arange(256, device="cuda") // 4
         for n in (0, 4097, 512):
@@ -420,7 +432,7 @@ class TestTorchClamp:
         clamp = self._clamp()
         start = clamp.edges.clone()
         clamp.load_state_dict({}, strict=True)
-        np.testing.assert_array_equal(clamp.edges.numpy(), start.numpy())
+        torch.testing.assert_close(clamp.edges, start, rtol=0, atol=0)
         assert np.isinf(clamp.contacts.numpy()).all()
         for field in ("edges", "contacts"):
             partial = clamp.state_dict()
@@ -454,7 +466,6 @@ class TestTorchClamp:
             np.ones(40, dtype=bool),
             np.arange(40),
         )
-        import torch
 
         source = self._clamp(written)
         source.observe(*(torch.from_numpy(a) for a in arrays))
@@ -463,8 +474,11 @@ class TestTorchClamp:
         reference = ContactClamp(TYPE_MAP, support=read)
         reference.observe(*arrays)
         kept = min(written, read)
-        np.testing.assert_array_equal(
-            target.contacts.numpy()[..., :kept], reference.contacts[..., :kept]
+        torch.testing.assert_close(
+            target.contacts[..., :kept].to(reference.contacts.device),
+            reference.contacts[..., :kept],
+            rtol=0,
+            atol=0,
         )
         assert np.isinf(target.contacts.numpy()[..., kept:]).all()
         expected = source.start.numpy()

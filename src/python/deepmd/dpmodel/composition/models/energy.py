@@ -130,6 +130,6 @@ class MagneticEnergyOutput:
         atype = xp_type_indices(atype)
         real = atype >= 0
         indices = xp.reshape(xp.where(real, atype, 0), (-1,))
-        mask = xp.asarray(self.spin_mask, device=array_api_compat.device(atype))
+        mask = xp.asarray(self.spin_mask, device=atype.device)
         active = xp.reshape(xp_take_rows(mask, indices), atype.shape)
         return (real & (active != 0))[..., None]

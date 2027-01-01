@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 def _channel_rms(x: Any, scale: Any, precision: str, eps: float) -> Any:
     """Normalize the final axis and apply broadcast channel scales."""
     xp = array_api_compat.array_namespace(x)
-    scale = xp_asarray_nodetach(xp, scale[...], device=array_api_compat.device(x))
+    scale = xp_asarray_nodetach(xp, scale[...], device=x.device)
     dtype = x.dtype
     x = xp.astype(x, get_xp_precision(xp, precision), copy=False)
     inv_rms = 1.0 / xp.sqrt(xp.mean(x * x, axis=-1, keepdims=True) + eps)
@@ -272,7 +272,7 @@ class EquivariantRMSNorm(_RMSNorm):
             Normalized features with shape `(N, D, F, C)`, same dtype as input.
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         in_dtype = x.dtype
         x = xp.astype(x, get_xp_precision(xp, self.precision), copy=False)
         scalar_mask = xp_asarray_nodetach(xp, self.scalar_mask, device=device)
@@ -432,7 +432,7 @@ class ReducedEquivariantRMSNorm(_RMSNorm):
             input.
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         in_dtype = x.dtype
         x = xp.astype(x, get_xp_precision(xp, self.precision), copy=False)
         x0 = x[:, :, :1, :]  # (F, E, 1, C)

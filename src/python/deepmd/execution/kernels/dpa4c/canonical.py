@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from copy import (
+    deepcopy,
+)
 from dataclasses import (
     dataclass,
 )
@@ -52,6 +55,9 @@ if TYPE_CHECKING:
     from deepmd.execution.kernels.matching.compact import (
         CanonicalRoute,
         ModelParts,
+    )
+    from deepmd.execution.kernels.readout.fitting import (
+        FittingArguments,
     )
 
 NAME = "dpa4c"
@@ -323,6 +329,22 @@ def check_canonical(
     return CanonicalRoute(status=CanonicalStatus.FALLBACK, reason=layout)
 
 
+def prepare_weights(
+    route: CanonicalRoute, *, snapshot: bool
+) -> tuple[FittingArguments, ...] | None:
+    """Keep forward and backward matrices together on an isolated route."""
+    if not snapshot:
+        return None
+    from deepmd.execution.kernels.readout.fitting import (
+        fitting_operator_arguments,
+    )
+
+    return tuple(
+        fitting_operator_arguments(deepcopy(network), gated=False, prepack=True)
+        for network in route.fitting_networks
+    )
+
+
 def fitting_workload(
     descriptor: Any, tile: int, limit: int
 ) -> tuple[int, Callable[[Any], Callable[..., Any]]]:
@@ -416,7 +438,8 @@ def evaluate(
 
     assert atom_bias is not None
     descriptor = learned.descriptor
-    fitting = learned.fitting_net
+    heads = route.packed_weights or route.fitting_networks
+    fitting = heads[0]
     tables = fitting_routes(route)
     pair_table = None if pair_potential is None else pair_potential.pair_table
     if not do_atomic_virial:
@@ -437,6 +460,7 @@ def evaluate(
                 *tables,
                 border=border,
                 pair_table=pair_table,
+                charge_fitting=heads[1],
                 charge_spin=charge_spin,
             )
         )

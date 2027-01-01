@@ -483,7 +483,7 @@ class SeZMInteractionBlock(Module):
         padding = xp.zeros(
             (source.shape[0], self.node_ebed_dim - self.mp_ebed_dim, 1, self.channels),
             dtype=update.dtype,
-            device=array_api_compat.device(update),
+            device=update.device,
         )
         return xp.concat([update, padding], axis=1)
 
@@ -516,7 +516,7 @@ class SeZMInteractionBlock(Module):
         y = functions.apply(self.post_ffn_norms[unit_idx], y)
         if self.layer_scale:
             xp = array_api_compat.array_namespace(x)
-            device = array_api_compat.device(x)
+            device = x.device
             y = y * xp_asarray_nodetach(
                 xp, self.adam_ffn_layer_scales[unit_idx][...], device=device
             )

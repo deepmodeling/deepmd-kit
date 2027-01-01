@@ -160,9 +160,7 @@ def extend_graph_aparam(
     frame_id = frame_id_from_n_node(n_node, n_total=n_total)
     position, owned = owned_node_indices(n_node, n_local, n_total, frame_id=frame_id)
     rows = xp.reshape(aparam, (nf * width, dim))
-    sentinel = xp.zeros(
-        (1, dim), dtype=aparam.dtype, device=array_api_compat.device(aparam)
-    )
+    sentinel = xp.zeros((1, dim), dtype=aparam.dtype, device=aparam.device)
     index = xp.where(
         owned, frame_id * width + position, xp.full_like(frame_id, nf * width)
     )
@@ -325,7 +323,7 @@ def _rectangular_nodes(
     xp = array_api_compat.array_namespace(atype)
     flat_types = xp.reshape(atype, (-1,))
     node_index = xp.arange(
-        flat_types.shape[0], dtype=xp.int64, device=array_api_compat.device(flat_types)
+        flat_types.shape[0], dtype=xp.int64, device=flat_types.device
     )
     return graph, flat_types, node_index
 

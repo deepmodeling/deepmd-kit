@@ -59,5 +59,5 @@ def batch_image_bounds(bounds: Array) -> Array:
     """Return the allocation extent for a table shared by all frames."""
     xp = array_api_compat.array_namespace(bounds)
     if bounds.shape[0] == 0:
-        return xp.zeros((3,), dtype=xp.int64, device=array_api_compat.device(bounds))
+        return xp.zeros((3,), dtype=xp.int64, device=bounds.device)
     return xp.max(bounds, axis=0)

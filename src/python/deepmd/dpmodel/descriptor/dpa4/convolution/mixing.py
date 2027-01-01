@@ -265,7 +265,7 @@ class SO2Linear(Module):
             Output with shape (F, E, D_m_trunc, Cout), where Cout is output channels.
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         if self.parity:
             out = self._parity_linear(x)
         else:
@@ -301,7 +301,7 @@ class SO2Linear(Module):
     def _parity_linear(self, x: Array) -> Array:
         """Apply shared reflection-preserving weights to stacked +/-m rows."""
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         n_focus, n_edge = x.shape[:2]
         weights = self._weight_blocks(xp, device, compact_parity=True)
         blocks = []
@@ -330,7 +330,7 @@ class SO2Linear(Module):
         weight_m0 = self.weight_m0[...]
         if xp is None:
             xp = array_api_compat.array_namespace(weight_m0)
-            device = array_api_compat.device(weight_m0)
+            device = weight_m0.device
         weight_m0 = xp_asarray_nodetach(xp, weight_m0, device=device)
         _, rows, _, cols = self._block_diag_slices[0]
         blocks = [xp.reshape(weight_m0, (rows, self.n_focus, cols))]
@@ -359,7 +359,7 @@ class SO2Linear(Module):
             return blocks[0]
         if xp is None:
             xp = array_api_compat.array_namespace(blocks[0])
-            device = array_api_compat.device(blocks[0])
+            device = blocks[0].device
         width = self.reduced_dim * self.out_channels
         rows = []
         for block, (_, _, left, stop) in zip(
@@ -389,7 +389,7 @@ class SO2Linear(Module):
             if result is not None:
                 return result
         xp = array_api_compat.array_namespace(x_flat)
-        weights = self._weight_blocks(xp, array_api_compat.device(x_flat))
+        weights = self._weight_blocks(xp, x_flat.device)
         return xp.concat(
             [
                 xp_matmul(x_flat[:, :, start:stop], xp.permute_dims(w, (1, 0, 2)))
@@ -540,14 +540,14 @@ class DynamicRadialDegreeMixer(Module):
 
     def _project_radial(self, radial_feat: Array) -> Array:
         xp = array_api_compat.array_namespace(radial_feat)
-        device = array_api_compat.device(radial_feat)
+        device = radial_feat.device
         radial_m0 = xp.reshape(radial_feat, (-1, self.input_dim))
         weight = xp_asarray_nodetach(xp, self.weight[...], device=device)
         return xp_matmul(radial_m0, weight)
 
     def _scatter_degree_kernel(self, compact: Array) -> Array:
         xp = array_api_compat.array_namespace(compact)
-        device = array_api_compat.device(compact)
+        device = compact.device
         n_edge = compact.shape[0]
         compact_index = xp_asarray_nodetach(
             xp, self.kernel_compact_index[...], device=device
@@ -630,9 +630,7 @@ class DynamicRadialDegreeMixer(Module):
                 return result
         xp = array_api_compat.array_namespace(compact)
         basis = (
-            xp_asarray_nodetach(
-                xp, self.channel_basis[...], device=array_api_compat.device(compact)
-            )
+            xp_asarray_nodetach(xp, self.channel_basis[...], device=compact.device)
             if self.channel_basis is not None
             else None
         )

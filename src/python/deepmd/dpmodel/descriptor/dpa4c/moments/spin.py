@@ -556,7 +556,7 @@ class SpinChannels(Module, SpinLayout):
             and the branch gate.
         """
         xp = array_api_compat.array_namespace(spin)
-        device = array_api_compat.device(spin)
+        device = spin.device
         dtype = get_xp_precision(xp, self.precision)
         # The reciprocal can overflow float16 for small references. A rare
         # nonzero moment can also push the quartic Gram beyond float16 range
@@ -597,7 +597,7 @@ class SpinChannels(Module, SpinLayout):
             On-site payload with shape ``(N, node_width)``.
         """
         xp = array_api_compat.array_namespace(conditioned_spin)
-        device = array_api_compat.device(conditioned_spin)
+        device = conditioned_spin.device
         index = xp.astype(atype, xp.int64)
         vector_weight = xp.take(
             xp_asarray_nodetach(xp, self.adam_spin_vector_weight, device=device),
@@ -676,7 +676,7 @@ class SpinChannels(Module, SpinLayout):
             Edge payload with shape ``(E, edge_width)``.
         """
         xp = array_api_compat.array_namespace(conditioned_spin)
-        device = array_api_compat.device(conditioned_spin)
+        device = conditioned_spin.device
         channels = self.spin_channels
         neighbor_spin = xp.take(conditioned_spin, source, axis=0)  # (E, 3)
         spin_amplitude = (radial[:, :channels] * pair_scale + pair_shift) * (

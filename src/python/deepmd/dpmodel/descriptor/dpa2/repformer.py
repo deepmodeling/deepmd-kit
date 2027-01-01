@@ -1609,7 +1609,7 @@ class DescrptBlockRepformers(DescriptorBlock):
             (E,) smooth switch, zeroed on padding edges.
         """
         xp = array_api_compat.array_namespace(graph.edge_vec)
-        atype = xp.asarray(atype, device=array_api_compat.device(graph.edge_vec))
+        atype = xp.asarray(atype, device=graph.edge_vec.device)
         n_total = atype.shape[0]
         graph = apply_pair_exclusion(graph, atype, self.emask)
         if slots is None:

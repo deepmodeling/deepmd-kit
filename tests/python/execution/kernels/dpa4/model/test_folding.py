@@ -8,6 +8,12 @@ from __future__ import (
 from copy import (
     deepcopy,
 )
+from functools import (
+    partial,
+)
+from typing import (
+    TYPE_CHECKING,
+)
 
 import numpy as np
 import pytest
@@ -21,6 +27,7 @@ from deepmd.dpmodel.descriptor.dpa4.network.ffn import (
 )
 from deepmd.execution.kernels.dpa4.selection import (
     prepare_cuda_freeze,
+    select_functions,
 )
 from deepmd.execution.runtime import (
     env,
@@ -38,6 +45,11 @@ from tests.cases.model_inputs.dpa4 import (
 from tests.support.execution.dpa4_kernels import (
     disable_kernel_levels,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
 
 # Representative (SO(3) grid, kmax, branches, bias, parity, lmax) layouts
 # covering both S2 (kmax=0) and SO(3) (kmax=0/1) branch folding.
@@ -191,7 +203,7 @@ def _descriptor_inputs(
     )
 
 
-def _descriptor_and_gradient(descriptor: DescrptDPA4, inputs: _Inputs) -> _Result:
+def _descriptor_and_gradient(descriptor: Callable, inputs: _Inputs) -> _Result:
     output = descriptor(*inputs)[0]
     gradient = torch.autograd.grad(output.square().sum(), inputs[0])[0]
     return output.detach(), gradient.detach()
@@ -199,7 +211,7 @@ def _descriptor_and_gradient(descriptor: DescrptDPA4, inputs: _Inputs) -> _Resul
 
 def _branch_fold_results(
     data: dict, inputs: _Inputs
-) -> tuple[DescrptDPA4, _Result, _Result]:
+) -> tuple[Callable, _Result, _Result]:
     device = inputs[0].device
     reference = DescrptDPA4.deserialize(data).to(device).eval()
     folded = DescrptDPA4.deserialize(data).to(device).eval()
@@ -209,8 +221,10 @@ def _branch_fold_results(
         ffn.prepare_inference_weights()
         assert ffn._folded_weight is not None
     expected = _descriptor_and_gradient(reference, inputs)
-    actual = _descriptor_and_gradient(folded, inputs)
-    return folded, expected, actual
+    functions = select_functions(folded, device=device, deployment=True)
+    evaluate = partial(folded, functions=functions)
+    actual = _descriptor_and_gradient(evaluate, inputs)
+    return evaluate, expected, actual
 
 
 def test_descriptor_fold_float64(monkeypatch: pytest.MonkeyPatch) -> None:

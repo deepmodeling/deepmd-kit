@@ -63,6 +63,7 @@ from deepmd.execution.kernels.device.nv.dpa4.cuda import (
     wigner_runs,
 )
 from deepmd.execution.kernels.device.nv.dpa4.cuda.availability import (
+    bind_inference,
     supports_inference,
 )
 from deepmd.execution.kernels.dpa4.so2 import (
@@ -73,9 +74,6 @@ from deepmd.execution.kernels.dpa4.so2 import (
 )
 from deepmd.execution.kernels.dpa4.topology import (
     cached_edge_csr,
-)
-from deepmd.execution.kernels.matching.registration import (
-    bind_operator,
 )
 from deepmd.execution.runtime.target import (
     backend_device,
@@ -92,7 +90,7 @@ __all__ = [
 
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_so2_conv")
+    return supports_inference(OPERATORS)
 
 
 def _forward_fake(
@@ -369,13 +367,13 @@ def _backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
     )
 
 
-bind_operator(
+OPERATORS = bind_inference(
     "dpa4_so2_conv",
     _forward_fake,
+    _backward_fake,
     backward=_backward,
     setup_context=_setup_context,
 )
-bind_operator("dpa4_so2_conv_backward", _backward_fake)
 
 
 def pack_conv_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -398,6 +396,10 @@ class SO2ConvCuda:
     head gate. It consumes node features and returns a gated destination
     aggregate with shape (N, D, C_wide).
     """
+
+    @property
+    def operators(self) -> tuple[str, ...]:
+        return (*OPERATORS, *self.runs.operators)
 
     def __init__(self, conv: Any) -> None:
         self._conv = conv

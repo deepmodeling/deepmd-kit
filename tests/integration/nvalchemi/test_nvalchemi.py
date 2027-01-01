@@ -313,7 +313,10 @@ def test_shared_cpu_metadata() -> None:
                 model.batch_views(batch).charge_spin, changed.charge_spin
             )
 
-        live.atomic_model.descriptor.default_chg_spin = None
+    # A borrowed session observes in-place edits. Replacing the default
+    # changes the model definition and requires a fresh binding.
+    live.atomic_model.descriptor.default_chg_spin = None
+    with DeePMDModelWrapper(live, device="cpu") as model:
         with pytest.raises(ValueError, match="Both charge and spin"):
             model.compute_embeddings(_batch(model, 3))
         empty = Batch.empty_like(batch)

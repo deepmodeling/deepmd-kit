@@ -419,9 +419,7 @@ class UniMolPretrainFitting(BaseFitting):
                     backbone["n_real"] <= self.max_atoms,
                     f"Distance prediction requires at most {self.max_atoms} real atoms.",
                 )
-            columns = xp.arange(
-                width, dtype=xp.int64, device=array_api_compat.device(dist)
-            )
+            columns = xp.arange(width, dtype=xp.int64, device=dist.device)
             keep = columns < nt
             selected = xp.take(dist, xp.where(keep, columns, 0), axis=-1)
             dist = xp.where(keep, selected, 0.0)

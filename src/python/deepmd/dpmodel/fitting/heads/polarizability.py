@@ -211,7 +211,7 @@ class PolarFitting(GeneralFitting):
         """Gather per-element scales in the precision and namespace of the output."""
         xp = array_api_compat.array_namespace(like)
         scale = xp_asarray_nodetach(
-            xp, self.scale, dtype=like.dtype, device=array_api_compat.device(like)
+            xp, self.scale, dtype=like.dtype, device=like.device
         )
         rows = xp.take(scale, xp.reshape(atype, (-1,)), axis=0)
         return xp.reshape(rows, (*atype.shape, 1))
@@ -223,7 +223,7 @@ class PolarFitting(GeneralFitting):
         if not self.shift_diag:
             return value
         xp = array_api_compat.array_namespace(value)
-        device = array_api_compat.device(value)
+        device = value.device
         bias = xp_asarray_nodetach(xp, bias, dtype=value.dtype, device=device)
         trace_mean = xp.mean(xp.linalg.diagonal(bias), axis=-1)
         shift = trace_mean[atype][..., None] * self._type_scale(atype, value)
@@ -274,12 +274,12 @@ class PolarFitting(GeneralFitting):
                 xp,
                 self.constant_matrix,
                 dtype=out.dtype,
-                device=array_api_compat.device(out),
+                device=out.device,
             )
             types = xp.reshape(atype, (-1,))
             bias = xp.reshape(xp.take(constant_matrix, types, axis=0), atype.shape)
             bias = bias[..., None] * scale_atype
-            eye = xp.eye(3, dtype=out.dtype, device=array_api_compat.device(out))
+            eye = xp.eye(3, dtype=out.dtype, device=out.device)
             out = out + bias[..., None] * eye
         results["polarizability"] = out
         return results

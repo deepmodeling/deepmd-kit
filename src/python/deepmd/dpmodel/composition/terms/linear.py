@@ -140,9 +140,7 @@ def _remap_input_samples(sampler: StatSampler, type_ids: list[int]) -> StatSampl
         if "atype" in sample:
             atype = sample["atype"]
             xp = array_api_compat.array_namespace(atype)
-            lookup = xp.asarray(
-                type_ids, dtype=atype.dtype, device=array_api_compat.device(atype)
-            )
+            lookup = xp.asarray(type_ids, dtype=atype.dtype, device=atype.device)
             row["atype"] = _remap_types(atype, lookup)
         if "atom_exclude_types" in sample:
             row["atom_exclude_types"] = [
@@ -708,7 +706,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         if weights is None:
             raise ValueError("Distance-dependent weights require local geometry.")
         xp = array_api_compat.array_namespace(coordinates)
-        device = array_api_compat.device(coordinates)
+        device = coordinates.device
         shape = (1,) * coordinates.ndim
         dtype = coordinate_dtype(xp, coordinates.dtype)
         return [

@@ -445,7 +445,7 @@ class WignerDCalculator(Module):
             ``(D_full, Dt_full)`` with shape ``(E, (lmax+1)^2, (lmax+1)^2)``.
         """
         xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
+        device = edge_quaternion.device
         n_edge = edge_quaternion.shape[0]
         blocks, poly = self._rotation_blocks(
             edge_quaternion, lmin=0, functions=functions
@@ -506,7 +506,7 @@ class WignerDCalculator(Module):
             return xp.zeros(
                 (edge_quaternion.shape[0], 0),
                 dtype=get_xp_precision(xp, self.precision),
-                device=array_api_compat.device(edge_quaternion),
+                device=edge_quaternion.device,
             )
         zonal, poly = self._rotation_blocks(edge_quaternion, lmin, functions=functions)
         if poly is not None:
@@ -525,7 +525,7 @@ class WignerDCalculator(Module):
         """Evaluate full low-degree blocks or their central rows when lmin > 0."""
         xp = array_api_compat.array_namespace(edge_quaternion)
         dtype = get_xp_precision(xp, self.precision)
-        device = array_api_compat.device(edge_quaternion)
+        device = edge_quaternion.device
         q = quaternion_normalize(
             xp.astype(edge_quaternion, dtype, copy=False), eps=self.eps
         )
@@ -743,7 +743,7 @@ class WignerDCalculator(Module):
             if values is not None:
                 return values
         xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
+        device = edge_quaternion.device
         powers = self._precompute_powers(edge_quaternion, max_power)
         return self._build_monomial_matrix(
             powers,
@@ -755,7 +755,7 @@ class WignerDCalculator(Module):
     def _compute_l1_block(self, edge_quaternion: Any) -> Any:
         """Compute the vector block directly from the Cartesian rotation matrix."""
         xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
+        device = edge_quaternion.device
         rot_mat = quaternion_to_rotation_matrix(edge_quaternion)
         perm = xp_asarray_nodetach(xp, self.l1_perm, device=device)
         rot_perm = xp.take(xp.take(rot_mat, perm, axis=-2), perm, axis=-1)
@@ -782,7 +782,7 @@ class WignerDCalculator(Module):
                     edge_quaternion.shape[0], 5, 5
                 )
         xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
+        device = edge_quaternion.device
         n_edge = edge_quaternion.shape[0]
         q2 = edge_quaternion[..., :, None] * edge_quaternion[..., None, :]
         q4 = q2[..., :, :, None, None] * q2[..., None, None, :, :]
@@ -968,7 +968,7 @@ class WignerDCalculator(Module):
         transverse derivatives when either factor vanishes at a pole.
         """
         xp = array_api_compat.array_namespace(ra_re)
-        device = array_api_compat.device(ra_re)
+        device = ra_re.device
         n_batch = ra_re.shape[0]
         output_dtype = ra_re.dtype
         f64 = xp.float64
@@ -1031,7 +1031,7 @@ class WignerDCalculator(Module):
     ) -> Any:
         """Compute the real part of the basis change U D U^H."""
         xp = array_api_compat.array_namespace(D_re)
-        device = array_api_compat.device(D_re)
+        device = D_re.device
         U_re, U_im, U_re_t, U_im_t = basis
         U_re = xp_asarray_nodetach(xp, U_re, dtype=D_re.dtype, device=device)
         U_im = xp_asarray_nodetach(xp, U_im, dtype=D_re.dtype, device=device)

@@ -477,7 +477,7 @@ class DescrptDPA1(AttentionDescriptor):
             matrix with shape (N, ng, 3).
         """
         xp = array_api_compat.array_namespace(graph.edge_vec)
-        dev = array_api_compat.device(graph.edge_vec)
+        dev = graph.edge_vec.device
         edge_dtype = graph.edge_vec.dtype
         graph = self._cast_graph_edges(graph, xp)
         if type_embedding is None:

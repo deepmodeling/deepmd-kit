@@ -235,7 +235,7 @@ class BaseInteractionKernel(Module, PluginRegistry, registry="interaction_kernel
             xp,
             getattr(self, name),
             dtype=like.dtype,
-            device=array_api_compat.device(like),
+            device=like.device,
         )
 
     @staticmethod

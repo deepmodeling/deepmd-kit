@@ -169,9 +169,7 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         distance = neighbor_distances(
             extended_coord, xp.maximum(nlist, xp.zeros_like(nlist))
         )
-        centers = xp.arange(
-            nf * nloc, dtype=xp.int64, device=array_api_compat.device(nlist)
-        )
+        centers = xp.arange(nf * nloc, dtype=xp.int64, device=nlist.device)
         center = xp.broadcast_to(centers[:, None], (nf * nloc, width))
         sigma = self._switch_distance(
             xp.reshape(distance, (-1,)),

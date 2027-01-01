@@ -400,8 +400,8 @@ def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     assert variables["basis_table"].size > 0
     del variables["basis_table"], variables["basis_matrix"], variables["blocks"]
     restored_dpmodel = DPDescrptDPA4C.deserialize(copy.deepcopy(data))
-    assert restored_dpmodel.compress_basis_table.size == 0
-    assert restored_dpmodel.compress_basis_matrix.size == 0
+    assert restored_dpmodel.compress_basis_table.numel() == 0
+    assert restored_dpmodel.compress_basis_matrix.numel() == 0
     restored = DescrptDPA4C.deserialize(copy.deepcopy(data)).cuda().eval()
 
     empty = descriptor.compress_basis_table.new_empty(0)

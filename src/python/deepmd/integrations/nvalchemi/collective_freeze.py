@@ -61,11 +61,6 @@ class _TrialPartition(RemoteSources):
     def remote(self) -> RemoteSources:
         return self
 
-    def frame_sum(self, share: torch.Tensor, /) -> torch.Tensor:
-        result = share.clone(memory_format=torch.contiguous_format)
-        dist.all_reduce(result, group=self.group)
-        return result
-
 
 def _verify_domain(model: DeePMDModelWrapper, entry: Entry, trial: DomainCheck) -> None:
     """Check a real inter-domain read and its transpose against the original rows."""
@@ -85,8 +80,10 @@ def _verify_domain(model: DeePMDModelWrapper, entry: Entry, trial: DomainCheck) 
     blocks = [ids[i :: group.size()] for i in range(group.size())]
     owned = blocks[rank]
     order = torch.cat([owned, *blocks[:rank], *blocks[rank + 1 :]])
-    partition = _TrialPartition.from_counts(group, [len(block) for block in blocks])
     device = model.device
+    partition = _TrialPartition.from_counts(
+        group, device, 0, [len(block) for block in blocks]
+    )
     ready = None
     try:
         conditions = {}

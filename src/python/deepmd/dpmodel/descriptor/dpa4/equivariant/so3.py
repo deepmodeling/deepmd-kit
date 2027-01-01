@@ -272,9 +272,7 @@ class FocusLinear(_AffineMap):
             Projected array with shape (B, F, Cout).
         """
         xp = array_api_compat.array_namespace(x)
-        weight = xp_asarray_nodetach(
-            xp, self.weight[...], device=array_api_compat.device(x)
-        )
+        weight = xp_asarray_nodetach(xp, self.weight[...], device=x.device)
         weight = xp.reshape(weight, (self.in_channels, self.n_focus, self.out_channels))
         # F independent (B, Cin) x (Cin, Cout) GEMMs. Expressed as a
         # contraction rather than as a permute / matmul / permute chain so the
@@ -283,9 +281,7 @@ class FocusLinear(_AffineMap):
         # single GEMM on a reshaped operand or fuse into its neighbours.
         out = xp_einsum("bfi,ifo->bfo", x, weight)  # (B, F, Cout)
         if self.use_bias:
-            bias = xp_asarray_nodetach(
-                xp, self.bias[...], device=array_api_compat.device(x)
-            )
+            bias = xp_asarray_nodetach(xp, self.bias[...], device=x.device)
             bias = xp.reshape(bias, (self.n_focus, self.out_channels))
             out = out + bias[None, ...]
         return out
@@ -360,7 +356,7 @@ class ChannelLinear(_AffineMap):
         """
         xp = array_api_compat.array_namespace(x)
         # einsum "...i,io->...o" is a plain matmul on the last axis
-        device = array_api_compat.device(x)
+        device = x.device
         out = xp_matmul(x, xp_asarray_nodetach(xp, self.weight[...], device=device))
         if self.use_bias:
             out = out + xp_asarray_nodetach(xp, self.bias[...], device=device)
@@ -475,7 +471,7 @@ class SO3Linear(_AffineMap):
             Projected features with shape (N, D, F, C_out).
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         weight = xp.reshape(
             xp_asarray_nodetach(xp, self.weight[...], device=device),
             (self.lmax + 1, self.in_channels, self.n_focus, self.out_channels),
@@ -511,17 +507,13 @@ class SO3Linear(_AffineMap):
         """
         xp = array_api_compat.array_namespace(x)
         weight = xp.reshape(
-            xp_asarray_nodetach(
-                xp, self.weight[0, ...], device=array_api_compat.device(x)
-            ),
+            xp_asarray_nodetach(xp, self.weight[0, ...], device=x.device),
             (self.in_channels, self.n_focus, self.out_channels),
         )
         out = xp_einsum("ndfi,ifo->ndfo", x[:, 0:1, :, :], weight)
         if self.mlp_bias:
             bias = xp.reshape(
-                xp_asarray_nodetach(
-                    xp, self.bias[...], device=array_api_compat.device(x)
-                ),
+                xp_asarray_nodetach(xp, self.bias[...], device=x.device),
                 (self.n_focus, self.out_channels),
             )
             out = out + bias[None, None, ...]

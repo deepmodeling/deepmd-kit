@@ -23,10 +23,8 @@ from typing import (
 import torch
 
 from deepmd.execution.kernels.device.nv.dpa4.cuda.availability import (
+    bind_inference,
     supports_inference,
-)
-from deepmd.execution.kernels.matching.registration import (
-    bind_operator,
 )
 from deepmd.execution.runtime.target import (
     is_nvidia,
@@ -65,7 +63,7 @@ FULL_READOUT_SLOTS = frozenset({9, 12, 27, 48, 75, 108, 147})
 
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_grid_pair")
+    return supports_inference(OPERATORS)
 
 
 def coefficient_grid_pair(
@@ -155,13 +153,13 @@ def _backward(ctx: Any, grad_out: torch.Tensor) -> tuple:
     return g_left, g_right, None, None, None, None
 
 
-bind_operator(
+OPERATORS = bind_inference(
     "dpa4_grid_pair",
     _forward_fake,
+    _backward_fake,
     backward=_backward,
     setup_context=_setup_context,
 )
-bind_operator("dpa4_grid_pair_backward", _backward_fake)
 
 
 def grid_pair(

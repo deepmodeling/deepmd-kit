@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 import ctypes as ct
-import math
 import os
 import shutil
 import tempfile
@@ -19,9 +18,6 @@ from pathlib import (
 from threading import (
     Lock,
 )
-from types import (
-    SimpleNamespace,
-)
 from typing import (
     TYPE_CHECKING,
 )
@@ -29,6 +25,16 @@ from weakref import (
     finalize,
 )
 
+from deepmd.deploy._c_transport import (
+    _device,
+    _device_tensor,
+    _host_tensor,
+    _Partition,
+    _Stream,
+    _View,
+    _view,
+    preparing,
+)
 from deepmd.execution.runtime import native as _library
 from deepmd.execution.runtime.torch_version import (
     torch,
@@ -48,29 +54,9 @@ if TYPE_CHECKING:
         Manifest,
         TensorSpec,
     )
-
-
-class _Device(ct.Structure):
-    _fields_ = [("kind", ct.c_int32), ("index", ct.c_int32)]
-
-
-class _Stream(ct.Structure):
-    _fields_ = [("device", _Device), ("handle", ct.c_void_p)]
-
-
-class _Layout(ct.Structure):
-    _fields_ = [
-        ("device", _Device),
-        ("dtype", ct.c_int32),
-        ("rank", ct.c_uint32),
-        ("shape", ct.POINTER(ct.c_int64)),
-        ("strides", ct.POINTER(ct.c_int64)),
-        ("accessible_bytes", ct.c_uint64),
-    ]
-
-
-class _View(ct.Structure):
-    _fields_ = [("data", ct.c_void_p), ("layout", _Layout)]
+    from deepmd.execution.exchange.rows import (
+        NativePartition,
+    )
 
 
 class _Input(ct.Structure):
@@ -116,7 +102,7 @@ class _Call(ct.Structure):
     _fields_ = [
         ("frames", _Frames),
         ("neighbors", ct.POINTER(_Neighbors)),
-        ("partition", ct.c_void_p),
+        ("partition", ct.POINTER(_Partition)),
         ("outputs", ct.POINTER(_Request)),
         ("output_count", ct.c_uint64),
         ("stream", ct.POINTER(_Stream)),
@@ -191,9 +177,6 @@ class _Output(ct.Structure):
     ]
 
 
-_DTYPES = (None, torch.bool, torch.int32, torch.int64, torch.float32, torch.float64)
-
-
 def _check(operation: Callable[..., int], *args: object, context: str = "") -> None:
     message = ct.create_string_buffer(2048)
     error = _library.Error(message, len(message))
@@ -258,43 +241,6 @@ class Program:
         return Session(self, entry, target)
 
 
-def _device(device: torch.device) -> _Device:
-    return _Device(int(device.type == "cuda"), device.index or 0)
-
-
-def _view(tensor: torch.Tensor) -> _View:
-    """Borrow from the logical first element, preserving broadcast strides."""
-    rank = tensor.ndim
-    dimensions = ct.c_int64 * rank
-    layout = _Layout(
-        _device(tensor.device),
-        _DTYPES.index(tensor.dtype),
-        rank,
-        dimensions(*tensor.shape),
-        None if tensor.is_contiguous() else dimensions(*tensor.stride()),
-        tensor.untyped_storage().nbytes()
-        - tensor.storage_offset() * tensor.element_size(),
-    )
-    return _View(tensor.data_ptr(), layout)
-
-
-def _host_tensor(view: _View, owner: ct.c_void_p) -> torch.Tensor:
-    """Keep the result alive on the storage shared by all derived views."""
-    layout = view.layout
-    if layout.device.kind != 0:
-        raise ValueError("Expected a CPU output from the host session")
-    size = layout.shape[: layout.rank]
-    dtype = _DTYPES[layout.dtype]
-    if 0 in size:
-        return torch.empty(size, dtype=dtype, device="cpu")
-    storage = (ct.c_byte * layout.accessible_bytes).from_address(view.data)
-    storage.owner = owner
-    if layout.strides:
-        flat = torch.frombuffer(storage, dtype=dtype)
-        return flat.as_strided(size, layout.strides[: layout.rank])
-    return torch.frombuffer(storage, dtype=dtype, count=math.prod(size)).view(size)
-
-
 class Session:
     """Serialize submissions to one entry on one concrete device."""
 
@@ -317,7 +263,12 @@ class Session:
         )
         finalize(self, _check, self.library.dp_destroy_session, self.handle)
 
-    def _call(self, tensors: dict[str, torch.Tensor], slots: list[TensorSpec]) -> _Call:
+    def _call(
+        self,
+        tensors: dict[str, torch.Tensor],
+        slots: list[TensorSpec],
+        partition: NativePartition | None,
+    ) -> _Call:
         """Borrow one equal-width batch from the deployment loader."""
         frames = tensors["atom_types"].shape[0]
         conditions = [
@@ -347,7 +298,11 @@ class Session:
             )
 
         requests = (_Request * len(slots))(*(_Request(s.name.encode()) for s in slots))
-        return _Call(batch, neighbors, None, requests, len(slots))
+        domain = None
+        if partition is not None:
+            owned = len(tensors["offsets"]) - 1
+            domain = ct.pointer(_Partition(partition, owned, self.target))
+        return _Call(batch, neighbors, domain, requests, len(slots))
 
     def _device_buffers(
         self, call: _Call, slots: list[TensorSpec], tensors: dict[str, torch.Tensor]
@@ -358,6 +313,8 @@ class Session:
         for tensor in tensors.values():
             tensor.record_stream(stream)
         frames, atoms = tensors["atom_types"].shape
+        if call.partition:
+            atoms = call.partition.contents.owned_count
         points = tensors["grid"].shape[-2] if "grid" in tensors else None
         values = {}
         for index, slot in enumerate(slots):
@@ -377,18 +334,34 @@ class Session:
         return values
 
     def __call__(
-        self, args: list[torch.Tensor], outputs: tuple[str, ...]
+        self,
+        args: list[torch.Tensor],
+        outputs: tuple[str, ...],
+        partition: NativePartition | None = None,
     ) -> dict[str, torch.Tensor]:
-        slots = [slot for slot in self.entry.outputs if slot.name in outputs]
-        tensors = dict(zip((s.name for s in self.entry.arguments), args, strict=True))
-        call = self._call(tensors, slots)
-        cuda = self.target.type == "cuda"
-        values = self._device_buffers(call, slots, tensors) if cuda else {}
-        result = ct.c_void_p()
-        with self.lock:
-            _check(
-                self.library.dp_submit, self.handle, ct.byref(call), ct.byref(result)
+        with preparing(partition):
+            slots = [slot for slot in self.entry.outputs if slot.name in outputs]
+            tensors = dict(
+                zip((s.name for s in self.entry.arguments), args, strict=True)
             )
+            call = self._call(tensors, slots, partition)
+            cuda = self.target.type == "cuda"
+            values = self._device_buffers(call, slots, tensors) if cuda else {}
+            result = ct.c_void_p()
+        with self.lock:
+            try:
+                _check(
+                    self.library.dp_submit,
+                    self.handle,
+                    ct.byref(call),
+                    ct.byref(result),
+                )
+            finally:
+                if call.partition:
+                    context = call.partition.contents.context
+                    if context.error is not None:
+                        error, context.error = context.error, None
+                        raise error
         if not cuda:
             # Every borrowed CPU storage holds the same owner. Finalization is
             # independent of the session and never infers a CUDA reader stream.
@@ -398,7 +371,7 @@ class Session:
         try:
             _check(self.library.dp_wait, result, call.stream)
             for slot in slots:
-                if cuda and not slot.contributors:
+                if cuda and partition is None and not slot.contributors:
                     continue
                 output = _Output()
                 _check(
@@ -407,6 +380,14 @@ class Session:
                     slot.name.encode(),
                     ct.byref(output),
                 )
+                if partition is not None:
+                    # DP_OWNED_ROWS, DP_WHOLE_FRAME or DP_FRAME_SHARE.
+                    if slot.quantity.row_axis is not None:
+                        expected = 1
+                    else:
+                        expected = 0 if slot.name in self.entry.exchange else 2
+                    if output.distribution != expected:
+                        raise ValueError(f"Invalid distribution for {slot.name}")
                 if not cuda:
                     values[slot.name] = _host_tensor(output.values, result)
                     if slot.validity:
@@ -416,7 +397,7 @@ class Session:
                 if slot.contributors:
                     mask = output.contributors.contents
                     values[slot.contributors] = (
-                        _device_mask(mask, self.target)
+                        _device_tensor(mask, self.target).clone()
                         if cuda
                         else _host_tensor(mask, result)
                     )
@@ -424,17 +405,3 @@ class Session:
             if cuda:
                 _check(self.library.dp_release, result, call.stream)
         return values
-
-
-def _device_mask(view: _View, device: torch.device) -> torch.Tensor:
-    """Consume a result-owned contributor mask before releasing its stream."""
-    mask = SimpleNamespace(
-        __cuda_array_interface__={
-            "version": 2,
-            "typestr": "|b1",
-            "shape": tuple(view.layout.shape[: view.layout.rank]),
-            "data": (view.data, False),
-        }
-    )
-    # The ABI has no caller buffer for the contributors of a frame reduction.
-    return torch.as_tensor(mask, device=device).clone()

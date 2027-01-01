@@ -656,7 +656,7 @@ class LatentChargeLongRange(BaseLongRange):
         """
         xp = array_api_compat.array_namespace(charge)
         owned = pairs.exchange.owned
-        device = array_api_compat.device(charge)
+        device = charge.device
         rows = xp.arange(owned, dtype=xp.int64, device=device)
         columns = [
             xp.take(pairs.positions, rows, axis=0),
@@ -676,7 +676,7 @@ class LatentChargeLongRange(BaseLongRange):
             value = xp.reshape(self.kernel(xp.reshape(squared, (-1,))), squared.shape)
             if diagonal:
                 # Distinct atoms at contact retain the kernel's finite limit.
-                device = array_api_compat.device(value)
+                device = value.device
                 dst = xp.arange(target.shape[0] + 1, dtype=xp.int64, device=device)[1:]
                 src = xp.arange(source.shape[0] + 1, dtype=xp.int64, device=device)[1:]
                 same = dst[:, None] == src
@@ -723,7 +723,7 @@ class LatentChargeLongRange(BaseLongRange):
         if self.charge_constraint is None:
             return None
         xp = array_api_compat.array_namespace(like)
-        device = array_api_compat.device(like)
+        device = like.device
         source = self.charge_constraint["source"]
         channel = self.charge_constraint["channel"]
         if source == "charge_spin" and self.charge_state is not None:

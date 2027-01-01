@@ -349,9 +349,7 @@ class SlotEnvMat(NamedTuple):
     def vacant(self) -> Array:
         """Normalize zero geometry once per center type and slot."""
         xp = array_api_compat.array_namespace(self.davg)
-        zero = xp.zeros(
-            (), dtype=self.env.dtype, device=array_api_compat.device(self.env)
-        )
+        zero = xp.zeros((), dtype=self.env.dtype, device=self.env.device)
         return normalize_slot_rows(zero, self.davg, self.dstd)
 
 
@@ -456,7 +454,7 @@ def edge_env_mat(
         (E, 1) smooth switch, zeroed on masked edges.
     """
     xp = array_api_compat.array_namespace(edge_vec)
-    dev = array_api_compat.device(edge_vec)
+    dev = edge_vec.device
 
     direction, length = edge_geometry(edge_vec)
     if edge_mask is not None:

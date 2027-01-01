@@ -195,7 +195,7 @@ def build_edge_cartesian_tensors(
         ],
         axis=-2,
     )  # (E, 3, 3)
-    eye = xp.eye(3, dtype=r_hat.dtype, device=array_api_compat.device(r_hat))
+    eye = xp.eye(3, dtype=r_hat.dtype, device=r_hat.device)
     s0 = r_hat[..., None] * r_hat[..., None, :] - eye / 3.0  # (E, 3, 3)
     return a0, s0
 
@@ -513,7 +513,7 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
             Edge messages in packed SO(3) layout with shape ``(E, D, C_wide)``.
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         d = self.n_coeff
         proj = xp.astype(
             xp_asarray_nodetach(xp, self.right_mult_proj[...], device=device),
@@ -674,7 +674,7 @@ class NodeCartesianTensorProduct(_CartesianTensorProduct):
             Mixed message in packed SO(3) layout with shape ``(N, D, C_wide)``.
         """
         xp = array_api_compat.array_namespace(message)
-        device = array_api_compat.device(message)
+        device = message.device
         basis = xp.astype(
             xp_asarray_nodetach(xp, self.basis[...], device=device),
             message.dtype,

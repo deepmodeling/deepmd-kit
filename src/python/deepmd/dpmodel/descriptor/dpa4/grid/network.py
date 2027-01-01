@@ -586,7 +586,7 @@ class _FrameMap(Module):
     def call(self, coeff: Any) -> Any:
         """Map ``(N, D, F, C_in)`` coefficients to ``(N, D, F, C_out)``."""
         xp = array_api_compat.array_namespace(coeff)
-        device = array_api_compat.device(coeff)
+        device = coeff.device
         weight = xp_asarray_nodetach(xp, self.weight[...], device=device)
         degree_index = xp_asarray_nodetach(xp, self.degree_index, device=device)
         weight = xp.take(weight, degree_index, axis=0)
@@ -644,9 +644,7 @@ class FrameContract(_FrameMap):
             Contracted scalar with shape ``(N, 1, F, C)``.
         """
         xp = array_api_compat.array_namespace(coeff)
-        weight = xp_asarray_nodetach(
-            xp, self.weight[0:1, ...], device=array_api_compat.device(coeff)
-        )
+        weight = xp_asarray_nodetach(xp, self.weight[0:1, ...], device=coeff.device)
         return xp_einsum("ndfi,dio->ndfo", coeff, weight)
 
 
@@ -1140,7 +1138,7 @@ class BaseGridNet(ExpertContainer, Module):
             return coeff
         xp = array_api_compat.array_namespace(coeff)
         residual_scale = xp_asarray_nodetach(
-            xp, self.residual_scale[...], device=array_api_compat.device(coeff)
+            xp, self.residual_scale[...], device=coeff.device
         )
         residual_scale = xp.astype(residual_scale, coeff.dtype, copy=False)
         return coeff * xp.reshape(
@@ -1194,7 +1192,7 @@ class BaseGridNet(ExpertContainer, Module):
     def _pack_scalar_frame(self, scalar: Any) -> Any:
         """Embed ``(N, 1, F, C)`` scalars in the ``k=0`` slot of ``K*C``."""
         xp = array_api_compat.array_namespace(scalar)
-        device = array_api_compat.device(scalar)
+        device = scalar.device
         n_batch, _, n_focus, channels = scalar.shape
         before = xp.zeros(
             (
@@ -1307,7 +1305,7 @@ class BaseGridNet(ExpertContainer, Module):
         odd output rows analyze AB'+BA', where A and B read even and odd inputs.
         """
         xp = array_api_compat.array_namespace(left, right)
-        device = array_api_compat.device(left)
+        device = left.device
         channels = left.shape[-1] // self.n_frames
         n_batch, coeff_dim, n_focus, wide = left.shape
         slots = coeff_dim * self.n_frames
@@ -1375,9 +1373,7 @@ class BaseGridNet(ExpertContainer, Module):
         coeff_view = xp.reshape(
             coeff, (n_batch, coeff_dim, n_focus, self.n_frames, n_channels)
         )
-        to_grid = xp_asarray_nodetach(
-            xp, self._to_grid_mat[...], device=array_api_compat.device(coeff)
-        )
+        to_grid = xp_asarray_nodetach(xp, self._to_grid_mat[...], device=coeff.device)
         to_grid = xp.astype(to_grid, coeff.dtype, copy=False)
         # einsum "gdk,ndfkc->ngfc" (with to_grid reshaped (G, D, K)) as a
         # broadcast batched matmul: the contracted (d, k) axes are flattened
@@ -1397,7 +1393,7 @@ class BaseGridNet(ExpertContainer, Module):
         n_batch, _, n_focus, n_channels = grid.shape
         coeff_dim = 1 if scalar_only else self.projector.coeff_dim // self.n_frames
         from_grid = xp_asarray_nodetach(
-            xp, self._from_grid_mat[...], device=array_api_compat.device(grid)
+            xp, self._from_grid_mat[...], device=grid.device
         )
         if scalar_only:
             from_grid = from_grid[: self.n_frames, :]
@@ -1421,9 +1417,7 @@ class BaseGridNet(ExpertContainer, Module):
         if weight is None:
             raise RuntimeError("SO(3) scalar product weights are unavailable")
         xp = array_api_compat.array_namespace(left, right)
-        weight = xp_asarray_nodetach(
-            xp, weight[...], device=array_api_compat.device(left)
-        )
+        weight = xp_asarray_nodetach(xp, weight[...], device=left.device)
         weight = xp.astype(weight, left.dtype, copy=False)
         n_batch, coeff_dim, n_focus, n_channels = left.shape
         frame_shape = (

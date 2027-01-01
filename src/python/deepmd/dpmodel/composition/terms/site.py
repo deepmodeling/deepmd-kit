@@ -828,9 +828,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         contribute to local outputs or charge constraints.
         """
         xp = array_api_compat.array_namespace(reference)
-        atype = xp_type_indices(
-            xp.asarray(atype, device=array_api_compat.device(reference))
-        )
+        atype = xp_type_indices(xp.asarray(atype, device=reference.device))
         real = node_validity_mask(n_node, atype.shape[0]) & self.make_atom_mask(atype)
         safe = xp.where(real, atype, 0)
         owned = real

@@ -22,6 +22,7 @@ from deepmd.tensors.array_api import (
     Array,
     xp_add_at,
     xp_index_iota,
+    xp_prefix_sum,
     xp_take_rows,
 )
 from deepmd.tensors.segments import (
@@ -68,7 +69,7 @@ def _embed(
     real = xp.zeros(
         (centers.shape[0], ng),
         dtype=radial.dtype,
-        device=array_api_compat.device(radial),
+        device=radial.device,
     )
     vacant = []
     # Keep a fixed edge axis to avoid synchronizing on per-species counts.
@@ -96,7 +97,7 @@ def _vacant_sum(vacant: Array, atype: Array, group: SeGraphEnv) -> Array:
     # A center with k real neighbors uses slots [k, width) of its type.
     # The initial zero accounts for a completely filled block.
     rows = xp.flip(vacant, axis=1)
-    sums = xp.cumulative_sum(rows, axis=1, include_initial=True)
+    sums = xp_prefix_sum(rows, axis=1)
     shape = (ntypes * (width + 1), *vacant.shape[2:])
     sums = xp.reshape(sums, shape)
     if group.slot is None:

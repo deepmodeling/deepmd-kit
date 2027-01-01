@@ -48,7 +48,7 @@ def prepare_grid(
         grid.shape[:2],
         query_type,
         dtype=atype.dtype,
-        device=array_api_compat.device(atype),
+        device=atype.device,
     )
     return (
         xp.concat((xp.reshape(coord, (nf, na, 3)), grid), axis=1),
@@ -73,7 +73,7 @@ def pack_molecules(
     original rectangular input, or None for already packed frames.
     """
     xp = array_api_compat.array_namespace(coord, atype)
-    device = array_api_compat.device(atype)
+    device = atype.device
     if box is not None and xp.any(box != 0):
         raise ValueError("A molecular descriptor cannot evaluate periodic frames.")
     atype = xp_type_indices(atype)

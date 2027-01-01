@@ -40,9 +40,7 @@ class ElementRows:
         if expand:
             self.group = types
             self.chunk = 1
-            elements = xp.arange(
-                ntypes, dtype=types.dtype, device=array_api_compat.device(atype)
-            )
+            elements = xp.arange(ntypes, dtype=types.dtype, device=atype.device)
             self.mask = (types[:, None] == elements)[:, None, :, None]
         else:
             self.layout = RowLayout.build(
@@ -72,9 +70,7 @@ class ElementRows:
         """Select the weights of each chunk without detaching trainable arrays."""
         xp = array_api_compat.array_namespace(self.group)
         table = array_api_compat.array_namespace(values[0]).stack(values)
-        table = xp_asarray_nodetach(
-            xp, table, device=array_api_compat.device(self.group)
-        )
+        table = xp_asarray_nodetach(xp, table, device=self.group.device)
         return xp_take_rows(table, self.group)
 
     def project(self, x: Array, layers: list[NativeLayer]) -> Array:

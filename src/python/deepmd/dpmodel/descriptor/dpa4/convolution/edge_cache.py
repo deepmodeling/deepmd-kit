@@ -164,9 +164,7 @@ def apply_edge_mask(cache: EdgeCache) -> EdgeCache:
         return cache
     xp = array_api_compat.array_namespace(cache.edge_env)
     mask = xp.reshape(
-        xp_asarray_nodetach(
-            xp, cache.edge_mask, device=array_api_compat.device(cache.edge_env)
-        ),
+        xp_asarray_nodetach(xp, cache.edge_mask, device=cache.edge_env.device),
         cache.edge_env.shape,
     )
     active = mask if mask.dtype == xp.bool else mask > 0
@@ -213,7 +211,7 @@ def restrict_edge_cache(
     """
     cache = apply_edge_mask(cache)
     xp = array_api_compat.array_namespace(cache.edge_vec)
-    device = array_api_compat.device(cache.edge_vec)
+    device = cache.edge_vec.device
     n_nodes = cache.deg.shape[0]
     guards = xp_nonempty_count(n_nodes, 2)
     # === Step 1. Select active edges in their existing order ===
@@ -330,7 +328,7 @@ def _edge_cache_from_arrays(
         Per-edge cache.
     """
     xp = array_api_compat.array_namespace(type_ebed, edge_index, edge_vec)
-    device = array_api_compat.device(edge_vec)
+    device = edge_vec.device
     n_nodes = type_ebed.shape[0]
     src = xp.astype(edge_index[0, ...], xp.int64, copy=False)
     dst = xp.astype(edge_index[1, ...], xp.int64, copy=False)
@@ -436,7 +434,7 @@ def _build_edge_wigner(
         without angular initialization.
     """
     xp = array_api_compat.array_namespace(edge_vec)
-    device = array_api_compat.device(edge_vec)
+    device = edge_vec.device
     # Preserve the training generator's position across rotation strategies.
     if random_gamma and gamma is None:
         gamma = xp_uniform(edge_vec, edge_vec.shape[0], 0.0, 2.0 * math.pi)
@@ -486,7 +484,7 @@ def _finalize_edge_cache(
     cutoff in sparse neighborhoods.
     """
     xp = array_api_compat.array_namespace(edge_vec, dst)
-    device = array_api_compat.device(edge_vec)
+    device = edge_vec.device
     # === Step 1. Build smooth destination degrees ===
     deg = xp.zeros((n_nodes,), dtype=edge_vec.dtype, device=device)  # (N,)
     env_flat = xp.astype(edge_env[..., 0], edge_vec.dtype, copy=False)

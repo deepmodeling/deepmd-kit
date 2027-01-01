@@ -142,9 +142,23 @@ def xp_index_iota(value: Array) -> Array:
         return xp.arange(
             length,
             dtype=xp.int64,
-            device=array_api_compat.device(value),
+            device=value.device,
         )
     return xp.cumulative_sum(xp.ones_like(value)) - 1
+
+
+def xp_prefix_sum(value: Array, axis: int = 0) -> Array:
+    """Return cumulative sums with a leading zero along the selected axis.
+
+    The zero uses the accumulation dtype and device, including for an empty
+    axis. Explicit allocation keeps device discovery out of the traced sum.
+    """
+    xp = array_api_compat.array_namespace(value)
+    sums = xp.cumulative_sum(value, axis=axis)
+    shape = list(sums.shape)
+    shape[axis] = 1
+    zero = xp.zeros(tuple(shape), dtype=sums.dtype, device=sums.device)
+    return xp.concat((zero, sums), axis=axis)
 
 
 def xp_asarray_nodetach(
@@ -167,7 +181,7 @@ def xp_asarray_nodetach(
         if array_api_compat.array_namespace(obj) is xp:
             if dtype is not None and obj.dtype != dtype:
                 obj = xp.astype(obj, dtype)
-            if device is not None and array_api_compat.device(obj) != device:
+            if device is not None and obj.device != device:
                 obj = array_api_compat.to_device(obj, device)
             return obj
         obj = to_numpy_array(obj)
@@ -232,7 +246,7 @@ def xp_take_along_axis(arr: Array, indices: Array, axis: int) -> Array:
     else:
         indices = xp.reshape(indices, (0, 0))
 
-    dev = array_api_compat.device(indices)
+    dev = indices.device
     offset = (xp.arange(indices.shape[0], dtype=indices.dtype, device=dev) * m)[
         :, xp.newaxis
     ]
@@ -417,7 +431,7 @@ def xp_scatter_sum(input: Array, dim: int, index: Array, src: Array) -> Array:
         return torch.scatter_add(input, dim, index, src)
 
     xp = array_api_compat.array_namespace(input)
-    idx = xp.arange(input.size, dtype=xp.int64, device=array_api_compat.device(input))
+    idx = xp.arange(input.size, dtype=xp.int64, device=input.device)
     indices = xp_take_along_axis(xp.reshape(idx, input.shape), index, axis=dim)
     result = xp_add_at(
         xp.reshape(input, (-1,)), xp.reshape(indices, (-1,)), xp.reshape(src, (-1,))
@@ -621,6 +635,6 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
     drawn = np.asarray(sampling_rng.random(size)) * (high - low) + low
     np.clip(drawn, float(lower), float(upper), out=drawn)
     return xp.astype(
-        xp_asarray_nodetach(xp, drawn, device=array_api_compat.device(like)),
+        xp_asarray_nodetach(xp, drawn, device=like.device),
         like.dtype,
     )

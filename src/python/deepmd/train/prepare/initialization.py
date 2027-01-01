@@ -40,10 +40,8 @@ from deepmd.dpmodel.assembly.tasks import (
     eligible_owners,
 )
 from deepmd.dpmodel.composition.evaluation.model import (
-    model_uses_bounded_neighbors,
-)
-from deepmd.dpmodel.composition.evaluation.selection import (
     BaseModel,
+    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.composition.terms.linear import (
     learned_atomic_models,

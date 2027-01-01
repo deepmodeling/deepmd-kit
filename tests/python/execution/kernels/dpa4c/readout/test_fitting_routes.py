@@ -234,6 +234,13 @@ def _tiled_routes() -> None:
     weights = network.weights
     fingerprint = torch.ops.deepmd.graph_fitting_route_fingerprint(device)
 
+    packed = fitting_operator_arguments(fitting, prepack=True)
+
+    def frozen(table: list[int]) -> tuple[torch.Tensor, ...]:
+        return dpa4c_canonical_compress_energy_force(
+            descriptor, packed, graph, atype, bias, fitting_routes=table
+        )
+
     def run(table: list[int]) -> tuple[torch.Tensor, ...]:
         return dpa4c_canonical_compress_energy_force(
             descriptor, fitting, graph, atype, bias, fitting_routes=table
@@ -288,8 +295,11 @@ def _tiled_routes() -> None:
         if RULES in (tail_route, full_route) or (tail_route > 0) == (full_route > 0):
             continue
         per_layer = 1 if tail_route == PER_LAYER else 2
-        for call in (run, standalone):
+        _assert_same_outputs(frozen(table), reference, (tail_route, full_route))
+        for call in (run, standalone, frozen):
             names = _cuda_kernel_names(lambda call=call, table=table: call(table))
+            if call is frozen:
+                assert not any("transpose_weights_kernel" in name for name in names)
             fused = sum("fused_network_kernel" in name for name in names)
             layers = sum("layer_forward_kernel" in name for name in names)
             assert (fused, layers) == (3 - per_layer, len(weights) * per_layer)
@@ -493,6 +503,84 @@ def _compiled_route_kernels(directory: str) -> None:
 def test_the_measured_routes_reach_the_compiled_program(tmp_path: pathlib.Path) -> None:
     """AOTInductor must reproduce the model under each recorded route."""
     run_in_process(_compiled_route_kernels, str(tmp_path))
+
+
+def test_frozen_frame_projections(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen energy and charge projections keep their own backward weights."""
+    from deepmd import (
+        deploy,
+        execution,
+    )
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
+    from deepmd.execution.kernels.dpa4c.frames import (
+        FrameEnergy,
+    )
+    from deepmd.execution.kernels.matching.registration import (
+        torch_operators_only,
+    )
+    from tests.cases.compositions.long_range import (
+        _fused_config,
+        _perturbed_model,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    model = _perturbed_model(
+        _fused_config("les", periodic=False, width=96, charge=(64, 64))
+    ).to(device)
+    _require_cuda_shape(model.get_descriptor())
+    request = execution.Request(("energy", "force", "virial", "atom_virial"))
+    target = execution.Target(device)
+    artifact = deploy.freeze(
+        model,
+        tmp_path / "projections.pt2",
+        entries=((request, target),),
+        compression="required",
+    )
+    assert all(entry.operator == "dpa4c_frames" for entry in artifact.info.entries)
+    frozen = deploy.load(artifact.path, request=request, target=target)
+    frames = AtomicFrames(
+        torch.tensor(
+            [[[0, 0, 0], [1.25, 0, 0], [0, 1, 0]]], dtype=torch.float64, device=device
+        ),
+        torch.tensor([[0, 1, 0]], device=device),
+    )
+    with torch_operators_only():
+        expected = execution.bind(model, request, target)(frames)
+    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
+    source = execution.bind(model, request, target)
+    assert isinstance(source.kernel, FrameEnergy)
+    live = source(frames)
+    actual = frozen(frames)
+    for name in request.outputs:
+        torch.testing.assert_close(actual[name], expected[name], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(live[name], expected[name], rtol=1e-5, atol=1e-5)
+    energy = fitting_operator_arguments(model.get_fitting_net())
+    charge = fitting_operator_arguments(model.atomic_model.long_range.charge_net)
+    routes = set(_default_kernels(energy, 3) + _default_kernels(charge, 3))
+    assert _fitting_kernels(lambda: frozen(frames), frozen=True) == sorted(routes)
+    with torch.no_grad():
+        energy.weights[0].zero_()
+    assert not torch.equal(source(frames)["force"], live["force"])
+    torch.testing.assert_close(frozen(frames)["force"], actual["force"], rtol=0, atol=0)
+
+    state = source.kernel.constants()
+    inputs = [frames.positions, frames.atom_types]
+    torch.ops.deepmd.dpa4c_frames(inputs, state, request.outputs)
+    invalid_projection = state[18].clone()
+    invalid_projection[1] = torch.iinfo(torch.int64).max
+    for malformed in (
+        (*state[:18], invalid_projection, *state[19:]),
+        state[:-1],
+        (*state, state[-1]),
+        (*state[:17], state[18], *state[18:]),
+    ):
+        with pytest.raises(RuntimeError, match="Invalid CUDA DPA4C"):
+            torch.ops.deepmd.dpa4c_frames(inputs, malformed, request.outputs)
 
 
 def test_canonical_autotune_failure(

@@ -225,7 +225,7 @@ class ElementPrior(Module):
             padding row is zero.
         """
         xp = array_api_compat.array_namespace(self.adamw_element_prior)
-        device = array_api_compat.device(self.adamw_element_prior)
+        device = self.adamw_element_prior.device
         features = xp_asarray_nodetach(xp, self.prior_features, device=device)
         weight = xp_asarray_nodetach(xp, self.adamw_element_prior, device=device)
         prior = xp_matmul(features, weight)  # (ntypes, embed_dim)
@@ -408,9 +408,7 @@ class SeZMTypeEmbedding(Module):
         # order of the projection gradients for repeated type indices.
         source = self._folded_table if use_folded else self.adam_type_embedding
         xp = array_api_compat.array_namespace(atype)
-        weight = xp_asarray_nodetach(
-            xp, source[...], device=array_api_compat.device(atype)
-        )
+        weight = xp_asarray_nodetach(xp, source[...], device=atype.device)
         # Flattening provides one backend-neutral gather while preserving every
         # leading batch or graph dimension on restoration.
         index = xp.astype(xp.reshape(atype, (-1,)), xp.int64)
@@ -418,9 +416,7 @@ class SeZMTypeEmbedding(Module):
             index = remap_atype_to_padding(index, self.ntypes + 1)
         out = xp.take(weight, index, axis=0)
         if not use_folded and self.element_prior is not None:
-            prior = xp_asarray_nodetach(
-                xp, self.element_prior(), device=array_api_compat.device(atype)
-            )
+            prior = xp_asarray_nodetach(xp, self.element_prior(), device=atype.device)
             out = out + xp.take(prior, index, axis=0)
         return xp.reshape(out, (*atype.shape, self.embed_dim))
 

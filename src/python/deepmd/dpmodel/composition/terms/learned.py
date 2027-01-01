@@ -877,7 +877,7 @@ class DPAtomicModel(BaseAtomicModel):
             )
         bias = self.fitting_net.bias_atom_e
         xp = array_api_compat.array_namespace(bias)
-        device = array_api_compat.device(bias)
+        device = bias.device
         ntypes = self.get_ntypes()
         atype = xp.arange(ntypes, dtype=xp.int64, device=device)
         conditions = {
@@ -1123,7 +1123,7 @@ class DPAtomicModel(BaseAtomicModel):
         )
 
         xp = array_api_compat.array_namespace(atype, graph.edge_vec)
-        device = array_api_compat.device(atype)
+        device = atype.device
         dtype = graph.edge_vec.dtype
         nf = graph.n_node.shape[0]
         conditions = self.vacuum_conditions()
@@ -1361,7 +1361,7 @@ class DPAtomicModel(BaseAtomicModel):
                     table = self._folded_vacuum_onsite_energy
                     if table is None:
                         table = self._vacuum_onsite_spin_energy(
-                            energy.dtype, array_api_compat.device(energy), xp=xp
+                            energy.dtype, energy.device, xp=xp
                         )
                     if table is not None:
                         reference = reference_rows(table, types)
@@ -1616,7 +1616,7 @@ class DPAtomicModel(BaseAtomicModel):
             takes no such input or it has no default.
         """
         xp = array_api_compat.array_namespace(reference)
-        device = array_api_compat.device(reference)
+        device = reference.device
         if fparam is None and self.has_default_fparam():
             default_fparam = xp.asarray(
                 self.get_default_fparam(), dtype=reference.dtype, device=device

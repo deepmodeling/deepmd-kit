@@ -97,20 +97,55 @@ def open_box(batch: Batch, margin: float) -> tuple[Batch, torch.Tensor]:
 
 
 @dataclass(frozen=True, slots=True)
-class RemoteSources:
-    """Route all remote sources in rank order, independent of the spatial halo."""
+class _DomainGroup:
+    """One submission on the simulation group, including empty domains."""
 
     group: dist.ProcessGroup
+    device: torch.device
+    generation: int
+
+    @property
+    def rank(self) -> int:
+        return self.group.rank()
+
+    @property
+    def size(self) -> int:
+        return self.group.size()
+
+    def agree(self, local_status: int, /) -> int:
+        # DP_INSUFFICIENT_CAPACITY (4) ranks below every fatal status.
+        priority = 1 if local_status == 4 else 2 * local_status
+        vote = torch.tensor(priority, dtype=torch.int32, device=self.device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=self.group)
+        result = int(vote)
+        return 4 if result == 1 else result // 2
+
+    def frame_sum(self, share: torch.Tensor, /) -> torch.Tensor:
+        result = share.clone(memory_format=torch.contiguous_format)
+        dist.all_reduce(result, group=self.group)
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteSources(_DomainGroup):
+    """Route all remote sources in rank order, independent of the spatial halo."""
+
     send: list[int]
     receive: list[int]
 
     @classmethod
-    def from_counts(cls, group: dist.ProcessGroup, counts: list[int]) -> RemoteSources:
+    def from_counts(
+        cls,
+        group: dist.ProcessGroup,
+        device: torch.device,
+        generation: int,
+        counts: list[int],
+    ) -> RemoteSources:
         rank = group.rank()
         send = [counts[rank]] * len(counts)
         receive = counts.copy()
         send[rank] = receive[rank] = 0
-        return cls(group, send, receive)
+        return cls(group, device, generation, send, receive)
 
     def read_rows(self, owned: torch.Tensor, /) -> torch.Tensor:
         rows = owned.new_empty((sum(self.receive), owned.shape[1]))
@@ -130,7 +165,7 @@ class RemoteSources:
 
 
 @dataclass(frozen=True, slots=True)
-class _Partition:
+class _Partition(_DomainGroup):
     """Keep the transport and row correspondence of this evaluation together."""
 
     meta: ParticleHaloMetadata
@@ -139,7 +174,9 @@ class _Partition:
 
     @property
     def remote(self) -> RemoteSources:
-        return RemoteSources.from_counts(self.config.mesh.get_group(), self.counts)
+        return RemoteSources.from_counts(
+            self.group, self.device, self.generation, self.counts
+        )
 
     def read_rows(self, owned: torch.Tensor, /) -> torch.Tensor:
         padded = halo_forward_exchange(owned, self.meta, self.config)
@@ -152,11 +189,6 @@ class _Partition:
         return halo_reverse_exchange(
             torch.cat((zeros, contributions)), self.meta, self.config
         )
-
-    def frame_sum(self, share: torch.Tensor, /) -> torch.Tensor:
-        result = share.clone(memory_format=torch.contiguous_format)
-        dist.all_reduce(result, group=self.config.mesh.get_group())
-        return result
 
 
 def agree(group: dist.ProcessGroup, value: object, description: str) -> None:
@@ -339,7 +371,17 @@ def _partition(
     # The shared metadata read supplies the exact compaction extent, avoiding
     # a separate synchronization to count the occupied matrix entries.
     batch = replace(batch, edge_count=int(rows[ctx.rank, 0]))
-    partition = _Partition(ctx.halo_meta, ctx.halo_config, counts)
+    # A fresh halo may change its route even when all owner counts match.
+    generation = ctx.extras.get("deepmd_generation", 0) + 1
+    ctx.extras["deepmd_generation"] = generation
+    partition = _Partition(
+        ctx.mesh.get_group(),
+        model.device,
+        generation,
+        ctx.halo_meta,
+        ctx.halo_config,
+        counts,
+    )
     return batch, partition, bool(pbc.any()), program
 
 

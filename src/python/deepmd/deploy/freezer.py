@@ -75,6 +75,17 @@ from deepmd.dpmodel.definition.citations import (
 from deepmd.dpmodel.nn.state.parameters import (
     parameter_placement,
 )
+from deepmd.execution.binding.entry import (
+    reference_outputs,
+    verification_frames,
+    verification_neighbors,
+)
+from deepmd.execution.binding.evaluator import (
+    resolve_equations,
+)
+from deepmd.execution.exchange.rows import (
+    SingleDomain,
+)
 from deepmd.execution.runtime.target import (
     kernel_target,
 )
@@ -346,7 +357,7 @@ class _LocalSources:
         return rows.new_zeros((self.count, rows.shape[1]))
 
 
-class _MirrorDomain:
+class _MirrorDomain(SingleDomain):
     """Read every source through a copy in reverse owner order.
 
     A single participant keeps the exact whole-frame reference while exercising
@@ -433,19 +444,15 @@ def _examples(
         ModelOutputs,
     ]
 ]:
-    from deepmd.execution.binding.entry import (
-        verification_frames,
-        verification_neighbors,
-    )
-
     checks = []
     for request, target in entries:
         target = _reference_target(target)
-        evaluate = execution.bind(model.to(target.device), request, target)
+        evaluate = resolve_equations(model.to(target.device), request, target)
         for periodic in evaluate.computation.boundaries:
             frames = verification_frames(evaluate, periodic=periodic)
             rows = verification_neighbors(evaluate, frames)
-            checks.append((request, target, frames, rows, evaluate(frames, **rows)))
+            reference = reference_outputs(evaluate, frames, rows)
+            checks.append((request, target, frames, rows, reference))
     return checks
 
 
@@ -500,15 +507,18 @@ def _prepare(
         checks = _examples(model, entries)
         model.fold_vacuum_reference()
         for request, target, frames, rows, reference in checks:
-            evaluate = execution.bind(model.to(target.device), request, target)
+            evaluate = resolve_equations(model.to(target.device), request, target)
             _check_outputs(
-                evaluate(frames, **rows), reference, "isolated reference", tolerance
+                reference_outputs(evaluate, frames, rows),
+                reference,
+                "isolated reference",
+                tolerance,
             )
     checks = _examples(model, entries) if periodic == "pme" else ()
     methods = _periodic_methods(model, periodic)
     for request, target, frames, rows, reference in checks:
-        evaluate = execution.bind(model.to(target.device), request, target)
-        result = evaluate(frames, **rows)
+        evaluate = resolve_equations(model.to(target.device), request, target)
+        result = reference_outputs(evaluate, frames, rows)
         if not frames.pbc or all(item["source"] == "pme" for item in methods):
             _check_outputs(result, reference, "periodic preparation", tolerance)
             continue
@@ -534,7 +544,7 @@ def _verify_compression(
     tolerance: float,
 ) -> list[ModelOutputs]:
     """Check that the generated computation depends on every claimed table."""
-    evaluate = execution.bind(
+    evaluate = resolve_equations(
         original.to(target.device), request, _reference_target(target)
     )
     references = []
@@ -548,7 +558,7 @@ def _verify_compression(
         rows = {}
         if program.layout == "selected":
             rows = dict(zip(program.neighbor_names, program.neighbors, strict=True))
-        reference = evaluate(program.frames, **rows)
+        reference = reference_outputs(evaluate, program.frames, rows)
         _check_outputs(
             program.reference, reference, "compression", max(tolerance, 1e-8)
         )

@@ -118,7 +118,7 @@ class BaseGridProjector(Module):
         """Project flattened coefficients ``(N, J, C)`` to grid fields ``(N, G, C)``."""
         xp = array_api_compat.array_namespace(embedding)
         to_grid_mat = xp_asarray_nodetach(
-            xp, self.to_grid_mat[...], device=array_api_compat.device(embedding)
+            xp, self.to_grid_mat[...], device=embedding.device
         )
         to_grid_mat = xp.astype(to_grid_mat, embedding.dtype, copy=False)
         # Broadcasting the projector to a per-node batch would turn one GEMM
@@ -130,7 +130,7 @@ class BaseGridProjector(Module):
         """Project grid fields ``(N, G, C)`` back to flattened coefficients ``(N, J, C)``."""
         xp = array_api_compat.array_namespace(grid)
         from_grid_mat = xp_asarray_nodetach(
-            xp, self.from_grid_mat[...], device=array_api_compat.device(grid)
+            xp, self.from_grid_mat[...], device=grid.device
         )
         from_grid_mat = xp.astype(from_grid_mat, grid.dtype, copy=False)
         return xp_einsum("jg,ngc->njc", from_grid_mat, grid)

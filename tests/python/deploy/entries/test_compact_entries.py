@@ -240,7 +240,13 @@ def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("DP_TRITON_INFER", "2")
     path = tmp_path / "sphere.pt2"
     request = execution.Request(outputs=_ENERGY)
-    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    artifact = deploy.freeze(
+        model, path, entries=((request, execution.Target(env.DEVICE)),)
+    )
+    for entry in artifact.info.entries:
+        assert {"dpa4_edge_radial", "dpa4_edge_radial_backward"} <= set(
+            entry.operators or ()
+        )
     with infer.open_session(path) as session:
         assert session.type_map == ("O", "H")
         outputs = session.predict(AtomicFrames(coords, types), outputs=_ENERGY)

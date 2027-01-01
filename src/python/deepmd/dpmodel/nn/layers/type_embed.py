@@ -279,7 +279,7 @@ class TypeEmbedNet(torch.nn.Module):
                 xp.eye(
                     self.ntypes,
                     dtype=sample_array.dtype,
-                    device=array_api_compat.device(sample_array),
+                    device=sample_array.device,
                 )
             )
         else:
@@ -288,7 +288,7 @@ class TypeEmbedNet(torch.nn.Module):
             embed_pad = xp.zeros(
                 (1, embed.shape[-1]),
                 dtype=embed.dtype,
-                device=array_api_compat.device(embed),
+                device=embed.device,
             )
             embed = xp.concat([embed, embed_pad], axis=0)
         return embed

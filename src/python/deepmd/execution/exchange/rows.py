@@ -105,6 +105,37 @@ class Partition(Route, Group, Protocol):
     """All other owned rows, required only by open long-range interactions."""
 
 
+class NativePartition(Partition, Protocol):
+    """Transport for a native domain session.
+
+    The host agrees on the group, entry, cell, boundary and effective frame
+    conditions before submission. Rank is relative to this group. Advance
+    generation whenever ownership or routing changes. Transport operations
+    borrow their inputs only for the callback and complete on the current
+    stream or order their last use on it. A transport failure is terminal.
+    """
+
+    rank: int
+    size: int
+    generation: int
+
+    def agree(self, local_status: int, /) -> int:
+        """Return a shared DP_Status, prioritizing failures over capacity and OK."""
+        ...
+
+
+class SingleDomain:
+    """One immutable local route with no peers to consult."""
+
+    __slots__ = ()
+    rank = 0
+    size = 1
+    generation = 0
+
+    def agree(self, local_status: int, /) -> int:
+        return local_status
+
+
 @dataclass(frozen=True, slots=True)
 class FeatureExchange:
     """Refresh only atomic copies, leaving appended reference rows private."""

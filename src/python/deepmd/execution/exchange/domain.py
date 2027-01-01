@@ -22,6 +22,7 @@ import torch
 
 from deepmd.execution.exchange.rows import (
     FeatureExchange,
+    SingleDomain,
     _Exchange,
 )
 
@@ -107,7 +108,7 @@ def transport(partition: Partition, owned: int, total: int) -> Iterator[None]:
 
 
 @dataclass(frozen=True, slots=True)
-class SamplePartition:
+class SamplePartition(SingleDomain):
     """One copy of the first owned row for a compiler's trial execution."""
 
     owned: int

@@ -406,7 +406,7 @@ class DescrptUniMol(BaseDescriptor):
     ) -> tuple[Array, Array, Array, Array, Array]:
         """Recover the physical rows of an array-API frame before tokenization."""
         xp = array_api_compat.array_namespace(coord_ext)
-        dev = array_api_compat.device(coord_ext)
+        dev = coord_ext.device
         nf, nloc = atype_ext.shape if nlist is None else nlist.shape[:2]
         coord = xp.reshape(coord_ext, (nf, -1, 3))
         nall = coord.shape[1]
@@ -458,7 +458,7 @@ class DescrptUniMol(BaseDescriptor):
         the atom rows after dropping the leading BOS token.
         """
         xp = array_api_compat.array_namespace(coord)
-        dev = array_api_compat.device(coord)
+        dev = coord.device
         nf, nloc = atype.shape
         if self.virtual_token_position == "centroid":
             dtype = xp.result_type(coord.dtype, xp.float32)
@@ -590,7 +590,7 @@ class DescrptUniMol(BaseDescriptor):
         width = graph.token_mask.shape[1] - 2
         frame = frame_id_from_n_node(counts, n_total=atype.shape[0])
         starts = xp.cumulative_sum(counts) - counts
-        dev = array_api_compat.device(atype)
+        dev = atype.device
         positions = xp.arange(width + 2, dtype=xp.int64, device=dev)
         rows = xp.arange(atype.shape[0], dtype=xp.int64, device=dev)
         rows = rows + frame * width - xp_take_rows(starts, frame)

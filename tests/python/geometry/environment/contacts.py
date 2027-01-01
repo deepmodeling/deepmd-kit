@@ -21,7 +21,7 @@ TYPE_MAP = ["O", "H", "Si"]
 
 
 def _edge(clamp: ContactClamp, center: int, neighbor: int) -> float:
-    return float(np.asarray(clamp.edges)[center, neighbor])
+    return float(clamp.edges[center, neighbor])
 
 
 def _observe(

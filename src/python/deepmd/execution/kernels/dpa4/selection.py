@@ -109,6 +109,12 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
+    from deepmd.execution.kernels.device.nv.dpa4.cuda.edge_radial import (
+        EdgeRadialCuda,
+    )
+    from deepmd.execution.kernels.device.nv.dpa4.cuda.wigner_dense import (
+        WignerDenseCuda,
+    )
 
 
 def bind_gated_activation(
@@ -214,59 +220,66 @@ def bind_zonal_product(
         and get_xp_precision(torch, layer.precision) is torch.float32
     ):
         from deepmd.execution.kernels.device.nv.dpa4.cuda.zonal_scatter import (
+            OPERATORS,
             op_available,
             supported,
         )
 
         if op_available() and supported(layer.lmax, layer.ebed_dim - 1, layer.channels):
-            return partial(zonal_product, target=target)
+            return ZonalProduct(target, OPERATORS)
     return None
 
 
-def zonal_product(
-    layer: GeometricInitialEmbedding,
-    n_nodes: int | torch.SymInt,
-    edge_cache: Any,
-    radial_feat: torch.Tensor,
-    zonal_coupling: torch.Tensor | None,
-    *,
-    target: KernelTarget,
-) -> torch.Tensor | None:
-    """Fuse the unmasked zonal product and destination reduction when supported."""
-    if (
-        layer.training
-        or layer.lmax == 0
-        or edge_cache.edge_mask is not None
-        or edge_cache.csr_cache is None
-        or not is_nvidia(target.device(radial_feat))
-        or not supports_block_kernels(layer.training)
-    ):
-        return None
+@dataclass(frozen=True)
+class ZonalProduct:
+    """CUDA zonal embedding and its pullback."""
 
-    from deepmd.execution.kernels.device.nv.dpa4.cuda.zonal_scatter import (
-        zonal_scatter,
-    )
+    target: KernelTarget
+    operators: tuple[str, ...]
 
-    if zonal_coupling is None:
-        zonal_coupling = layer.zonal_rows(edge_cache.Dt_full, layer.ebed_dim - 1)
+    def __call__(
+        self,
+        layer: GeometricInitialEmbedding,
+        n_nodes: int | torch.SymInt,
+        edge_cache: Any,
+        radial_feat: torch.Tensor,
+        zonal_coupling: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Fuse the unmasked zonal product and destination reduction when supported."""
+        if (
+            layer.training
+            or layer.lmax == 0
+            or edge_cache.edge_mask is not None
+            or edge_cache.csr_cache is None
+            or not is_nvidia(self.target.device(radial_feat))
+            or not supports_block_kernels(layer.training)
+        ):
+            return None
 
-    # === Step 1. Destination CSR, shared with every other edge consumer ===
-    order, row_ptr = cached_edge_csr(edge_cache, "dst", n_nodes)
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.zonal_scatter import (
+            zonal_scatter,
+        )
 
-    # === Step 2. Fused message build, reduction, padding and normalization ===
-    # The operator emits the packed node layout already normalized, so the
-    # scalar row and the degree scaling cost no extra pass. The scaling is
-    # differentiated: the smooth degree is a sum over the cutoff envelope
-    # and carries a gradient back to the geometry.
-    return zonal_scatter(
-        zonal_coupling,
-        radial_feat,
-        edge_cache.dst,
-        order,
-        row_ptr,
-        edge_cache.inv_sqrt_deg.reshape(-1),
-        n_nodes,
-    )  # (N, D, C)
+        if zonal_coupling is None:
+            zonal_coupling = layer.zonal_rows(edge_cache.Dt_full, layer.ebed_dim - 1)
+
+        # === Step 1. Destination CSR, shared with every other edge consumer ===
+        order, row_ptr = cached_edge_csr(edge_cache, "dst", n_nodes)
+
+        # === Step 2. Fused message build, reduction, padding and normalization ===
+        # The operator emits the packed node layout already normalized, so the
+        # scalar row and the degree scaling cost no extra pass. The scaling is
+        # differentiated: the smooth degree is a sum over the cutoff envelope
+        # and carries a gradient back to the geometry.
+        return zonal_scatter(
+            zonal_coupling,
+            radial_feat,
+            edge_cache.dst,
+            order,
+            row_ptr,
+            edge_cache.inv_sqrt_deg.reshape(-1),
+            n_nodes,
+        )  # (N, D, C)
 
 
 def _accelerated_monomials(
@@ -422,6 +435,7 @@ class GridProduct:
     training: Callable | None
     analysis: torch.Tensor
     full_readout: bool
+    operators: tuple[str, ...]
 
     def product(
         self,
@@ -466,9 +480,9 @@ def bind_grid(layer: BaseGridNet, target: KernelTarget) -> GridProduct | None:
     if layer.projector.to_grid_mat.dtype != torch.float32:
         return None
     slots = layer.projector.coeff_dim
-    inference, full = None, False
+    inference, full, operators = None, False, ()
     if target.cuda_infer >= 1:
-        inference, full = _cuda_product(layer, slots, target)
+        inference, full, operators = _cuda_product(layer, slots, target)
     training = None
     # Inversion uses disjoint parity tiles at every width. Ordinary
     # training grids cross the measured fusion threshold at 75 slots.
@@ -486,16 +500,22 @@ def bind_grid(layer: BaseGridNet, target: KernelTarget) -> GridProduct | None:
     if inference is None and training is None:
         return None
     return GridProduct(
-        layer, inference, training, layer._from_grid_mat.mT.contiguous(), full
+        layer,
+        inference,
+        training,
+        layer._from_grid_mat.mT.contiguous(),
+        full,
+        operators,
     )
 
 
 def _cuda_product(
     layer: BaseGridNet, slots: int, target: KernelTarget
-) -> tuple[Callable | None, bool]:
+) -> tuple[Callable | None, bool, tuple[str, ...]]:
     """Choose the CUDA product and its scalar quadrature convention."""
     from deepmd.execution.kernels.device.nv.dpa4.cuda.grid_pair import (
         FULL_READOUT_SLOTS,
+        OPERATORS,
         SUPPORTED_PARITY_SLOTS,
         SUPPORTED_SLOTS,
         coefficient_grid_pair,
@@ -503,14 +523,14 @@ def _cuda_product(
     )
 
     if not op_available():
-        return None, False
+        return None, False, ()
     even = layer._grid_even_count
     if even:
         supported = (slots, even) in SUPPORTED_PARITY_SLOTS
     else:
         supported = slots in SUPPORTED_SLOTS
     if not supported:
-        return None, False
+        return None, False, ()
     product = coefficient_grid_pair
     if target.export_device is not None:
         product = partial(coefficient_grid_pair, target_device=target.export_device)
@@ -524,7 +544,7 @@ def _cuda_product(
         full_readout = slots in FULL_READOUT_SLOTS
     else:
         full_readout = full and layer.n_frames != 1
-    return product, full_readout
+    return product, full_readout, OPERATORS
 
 
 @dataclass(frozen=True)
@@ -532,11 +552,21 @@ class Geometry:
     """Edge operators and packed rotation providers shared across blocks."""
 
     target: KernelTarget
-    radial: Callable | None
-    wigner: Callable | None
+    radial: EdgeRadialCuda | None
+    wigner: WignerDenseCuda | None
     inference_runs: Any
     training_runs: Any
     csr: Callable | None
+
+    def operators(self, descriptor: DescrptDPA4) -> tuple[str, ...]:
+        """Identify the radial and dense rotation calls used by the edge cache."""
+        names = () if self.radial is None else self.radial.operators
+        if self.wigner is not None and self.uses_dense_wigner(descriptor):
+            return (*names, *self.wigner.operators)
+        return names
+
+    def uses_dense_wigner(self, descriptor: DescrptDPA4) -> bool:
+        return descriptor._need_full_wigner and self.provider(descriptor) is None
 
     def provider(self, descriptor: DescrptDPA4) -> Any:
         if not supports_block_kernels(descriptor.training):
@@ -560,7 +590,7 @@ class Geometry:
         )
         fused = inference and is_nvidia(self.target.device(edge_vec))
         wigner = None
-        if descriptor._need_full_wigner and self.provider(descriptor) is None:
+        if self.uses_dense_wigner(descriptor):
             wigner = (
                 self.wigner
                 if fused and self.wigner is not None
@@ -692,6 +722,7 @@ def select_functions(
     device: torch.device,
     deployment: bool = False,
     canonical: bool = False,
+    operators: set[str] | None = None,
 ) -> DPA4Functions:
     """Select operations by exact equation type, keeping the parameter owners live."""
     # Live modules may alternate between training and validation. A frozen
@@ -724,12 +755,15 @@ def select_functions(
     if type(module) is DescrptDPA4:
         geometry = _geometry(module, layers, target, device, canonical)
     if deployment:
+        if operators is not None and geometry is not None:
+            operators.update(geometry.operators(module))
         for layer, operation in layers.items():
             if type(layer) is SO2Convolution:
-                if operation.uses_cuda_convolution(layer):
-                    operation.cuda_conv_fn.prepare_inference_weights()
-                else:
-                    operation.prepare_triton_weights(layer)
+                dependencies = operation.prepare_deployment(layer)
+            else:
+                dependencies = getattr(operation, "operators", ())
+            if operators is not None:
+                operators.update(dependencies)
     return DPA4Functions(
         layers=MappingProxyType(layers),
         geometry=None if geometry is None else geometry.build,
@@ -783,11 +817,3 @@ def _geometry(
         training_runs,
         _canonical_csr(descriptor, device, layers) if canonical else None,
     )
-
-
-def bind_descriptor(
-    descriptor: DescrptDPA4, *, device: torch.device, deployment: bool
-) -> Callable:
-    """Return the graph equation with fixed operations and live model inputs."""
-    functions = select_functions(descriptor, device=device, deployment=deployment)
-    return partial(DescrptDPA4.call_graph, functions=functions)

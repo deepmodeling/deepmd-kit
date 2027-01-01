@@ -122,7 +122,7 @@ def reference_rows(
     reference table has no rows.
     """
     xp = array_api_compat.array_namespace(atype)
-    device = array_api_compat.device(atype)
+    device = atype.device
     table = xp_asarray_nodetach(xp, table, device=device)
     if reference_index is None:
         valid = (atype >= 0) & (atype < table.shape[0])
@@ -152,7 +152,7 @@ def frame_reference_indices(
         xp.zeros(
             (nframes * ntypes,),
             dtype=xp.int64,
-            device=array_api_compat.device(atype),
+            device=atype.device,
         ),
         node_key,
         xp.astype(counted, xp.int64),

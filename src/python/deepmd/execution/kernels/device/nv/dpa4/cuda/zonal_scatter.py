@@ -24,10 +24,8 @@ from typing import (
 import torch
 
 from deepmd.execution.kernels.device.nv.dpa4.cuda.availability import (
+    bind_inference,
     supports_inference,
-)
-from deepmd.execution.kernels.matching.registration import (
-    bind_operator,
 )
 
 __all__ = [
@@ -41,7 +39,7 @@ _MAX_LMAX = 6
 
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_zonal_scatter")
+    return supports_inference(OPERATORS)
 
 
 def _forward_fake(
@@ -88,13 +86,13 @@ def _backward(ctx: Any, grad_out: torch.Tensor) -> tuple:
     return g_zonal, g_radial, None, None, None, g_scale, None
 
 
-bind_operator(
+OPERATORS = bind_inference(
     "dpa4_zonal_scatter",
     _forward_fake,
+    _backward_fake,
     backward=_backward,
     setup_context=_setup_context,
 )
-bind_operator("dpa4_zonal_scatter_backward", _backward_fake)
 
 
 def zonal_scatter(

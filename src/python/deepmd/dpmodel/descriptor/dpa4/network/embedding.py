@@ -146,7 +146,7 @@ class GeometricInitialEmbedding(Module):
             return xp.zeros(
                 (n_nodes, self.ebed_dim, self.channels),
                 dtype=edge_cache.edge_vec.dtype,
-                device=array_api_compat.device(edge_cache.edge_vec),
+                device=edge_cache.edge_vec.device,
             )
         if zonal_coupling is None:
             zonal_coupling = self.zonal_rows(edge_cache.Dt_full, self.ebed_dim - 1)
@@ -160,7 +160,7 @@ class GeometricInitialEmbedding(Module):
             xp,
             self.non_scalar_row_index[:count] * size
             + self.zonal_m0_col_index_for_row[:count],
-            device=array_api_compat.device(matrix),
+            device=matrix.device,
         )
         return xp.take(
             xp.reshape(matrix, (matrix.shape[0], size * size)), index, axis=1
@@ -175,7 +175,7 @@ class GeometricInitialEmbedding(Module):
     ) -> Array:
         """Reduce the rotated radial messages into normalized node features."""
         xp = array_api_compat.array_namespace(edge_cache.edge_vec)
-        device = array_api_compat.device(edge_cache.edge_vec)
+        device = edge_cache.edge_vec.device
         dtype = edge_cache.edge_vec.dtype
         n_edge = edge_cache.dst.shape[0]
         # Each non-scalar packed row reuses the radial feature of its degree.
@@ -342,9 +342,7 @@ class _MagneticEmbedding(Module):
     def conditioned_spin(self, spin: Array, atype: Array) -> Array:
         """Mask inactive and padded types before forming moment contractions."""
         xp = array_api_compat.array_namespace(spin)
-        mask = xp_asarray_nodetach(
-            xp, self.spin_mask, device=array_api_compat.device(spin)
-        )
+        mask = xp_asarray_nodetach(xp, self.spin_mask, device=spin.device)
         index = xp.astype(atype, xp.int64, copy=False)
         rows = xp.where((index >= 0) & (index < self.ntypes), index, self.ntypes)
         return (
@@ -599,7 +597,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # moment. The common C3 envelope multiplies each family once, retaining
         # smooth coordinate and spin derivatives at zero and at the cutoff.
         if self.spin_flags is not None:
-            device = array_api_compat.device(edge_vec)
+            device = edge_vec.device
             if spin is not None:
                 # Mask the source moment so a nonmagnetic atom has zero magnetic force.
                 spin_src = xp.take(self.conditioned_spin(spin, atype_flat), src, axis=0)
@@ -639,7 +637,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
             xp.zeros(
                 (n_nodes, self.coord_dim * self.embed_dim),
                 dtype=outer_flat.dtype,
-                device=array_api_compat.device(outer_flat),
+                device=outer_flat.device,
             ),
             dst,
             outer_flat,
@@ -996,7 +994,7 @@ class SpinEmbedding(_MagneticEmbedding):
         magnitude = xp.sum(moment * moment, axis=-1, keepdims=True)
         # Subtract the activation at zero, including for sigmoid-like choices.
         hidden = self.mag_layer1(magnitude) - self.mag_layer1(
-            xp.zeros((1, 1), dtype=moment.dtype, device=array_api_compat.device(moment))
+            xp.zeros((1, 1), dtype=moment.dtype, device=moment.device)
         )
         return self.mag_layer2(hidden)
 

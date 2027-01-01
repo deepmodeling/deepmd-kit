@@ -86,7 +86,7 @@ def test_geometry_keeps_the_clamp_derivatives_near_the_data_edge() -> None:
 def test_initial_edges_are_the_covalent_bond_lengths() -> None:
     clamp = ContactClamp(TYPE_MAP)
     radius = covalent_radii_from_type_map(TYPE_MAP)
-    edges = np.asarray(clamp.edges)
+    edges = clamp.edges.cpu().numpy()
     assert edges.shape == (4, 4)
     np.testing.assert_allclose(edges[:3, :3], radius[:, None] + radius[None, :])
     np.testing.assert_array_equal(edges[3, :], PADDING_EDGE)
@@ -165,7 +165,7 @@ def test_the_clamp_is_the_identity_at_and_above_every_edge() -> None:
         neighbor = rng.integers(0, 3, 64)
         _observe(clamp, distance, center, neighbor, np.arange(64))
         read = np.asarray(clamp.call(distance, center, neighbor))
-        edge = np.asarray(clamp.edges)[center, neighbor]
+        edge = clamp.edges.cpu().numpy()[center, neighbor]
         above = distance >= edge
         np.testing.assert_array_equal(read[above], distance[above])
         if support == 1:

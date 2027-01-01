@@ -108,7 +108,7 @@ def site_indices(n_node: Array, n_local: Array | None, count: int) -> SiteIndex:
     A padding suffix beyond the per-frame counts forms a separate block.
     """
     xp = array_api_compat.array_namespace(n_node)
-    device = array_api_compat.device(n_node)
+    device = n_node.device
     sizes = n_node
     if n_local is not None:
         sizes = xp.reshape(xp.stack((n_local, n_node - n_local), axis=1), (-1,))
@@ -183,7 +183,7 @@ def _periodic_images(
 ) -> tuple[Array, Array]:
     """Wrap the owners and enumerate lattice translations in shell order."""
     xp = array_api_compat.array_namespace(coord)
-    device = array_api_compat.device(coord)
+    device = coord.device
     cells = xp.astype(xp.reshape(box, (-1, 3, 3)), coord.dtype, copy=False)
     inverse = inverse_cell(cells)
     coord = normalize_coord(coord, cells, inverse=inverse)
@@ -218,7 +218,7 @@ def _site_neighbors(
     # Search in (image, owner, real or virtual) order. The model stores
     # all real sites before the virtual ones, so keep a map from search
     # indices to the corresponding rows of each frame.
-    rows = xp.arange(nf * width, dtype=xp.int64, device=array_api_compat.device(coord))
+    rows = xp.arange(nf * width, dtype=xp.int64, device=coord.device)
     rows = xp.reshape(xp.matrix_transpose(xp.reshape(rows, (nf, 2, nloc))), (-1,))
     types = xp.reshape(xp_take_rows(xp.reshape(types, (-1,)), rows), (nf, width))
     if translations is None:
@@ -331,7 +331,7 @@ def _candidate_neighbors(
         local = xp.zeros(
             (center.shape[0], 3),
             dtype=shifts.dtype,
-            device=array_api_compat.device(center),
+            device=center.device,
         )
         shifts = xp.tile(xp.concat((shifts, shifts, local)), (2, 1))[inside]
     if candidates.stable_ids is not None:
@@ -398,9 +398,7 @@ def build_site_graph(
     xp = array_api_compat.array_namespace(coord)
     if n_node is None:
         nf, nloc = atype.shape
-        n_node = xp.full(
-            (nf,), nloc, dtype=xp.int64, device=array_api_compat.device(atype)
-        )
+        n_node = xp.full((nf,), nloc, dtype=xp.int64, device=atype.device)
         # Precomputed batches must wrap owners in the same precision as a
         # direct call, even when the scale table promotes the input spins.
         coord = xp.astype(coord, xp.result_type(coord, offset), copy=False)

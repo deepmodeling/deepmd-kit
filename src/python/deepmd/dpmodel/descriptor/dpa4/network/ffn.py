@@ -500,7 +500,7 @@ class EquivariantFFN(ExpertContainer, Module):
             ``(N, 1, 1, n_frames * H)`` when ``scalar_only``.
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         # === Step 1. Projected operands from the composed degree-wise map ===
         # (L+1, C, 1, 2*K*B*H) -> (D, C, 1, 2*K*B*H), as in ``SO3Linear``.
         weight = xp_asarray_nodetach(xp, self._folded_weight[...], device=device)

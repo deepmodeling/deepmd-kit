@@ -215,6 +215,15 @@ class Convolution:
             )
         return self.inference_runs is not None
 
+    def prepare_deployment(self, layer: SO2Convolution) -> tuple[str, ...]:
+        """Prepare the frozen value path and report its installed dependencies."""
+        if self.uses_cuda_convolution(layer):
+            self.cuda_conv_fn.prepare_inference_weights()
+            return self.cuda_conv_fn.operators
+        self.prepare_triton_weights(layer)
+        runs = self.wigner_provider(layer)
+        return () if runs is None else runs.operators
+
     def prepare_triton_weights(self, layer: SO2Convolution) -> None:
         """Pack the active Triton value path after launch tuning."""
         if self.triton_value_path is not None and not self.uses_cuda_convolution(layer):

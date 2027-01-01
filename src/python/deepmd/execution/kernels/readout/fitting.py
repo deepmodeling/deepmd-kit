@@ -56,7 +56,6 @@ __all__ = [
     "hidden_width",
     "node_tile",
     "op_available",
-    "prepare_fitting_weights",
 ]
 
 #: Bound the node-scale allocations of tiled inference. Setting
@@ -104,13 +103,14 @@ class FittingLayout(NamedTuple):
     head: Any
     activation: int
 
-    def pack(self, transposed: torch.Tensor | None = None) -> "FittingArguments":
+    def pack(self, *, prepack: bool = False) -> "FittingArguments":
         """Pack the validated layers with optional immutable transpose planes."""
         hidden, head, activation = self
         empty = hidden[0].w.new_empty(0)
+        weights = [layer.w.contiguous() for layer in hidden]
         return FittingArguments(
-            weights=[layer.w.contiguous() for layer in hidden],
-            transposed=transposed,
+            weights=weights,
+            transposed=_pack_transposes(weights, activation) if prepack else None,
             biases=[
                 layer.b.contiguous() if layer.b is not None else empty
                 for layer in hidden
@@ -275,7 +275,7 @@ class FittingArguments:
 
 
 def fitting_operator_arguments(
-    fit: Any, *, gated: bool | None = None
+    fit: Any, *, gated: bool | None = None, prepack: bool = False
 ) -> FittingArguments:
     """Convert a fitting network into fused operator arguments.
 
@@ -285,6 +285,8 @@ def fitting_operator_arguments(
         The fitting module.
     gated : bool, optional
         Activation layout required by the consumer, as in :func:`fitting_layout`.
+    prepack : bool
+        Include backward weights for immutable CUDA projections.
 
     Returns
     -------
@@ -301,25 +303,31 @@ def fitting_operator_arguments(
         raise ValueError(
             f"The fused fitting operator cannot reproduce this network because {layout}."
         )
-    return layout.pack(getattr(fit, "_fitting_transposed", None))
+    return layout.pack(prepack=prepack)
 
 
 @torch.no_grad()
-def prepare_fitting_weights(networks: tuple[torch.nn.Module, ...]) -> None:
-    """Pack immutable transposes for the backward pass of compact inference.
+def _pack_transposes(
+    weights: list[torch.Tensor], activation: int
+) -> torch.Tensor | None:
+    """Pack immutable float4-aligned rows for a fused backward pass."""
+    from deepmd.execution.kernels.device.nv.readout.routes import (
+        MAX_RUN_NODES,
+    )
 
-    Each sheet has shape (dout, pitch). Rows of four-float vectors require
-    rounding the input width up to the next multiple of four.
-    """
-    for fitting in networks:
-        weights = fitting_operator_arguments(fitting).weights
-        planes = [
-            torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten()
-            for w in weights
-        ]
-        fitting.register_buffer(
-            "_fitting_transposed", torch.cat(planes), persistent=False
+    # Full runs and tails select kernels independently. A per-layer full
+    # run can still have a fused tail requiring all backward sheets.
+    device = weights[0].device
+    if device.type != "cuda" or not any(
+        torch.ops.deepmd.graph_fitting_route_choices(
+            device.index, weights, nodes, activation
         )
+        for nodes in (1, node_tile() or MAX_RUN_NODES)
+    ):
+        return None
+    return torch.cat(
+        [torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten() for w in weights]
+    )
 
 
 def _forward_fake(

@@ -103,7 +103,7 @@ def center_edge_pairs(
     """
     xp = array_api_compat.array_namespace(dst)
     if static_nnei is not None:
-        dev = array_api_compat.device(dst)
+        dev = dst.device
         return _pairs_shape_static(
             xp, dev, dst, edge_mask, static_nnei, include_self, ordered
         )

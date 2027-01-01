@@ -579,17 +579,14 @@ def _check_precision(model: Model, selected: Computation, target: Target) -> Non
         require_state_dtypes(model, target.device)
 
 
-def _resolve(
+def resolve_equations(
     model: Model,
     request: Request,
     target: Target,
     *,
-    deployment: bool = False,
     frame_layout: Literal["padded", "packed"] | None = None,
 ) -> Evaluator:
-    from deepmd.execution.kernels.matching.composition import (
-        match,
-    )
+    """Select the equations and input contract before matching kernel implementations."""
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
         evaluation_amp_enabled,
@@ -669,7 +666,17 @@ def _resolve(
         result = replace(
             result, computation=replace(selected, frame_requirements=frames)
         )
-    result = match(model, result)
+    return result
+
+
+def _bind_kernels(source: Evaluator, *, deployment: bool) -> Evaluator:
+    """Specialize the selected equations without changing the reference calculation."""
+    from deepmd.execution.kernels.matching.composition import (
+        match,
+    )
+
+    model = source.model
+    result = match(model, source)
     compute = result.computation.compute
     if result.kernel is not None or not hasattr(compute, "bind_functions"):
         return result
@@ -686,15 +693,20 @@ def _resolve(
         )
 
         observe = partial(observe, record=record_edges)
+    operators = set(result.operators) if deployment else None
+    bound = compute.bind_functions(
+        partial(
+            choose,
+            device=result.target.device,
+            deployment_operators=operators,
+        )
+    )
     return replace(
         result,
         computation=replace(
-            result.computation,
-            observe_contacts=observe,
-            compute=compute.bind_functions(
-                partial(choose, device=target.device, deployment=deployment)
-            ),
+            result.computation, observe_contacts=observe, compute=bound
         ),
+        operators=result.operators if operators is None else tuple(sorted(operators)),
     )
 
 
@@ -713,7 +725,8 @@ def bind(
     A compiled call traces the tensor operations after discrete selection.
     A packed reader requires a program that also accepts concatenated rows.
     """
-    evaluator = _resolve(model, request, target, frame_layout=frame_layout)
+    source = resolve_equations(model, request, target, frame_layout=frame_layout)
+    evaluator = _bind_kernels(source, deployment=False)
     if evaluator.kernel is not None:
         return evaluator
     if target.layout != "padded":
@@ -777,7 +790,8 @@ def build_entry(
     if request.parameter_gradients or request.feature_gradients:
         raise ValueError("Deployment cannot retain training gradients")
     target.require_deployment()
-    evaluate = _resolve(model, request, target, deployment=True)
+    source = resolve_equations(model, request, target)
+    evaluate = _bind_kernels(source, deployment=True)
 
     with evaluation_amp(evaluate.amp):
-        return deployment_programs(evaluate)
+        return deployment_programs(evaluate, source)

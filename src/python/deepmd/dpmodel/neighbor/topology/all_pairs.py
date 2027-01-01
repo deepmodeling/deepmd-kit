@@ -193,7 +193,7 @@ def empty_pair_graph(like: Array) -> PairGraph:
     it, and split at the reductions over the pairs.
     """
     xp = array_api_compat.array_namespace(like)
-    device = array_api_compat.device(like)
+    device = like.device
     index = xp.zeros((2, 0), dtype=xp.int64, device=device)
     vec = xp.zeros((0, 3), dtype=like.dtype, device=device)
     return _guarded_pairs(index, vec, like.shape[0], _GUARD_PAIRS)

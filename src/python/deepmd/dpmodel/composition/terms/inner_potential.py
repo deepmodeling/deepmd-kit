@@ -162,9 +162,7 @@ def atomic_pair_energies(
     the pair regularizer in Å, independent of descriptor geometry.
     """
     xp = array_api_compat.array_namespace(edge_vec)
-    table = xp_asarray_nodetach(
-        xp, pair_table, device=array_api_compat.device(edge_vec)
-    )
+    table = xp_asarray_nodetach(xp, pair_table, device=edge_vec.device)
     vec = xp.astype(edge_vec, table.dtype, copy=False)
     radius = xp.linalg.vector_norm(
         xp.concat((vec, xp.full_like(vec[:, :1], _PAIR_EPS)), axis=-1), axis=-1

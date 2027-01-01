@@ -9,6 +9,9 @@ from dataclasses import (
     dataclass,
     replace,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -233,23 +236,47 @@ def _candidate_args(
     return (*args, ids.repeat(frames.nframes, 1))
 
 
+def reference_outputs(
+    evaluate: Evaluator, frames: AtomicFrames, rows: dict[str, torch.Tensor]
+) -> ModelOutputs:
+    """Evaluate the selected equations with their precision and no kernel substitutions."""
+    from deepmd.execution.runtime.precision import (
+        evaluation_amp,
+    )
+
+    calculation = evaluate.computation
+    with torch_operators_only(), evaluation_amp(evaluate.amp):
+        if evaluate.amp and hasattr(calculation.compute, "bind_functions"):
+            from deepmd.execution.kernels.matching.operations import (
+                choose,
+            )
+
+            compute = calculation.compute.bind_functions(
+                partial(choose, reference=True)
+            )
+            evaluate = replace(
+                evaluate, computation=replace(calculation, compute=compute)
+            )
+        return evaluate(frames, **rows)
+
+
 def _verification(
     evaluate: Evaluator, periodic: bool
 ) -> tuple[AtomicFrames, ModelOutputs, tuple[torch.Tensor, ...]]:
     """Check complete coverage by search and physical slots by direct replay."""
     check = verification_frames(evaluate, periodic=periodic)
     neighbors = verification_neighbors(evaluate, check)
-    with torch_operators_only():
-        if evaluate.target.layout == "selected":
-            reference = evaluate(check, **neighbors)
-        else:
-            whole_frame = replace(evaluate.target, layout="padded")
-            reference = replace(evaluate, target=whole_frame)(check)
+    if evaluate.target.layout == "selected":
+        reference = reference_outputs(evaluate, check, neighbors)
+    else:
+        whole_frame = replace(evaluate.target, layout="padded")
+        reference = reference_outputs(replace(evaluate, target=whole_frame), check, {})
     return check, reference, tuple(neighbors.values())
 
 
 def _compile(
     evaluate: Evaluator,
+    equations: Evaluator,
     frames: AtomicFrames,
     fixed: tuple[int, int] | None,
 ) -> Program:
@@ -313,7 +340,7 @@ def _compile(
         }
         return {**outputs, **masks, **contributors}
 
-    check, reference, check_neighbors = _verification(evaluate, frames.pbc)
+    check, reference, check_neighbors = _verification(equations, frames.pbc)
     # Bound the frame axis of complete batches or the row axis of a domain.
     # Independent finite maxima on both axes overflow in the product for
     # the packed node count used by data-dependent selections.
@@ -373,7 +400,7 @@ def _compile(
         )
 
 
-def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:
+def deployment_programs(evaluate: Evaluator, source: Evaluator) -> tuple[Program, ...]:
     """Compile the supported boundaries of one selected layout."""
     request = evaluate.request
     if request.features or request.parameter_gradients or request.feature_gradients:
@@ -394,7 +421,6 @@ def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:
         fixed = tuple(int(x) for x in validate_charge_state(fixed))
     programs = []
     kernel = evaluate.kernel
-    evaluate = replace(evaluate, kernel=None)
     boundaries = evaluate.computation.boundaries
     if isinstance(kernel, Installed):
         constants = kernel.constants()
@@ -405,7 +431,7 @@ def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:
             if isinstance(value, torch.Tensor) and value.data_ptr() in storage
         )
         for periodic in boundaries:
-            check, reference, neighbors = _verification(evaluate, periodic)
+            check, reference, neighbors = _verification(source, periodic)
             programs.append(
                 Program(
                     None,
@@ -432,6 +458,7 @@ def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:
     return tuple(
         _compile(
             evaluate,
+            source,
             _conditioned_frames(
                 sample_frames(evaluate, periodic=periodic),
                 evaluate,

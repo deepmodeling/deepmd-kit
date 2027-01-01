@@ -884,7 +884,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             return None
         xp = array_api_compat.array_namespace(descriptor)
         nf, nloc, _ = descriptor.shape
-        device = array_api_compat.device(descriptor)
+        device = descriptor.device
         dtype = get_xp_precision(xp, self.precision)
 
         columns = []
@@ -990,7 +990,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 xp,
                 self.vacuum_table,
                 dtype=get_xp_precision(xp, self.precision),
-                device=array_api_compat.device(atype),
+                device=atype.device,
             )
         if vacuum_descriptor.ndim == 3:
             # One reference row per atom, which carries no case embedding.
@@ -1023,7 +1023,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             xp,
             self.case_embd,
             dtype=vacuum_descriptor.dtype,
-            device=array_api_compat.device(vacuum_descriptor),
+            device=vacuum_descriptor.device,
         )
         return xp.concat(
             [
@@ -1091,7 +1091,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         atype = xp.arange(
             self.ntypes,
             dtype=xp.int64,
-            device=array_api_compat.device(vacuum_descriptor),
+            device=vacuum_descriptor.device,
         )
         case_args = self._case_args()
         xx_vac = self.vacuum_input(
@@ -1385,7 +1385,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             xp,
             self.bias_atom_e,
             dtype=outs.dtype,
-            device=array_api_compat.device(outs),
+            device=outs.device,
         )
         outs += xp.reshape(
             xp.take(bias_atom_e, xp.reshape(atype, (-1,)), axis=0),
@@ -1469,7 +1469,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         if aparam is not None and node_mask is not None and self.aparam_avg is not None:
             # Mask before normalization. A zero placeholder can overflow
             # in FP16 and contaminate weight gradients even at zero loss.
-            device = array_api_compat.device(descriptor)
+            device = descriptor.device
             mean = xp_asarray_nodetach(xp, self.aparam_avg, dtype=dtype, device=device)
             aparam = xp.where(
                 node_mask[:, None],

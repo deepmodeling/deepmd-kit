@@ -27,6 +27,7 @@ from deepmd.dpmodel.definition.precision import (
 )
 from deepmd.tensors.array_api import (
     xp_nonempty_count,
+    xp_prefix_sum,
 )
 
 if TYPE_CHECKING:
@@ -212,7 +213,7 @@ def isolated_graph(
     neighborhood uses masked guards for the dynamic edge axis.
     """
     xp = array_api_compat.array_namespace(reference)
-    device = array_api_compat.device(reference)
+    device = reference.device
     dtype = reference.dtype
     selection = None
     if limit is not None:
@@ -274,7 +275,7 @@ def pad_and_guard_edges(
         (target,) boolean mask, ``True`` for the real-edge prefix.
     """
     xp = array_api_compat.array_namespace(edge_index)
-    dev = array_api_compat.device(edge_index)
+    dev = edge_index.device
     e_real = edge_index.shape[1]
     if capacity is None and isinstance(min_edges, int) and min_edges == 0:
         return edge_index, edge_vec, xp.ones((e_real,), dtype=xp.bool, device=dev)
@@ -329,7 +330,7 @@ def frame_id_from_n_node(n_node: Array, n_total: int | None = None) -> Array:
         Shape ``(n_total,)`` int64 (``n_total = sum(n_node)`` when not padded).
     """
     xp = array_api_compat.array_namespace(n_node)
-    dev = array_api_compat.device(n_node)
+    dev = n_node.device
     n_node = xp.astype(n_node, xp.int64, copy=False)
     if n_total is None:
         n_total = int(xp.sum(n_node))
@@ -371,7 +372,7 @@ def append_isolated_frames(
         A ``dataclasses.replace`` copy with the extended frame bookkeeping.
     """
     xp = array_api_compat.array_namespace(graph.n_node)
-    device = array_api_compat.device(graph.n_node)
+    device = graph.n_node.device
     n_node = xp.astype(graph.n_node, xp.int64, copy=False)
     padding = xp.reshape(n_total - xp.sum(n_node), (1,))
     ones = xp.ones((count,), dtype=n_node.dtype, device=device)
@@ -418,7 +419,7 @@ def count_frame_nodes(
     start = end - n_node
     if n_local is not None:
         end = start + xp.astype(n_local, xp.int64, copy=False)
-    prefix = xp.cumulative_sum(xp.astype(mask, xp.int64), include_initial=True)
+    prefix = xp_prefix_sum(xp.astype(mask, xp.int64))
     return xp.take(prefix, end, axis=0) - xp.take(prefix, start, axis=0)
 
 
@@ -456,7 +457,7 @@ def owned_node_indices(
         Boolean ownership mask with shape ``(n_total,)``.
     """
     xp = array_api_compat.array_namespace(n_node, n_local)
-    device = array_api_compat.device(n_node)
+    device = n_node.device
     n_node = xp.astype(n_node, xp.int64, copy=False)
     n_local = xp.astype(n_local, xp.int64, copy=False)
     node_index = xp.arange(n_total, dtype=xp.int64, device=device)
@@ -690,5 +691,5 @@ def node_validity_mask(n_node: Array, n_total: int) -> Array:
         Boolean mask with shape (n_total,), false beyond the frame blocks.
     """
     xp = array_api_compat.array_namespace(n_node)
-    idx = xp.arange(n_total, dtype=xp.int64, device=array_api_compat.device(n_node))
+    idx = xp.arange(n_total, dtype=xp.int64, device=n_node.device)
     return idx < xp.sum(n_node, dtype=xp.int64)

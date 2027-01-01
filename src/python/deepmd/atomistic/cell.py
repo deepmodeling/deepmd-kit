@@ -141,7 +141,7 @@ def inverse_cell(cell: Array) -> Array:
     """
     xp = array_api_compat.array_namespace(cell)
     normals, volume = cell_cofactors(cell)
-    if str(array_api_compat.device(cell)) == "cpu":
+    if str(cell.device) == "cpu":
         xp_check_all(volume != 0, "A periodic cell must have nonzero volume.")
     return xp.matrix_transpose(normals) / volume[..., None, None]
 

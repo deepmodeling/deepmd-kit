@@ -19,21 +19,65 @@ using Tensors = std::vector<at::Tensor>;
 using deepmd::Tally;
 namespace lr = deepmd::long_range;
 
-Tensors::const_iterator charge_field(const Tensors& state) {
-  const auto depth = fitting_depth(state);
-  TORCH_CHECK(state.size() >= 23 + 2 * depth, "Invalid CUDA DPA4C constants");
-  const auto field = state.begin() + 23 + 2 * depth;
-  if (field == state.end()) {
-    return field;
+// Both projections carry one matrix and bias per hidden layer. The optional
+// last weight is a flat buffer of all padded backward sheets.
+struct Projection {
+  Tensors::const_iterator weights, biases, head;
+  const int64_t* layout;
+
+  lr::ChargeHead parameters() const {
+    const auto* residuals = layout + 2;
+    return {{weights, biases},
+            {biases, head},
+            {residuals, residuals + (head - biases)},
+            head[0],
+            head[1],
+            head[2],
+            layout[0]};
   }
-  TORCH_CHECK(state.end() - field >= 9 && field[0].device().is_cpu() &&
-                  field[0].dim() == 1 && field[0].numel() >= 6 &&
+};
+
+Projection projection(Tensors::const_iterator first,
+                      Tensors::const_iterator end) {
+  TORCH_CHECK(first != end && first->device().is_cpu() && first->dim() == 1 &&
+                  first->numel() >= 3 && first->is_contiguous(),
+              "Invalid CUDA DPA4C projection layout");
+  const auto* layout = first->const_data_ptr<int64_t>();
+  const auto depth = first->numel() - 2;
+  const auto matrices = layout[1];
+  TORCH_CHECK((matrices == depth || matrices == depth + 1) &&
+                  end - first >= 4 + matrices + depth,
+              "Invalid CUDA DPA4C projection dimensions");
+  const auto weights = first + 1;
+  const auto biases = weights + matrices;
+  return {weights, biases, biases + depth, layout};
+}
+
+struct Readout {
+  Projection energy;
+  Tensors::const_iterator field;
+  std::optional<Projection> charge;
+};
+
+Readout readout(const Tensors& state) {
+  check_frame_constants(state);
+  TORCH_CHECK(state[17].numel() == 2, "Invalid CUDA DPA4C frame layout");
+  const auto energy = projection(state.begin() + 18, state.end());
+  TORCH_CHECK(state.end() - energy.head >= 5, "Invalid CUDA DPA4C constants");
+  const auto field = energy.head + 5;
+  if (field == state.end()) {
+    return {energy, field, {}};
+  }
+  TORCH_CHECK(state.end() - field >= 5 && field[0].device().is_cpu() &&
+                  field[0].dim() == 1 && field[0].numel() == 4 &&
                   field[0].is_contiguous() && field[1].device().is_cpu() &&
                   field[1].numel() == 2 && field[1].is_contiguous() &&
-                  field[2].sizes() == at::IntArrayRef({1}) &&
-                  state.end() - field == 7 + 2 * (field[0].numel() - 5),
+                  field[2].sizes() == at::IntArrayRef({1}),
+              "Invalid CUDA DPA4C charge field");
+  const auto charge = projection(field + 4, state.end());
+  TORCH_CHECK(state.end() - charge.head == 3,
               "Invalid CUDA DPA4C charge projection");
-  return field;
+  return {energy, field, charge};
 }
 
 // The first sixteen tensors are the frozen descriptor operands. Shape and
@@ -42,7 +86,7 @@ Tensors::const_iterator charge_field(const Tensors& state) {
 Tensors evaluate(const FrameGraph& graph,
                  const Tensors& inputs,
                  const Tensors& state,
-                 Tensors::const_iterator field,
+                 const Readout& readout,
                  const at::Tensor& cell,
                  Tally tally,
                  const std::vector<std::string>& names) {
@@ -50,9 +94,8 @@ Tensors evaluate(const FrameGraph& graph,
   const auto dtype = inputs[0].scalar_type();
   const auto* geometry = state[16].const_data_ptr<double>();
   const auto* layout = state[17].const_data_ptr<int64_t>();
-  const auto depth = state[17].numel() - 3;
-  const auto hidden = state.begin() + 18;
-  const auto head = hidden + 2 * depth;
+  const auto head = readout.energy.head;
+  const auto field = readout.field;
   const auto rows = types.size(0);
   const auto columns = types.size(1);
   const auto& counts = graph.n_node;
@@ -89,14 +132,13 @@ Tensors evaluate(const FrameGraph& graph,
                   geometry[3],
                   geometry[4],
                   geometry[5]};
-  Tensors weights(hidden, hidden + depth);
+  auto energy = readout.energy.parameters();
   const auto evaluate_head = [&](ChargeEvaluation* charge) {
     return evaluate_energy_force(
         "dpa4c_frames", graph.vectors, std::move(payload), graph.source_row_ptr,
-        graph.source_order, counts, counts, weights,
-        Tensors(hidden + depth, head), {layout + 3, layout + 3 + depth},
-        head[0], head[1], head[2], layout[1], layout[2], head[4], {}, head[3],
-        {}, {}, {},
+        graph.source_order, counts, counts, energy.ws, energy.bs,
+        energy.resnets, energy.w_head, energy.b_head, energy.bias, energy.act,
+        layout[1], head[4], {}, head[3], {}, {}, {},
         std::vector<double>(geometry + 6, geometry + state[16].numel()), charge,
         tally);
   };
@@ -106,16 +148,7 @@ Tensors evaluate(const FrameGraph& graph,
   } else {
     const auto* config = field[0].const_data_ptr<int64_t>();
     const auto* parameters = field[1].const_data_ptr<double>();
-    const auto layers = field[0].numel() - 5;
-    const auto first = field + 4;
-    const auto last = first + 2 * layers;
-    lr::ChargeHead projection{{first, first + layers},
-                              {first + layers, last},
-                              {config + 5, config + 5 + layers},
-                              last[0],
-                              last[1],
-                              last[2],
-                              config[4]};
+    auto projection = readout.charge->parameters();
     const auto total = field[2].expand({rows}).contiguous();
     const lr::ChargeInteraction interaction{
         total,     field[3],      config[1],    config[2],
@@ -176,7 +209,7 @@ Tensors frames(const Tensors& inputs,
                   types.scalar_type() == at::kLong &&
                   types.device() == positions.device(),
               "Invalid DPA4C frame layout");
-  const auto field = charge_field(state);
+  const auto heads = readout(state);
   const bool magnetic = state[14].numel() != 0;
   if (magnetic) {
     const auto& spin = inputs.back();
@@ -210,13 +243,13 @@ Tensors frames(const Tensors& inputs,
                          ? deepmd::graph::candidates(frames, cutoff, atomic)
                          : deepmd::graph::neighbors(
                                frames, cutoff, state[5].size(0) - 1, atomic);
-  return evaluate(graph, inputs, state, field, cell, tally, names);
+  return evaluate(graph, inputs, state, heads, cell, tally, names);
 }
 
 }  // namespace
 
 std::optional<ChargeMesh> charge_mesh(const Tensors& state) {
-  const auto field = charge_field(state);
+  const auto field = readout(state).field;
   if (field == state.end() || !field[0].const_data_ptr<int64_t>()[0]) {
     return {};
   }

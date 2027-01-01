@@ -2,6 +2,9 @@
 """Model construction from training inputs and registered components."""
 
 import copy
+import subprocess
+import sys
+import textwrap
 from unittest.mock import (
     patch,
 )
@@ -23,6 +26,20 @@ from deepmd.execution.geometry.frames import (
 from tests.cases.data.seed import (
     GLOBAL_SEED,
 )
+
+
+def test_cold_model_selection() -> None:
+    """Resolve a model before any concrete model has been imported."""
+    script = textwrap.dedent("""\
+        from deepmd.dpmodel.composition.evaluation.model import BaseModel
+        from deepmd.train.prepare.neighbors import UpdateSel
+
+        model = {"type": "SeZM", "descriptor": {"sel": "auto"}}
+        resolved = BaseModel.resolve_selection(model, UpdateSel())
+        assert resolved["descriptor"] == {"type": "dpa4", "sel": "auto"}
+        assert BaseModel.get_class_by_type("linear") is BaseModel.get_class_by_type("linear_ener")
+        """)
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_registry_fallback() -> None:

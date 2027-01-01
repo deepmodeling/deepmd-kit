@@ -66,7 +66,7 @@ def slot_occupancy(
     smaller root is (capacity - k) / (S + sqrt(S² - Q (capacity - k))).
     """
     xp = array_api_compat.array_namespace(slot_weight)
-    device = array_api_compat.device(slot_weight)
+    device = slot_weight.device
     positive = slot_weight > 0.0
     counts = segment_sum(xp.ones_like(segment_ids), segment_ids, num_segments)
     n_pos = segment_sum(xp.astype(positive, counts.dtype), segment_ids, num_segments)

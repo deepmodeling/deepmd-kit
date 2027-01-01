@@ -193,7 +193,7 @@ class DescrptSeR(RadialEmbeddingSE):
         xyz_scatter = xp.zeros(
             [nf, nloc, ng],
             dtype=xp.result_type(self.dstd.dtype, xp.float32),
-            device=array_api_compat.device(coord_ext),
+            device=coord_ext.device,
         )
         rr = xp.astype(rr, self.dstd.dtype, copy=False)
         for tt in range(self.ntypes):

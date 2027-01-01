@@ -33,6 +33,21 @@ if TYPE_CHECKING:
     from deepmd.execution.geometry.compact import (
         CanonicalGraph,
     )
+    from deepmd.execution.kernels.readout.fitting import (
+        FittingArguments,
+    )
+
+
+def _projection(fitting: Any) -> FittingArguments:
+    """Use the frozen projection or read the current module parameters."""
+    from deepmd.execution.kernels.readout.fitting import (
+        FittingArguments,
+        fitting_operator_arguments,
+    )
+
+    if isinstance(fitting, FittingArguments):
+        return fitting
+    return fitting_operator_arguments(fitting, gated=False)
 
 
 def _fused_arguments(
@@ -45,11 +60,10 @@ def _fused_arguments(
 ) -> tuple:
     """Pack the common graph, descriptor and energy head of both fused operators."""
     from deepmd.execution.kernels.readout.fitting import (
-        fitting_operator_arguments,
         node_tile,
     )
 
-    network = fitting_operator_arguments(fitting, gated=False)
+    network = _projection(fitting)
     return (
         graph.edge_vec,
         graph.source,
@@ -228,6 +242,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
     border: BorderPlan | None = None,
     pair_table: torch.Tensor | None = None,
     charge_spin: torch.Tensor | None = None,
+    charge_fitting: Any = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -298,6 +313,8 @@ def dpa4c_canonical_compress_long_range_energy_force(
         Optional charge and multiplicity for each frame, with shape (F, 2).
         An unfolded charge constraint reads the first column. The descriptor
         uses the state stored in its tables.
+    charge_fitting
+        Live or frozen projection of the charge network.
 
     Returns
     -------
@@ -315,15 +332,14 @@ def dpa4c_canonical_compress_long_range_energy_force(
     mask
         Ownership mask with shape ``(N,)``, int32.
     """
-    from deepmd.execution.kernels.readout.fitting import (
-        fitting_operator_arguments,
-    )
     from deepmd.execution.kernels.readout.long_range import (
         interaction_arguments,
     )
 
     blocks, cutoffs = _attention_arguments(descriptor, border)
-    charge = fitting_operator_arguments(long_range.charge_net, gated=False)
+    charge = _projection(
+        long_range.charge_net if charge_fitting is None else charge_fitting
+    )
     field = interaction_arguments(
         long_range, coord, box, charge_spin, graph.n_node.shape[0]
     )

@@ -324,7 +324,7 @@ def build_dpa1_degree_weights(
 ) -> Array:
     """Expand non-negative per-degree Gram weights to packed moment rows."""
     xp = array_api_compat.array_namespace(raw_gain, reference)
-    device = array_api_compat.device(reference)
+    device = reference.device
     blocks = [xp.ones((4,), dtype=reference.dtype, device=device)]
     for degree in range(2, lmax + 1):
         weight = raw_gain[degree - 2] * raw_gain[degree - 2]
@@ -1212,7 +1212,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
             higher = xp.zeros(
                 (owner.shape[0], basis.shape[1] - 4),
                 dtype=basis.dtype,
-                device=array_api_compat.device(basis),
+                device=basis.device,
             )
             basis = xp.concat((xp.concat((empty, higher), axis=1), basis), axis=0)
         else:
@@ -1255,7 +1255,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
             raise ValueError("type_embedding is required for the graph path")
         xp = array_api_compat.array_namespace(graph.edge_vec)
         n_total = atype.shape[0]
-        atype = xp.asarray(atype, device=array_api_compat.device(graph.edge_vec))
+        atype = xp.asarray(atype, device=graph.edge_vec.device)
         # Statistics and exclusions only contain real types. The embedding
         # table reserves a distinct final row for virtual atoms.
         safe_atype = xp.where(atype >= 0, atype, xp.zeros_like(atype))

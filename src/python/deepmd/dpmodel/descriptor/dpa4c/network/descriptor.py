@@ -1017,7 +1017,7 @@ class DescrptDPA4C(BaseDescriptor):
             type_embedding = xp.asarray(
                 type_embedding,
                 dtype=graph.edge_vec.dtype,
-                device=array_api_compat.device(graph.edge_vec),
+                device=graph.edge_vec.device,
             )
         dst = graph.edge_index[1]
         n_total = atype.shape[0]
@@ -1675,7 +1675,7 @@ class DescrptDPA4C(BaseDescriptor):
             Descriptor with shape ``(N, get_dim_out())``.
         """
         xp = array_api_compat.array_namespace(moments)
-        device = array_api_compat.device(moments)
+        device = moments.device
         blocks = [self.readout(moments)]
         if self.spin is not None:
             geometric_width = self.degree_offsets[-1]

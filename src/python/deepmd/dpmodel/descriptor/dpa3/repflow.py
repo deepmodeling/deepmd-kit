@@ -259,7 +259,7 @@ def _graph_index(
     """
     xp = array_api_compat.array_namespace(nlist, nlist_mask)
     nf, nloc, _ = nlist.shape
-    dev = array_api_compat.device(nlist)
+    dev = nlist.device
     centers = xp.arange(nf * nloc, dtype=nlist.dtype, device=dev)
     centers = xp.reshape(centers, (nf, nloc))
     offset = xp.arange(nf, dtype=nlist.dtype, device=dev) * (

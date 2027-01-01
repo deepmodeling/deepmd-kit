@@ -31,6 +31,9 @@ from nvalchemi.distributed.config import (
 from nvalchemi.distributed.ops import (
     HaloStoragePolicy,
 )
+from nvalchemi.distributed.particle_halo import (
+    halo_exchange,
+)
 from nvalchemi.distributed.sharded_batch import (
     HaloShardState,
 )
@@ -38,9 +41,6 @@ from nvalchemi.distributed.strategy import (
     HaloStrategy,
     _ensure_builtin_strategies,
     register_strategy,
-)
-from nvalchemi.dynamics import (
-    DynamicsStage,
 )
 from nvalchemi.hooks import (
     NeighborListHook,
@@ -64,6 +64,9 @@ if TYPE_CHECKING:
     )
     from nvalchemi.distributed.strategy import (
         MigrationPlan,
+    )
+    from nvalchemi.dynamics import (
+        DynamicsStage,
     )
     from nvalchemi.hooks import (
         HookContext,
@@ -141,7 +144,7 @@ class _DomainBatch(HaloShardState):
             [len(batch.positions), misplaced, changed], device="cpu", dtype=torch.int64
         ).to(batch.positions.device, non_blocking=True)
         rows = local.new_empty((group.size(), local.numel()))
-        dist.all_gather_single(rows, local, group=group)
+        dist.all_gather_single(rows.view(-1), local, group=group)
         counts, invalid, changes = rows.cpu().T.tolist()
         if any(invalid):
             raise ValueError(
@@ -221,6 +224,17 @@ class _DomainStrategy(HaloStrategy):
     ) -> dict[str, Any]:
         # DistributedModel accepts a freshly scattered shard directly.
         self.policy.check_atomic_inputs(state.fields)
+        # All ranks exchange before testing for empty adjacency. An ownerless
+        # rank can still receive ghosts. Dynamics already supplies this view.
+        if state.padded_batch is None:
+            halo_exchange(
+                state,
+                dist_model._halo_config,
+                compute_forces=dist_model._needs_forces(),
+            )
+        batch = state.padded_batch
+        if not len(batch.batch_idx) and "neighbor_matrix" not in batch:
+            _empty_neighbors(batch)
         return super().run_forward(dist_model, state, wired_fields)
 
 
@@ -229,22 +243,33 @@ _ensure_builtin_strategies()
 register_strategy(_FrameHalo, _DomainStrategy)
 
 
+def _empty_neighbors(batch: Batch) -> None:
+    # Toolkit sizes the search workspace by reducing over the center axis.
+    # Write its node columns at storage capacity, including for zero frames.
+    # Existing buffers retain their width and can accept the next batch.
+    capacity = len(batch.positions)
+    for key, shape in (
+        ("neighbor_matrix", (capacity, 0)),
+        ("num_neighbors", (capacity,)),
+    ):
+        if key not in batch:
+            batch._atoms_group[key] = batch.atomic_numbers.new_empty(
+                shape, dtype=torch.int32
+            )
+
+
 class DomainNeighbors(NeighborListHook):
     """Construct the occupied part of a spatial neighbor matrix."""
 
-    def _runs_on_stage(self, stage: DynamicsStage) -> bool:
-        return stage == DynamicsStage.BEFORE_COMPUTE
-
     def __call__(self, ctx: HookContext, stage: DynamicsStage) -> None:
         batch = ctx.batch
-        if len(batch.batch_idx):
+        if stage != self.stage or len(batch.batch_idx):
             super().__call__(ctx, stage)
             return
-        # A search over zero centers has an empty adjacency. Toolkit search
-        # hooks size their workspace by reducing over the center axis.
-        for key, shape in (("neighbor_matrix", (0, 0)), ("num_neighbors", (0,))):
-            rows = batch.atomic_numbers.new_empty(shape)
-            batch.add_key(key, [rows], level="node", overwrite=True)
+        # Re-entry with the same row count still requires a fresh skin reference.
+        self._alloc_N = None
+        self._neighbor_matrix = None
+        _empty_neighbors(batch)
 
 
 def distribution_spec(

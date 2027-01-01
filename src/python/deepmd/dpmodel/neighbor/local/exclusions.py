@@ -42,7 +42,7 @@ def _type_table(table: np.ndarray, like: Array | None) -> Array:
     if like is None:
         return table
     xp = array_api_compat.array_namespace(like)
-    return xp.asarray(table, device=array_api_compat.device(like))
+    return xp.asarray(table, device=like.device)
 
 
 def _check_type(index: int, ntypes: int) -> None:
@@ -123,9 +123,7 @@ class AtomExclusions(Module):
         """
         atype = xp_type_indices(atype)
         xp = array_api_compat.array_namespace(atype)
-        table = xp_asarray_nodetach(
-            xp, self.type_mask, device=array_api_compat.device(atype)
-        )
+        table = xp_asarray_nodetach(xp, self.type_mask, device=atype.device)
         return xp.reshape(xp.take(table, xp.reshape(atype, (-1,)), axis=0), atype.shape)
 
     def _load_from_state_dict(
@@ -216,9 +214,7 @@ class PairExclusions(Module):
         """Return the int32 keep mask for broadcastable nonnegative type indices."""
         xp = array_api_compat.array_namespace(center)
         index = center * (self.ntypes + 1) + neighbor
-        table = xp_asarray_nodetach(
-            xp, self.type_mask, device=array_api_compat.device(center)
-        )
+        table = xp_asarray_nodetach(xp, self.type_mask, device=center.device)
         values = xp.take(table, xp.reshape(index, (-1,)), axis=0)
         return xp.reshape(values, index.shape)
 
@@ -252,7 +248,7 @@ class PairExclusions(Module):
                     (nf, 1),
                     self.ntypes,
                     dtype=atype_ext.dtype,
-                    device=array_api_compat.device(atype_ext),
+                    device=atype_ext.device,
                 ),
             ],
             axis=-1,
@@ -295,7 +291,7 @@ class PairExclusions(Module):
             return xp.ones(
                 (edge_index.shape[1],),
                 dtype=xp.int32,
-                device=array_api_compat.device(atype),
+                device=atype.device,
             )
         atype = self._type_indices(atype)
         src_t = xp.take(atype, edge_index[0, :], axis=0)

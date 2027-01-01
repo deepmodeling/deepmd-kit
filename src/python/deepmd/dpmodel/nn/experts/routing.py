@@ -214,7 +214,7 @@ def frame_states(charge_spin: Array) -> tuple[Array, Array]:
         A frame of every state with shape (nf,); meaningful below ``S``.
     """
     xp = array_api_compat.array_namespace(charge_spin)
-    device = array_api_compat.device(charge_spin)
+    device = charge_spin.device
     nf = charge_spin.shape[0]
     # === Step 1. Sort the frames by charge, then by spin multiplicity ===
     order = xp.argsort(charge_spin[:, 1], stable=True)
@@ -445,7 +445,7 @@ class RowLayout:
             The layout of the rows.
         """
         xp = array_api_compat.array_namespace(group)
-        device = array_api_compat.device(group)
+        device = group.device
         n_rows = group.shape[0]
         rows = xp.arange(n_rows, dtype=group.dtype, device=device)
 
@@ -1134,7 +1134,7 @@ class ExpertComponent:
                 "merge the model for a fixed charge and spin multiplicity."
             )
         xp = array_api_compat.array_namespace(node_type)
-        device = array_api_compat.device(node_type)
+        device = node_type.device
 
         # === Step 1. Rows that share their weights ===
         keep = (

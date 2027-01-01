@@ -146,6 +146,8 @@ class PluginRegistry:
     """
 
     _aliases: ClassVar[dict[str, tuple[str, ...]]] = {}
+    # A family defined in one module can declare all names on its classes.
+    _builtin_module: ClassVar[str | None] = None
     _builtin_modules: ClassVar[dict[str, str]]
     _plugins: ClassVar[dict[str, type]]
     _registry_name: ClassVar[str]
@@ -168,8 +170,10 @@ class PluginRegistry:
     @classmethod
     def registered_class(cls, name: str) -> type | None:
         """Resolve a local constructor without consulting installed entry points."""
-        if name not in cls._plugins and name in cls._builtin_modules:
-            import_module(cls._builtin_modules[name])
+        if name not in cls._plugins:
+            module = cls._builtin_modules.get(name, cls._builtin_module)
+            if module is not None:
+                import_module(module)
         return cls._plugins.get(name)
 
     @classmethod
@@ -177,7 +181,8 @@ class PluginRegistry:
         """Register a component and its configured aliases after checking its interface."""
 
         def register_component(component: type) -> type:
-            cls.registered_class(key)
+            if component.__module__ != cls._builtin_module:
+                cls.registered_class(key)
             return cls._register(key, component)
 
         return register_component
@@ -203,6 +208,8 @@ class PluginRegistry:
 
         Use ``register`` to validate a component and install its aliases.
         """
+        if cls._builtin_module is not None:
+            import_module(cls._builtin_module)
         for name in cls._builtin_modules:
             cls.registered_class(name)
         return MappingProxyType(cls._plugins.copy())
@@ -388,7 +395,7 @@ def class_registry(kind: str) -> type["PluginRegistry"]:
     elif kind == "fitting":
         from deepmd.dpmodel.fitting.projection.readout import BaseFitting as base
     elif kind == "model":
-        from deepmd.dpmodel.composition.evaluation.selection import BaseModel as base
+        from deepmd.dpmodel.composition.evaluation.model import BaseModel as base
     elif kind == "long_range":
         from deepmd.dpmodel.long_range import BaseLongRange as base
     elif kind == "interaction_kernel":

@@ -64,7 +64,8 @@ static const char* water_entry(const DP_ProgramInfo* info,
     if (entry->device_kind == DP_CPU && entry->boundary == DP_PERIODIC &&
         entry->layout == layout && entry->inputs[0].dtype == DP_FLOAT64 &&
         (!entry->frame_count || entry->frame_count == 1) &&
-        (!entry->atom_count || entry->atom_count == 3) &&
+        entry->frame_min <= 1 && entry->slot_min <= 3 &&
+        (!entry->slot_count || entry->slot_count == 3) &&
         (!entry->edge_count || entry->edge_count == edges) &&
         provides_outputs(entry, call)) {
       return entry->entry_id;

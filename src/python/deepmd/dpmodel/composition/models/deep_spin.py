@@ -179,9 +179,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         padding and have zero displacement independently of the spin value.
         """
         xp = array_api_compat.array_namespace(spin)
-        values = xp_asarray_nodetach(
-            xp, virtual_scale, device=array_api_compat.device(spin)
-        )
+        values = xp_asarray_nodetach(xp, virtual_scale, device=spin.device)
         atype = xp_type_indices(atype)
         real = atype >= 0
         indices = xp.reshape(xp.where(real, atype, 0), (-1,))
@@ -256,7 +254,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
                         (1,),
                         candidates.owned,
                         dtype=xp.int64,
-                        device=array_api_compat.device(types),
+                        device=types.device,
                     )
             graph, sites = self._paired_sites(
                 positions,
@@ -274,7 +272,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             slots = xp.arange(
                 array_api_compat.size(types),
                 dtype=xp.int64,
-                device=array_api_compat.device(types),
+                device=types.device,
             )
             return graph, sites, slots
 
@@ -407,7 +405,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         padding = xp.zeros(
             (nframes, nloc - natom, width),
             dtype=aparam.dtype,
-            device=array_api_compat.device(aparam),
+            device=aparam.device,
         )
         return xp.concat((aparam, padding), axis=1)
 

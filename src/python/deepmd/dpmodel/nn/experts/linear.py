@@ -165,7 +165,7 @@ def chunk_weights(
         The weights of every map.
     """
     xp = array_api_compat.array_namespace(task[0][0])
-    device = array_api_compat.device(task[0][0])
+    device = task[0][0].device
 
     def parameter(value: Any) -> Any:
         return xp_asarray_nodetach(xp, value[...], device=device)

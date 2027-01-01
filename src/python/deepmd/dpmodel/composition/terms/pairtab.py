@@ -301,9 +301,7 @@ def pair_distances(displacements: Array) -> Array:
 def neighbor_distances(coords: Array, nlist: Array) -> Array:
     """Gather distances for nonnegative indices into the extended coordinates."""
     xp = array_api_compat.array_namespace(coords, nlist)
-    frame = xp.arange(
-        nlist.shape[0], dtype=xp.int64, device=array_api_compat.device(nlist)
-    )
+    frame = xp.arange(nlist.shape[0], dtype=xp.int64, device=nlist.device)
     neighbor = coords[frame[:, None, None], nlist]
     center = xp_take_first_n(coords, 1, nlist.shape[1])
     return pair_distances(center[:, :, None, :] - neighbor)
@@ -462,9 +460,7 @@ class PairTabAtomicModel(BaseAtomicModel):
         extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
         valid = nlist >= 0
         neighbors = xp.where(valid, nlist, xp.zeros_like(nlist))
-        frame = xp.arange(
-            nframes, dtype=xp.int64, device=array_api_compat.device(nlist)
-        )
+        frame = xp.arange(nframes, dtype=xp.int64, device=nlist.device)
         energy = self._pair_energies(
             xp_take_first_n(extended_atype, 1, nloc)[:, :, None],
             extended_atype[frame[:, None, None], neighbors],

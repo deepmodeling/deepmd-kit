@@ -78,6 +78,7 @@ from deepmd.dpmodel.stats.env_mat import (
 from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
+    xp_prefix_sum,
     xp_take_along_axis,
     xp_take_rows,
 )
@@ -307,7 +308,7 @@ def vacant_neighbor_types(graph: NeighborGraph, atype: Array, owner: Array) -> A
     xp = array_api_compat.array_namespace(atype)
     if graph.selection is not None and graph.selection.vacant_type >= 0:
         return xp.full_like(owner, graph.selection.vacant_type, dtype=atype.dtype)
-    offsets = xp.cumulative_sum(graph.n_node, include_initial=True)
+    offsets = xp_prefix_sum(graph.n_node)
     frames = xp.searchsorted(offsets[1:-1], owner, side="right")
     first = xp_take_rows(offsets, frames)
     if graph.selection is not None and graph.selection.first_atom_type is not None:
@@ -717,7 +718,7 @@ def se_embedding(
         return xp.zeros(
             shape,
             dtype=inputs.dtype,
-            device=array_api_compat.device(inputs),
+            device=inputs.device,
         )
     values = lookup(
         descriptor.compress_data,

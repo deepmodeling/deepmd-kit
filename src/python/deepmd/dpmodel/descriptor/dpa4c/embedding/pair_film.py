@@ -328,7 +328,7 @@ class OrderedPairFiLM(Module):
                 xp,
                 self.periodic_prior,
                 dtype=type_embedding.dtype,
-                device=array_api_compat.device(type_embedding),
+                device=type_embedding.device,
             )
             node_feat = xp.concat([type_embedding, prior], axis=-1)
         feat_dim = node_feat.shape[-1]
@@ -354,7 +354,7 @@ class OrderedPairFiLM(Module):
     def _project_heads(self, hidden: Any, base_shift: Any) -> PairHeads:
         """Project radial tables and the two anchored spin tables."""
         xp = array_api_compat.array_namespace(hidden)
-        device = array_api_compat.device(hidden)
+        device = hidden.device
 
         def anchored(anchor: Any, block: Any) -> Any:
             """Bound one spin head around its learned per-channel offset."""

@@ -999,7 +999,7 @@ class SO2Convolution(Module):
         out = xp.zeros(
             x.shape,
             dtype=compute_dtype,
-            device=array_api_compat.device(x),
+            device=x.device,
         )
         out = xp_add_at(out, edge_cache.dst, weighted)
         out = out * xp.astype(edge_cache.inv_sqrt_deg, compute_dtype, copy=False)
@@ -1029,7 +1029,7 @@ class SO2Convolution(Module):
                 return result
         x_l0_node = x[:, 0, :]
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         dst = edge_cache.dst
         n_node = x.shape[0]
         compute_dtype = get_xp_precision(xp, self.compute_precision)
@@ -1179,7 +1179,7 @@ class SO2Convolution(Module):
         xp = array_api_compat.array_namespace(radial)
         scalars = self._attention_focus(radial[:, 0, :])
         weight = xp_asarray_nodetach(
-            xp, self.adamw_attn_logit_w[...], device=array_api_compat.device(radial)
+            xp, self.adamw_attn_logit_w[...], device=radial.device
         )
         return xp_einsum("efi,ifo->efo", scalars, weight)
 
@@ -1212,7 +1212,7 @@ class SO2Convolution(Module):
             if result is not None:
                 return result
         xp = array_api_compat.array_namespace(attn_logits)
-        device = array_api_compat.device(attn_logits)
+        device = attn_logits.device
         return segment_envelope_gated_softmax(
             logits=attn_logits,
             edge_env=edge_cache.edge_env,
@@ -1239,7 +1239,7 @@ class SO2Convolution(Module):
             One gate per node, focus stream and head, with shape (N, Fa, H).
         """
         xp = array_api_compat.array_namespace(x_l0_node)
-        device = array_api_compat.device(x_l0_node)
+        device = x_l0_node.device
         normalized = self.attn_output_gate_norm(self._attention_focus(x_l0_node))
         return xp_sigmoid(
             xp_einsum(
@@ -1339,7 +1339,7 @@ class SO2Convolution(Module):
         else:
             # Scaling all orders of a degree equally commutes with rotation.
             degrees = xp_asarray_nodetach(
-                xp, self.degree_index_full[...], device=array_api_compat.device(x)
+                xp, self.degree_index_full[...], device=x.device
             )
             x_message = x_src * xp.take(rad_feat, degrees, axis=1)
 
@@ -1385,7 +1385,7 @@ class SO2Convolution(Module):
             as in :meth:`edge_message`.
         """
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         n_edge = edge_cache.src.shape[0]
         x_local, rad_feat = self._local_message(
             x, edge_cache, radial_feat, functions=functions
@@ -1412,7 +1412,7 @@ class SO2Convolution(Module):
             if result is not None:
                 return result
         xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
+        device = x.device
         x_local, rad_feat = self._rotate_mix(
             x, edge_cache, radial_feat, functions=functions
         )
@@ -1663,7 +1663,7 @@ class SO2Convolution(Module):
             dtype.
         """
         xp = array_api_compat.array_namespace(focus_gate_src)
-        device = array_api_compat.device(focus_gate_src)
+        device = focus_gate_src.device
         focus_in = xp.astype(
             focus_gate_src, get_xp_precision(xp, self.compute_precision)
         )

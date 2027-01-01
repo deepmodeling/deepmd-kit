@@ -126,7 +126,7 @@ def masked_endpoint_csr(
     The permutation has the native index width of the sorting operation.
     """
     xp = array_api_compat.array_namespace(endpoint)
-    device = array_api_compat.device(endpoint)
+    device = endpoint.device
     # A constant sentinel leaves the node count symbolic during export. Sorting
     # 32-bit keys on CUDA does not restrict the width of the edge permutation.
     dtype = endpoint.dtype
@@ -156,7 +156,7 @@ def segment_sum(data: Array, segment_ids: Array, num_segments: int) -> Array:
     out = xp.zeros(
         (num_segments, *tuple(data.shape[1:])),
         dtype=data.dtype,
-        device=array_api_compat.device(data),
+        device=data.device,
     )
     return xp_add_at(out, segment_ids, data)
 
@@ -172,9 +172,7 @@ def segment_mean(
     xp = array_api_compat.array_namespace(data)
     summed = segment_sum(data, segment_ids, num_segments)
     if counts is None:
-        ones = xp.ones(
-            (data.shape[0],), dtype=data.dtype, device=array_api_compat.device(data)
-        )
+        ones = xp.ones((data.shape[0],), dtype=data.dtype, device=data.device)
         counts = segment_sum(ones, segment_ids, num_segments)
     safe = xp.where(counts == 0, xp.ones_like(counts), counts)
     shape = (num_segments,) + (1,) * (summed.ndim - 1)
@@ -192,7 +190,7 @@ def segment_max(data: Array, segment_ids: Array, num_segments: int) -> Array:
         (num_segments, *tuple(data.shape[1:])),
         -xp.inf,
         dtype=data.dtype,
-        device=array_api_compat.device(data),
+        device=data.device,
     )
     return xp_maximum_at(out, segment_ids, data)
 

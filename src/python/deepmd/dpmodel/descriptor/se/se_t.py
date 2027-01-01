@@ -182,7 +182,7 @@ class DescrptSeT(SpeciesSE):
         zero = xp.zeros(
             (),
             dtype=get_xp_precision(xp, self.precision),
-            device=array_api_compat.device(graph.edge_vec),
+            device=graph.edge_vec.device,
         )
         empty = normalize_slot_rows(zero, self.davg, self.dstd)
         vacant = xp.astype(xp.any(empty[..., 1:] != 0, axis=-1), xp.int64)

@@ -29,9 +29,6 @@ from torch.profiler import (
     profile,
 )
 
-from deepmd.execution.geometry.frames import (
-    forward_graph,
-)
 from deepmd.execution.runtime import native as _library
 
 
@@ -146,6 +143,10 @@ def _force_step(
     model: torch.nn.Module, coord: torch.Tensor, types: torch.Tensor, enabled: bool
 ) -> tuple[dict[str, torch.Tensor], set[str]]:
     """Fit a harmonic force field and predict a second geometry after the update."""
+    from deepmd.execution.geometry.frames import (
+        forward_graph,
+    )
+
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, eps=1e-3)
     next_coord = coord * 0.9
     previous_force = (

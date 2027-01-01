@@ -95,7 +95,7 @@ def soft_saturate(value: Any, knee: float | Array) -> Any:
         Bounded tensor with the shape and dtype of ``value``.
     """
     xp = array_api_compat.array_namespace(value)
-    device = array_api_compat.device(value)
+    device = value.device
     knee_scalar = (
         xp.full((), knee, dtype=value.dtype, device=device)
         if isinstance(knee, (float, int))
@@ -440,7 +440,7 @@ class BlockAttention(Module):
             Transported non-scalar moments with shape ``(N, S_geo - C_0)``.
         """
         xp = array_api_compat.array_namespace(sources)
-        device = array_api_compat.device(sources)
+        device = sources.device
         heads = self.HEADS
         channels = self.degree_channels[0]
         # Each part of the source features is gathered on its own, so every

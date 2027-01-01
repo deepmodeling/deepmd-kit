@@ -34,10 +34,8 @@ from deepmd.dpmodel.neighbor.environment.cutoff import (
     series_coefficients,
 )
 from deepmd.execution.kernels.device.nv.dpa4.cuda.availability import (
+    bind_inference,
     supports_inference,
-)
-from deepmd.execution.kernels.matching.registration import (
-    bind_operator,
 )
 
 __all__ = [
@@ -59,7 +57,7 @@ _MAX_SERIES = 16
 
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_edge_radial")
+    return supports_inference(OPERATORS)
 
 
 def supported(exponent_env: int, exponent_rbf: int) -> bool:
@@ -126,13 +124,13 @@ def _backward(ctx: Any, grad_env: torch.Tensor, grad_rbf: torch.Tensor) -> tuple
     return grad_len.reshape(edge_len.shape), None, None, None, None, None, None, None
 
 
-bind_operator(
+OPERATORS = bind_inference(
     "dpa4_edge_radial",
     _forward_fake,
+    _backward_fake,
     backward=_backward,
     setup_context=_setup_context,
 )
-bind_operator("dpa4_edge_radial_backward", _backward_fake)
 
 
 def edge_radial(
@@ -187,6 +185,8 @@ class EdgeRadialCuda:
     bound module on every call, so an in-place load reaches the operator,
     while a replaced module requires binding the operator again.
     """
+
+    operators = OPERATORS
 
     def __init__(self, envelope: Any, basis: Any) -> None:
         self._envelope = envelope

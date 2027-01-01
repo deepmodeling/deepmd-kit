@@ -11,6 +11,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.dpmodel import (
     build,
 )
@@ -117,6 +123,7 @@ def test_fp32_only_cuda_bindings(
     monkeypatch.setattr(edge_radial, "op_available", lambda: True)
     monkeypatch.setattr(grid_pair, "op_available", lambda: True)
     monkeypatch.setattr(zonal_scatter, "op_available", lambda: True)
+    monkeypatch.setattr(wigner_dense, "op_available", lambda: False)
 
     descriptor = kernel_descriptor(
         2, [20], 4.0, precision=precision, env_exp=env_exp
@@ -141,12 +148,21 @@ def test_fp32_only_cuda_bindings(
         (module in functions.layers) is expected_bound for module in initial_embeddings
     )
     assert all((module in functions.layers) is expected_bound for module in grid_nets)
-    traced = select_functions(descriptor, device=torch.device("cuda"), deployment=True)
+    operators: set[str] = set()
+    traced = select_functions(
+        descriptor, device=torch.device("cuda"), deployment=True, operators=operators
+    )
+    expected = (
+        {"dpa4_edge_radial", "dpa4_grid_pair", "dpa4_zonal_scatter"}
+        if expected_bound
+        else set()
+    )
+    assert operators == expected | {f"{name}_backward" for name in expected}
     for module in initial_embeddings:
         assert (module in traced.layers) is expected_bound
         if expected_bound:
-            assert functions.layers[module].keywords["target"].export_device is None
-            assert traced.layers[module].keywords["target"].export_device.type == "cuda"
+            assert functions.layers[module].target.export_device is None
+            assert traced.layers[module].target.export_device.type == "cuda"
 
 
 @pytest.mark.usefixtures("portable_baseline")
@@ -842,17 +858,34 @@ def test_o3_accelerated_model_matches_dense(
     coord, atype, spin, _ = (
         torch.from_numpy(value).to("cuda") for value in four_atom_spin_inputs()
     )
-    args = (atype, spin.float()) if native else (atype,)
-    expected = dense(coord.float(), *args)
+
+    def frames(positions: torch.Tensor, moments: torch.Tensor) -> AtomicFrames:
+        return AtomicFrames(
+            positions, atype, conditions={"spin": moments} if native else {}
+        )
+
+    outputs = ("energy", "force", "virial")
+    if native:
+        outputs += ("force_mag",)
+    request = execution.Request(
+        outputs, parameter_gradients=("energy", "force") if training else ()
+    )
+    target = execution.Target(coord.device, geometry_dtype=torch.float32)
+    reference = execution.bind(dense, request, target)
+    base_coord = coord.float()
+    base_spin = spin.float()
+    expected = reference(frames(base_coord, base_spin))
     assert not baseline_calls
+    assert expected["force"].abs().max() > 1e-8
 
     monkeypatch.setenv(gate, "1" if training else "2")
     fused = build(config).to("cuda").train(training)
     fused.load_state_dict(dense.state_dict())
     calls = trace_so2(monkeypatch, fused.atomic_model.descriptor)
-    actual = fused(coord.float(), *args)
+    accelerated = execution.bind(fused, request, target)
+    actual = accelerated(frames(base_coord, base_spin))
     assert binding in calls
-    inverted = fused(-coord.float(), *args)
+    inverted = accelerated(frames(-base_coord, base_spin))
     for key, sign in (("energy", 1), ("force", -1), ("virial", 1)):
         torch.testing.assert_close(actual[key], expected[key], atol=2e-5, rtol=2e-4)
         torch.testing.assert_close(
@@ -873,6 +906,9 @@ def test_o3_accelerated_model_matches_dense(
         gold_config["fitting_net"]["precision"] = "float64"
         gold = build(gold_config).to("cuda").train()
         gold.load_state_dict(dense.state_dict())
+        exact = execution.bind(
+            gold, request, execution.Target(coord.device, geometry_dtype=torch.float64)
+        )
 
         def collect_gradients(module: torch.nn.Module) -> dict[str, torch.Tensor]:
             return {
@@ -889,8 +925,6 @@ def test_o3_accelerated_model_matches_dense(
         truth_cols: dict[str, list[torch.Tensor]] = {}
         ref_cols: dict[str, list[torch.Tensor]] = {}
         res_cols: dict[str, list[torch.Tensor]] = {}
-        base_coord = coord.float()
-        base_spin = spin.float()
         for shift in range(3):
             if shift == 0:
                 rot_coord = base_coord
@@ -899,14 +933,14 @@ def test_o3_accelerated_model_matches_dense(
             else:
                 rot_coord = torch.roll(base_coord, -shift, dims=-1)
                 rot_spin = torch.roll(base_spin, -shift, dims=-1)
-                rot_args = (atype, rot_spin) if native else (atype,)
                 for module in (gold, dense, fused):
                     module.zero_grad(set_to_none=True)
-                d_out = dense(rot_coord, *rot_args)
-                f_out = fused(rot_coord, *rot_args)
+                rotated = frames(rot_coord, rot_spin)
+                d_out = reference(rotated)
+                f_out = accelerated(rotated)
+                assert not baseline_calls
             # The gold model evaluates exactly the geometry seen by the FP32 pair.
-            gold_args = (atype, rot_spin.double()) if native else (atype,)
-            gold_out = gold(rot_coord.double(), *gold_args)
+            gold_out = exact(frames(rot_coord.double(), rot_spin.double()))
             # Compare the same vector-Jacobian product on all three paths.
             # The force loss supplies a common, representable upstream gradient.
             cotangent = 2 * gold_out["force"].detach().float()

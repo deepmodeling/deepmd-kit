@@ -136,9 +136,7 @@ def project_wigner(
     if cache is not None and key in cache:
         return cache[key]
     xp = array_api_compat.array_namespace(matrix)
-    index = xp_asarray_nodetach(
-        xp, coeff_index_m, device=array_api_compat.device(matrix)
-    )
+    index = xp_asarray_nodetach(xp, coeff_index_m, device=matrix.device)
     size = get_so3_dim_of_lmax(lmax)
     projection = xp.take(matrix[:, :size, :size], index, axis=axis)
     if cache is not None:

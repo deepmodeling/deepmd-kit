@@ -87,6 +87,8 @@ def model_output_kind(model: Any) -> str:
 class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
     """Public model operations and the component registry for physical outputs."""
 
+    _builtin_module = "deepmd.dpmodel.composition.evaluation.selection"
+
     # Charge and multiplicity used to fold a state-dependent expert router.
     fixed_charge_spin: tuple[float, float] | None = None
 
@@ -111,7 +113,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
     @classmethod
     def for_fitting(cls, fitting: BaseFitting) -> type:
         """Choose a model from the fitted quantity, independent of the fitting name."""
-        return cls._plugins.get(fitting.output_kind) or cls.get_class_by_type(
+        return cls.registered_class(fitting.output_kind) or cls.get_class_by_type(
             "standard"
         )
 

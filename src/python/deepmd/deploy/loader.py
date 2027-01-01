@@ -428,29 +428,35 @@ class Evaluator:
             inputs.update((slot.name, slot.quantity) for slot in entry.neighbor_inputs)
             if entry.layout == "domain":
                 from deepmd.execution.exchange.rows import (
+                    NativePartition,
                     Partition,
                 )
 
-                inputs["partition"] = Partition
+                if entry.requires_native:
+                    inputs["partition"] = NativePartition
+                else:
+                    inputs.setdefault("partition", Partition)
         return inputs
 
-    def __call__(
-        self,
-        frames: AtomicFrames,
-        *,
-        offsets: torch.Tensor | None = None,
-        source: torch.Tensor | None = None,
-        image_shifts: torch.Tensor | None = None,
-        stable_ids: torch.Tensor | None = None,
-        partition: Partition | None = None,
-    ) -> ModelOutputs:
-        """Evaluate complete frames or a domain in owned-then-copy order.
+    @property
+    def native_domains(self) -> frozenset[bool]:
+        """Boundary choices that require a native agreement callback."""
+        return frozenset(
+            periodic
+            for periodic, entry in self._entries.items()
+            if entry.layout == "domain" and entry.requires_native
+        )
 
-        A partition supplies the row transfers and frame sum for one frame.
-        Offsets describe owned centers only. Each rank executes the entry's
-        full transfer sequence regardless of the locally selected outputs.
-        """
-        entry = self.entry(frames.pbc)
+    def _arguments(
+        self,
+        entry: Entry,
+        frames: AtomicFrames,
+        offsets: torch.Tensor | None,
+        source: torch.Tensor | None,
+        image_shifts: torch.Tensor | None,
+        stable_ids: torch.Tensor | None,
+        partition: Partition | None,
+    ) -> list[torch.Tensor]:
         info = self.package.info
         if (entry.layout == "domain") != (partition is not None):
             raise ValueError("Supply a partition exactly for domain execution")
@@ -513,22 +519,58 @@ class Evaluator:
             not entry.requires_native or (positions.is_cuda and not info.periodic)
         ):
             _check_cells(info, args[2], positions.dtype)
+        return args
+
+    def __call__(
+        self,
+        frames: AtomicFrames,
+        *,
+        offsets: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
+        image_shifts: torch.Tensor | None = None,
+        stable_ids: torch.Tensor | None = None,
+        partition: Partition | None = None,
+    ) -> ModelOutputs:
+        """Evaluate complete frames or a domain in owned-then-copy order.
+
+        Before calling, hosts agree on the group, program, entry, cell,
+        boundary and effective frame conditions including fparam and charge_spin.
+        Copies must match their owners' atomic inputs. Native entries require
+        a NativePartition with a working agreement callback on every rank.
+        Offsets describe owned centers only. Each rank executes the entry's
+        full transfer sequence regardless of the locally selected outputs.
+        """
+        entry = self.entry(frames.pbc)
+        preparation = nullcontext()
+        if entry.layout == "domain" and entry.requires_native:
+            from deepmd.deploy._c_transport import (
+                preparing,
+            )
+
+            preparation = preparing(partition)
+        with preparation:
+            args = self._arguments(
+                entry, frames, offsets, source, image_shifts, stable_ids, partition
+            )
+        positions, types = args[:2]
+        nf, n = types.shape
+        owned = n if partition is None else len(offsets) - 1
+        local_shares = partition is not None and not entry.requires_native
         scope = nullcontext()
-        if partition is not None:
+        if local_shares:
             from deepmd.execution.exchange.domain import (
                 transport,
             )
 
             if entry.remote_sources and getattr(partition, "remote", None) is None:
                 raise ValueError("Open long-range sums require all remote sources")
-            owned = len(offsets) - 1
             scope = transport(partition, owned, n)
-        elif n == 0:
+        elif n == 0 and partition is None:
             _vacant_inputs(entry, args, nf)
         with torch.cuda.device_of(positions), deployment_precision(self.target), scope:
             run = _runner(self.package, entry, self.target)
             if entry.requires_native:
-                values = run(args, self.outputs)
+                values = run(args, self.outputs, partition)
             else:
                 values = run(*(program_input(arg) for arg in args))
         if n == 0 and partition is None:
@@ -544,13 +586,14 @@ class Evaluator:
                         values[slot.validity] = values[slot.validity][:, :0]
                 if slot.contributors:
                     values[slot.contributors] = values[slot.contributors][:, :0]
-        points = frames.conditions["grid"].values.shape[-2] if reserved else None
+        grid = frames.conditions.get("grid")
+        points = grid.values.shape[-2] if grid is not None else None
         validity = {}
         contributions = {}
         for slot in entry.outputs:
-            if slot.name not in self.outputs and partition is None:
+            if slot.name not in self.outputs and not local_shares:
                 continue
-            atoms = n if partition is None or slot.name in entry.exchange else owned
+            atoms = n if local_shares and slot.name in entry.exchange else owned
             shape = slot.shape(nf, atoms, points)
             value = values[slot.name]
             if (
@@ -585,7 +628,7 @@ class Evaluator:
                 validity[slot.name] = mask
             elif "atom" in slot.axes and slot.quantity.row_axis is not None:
                 validity[slot.name] = types[:, :atoms] >= 0
-        if partition is not None:
+        if local_shares:
             from deepmd.execution.exchange.rows import (
                 DomainShares,
                 return_outputs,

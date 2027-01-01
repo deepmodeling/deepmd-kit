@@ -239,7 +239,7 @@ class DescrptSeA(RadialEmbeddingSE):
         gr = xp.zeros(
             (rr.shape[0], self.neuron[-1], 4),
             dtype=xp.result_type(rr.dtype, xp.float32),
-            device=array_api_compat.device(rr),
+            device=rr.device,
         )
         for ti in range(self.ntypes):
             if isinstance(rr, np.ndarray):
@@ -260,7 +260,7 @@ class DescrptSeA(RadialEmbeddingSE):
         gr = xp.zeros(
             (rr.shape[0], ng, 4),
             dtype=xp.result_type(rr.dtype, xp.float32),
-            device=array_api_compat.device(rr),
+            device=rr.device,
         )
         sec = self.sel_cumsum
         for tt in range(self.ntypes):

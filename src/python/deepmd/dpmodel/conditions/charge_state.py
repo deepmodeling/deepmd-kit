@@ -88,7 +88,7 @@ def canonicalize_charge_spin(
                 "Provide [charge, multiplicity] or set `default_chg_spin`."
             )
         charge_spin = xp_asarray_nodetach(
-            xp, default, dtype=ref.dtype, device=array_api_compat.device(ref)
+            xp, default, dtype=ref.dtype, device=ref.device
         )
     elif cast:
         charge_spin = xp.astype(charge_spin, ref.dtype, copy=False)

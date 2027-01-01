@@ -43,7 +43,7 @@ def tabulate_points(
         Embeddings with shape (npoints, width).
     """
     xp = array_api_compat.array_namespace(x)
-    device = array_api_compat.device(x)
+    device = x.device
     xx = xp.reshape(x, (x.shape[0],))
     if is_half_precision(x.dtype):
         xx = xp.astype(xx, xp.float32)

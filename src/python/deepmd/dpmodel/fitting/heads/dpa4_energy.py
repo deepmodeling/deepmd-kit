@@ -198,7 +198,7 @@ class CaseFiLMConditioner(torch.nn.Module):
     def modulation(self, case_code: Array, target_idx: int) -> tuple[Array, Array]:
         """Return the fractional gain and shift for one target's feature axis."""
         xp = array_api_compat.array_namespace(case_code)
-        device = array_api_compat.device(case_code)
+        device = case_code.device
 
         def target(values: Array) -> Array:
             return xp_asarray_nodetach(xp, values[target_idx], device=device)
@@ -439,9 +439,7 @@ class GLUFittingNet(ExpertContainer, torch.nn.Module):
             assert self.case_film is not None and case_embd is not None
             xp = array_api_compat.array_namespace(xx)
             case_code = self.case_film(
-                xp_asarray_nodetach(
-                    xp, case_embd, dtype=xx.dtype, device=array_api_compat.device(xx)
-                )
+                xp_asarray_nodetach(xp, case_embd, dtype=xx.dtype, device=xx.device)
             )
             descriptor = self.case_film.modulate(
                 xx[..., : self.descriptor_dim], case_code, 0
@@ -765,7 +763,7 @@ class SeZMEnergyFittingNet(InvarFitting):
         codes = []
         if self.case_film_embd:
             case = xp_asarray_nodetach(
-                xp, self.case_embd, dtype=x.dtype, device=array_api_compat.device(x)
+                xp, self.case_embd, dtype=x.dtype, device=x.device
             )
             codes = [(net.case_film, net.case_film(case)) for net in nets]
 

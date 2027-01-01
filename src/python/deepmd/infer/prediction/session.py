@@ -11,6 +11,7 @@ import math
 import os
 from contextlib import (
     ExitStack,
+    nullcontext,
 )
 from copy import (
     deepcopy,
@@ -165,6 +166,8 @@ class Prepared:
     _session: Session
     _evaluate: Evaluator | Deployment | None
     _reuse_neighbors: bool
+    # A closed rank must still reject a native submission with its peers.
+    _native_domains: frozenset[bool]
     _batch_size: AutoBatchSize | None = None
     forward_calls: int = field(default=0, init=False)
 
@@ -186,7 +189,12 @@ class Prepared:
         }
 
     def __call__(self, frames: AtomicFrames, **inputs: Any) -> Result:
-        """Evaluate device tensors without transferring or splitting the frames."""
+        """Evaluate device tensors without transferring or splitting the frames.
+
+        Before a domain call, hosts agree on the group, program, entry, cell,
+        boundary and effective frame conditions including fparam and charge_spin.
+        Copies carry their owners' atom types, spin and atomic parameters.
+        """
         return self._run(frames, None, **inputs)
 
     def geometry_dtypes(self, periodic: bool) -> tuple[torch.dtype, torch.dtype | None]:
@@ -255,11 +263,24 @@ class Prepared:
     ) -> Result:
         session = self._session
         if host is None:
-            frames = self._check_geometry(frames)
-            if frames.conditions:
-                requirements = self._evaluate.frame_requirements
-                session._check_conditions(frames, requirements)
-                frames.check_condition_rows(requirements.conditions)
+            preparation = nullcontext()
+            native = bool(self._native_domains) and frames.pbc in self._native_domains
+            if native:
+                from deepmd.deploy._c_transport import (
+                    preparing,
+                )
+
+                preparation = preparing(inputs.get("partition"))
+            with preparation:
+                frames = self._check_geometry(frames)
+                if native and (
+                    unknown := inputs.keys() - self.input_specs.keys() - {"stable_ids"}
+                ):
+                    raise TypeError(f"Unknown domain inputs: {sorted(unknown)}")
+                if frames.conditions:
+                    requirements = self._evaluate.frame_requirements
+                    session._check_conditions(frames, requirements)
+                    frames.check_condition_rows(requirements.conditions)
         else:
             session._require_open()
         with (
@@ -592,7 +613,12 @@ class Session:
                         request,
                         replace(target, geometry_dtype=self.precision),
                     )
-            self._bindings[key] = Prepared(self, evaluate, reuse)
+            self._bindings[key] = Prepared(
+                self,
+                evaluate,
+                reuse,
+                evaluate.native_domains if self.deployed else frozenset(),
+            )
             self._prepared.add(self._bindings[key])
         return self._bindings[key]
 
