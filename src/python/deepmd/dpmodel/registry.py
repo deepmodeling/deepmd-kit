@@ -96,15 +96,15 @@ def _builtins(kind: str) -> "ComponentFields | None":
 def class_registry(kind: str) -> type["PluginRegistry"]:
     """Import the implementation only when a caller needs a constructor."""
     if kind == "descriptor":
-        from deepmd.dpmodel.descriptor import BaseDescriptor as base
+        from deepmd.execution.descriptors import BaseDescriptor as base
     elif kind == "fitting":
-        from deepmd.dpmodel.fitting import BaseFitting as base
+        from deepmd.execution.heads import BaseFitting as base
     elif kind == "model":
         from deepmd.dpmodel.composition import BaseModel as base
     elif kind == "long_range":
-        from deepmd.dpmodel.long_range import BaseLongRange as base
+        from deepmd.execution.interactions import BaseLongRange as base
     elif kind == "interaction_kernel":
-        from deepmd.dpmodel.long_range import BaseInteractionKernel as base
+        from deepmd.execution.layers.radial import BaseInteractionKernel as base
     else:
         raise ValueError(f"Unknown model component category {kind!r}.")
     return base

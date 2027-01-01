@@ -203,20 +203,13 @@ class PluginRegistry:
         if class_type is None:
             return None
         from deepmd.dpmodel.registry import (
-            find,
+            installed_component,
         )
 
-        declaration = find(cls._registry_name, class_type)
+        declaration = installed_component(cls._registry_name, class_type)
         if declaration is None:
             return cls._lookup(class_type)
-        constructor = declaration.constructor
-        if constructor in cls._implementations:
-            return cls._implementations[constructor]
-        # An installed class can be the executable implementation itself.
-        # Its consumer can require additional methods on the graph path.
-        if cls._definitions is not None and cls._validate_plugin is not None:
-            cls._validate_plugin(constructor)
-        return constructor
+        return declaration.constructor
 
     @classmethod
     def get_class_by_type(cls, class_type: str) -> type:

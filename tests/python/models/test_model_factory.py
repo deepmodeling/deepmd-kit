@@ -11,6 +11,7 @@ import torch
 
 from deepmd.dpmodel import (
     build,
+    lookup,
 )
 from deepmd.dpmodel.composition import (
     BaseModel,
@@ -77,6 +78,8 @@ def test_tensor_construction(tensor_config: dict, kind: str) -> None:
     assert tensor_config == expected
     descriptor = model.get_descriptor()
     fitting = model.get_fitting_net()
+    assert type(descriptor) is lookup("descriptor", "hybrid").constructor
+    assert type(fitting) is lookup("fitting", kind).constructor
     assert descriptor.get_ntypes() == fitting.ntypes == 2
     assert descriptor.get_type_map() == fitting.get_type_map() == ["O", "H"]
     assert fitting.dim_descrpt == descriptor.get_dim_out()
