@@ -669,37 +669,33 @@ class HybridMuonOptimizer(Optimizer):
             weight = 1.0 - beta
             if skip is not None:
                 weight = torch.where(skip, 0.0, weight)
-            if not self._per_parameter_adam_clock:
-                clocks[0].lerp_(one, weight)
-            elif len(clocks) > 1:
+            if active.individual_clocks and len(clocks) > 1:
                 weights = weight if skip is None else [weight] * len(clocks)
                 torch._foreach_lerp_(clocks, [one] * len(clocks), weights)
             else:
-                for clock in clocks:
-                    clock.lerp_(one, weight)
+                clocks[0].lerp_(one, weight)
 
     def _adam_apply_updates(self, active: MuonGroup) -> None:
         """Apply the Adam increment with group or per-parameter corrections."""
         params = active.adam
         exp_avgs, exp_avg_sqs = active.averages, active.squares
         bias_correction1, bias_correction2 = active.corrections
-        group, lr_factor = active.group, active.adam_factor
+        # Repartitioning may change clock ownership. Keep the multiplication
+        # order identical for shared and individual corrections.
+        rate = active.group["lr_device"] * active.adam_factor
         if len(params) > 1:
-            if self._per_parameter_adam_clock:
+            if active.individual_clocks:
                 step_sizes = torch._foreach_reciprocal(bias_correction1)
-                torch._foreach_mul_(step_sizes, group["lr_device"] * lr_factor)
+                torch._foreach_mul_(step_sizes, rate)
                 root = torch._foreach_sqrt(bias_correction2)
             else:
-                step_size = group["lr_device"] * (lr_factor / bias_correction1[0])
+                step_sizes = bias_correction1[0].reciprocal() * rate
                 root = bias_correction2[0].sqrt()
             denom = torch._foreach_sqrt(exp_avg_sqs)
             torch._foreach_div_(denom, root)
             torch._foreach_add_(denom, ADAM_EPS)
             deltas = torch._foreach_div(exp_avgs, denom)
-            if self._per_parameter_adam_clock:
-                torch._foreach_mul_(deltas, step_sizes)
-            else:
-                torch._foreach_mul_(deltas, step_size)
+            torch._foreach_mul_(deltas, step_sizes)
 
             groups: dict[torch.dtype, list[int]] = {}
             for i, p in enumerate(params):
@@ -719,7 +715,7 @@ class HybridMuonOptimizer(Optimizer):
             bias_correction2,
             strict=True,
         ):
-            step_size = group["lr_device"] * (lr_factor / c1)
+            step_size = c1.reciprocal() * rate
             denom = sq.sqrt().div_(c2.sqrt()).add_(ADAM_EPS)
             delta = (avg / denom).mul_(step_size)
             p.add_(delta.to(p.dtype), alpha=-1)
@@ -765,11 +761,10 @@ class HybridMuonOptimizer(Optimizer):
                         del slot[key]
 
     def _restore_adam_clocks(self) -> None:
-        """Rebuild clock ownership from populated slots on the local partition."""
-        individual = (
-            self._multiple_tasks
-            or bool(self._selected_rows)
-            or any("bias_correction1" in slot for slot in self.state.values())
+        """Restore dense clocks from the local Adam and AdamW slots only."""
+        individual = self._multiple_tasks or any(
+            "bias_correction1" in self.state.get(self._parameters[index], {})
+            for index in self._adam_param_indices
         )
         has_group_clock = any("bias_correction1" in g for g in self.param_groups)
         if individual:
@@ -865,6 +860,7 @@ class HybridMuonOptimizer(Optimizer):
             corrections=corrections,
             muon=muon,
             matrix_capacity=route.matrix_capacity,
+            individual_clocks=self._per_parameter_adam_clock,
         )
 
     def _active_matrix(
@@ -930,7 +926,9 @@ class HybridMuonOptimizer(Optimizer):
     def _update_banks(self, index: int, clip: torch.Tensor | None) -> None:
         """Bind the active rows and reuse the dense tensor update equations."""
         group = self.param_groups[index]
-        active = MuonGroup(group, [], [], [], [], ([], []), [], 0)
+        active = MuonGroup(
+            group, [], [], [], [], ([], []), [], 0, individual_clocks=True
+        )
         partial = {}
         clocks = []
         for param, role, shape in self._routing[index].banks:

@@ -56,6 +56,8 @@ class MuonGroup:
     corrections: tuple[list[torch.Tensor], list[torch.Tensor]]
     muon: list[MuonMatrix]
     matrix_capacity: int
+    # Shared corrections repeat the same scalar address for each Adam tensor.
+    individual_clocks: bool
 
     @property
     def adam_factor(self) -> float:

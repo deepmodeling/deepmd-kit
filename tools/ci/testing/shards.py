@@ -14,6 +14,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -247,6 +248,28 @@ def _dependency_hashes(report: Path, wheel_hash: str) -> dict[str, str]:
     return hashes
 
 
+def _tile_compiler(report: Path) -> dict[str, dict[str, str]]:
+    """Verify the compiler prefix separately from the CUDA packages used by Torch."""
+    prefix = Path(sys.prefix)
+    installed = {
+        canonicalize_name(dist.name): dist.version
+        for dist in metadata.distributions(path=[str(prefix / "cutile")])
+    }
+    records = {}
+    for entry in json.loads(report.read_bytes())["install"]:
+        name = canonicalize_name(entry["metadata"]["name"])
+        records[name] = {
+            "version": entry["metadata"]["version"],
+            "sha256": entry["download_info"]["archive_info"]["hashes"]["sha256"],
+        }
+    versions = {name: record["version"] for name, record in records.items()}
+    if versions != installed or "nvidia-cuda-tileiras" not in installed:
+        raise ValueError(f"{report}: compiler packages differ from the installation")
+    if shutil.which("tileiras") != str(prefix / "bin/tileiras"):
+        raise ValueError(f"Expected the cuTile compiler launcher under {prefix}")
+    return records
+
+
 def _environment(resource: str, hashes: dict[str, str]) -> dict:
     device = "cpu" if resource == "cpu" else "cuda"
     if os.environ.get("DEVICE") != device:
@@ -343,6 +366,10 @@ def run_suite(
     identity["environment"] = _environment(
         suite["resource"], artifact.get("dependency_hashes", {})
     )
+    if "tile_compiler" in artifact:
+        if "nvidia-cuda-tileiras" in identity["environment"]["dependencies"]:
+            raise ValueError("cuTile compiler packages must be isolated from Torch")
+        identity["environment"]["tile_compiler"] = artifact["tile_compiler"]
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     if (output / "assignment.json").exists() or any(output.glob("report-*.json")):
@@ -473,6 +500,10 @@ def main(argv: list[str] | None = None, *, plugins: tuple[object, ...] = ()) -> 
         report = root / "build/install-report.json"
     if report is not None:
         artifact["dependency_hashes"] = _dependency_hashes(report, artifact["sha256"])
+        if args.target == "cuda-wide" and args.suite == "scientific":
+            artifact["tile_compiler"] = _tile_compiler(
+                report.with_name("cutile-report.json")
+            )
     return run_suite(
         root,
         plan,

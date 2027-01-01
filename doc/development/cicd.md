@@ -148,6 +148,16 @@ four-device selectors. Unset variables leave the selectors unchanged.
 The wide CUDA build and the portable Inductor suite use the cu130
 PyTorch wheel and follow the cu130 single-device selector.
 
+The wide CUDA tests also compile cuTile kernels. Their GPU must support
+both the cu130 build and Tile IR assembly (SM80, 86, 89, 90, 100 or 120).
+If the cu130 pool includes SM75, set `CUDA_WIDE_RUNNER_LABEL` to an
+additional label on compatible single-GPU runners. Only the wide tests
+use this extra label. The workflow installs `cuda-tile` in the test
+environment and the CUDA 13.3 compiler tools in a separate prefix.
+Only the `tileiras` process uses that toolkit. Torch and the extension
+retain their CUDA 13.0 runtime. Each shard reports the compiler package
+versions and wheel hashes separately from the runtime dependencies.
+
 Choose a pool whose devices match the target in
 `tools/release/targets.toml`. For example, SM120 is listed for cu130
 and absent from cu126. The single GPU that freezes a

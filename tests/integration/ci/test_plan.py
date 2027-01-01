@@ -132,6 +132,13 @@ def test_cuda_runner_labels(monkeypatch: pytest.MonkeyPatch) -> None:
             if suite != "compiled":
                 assert labels == ["ubuntu-22.04"]
 
+    constrained = select_checks(
+        event, None, targets, runners={**config, "CUDA_WIDE_RUNNER_LABEL": "tile"}
+    )["targets"]
+    assert constrained["cuda-wide"]["runners"]["scientific"] == [*single, "tile"]
+    for name in ("cu126", "cu130", "portable", "native-cpu"):
+        assert constrained[name] == selected[name]
+
     with pytest.raises(ValueError, match="NCCL_RUNNERS"):
         select_checks(event, None, targets, runners={"NCCL_RUNNERS": "[]"})
 

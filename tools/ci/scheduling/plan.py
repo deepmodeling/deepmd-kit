@@ -196,6 +196,10 @@ def select_checks(
         cuda_target = "cu130" if name in ("cuda-wide", "portable") else name
         label = runners.get(f"{cuda_target.upper()}_RUNNER_LABEL", "").strip()
         extra = [label] if label else []
+        if name == "cuda-wide":
+            wide = runners.get("CUDA_WIDE_RUNNER_LABEL", "").strip()
+            if wide and wide != label:
+                extra.append(wide)
         target["runners"] = {
             suite: ["ubuntu-22.04"]
             if spec["resource"] == "cpu"

@@ -132,6 +132,7 @@ def _worker_training_device(rank: int) -> None:
         assert dist.group.WORLD is group
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(default_device().type != "cuda", reason="Requires two CUDA devices")
 def test_training_restores_caller_device(tmp_path: Path) -> None:
     """Borrow NCCL across failed launches, direct training and a complete run."""

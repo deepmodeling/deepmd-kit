@@ -4,6 +4,9 @@
 from pathlib import (
     Path,
 )
+from types import (
+    SimpleNamespace,
+)
 
 import numpy as np
 import pytest
@@ -87,10 +90,85 @@ def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
             )
 
 
-def test_compressed_fixtures_require_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DEVICE", "cpu")
-    with pytest.raises(ValueError, match="requires a CUDA device"):
+def test_compressed_fixtures(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Check fixed-state inputs and reference layouts for the LAMMPS clients."""
+    from deepmd import (
+        deploy,
+        infer,
+    )
+    from deepmd.deploy.compression import (
+        compress,
+    )
+    from deepmd.deploy.freezer import (
+        _periodic_methods,
+    )
+    from deepmd.tensors.device import (
+        resolve_device,
+    )
+
+    # The LAMMPS jobs compile and reopen the archives. Exercise the generator
+    # here with the compressed models in memory on the requested device.
+    device = resolve_device()
+    models = {}
+
+    def collect(
+        model: torch.nn.Module, archive: Path, *, compression: str, periodic: str
+    ) -> SimpleNamespace:
+        assert archive.parent == tmp_path and archive not in models
+        assert compression == "required"
+        assert periodic == ("pme" if "periodic" in archive.name else "source")
+        assert model.definition.get("bridging_method") == (
+            "ZBL" if "bridged" in archive.name else None
+        )
+        model.to(device)
+        methods = _periodic_methods(model, periodic)
+        assert bool(methods) == (periodic == "pme")
+        description = compress(model, mode=compression)
+        assert description and description["tables"]
+        assert model.fixed_charge_spin == (0, 1)
+        models[archive] = model
+        info = SimpleNamespace(compression=description, periodic=methods)
+        return SimpleNamespace(info=info)
+
+    open_session = infer.open_session
+
+    def predict(path: Path) -> infer.Session:
+        return open_session(models[path], device=device)
+
+    monkeypatch.setenv("DEEPMD_TEST_MODEL_DIR", str(tmp_path))
+    monkeypatch.setattr(deploy, "freeze", collect)
+    monkeypatch.setattr(infer, "open_session", predict)
+    gen_dpa4c_long_range.main(task="compressed")
+
+    assert set(models) == {
+        tmp_path / f"deeppot_dpa4c_long_range{suffix}_compressed.pt2"
+        for suffix in ("", "_periodic", "_periodic_bridged")
+    }
+    for archive in models:
+        sections = read_expected_ref(archive.with_suffix(".expected"))
+        assert set(sections) == (
+            {"periodic", "cluster"}
+            if "periodic" in archive.name
+            else {"default", "explicit"}
+        )
+        for fields in sections.values():
+            assert {key: value.size for key, value in fields.items()} == {
+                "expected_e": 6,
+                "expected_f": 18,
+                "expected_v": 54,
+            }
+
+
+@pytest.mark.cpu_ci
+def test_compressed_fixtures_reject_unavailable_cuda(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("DEEPMD_TEST_MODEL_DIR", str(tmp_path))
+    monkeypatch.setenv("DEVICE", "cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Requested device 'cuda' is unavailable"):
         gen_dpa4c_long_range.main(task="compressed")
+    assert not list(tmp_path.iterdir())
 
 
 def test_reference_rejects_nonfinite_fields(tmp_path: Path) -> None:

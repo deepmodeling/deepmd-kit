@@ -102,6 +102,61 @@ def test_delayed_adam_activation_matches_restart(multiple_tasks: bool) -> None:
         torch.testing.assert_close(resumed_p, params, rtol=0.0, atol=0.0)
 
 
+def test_adam_clock_split_preserves_adjusted_updates() -> None:
+    """Splitting a shared clock preserves the rounding of an adjusted Adam step."""
+    params = [torch.nn.Parameter(torch.zeros(2)) for _ in range(3)]
+    roles = ("adam", "adam", "adam")
+    opt = HybridMuonOptimizer(params, lr=0.037, lr_adjust=1.25)
+    opt.bind_parameters(params, roles)
+    for _ in range(4):
+        _step(params, opt, slice(2))
+
+    resumed = deepcopy(params)
+    split = HybridMuonOptimizer(resumed)
+    split.bind_parameters(resumed, roles)
+    split.load_state_dict(deepcopy(opt.state_dict()))
+    _step(params, opt, slice(2))
+    _step(resumed, split, slice(None))
+    torch.testing.assert_close(resumed[:2], params[:2], rtol=0, atol=0)
+
+
+def test_adam_rows_keep_independent_clocks_on_restart() -> None:
+    """Dense Adam slots share a clock even as AdamW rows enter and leave."""
+    device = default_device()
+    dense = [torch.nn.Parameter(torch.ones(2, device=device)) for _ in range(2)]
+    bank = torch.nn.Parameter(torch.ones(3, 2, device=device))
+    params = [*dense, bank]
+    rows = {bank: ()}
+    opt = HybridMuonOptimizer(params, lr=_LR, weight_decay=_DECAY)
+    opt.bind_parameters(params, ("adam", "adam", "adamw"), selected_rows=rows)
+    reference = [torch.nn.Parameter(row.detach().clone()) for row in bank]
+    adamw = torch.optim.AdamW(
+        reference, lr=_LR, betas=(0.9, 0.95), weight_decay=_DECAY, eps=1e-20
+    )
+    counts = torch.zeros(len(bank), device=device)
+    for step, active in enumerate(((2, 0), (1, 2), (), (0, 1)), start=1):
+        if step == 3:
+            opt.load_state_dict(deepcopy(opt.state_dict()))
+        rows[bank] = active
+        for param in params:
+            param.grad = torch.full_like(param, (-0.8) ** step)
+        for index, row in enumerate(reference):
+            row.grad = bank.grad[index] if index in active else None
+        opt.step()
+        adamw.step()
+        counts[list(active)] += 1
+        state = opt.state[bank]
+        torch.testing.assert_close(state["step"], counts, rtol=0, atol=0)
+        for index, beta in enumerate((0.9, 0.95), start=1):
+            key = f"bias_correction{index}"
+            assert all(key not in opt.state[p] for p in dense)
+            torch.testing.assert_close(
+                opt.param_groups[0][key], counts.new_tensor(1 - beta**step)
+            )
+            torch.testing.assert_close(state[key], 1 - beta**counts)
+        torch.testing.assert_close(bank, torch.stack(reference), rtol=0, atol=1e-6)
+
+
 @pytest.mark.parametrize("multiple_tasks", [False, True])
 def test_large_finite_updates(multiple_tasks: bool) -> None:
     """Scaling an aligned gradient preserves direction and the Adam first step."""

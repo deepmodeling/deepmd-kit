@@ -54,6 +54,7 @@ jobs:
           MPI_GPU_RUNNERS: ${{ vars.MPI_GPU_RUNNERS }}
           CU126_RUNNER_LABEL: ${{ vars.CU126_RUNNER_LABEL }}
           CU130_RUNNER_LABEL: ${{ vars.CU130_RUNNER_LABEL }}
+          CUDA_WIDE_RUNNER_LABEL: ${{ vars.CUDA_WIDE_RUNNER_LABEL }}
         run: python -m tools.ci.scheduling.plan "$BASE" --output plan.json
       - name: Share one timing snapshot across all scientific workers
         if: fromJSON(steps.select.outputs.checks).validate_portable

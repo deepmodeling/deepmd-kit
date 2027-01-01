@@ -108,6 +108,7 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.parametrize("wide", [False, True])
 def test_zonal_accumulation(wide: bool) -> None:

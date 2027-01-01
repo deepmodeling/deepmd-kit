@@ -39,7 +39,6 @@ The supplied `deployment/lammps/water/in.lammps` evaluates the first periodic
 water frame with `run 0`. Pass the pair style and archive with `-var`.
 Setting `tag` writes a high-precision force dump in atom ID order. Choose
 a fresh tag and use it for the log, screen output and Python check.
-Use `deployment/lammps/water/check.py` from the packaged example.
 
 For GPU or Kokkos execution continue with
 `dp skills read deepmd-lammps references/gpu.md`. For CPU run
@@ -61,10 +60,11 @@ The warning that atoms will not move is expected for `run 0`. Expect 192
 atoms, `PotEng` near −29888.07 eV for the two-step CPU example, and types
 1 and 2 mapped to O and H in `pair_coeff * * O H`.
 
-`check_water.py` compares `cpu.log` and `cpu.dump` with Python on the same
-frame and archive. It checks the cell, IDs, types, coordinates, total energy,
-all forces and six global pressure-derived virial components. It locates the
-largest absolute errors by atom ID and force direction or virial component.
+`deployment/lammps/water/check.py` compares `cpu.log` and `cpu.dump` with
+Python on the same frame and archive. It checks the cell, IDs, types,
+coordinates, total energy, all forces and six global pressure-derived virial
+components. It locates the largest absolute errors by atom ID and force
+direction or virial component.
 This single-precision example uses limits of 0.0001 eV for energy and virial
 and 0.00001 eV/Å for force. Stop on a failed check and inspect the first
 discrepancy. Six global pressure components cannot verify the off-diagonal

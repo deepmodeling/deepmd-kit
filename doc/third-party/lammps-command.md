@@ -49,7 +49,8 @@ python -m deployment.lammps.water.check model.pt2 cpu
 
 Single-precision evaluation can change the last digits. For larger
 differences, check the model, element assignments and periodic images.
-`check_water.py` verifies only the six global pressure components; see
+`deployment/lammps/water/check.py` verifies the six global pressure components.
+See
 [Compute per-atom stress and heat flux](#compute-per-atom-stress-and-heat-flux)
 for asymmetric nine-component per-atom virials.
 

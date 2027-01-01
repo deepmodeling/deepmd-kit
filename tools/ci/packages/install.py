@@ -290,6 +290,39 @@ def _default(wheel: Path, inputs: list[str], work: Path, record: dict) -> None:
         _mismatch(wheel, wheels, record, checks / "check_cuda.py", work, result)
 
 
+def _install_tile_compiler() -> None:
+    """Keep cuTile's compiler separate from the CUDA runtime pinned by Torch."""
+    prefix = Path(sys.prefix)
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "--target",
+            prefix / "cutile",
+            "--report",
+            "build/cutile-report.json",
+            "cuda-toolkit[nvcc,nvvm,tileiras]==13.3.1",
+        ],
+        check=True,
+    )
+    # tileiras also resolves its tools through CUDA_HOME. Scope the toolkit
+    # to this subprocess so other compilers still see the runner's SDK.
+    launcher = prefix / "bin/tileiras"
+    with launcher.open("x") as stream:
+        stream.write(
+            "#!/bin/sh\n"
+            'export CUDA_HOME="${0%/*}/../cutile/nvidia/cu13"\n'
+            'export PATH="$CUDA_HOME/bin:$PATH"\n'
+            'exec "$CUDA_HOME/bin/tileiras" "$@"\n'
+        )
+    launcher.chmod(0o755)
+    subprocess.run([launcher, "--version"], check=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target")
@@ -317,6 +350,7 @@ def main() -> None:
             _default(wheel, [*dependencies, str(wheel)], Path(temporary), record)
         return
 
+    Path("build").mkdir(exist_ok=True)
     consumer = args.consumer
     extras = []
     if consumer not in {"c", "cpu-api", "mpi-client", "water", "freeze"}:
@@ -353,9 +387,11 @@ def main() -> None:
         "water",
     ):
         dependencies.append("cmake>=3.25.2")
+    if args.target == "cuda-wide" and consumer == "scientific":
+        dependencies.append("cuda-tile==1.9.0")
+        _install_tile_compiler()
     groups = f"[{','.join(extras)}]" if extras else ""
     dependencies.append(f"deepmd-kit{groups} @ {wheel.as_uri()}")
-    Path("build").mkdir(exist_ok=True)
     subprocess.run(
         [
             sys.executable,

@@ -421,7 +421,7 @@ def test_zero_stage_1_keeps_weights_out_of_optimizer_state(tmp_path: Path) -> No
         ]
 
 
-def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dict:
+def _worker_zero_stage_muon_split_clock(_rank: int, data: tuple[str, str]) -> dict:
     """Reconcile HybridMuon Adam clocks when only rank 0 splits under ZeRO-1."""
 
     def make_config(numb_steps: int, *, with_energy: bool) -> dict:
@@ -485,15 +485,14 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
     dist.barrier()
 
     local = phase2.optimizer.optim
+    # Record rank-local ownership before restart. Check it in the parent after
+    # both ranks complete the collectives for the next update and checkpoint.
+    split = local._per_parameter_adam_clock
     live_unsplit_adam = sum(
         1
         for slot in local.state.values()
         if "exp_avg" in slot and "bias_correction1" not in slot
     )
-    # Rank 0 split onto per-parameter clocks; rank 1 remains live on the group clock.
-    assert local._per_parameter_adam_clock == (rank == 0)
-    if rank == 1:
-        assert live_unsplit_adam > 0
 
     ckpt4 = torch.load("model.ckpt-4.pt", map_location="cpu", weights_only=True)
     group4 = ckpt4["optimizer"]["param_groups"][0]
@@ -546,7 +545,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
         )
     phase2.close()
     resumed.close()
-    return {"live_unsplit_adam": live_unsplit_adam}
+    return {"split": split, "live_unsplit_adam": live_unsplit_adam}
 
 
 def test_zero_stage_1_reconciles_split_muon_adam_clocks(
@@ -555,5 +554,7 @@ def test_zero_stage_1_reconciles_split_muon_adam_clocks(
     first, second = run_two_ranks(
         _worker_zero_stage_muon_split_clock, data, shared=True
     )
+    assert first["split"]
+    assert not second["split"]
     assert first["live_unsplit_adam"] == 0
     assert second["live_unsplit_adam"] > 0

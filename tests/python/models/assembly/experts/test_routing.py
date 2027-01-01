@@ -23,6 +23,9 @@ from deepmd.dpmodel.composition.evaluation.selection import (
 from deepmd.dpmodel.composition.terms.linear import (
     learned_atomic_models,
 )
+from deepmd.dpmodel.conditions.charge_state import (
+    CHARGE_OFFSET,
+)
 from deepmd.dpmodel.nn.experts.linear import (
     is_expert_parameter,
 )
@@ -122,9 +125,13 @@ def _assert_oxygen_experts(
     """Check participation and gradient support independently in the seeded models."""
     atomic = model.atomic_model
     leaf = atomic.descriptor
+    conditions = leaf.charge_spin_embedding
     expected = {
         leaf.type_embedding.adam_type_embedding: table_rows,
         leaf.env_seed_embedding.env_type_embed.adam_type_embedding: table_rows,
+        # Both tasks use the default neutral singlet on every frame.
+        conditions.charge_embedding.adam_type_embedding: (CHARGE_OFFSET,),
+        conditions.spin_embedding.adam_type_embedding: (1,),
     }
     for component, config in ((leaf, descriptor), (atomic.fitting_net, fitting)):
         if config is None:
