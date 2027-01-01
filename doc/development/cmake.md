@@ -73,16 +73,6 @@ includes for `long_range/sources.cmake` and `train/sources.cmake`, use
 `deepmd_op_pt`. Register the program's `Program::Builder` with
 `register_model`.
 
-In `src/python/deepmd/execution/programs/training.py`,
-`resolve_training_engine` passes a `TrainingRequest` to the module
-returned by the descriptor's `training_engine()`. Implement
-`bind_training(task)` on that module. Pass the kernel module and the
-request to `bind_training(engine, task)` in
-`src/python/deepmd/execution/programs/gpu/nv/engine.py`. It selects a
-native model or a native descriptor with a separate readout.
-Return `None` for an unsupported request. `CUDATrainingEngine.accepts`
-checks the actual batch layout before execution.
-
 With `DP_CUDA_TRAIN=2`, trace the registered operator on an eligible
 batch. Compare outputs and parameter gradients with level 0. Check that
 an unsupported request still runs through the tensor program.

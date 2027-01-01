@@ -35,7 +35,6 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
-    expert_atomic_models,
 )
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
@@ -583,14 +582,6 @@ def _validate_hessian_model(model: torch.nn.Module, loss: EnergyLoss) -> None:
             "Finite differences require deterministic forces. "
             f"Set {', '.join(sorted(dropout))} to 0."
         )
-    for learned in expert_atomic_models(model):
-        for component in (learned.descriptor, learned.fitting_net):
-            moe = component.expert_options().get("moe")
-            if moe and moe["element"] and moe["mat_prob"]:
-                raise ValueError(
-                    "Finite differences require deterministic expert routing. "
-                    "Set moe.mat_prob to 0."
-                )
 
 
 def _freeze_descriptors(

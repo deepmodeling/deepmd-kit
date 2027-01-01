@@ -54,12 +54,15 @@ def test_projected_hessian_training(preset: str) -> None:
     from deepmd.options import (
         DEFAULT_TASK_KEY,
     )
+    from deepmd.structures import (
+        AtomicFrames,
+    )
     from deepmd.train.loss import (
         EnergyLoss,
     )
     from deepmd.train.objective import (
         TrainingObjective,
-        forward_hessian_objective,
+        predict,
     )
     from deepmd.train.tasks import (
         TrainingTask,
@@ -174,9 +177,12 @@ def test_projected_hessian_training(preset: str) -> None:
             key, metric = "hvp", "rmse_hvp"
             data = {"hvp_probe": probes, "hvp": torch.zeros_like(probes)}
         wrapper = supervised(1.0, options)
-        objective = wrapper.tasks[DEFAULT_TASK_KEY].loss
         batch_labels = labels | data
-        loss, metrics, _, _ = wrapper(coord, atype, label=batch_labels, cur_lr=1.0)
+        geometries = []
+        loss, metrics, _, _ = wrapper(
+            coord, atype, label=batch_labels, cur_lr=1.0, geometries=geometries
+        )
+        assert len(geometries) == (5 if options and "displacement" in options else 1)
         center_loss, _, _, _ = baseline(coord, atype, label=labels, cur_lr=1.0)
         extra = loss - center_loss
         actual_gradient = gradients(extra)
@@ -198,23 +204,17 @@ def test_projected_hessian_training(preset: str) -> None:
             atol=0.0,
             rtol=tol,
         )
-        inputs = {
-            "coord": coord,
-            "atype": atype,
-            "n_node": None,
-            "do_atomic_virial": False,
-        }
-        with wrapper.matmul_precision.projected(objective.hessian_method):
-            output = forward_hessian_objective(
-                model,
-                inputs,
-                batch_labels,
-                objective.hvp,
-                request=objective.required_outputs,
-            )
+        output = predict(
+            wrapper.tasks[DEFAULT_TASK_KEY].training_evaluator,
+            AtomicFrames(coord, atype),
+            probe=batch_labels.get("hvp_probe"),
+        )
         for field in ("energy", "force", "virial"):
             torch.testing.assert_close(
-                output[field], center[field], rtol=1e-10, atol=1e-12
+                output[field],
+                center[field].reshape_as(output[field]),
+                rtol=1e-10,
+                atol=1e-12,
             )
         assert output[key].shape == expected.shape
         assert (output[key] - expected).norm() <= tol * expected.norm()
@@ -410,14 +410,20 @@ def test_compiled_mixed_hessian_step(
 
 def test_curvature_follows_coordinate_precision() -> None:
     """Mixed-precision directions must not change the precision of a prediction."""
+    from deepmd import (
+        execution,
+    )
     from deepmd.execution.bindings.factory import (
         get_model,
     )
-    from deepmd.execution.programs.graph import (
-        finite_difference_hvp,
-    )
     from deepmd.execution.runtime import (
         env,
+    )
+    from deepmd.structures import (
+        AtomicFrames,
+    )
+    from deepmd.train.objective import (
+        predict,
     )
 
     model = get_model(se_a_water_model()).cpu().eval()
@@ -434,11 +440,62 @@ def test_curvature_follows_coordinate_precision() -> None:
 
     result = forward_graph(model, coord, atype, compute_hessian=True)
     exact = forward_graph(model, coord, atype, probes=probes)
-    finite = finite_difference_hvp(
-        model, coord, atype=atype, probes=probes, displacement=1e-3
+    evaluator = execution.bind(
+        model,
+        execution.Request(("hvp",), hvp_method="finite_difference", step=1e-3),
+        coord.device,
+        graph_method="dense",
     )
+    finite = predict(evaluator, AtomicFrames(coord, atype), probe=probes)
     assert result["hessian"].dtype == result["force"].dtype == dtype
     expected = (result["hessian"] @ probes.to(dtype).flatten(1, 2)).reshape_as(probes)
     assert torch.count_nonzero(expected)
     torch.testing.assert_close(exact["hvp"], expected, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(finite["hvp"], expected, rtol=1e-2, atol=1e-2)
+
+
+def test_joint_curvature_restores_both_cartesian_axes() -> None:
+    """A hole between real atoms disappears from each physical Hessian axis."""
+    from deepmd import (
+        execution,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from deepmd.structures import (
+        AtomicFrames,
+    )
+    from deepmd.train.objective import (
+        predict,
+    )
+
+    model = get_model(se_a_water_model()).cpu().eval()
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=torch.float64
+    ).expand(2, -1, -1)
+    types = torch.tensor([[0, 1, 1], [0, -1, 1]])
+    frames = AtomicFrames(coord, types)
+    directions = torch.arange(30, dtype=coord.dtype).reshape(5, 3, 2) / 30
+    request = execution.Request(("hessian", "hvp"), parameter_gradients=("hvp",))
+    evaluate = execution.bind(model, request, coord.device, graph_method="dense")
+    joint = evaluate(frames, hvp_probe=directions)
+    reference = execution.bind(model, request, coord.device)(
+        frames, hvp_probe=directions
+    )
+    torch.testing.assert_close(dict(joint), dict(reference))
+    weights = tuple(p for p in model.parameters() if p.requires_grad)
+    torch.testing.assert_close(
+        torch.autograd.grad(joint["hvp"].square().sum(), weights, allow_unused=True),
+        torch.autograd.grad(
+            reference["hvp"].square().sum(), weights, allow_unused=True
+        ),
+    )
+
+    probes = coord.new_zeros((*coord.shape, 2))
+    probes[types >= 0] = directions
+    padded = predict(evaluate, frames, probe=probes)
+    assert padded["hessian"].shape == (2, 9, 9)
+    assert not padded["hessian"][1, 3:6].any()
+    assert not padded["hessian"][1, :, 3:6].any()
+    product = padded["hessian"] @ probes.flatten(1, 2)
+    torch.testing.assert_close(product.reshape_as(probes), padded["hvp"])

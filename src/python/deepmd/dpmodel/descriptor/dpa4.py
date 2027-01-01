@@ -2146,6 +2146,21 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             self.output_ffn,
         ]
 
+    def propagated_element_banks(self) -> list[tuple[list[Any], tuple[float, ...]]]:
+        """Trace each bank through the subsequent neighbor projections.
+
+        Each block mixes neighbors before its feed-forward layers. The final
+        feed-forward layers and the readout therefore depend on element weights
+        only at the center. The shared router serves every active unit.
+        """
+        paths = []
+        for i, block in enumerate(self.blocks[:-1]):
+            maps = [layer for unit in block.ffns for layer in unit.expert_maps()]
+            if maps:
+                radii = tuple(reversed(self.block_rcut[i + 1 :]))
+                paths.append((self._element_parameters(maps), radii))
+        return paths
+
     def router_reads_state(self) -> bool:
         """Whether the router reads the charge/spin state of the frames."""
         return self.expert_router is not None and self.add_chg_spin_ebd

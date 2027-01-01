@@ -19,6 +19,9 @@ from typing import (
 import torch
 import torch.distributed as dist
 
+from deepmd import (
+    execution,
+)
 from deepmd.config.training import (
     DEFAULT_FULL_VAL_START,
     full_validation_modes,
@@ -42,12 +45,6 @@ from deepmd.device import (
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
 )
-from deepmd.execution.programs.executor import (
-    ModelExecutor,
-)
-from deepmd.execution.programs.graph import (
-    forward_graph,
-)
 from deepmd.execution.runtime import (
     env,
 )
@@ -59,6 +56,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.metrics.errors import (
     energy_outputs,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.loss.ener import (
     EnergyLoss,
@@ -203,14 +203,10 @@ class _ValidationModel:
         auto_batch_size: AutoBatchSize,
     ) -> None:
         self.model = task.model
-        self.executor = task.executor
+        self.compile_validation = task.compile_validation
+        self._evaluators = {}
         if model_ema is not None:
             self.model = model_ema.model_for_validation(task.model)
-            self.executor = (
-                ModelExecutor(self.model, task_key=task.key, compile_eval=True)
-                if task.executor is not None and task.executor.compile_eval
-                else None
-            )
         self.auto_batch_size = auto_batch_size
         self.profile = task.loss.validation_profile
         self.included_types = included_types
@@ -237,12 +233,19 @@ class _ValidationModel:
         """Apply the task executor and transfer only the requested observations."""
         nframes, natoms = atype.shape
 
-        fields = request
+        fields = request.difference(("mask", "mask_mag"))
         count_included = "energy" in request and self.included_types is not None
         if "atom_ener_coeff" in conditions:
-            fields = request.difference(("energy",)).union(("atom_energy", "mask"))
-        elif count_included:
-            fields = request.union(("mask",))
+            fields = fields.difference(("energy",)).union(("atom_energy",))
+        if fields not in self._evaluators:
+            self._evaluators[fields] = execution.bind(
+                self.model,
+                execution.Request(tuple(sorted(fields))),
+                env.DEVICE,
+                graph_method=getattr(self.model, "neighbor_graph_method", "dense"),
+                compile=self.compile_validation,
+            )
+        evaluate = self._evaluators[fields]
 
         def predict_batch(
             positions: np.ndarray,
@@ -250,20 +253,29 @@ class _ValidationModel:
             atom_ener_coeff: np.ndarray | None = None,
             **batch: np.ndarray,
         ) -> dict[str, np.ndarray]:
-            # Force and virial evaluation differentiates the energy internally.
-            output = forward_graph(
-                self.model,
+            cell = batch.pop("box", None)
+            frames = AtomicFrames(
                 torch.as_tensor(
                     positions, dtype=GLOBAL_PT_FLOAT_PRECISION, device=env.DEVICE
                 ),
                 torch.as_tensor(types, dtype=torch.long, device=env.DEVICE),
-                request=fields,
-                executor=self.executor,
-                **{name: to_torch_tensor(value) for name, value in batch.items()},
+                pbc=cell is not None,
+                cell=to_torch_tensor(cell) if cell is not None else None,
+                conditions={
+                    name: to_torch_tensor(value) for name, value in batch.items()
+                },
             )
+            result = evaluate(frames)
+            output = dict(result)
+            if "atom_energy" in fields:
+                output["mask"] = result.valid("atom_energy")
+            elif count_included:
+                output["mask"] = result.contributions("energy")
+            if "force_mag" in fields:
+                output["mask_mag"] = result.valid("force_mag")
             # Sum on the execution device. Only the frame energies and,
             # for restricted heads, their denominators cross to the host.
-            predicted = {key: output[key].detach() for key in request if key in fields}
+            predicted = {key: output[key].detach() for key in request if key in output}
             if atom_ener_coeff is not None:
                 predicted["energy"] = weighted_energy(
                     output, to_torch_tensor(atom_ener_coeff), natoms

@@ -31,9 +31,6 @@ from deepmd.execution.bindings.state import (
 from deepmd.execution.checkpoint import (
     read_checkpoint,
 )
-from deepmd.execution.programs.graph import (
-    forward_graph,
-)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -42,6 +39,9 @@ from deepmd.infer.session.torch import (
 )
 from deepmd.metrics.reduction import (
     MetricTotal,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train import (
     run,
@@ -753,13 +753,27 @@ def test_compiled_silu_validation(water: dict) -> None:
     with paired_trainers(water) as (eager, compiled):
         eager.wrapper.eval()
         compiled.wrapper.eval()
-        inputs, _ = eager.next_batch()
+        inputs, labels = eager.next_batch()
         reference = eager.tasks["Default"].model(**inputs)
-        executor = compiled.tasks["Default"].executor
-        actual = forward_graph(executor.model, **inputs, executor=executor)
-        assert executor._graphs
-        assert not actual["energy"].requires_grad
-        assert_compiled_predictions_match(actual, reference)
+        task = compiled.tasks["Default"]
+        compiled.wrapper(**inputs, cur_lr=1.0, label=labels)
+        evaluate = task.validation_evaluator
+        assert evaluate.executor._graphs and not task.executor._graphs
+        types = inputs["atype"]
+        box = inputs.get("box")
+        frames = AtomicFrames(
+            inputs["coord"].reshape(*types.shape, 3),
+            types,
+            pbc=box is not None,
+            cell=box.reshape(-1, 3, 3) if box is not None else None,
+        )
+        actual = evaluate(frames)
+        assert not any(value.requires_grad for value in actual.values())
+        assert_compiled_predictions_match(
+            {name: value.reshape_as(reference[name]) for name, value in actual.items()},
+            {name: reference[name] for name in actual},
+            outputs=("energy", "force", "virial"),
+        )
 
 
 @pytest.mark.parametrize(

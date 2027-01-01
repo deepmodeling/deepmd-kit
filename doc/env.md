@@ -127,10 +127,9 @@ of these settings.
 :::{envvar} DP_CUDA_TRAIN
 
 The default `0` disables optional CUDA training kernels. Level `1` enables
-individual operators. Level `2` also allows whole-model execution when
-the descriptor provides a training engine that supports the requested
-outputs and derivatives. For built-in models, levels `1` and `2` enable
-the same operators.
+supported operators. Level `2` also permits a whole-model kernel when it
+covers the requested outputs and derivatives. Built-in models use the
+same operators at levels `1` and `2`.
 :::
 
 :::{envvar} DP_TRITON_TRAIN

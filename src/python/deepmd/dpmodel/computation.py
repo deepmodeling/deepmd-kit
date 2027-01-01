@@ -16,6 +16,9 @@ from typing import (
     Protocol,
 )
 
+from deepmd.dpmodel.array_api import (
+    xp_uniform,
+)
 from deepmd.quantities import (
     Array,
     Output,
@@ -94,7 +97,15 @@ class GraphComputation(Protocol):
         index: Array,
         *,
         bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        mat_draws: tuple[Array | None, ...] | None = None,
     ) -> DirectValues: ...
+
+
+def sample_mat(
+    terms: tuple[bool, ...], like: Array, nframes: int
+) -> tuple[Array | None, ...]:
+    """Draw once per physical frame and expert term in learned-term order."""
+    return tuple(xp_uniform(like, nframes) if active else None for active in terms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +127,7 @@ class Computation:
     frame_requirements: FrameRequirements = field(default_factory=FrameRequirements)
     deterministic: bool = False
     type_map: tuple[str, ...] | None = None
+    mat_terms: tuple[bool, ...] = ()
     neighborhood: Neighborhood | None = None
     virial_geometry: (
         Callable[
@@ -127,6 +139,12 @@ class Computation:
     magnetic_mask: Callable[[Array], Array] | None = None
     site_offsets: Callable[[AtomicFrames], Array] | None = None
     observe_contacts: Callable[["NeighborGraph", Array], None] | None = None
+
+    def draw_mat(self, like: Array, nframes: int) -> tuple[Array | None, ...] | None:
+        """Sample one routing decision for the prediction and its parameter pullback."""
+        if not self.mat_terms:
+            return None
+        return sample_mat(self.mat_terms, like, nframes)
 
 
 class Model(Protocol):

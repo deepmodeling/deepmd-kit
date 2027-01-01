@@ -314,10 +314,8 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
 def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
     """Contact tables are live inputs, while a vacuum reference changes the trace."""
     from deepmd.execution.programs.executor import (
-        compile_tasks,
-    )
-    from deepmd.execution.programs.training import (
-        bind_training,
+        ModelExecutor,
+        share_task_graphs,
     )
 
     tasks = {}
@@ -344,11 +342,8 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
     )
     atype = torch.tensor([0, 1, 1], device=env.DEVICE)
     n_node = torch.tensor([3], device=env.DEVICE)
-    executors = compile_tasks(
-        tasks,
-        {key: bind_training(model, env.DEVICE) for key, model in tasks.items()},
-        compile_eval=False,
-    )
+    executors = {key: ModelExecutor(model) for key, model in tasks.items()}
+    share_task_graphs(executors)
 
     def evaluate(key: str) -> torch.Tensor:
         model = tasks[key]

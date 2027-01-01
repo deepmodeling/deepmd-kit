@@ -13,12 +13,11 @@ from typing import (
 
 import torch
 
+from deepmd import (
+    execution,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
-)
-from deepmd.execution.programs.graph import (
-    finite_difference_hvp,
-    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -29,73 +28,121 @@ from deepmd.execution.runtime.precision import (
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 from deepmd.train.loss.reduction import (
     BatchMetrics,
 )
 
 if TYPE_CHECKING:
-    from deepmd.config.loss import (
-        HVPConfig,
+    from deepmd.execution.binding import (
+        Evaluator,
     )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
-    )
-    from deepmd.execution.programs.executor import (
-        ModelExecutor,
-    )
-    from deepmd.execution.programs.training import (
-        TrainingPlan,
     )
     from deepmd.train.tasks import (
         TrainingTask,
     )
 
 
-@torch.enable_grad()
-def forward_hessian_objective(
-    model: torch.nn.Module,
-    inputs: dict[str, Any],
-    labels: dict[str, torch.Tensor],
-    config: HVPConfig | None,
+def bind_objective(
+    task: TrainingTask,
+    device: torch.device,
     *,
-    executor: ModelExecutor | None = None,
-    request: frozenset[str] | None = None,
-    training_plan: TrainingPlan | None = None,
-) -> dict[str, torch.Tensor]:
-    """Evaluate the center targets and either a full Hessian or its projections."""
-    if request is None and training_plan is not None:
-        request = training_plan.request
-    if config is None:
-        if "hessian" not in labels:
-            raise ValueError("Full Hessian training requires a hessian label")
-        return forward_graph(
-            model,
-            executor=executor,
-            request=request,
-            training_plan=training_plan,
-            compute_hessian=True,
-            **inputs,
+    training: bool,
+    compile: bool,
+) -> Evaluator:
+    """Bind all physical outputs that can receive supervision in this schedule."""
+    objective = task.loss
+    requested = objective.required_outputs
+    if requested is None:
+        requested = set(task.model.output_specs) - set(task.model.responses)
+    outputs = tuple(
+        sorted(
+            requested.difference({"mask", "mask_mag"} - task.model.output_specs.keys())
         )
-
-    probes = labels["hvp_probe"]
-    if inputs.get("do_atomic_virial", False):
-        raise ValueError("HVP training supports frame virials only")
-    tensors = {**inputs, "executor": executor, "training_plan": training_plan}
-    coord = tensors.pop("coord").detach()
-    if probes.shape != (*inputs["atype"].shape, 3, config.num_probes):
-        raise ValueError("loss.hvp expects one (3, num_probes) tensor per atom")
-    if config.method == "exact":
-        return forward_graph(model, coord, probes=probes, request=request, **tensors)
-
-    assert config.displacement is not None
-    return finite_difference_hvp(
-        model,
-        coord,
-        probes=probes,
-        displacement=config.displacement,
-        request=request,
-        **tensors,
     )
+    hvp = objective.hvp if objective.hessian_method is not None else None
+    request = execution.Request(
+        outputs=outputs,
+        parameter_gradients=outputs if training else (),
+        hvp_method=hvp.method if hvp is not None else "exact",
+        step=hvp.displacement
+        if hvp is not None and hvp.method == "finite_difference"
+        else None,
+    )
+    return execution.bind(
+        task.model,
+        request,
+        device,
+        graph_method=getattr(task.model, "neighbor_graph_method", "dense"),
+        compile=compile,
+    )
+
+
+def predict(
+    evaluate: Evaluator,
+    frames: AtomicFrames,
+    *,
+    probe: torch.Tensor | None = None,
+    prepared_batch: BatchGraph | None = None,
+    geometries: list[BatchGraph] | None = None,
+    mat_draws: tuple[torch.Tensor | None, ...] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Align execution results to the objective's supervised atom and frame axes."""
+    types = frames.atom_types
+    if probe is not None:
+        rows = torch.nonzero(types.reshape(-1) >= 0, as_tuple=True)[0]
+        compact = probe.reshape(types.numel(), 3, probe.shape[-1])[rows].to(
+            frames.positions.dtype
+        )
+    result = evaluate(
+        frames,
+        hvp_probe=compact if probe is not None else None,
+        prepared_batch=prepared_batch,
+        mat_draws=mat_draws,
+        geometries=geometries,
+    )
+    prediction = dict(result)
+    if (name := evaluate.responses.hessian) is not None:
+        matrix = result[name]
+        if isinstance(matrix, tuple) or matrix.shape[-1] != 3 * types.shape[1]:
+            # Hessian labels retain both original slot axes, including holes.
+            components = (types >= 0).repeat_interleave(3, dim=1)
+            valid = components[:, :, None] & components[:, None, :]
+            values = torch.cat([block.flatten() for block in matrix])
+            prediction[name] = values.new_zeros(valid.shape).masked_scatter(
+                valid, values
+            )
+    if probe is not None:
+        products = result["hvp"]
+        expanded = products.new_zeros((types.numel(), 3, probe.shape[-1]))
+        prediction["hvp"] = expanded.index_copy(0, rows, products).reshape_as(probe)
+    if frames.slot_offsets is not None:
+        prediction["n_node"] = frames.slot_offsets.diff()
+    if evaluate.responses.force_mag is not None:
+        prediction["mask_mag"] = result.valid(evaluate.responses.force_mag)
+    if (spin := frames.conditions.get("spin")) is not None:
+        prediction["spin"] = spin.values
+    # Only sites participating in the selected task enter its objective.
+    # The physical coordinate response can also be nonzero on other sites.
+    for name in result:
+        mask = result.contributions(name)
+        if mask is not None:
+            prediction["mask"] = mask
+            break
+        spec = result.specs[name]
+        if name not in evaluate.model.responses and spec.row_axis == 0:
+            prediction["mask"] = result.valid(name)
+            break
+    else:
+        real = types >= 0
+        prediction["mask"] = evaluate.model.atomic_model._exclude_atoms(
+            real, types.clamp_min(0)
+        )
+    return prediction
 
 
 class TrainingObjective(ModelState):
@@ -131,11 +178,12 @@ class TrainingObjective(ModelState):
         box: torch.Tensor | None = None,
         fparam: torch.Tensor | None = None,
         aparam: torch.Tensor | None = None,
-        do_atomic_virial: bool = False,
+        mat_draws: tuple[torch.Tensor | None, ...] | None = None,
         charge_spin: torch.Tensor | None = None,
         grid: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
         prepared_batch: BatchGraph | None = None,
+        geometries: list[BatchGraph] | None = None,
         collect_metrics: Literal["step", "totals"] | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -145,26 +193,49 @@ class TrainingObjective(ModelState):
     ]:
         task = self.tasks[task_key]
         model, objective = task.model, task.loss
-        executor, request = task.executor, objective.required_outputs
-        atomic_virial = do_atomic_virial or (
-            request is not None and "atom_virial" in request
+        evaluate = (
+            task.training_evaluator if self.training else task.validation_evaluator
         )
-        # Geometry leaves belong to the evaluation. The input batch stays detached.
-        input_dict = {
-            "coord": coord,
-            "atype": atype,
-            "box": box,
-            "do_atomic_virial": atomic_virial,
-            "fparam": fparam,
-            "aparam": aparam,
-            "charge_spin": charge_spin,
-            "n_node": n_node,
-            "prepared_batch": prepared_batch,
-        }
-        if model.has_spin():
-            input_dict["spin"] = spin
+        if evaluate is None:
+            evaluate = bind_objective(
+                task,
+                coord.device,
+                training=self.training,
+                compile=task.compile_validation if not self.training else False,
+            )
+            if self.training:
+                task.training_evaluator = evaluate
+            else:
+                task.validation_evaluator = evaluate
+        conditions = {}
+        if spin is not None:
+            conditions["spin"] = spin.reshape(*atype.shape, 3)
+        if aparam is not None:
+            conditions["aparam"] = aparam.reshape(*atype.shape, model.get_dim_aparam())
         if grid is not None:
-            input_dict["grid"] = grid
+            conditions["grid"] = grid.reshape(atype.shape[0], -1, 3)
+        if fparam is not None:
+            conditions["fparam"] = fparam
+        if charge_spin is not None:
+            conditions["charge_spin"] = charge_spin
+        frames = AtomicFrames(
+            coord.detach().reshape(*atype.shape, 3),
+            atype,
+            pbc=box is not None,
+            cell=box.detach().reshape(-1, 3, 3) if box is not None else None,
+            conditions=conditions,
+            slot_offsets=torch.cat((n_node.new_zeros(1), n_node.cumsum(0)))
+            if n_node is not None
+            else None,
+        )
+        if evaluate.responses.hvp is not None:
+            probe = label["hvp_probe"]
+            if probe.shape != (*atype.shape, 3, objective.hvp.num_probes):
+                raise ValueError("loss.hvp expects one (3, num_probes) tensor per atom")
+        else:
+            probe = None
+        if evaluate.responses.hessian is not None and "hessian" not in label:
+            raise ValueError("Full Hessian training requires a hessian label")
         method = objective.hessian_method
         precision = (
             self.matmul_precision.projected(method)
@@ -172,28 +243,14 @@ class TrainingObjective(ModelState):
             else self.matmul_precision.applied(training=model.training)
         )
         with precision:
-            if method is not None:
-                prediction = forward_hessian_objective(
-                    model,
-                    input_dict,
-                    label,
-                    objective.hvp,
-                    executor=executor,
-                    request=request,
-                    training_plan=task.training_plan,
-                )
-            else:
-                prediction = forward_graph(
-                    model,
-                    **input_dict,
-                    request=request,
-                    executor=executor,
-                    training_plan=task.training_plan,
-                )
-            if spin is not None:
-                # Custom objectives receive the input moments alongside the
-                # predicted magnetic forces and their site mask.
-                prediction["spin"] = spin
+            prediction = predict(
+                evaluate,
+                frames,
+                probe=probe,
+                prepared_batch=prepared_batch,
+                mat_draws=mat_draws,
+                geometries=geometries,
+            )
             supervised_positions: dict[str, torch.Tensor | bool] = {}
             report = (
                 BatchMetrics(atype, n_node, per_step=collect_metrics == "step")

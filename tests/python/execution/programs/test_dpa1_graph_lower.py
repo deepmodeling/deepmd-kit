@@ -177,7 +177,7 @@ class TestDpa1GraphLower:
     def test_compiled_attention_hessian(self) -> None:
         """Reuse a Cartesian pullback as the number of attention pairs changes."""
         model = self._make_model(attn_layer=1).cpu().eval()
-        runner = ModelExecutor(model, compile_eval=True)
+        runner = ModelExecutor(model)
         atype = self.atype[:, -3:].cpu()
         # The end atoms cross the cutoff while both remain near the middle one.
         coord = torch.tensor(

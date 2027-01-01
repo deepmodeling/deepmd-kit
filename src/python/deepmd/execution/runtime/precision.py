@@ -60,9 +60,15 @@ def parameter_gradient_scope() -> Iterator[None]:
 
 
 @torch.compiler.assume_constant_result
+def parameter_gradients_enabled() -> bool:
+    """Whether selected outputs participate in an outer parameter pullback."""
+    return _parameter_gradients.get()
+
+
+@torch.compiler.assume_constant_result
 def supports_inference_kernels() -> bool:
     """Allow implementations with only a first-order geometry pullback."""
-    return _hvp_method.get() is None and not _parameter_gradients.get()
+    return _hvp_method.get() is None and not parameter_gradients_enabled()
 
 
 @contextmanager

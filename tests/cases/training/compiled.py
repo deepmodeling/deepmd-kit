@@ -65,11 +65,9 @@ def expect_compiled_training(task: TrainingTask) -> Iterator[None]:
     """Observe the selected task only during its training objective."""
     executor = task.executor
     assert executor.model.training
-    with patch.object(
-        executor, "compiled_graph_lower", wraps=executor.compiled_graph_lower
-    ) as lower:
+    with patch.object(executor, "evaluate", wraps=executor.evaluate) as evaluate:
         yield
-    lower.assert_called_once()
+    evaluate.assert_called_once()
     assert any(key.training for key in executor._graphs)
 
 

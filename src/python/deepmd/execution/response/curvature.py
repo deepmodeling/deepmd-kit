@@ -56,7 +56,8 @@ def force_vjp(
     if directions.shape[0] == 1:
         return tuple(g.reshape(-1, 3) for g in project(directions[0]))
     if (
-        isinstance(directions.shape[0], torch.SymInt)
+        torch.compiler.is_compiling()
+        or isinstance(directions.shape[0], torch.SymInt)
         or get_proxy_mode() is not None
         or is_fake(directions)
     ):
@@ -124,6 +125,22 @@ def graph_hessian_products(
     return assemble_hessian(
         products, node_index, nf, nloc, force.dtype, create_graph=create_graph
     )
+
+
+def physical_hessians(
+    matrix: torch.Tensor, types: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    """Select real Cartesian rows and columns, preserving atom order per frame."""
+    if rows.numel() == types.numel():
+        return matrix
+    counts = (types >= 0).sum(dim=1).tolist()
+    xyz = torch.arange(3, dtype=rows.dtype, device=types.device)
+    components = (rows % types.shape[1])[:, None] * 3 + xyz
+    blocks = tuple(
+        block.index_select(0, index.flatten()).index_select(1, index.flatten())
+        for block, index in zip(matrix.unbind(), components.split(counts), strict=True)
+    )
+    return torch.stack(blocks) if min(counts) == max(counts) else blocks
 
 
 def assemble_hessian(

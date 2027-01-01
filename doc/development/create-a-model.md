@@ -326,11 +326,12 @@ graphs to the compiler. A full Hessian can require a batched force pullback.
 See `GraphCompiler` in `execution/programs/compiler.py` for the direction
 slot and `execution/programs/inductor.py` for the assembly.
 
-For multiple tasks, pass the same callable to `compile_tasks`. The executors
-can share compiled code when the equations and parameter identities agree.
-They read each task's own statistics and biases on every call. A different
-compiler binding starts with a separate cache. To deploy a fixed program,
-follow the [freeze guide](../freeze/freeze.md).
+For multiple tasks, create one `ModelExecutor` per model. Before the first
+call, pass the mapping of task names to executors to `share_task_graphs`
+in `execution/programs/executor.py`. Tasks can share compiled code when
+they use the same compiler callable and have matching equations, parameter
+identities and tensor layouts. Each call reads the task's own statistics
+and biases. To deploy a fixed program, follow the [freeze guide](../freeze/freeze.md).
 
 ### Verify tabulated embeddings
 

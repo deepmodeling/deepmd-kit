@@ -8,6 +8,7 @@ from __future__ import (
 import io
 from dataclasses import (
     dataclass,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -125,6 +126,33 @@ def _compile(evaluate: Evaluator, frames: AtomicFrames) -> Program:
             exported, package_path=buffer, inductor_configs=options
         )
     return Program(buffer.getvalue(), check, reference)
+
+
+def compile_callable(evaluate: Evaluator) -> Evaluator:
+    """Attach a lazy graph compiler to the selected source calculation."""
+    from deepmd.execution.programs.executor import (
+        ModelExecutor,
+    )
+
+    if evaluate.plan is None:
+        if evaluate.responses.source is not None:
+            from deepmd.execution.response.differentiate import (
+                frame_response,
+            )
+
+            # An already compiled energy would require a double backward
+            # for force supervision. Trace its internal pullbacks first.
+            program = torch.compile(
+                frame_response, fullgraph=True, isolate_recompiles=True
+            )
+            trace_gradients = torch._dynamo.config.patch(trace_autograd_ops=True)
+            return replace(evaluate, frame_program=trace_gradients(program))
+        compute = torch.compile(evaluate.computation.compute, fullgraph=True)
+        return replace(
+            evaluate,
+            computation=replace(evaluate.computation, compute=compute),
+        )
+    return replace(evaluate, executor=ModelExecutor(evaluate.model))
 
 
 def compile_program(evaluate: Evaluator) -> tuple[Program, ...]:

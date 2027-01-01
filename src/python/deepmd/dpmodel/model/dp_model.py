@@ -282,6 +282,7 @@ class DPModelBase:
             conditions.pop("aparam", None)
         learned = learned_atomic_models(atomic)
         training = getattr(self, "training", False)
+        mat_terms = tuple(term.has_experts() for term in learned) if training else ()
         observe = training and any(
             (clamp := getattr(term.descriptor, "contact_clamp", None)) is not None
             and not clamp.frozen
@@ -291,10 +292,11 @@ class DPModelBase:
             partial(self._direct_values, outputs=direct_outputs, features=features),
             FrameRequirements(conditions),
             deterministic=not training
-            or all(
-                not term.has_experts() and not term.requires_complete_frames()
-                for term in learned
+            or not any(
+                getattr(module, "active_dropout_options", ())
+                for module in self.modules()
             ),
+            mat_terms=mat_terms if any(mat_terms) else (),
             type_map=tuple(self.get_type_map()),
             neighborhood=self._select_neighborhood(),
             virial_geometry=self._virial_geometry,
@@ -325,6 +327,7 @@ class DPModelBase:
         spin: Array | None,
         topologies: dict[str, Any] | None,
         feature_outputs: FeatureOutputs | None,
+        mat_draws: tuple[Array | None, ...] | None,
     ) -> tuple[dict[str, Array], Array]:
         """Return physical atomic outputs and the corresponding frame counts."""
         return self.atomic_model(
@@ -336,6 +339,7 @@ class DPModelBase:
             spin=spin,
             topologies=topologies,
             feature_outputs=feature_outputs,
+            mat_draws=mat_draws,
         ), graph.n_node
 
     def _direct_values(
@@ -348,6 +352,7 @@ class DPModelBase:
         outputs: tuple[str, ...],
         features: tuple[str, ...],
         bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        mat_draws: tuple[Array | None, ...] | None = None,
     ) -> DirectValues:
         """Read features and calibrated site predictions on a single neighborhood."""
         atomic = self.atomic_model
@@ -395,6 +400,7 @@ class DPModelBase:
             spin=spin,
             topologies=topologies,
             feature_outputs=selected,
+            mat_draws=mat_draws,
         )
         values = DirectValues()
         if outputs:

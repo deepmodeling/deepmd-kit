@@ -233,6 +233,7 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
         request: frozenset[str] | None,
         comm_dict: "dict[str, torch.Tensor] | RowExchange | None",
         topologies: dict[str, Any] | None,
+        mat_draws: tuple[torch.Tensor | None, ...] | None,
     ) -> AtomicPrediction:
         """Evaluate both sites and bind their derivatives to physical atoms.
 
@@ -275,7 +276,14 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
             multihop_virial=multihop,
         )
         physical = self._physical_predictions(
-            sites, index, atype, fparam, aparam, charge_spin, comm_dict
+            sites,
+            index,
+            atype,
+            fparam,
+            aparam,
+            charge_spin,
+            comm_dict,
+            mat_draws=mat_draws,
         )
         if request is None or "mask_mag" in request:
             physical["mask_mag"] = self.magnetic_mask(physical_types)

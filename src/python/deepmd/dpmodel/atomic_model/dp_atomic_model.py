@@ -26,7 +26,6 @@ from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
     xp_take_first_n,
-    xp_uniform,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     extend_graph_aparam,
@@ -41,6 +40,7 @@ from deepmd.dpmodel.charge_state import (
 )
 from deepmd.dpmodel.computation import (
     FeatureOutputs,
+    sample_mat,
 )
 from deepmd.dpmodel.conditions import (
     bind_model_charge_spin,
@@ -1112,6 +1112,7 @@ class DPAtomicModel(BaseAtomicModel):
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
         feature_outputs: FeatureOutputs | None = None,
+        mat_draws: tuple[Array | None, ...] | None = None,
     ) -> dict[str, Array]:
         """Evaluate the descriptor and fitting on the flat node axis.
 
@@ -1181,7 +1182,12 @@ class DPAtomicModel(BaseAtomicModel):
             and training
             and self.fitting_net.has_experts()
         ):
-            condition = self.expert_condition(graph, atype, charge_spin, training)
+            if mat_draws is None:
+                mat_draws = sample_mat(
+                    (training,), graph.edge_vec, graph.n_node.shape[0]
+                )
+            (draw,) = mat_draws
+            condition = self.expert_condition(graph, atype, charge_spin, draw)
         features, vacuum, site_ref = self._descriptor_features(
             graph,
             atype,
@@ -1383,14 +1389,13 @@ class DPAtomicModel(BaseAtomicModel):
         graph: "NeighborGraph",
         atype: Array,
         charge_spin: Array | None,
-        training: bool,
+        mat_draw: Array | None,
     ) -> ExpertCondition:
         """
         Conditions of the frames of the real nodes, which the MoE reads.
 
-        A training forward draws one sample per frame, by which the
-        descriptor and the fitting train the same frames merge-aware (MAT),
-        without their element-specific weights.
+        The descriptor and fitting share one draw per frame so equal
+        probabilities select the same frames for merge-aware training.
 
         Parameters
         ----------
@@ -1401,8 +1406,9 @@ class DPAtomicModel(BaseAtomicModel):
         charge_spin
             Charge/spin condition with shape (nf, 2) or (1, 2), or None for
             the default.
-        training
-            Whether the forward is a training forward.
+        mat_draw
+            Shared uniform samples with shape (nf,), or None to retain
+            element-specific weights on every frame.
 
         Returns
         -------
@@ -1417,7 +1423,7 @@ class DPAtomicModel(BaseAtomicModel):
         return ExpertCondition(
             node_frame=frame_id_from_n_node(graph.n_node, n_total=atype.shape[0]),
             charge_spin=self.frame_charge_spin(charge_spin, nf, graph.edge_vec),
-            mat_draw=xp_uniform(graph.edge_vec, nf) if training else None,
+            mat_draw=mat_draw,
         )
 
     def append_frame_vacuum_frames(

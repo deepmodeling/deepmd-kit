@@ -24,22 +24,20 @@ from deepmd.cache import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
-from deepmd.dpmodel.model.base_model import (
-    model_output_kind,
-)
 from deepmd.execution.geometry.derivatives import (
     force_dtype,
 )
 from deepmd.execution.programs.compiler import (
-    CompiledRegion,
     GraphCompiler,
     has_differentiable_input,
     input_signature,
     pme_mesh_regime,
     retain_saved_tensors,
+    slot_values,
     trace_precision,
 )
 from deepmd.execution.programs.graph import (
+    GraphCall,
     GraphInputs,
 )
 from deepmd.execution.programs.tracing import (
@@ -49,15 +47,11 @@ from deepmd.execution.programs.tracing import (
     model_structure_key,
     needs_joint_trace,
     task_slots,
-    task_values,
-)
-from deepmd.execution.programs.training import (
-    CompileScope,
-    TrainingPlan,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
     hvp_method,
+    parameter_gradients_enabled,
 )
 
 if TYPE_CHECKING:
@@ -78,11 +72,10 @@ class _TraceKey(NamedTuple):
     differentiable: bool
     path: str
     request: frozenset[str] | None
-    fields: "OutputRequest | None"
+    fields: "OutputRequest"
     precision: tuple[torch.dtype | None, torch.dtype | None, str]
     device: torch.device
     method: str | None
-    atomic_virial: bool
     signature: tuple[tuple[torch.dtype, bool] | None, ...]
     selection: tuple[int, bool] | None
     destination_sorted: bool
@@ -104,43 +97,26 @@ class ModelExecutor:
         self,
         model: torch.nn.Module,
         *,
-        task_key: str | None = None,
-        scope: CompileScope = CompileScope.MODEL,
-        compile_eval: bool = False,
         compiler: GraphCompiler | None = None,
-        branch_paths: frozenset[str] = frozenset(),
     ) -> None:
         self.model = model
-        self.scope = scope
-        self.compile_eval = compile_eval
-        self._task_key = task_key
+        self._task_key: str | None = None
         self._compiler = compiler
         self.joint = needs_joint_trace(model)
-        self._slots = task_slots(model, joint=self.joint, branch_paths=branch_paths)
+        self._slots = task_slots(model, joint=self.joint)
         self._graphs: BoundedCache[_TraceKey, Callable] = BoundedCache()
-        self._subgraph: CompiledRegion | None = None
 
     def discard_training_graph(self) -> None:
         """Evict all training traces at a precision boundary, keeping evaluation."""
-        if self._subgraph is not None:
-            self._subgraph.clear()
         for key in tuple(self._graphs):
             if key.training:
                 del self._graphs[key]
-
-    def region(self, scope: CompileScope) -> CompiledRegion | None:
-        """Share the differentiable region adjacent to a fused training kernel."""
-        if scope is CompileScope.NONE or self.scope is CompileScope.NONE:
-            return None
-        if self._subgraph is None:
-            self._subgraph = CompiledRegion(self._compiler)
-        return self._subgraph
 
     def _differentiable(self, batch_args: tuple[torch.Tensor | None, ...]) -> bool:
         """Whether this call retains an outer autograd graph."""
         if not torch.is_grad_enabled():
             return False
-        if self.model.training:
+        if self.model.training or parameter_gradients_enabled():
             return True
         return any(t is not None and t.requires_grad for t in batch_args)
 
@@ -155,7 +131,7 @@ class ModelExecutor:
         """Whether this call lowers through an explicit joint pullback."""
         if not self.joint or not torch.is_grad_enabled():
             return False
-        if self.model.training:
+        if self.model.training or parameter_gradients_enabled():
             return True
         return has_differentiable_input(
             inputs.tensor_args(),
@@ -164,18 +140,16 @@ class ModelExecutor:
             detach_topology_leaves=detach_topology_leaves,
         )
 
-    def compiled_graph_lower(
+    def evaluate(
         self,
+        call: GraphCall,
         inputs: GraphInputs,
         topologies: dict[str, "Topology"],
         probes: torch.Tensor | None,
         *,
-        request: frozenset[str] | None = None,
-        fields: "OutputRequest | None" = None,
         hessian_layout: tuple[torch.Tensor, int] | None = None,
-        do_atomic_virial: bool = False,
         input_precision: torch.dtype | None = None,
-        n_global: torch.Tensor | None = None,
+        mat_draws: tuple[torch.Tensor | None, ...] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compile the graph once for each derivative contract and execution mode."""
         from deepmd.execution.programs.compat import (
@@ -189,40 +163,21 @@ class ModelExecutor:
             path = "hessian"
         elif probes is not None:
             path = "hvp"
-        resolved = fields
-        if topologies and resolved is None:
-            resolved = model.atomic_output_def().request(
-                request,
-                model_output_kind(model),
-                do_atomic_virial=do_atomic_virial,
-                magnetic=inputs.spin is not None,
-                second_derivatives=hessian_layout is not None or probes is not None,
-            )
-        detach_leaves = (
-            resolved.spatial if topologies and resolved is not None else False
-        )
         arguments = GraphArguments(
             inputs.tensor_args(),
             topologies,
-            n_global=n_global,
+            n_global=graph.n_global,
             directions=probes,
-            detach_topology_leaves=detach_leaves,
+            mat_draws=mat_draws,
+            detach_topology_leaves=call.fields.spatial,
         )
         outer_grad = self._differentiable(arguments.data)
         use_joint = self.joint and outer_grad
-        args = arguments.tensor_args(task_values(self._slots))
+        args = arguments.tensor_args(slot_values(self._slots))
         selection = graph.selection
-        higher_order = hessian_layout is not None or probes is not None
-        if not higher_order and not model.training and outer_grad:
-            if resolved is None:
-                resolved = model.atomic_output_def().request(
-                    request,
-                    model_output_kind(model),
-                    do_atomic_virial=do_atomic_virial,
-                    magnetic=inputs.spin is not None,
-                    second_derivatives=False,
-                )
-            higher_order = resolved.needs_derivatives
+        higher_order = call.fields.second or (
+            not model.training and outer_grad and call.fields.needs_derivatives
+        )
         precision_context = (
             MatmulPrecisionPolicy(
                 enable_tf32=False,
@@ -237,12 +192,11 @@ class ModelExecutor:
                 training=model.training,
                 differentiable=outer_grad,
                 path=path,
-                request=request,
-                fields=fields,
+                request=call.request,
+                fields=call.fields,
                 precision=trace_precision(graph.edge_vec.device),
                 device=graph.edge_vec.device,
                 method=hvp_method(),
-                atomic_virial=do_atomic_virial,
                 signature=input_signature(*args, grad_enabled=outer_grad),
                 destination_sorted=graph.destination_sorted,
                 selection=(selection.limit, selection.preserve_holes)
@@ -270,15 +224,12 @@ class ModelExecutor:
                 )
                 started = time.perf_counter()
                 program = model_program(
-                    model,
+                    call,
                     inputs,
                     probes=probes,
-                    request=request,
-                    fields=fields,
+                    mat_draws=mat_draws,
                     input_precision=input_precision,
-                    n_global=n_global,
                     compute_hessian=hessian_layout is not None,
-                    do_atomic_virial=do_atomic_virial,
                     topology_names=key.topologies,
                     mesh_regime=key.mesh_regime,
                     slots=self._slots,
@@ -344,50 +295,25 @@ def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
             return
 
 
-def compile_tasks(
-    models: Mapping[str, torch.nn.Module],
-    plan: Mapping[str, TrainingPlan],
-    *,
-    compile_eval: bool,
-    compiler: GraphCompiler | None = None,
-) -> dict[str, ModelExecutor]:
-    """Share compatible traces within a single binding of the FX compiler."""
-    scopes = {
-        key: task.scope
-        for key, task in plan.items()
-        if compile_eval or task.scope is not CompileScope.NONE
-    }
-    if not scopes:
-        return {}
-    # Task-local regions receive parameters explicitly. Only whole-model
-    # traces capture the trainable weights of the descriptor.
-    groups: dict[tuple[Any, ...], list[str]] = {}
-    for task_key, scope in scopes.items():
-        model = models[task_key]
-        key = (id(model),)
-        if compile_eval or scope is CompileScope.MODEL:
-            _warn_compiled_attention(model, task_key)
-            key = model_structure_key(model)
-        groups.setdefault(key, []).append(task_key)
-
-    executors = {}
-    for tasks in groups.values():
-        paths = branch_state_paths(tuple(models[key] for key in tasks))
+def share_task_graphs(executors: Mapping[str, ModelExecutor]) -> None:
+    """Share compatible task graphs within the same compiler binding."""
+    groups: dict[tuple[Any, ...], list[ModelExecutor]] = {}
+    for task_key, executor in executors.items():
+        executor._task_key = task_key
+        model = executor.model
+        _warn_compiled_attention(model, task_key)
+        key = (id(executor._compiler), model_structure_key(model))
+        groups.setdefault(key, []).append(executor)
+    for group in groups.values():
+        if len(group) == 1:
+            continue
+        paths = branch_state_paths(tuple(executor.model for executor in group))
         caches: dict[tuple, BoundedCache[_TraceKey, Callable]] = {}
-        for task_key in tasks:
-            executor = ModelExecutor(
-                models[task_key],
-                task_key=task_key,
-                scope=scopes[task_key],
-                compile_eval=compile_eval,
-                compiler=compiler,
-                branch_paths=paths,
-            )
-            slots = executor._slots
+        for executor in group:
+            slots = task_slots(executor.model, joint=executor.joint, branch_paths=paths)
+            executor._slots = slots
             schema = tuple(
                 (slot.path, value.shape, value.dtype, value.device)
-                for slot, value in zip(slots, task_values(slots), strict=True)
+                for slot, value in zip(slots, slot_values(slots), strict=True)
             )
             executor._graphs = caches.setdefault(schema, executor._graphs)
-            executors[task_key] = executor
-    return executors

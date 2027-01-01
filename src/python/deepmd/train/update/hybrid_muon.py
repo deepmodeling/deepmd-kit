@@ -44,6 +44,7 @@ from __future__ import (
 import math
 from dataclasses import (
     dataclass,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -69,6 +70,7 @@ from deepmd.execution.kernels.train.muon import (
 from .optimizer_state import (
     checkpoint_scalar,
     validate_moments,
+    validate_row_steps,
 )
 
 if TYPE_CHECKING:
@@ -94,6 +96,7 @@ class _Routing:
     adamw: list[torch.Tensor]
     muon: list[tuple[torch.Tensor, _MatrixShape]]
     matrix_capacity: int
+    banks: list[tuple[torch.Tensor, str, _MatrixShape | None]]
 
 
 def _compute_muon_nesterov_updates(
@@ -130,7 +133,7 @@ def _compute_muon_nesterov_updates(
         updates = torch._foreach_lerp(scaled, momentum_buffers, momentum)
         torch._foreach_mul_(momentum_buffers, inverse)
         torch._foreach_mul_(updates, inverse)
-        return updates
+        return list(updates)
     updates = []
     for buf, grad, scale in zip(momentum_buffers, gradients, scales, strict=True):
         scaled = grad * scale
@@ -305,6 +308,7 @@ def validate_muon_group(
     roles: dict[torch.Tensor, str] | None,
     group: dict[str, Any],
     state: dict[int, dict[str, Any]],
+    selected_rows: dict[torch.Tensor, tuple[int, ...]] | None = None,
 ) -> None:
     """Match saved slots to their update rules before loading or partitioning."""
     _validate_options(group)
@@ -315,7 +319,26 @@ def validate_muon_group(
         _, matrix = _route(parameter, group["muon_mode"], roles)
         _check_moments(state[slot], slot, matrix)
         validate_moments(parameter, slot, state[slot])
-        if matrix is None and not _validate_clock(state[slot], slot) and not shared:
+        if matrix is not None:
+            if group.get("magma_muon", True) and "magma_score" not in state[slot]:
+                raise ValueError(f"Missing Magma scores for HybridMuon slot {slot}")
+            continue
+        if selected_rows is not None and parameter in selected_rows:
+            values = state[slot]
+            validate_row_steps(parameter, slot, values)
+            for name in _CORRECTION_KEYS:
+                clock = values.get(name)
+                if (
+                    not isinstance(clock, torch.Tensor)
+                    or clock.shape != values["step"].shape
+                    or not ((clock >= 0) & (clock <= 1)).all()
+                    or not torch.equal(clock > 0, values["step"] > 0)
+                ):
+                    raise ValueError(
+                        f"Invalid row corrections for HybridMuon slot {slot}"
+                    )
+            continue
+        if not _validate_clock(state[slot], slot) and not shared:
             raise ValueError(f"HybridMuon Adam slot {slot} is missing its clock")
 
 
@@ -442,6 +465,7 @@ class HybridMuonOptimizer(Optimizer):
             "magma_muon": bool(magma_muon),
         }
         self._roles: dict[torch.Tensor, str] | None = None
+        self._selected_rows: dict[torch.Tensor, tuple[int, ...]] = {}
         self._routing: list[_Routing] = []
         super().__init__(params, defaults)
 
@@ -469,6 +493,7 @@ class HybridMuonOptimizer(Optimizer):
         roles: Sequence[str],
         *,
         multiple_tasks: bool = False,
+        selected_rows: dict[torch.Tensor, tuple[int, ...]] | None = None,
     ) -> None:
         """Bind the ordered declarations to the live distributed parameters.
 
@@ -477,6 +502,7 @@ class HybridMuonOptimizer(Optimizer):
         """
         self._roles = dict(zip(parameters, roles, strict=True))
         self._multiple_tasks = multiple_tasks
+        self._selected_rows = {} if selected_rows is None else selected_rows
         self._invalidate_binding()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -491,7 +517,13 @@ class HybridMuonOptimizer(Optimizer):
         for live, saved in zip(
             self.param_groups, state_dict["param_groups"], strict=True
         ):
-            validate_muon_group(live["params"], self._roles, saved, state_dict["state"])
+            validate_muon_group(
+                live["params"],
+                self._roles,
+                saved,
+                state_dict["state"],
+                self._selected_rows,
+            )
         super().load_state_dict(state_dict)
         # The base loader casts floating state to the parameter dtype.
         # Only Muon momentum follows the parameter. The other slots preserve
@@ -536,6 +568,7 @@ class HybridMuonOptimizer(Optimizer):
         adam_indices = []
         for group in self.param_groups:
             matrices = []
+            banks = []
             adam = []
             adamw = []
             for p in group["params"]:
@@ -544,6 +577,9 @@ class HybridMuonOptimizer(Optimizer):
                 if not p.numel() or (self._roles is not None and not p.requires_grad):
                     continue
                 role, matrix = _route(p, group["muon_mode"], self._roles)
+                if p in self._selected_rows:
+                    banks.append((p, role, matrix))
+                    continue
                 if matrix is None:
                     adam_indices.append(len(parameters))
                     target = adam if role == "adam" else adamw
@@ -552,7 +588,7 @@ class HybridMuonOptimizer(Optimizer):
                     matrices.append((p, matrix))
                 parameters.append(p)
             capacity = sum(p.numel() for p, _ in matrices)
-            self._routing.append(_Routing(adam, adamw, matrices, capacity))
+            self._routing.append(_Routing(adam, adamw, matrices, capacity, banks))
         self._parameters = tuple(parameters)
         self._adam_param_indices = frozenset(adam_indices)
 
@@ -708,7 +744,11 @@ class HybridMuonOptimizer(Optimizer):
     def merge_shard_clocks(state: dict[int, Any], groups: list[dict[str, Any]]) -> None:
         """Keep a shared checkpoint clock only when every initialized slot agrees."""
         for group in groups:
-            slots = [state[i] for i in group["params"] if "exp_avg" in state.get(i, {})]
+            slots = [
+                state[i]
+                for i in group["params"]
+                if "exp_avg" in state.get(i, {}) and "step" not in state[i]
+            ]
             for key in _CORRECTION_KEYS:
                 group.pop(key, None)
             if slots and all(
@@ -723,8 +763,10 @@ class HybridMuonOptimizer(Optimizer):
 
     def _restore_adam_clocks(self) -> None:
         """Rebuild clock ownership from populated slots on the local partition."""
-        individual = self._multiple_tasks or any(
-            "bias_correction1" in slot for slot in self.state.values()
+        individual = (
+            self._multiple_tasks
+            or bool(self._selected_rows)
+            or any("bias_correction1" in slot for slot in self.state.values())
         )
         has_group_clock = any("bias_correction1" in g for g in self.param_groups)
         if individual:
@@ -857,7 +899,94 @@ class HybridMuonOptimizer(Optimizer):
             gram=group["enable_gram"] and rows != cols,
         )
 
-    def _reference_step(self, active: MuonGroup, clip: torch.Tensor | None) -> None:
+    def _adam_rows(
+        self,
+        active: MuonGroup,
+        param: torch.Tensor,
+        rows: tuple[int, ...],
+        decay: bool,
+        clocks: list[torch.Tensor],
+    ) -> None:
+        """Bind selected Adam rows to independent moment and correction views."""
+        state = self.state[param]
+        if not state:
+            for name in ("exp_avg", "exp_avg_sq"):
+                state[name] = torch.zeros_like(param, dtype=torch.float32)
+            for name in (*_CORRECTION_KEYS, "step"):
+                state[name] = param.new_zeros(len(param), dtype=torch.float32)
+        for row in rows:
+            value = param[row]
+            value.grad = param.grad[row]
+            active.adam.append(value)
+            if decay:
+                active.decay.append(value)
+            clocks.append(state["step"][row])
+            active.averages.append(state["exp_avg"][row])
+            active.squares.append(state["exp_avg_sq"][row])
+            for values, name in zip(active.corrections, _CORRECTION_KEYS, strict=True):
+                values.append(state[name][row])
+
+    def _update_banks(self, index: int, clip: torch.Tensor | None) -> None:
+        """Bind the active rows and reuse the dense tensor update equations."""
+        group = self.param_groups[index]
+        active = MuonGroup(group, [], [], [], [], ([], []), [], 0)
+        partial = {}
+        clocks = []
+        for param, role, shape in self._routing[index].banks:
+            rows = self._selected_rows[param]
+            if param.grad is None or not rows:
+                continue
+            if shape is None:
+                self._adam_rows(active, param, rows, role == "adamw", clocks)
+                continue
+            entry = self._active_matrix(param, shape, group)
+            if len(rows) == len(param):
+                active.muon.append(entry)
+            elif entry.batch_size < len(param):
+                # A single logical matrix spans the selected and absent rows.
+                # Gather only active values, gradients and momentum. Only the
+                # Newton-Schulz iteration needs the full matrix dimensions.
+                partial[len(active.muon)] = (entry, rows)
+                value = torch.stack([param[r] for r in rows])
+                value.grad = torch.stack([param.grad[r] for r in rows])
+                momentum = torch.stack([entry.momentum[r] for r in rows])
+                active.muon.append(replace(entry, param=value, momentum=momentum))
+            else:
+                # Independent slices are direct views, including the score.
+                slices = entry.batch_size // len(param)
+                for row in rows:
+                    value = param[row]
+                    value.grad = param.grad[row]
+                    score = None
+                    if entry.score is not None:
+                        score = entry.score.view(len(param), slices)[row]
+                    active.muon.append(
+                        replace(
+                            entry,
+                            param=value,
+                            momentum=entry.momentum[row],
+                            score=score,
+                            batch_size=slices,
+                        )
+                    )
+        if clocks:
+            torch._foreach_add_(clocks, 1.0)
+        self._reference_step(active, clip, partial)
+        for i, (entry, rows) in partial.items():
+            updated = active.muon[i]
+            torch._foreach_copy_(
+                [entry.param[r] for r in rows], list(updated.param.unbind())
+            )
+            torch._foreach_copy_(
+                [entry.momentum[r] for r in rows], list(updated.momentum.unbind())
+            )
+
+    def _reference_step(
+        self,
+        active: MuonGroup,
+        clip: torch.Tensor | None,
+        partial: dict[int, tuple[MuonMatrix, tuple[int, ...]]] | None = None,
+    ) -> None:
         """Apply the PyTorch update for tensors without a dense CUDA layout."""
         if not active.adam and not active.muon:
             return
@@ -891,6 +1020,11 @@ class HybridMuonOptimizer(Optimizer):
             gradient(p).to(buf.dtype) for p, buf in zip(params, buffers, strict=True)
         ]
         updates = _compute_muon_nesterov_updates(grads, buffers, group["momentum"])
+        if partial:
+            for i, (entry, rows) in partial.items():
+                full = torch.zeros_like(entry.param)
+                torch._foreach_copy_([full[r] for r in rows], list(updates[i].unbind()))
+                updates[i] = full
         matrices = [
             u.reshape(entry.batch_size, entry.rows, entry.cols)
             for u, entry in zip(updates, active.muon, strict=True)
@@ -910,7 +1044,14 @@ class HybridMuonOptimizer(Optimizer):
             for i in indices:
                 p, entry = params[i], active.muon[i]
                 end = pos + entry.batch_size
-                delta = y[pos:end] * entry.scale
+                delta = y[pos:end]
+                if partial and i in partial:
+                    original, rows = partial[i]
+                    matrix = delta.reshape_as(original.param)
+                    delta = torch.stack([matrix[r] for r in rows]).view(
+                        1, -1, entry.cols
+                    )
+                delta = delta * entry.scale
                 if entry.score is not None:
                     factor = damping(buffers[i], grads[i], entry.score)
                     delta = delta * factor.to(delta.dtype).view(-1, 1, 1)
@@ -966,7 +1107,7 @@ class HybridMuonOptimizer(Optimizer):
             ready = cuda is not None and cuda.ready(
                 signature, individual_clocks=self._per_parameter_adam_clock
             )
-            if not ready and bool(skip):
+            if (self._selected_rows or not ready) and bool(skip):
                 return loss
         self._prepare_adam_clock(signature)
         for group in self.param_groups:
@@ -977,6 +1118,9 @@ class HybridMuonOptimizer(Optimizer):
                     rate.fill_(float(group["lr"]))
                 else:
                     rate.copy_(torch.where(skip, rate, float(group["lr"])))
+        if self._selected_rows:
+            for index in range(len(self.param_groups)):
+                self._update_banks(index, clip)
         if not signature:
             return loss
         if cuda is not None:

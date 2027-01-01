@@ -71,7 +71,8 @@ class Dimer(torch.nn.Module):
         return Computation(compute, deterministic=True)
 
 
-def test_shared_readouts_and_curvature() -> None:
+@pytest.mark.parametrize("compile", [False, True], ids=("eager", "compiled"))
+def test_shared_readouts_and_curvature(compile: bool) -> None:
     """Use one parameter identity across force, strain and both HVP methods."""
     positions = torch.zeros((1, 2, 3), dtype=torch.float64)
     positions[0, 1, 0] = 2
@@ -97,12 +98,14 @@ def test_shared_readouts_and_curvature() -> None:
         hvp_method="finite_difference",
         step=0.25,
     )
-    local = execution.bind(short, force, positions.device)
-    total = execution.bind(both, joint, positions.device)
+    local = execution.bind(short, force, positions.device, compile=compile)
+    total = execution.bind(both, joint, positions.device, compile=compile)
     with torch.no_grad():
         first, second = local(frames), total(frames)
-        projected = execution.bind(short, exact, positions.device)(frames, hvp_probe=z)
-        approx = execution.bind(short, difference, positions.device)(
+        projected = execution.bind(short, exact, positions.device, compile=compile)(
+            frames, hvp_probe=z
+        )
+        approx = execution.bind(short, difference, positions.device, compile=compile)(
             frames, hvp_probe=z
         )
     assert [x.item() for x in short.distances] == [2, 2, 1.5, 2.5]
@@ -121,7 +124,9 @@ def test_shared_readouts_and_curvature() -> None:
         assert result.item() == value
         gradients = torch.autograd.grad(result, (a, k))
         assert tuple(g.item() for g in gradients) == (da, dk)
-    hessian = execution.bind(short, execution.Request(("hessian",)), positions.device)
+    hessian = execution.bind(
+        short, execution.Request(("hessian",)), positions.device, compile=compile
+    )
     torch.testing.assert_close(
         hessian(frames)["hessian"][0] @ z.flatten(), projected["hvp"].flatten()
     )

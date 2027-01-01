@@ -290,12 +290,13 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         spin: Array | None,
         topologies: dict[str, Any] | None,
         feature_outputs: FeatureOutputs | None,
+        mat_draws: tuple[Array | None, ...] | None,
     ) -> tuple[dict[str, Array], Array]:
         """Only the physical member of each pair contributes a site energy."""
         index = self._site_index(graph, nodes, spin, topologies)
         sites = replace(graph, selection=site_selection(graph))
         physical = self._physical_predictions(
-            sites, index, nodes, fparam, aparam, charge_spin, None
+            sites, index, nodes, fparam, aparam, charge_spin, None, mat_draws=mat_draws
         )
         return physical, graph.n_node // 2
 
@@ -330,6 +331,8 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         aparam: Array | None,
         charge_spin: Array | None,
         comm_dict: dict | None,
+        *,
+        mat_draws: tuple[Array | None, ...] | None = None,
     ) -> dict[str, Array]:
         """Return real-site energies with both sites in their neighborhoods."""
         if comm_dict is not None:
@@ -343,6 +346,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             aparam=index.site_parameters(aparam) if aparam is not None else None,
             charge_spin=charge_spin,
             comm_dict=comm_dict,
+            mat_draws=mat_draws,
         )
         return {key: xp_take_rows(value, index.real) for key, value in values.items()}
 

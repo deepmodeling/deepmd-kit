@@ -35,7 +35,6 @@ from deepmd.execution.bindings.models import (
     EnergyModel,
 )
 from deepmd.execution.contract import (
-    ModelParts,
     ReadoutMode,
     resolve_canonical_lower,
 )
@@ -57,20 +56,7 @@ from deepmd.execution.interactions import (
 from deepmd.execution.kernels.dispatch import (
     torch_operators_only,
 )
-from deepmd.execution.layers.radial import (
-    LESKernel,
-)
-from deepmd.execution.programs.compiler import (
-    CompiledRegion,
-)
-from deepmd.execution.programs.executor import (
-    ModelExecutor,
-)
-from deepmd.execution.programs.gpu.nv.engine import (
-    CUDATrainingEngine,
-)
-from deepmd.execution.programs.gpu.nv.engine import bind_training as bind_cuda_training
-from deepmd.execution.programs.gpu.nv.step import (
+from deepmd.execution.kernels.train.gpu.nv.model import (
     Batch,
     CudaModelFunction,
     Derivative,
@@ -80,8 +66,19 @@ from deepmd.execution.programs.gpu.nv.step import (
     Terms,
     supports_invariant_head,
 )
+from deepmd.execution.layers.radial import (
+    LESKernel,
+)
+from deepmd.execution.programs.compiler import (
+    CompiledRegion,
+)
+from deepmd.execution.programs.executor import (
+    ModelExecutor,
+)
 from deepmd.execution.programs.graph import (
+    GraphCall,
     GraphInputs,
+    evaluate_graph,
     forward_graph,
 )
 from deepmd.execution.programs.long_range import (
@@ -95,11 +92,6 @@ from deepmd.execution.programs.samples import (
 )
 from deepmd.execution.programs.tracing import (
     needs_joint_trace,
-)
-from deepmd.execution.programs.training import (
-    CompileScope,
-    TrainingRequest,
-    resolve_training_engine,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -158,7 +150,7 @@ def test_joint_readout_fparam_energy_force_and_weights() -> None:
     model = _ser_model(custom=True, numb_fparam=1)
     coord, atype = _h3()
     compiler = Mock(side_effect=_fx_identity)
-    executor = ModelExecutor(model, compile_eval=True, compiler=compiler)
+    executor = ModelExecutor(model, compiler=compiler)
     assert executor.joint
     request = frozenset({"energy", "force"})
     weights = torch.arange(1, 10, dtype=torch.float64).reshape(1, 3, 3)
@@ -215,7 +207,7 @@ def test_eval_mixed_fparam_and_aparam_match_finite_difference() -> None:
     """Eval mode keeps mixed force derivatives for cast fparam and aparam."""
     model = _ser_model(custom=False, numb_fparam=1, numb_aparam=1).eval()
     coord, atype = _h3()
-    executor = ModelExecutor(model, compile_eval=True, compiler=_fx_identity)
+    executor = ModelExecutor(model, compiler=_fx_identity)
     assert not executor.joint
     request = frozenset({"energy", "force"})
     weights = torch.arange(1, 10, dtype=torch.float64).reshape(1, 3, 3)
@@ -268,7 +260,7 @@ def test_dynamic_mode_and_grad_switching(custom: bool) -> None:
     """Inference-mode, no_grad and train/eval switches keep distinct valid caches."""
     model = _ser_model(custom=custom, numb_fparam=1).train()
     coord, atype = _h3()
-    executor = ModelExecutor(model, compile_eval=True, compiler=_fx_identity)
+    executor = ModelExecutor(model, compiler=_fx_identity)
     request = frozenset({"energy", "force"})
     fp0 = torch.tensor([[0.2]], dtype=torch.float64)
 
@@ -381,7 +373,7 @@ def test_differentiable_spin_and_mixed_precision_bounded_geometry() -> None:
         [[[0.4, -0.3, 0.2], [0.0, 0.0, 0.0], [-0.2, 0.5, 0.1]]], dtype=torch.float64
     )
     weights = torch.arange(1, 10, dtype=torch.float64).reshape(1, 3, 3)
-    native_exec = ModelExecutor(native, compile_eval=True, compiler=_fx_identity)
+    native_exec = ModelExecutor(native, compiler=_fx_identity)
     for req in (frozenset({"energy"}), frozenset({"energy", "force", "force_mag"})):
         got = {}
         for tag, eng in (("eager", None), ("compiled", native_exec)):
@@ -427,7 +419,7 @@ def test_differentiable_spin_and_mixed_precision_bounded_geometry() -> None:
     vspin0 = torch.tensor(
         [[[0.4, -0.3, 0.2], [-0.1, 0.5, -0.2], [0.2, 0.1, 0.4]]], dtype=torch.float64
     )
-    vexec = ModelExecutor(vmodel, compile_eval=True, compiler=_fx_identity)
+    vexec = ModelExecutor(vmodel, compiler=_fx_identity)
     ve = forward_graph(
         vmodel,
         vcoord,
@@ -463,7 +455,7 @@ def test_differentiable_spin_and_mixed_precision_bounded_geometry() -> None:
         "fitting_net": {"neuron": [8], "precision": "float32", "seed": 42},
     }
     bmodel = get_model(bcfg).cpu().eval()
-    bexec = ModelExecutor(bmodel, compile_eval=True, compiler=_fx_identity)
+    bexec = ModelExecutor(bmodel, compiler=_fx_identity)
     bcoord0, btype = _h3()
     req = frozenset({"energy", "force"})
     bgot = {}
@@ -507,7 +499,7 @@ def test_direct_edge_vec_and_topology_gradients() -> None:
     box = torch.eye(3, dtype=torch.float64).reshape(1, 9) * 8.0
     batch = build_batch_graph(model, "dense", coord, atype, box, None)
     base_topos = batch.topologies(model.atomic_model, coord, box)
-    executor = ModelExecutor(model, compile_eval=True, compiler=_fx_identity)
+    executor = ModelExecutor(model, compiler=_fx_identity)
 
     for req in (frozenset({"energy"}), frozenset({"energy", "force"})):
         got = {}
@@ -525,7 +517,12 @@ def test_direct_edge_vec_and_topology_gradients() -> None:
             }
             inp = GraphInputs(graph, batch.atype)
             out = (
-                executor.compiled_graph_lower(inp, topos, None, request=req)
+                evaluate_graph(
+                    GraphCall.from_model(model, request=req),
+                    inp,
+                    topos,
+                    executor=executor,
+                )
                 if use_exec
                 else inp.evaluate(model, topos, request=req)
             )
@@ -551,7 +548,7 @@ def test_hvp_and_joint_hessian_mixed_derivatives(custom: bool) -> None:
     """HVP and bounded joint Hessian retain derivatives w.r.t. probes and fparam."""
     model = _ser_model(custom=custom, numb_fparam=1)
     coord, atype = _h3()
-    executor = ModelExecutor(model, compile_eval=True, compiler=_fx_identity)
+    executor = ModelExecutor(model, compiler=_fx_identity)
     fp0 = torch.tensor([[0.15]], dtype=torch.float64)
     probes0 = torch.randn(1, 3, 3, 2, dtype=torch.float64)
 
@@ -797,10 +794,8 @@ def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
             torch.testing.assert_close(gc, ge)
 
 
-def test_hooks_custom_lr_and_cuda_engine_guards(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Hooks, custom readouts, empty batches and differentiable inputs bypass fused CUDA."""
+def test_hooks_and_custom_long_range_require_joint_trace() -> None:
+    """Hooks and custom equations require the original module's pullback."""
     cfg = expand_model_preset(
         {
             "preset": "dpa4c-nano-v20261111",
@@ -817,27 +812,8 @@ def test_hooks_custom_lr_and_cuda_engine_guards(
     model = get_model(cfg).cpu().train()
     assert not needs_joint_trace(model)
 
-    # Backward hook triggers joint trace and blocks resolve_training_engine.
-    handle = model.get_descriptor().register_full_backward_hook(lambda m, gi, go: go)
-    try:
+    with model.get_descriptor().register_full_backward_hook(lambda m, gi, go: go):
         assert needs_joint_trace(model)
-        called = Mock()
-        monkeypatch.setattr(
-            model.get_descriptor(),
-            "training_engine",
-            lambda: SimpleNamespace(bind_training=called),
-            raising=False,
-        )
-        fields = model.atomic_output_def().request(None, "ener")
-        assert (
-            resolve_training_engine(
-                model, torch.device("cpu"), "ener", None, fields, False
-            )
-            is None
-        )
-        called.assert_not_called()
-    finally:
-        handle.remove()
 
     # Custom charge_net and custom kernel both trigger joint trace.
     class CustomCharge(LatentChargeFitting):
@@ -860,82 +836,6 @@ def test_hooks_custom_lr_and_cuda_engine_guards(
     model.atomic_model.long_range.kernel = orig_k
     assert not needs_joint_trace(model)
 
-    # CUDATrainingEngine.accepts rejects empty batches and differentiable inputs.
-    coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.2]]], dtype=torch.float64
-    )
-    atype = torch.tensor([[0, 1, 0]], dtype=torch.int64)
-    batch = build_batch_graph(model, "dense", coord, atype, None, None)
-    topos = batch.topologies(model.atomic_model, coord, None)
-    parts = ModelParts.resolve(model.atomic_model)
-    assert parts is not None
-    fields = model.atomic_output_def().request(None, "ener")
-    task = TrainingRequest(
-        model, parts, torch.device("cpu"), "ener", None, fields, True, False
-    )
-    engine = CUDATrainingEngine(
-        task,
-        SimpleNamespace(),
-        Outputs(Head.ENERGY, False, True, Derivative.FORCE, False),
-        CompileScope.LONG_RANGE,
-        frozenset(topos),
-        0,
-    )
-    base_inputs = GraphInputs(batch.graph, batch.atype)
-    assert engine.accepts(base_inputs, topos, probes=None, hessian_layout=None)
-    assert not engine.accepts(
-        base_inputs._replace(atype=batch.atype[:0]),
-        topos,
-        probes=None,
-        hessian_layout=None,
-    )
-    ev_grad = batch.graph.edge_vec.detach().clone().requires_grad_(True)
-    grad_graph = type(batch.graph)(**{**vars(batch.graph), "edge_vec": ev_grad})
-    assert not engine.accepts(
-        GraphInputs(grad_graph, batch.atype), topos, probes=None, hessian_layout=None
-    )
-    fp_grad = torch.tensor([[0.1]], dtype=torch.float64, requires_grad=True)
-    assert not engine.accepts(
-        base_inputs._replace(fparam=fp_grad), topos, probes=None, hessian_layout=None
-    )
-
-    # Custom energy fitting is rejected by bind_cuda_training even if engine claims support.
-    custom_model = _ser_model(custom=True, numb_fparam=0).train()
-    custom_parts = ModelParts.resolve(custom_model.atomic_model)
-    assert custom_parts is not None
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.is_nvidia", lambda _d: True
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.cuda_train_level", lambda: 2
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.supports_weight", lambda _w, _d: True
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.model_uses_bounded_neighbors",
-        lambda _m: False,
-    )
-    monkeypatch.setattr(
-        custom_parts.learned.descriptor, "uses_full_neighbors", lambda: True
-    )
-    fake_backend = SimpleNamespace(
-        NAMESPACE="fake",
-        supports_descriptor=lambda _d: True,
-        supports_energy=lambda _f: True,
-    )
-    custom_task = TrainingRequest(
-        custom_model,
-        custom_parts,
-        torch.device("cpu"),
-        "ener",
-        None,
-        custom_model.atomic_output_def().request(None, "ener"),
-        True,
-        False,
-    )
-    assert bind_cuda_training(fake_backend, custom_task) is None
-
 
 def test_forward_graph_empty_batches_folded_charge_spin_and_shapes() -> None:
     """Empty batches work cleanly; folded charge_spin mismatches and bad shapes fail fast."""
@@ -955,7 +855,7 @@ def test_forward_graph_empty_batches_folded_charge_spin_and_shapes() -> None:
     )
     uncompressed = get_model(cfg).cpu().eval()
     compiler = Mock(side_effect=_fx_identity)
-    ex = ModelExecutor(uncompressed, compile_eval=True, compiler=compiler)
+    ex = ModelExecutor(uncompressed, compiler=compiler)
     # Empty frames and empty atoms bypass compilation cleanly, including charge_spin.
     empty_atoms = forward_graph(
         uncompressed,
@@ -1062,7 +962,7 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
         om = forward_graph(model, coord, atype, spin=sm, request=req)
     fd_force = ((op["force"] - om["force"]) * weights).sum() / (2 * eps)
 
-    executor = ModelExecutor(model, compile_eval=True, compiler=_fx_identity)
+    executor = ModelExecutor(model, compiler=_fx_identity)
     for engine in (None, executor):
         s = spin0.clone().requires_grad_(True)
         out = forward_graph(model, coord, atype, spin=s, request=req, executor=engine)
@@ -1238,7 +1138,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     prop.zero_reference_mask = (True,)
     assert not supports_invariant_head(prop)
 
-    # bind_cuda_training rejects training_readout when long_range has custom charge_net.
+    # A custom charge network requires the differentiated readout.
     cfg_lr = expand_model_preset(
         {
             "preset": "dpa4c-nano-v20261111",
@@ -1260,47 +1160,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     lr_model.atomic_model.long_range.charge_net = CustomCharge.deserialize(
         lr_model.atomic_model.long_range.charge_net.serialize()
     ).cpu()
-    monkeypatch.setattr(
-        lr_model.atomic_model.long_range,
-        "training_readout",
-        lambda: object(),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.is_nvidia", lambda _d: True
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.cuda_train_level", lambda: 2
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.supports_weight", lambda _w, _d: True
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.programs.gpu.nv.engine.missing_operators", lambda *a, **k: ()
-    )
-    lr_parts = ModelParts.resolve(lr_model.atomic_model)
-    assert lr_parts is not None
-    lr_fields = lr_model.atomic_output_def().request(
-        frozenset({"energy", "force"}), "ener"
-    )
-    lr_task = TrainingRequest(
-        lr_model,
-        lr_parts,
-        torch.device("cpu"),
-        "ener",
-        frozenset({"energy", "force"}),
-        lr_fields,
-        True,
-        False,
-    )
-    fake_backend = SimpleNamespace(
-        NAMESPACE="fake",
-        supports_descriptor=lambda _d: True,
-        supports_energy=lambda _f: True,
-    )
-    bound = bind_cuda_training(fake_backend, lr_task)
-    assert bound is not None
-    assert bound.readout is None and bound.scope is CompileScope.LONG_RANGE
+    assert needs_joint_trace(lr_model)
 
     # Frozen short-range + force_mag-only loss must still invoke coupled_bwd for LR grads.
     lr_param = torch.tensor([2.0], dtype=torch.float64, requires_grad=True)

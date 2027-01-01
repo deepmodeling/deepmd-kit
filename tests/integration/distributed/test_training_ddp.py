@@ -1261,10 +1261,23 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
         if parameter.requires_grad
     }
 
-    def loss(module: torch.nn.Module) -> torch.Tensor:
+    draws = trainer.tasks["Default"].training_evaluator.computation.draw_mat(
+        inputs["coord"], len(inputs["atype"])
+    )
+    geometries = trainer._element_rows.geometries("Default")
+
+    def loss(module: torch.nn.Module) -> tuple[torch.Tensor, dict]:
         torch.manual_seed(rank)
-        value, _, _, _ = module(**inputs, cur_lr=1e-3, label=labels, task_key="Default")
-        return value
+        geometries.clear()
+        value, _, _, positions = module(
+            **inputs,
+            cur_lr=1e-3,
+            label=labels,
+            task_key="Default",
+            mat_draws=draws,
+            geometries=geometries,
+        )
+        return value, positions
 
     reduced = 0
     all_reduce = dist.all_reduce
@@ -1281,7 +1294,7 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
             inputs["atype"] = torch.zeros_like(inputs["atype"])
         trainer.optimizer.zero_grad(set_to_none=True)
         gradients = torch.autograd.grad(
-            loss(trainer.wrapper), parameters.values(), allow_unused=True
+            loss(trainer.wrapper)[0], parameters.values(), allow_unused=True
         )
         active = torch.tensor([g is not None for g in gradients], device=DEVICE)
         dist.all_reduce(active, op=dist.ReduceOp.MAX)
@@ -1291,14 +1304,22 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
             patch.object(dist, "all_reduce", counting_all_reduce),
             reduction.local_step() as row_flags,
         ):
-            value = loss(trainer.wrapper)
+            value, positions = loss(trainer.wrapper)
             value.backward()
-            trainer._element_rows.mark(row_flags, "Default", inputs["atype"])
+            trainer._element_rows.mark(
+                row_flags,
+                "Default",
+                inputs["atype"],
+                inputs.get("n_node"),
+                positions,
+                draws,
+                geometries,
+            )
             reduction.prepare(value, None)
         with patch.object(dist, "all_reduce", counting_all_reduce):
             overflow, used, mask = reduction.decision()
             assert overflow is None
-            reduction.average(used, trainer._element_rows.select(mask))
+            reduction.average(used, trainer._element_rows.select(mask, device=DEVICE))
         counts.append(reduced)
         for (name, parameter), gradient, used in zip(
             parameters.items(), gradients, active.tolist(), strict=True

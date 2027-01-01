@@ -71,6 +71,7 @@ from deepmd.execution.runtime.fx import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    parameter_gradients_enabled,
 )
 from deepmd.execution.vacuum import (
     fused_atom_bias,
@@ -189,6 +190,7 @@ class GraphModel(Module):
         request: frozenset[str] | None,
         comm_dict: "dict[str, torch.Tensor] | RowExchange | None",
         topologies: dict[str, Any] | None,
+        mat_draws: tuple[torch.Tensor | None, ...] | None,
     ) -> AtomicPrediction:
         """Evaluate the atomic model on its own Cartesian or displacement leaves."""
         graph, atype, spin, fparam, aparam, charge_spin = inputs
@@ -206,6 +208,7 @@ class GraphModel(Module):
             spin=spin,
             comm_dict=comm_dict,
             topologies=topologies,
+            mat_draws=mat_draws,
         )
         projection = None
         if (
@@ -228,6 +231,7 @@ class GraphModel(Module):
         hessian_layout: tuple[torch.Tensor, int] | None = None,
         request: frozenset[str] | None = None,
         fields: OutputRequest | None = None,
+        mat_draws: tuple[torch.Tensor | None, ...] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate the requested atomic fields and geometric responses.
 
@@ -275,6 +279,8 @@ class GraphModel(Module):
             Public fields needed by the caller. The default requests all fields.
         fields
             Derivative selection when inference resolves it before building the graph.
+        mat_draws
+            Per-frame merge-aware training draws in learned-term order.
 
         Returns
         -------
@@ -319,11 +325,14 @@ class GraphModel(Module):
         has_grad_input = (
             not self.training
             and torch.is_grad_enabled()
-            and has_differentiable_input(
-                inputs.tensor_args(),
-                topologies,
-                hvp_probes,
-                detach_topology_leaves=fields.spatial,
+            and (
+                parameter_gradients_enabled()
+                or has_differentiable_input(
+                    inputs.tensor_args(),
+                    topologies,
+                    hvp_probes,
+                    detach_topology_leaves=fields.spatial,
+                )
             )
         )
         if (
@@ -358,7 +367,7 @@ class GraphModel(Module):
             else nullcontext(),
         ):
             prediction = self._predict_atoms(
-                inputs, fields, request, comm_dict, topologies
+                inputs, fields, request, comm_dict, topologies, mat_draws
             )
             values = prediction.values
             if fields.needs_reduction:

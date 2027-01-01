@@ -4,6 +4,9 @@
 import os
 import tempfile
 import unittest
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
 )
@@ -14,6 +17,7 @@ from unittest.mock import (
     patch,
 )
 
+import numpy as np
 import pytest
 import torch
 
@@ -36,8 +40,17 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ....cases.data.columns import (
+    write_system,
+)
+from ....cases.models.dpa4 import (
+    dpa4_model_config,
+)
 from ....cases.paths import (
     WATER_TRAIN,
+)
+from ....cases.training.config import (
+    _make_config,
 )
 
 # Every frame uses the weights of its elements, so that two steps train them.
@@ -158,6 +171,69 @@ def changed_tasks(
         if any(not torch.equal(before[key][name], p) for name, p in parameters.items()):
             changed.add(key)
     return changed
+
+
+def test_element_updates_follow_routed_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two identical O-H-B chains differ only in their expert draws and labels."""
+    monkeypatch.chdir(tmp_path)
+    names = ["O", "H", "B"]
+    chain = np.array([[0, 0, 0, 2.5, 0.1, 0, 5, 0, 0.2]])
+    data = write_system(
+        tmp_path / "chain",
+        np.arange(3),
+        [{"coord": np.repeat(chain, 2, axis=0), "energy": np.zeros(2)}],
+        type_map=names,
+    )
+    (Path(data) / "nopbc").touch()
+    model = dpa4_model_config()
+    model.update(
+        type_map=names, atom_exclude_types=[1, 2], preset_out_bias={"energy": [0.0] * 3}
+    )
+    model["descriptor"].update(
+        n_blocks=3, random_gamma=False, moe={"n_experts": 0, "mat_prob": 0.5}
+    )
+    config = _make_config(data, model=model, numb_steps=2)
+    config["training"].pop("validation_data")
+    config["training"]["training_data"]["batch_size"] = 2
+    config["loss"].update(start_pref_f=0, limit_pref_f=0)
+    config["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+
+    with closing(build_trainer(config)) as trainer:
+        task = trainer.tasks["Default"]
+        descriptor = task.model.get_descriptor()
+        layers = [b.ffns[0] for b in descriptor.blocks] + [descriptor.output_ffn]
+        banks = [layer.so3_linear_2.element_weight for layer in layers]
+        # Both targets are exact fits. Only participating rows should decay.
+        with torch.no_grad():
+            for p in task.model.get_fitting_net().parameters():
+                p.zero_()
+            for p in banks:
+                p.fill_(0.125)
+        batch = trainer.next_batch()
+        draws = batch.inputs["coord"].new_tensor([0.25, 0.75])
+        with patch("deepmd.dpmodel.computation.xp_uniform", return_value=draws):
+            for step in range(2):
+                labels = {
+                    **batch.labels,
+                    "find_energy": torch.arange(2, device=draws.device) == step,
+                }
+                with patch.object(
+                    trainer, "next_batch", return_value=batch._replace(labels=labels)
+                ):
+                    assert trainer.train_step(task, step).step_applied
+                if step == 0:
+                    assert all(p not in trainer.optimizer.state for p in banks)
+        # O alone contributes to the energy. It depends on the penultimate
+        # H projection via one edge, and on the first B projection via two.
+        for p, count in zip(banks, (3, 2, 1, 1), strict=True):
+            assert torch.count_nonzero(p.grad) == 0
+            assert trainer.optimizer.state[p]["step"].tolist() == [1] * count + [0] * (
+                3 - count
+            )
+            assert torch.all(p[:count] < 0.125)
+            assert torch.all(p[count:] == 0.125)
 
 
 class TestExpertTasks(unittest.TestCase):

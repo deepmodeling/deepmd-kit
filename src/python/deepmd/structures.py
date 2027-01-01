@@ -252,7 +252,8 @@ class AtomicFrames:
                     ValueError, ~periodic, lambda: "Periodic frames require a cell"
                 )
             return
-        if periodic is not True and not np.any(periodic):
+        active = periodic if isinstance(periodic, bool) else np.any(periodic)
+        if not active:
             return
         if self.cell is None:
             raise ValueError("Periodic frames require a cell")

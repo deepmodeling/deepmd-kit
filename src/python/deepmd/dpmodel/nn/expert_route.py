@@ -147,11 +147,16 @@ class ExpertCondition:
 
         None when every node does.
         """
-        if self.mat_draw is None or not mat_prob:
+        keep = element_frames(self.mat_draw, mat_prob)
+        if keep is None:
             return None
-        xp = array_api_compat.array_namespace(self.mat_draw)
-        keep = xp.astype(self.mat_draw >= mat_prob, xp.int64)
-        return xp.take(keep, self.node_frame, axis=0)
+        xp = array_api_compat.array_namespace(keep)
+        return xp.take(xp.astype(keep, xp.int64), self.node_frame, axis=0)
+
+
+def element_frames(draw: Array | None, mat_prob: float) -> Array | None:
+    """Return the frames retaining element increments, or None for all frames."""
+    return None if draw is None or not mat_prob else draw >= mat_prob
 
 
 def node_slots(
@@ -993,6 +998,23 @@ class ExpertComponent:
         )
         return [*self.task_weight, *self.task_bias, *embedding]
 
+    def propagated_element_banks(self) -> list[tuple[list[Any], tuple[float, ...]]]:
+        """Banks with later message passing and cutoffs in reverse evaluation order."""
+        return []
+
+    def _element_parameters(self, maps: list[ExpertWeights]) -> list[Any]:
+        """Collect per-element maps and the router shared across them."""
+        banks = [
+            bank
+            for layer in maps
+            for bank in (layer.element_weight, layer.element_bias)
+            if bank is not None
+        ]
+        router = self.expert_router
+        if router is not None and router.adamw_element is not None:
+            banks.append(router.adamw_element)
+        return banks
+
     def element_banks(self) -> tuple[list[Any], list[int]]:
         """
         Parameters with one row per element slot, and the slot of every type.
@@ -1012,16 +1034,7 @@ class ExpertComponent:
         if self.element_slot is None:
             return [], []
         maps, _ = self._unit_maps()
-        banks = [
-            bank
-            for layer in maps
-            for bank in (layer.element_weight, layer.element_bias)
-            if bank is not None
-        ]
-        router = self.expert_router
-        if router is not None and router.adamw_element is not None:
-            banks.append(router.adamw_element)
-        return banks, list(self.element_slot)
+        return self._element_parameters(maps), list(self.element_slot)
 
     # === Charge/spin state of the frames ===
 

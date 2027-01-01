@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-import deepmd.dpmodel.atomic_model.dp_atomic_model as atomic_module
+import deepmd.dpmodel.computation as computation
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -338,7 +338,7 @@ def mat_energy(
         return reference.new_tensor(samples)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(atomic_module, "xp_uniform", draw)
+        patch.setattr(computation, "xp_uniform", draw)
         patch.setattr(model.atomic_model, "training", True, raising=False)
         for component in components(model):
             if component.moe is not None:

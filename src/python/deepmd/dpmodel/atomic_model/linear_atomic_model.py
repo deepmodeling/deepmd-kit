@@ -121,6 +121,35 @@ def learned_atomic_models(atomic_model: BaseAtomicModel | None) -> list[DPAtomic
     ]
 
 
+def learned_neighborhoods(
+    model: BaseAtomicModel, graph: NeighborGraph, types: Array
+) -> Iterator[tuple[NeighborGraph, Array]]:
+    """Project a selected neighborhood to learned terms in their evaluation order."""
+    if isinstance(model, DPAtomicModel):
+        yield graph, types
+    elif isinstance(model, LinearEnergyAtomicModel):
+        inputs = model._child_inputs(graph, types, range(len(model.models)))
+        for child, (subgraph, nodes) in zip(model.models, inputs, strict=True):
+            yield from learned_neighborhoods(child, subgraph, nodes)
+
+
+def learned_contributors(
+    model: BaseAtomicModel,
+) -> Iterator[tuple[DPAtomicModel, set[str], bool]]:
+    """Yield each learned term, its allowed elements and any variable coefficient."""
+    names = model.get_type_map()
+    selected = model.contributing_types()
+    included = set(names) if selected is None else {names[i] for i in selected}
+    if isinstance(model, DPAtomicModel):
+        yield model, included, False
+    elif isinstance(model, LinearEnergyAtomicModel):
+        weights = model.constant_weights()
+        for index, child in enumerate(model.models):
+            allowed = included if weights is None or weights[index] else set()
+            for term, elements, variable in learned_contributors(child):
+                yield term, elements & allowed, variable or weights is None
+
+
 def energy_parameter_types(
     model: BaseAtomicModel,
 ) -> Iterator[tuple[Array, set[str], set[str]]]:
@@ -130,21 +159,14 @@ def energy_parameter_types(
     orders. With a geometry-dependent coefficient, differentiating the
     product also requires the undifferentiated child energy.
     """
-    names = model.get_type_map()
-    if isinstance(model, DPAtomicModel) and model.fitting_output_def().is_energy():
-        for parameter, values, responses in model.fitting_net.parameter_types():
-            yield parameter, {names[i] for i in values}, {names[i] for i in responses}
-    elif isinstance(model, LinearEnergyAtomicModel):
-        weights = model.constant_weights()
-        selected = model.contributing_types()
-        included = set(names) if selected is None else {names[i] for i in selected}
-        for index, child in enumerate(model.models):
-            for parameter, values, responses in energy_parameter_types(child):
-                if weights is None:
-                    responses = responses | values
-                elif weights[index] == 0:
-                    values = responses = set()
-                yield parameter, values & included, responses & included
+    for term, included, variable in learned_contributors(model):
+        if not term.fitting_output_def().is_energy():
+            continue
+        names = term.get_type_map()
+        for parameter, values, responses in term.fitting_net.parameter_types():
+            direct = {names[i] for i in values} & included
+            response = {names[i] for i in responses} & included
+            yield parameter, direct, response | direct if variable else response
 
 
 def _excluded_pair_names(
@@ -258,6 +280,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 )
 
         self.models = module_list(self, models)
+        # One slot per learned leaf, in the same order as learned_atomic_models.
+        self._draw_slices = []
+        start = 0
+        for child in self.models:
+            stop = start + len(learned_atomic_models(child))
+            self._draw_slices.append(slice(start, stop))
+            start = stop
         self._topology_owner = self._shared_topology_owner()
         if self._topology_owner is not None:
             self._check_long_range_geometry(
@@ -728,6 +757,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
         feature_outputs: FeatureOutputs | None = None,
+        mat_draws: tuple[Array | None, ...] | None = None,
     ) -> dict[str, Array]:
         """Combine atomic energies on the flat node axis.
 
@@ -755,6 +785,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         node_mask
             Mask of contributing nodes. Each component also applies its own
             exclusions.
+        mat_draws
+            Per-frame merge-aware training draws in learned-leaf order.
         feature_outputs
             Consume the features of the first learned child.
 
@@ -794,6 +826,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 comm_dict=comm_dict,
                 topologies=topologies,
                 node_mask=node_mask,
+                mat_draws=mat_draws[self._draw_slices[index]]
+                if mat_draws is not None
+                else None,
                 feature_outputs=feature_outputs if index == selected else None,
             )
             if only_features:

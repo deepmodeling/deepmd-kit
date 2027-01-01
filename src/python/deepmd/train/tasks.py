@@ -72,11 +72,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.stats.samples import (
         StatSampler,
     )
+    from deepmd.execution.binding import (
+        Evaluator,
+    )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
-    )
-    from deepmd.execution.programs.training import (
-        TrainingPlan,
     )
     from deepmd.train.input import (
         TrainingTaskConfig,
@@ -138,11 +138,17 @@ class TrainingTask:
     valid_numb_batch: int = 1
     filter_enabled: bool = False
     probability: float = 1.0
-    executor: ModelExecutor | None = None
-    training_plan: TrainingPlan | None = None
+    training_evaluator: Evaluator | None = None
+    validation_evaluator: Evaluator | None = None
+    compile_validation: bool = False
     sample: StatSampler = field(init=False, repr=False)
     conditions: tuple[DataRequirementItem, ...] = field(init=False, default=())
     check_preset: Callable[[np.ndarray], None] | None = field(init=False, default=None)
+
+    @property
+    def executor(self) -> ModelExecutor | None:
+        """The training compiler owns the graphs discarded at precision changes."""
+        return self.training_evaluator.executor if self.training_evaluator else None
 
     @cached_property
     def validation_snapshot(self) -> str:

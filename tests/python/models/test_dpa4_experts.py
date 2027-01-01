@@ -295,12 +295,12 @@ def test_absent_elements_train_no_row(
         for config in (descriptor, fitting)
         if config is not None
     ]
-    for (banks, _), oxygen in zip(element_banks(model), oxygen_rows, strict=True):
+    for bank_group, oxygen in zip(element_banks(model), oxygen_rows, strict=True):
         peaks = (
             torch.stack(
                 [
                     bank.grad.reshape(bank.shape[0], -1).abs().amax(dim=1)
-                    for bank in banks
+                    for bank in bank_group.parameters
                 ]
             )
             .amax(dim=0)
@@ -331,9 +331,7 @@ def test_merge_aware_training_acts_in_training_only(
         assert nframes == 2 and model.training
         return like.new_tensor(next(draws))
 
-    monkeypatch.setattr(
-        "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform", sample
-    )
+    monkeypatch.setattr("deepmd.dpmodel.computation.xp_uniform", sample)
     model.train()
     for expected in (
         torch.stack([plain[0], full[1]]),
@@ -350,7 +348,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     """A model in training mode fits its bias to the energies it evaluates."""
     batch = _inputs()
     monkeypatch.setattr(
-        "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform",
+        "deepmd.dpmodel.computation.xp_uniform",
         lambda like, nframes: like.new_zeros(nframes),
     )
     moe = {"n_experts": 2, "mat_prob": 0.5}
@@ -844,8 +842,8 @@ def test_hybrid_expert_slots() -> None:
     )
     banks = element_banks(two_model)
     assert len(banks) == 2
-    assert banks[0][1] == [1, 0, 2]
-    assert banks[1][1] == [2, 0, 1]
+    assert banks[0].slots == [1, 0, 2]
+    assert banks[1].slots == [2, 0, 1]
     with pytest.raises(ValueError, match="different element slot"):
         two_model.atomic_model.descriptor.element_banks()
 

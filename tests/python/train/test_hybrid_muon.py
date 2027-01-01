@@ -131,6 +131,43 @@ def test_large_finite_updates(multiple_tasks: bool) -> None:
             assert opt.state[p]["magma_score"].item() == pytest.approx(score)
 
 
+def test_partial_matrix_excludes_unselected_momentum() -> None:
+    """A flat bank keeps its matrix scale and uses only active Nesterov rows."""
+    value = torch.nn.Parameter(torch.ones(2, 1, 4, device=DEVICE))
+    reference = deepcopy(value)
+    second = deepcopy(value)
+    rows = {value: (0, 1), second: (0, 1)}
+    optimizers = []
+    for p in (value, reference):
+        peer = second if p is value else deepcopy(second)
+        peer.grad = torch.ones_like(peer)
+        opt = HybridMuonOptimizer(
+            [p, peer], lr=_LR, weight_decay=_DECAY, use_cuda_graph=False
+        )
+        opt.bind_parameters(
+            [p, peer], ("muon", "muon"), selected_rows=rows if p is value else None
+        )
+        p.grad = torch.arange(8, dtype=p.dtype, device=p.device).view_as(p)
+        opt.step()
+        p.grad.zero_()
+        optimizers.append(opt)
+
+    before = value.detach().clone()
+    state, control = [
+        opt.state[p] for opt, p in zip(optimizers, (value, reference), strict=True)
+    ]
+    momentum = state["momentum_buffer"].clone()
+    control["momentum_buffer"][1].zero_()
+    rows[value] = (0,)
+    for opt in optimizers:
+        opt.step()
+    assert not torch.equal(value[0], before[0])
+    torch.testing.assert_close(value[0], reference[0])
+    torch.testing.assert_close(state["magma_score"], control["magma_score"])
+    torch.testing.assert_close(value[1], before[1], rtol=0, atol=0)
+    torch.testing.assert_close(state["momentum_buffer"][1], momentum[1], rtol=0, atol=0)
+
+
 def test_half_gradient_clipping_preserves_small_multiplier() -> None:
     """The multiplier can underflow in FP16 even when its product is normal."""
     p = torch.nn.Parameter(torch.zeros(2, dtype=torch.float16, device=DEVICE))

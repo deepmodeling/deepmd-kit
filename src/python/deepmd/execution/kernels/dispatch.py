@@ -148,9 +148,9 @@ def cuda_train_level() -> int:
     """Return the CUDA training level selected by ``DP_CUDA_TRAIN``.
 
     Level zero disables CUDA training kernels. Level one enables supported
-    operators. Level two also permits whole-model execution when a descriptor
-    provides a training engine. Built-in models use the same operators at
-    both levels. Boolean values select level zero or one.
+    operators. Level two also permits a whole-model kernel covering all
+    requested outputs and derivatives. Built-in models use the same
+    operators at both levels. Boolean values select level zero or one.
     """
     raw = kernel_setting("DP_CUDA_TRAIN").strip().lower()
     if raw in BOOL_ENV_VALUES:

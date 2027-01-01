@@ -864,6 +864,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         node_mask: Array | None = None,
         *,
         feature_outputs: FeatureOutputs | None = None,
+        mat_draws: tuple[Array | None, ...] | None = None,
     ) -> dict:
         """Predict calibrated atomic outputs on the flat node axis.
 
@@ -895,6 +896,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         feature_outputs
             Read the requested features on real rows and retain the actual
             contributing rows of their frame sum.
+        mat_draws
+            Merge-aware training draws in learned-term order. Each expert
+            term receives one value per physical frame. Other terms use None.
 
         Returns
         -------
@@ -916,6 +920,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             comm_dict=comm_dict,
             topologies=topologies,
             node_mask=output_mask,
+            **({"mat_draws": mat_draws} if mat_draws else {}),
             **(
                 {"feature_outputs": feature_outputs}
                 if feature_outputs is not None

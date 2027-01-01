@@ -34,12 +34,10 @@ from deepmd.execution.programs.executor import (
     ModelExecutor,
 )
 from deepmd.execution.programs.graph import (
+    GraphCall,
     GraphInputs,
     evaluate_graph,
     forward_graph,
-)
-from deepmd.execution.programs.training import (
-    bind_call,
 )
 from deepmd.execution.runtime import (
     env,
@@ -313,8 +311,8 @@ class TestDpa2GraphLower:
             device=torch.device("cpu"),
         )
         inputs = graph_from_sample(sample)
-        executor = ModelExecutor(model, compile_eval=True)
-        call = bind_call(model, inputs.atype.device)
+        executor = ModelExecutor(model)
+        call = GraphCall.from_model(model)
         out = evaluate_graph(call, inputs, {}, executor=executor)
         if numb_fparam:
             baseline = out["energy"]

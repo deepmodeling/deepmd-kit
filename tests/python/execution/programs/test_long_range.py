@@ -262,7 +262,7 @@ def test_compiled_matches_eager() -> None:
     def loss(out: dict) -> torch.Tensor:
         return out["energy"].square().sum() + out["force"].square().sum()
 
-    compiled = ModelExecutor(model, compile_eval=True)
+    compiled = ModelExecutor(model)
     for training in (True, False):
         model.train(training)
         reference = model(coord, atype)
@@ -535,7 +535,7 @@ def test_coupled_step_gradients(
         Any,
     )
 
-    from deepmd.execution.programs.gpu.nv.step import (
+    from deepmd.execution.kernels.train.gpu.nv.model import (
         Batch,
         CudaModelFunction,
         Derivative,
@@ -632,7 +632,7 @@ def test_coupled_step_frozen_short_range_magnetic_only_gradient(
         Any,
     )
 
-    from deepmd.execution.programs.gpu.nv.step import (
+    from deepmd.execution.kernels.train.gpu.nv.model import (
         Batch,
         CudaModelFunction,
         Derivative,
@@ -706,7 +706,7 @@ def test_supports_invariant_head_rejects_zero_ref_exclude_and_non_fp32() -> None
     from deepmd.execution.heads.ener_fitting import (
         EnergyFittingNet,
     )
-    from deepmd.execution.programs.gpu.nv.step import (
+    from deepmd.execution.kernels.train.gpu.nv.model import (
         supports_invariant_head,
     )
 

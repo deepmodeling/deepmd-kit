@@ -54,11 +54,7 @@ from deepmd.data.progress import (
     validate_training_data_progress,
 )
 from deepmd.execution.programs.executor import (
-    compile_tasks,
-)
-from deepmd.execution.programs.training import (
-    CompileScope,
-    bind_training,
+    share_task_graphs,
 )
 from deepmd.execution.runtime import (
     env,
@@ -96,6 +92,7 @@ from deepmd.train.input import (
 )
 from deepmd.train.objective import (
     TrainingObjective,
+    bind_objective,
 )
 from deepmd.train.parallel import (
     GradientReduction,
@@ -208,7 +205,6 @@ from deepmd.train.update.optimizer_state import (
 )
 from deepmd.train.update.parameters import (
     ElementRows,
-    EnergyReadouts,
 )
 from deepmd.train.update.zero import (
     optimizer_sharding,
@@ -732,8 +728,12 @@ class Trainer:
         training_params = self._config["training"]
         self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
         self.nonfinite_grad_guard = NonFiniteGradGuard()
+        self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
         plan = OptimizerPlan(
-            self.wrapper, self._config["optimizer"], checkpoint=progress.optimizer
+            self.wrapper,
+            self._config["optimizer"],
+            checkpoint=progress.optimizer,
+            selected_rows=self._element_rows.selected,
         )
         live_parameters = list(self.wrapper.parameters())
         self._step_parameters = [
@@ -750,12 +750,8 @@ class Trainer:
                 "Missing FP16 loss scaler state in the restart checkpoint."
             )
         self.training_amp.restore(progress.grad_scaler)
-        self._energy_readouts = {
-            key: EnergyReadouts(task.model) for key, task in self.tasks.items()
-        }
         self._reduction = None
         if self.is_distributed:
-            self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
             scaler = self.training_amp.scaler
             check_replicas(
                 self.wrapper,
@@ -894,20 +890,17 @@ class Trainer:
         )
         for key, task in self.tasks.items():
             with self._training_context(key):
-                task.training_plan = bind_training(
-                    task.model,
-                    env.DEVICE,
-                    request=task.loss.required_outputs,
-                    hessian_method=task.loss.hessian_method,
+                task.training_evaluator = bind_objective(
+                    task, env.DEVICE, training=True, compile=self.enable_compile
                 )
-        if self.enable_compile:
-            executors = compile_tasks(
-                self.wrapper.model,
-                {key: task.training_plan for key, task in self.tasks.items()},
-                compile_eval=compile_infer,
-            )
-            for key, executor in executors.items():
-                self.tasks[key].executor = executor
+            task.compile_validation = compile_infer
+        share_task_graphs(
+            {
+                key: task.executor
+                for key, task in self.tasks.items()
+                if task.executor is not None
+            }
+        )
 
         self.full_validator, self.ema_full_validator = build_full_validators(
             wrapper=self.wrapper,
@@ -1143,7 +1136,7 @@ class Trainer:
         if self._prefetch is not None:
             self._prefetch.reset_planner()
         executors = [task.executor for task in self.tasks.values() if task.executor]
-        if executors:
+        if self.enable_compile:
             for executor in executors:
                 executor.discard_training_graph()
             gc.collect()
@@ -1205,13 +1198,16 @@ class Trainer:
     def _distributed_update(self, reduction: GradientReduction) -> bool:
         """Average unscaled gradients only after all ranks accept the step."""
         overflow, active, flags = reduction.decision()
-        if not any(active):
+        rows = self._element_rows.select(flags, device=env.DEVICE)
+        if not any(
+            used and (p not in rows or len(rows[p]))
+            for p, used in zip(reduction.parameters, active, strict=True)
+        ):
             return False
         if overflow is not None:
             self.training_amp.record_overflow(overflow)
             if not self.training_amp.finish_update():
                 return False
-        rows = self._element_rows.select(flags)
         reduction.average(active, rows)
         return self._optimizer_step()
 
@@ -1238,11 +1234,7 @@ class Trainer:
             return
         if not (dist.is_available() and dist.is_initialized()):
             return
-        tasks = [
-            task
-            for task in self.tasks.values()
-            if task.training_plan.scope is not CompileScope.NONE
-        ]
+        tasks = tuple(self.tasks.values())
         if not tasks:
             return
         # A process group may outlive several training runs starting at the
@@ -1261,15 +1253,17 @@ class Trainer:
         try:
             with self._warmup_context():
                 for task in tasks:
-                    input_dict, label_dict = self.next_batch(
-                        is_train=True, task_key=task.key
-                    )
+                    batch = self.next_batch(is_train=True, task_key=task.key)
+                    input_dict, label_dict = batch
                     with self._training_context(task.key):
                         loss, _, _, _ = self.wrapper(
                             **input_dict,
                             cur_lr=self.scheduler.get_last_lr()[0],
                             label=label_dict,
                             task_key=task.key,
+                            mat_draws=task.training_evaluator.computation.draw_mat(
+                                input_dict["coord"], batch.frames
+                            ),
                         )
                         if loss.requires_grad:
                             torch.autograd.grad(
@@ -1371,7 +1365,11 @@ class Trainer:
             return
         task = next(iter(self.tasks.values()))
         data = task.training_data
-        if isinstance(data, Prefetchable) and not task.filter_enabled:
+        if (
+            task.training_evaluator.plan is not None
+            and isinstance(data, Prefetchable)
+            and not task.filter_enabled
+        ):
             self._prefetch = BatchPrefetch(
                 data,
                 task.model,
@@ -1428,6 +1426,10 @@ class Trainer:
                     report = "totals"
                 elif self.rank == 0:
                     report = "step"
+            geometries = self._element_rows.geometries(task_key)
+            draws = task.training_evaluator.computation.draw_mat(
+                batch.inputs["coord"], batch.frames
+            )
             with self._training_context(task_key):
                 loss, train_metrics, diagnostics, positions = self.wrapper(
                     **batch.inputs,
@@ -1435,6 +1437,8 @@ class Trainer:
                     label=batch.labels,
                     task_key=task_key,
                     collect_metrics=report,
+                    mat_draws=draws,
+                    geometries=geometries,
                 )
                 scaled = (
                     loss.requires_grad
@@ -1444,17 +1448,22 @@ class Trainer:
                 if loss.requires_grad:
                     objective = self.training_amp.scaler.scale(loss) if scaled else loss
                     objective.backward()
-                    self._energy_readouts[task_key].discard_inactive_gradients(
-                        batch.inputs["atype"], batch.inputs.get("n_node"), positions
-                    )
             if self._prefetch is not None:
                 self._prefetch.mark_backward()
                 if scaled or reduction is not None:
                     self._prefetch.observe_overlap()
+            if loss.requires_grad:
+                self._element_rows.mark(
+                    row_flags,
+                    task_key,
+                    batch.inputs["atype"],
+                    batch.inputs.get("n_node"),
+                    positions,
+                    draws,
+                    geometries,
+                )
             if reduction is not None:
                 participating = any(p.grad is not None for p in self._step_parameters)
-                if participating:
-                    self._element_rows.mark(row_flags, task_key, batch.inputs["atype"])
                 overflow = (
                     self.training_amp.unscale_(self._step_parameters)
                     if scaled and participating

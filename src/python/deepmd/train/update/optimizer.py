@@ -28,10 +28,63 @@ from .optimizer_state import (
     checkpoint_scalar,
     load_local_state,
     validate_moments,
+    validate_row_steps,
 )
 from .zero import (
     load_optimizer_state,
 )
+
+
+class _ElementAdam(torch.optim.Adam):
+    """Present active row views to PyTorch Adam while retaining whole slots.
+
+    Element banks remain single parameters during sharding and checkpoint
+    exchange. Only the list of tensors passed to the Adam kernel is split.
+    Each row reads and writes its own moment views and scalar step counter.
+    """
+
+    selected_rows: dict[torch.Tensor, tuple[int, ...]]
+
+    def _init_group(
+        self,
+        group: dict[str, Any],
+        params_with_grad: list[torch.Tensor],
+        grads: list[torch.Tensor],
+        exp_avgs: list[torch.Tensor],
+        exp_avg_sqs: list[torch.Tensor],
+        max_exp_avg_sqs: list[torch.Tensor],
+        state_steps: list[torch.Tensor],
+    ) -> bool:
+        dense = [p for p in group["params"] if p not in self.selected_rows]
+        complex_params = super()._init_group(
+            {**group, "params": dense},
+            params_with_grad,
+            grads,
+            exp_avgs,
+            exp_avg_sqs,
+            max_exp_avg_sqs,
+            state_steps,
+        )
+        for p in group["params"]:
+            if p.grad is None or p not in self.selected_rows:
+                continue
+            state = self.state[p]
+            if not state:
+                device = p.device if group["fused"] or group["capturable"] else "cpu"
+                state["step"] = torch.zeros(len(p), dtype=torch.float32, device=device)
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+                if group["amsgrad"]:
+                    state["max_exp_avg_sq"] = torch.zeros_like(p)
+            for row in self.selected_rows[p]:
+                params_with_grad.append(p[row])
+                grads.append(p.grad[row])
+                exp_avgs.append(state["exp_avg"][row])
+                exp_avg_sqs.append(state["exp_avg_sq"][row])
+                if group["amsgrad"]:
+                    max_exp_avg_sqs.append(state["max_exp_avg_sq"][row])
+                state_steps.append(state["step"][row])
+        return complex_params
 
 
 class OptimizerPlan:
@@ -43,6 +96,7 @@ class OptimizerPlan:
         config: dict[str, Any],
         *,
         checkpoint: dict[str, Any] | None = None,
+        selected_rows: dict[torch.Tensor, tuple[int, ...]] | None = None,
     ) -> None:
         kind = config.get("type", "Adam")
         classes = {
@@ -52,7 +106,12 @@ class OptimizerPlan:
         }
         if kind not in classes:
             raise ValueError(f"Unsupported optimizer type: {kind}")
-        self.optimizer_class = classes[kind]
+        self.selected_rows = {} if selected_rows is None else selected_rows
+        self.optimizer_class = (
+            _ElementAdam
+            if self.selected_rows and kind in ("Adam", "AdamW")
+            else classes[kind]
+        )
         self.config = config
         self.checkpoint = checkpoint
         self.roles = (
@@ -84,7 +143,9 @@ class OptimizerPlan:
         state = checkpoint["state"]
         if self.optimizer_class is HybridMuonOptimizer:
             roles = dict(zip(wrapper.parameters(), self.roles, strict=True))
-            validate_muon_group(wrapper.parameters(), roles, group, state)
+            validate_muon_group(
+                wrapper.parameters(), roles, group, state, self.selected_rows
+            )
             return
         if not {"betas", "eps", "weight_decay"}.issubset(group):
             raise ValueError(f"Expected optimizer parameter group for {kind}")
@@ -111,6 +172,10 @@ class OptimizerPlan:
                 raise ValueError(
                     f"Missing {kind} state for slot {slot}: {sorted(missing)}"
                 )
+            if parameter in self.selected_rows:
+                validate_row_steps(parameter, slot, values)
+                validate_moments(parameter, slot, values)
+                continue
             step = checkpoint_scalar(values["step"], f"{kind} step for slot {slot!r}")
             if step < 0 or not step.is_integer():
                 raise ValueError(
@@ -145,6 +210,8 @@ class OptimizerPlan:
         uniform = len({(p.device, p.dtype) for p in params}) == 1
         if optimizer_class is not HybridMuonOptimizer:
             options.update(betas=betas, eps=float(config["adam_eps"]))
+            if optimizer_class is _ElementAdam:
+                options["decoupled_weight_decay"] = config.get("type") == "AdamW"
             if uniform and params[0].is_cuda and params[0].is_floating_point():
                 options["fused"] = True
         else:
@@ -169,11 +236,18 @@ class OptimizerPlan:
             local = optimizer.optim
         else:
             optimizer = local = optimizer_class(params, **options)
+        if isinstance(local, _ElementAdam):
+            local.selected_rows = self.selected_rows
         checkpoint = self.checkpoint
         if isinstance(local, HybridMuonOptimizer):
             # ZeRO stores constructor keywords in the checkpoint's parameter
             # groups. The binding belongs only to the live local optimizer.
-            local.bind_parameters(params, self.roles, multiple_tasks=multiple_tasks)
+            local.bind_parameters(
+                params,
+                self.roles,
+                multiple_tasks=multiple_tasks,
+                selected_rows=self.selected_rows,
+            )
         elif checkpoint is not None:
             # Adam's implementation and step-counter placement depend on
             # the live device and partition. Restore the mathematical
@@ -193,6 +267,7 @@ class OptimizerPlan:
             group["initial_lr"] = initial_lr
         if (
             isinstance(local, HybridMuonOptimizer)
+            and not self.selected_rows
             and device.type == "cuda"
             and gradient_max_norm > 0
         ):

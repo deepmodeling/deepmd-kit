@@ -10,6 +10,9 @@ from contextlib import (
 from dataclasses import (
     replace,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import torch
 
@@ -48,8 +51,21 @@ from deepmd.structures import (
     AtomicFrames,
 )
 
+if TYPE_CHECKING:
+    from deepmd.execution.geometry.batch import (
+        BatchGraph,
+    )
+    from deepmd.execution.programs.executor import (
+        ModelExecutor,
+    )
+    from deepmd.execution.programs.graph import (
+        GraphPlan,
+    )
 
-def _prepare_frames(frames: AtomicFrames, computation: Computation) -> AtomicFrames:
+
+def _prepare_frames(
+    frames: AtomicFrames, computation: Computation, *, packed: bool = False
+) -> AtomicFrames:
     """Expose one explicit frame axis and discard inactive coordinates before AD."""
     positions = frames.positions
     types = frames.atom_types
@@ -59,7 +75,7 @@ def _prepare_frames(frames: AtomicFrames, computation: Computation) -> AtomicFra
     if types.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"Expected integer atom types, got {types.dtype}")
     if computation.neighborhood is not None:
-        if frames.slot_offsets is not None:
+        if frames.slot_offsets is not None and not packed:
             raise ValueError("The selected neighborhood requires padded frames")
         if not isinstance(frames.pbc, bool):
             raise ValueError("Group fully periodic and open frames separately")
@@ -223,7 +239,7 @@ def _evaluate_at(
     *,
     center: bool,
     coordinates: bool,
-    deformation: bool,
+    strain: torch.Tensor | None,
     magnetic: bool,
     site: str | None = None,
     create_graph: bool,
@@ -233,11 +249,10 @@ def _evaluate_at(
     variables = {}
     if coordinates:
         # Masking at the input boundary gives this call its own position tensor.
-        variables["force"] = frames.positions.requires_grad_(True)
+        variables["force"] = frames.positions
     if magnetic:
-        variables["force_mag"] = frames.conditions["spin"].values.requires_grad_(True)
-    if deformation:
-        strain = frames.positions.new_zeros((frames.nframes, 3, 3), requires_grad=True)
+        variables["force_mag"] = frames.conditions["spin"].values
+    if strain is not None:
         frames = _deform(frames, strain)
         variables["virial"] = strain
     local = _neighborhood(computation, frames, center=center)
@@ -292,13 +307,13 @@ def _real_rows(frames: AtomicFrames) -> tuple[torch.Tensor, torch.Tensor]:
 def _hessian(
     project: Callable[[torch.Tensor], torch.Tensor],
     offsets: torch.Tensor,
+    counts: list[int],
     rows: torch.Tensor,
     dtype: torch.dtype,
     create_graph: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Share a Cartesian basis across frames and trim both matrix axes."""
     # The public result has one matrix per frame when their sizes differ.
-    counts = offsets.diff().tolist()
     width = max(counts)
     if width == 0:
         return torch.empty((len(counts), 0, 0), device=rows.device, dtype=dtype)
@@ -375,13 +390,22 @@ def _force_difference(
             source,
             center=False,
             coordinates=True,
-            deformation=False,
+            strain=None,
             magnetic=False,
             create_graph=create_graph,
             retain_graph=False,
         )
         return derivatives["force"].reshape(-1, 3)[rows]
 
+    return force_difference(force_at, displaced, step)
+
+
+def force_difference(
+    force_at: Callable[[torch.Tensor], torch.Tensor],
+    displaced: tuple[torch.Tensor, torch.Tensor],
+    step: float,
+) -> torch.Tensor:
+    """Project the Hessian by negative centered differences of physical forces."""
     minus, plus = displaced
     products = [
         (force_at(left) - force_at(right)) / (2 * step)
@@ -398,6 +422,14 @@ def evaluate(
     frames: AtomicFrames,
     probe: torch.Tensor | None,
     precision: MatmulPrecisionPolicy | None,
+    *,
+    plan: "GraphPlan | None" = None,
+    graph_method: str | None = None,
+    executor: "ModelExecutor | None" = None,
+    frame_program: Callable[..., DirectValues] | None = None,
+    prepared_batch: "BatchGraph | None" = None,
+    geometries: "list[BatchGraph] | None" = None,
+    mat_draws: tuple[torch.Tensor | None, ...] | None = None,
 ) -> tuple[DirectValues, torch.Tensor | None]:
     """Compute the selected physical responses on a call-local autograd graph."""
     outer = request.parameter_gradients
@@ -409,8 +441,9 @@ def evaluate(
         parameter_gradient_scope() if retain else nullcontext(),
         precision.projected(method) if precision is not None else nullcontext(),
     ):
-        frames = _prepare_frames(frames, computation)
+        frames = _prepare_frames(frames, computation, packed=plan is not None)
         positions = frames.positions
+        rows = offsets = directions = displaced = None
         if needs.hessian is not None or probe is not None:
             rows, offsets = _real_rows(frames)
         if probe is not None:
@@ -422,79 +455,151 @@ def evaluate(
                     positions, _expand(directions, rows, positions), request.step
                 )
 
-        # === Step 1. Evaluate the direct quantities and their requested derivatives ===
+        if plan is not None:
+            from deepmd.execution.programs.graph import (
+                evaluate_frames,
+            )
+
+            results = evaluate_frames(
+                plan,
+                frames,
+                method=graph_method,
+                executor=executor,
+                prepared=prepared_batch,
+                geometries=geometries,
+                rows=rows,
+                directions=directions,
+                displaced=displaced,
+                step=request.step,
+                mat_draws=mat_draws,
+            )
+            return results, offsets if probe is not None else None
+        if prepared_batch is not None:
+            raise ValueError("Bind a graph method before supplying a prepared graph")
+
         exact = needs.hessian is not None or (
             probe is not None and request.step is None
         )
-        if needs.center:
-            results, derivatives = _evaluate_at(
-                computation,
-                frames,
-                needs.source,
-                center=True,
-                coordinates=needs.force is not None or exact,
-                deformation=needs.virial is not None,
-                magnetic=needs.force_mag is not None,
-                site=needs.site,
-                create_graph=exact
-                or any(
-                    name in outer
-                    for name in (
-                        needs.force,
-                        needs.force_mag,
-                        needs.virial,
-                        needs.atom_virial,
-                    )
-                ),
-                retain_graph=retain,
-            )
-            if needs.force is not None:
-                results.outputs[needs.force] = derivatives["force"]
-                results.output_validity[needs.force] = frames.atom_types >= 0
-            if needs.force_mag is not None:
-                results.outputs[needs.force_mag] = derivatives["force_mag"]
-                results.output_validity[needs.force_mag] = computation.magnetic_mask(
-                    frames.atom_types
-                )[..., 0]
-            if needs.virial is not None:
-                results.outputs[needs.virial] = derivatives["virial"]
-            if needs.atom_virial is not None:
-                results.outputs[needs.atom_virial] = derivatives["atom_virial"]
-                results.output_validity[needs.atom_virial] = frames.atom_types >= 0
-        else:
-            results = DirectValues()
-            if computation.observe_contacts is not None:
-                _neighborhood(computation, frames, center=True)
-        if not exact and probe is None:
-            return results, None
+        if needs.force is not None or exact:
+            positions.requires_grad_(True)
+        if needs.force_mag is not None:
+            frames.conditions["spin"].values.requires_grad_(True)
+        strain = None
+        if needs.virial is not None:
+            strain = positions.new_zeros((frames.nframes, 3, 3), requires_grad=True)
+        if displaced is not None:
+            for side in displaced:
+                side.requires_grad_(True)
+        counts = offsets.diff().tolist() if needs.hessian is not None else None
+        program = frame_program or frame_response
+        # A compiled source remains part of the tensor program's return.
+        # Its tape must survive the internal gradient until the binding
+        # detaches outputs that require no outer parameter derivative.
+        values = program(
+            computation,
+            needs,
+            request,
+            frames,
+            rows=rows,
+            offsets=offsets,
+            counts=counts,
+            directions=directions,
+            displaced=displaced,
+            strain=strain,
+            exact=exact,
+            retain=retain or frame_program is not None,
+        )
+        return values, offsets if probe is not None else None
 
-        # === Step 2. Project the force Jacobian or evaluate displaced forces ===
-        def project(directions: torch.Tensor) -> torch.Tensor:
-            (products,) = force_vjp(
-                derivatives["force"],
-                (positions,),
-                _expand(directions, rows, positions),
-                needs.hessian in outer or needs.hvp in outer,
-            )
-            return -products[rows].reshape(len(rows), 3, len(directions))
 
-        if needs.hessian is not None:
-            results.outputs[needs.hessian] = _hessian(
-                project, offsets, rows, positions.dtype, needs.hessian in outer
-            )
-        if probe is None:
-            return results, None
-        if request.step is None:
-            hvp = project(directions)
-        else:
-            hvp = _force_difference(
-                computation,
-                frames,
-                needs.source,
-                rows,
-                displaced,
-                request.step,
-                needs.hvp in outer,
-            )
-        results.outputs[needs.hvp] = hvp
-        return results, offsets
+def frame_response(
+    computation: Computation,
+    needs: Requirements,
+    request: Request,
+    frames: AtomicFrames,
+    *,
+    rows: torch.Tensor | None,
+    offsets: torch.Tensor | None,
+    counts: list[int] | None,
+    directions: torch.Tensor | None,
+    displaced: tuple[torch.Tensor, torch.Tensor] | None,
+    strain: torch.Tensor | None,
+    exact: bool,
+    retain: bool,
+) -> DirectValues:
+    """Evaluate the selected direct values and all tensor pullbacks together."""
+    outer = request.parameter_gradients
+    positions = frames.positions
+    # === Step 1. Evaluate the direct quantities and their requested derivatives ===
+    if needs.center:
+        results, derivatives = _evaluate_at(
+            computation,
+            frames,
+            needs.source,
+            center=True,
+            coordinates=needs.force is not None or exact,
+            strain=strain,
+            magnetic=needs.force_mag is not None,
+            site=needs.site,
+            create_graph=exact
+            or any(
+                name in outer
+                for name in (
+                    needs.force,
+                    needs.force_mag,
+                    needs.virial,
+                    needs.atom_virial,
+                )
+            ),
+            retain_graph=retain,
+        )
+        if needs.force is not None:
+            results.outputs[needs.force] = derivatives["force"]
+            results.output_validity[needs.force] = frames.atom_types >= 0
+        if needs.force_mag is not None:
+            results.outputs[needs.force_mag] = derivatives["force_mag"]
+            results.output_validity[needs.force_mag] = computation.magnetic_mask(
+                frames.atom_types
+            )[..., 0]
+        if needs.virial is not None:
+            results.outputs[needs.virial] = derivatives["virial"]
+        if needs.atom_virial is not None:
+            results.outputs[needs.atom_virial] = derivatives["atom_virial"]
+            results.output_validity[needs.atom_virial] = frames.atom_types >= 0
+    else:
+        results = DirectValues()
+        if computation.observe_contacts is not None:
+            _neighborhood(computation, frames, center=True)
+    if not exact and directions is None:
+        return results
+
+    # === Step 2. Project the force Jacobian or evaluate displaced forces ===
+    def project(directions: torch.Tensor) -> torch.Tensor:
+        (products,) = force_vjp(
+            derivatives["force"],
+            (positions,),
+            _expand(directions, rows, positions),
+            needs.hessian in outer or needs.hvp in outer,
+        )
+        return -products[rows].reshape(len(rows), 3, len(directions))
+
+    if needs.hessian is not None:
+        results.outputs[needs.hessian] = _hessian(
+            project, offsets, counts, rows, positions.dtype, needs.hessian in outer
+        )
+    if directions is None:
+        return results
+    if request.step is None:
+        hvp = project(directions)
+    else:
+        hvp = _force_difference(
+            computation,
+            frames,
+            needs.source,
+            rows,
+            displaced,
+            request.step,
+            needs.hvp in outer,
+        )
+    results.outputs[needs.hvp] = hvp
+    return results

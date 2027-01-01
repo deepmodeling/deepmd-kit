@@ -90,6 +90,24 @@ def verify_local_update(
         raise FloatingPointError("Non-finite weight or optimizer state after update")
 
 
+def validate_row_steps(
+    parameter: torch.Tensor, slot: int, state: dict[str, Any]
+) -> None:
+    """Check that each element row has its own valid optimizer step."""
+    steps = state.get("step")
+    if (
+        not isinstance(steps, torch.Tensor)
+        or steps.shape != (len(parameter),)
+        or not torch.isfinite(steps).all()
+        or (steps < 0).any()
+        or not torch.equal(steps, steps.trunc())
+    ):
+        raise ValueError(
+            f"Expected one nonnegative integer step for each of "
+            f"{len(parameter)} rows in optimizer slot {slot}."
+        )
+
+
 def validate_moments(
     parameter: torch.Tensor, slot: int, values: dict[str, Any]
 ) -> None:

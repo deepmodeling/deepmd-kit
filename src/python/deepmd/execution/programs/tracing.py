@@ -27,9 +27,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.nn.network import (
     layer_operations,
 )
-from deepmd.dpmodel.output_def import (
-    OutputRequest,
-)
 from deepmd.execution.contract import (
     ModelParts,
     has_portable_components,
@@ -45,6 +42,7 @@ from deepmd.execution.programs.compiler import (
     topology_inputs,
 )
 from deepmd.execution.programs.graph import (
+    GraphCall,
     GraphInputs,
 )
 from deepmd.execution.programs.samples import (
@@ -72,6 +70,7 @@ class GraphArguments:
         n_global: torch.Tensor | None,
         directions: torch.Tensor | None,
         detach_topology_leaves: bool = False,
+        mat_draws: tuple[torch.Tensor | None, ...] | None = None,
     ) -> None:
         data = [
             *graph,
@@ -87,6 +86,10 @@ class GraphArguments:
         if directions is not None:
             self.direction_arg = len(data)
             data.append(directions)
+        self.mat_draws = None
+        if mat_draws is not None:
+            self.mat_draws = slice(len(data), len(data) + len(mat_draws))
+            data.extend(mat_draws)
         self.state = slice(len(data), None)
         self.data = tuple(data)
 
@@ -275,74 +278,53 @@ def task_slots(
     )
 
 
-task_values = slot_values
-
-
 @torch.inference_mode(False)
 def model_program(
-    model: torch.nn.Module,
+    call: GraphCall,
     inputs: GraphInputs,
     *,
     slots: tuple[StateSlot, ...],
     joint: bool,
+    topology_names: tuple[str, ...],
     probes: torch.Tensor | None = None,
-    n_global: torch.Tensor | None = None,
+    mat_draws: tuple[torch.Tensor | None, ...] | None = None,
     compute_hessian: bool = False,
-    do_atomic_virial: bool = False,
-    topology_names: tuple[str, ...] | None = None,
     mesh_regime: str | None = None,
-    request: frozenset[str] | None = None,
-    fields: OutputRequest | None = None,
     input_precision: torch.dtype | None = None,
 ) -> TensorProgram:
     """Prepare a live model with independent frame, node and edge axes.
 
-    The batch determines device, precision, optional fields and the derivative
-    contract. A representative geometry keeps dynamic dimensions independent
+    The batch determines the device, precision and optional input fields.
+    A representative geometry keeps dynamic dimensions independent
     of model widths and of accidental equalities in the current batch.
 
     Parameters
     ----------
-    model
-        The task model in the mode to trace.
+    call
+        The live model, selected tensor outputs and bound derivative contract.
     inputs
         Graph fields bound to the current physical batch.
     slots
         Task state promoted to FX placeholders.
     joint
         Whether to differentiate the original function before lowering.
+    topology_names
+        Topologies in positional order.
     probes
         Coordinate directions with shape (N, 3, K) for projected derivatives.
-    n_global
-        Global counts with shape (nf,) when the readout uses them.
+    mat_draws
+        Per-frame merge-aware training draws in learned-term order.
     compute_hessian
         Whether to vectorize the traced pullback over the Cartesian basis.
-    do_atomic_virial
-        Whether to return the per-atom virial.
-    topology_names
-        Topologies in positional order. Defaults to the model declaration.
     mesh_regime
         PME regime determining the shape of the synthetic mesh.
-    request
-        Public fields selected before tracing the requested derivatives.
-    fields
-        Resolved physical derivative contract for this trace.
     input_precision
         Original coordinate precision for models that restore output dtypes.
     """
-    if fields is None:
-        fields = model.atomic_output_def().request(
-            request,
-            model_output_kind(model),
-            do_atomic_virial=do_atomic_virial,
-            magnetic=inputs.spin is not None,
-            second_derivatives=compute_hessian or probes is not None,
-        )
+    model = call.model
     geometry = inputs.graph
     trace_device = geometry.edge_vec.device
-    state = task_values(slots)
-    if topology_names is None:
-        topology_names = tuple(model.atomic_model.required_topologies())
+    state = slot_values(slots)
     probe_count = 0 if probes is None else probes.shape[-1]
     if compute_hessian:
         probe_count = 1
@@ -369,8 +351,8 @@ def model_program(
     )
     limit = selection.limit if selection is not None else None
     counts = None
-    if n_global is not None:
-        counts = sample.inputs.graph.n_node.to(n_global.dtype).clone()
+    if geometry.n_global is not None:
+        counts = sample.inputs.graph.n_node.to(geometry.n_global.dtype).clone()
     sample_directions = None
     if probe_count:
         # Virtual sites share a Cartesian direction with their physical owner.
@@ -381,6 +363,14 @@ def model_program(
         sample.topologies,
         n_global=counts,
         directions=sample_directions,
+        mat_draws=tuple(
+            draw.new_empty(sample.inputs.graph.n_node.shape)
+            if draw is not None
+            else None
+            for draw in mat_draws
+        )
+        if mat_draws is not None
+        else None,
     )
 
     preserve_holes = selection is not None and selection.preserve_holes
@@ -411,9 +401,12 @@ def model_program(
                 model,
                 topologies,
                 probes,
-                request=request,
-                fields=fields,
-                do_atomic_virial=do_atomic_virial,
+                request=call.request,
+                fields=call.fields,
+                mat_draws=values[arguments.mat_draws]
+                if arguments.mat_draws is not None
+                else None,
+                do_atomic_virial=call.fields.atom_virial,
                 n_global=n_global,
                 input_precision=input_precision,
             )
