@@ -49,6 +49,10 @@ from deepmd.metrics.reduction import (
 )
 
 
+class NonFiniteLoss(RuntimeError):
+    """The unscaled training objective is not finite."""
+
+
 class BatchMetrics:
     """Accumulate one objective's diagnostics on the evaluation device.
 
@@ -245,7 +249,7 @@ def supervised_sum(
         invalid = [
             name for name, value in terms if not math.isfinite(value.detach().item())
         ]
-        raise RuntimeError(
+        raise NonFiniteLoss(
             f"Non-finite training loss for {', '.join(invalid) or 'combined objective'}: {scalar}"
         )
     if all(name in active or not value.requires_grad for name, value in terms):

@@ -25,6 +25,7 @@ from deepmd.dpmodel.stats.cache import (
 )
 from deepmd.dpmodel.stats.output import (
     broadcast_output_scale,
+    check_finite_observations,
     compute_stats_do_not_distinguish_types,
     compute_stats_from_atomic,
     compute_stats_from_redu,
@@ -389,10 +390,12 @@ def _apply_atomic_stats(
         types = []
         values = []
         for idx in rows:
-            atype = to_numpy_array(sampled[idx]["atype"]).reshape(-1, 1)
-            target = to_numpy_array(sampled[idx]["atom_" + key]).reshape(
-                len(atype), 1, -1
-            )
+            sample = sampled[idx]
+            atype = to_numpy_array(sample["atype"])
+            target = to_numpy_array(sample["atom_" + key])
+            check_finite_observations(sample, "atom_" + key, target, atype >= 0)
+            atype = atype.reshape(-1, 1)
+            target = target.reshape(len(atype), 1, -1)
             if model_pred is not None:
                 target = target - model_pred[idx][key].reshape(target.shape)
             types.append(atype)

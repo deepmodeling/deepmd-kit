@@ -259,6 +259,35 @@ def test_property_resume_with_omitted_distinguish_types(
             resumed.close()
 
 
+def test_missing_required_property_in_lmdb(water: dict) -> None:
+    """A missing observation retains the original key and calibration context."""
+    from ...cases.data.lmdb import (
+        training_array,
+        training_frame,
+        write_mixed_lmdb,
+    )
+
+    rows = [training_frame(6, i) for i in range(2)]
+    rows[0]["gap"] = training_array(np.zeros(1))
+    write_mixed_lmdb("missing.lmdb", [6, 6], rows)
+    water["model"] = se_a_water_model()
+    water["model"]["fitting_net"] = {
+        "type": "property",
+        "property_name": "gap",
+        "neuron": [4],
+    }
+    water["loss"] = {"type": "property"}
+    water["training"]["training_data"].update(systems=["missing.lmdb"], batch_size=2)
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"Required LMDB field 'gap'.*frame 1 of .*missing\.lmdb.*\n"
+            r"Rank 0 failed during statistics initialization for task 'Default'"
+        ),
+    ):
+        Trainer(*resolve_training(water))
+
+
 def test_property_constant_statistics_training(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -423,7 +452,10 @@ def test_chief_failure_is_synchronized_before_reraising() -> None:
         synchronized.append(failed)
         return failed
 
-    with pytest.raises(ValueError, match="invalid statistics"):
+    with pytest.raises(
+        ValueError,
+        match=r"invalid statistics\nRank 0 failed during statistics initialization",
+    ):
         run_on_chief(
             fail,
             is_chief=True,
@@ -1087,18 +1119,32 @@ def test_no_active_term_to_train(water: dict) -> None:
     assert not list(Path().glob("*.pt"))
 
 
-def test_nonfinite_mae_rejected_before_update(water: dict) -> None:
-    """An invalid observed label can leave the absolute-error gradient finite."""
-    _create_small_system("water", nframes=2)
-    np.save("water/set.000/energy.npy", np.full(2, np.nan))
+@pytest.mark.parametrize("field", ["energy", "atom_ener_coeff", "atom_pref"])
+def test_nonfinite_mae_rejected_before_update(water: dict, field: str) -> None:
+    """Identify a shuffled source frame even when the MAE gradient stays finite."""
+    _create_small_system("water", nframes=4)
+    labels = np.zeros(4 if field == "energy" else (4, 6))
+    if field == "atom_ener_coeff":
+        water["loss"]["enable_atom_ener_coeff"] = True
+        labels[:, 0] = -1.0
+    if field == "atom_pref":
+        water["loss"].update(start_pref_pf=1.0, limit_pref_pf=1.0)
+    labels[2] = -1.0 if field == "atom_pref" else np.nan
+    np.save(f"water/set.000/{field}.npy", labels)
     water["model"] = se_a_water_model()
     water["model"]["preset_out_bias"] = {"energy": [0.0, 0.0]}
     water["loss"].update(loss_func="mae", start_pref_f=0, limit_pref_f=0)
-    water["training"]["training_data"]["systems"] = ["water"]
+    water["training"]["training_data"].update(systems=["water"], batch_size=4)
     water["training"]["disp_training"] = False
     with closing(Trainer(*resolve_training(water))) as trainer:
-        with pytest.raises(RuntimeError, match="Non-finite training loss for energy"):
+        with pytest.raises(RuntimeError if field == "energy" else ValueError) as error:
             trainer.run()
+        message = str(error.value)
+        assert "Rank 0, task 'Default', source 0" in message
+        assert f"({Path('water').absolute()}), frame 2" in message
+        assert field in message
+        if field == "energy":
+            assert "Non-finite training loss for energy" in message
         assert not trainer.optimizer.state
         assert trainer.scheduler.last_epoch == 0
     assert not list(Path().glob("*.pt"))

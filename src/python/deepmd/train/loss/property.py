@@ -23,6 +23,9 @@ from deepmd.metrics.reduction import (
     Diagnostic,
     label_frames,
 )
+from deepmd.structures import (
+    InvalidFrameError,
+)
 from deepmd.train.loss.base import (
     Loss,
 )
@@ -155,9 +158,10 @@ class PropertyLoss(Loss):
         singular = valid & np.any(targets == -_MAPE_OFFSET, axis=1)
         if singular.any():
             index = np.flatnonzero(singular)[0]
-            raise ValueError(
+            raise InvalidFrameError(
+                int(index),
                 f"MAPE for {self.var_name!r} is undefined in batch frame {index} "
-                f"at a normalized target of {-_MAPE_OFFSET}. Choose MAE instead."
+                f"at a normalized target of {-_MAPE_OFFSET}. Choose MAE instead.",
             )
 
     def __call__(

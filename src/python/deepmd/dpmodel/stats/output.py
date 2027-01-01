@@ -13,6 +13,28 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.dpmodel.stats.samples import (
+    StatBatch,
+)
+
+
+def check_finite_observations(
+    sample: dict, key: str, values: np.ndarray, valid: np.ndarray
+) -> None:
+    """Reject nonfinite frame or site labels selected for a calibration fit."""
+    finite = np.isfinite(values)
+    if finite.all():
+        return
+    invalid = valid & ~finite.reshape(*valid.shape, -1).all(axis=-1)
+    rows = np.nonzero(invalid)[0]
+    if rows.size:
+        row = int(rows[0])
+        location = (
+            sample.describe_frame(row)
+            if isinstance(sample, StatBatch)
+            else f"sample frame {row}"
+        )
+        raise ValueError(f"Non-finite {key} in {location}.")
 
 
 def output_scale(std: np.ndarray) -> np.ndarray:
@@ -83,9 +105,8 @@ def _weighted_energy(
         valid &= prediction["mask"].reshape(types.shape) != 0
     rows, sites = np.nonzero(valid)
     weights = to_numpy_array(sample["atom_ener_coeff"]).reshape(types.shape)
+    check_finite_observations(sample, "atom_ener_coeff", weights, valid)
     weights = weights[rows, sites].astype(np.float64, copy=False)
-    if not np.isfinite(weights).all():
-        raise ValueError("Expected finite atom_ener_coeff on included energy sites.")
     design = np.zeros((len(types), len(retained)), dtype=np.float64)
     np.add.at(design, (rows, types[rows, sites]), weights)
     if prediction is None:
@@ -119,6 +140,7 @@ def sampled_frame_equations(
             counts = counts * retained
         size = counts.sum(axis=1)
         target = to_numpy_array(sample[key])
+        check_finite_observations(sample, key, target, size > 0)
         prediction = None if predictions is None else predictions[index]
         design, reduced = counts, None
         if weighted:

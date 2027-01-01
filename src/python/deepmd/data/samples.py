@@ -10,9 +10,15 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
+from functools import (
+    partial,
+)
 from itertools import (
     chain,
     islice,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     Any,
@@ -21,16 +27,19 @@ from typing import (
 import numpy as np
 
 from deepmd.data.batch import (
+    FrameSelection,
     normalize_training_batch,
     restore_frame_labels,
     select_frames,
 )
 from deepmd.data.fields import (
+    DataBatch,
     DataRequirementItem,
     canonical_data_key,
 )
 from deepmd.dpmodel.stats.samples import (
     OutputRows,
+    StatBatch,
     StatSample,
     StatSampler,
 )
@@ -48,7 +57,7 @@ def atomic_stat_label(key: str) -> str:
     return next((src for src, dst in _ATOMIC_LABELS.items() if dst == target), target)
 
 
-def _stat_batches(data: Any, sys_idx: int, filter_enabled: bool) -> Iterator[dict]:
+def _stat_batches(data: Any, sys_idx: int, filter_enabled: bool) -> Iterator[DataBatch]:
     """Apply the training filter before inspecting label availability."""
     for raw in data.iter_stat_batches(sys_idx):
         batch = normalize_training_batch(raw, filter_enabled=filter_enabled)
@@ -62,7 +71,7 @@ def _stat_batches(data: Any, sys_idx: int, filter_enabled: bool) -> Iterator[dic
         yield batch
 
 
-def _stat_labels(row: dict) -> dict:
+def _stat_labels(row: DataBatch) -> DataBatch:
     """Expose atomic energies under the model output name after packing.
 
     The energy loss reads atom_ener. Keep the source name for tasks that
@@ -76,7 +85,7 @@ def _stat_labels(row: dict) -> dict:
     return row
 
 
-def _stat_groups(batch: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _stat_groups(batch: DataBatch) -> Iterator[DataBatch]:
     """Partition a sampled batch by the labels present on each frame.
 
     Statistics consume rectangular arrays with one scalar flag per label.
@@ -101,9 +110,7 @@ def _stat_groups(batch: dict[str, Any]) -> Iterator[dict[str, Any]]:
         yield select_frames(batch, groups.reshape(-1) == index)
 
 
-def _pack_stat_batches(
-    batches: list[dict[str, Any]],
-) -> Iterator[dict[str, Any]]:
+def _pack_stat_batches(batches: list[DataBatch]) -> Iterator[DataBatch]:
     """Join frame axes only when both the layout and availability agree."""
     groups = defaultdict(list)
     for batch in batches:
@@ -117,12 +124,27 @@ def _pack_stat_batches(
         if len(samples) == 1:
             yield samples[0]
             continue
-        yield {
+        columns = {
             key: np.concatenate([sample[key] for sample in samples], axis=0)
             if isinstance(value, np.ndarray)
             else value
             for key, value in samples[0].items()
         }
+        # Each statistics stream belongs to one native source occurrence.
+        selection = samples[0].selection
+        if selection is not None:
+            selection = FrameSelection(
+                selection.source_index,
+                np.concatenate([row.selection.frame_indices for row in samples]),
+            )
+        yield DataBatch(columns, selection=selection)
+
+
+def _calibration_batch(row: DataBatch, paths: tuple[Path, ...]) -> dict:
+    """Keep the original row lookup independent of the model's input columns."""
+    if row.selection is None:
+        return row
+    return StatBatch(row, partial(row.selection.describe, paths=paths))
 
 
 def make_stat_sampler(
@@ -164,8 +186,9 @@ def _labeled_outputs(batch: dict, keys: set[str] | frozenset[str]) -> frozenset[
 
 
 def _supplemental_rows(
-    draws: Iterator[dict],
+    draws: Iterator[DataBatch],
     pending: set[str],
+    paths: tuple[Path, ...],
 ) -> Callable[[frozenset[str]], OutputRows]:
     """Retain the first available batch of each missing output on demand.
 
@@ -183,7 +206,7 @@ def _supplemental_rows(
                     continue
                 for row in _stat_groups(batch):
                     if fields := _labeled_outputs(row, found):
-                        rows.append((row, fields))
+                        rows.append((_calibration_batch(row, paths), fields))
                 pending.difference_update(found)
                 if keys.isdisjoint(pending):
                     break
@@ -223,6 +246,8 @@ def make_stat_input(
         labeled batch in the unread tail without changing any other weight.
         Without a declaration, only the selected batches contribute.
     """
+    dataset = getattr(data, "owned_dataset", None)
+    paths = dataset.paths if dataset is not None else ()
     rows = []
     tails = []
     pending = set(outputs)
@@ -233,7 +258,7 @@ def make_stat_input(
             log.info("Skipping statistical system %d with no selected frames.", index)
             continue
         for row in map(_stat_labels, _pack_stat_batches(batches)):
-            rows.append(row)
+            rows.append(_calibration_batch(row, paths))
             if pending:
                 pending.difference_update(_labeled_outputs(row, pending))
                 if not pending:
@@ -246,4 +271,6 @@ def make_stat_input(
     if not tails:
         return rows
 
-    return StatSample(rows, _supplemental_rows(chain.from_iterable(tails), pending))
+    return StatSample(
+        rows, _supplemental_rows(chain.from_iterable(tails), pending, paths)
+    )

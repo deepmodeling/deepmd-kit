@@ -51,6 +51,9 @@ from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
     parse_spin_scheme,
 )
+from deepmd.structures import (
+    InvalidFrameError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -159,11 +162,33 @@ class TrainingTask:
             for path in source.iter_source_paths()
         )
 
-    def validate_batch(self, batch: dict[str, Any]) -> None:
+    def frame_location(
+        self, batch: dict[str, Any], row: int | None, *, training: bool
+    ) -> str:
+        """Identify the original source occurrence and frame of a failed comparison."""
+        import torch.distributed as dist
+
+        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        context = f"Rank {rank}, task {self.key!r}"
+        selection = getattr(batch, "selection", None)
+        if row is None:
+            return f"{context}, batch reduction"
+        if selection is None:
+            return f"{context}, batch frame {row}"
+        data = self.training_data if training else self.validation_data
+        dataset = getattr(data, "owned_dataset", None)
+        paths = dataset.paths if dataset is not None else ()
+        return f"{context}, {selection.describe(row, paths)}"
+
+    def validate_batch(self, batch: dict[str, Any], *, training: bool = True) -> None:
         """Check the host data against this task before any device transfer."""
         if self.check_preset is not None:
             self.check_preset(batch["atype"])
-        self.loss.validate_batch(batch)
+        try:
+            self.loss.validate_batch(batch)
+        except InvalidFrameError as error:
+            location = self.frame_location(batch, error.frame, training=training)
+            raise ValueError(f"{location}. {error}") from error
 
 
 def training_readers(tasks: Mapping[str, TrainingTask]) -> dict[str, Any]:

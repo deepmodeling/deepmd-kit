@@ -30,6 +30,9 @@ def run_on_chief(
         if is_chief:
             action()
         completed = True
+    except (ValueError, RuntimeError) as error:
+        error.add_note(f"Rank 0 failed during {operation}.")
+        raise
     finally:
         if synchronize_failure is not None:
             failed = synchronize_failure(not completed)

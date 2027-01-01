@@ -979,21 +979,28 @@ class Trainer:
             Device inputs, including any prefetched geometry, and aligned labels.
         """
         task = self.tasks[task_key]
-        if not is_train:
-            if task.validation_data is None:
-                raise ValueError(f"No validation reader for task {task_key!r}.")
-            batch = normalize_batch(task.validation_data.get_batch())
-        else:
-            if self._prefetch is not None:
+        if not is_train and task.validation_data is None:
+            raise ValueError(f"No validation reader for task {task_key!r}.")
+        try:
+            if is_train and self._prefetch is not None:
                 pending = self._prefetch.take()
                 if pending is not None:
                     return pending
-            batch = next_training_batch(
-                task.training_data,
-                filter_enabled=task.filter_enabled,
-                task_key=task_key,
+            if is_train:
+                batch = next_training_batch(
+                    task.training_data,
+                    filter_enabled=task.filter_enabled,
+                    task_key=task_key,
+                )
+            else:
+                batch = normalize_batch(task.validation_data.get_batch())
+        except (ValueError, RuntimeError) as error:
+            split = "training" if is_train else "validation"
+            error.add_note(
+                f"Rank {self.rank} reading {split} data for task {task_key!r}."
             )
-        task.validate_batch(batch)
+            raise
+        task.validate_batch(batch, training=is_train)
         return to_device(batch)
 
     def _run_on_chief(

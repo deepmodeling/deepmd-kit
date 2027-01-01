@@ -25,6 +25,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
+from deepmd.metrics.reduction import (
+    label_frames,
+)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
@@ -33,6 +36,7 @@ from deepmd.structures import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    NonFiniteLoss,
 )
 
 if TYPE_CHECKING:
@@ -143,6 +147,44 @@ def predict(
             real, types.clamp_min(0)
         )
     return prediction
+
+
+@torch.no_grad()
+def _nonfinite_frame(
+    task: TrainingTask,
+    learning_rate: float | torch.Tensor,
+    frames: AtomicFrames,
+    prediction: dict[str, torch.Tensor],
+    labels: dict[str, torch.Tensor | bool],
+) -> int | None:
+    """Isolate an invalid frame with the objective's own observation masks.
+
+    A loss can depend on several reference columns, site exclusions or both
+    axes of a matrix. Bisecting the eligible frames reuses those exact rules
+    without rerunning the model, reading more data or advancing any streams.
+    An overflow confined to the batch reduction has no individual culprit.
+    """
+    start, end = 0, frames.nframes
+    if end == 1:
+        return 0
+    rows = torch.arange(end, dtype=torch.int64, device=frames.atom_types.device)
+    eligible = label_frames(labels)
+    while start < end:
+        stop = start + (end - start + 1) // 2
+        selected = eligible & (rows >= start) & (rows < stop)
+        value, _ = task.loss(
+            learning_rate,
+            frames.atom_types.shape[-1],
+            prediction,
+            {**labels, "frame_mask": selected},
+        )
+        if torch.isfinite(value):
+            start = stop
+        elif stop == start + 1:
+            return start
+        else:
+            end = stop
+    return None
 
 
 class TrainingObjective(ModelState):
@@ -257,14 +299,21 @@ class TrainingObjective(ModelState):
                 if collect_metrics is not None
                 else None
             )
-            loss, metrics = objective(
-                cur_lr,
-                atype.shape[-1],
-                prediction,
-                label,
-                supervised_positions=supervised_positions if self.training else None,
-                report=report,
-            )
+            try:
+                loss, metrics = objective(
+                    cur_lr,
+                    atype.shape[-1],
+                    prediction,
+                    label,
+                    supervised_positions=supervised_positions
+                    if self.training
+                    else None,
+                    report=report,
+                )
+            except NonFiniteLoss as error:
+                row = _nonfinite_frame(task, cur_lr, frames, prediction, label)
+                location = task.frame_location(label, row, training=self.training)
+                raise RuntimeError(f"{error}. {location}.") from error
         metrics = {
             key: value.detach() if torch.is_tensor(value) else value
             for key, value in metrics.items()

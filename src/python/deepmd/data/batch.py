@@ -8,6 +8,9 @@ from collections.abc import (
 from dataclasses import (
     dataclass,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     Any,
     Protocol,
@@ -86,6 +89,16 @@ class FrameSelection:
 
     def __len__(self) -> int:
         return len(self.frame_indices)
+
+    def describe(self, row: int, paths: Sequence[Path] = ()) -> str:
+        """Locate a selected row in the original source order."""
+        index = self.source_index
+        if not isinstance(index, int):
+            index = index[row]
+        source = f"source {index}"
+        if paths:
+            source += f" ({paths[index]})"
+        return f"{source}, frame {self.frame_indices[row]}"
 
     def take(self, rows: slice | np.ndarray) -> "FrameSelection":
         """Select draws while preserving their positions in the original request."""
@@ -494,10 +507,10 @@ def split_batch(
     input_dict : dict[str, Any]
         Model inputs, including atomic coordinates and any grid query points.
     label_dict : dict[str, Any]
-        Labels and find flags (energy, force, virial, find_*, natoms, …).
+        Labels and find flags with the source selection outside the columns.
     """
     input_dict: dict[str, Any] = {}
-    label_dict: dict[str, Any] = {}
+    label_dict = DataBatch({}, selection=getattr(batch, "selection", None))
 
     for key, val in batch.items():
         if _is_model_input(key, batch):

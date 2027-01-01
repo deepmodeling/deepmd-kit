@@ -46,6 +46,7 @@ from deepmd.dpmodel.stats.bias import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+    map_stat_sampler,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -354,6 +355,27 @@ def test_indexed_statistics_use_one_budget_per_label_group(
         ]
         bias, _ = compute_output_stats(sample, 2, "energy")
         np.testing.assert_allclose(bias["energy"].sum(), 4.0)
+
+
+@pytest.mark.parametrize("field", ["energy", "atom_ener"])
+def test_invalid_calibration_keeps_original_frame(
+    sparse_sources: tuple[str, str], field: str
+) -> None:
+    """Supplemental and packed labels retain their source across model transforms."""
+    source = Path(sparse_sources[0])
+    path = source / "set.001" / f"{field}.npy"
+    values = np.load(path)
+    values[0] = np.nan
+    np.save(path, values)
+    selection = DataSelection({"systems": [str(source)], "batch_size": 1})
+    labels = [DataRequirementItem(field, 1, atomic=field == "atom_ener")]
+    with closing(selection.open(["O", "H"])) as data:
+        data.add_data_requirements(labels)
+        for limit in (1, 5):
+            sampler = make_stat_sampler(data, limit, labels=labels)
+            with pytest.raises(ValueError, match=f"Non-finite {field}") as error:
+                compute_output_stats(map_stat_sampler(sampler, dict.copy), 2, "energy")
+            assert f"source 0 ({source}), frame 3" in str(error.value)
 
 
 def test_atomic_energy_supplement(sparse_sources: tuple[str, str]) -> None:

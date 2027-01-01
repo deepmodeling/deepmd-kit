@@ -49,6 +49,9 @@ from deepmd.quantities import (
     MAGNETIC_FORCE,
     VIRIAL,
 )
+from deepmd.structures import (
+    InvalidFrameError,
+)
 from deepmd.train.loss.base import (
     Loss,
     ScheduledLoss,
@@ -326,26 +329,41 @@ class EnergyLoss(ScheduledLoss):
 
     @classmethod
     def from_config(cls, model: Any, start_lr: float, **params: Any) -> Self:
-        """Match force weights to sites included in the model loss."""
+        """Match atomic coefficients to sites included in the model loss."""
         loss = super().from_config(model, start_lr, **params)
-        if loss.has_pf:
+        if loss.has_pf or (loss.has_e and loss.enable_atom_ener_coeff):
             types = model.atomic_model.contributing_types()
             loss._included_types = None if types is None else tuple(types)
         return loss
 
     def validate_batch(self, batch: dict[str, Any]) -> None:
-        """Require finite nonnegative weights on supervised Cartesian forces."""
-        if not self.has_pf:
-            return
-        weights = batch["atom_pref"].reshape(-1, 3)
-        invalid = (weights < 0) | ~np.isfinite(weights)
+        """Check signed energy coefficients and nonnegative force weights."""
+        if self.has_pf:
+            self._check_coefficients(batch, "atom_pref", self._pf_labels, signed=False)
+        if self.has_e and self.enable_atom_ener_coeff:
+            self._check_coefficients(batch, "atom_ener_coeff", ("energy",), signed=True)
+
+    def _check_coefficients(
+        self,
+        batch: dict[str, Any],
+        key: str,
+        labels: tuple[str, ...],
+        *,
+        signed: bool,
+    ) -> None:
+        """Restrict invalid coefficients to observed sites before reporting a frame."""
+        weights = batch[key]
+        invalid = ~np.isfinite(weights)
+        if not signed:
+            invalid |= weights < 0
         if not invalid.any():
             return
         types = batch["atype"].reshape(-1)
+        invalid = invalid.reshape(types.size, -1)
         active = types >= 0
         if self._included_types is not None:
             active &= np.isin(types, self._included_types)
-        frames = label_frames(batch, *self._pf_labels)
+        frames = label_frames(batch, *labels)
         sizes = batch["n_node"] if "n_node" in batch else batch["atype"].shape[-1]
         labeled = np.repeat(frames, sizes) if np.ndim(frames) else frames
         bad = np.flatnonzero(invalid.any(axis=1) & active & labeled)
@@ -356,9 +374,11 @@ class EnergyLoss(ScheduledLoss):
                 if np.ndim(sizes)
                 else index // sizes
             )
-            raise ValueError(
-                f"atom_pref must be finite and nonnegative on supervised atoms. "
-                f"Batch frame {frame}, atom row {index} has {weights[index]}."
+            requirement = "finite" if signed else "finite and nonnegative"
+            raise InvalidFrameError(
+                int(frame),
+                f"{key} must be {requirement} on supervised atoms. "
+                f"Batch frame {frame}, atom row {index} has {weights.reshape(invalid.shape)[index]}.",
             )
 
     @property

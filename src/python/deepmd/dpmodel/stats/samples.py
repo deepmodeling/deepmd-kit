@@ -21,6 +21,14 @@ if TYPE_CHECKING:
 OutputRows = list[tuple[dict, frozenset[str]]]
 
 
+class StatBatch(dict):
+    """A rectangular sample with a source lookup for calibration diagnostics."""
+
+    def __init__(self, columns: dict, describe_frame: Callable[[int], str]) -> None:
+        super().__init__(columns)
+        self.describe_frame = describe_frame
+
+
 class StatSample(list[dict]):
     """A fixed input sample with independent access to rare output labels."""
 
@@ -129,16 +137,23 @@ def map_stat_sampler(
         if query_type is None:
             query_type = sampler.query_type
 
+    def mapped(row: dict) -> dict:
+        # Physical input transforms preserve frame order and label ownership.
+        result = transform(row)
+        if isinstance(row, StatBatch) and result is not row:
+            return StatBatch(result, row.describe_frame)
+        return result
+
     def sample() -> list[dict]:
         source = sampler() if callable(sampler) else sampler
-        rows = [transform(row) for row in source]
+        rows = [mapped(row) for row in source]
         if not isinstance(source, StatSample):
             return rows
 
         read = source.supplement
 
         def supplement(keys: frozenset[str]) -> OutputRows:
-            return [(transform(row), fields) for row, fields in read(keys)]
+            return [(mapped(row), fields) for row, fields in read(keys)]
 
         return StatSample(rows, supplement)
 
