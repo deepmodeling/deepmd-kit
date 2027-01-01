@@ -114,11 +114,15 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     if args.command == "data" and args.data_command == "attach-labels":
         import numpy as np
 
-        from dpa_adapt.data.conversion import (
+        from dpa_adapt.data.labels import (
+            METADATA,
             label_targets,
         )
 
-        args.targets = label_targets(Path(args.data), args.head, np.load(args.values))
+        args.targets = label_targets(
+            Path(args.data), args.head, np.load(args.values), overwrite=args.overwrite
+        )
+        check_output_paths(args.targets, [args.values])
     if args.command == "fit":
         for key in ("train_data", "valid_data", "aux_data"):
             setattr(args, key, _maybe_split_list(getattr(args, key)))
@@ -146,7 +150,9 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         sources.append(args.pretrained)
     if args.command == "data" and args.data_command == "attach-labels":
         sources.extend([args.values, *args.targets])
-        systems = [args.data, *(str(path.parent.parent) for path in args.targets)]
+        roots = {path.parent.parent for path in args.targets if path.suffix == ".npy"}
+        systems = [args.data, *map(str, roots)]
+        sources.extend(root / METADATA for root in roots)
     else:
         systems = []
         keys = (
@@ -427,7 +433,7 @@ def _cmd_data_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_data_attach_labels(args: argparse.Namespace) -> int:
-    from dpa_adapt.data.conversion import (
+    from dpa_adapt.data.labels import (
         write_labels,
     )
 
@@ -734,6 +740,10 @@ def get_parser() -> argparse.ArgumentParser:
         "--values", required=True, help="Read label values from this .npy file."
     )
 
+    parser_data_attach.add_argument(
+        "--overwrite", action="store_true", help="Replace existing target columns."
+    )
+
     return parser
 
 
@@ -746,7 +756,8 @@ def main(args: Sequence[str] | None = None) -> None:
         return
     if getattr(options, "head_json", False):
         try:
-            options.head = label_key(json.loads(options.head))
+            options.head = json.loads(options.head)
+            label_key(options.head)
         except (TypeError, ValueError):
             parser.error(
                 "With --head-json, pass a valid JSON fitting definition "

@@ -20,8 +20,11 @@ _STRUCTURE_FIELDS = frozenset(
         "type_map",
         "real_atom_types",
         "stru_id",
+        "numb_copy",
+        "frame_mask",
         "orig",
         "atom_types",
+        "atype",
         "atom_names",
         "atom_numbs",
         "coords",
@@ -137,4 +140,4 @@ def label_key(head: str | dict) -> str:
             f"Unknown dict head type {kind!r}. Use dos, dipole, polar or "
             "a plain label name."
         )
-    return kind
+    return "polarizability" if kind == "polar" else kind

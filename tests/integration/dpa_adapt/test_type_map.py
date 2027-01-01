@@ -39,6 +39,9 @@ def test_named_and_unnamed_species(tmp_path: Path) -> None:
     names = data_type_map(system)
     types = np.array([0, 1, -1])
     assert names == ["O", "H"]
+    np.testing.assert_array_equal(
+        remap_atom_types(types, ["O", "H", "Xx"], ["H", "O"]), [1, 0, -1]
+    )
     actual = remap_atom_types(types, names, PERIODIC_PREFIX_9, ["C", "F"])
     np.testing.assert_array_equal(actual, [7, 0, -1])
 
@@ -65,8 +68,23 @@ def test_named_and_unnamed_species(tmp_path: Path) -> None:
         remap_atom_types(np.array([0, 42]), names, PERIODIC_PREFIX_9)
 
 
+def test_mixed_type_map_uses_per_frame_species(tmp_path: Path) -> None:
+    source = write_system(
+        tmp_path / "mixed",
+        real_atom_types=np.array([[1, 2], [2, -1], [2, 1]]),
+    )
+    (source / "type_map.raw").write_text("C\nO\nH\n")
+    (source / "type.raw").write_text("0\n0\n")
+    output = tmp_path / "reordered"
+    convert(source, str(output), type_map=["H", "O"], strict=True)
+    (system,) = load_data(output)
+    np.testing.assert_array_equal(system_types(system), [[1, 0], [0, -1], [0, 1]])
+    with pytest.raises(DPADataError, match=r"not supported.*O"):
+        convert(source, str(tmp_path / "incomplete"), type_map=["H"])
+
+
 @pytest.mark.parametrize(
-    ("names", "supplied"), [(["H", "Xx"], None), (["H", "O"], ["H", "C", "Xx"])]
+    ("names", "supplied"), [(["H", "Xx"], None), ([], ["H", "Xx", "O"])]
 )
 def test_unsupported_element(names: list[str], supplied: list[str] | None) -> None:
     atoms = np.array([0, 1])

@@ -23,6 +23,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.npy import (
+    NpySource,
+)
 from deepmd.data.paths import (
     system_files,
 )
@@ -31,17 +34,15 @@ from deepmd.files import (
     check_output_paths,
     publish_dataset,
 )
-from dpa_adapt._validation import (
-    label_key,
-)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
+from dpa_adapt.data.labels import (
+    METADATA,
+)
 from dpa_adapt.data.loader import (
     _check_frame_axis,
-    _npy_types,
     _set_directories,
-    _set_nframes,
     read_system,
 )
 from dpa_adapt.data.smiles import (
@@ -88,6 +89,7 @@ def _structure_paths(systems: Iterable[Path]) -> Iterator[Path]:
     for system in systems:
         yield system
         if system.is_dir():
+            yield system / METADATA
             yield from system.glob("*.raw")
             yield from system.glob("set.*")
         yield from system_files([str(system)])
@@ -328,7 +330,7 @@ def _structure_entries(stage: Path, output: Path) -> dict[Path, Path | None]:
         ):
             raise FileExistsError(f"Refusing to replace a non-system set at {path}.")
         entries[path] = None
-    for name in ("nopbc", "type_map.raw"):
+    for name in ("nopbc", "type_map.raw", METADATA):
         if (output / name).is_file():
             entries[output / name] = None
     for path in stage.iterdir():
@@ -369,12 +371,13 @@ def _check_structure_outputs(
         )
 
 
-def _copy_npy(
-    source: Path, folders: list[Path], stage: Path, type_map: list[str] | None
-) -> None:
+def _copy_npy(source: Path, stage: Path, type_map: list[str] | None) -> None:
     """Preserve set boundaries, array precision, conditions and arbitrary labels."""
-    names, static = _npy_types(source)
+    index = NpySource(source)
+    names = list(index.type_map or ())
     stage.mkdir()
+    if (source / METADATA).is_file():
+        shutil.copyfile(source / METADATA, stage / METADATA)
     if (source / "nopbc").is_file():
         shutil.copyfile(source / "nopbc", stage / "nopbc")
     if type_map is None:
@@ -383,16 +386,18 @@ def _copy_npy(
             shutil.copyfile(source / "type_map.raw", stage / "type_map.raw")
     else:
         (stage / "type_map.raw").write_text("\n".join(type_map) + "\n")
-        types = remap_atom_types(static, names, type_map)
+        # A mixed system stores only the number of slots in type.raw.
+        types = (
+            np.zeros(index.slot_counts, dtype=np.int64)
+            if index.mixed
+            else remap_atom_types(index.types, names, type_map)
+        )
         np.savetxt(stage / "type.raw", types, fmt="%d")
-    if not folders:
-        raise DPADataError(f"No set.* directories in {source}.")
-    for folder in folders:
+    for folder, count in zip(
+        index.set_paths, np.diff(index.frame_offsets), strict=True
+    ):
         output = stage / folder.name
         output.mkdir()
-        count = _set_nframes(folder)
-        if count is None:
-            raise DPADataError(f"Missing coordinates in {folder}.")
         for path in folder.glob("*.npy"):
             values = np.load(path, mmap_mode="r")
             _check_frame_axis(path, values, count)
@@ -412,11 +417,10 @@ def _write_structure(
     strict: bool,
 ) -> None:
     """Validate the complete on-disk system before changing any output."""
-    folders = _set_directories(source) if source.is_dir() else []
     if fmt.lower() in {"deepmd/npy", "deepmd/comp"} or (
-        fmt == "auto" and folders and (source / "type.raw").is_file()
+        fmt == "auto" and (source / "type.raw").is_file() and _set_directories(source)
     ):
-        _copy_npy(source, folders, stage, type_map)
+        _copy_npy(source, stage, type_map)
     else:
         system = read_system(str(source), fmt, type_map)
         validate_type_map(system.data["atom_names"])
@@ -479,128 +483,3 @@ def _structure_targets(
         targets[target] = in_path
 
     return targets, skipped, output_root / "manifest.json"
-
-
-def _label_path(
-    sys_path: Path,
-    key: str,
-    values: np.ndarray,
-) -> Path:
-    """Find the unique set and check the label's frame axis before writing."""
-    set_dirs = _set_directories(sys_path)
-    if not set_dirs:
-        raise ValueError(
-            f"No set.* directories found in {sys_path} — "
-            "is this a valid deepmd/npy system directory?"
-        )
-    if len(set_dirs) > 1:
-        raise NotImplementedError(
-            f"Multiple set.* directories found in {sys_path}. "
-            "attach_labels currently supports single-set systems only. "
-            f"Found: {[d.name for d in set_dirs]}"
-        )
-
-    set_dir = set_dirs[0]
-    coord_path = set_dir / "coord.npy"
-    n_frames = _set_nframes(set_dir)
-    if n_frames is None:
-        raise ValueError(f"coord.npy not found in {set_dir}. Expected at: {coord_path}")
-
-    if values.ndim not in (1, 2) or not values.shape[-1]:
-        raise ValueError(
-            f"Expected scalar or vector labels per frame, got {values.shape}."
-        )
-    if values.shape[0] != n_frames:
-        raise ValueError(
-            f"values has {values.shape[0]} frames but system "
-            f"contains {n_frames} frames (from {coord_path})."
-        )
-
-    return set_dir / f"{key}.npy"
-
-
-def attach_labels(
-    data: str | Path,
-    head: str | dict,
-    values: np.ndarray,
-) -> None:
-    """Write labels to ``set.*/{key}.npy``, replacing any file of the same name.
-
-    Parameters
-    ----------
-    data : str | Path
-        One deepmd/npy system or a parent directory containing systems.
-        Each system must have exactly one ``set.*`` directory.
-    head : str | dict
-        Label name without the extension or a fitting definition. A dictionary's
-        ``property_name`` takes priority and is required for type ``property``.
-        Types ``dos``, ``dipole`` and ``polar`` use the type name by default.
-    values : np.ndarray
-        For a single system, use shape ``(n_frames,)`` or ``(n_frames, dim)``.
-        For multiple systems, supply values in sorted directory order, with
-        shape ``(n_systems,)`` for one scalar per single-frame system,
-        ``(n_systems, n_frames)`` for scalar labels or
-        ``(n_systems, n_frames, dim)`` for vectors. Retain the frame axis for
-        single-frame vectors.
-    """
-    directory = Path(data)
-    write_labels(directory, label_targets(directory, head, values))
-
-
-def label_targets(
-    data: Path,
-    head: str | dict,
-    values: np.ndarray,
-) -> dict[Path, np.ndarray]:
-    """Bind each label array to its destination before opening command outputs."""
-    key = label_key(head)
-    if not data.is_dir():
-        raise ValueError(f"Data path is not a directory: {data}")
-
-    sys_dirs = sorted(
-        p for p in data.iterdir() if p.is_dir() and not p.name.startswith(".")
-    )
-    single = any(path.name.startswith("set.") for path in sys_dirs)
-    if not single:
-        sys_dirs = [
-            path
-            for path in sys_dirs
-            if (path / "type.raw").is_file() or _set_directories(path)
-        ]
-    if not sys_dirs:
-        raise ValueError(
-            f"No set.* directories or system subdirectories found in {data}."
-        )
-
-    values = np.asarray(values, dtype=np.float64)
-    if single:
-        arrays = [values]
-        sys_dirs = [data]
-    elif not values.ndim or len(values) != len(sys_dirs):
-        raise ValueError(
-            f"Expected {len(sys_dirs)} entries along the first axis for systems "
-            f"in {data}, got shape {values.shape}."
-        )
-    else:
-        arrays = [np.atleast_1d(row) for row in values]
-
-    paths = [
-        _label_path(folder, key, array)
-        for folder, array in zip(sys_dirs, arrays, strict=True)
-    ]
-    inputs = system_files(map(str, sys_dirs))
-    check_output_paths(paths, (path for path in inputs if path.name != f"{key}.npy"))
-    return dict(zip(paths, arrays, strict=True))
-
-
-def write_labels(data: Path, targets: dict[Path, np.ndarray]) -> None:
-    """Stage all selected labels before replacing any existing file."""
-    with tempfile.TemporaryDirectory(dir=data) as tmp:
-        entries = {}
-        for index, (path, array) in enumerate(targets.items()):
-            if path.exists() and not path.is_file():
-                raise ValueError(f"Label destination must be a file: {path}.")
-            staged = Path(tmp) / f"{index}.npy"
-            np.save(staged, array)
-            entries[path] = staged
-        publish_dataset(entries, data)

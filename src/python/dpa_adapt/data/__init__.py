@@ -17,7 +17,7 @@ _LAZY = {
     "read_data_type_map_union": ".type_map",
     "validate_type_map_subset": ".type_map",
     "convert": ".conversion",
-    "attach_labels": ".conversion",
+    "attach_labels": ".labels",
     "check_data": ".validate",
     "Issue": ".validate",
     "DPADataError": ".errors",

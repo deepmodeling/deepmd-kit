@@ -351,14 +351,14 @@ def test_check_shared_type_map(pretrained: str, systems_npy: list[str]) -> None:
     """The inferred or supplied map must cover both training datasets."""
     tuner = MFTFineTuner(pretrained, aux_branch="selected", property_name="gap")
     (Path(systems_npy[1]) / "type_map.raw").write_text("O\nC\n")
-    with pytest.raises(ValueError, match=r"Elements.*C"):
+    with pytest.raises(ValueError, match=r"Model type map does not include \['C'\]"):
         tuner.fit(systems_npy[0], systems_npy[1])
     assert tuner.type_map == ["H", "O"]
 
     explicit = MFTFineTuner(
         pretrained, aux_branch="selected", property_name="gap", type_map=["H"]
     )
-    with pytest.raises(ValueError, match=r"Elements.*O"):
+    with pytest.raises(ValueError, match=r"Model type map does not include \['O'\]"):
         explicit.fit(systems_npy[0], systems_npy[0])
     assert explicit.type_map == ["H"]
 

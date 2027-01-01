@@ -45,22 +45,43 @@ of the same set and in the same order. Multiple scalar labels can be
 fitted together with `--target-key homo,lumo` for `frozen_sklearn`.
 Use a distinct name for each scalar. The prediction columns follow the
 requested order. Label names are plain file stems without the `.npy`
-suffix. Reserve structural fields such as `coord`, `box` and `stru_id`
-for the data reader.
+suffix. Reserve structural fields such as `coord`, `box`, `atype`,
+`atom_types` and `stru_id` for the data reader. A scalar `type.npy`
+can coexist with the element file `type.raw`.
 
 To attach labels to existing data, work on a copy. The following example
-uses the supplied training array in sorted system order. The command
-replaces a file with the same label name.
+uses the supplied training array in sorted system order. Use `--overwrite`
+to replace an existing column explicitly.
 
 ```sh
 cp -R datasets/qm9/gap/train labeled &&
-dpa-adapt data attach-labels --data labeled --head gap --values datasets/qm9/gap/train_labels.npy
+dpa-adapt data attach-labels --data labeled --head gap --overwrite --values datasets/qm9/gap/train_labels.npy
 ```
 
-Each destination must have one `set.*` directory. For one system the first
-axis indexes frames. For a parent directory it indexes sorted systems.
+For one system the first axis indexes all original frames. The command
+splits this array at the coordinate set boundaries. For a parent directory
+the first axis indexes sorted systems.
 Use `(n_systems, n_frames, task_dim)` for multiple vector-valued frames
-per system.
+per system. For a single system, Python also accepts a tuple of arrays
+with one array per coordinate set. Pass multiple targets as an ordered
+list of definitions and a matching dictionary of arrays. For example,
+
+```python
+import numpy as np
+from dpa_adapt import attach_labels
+
+attach_labels(
+    "labeled",
+    {"property_name": "gap", "task_dim": 1, "unit": "eV"},
+    np.load("datasets/qm9/gap/train_labels.npy"),
+    overwrite=True,
+)
+```
+
+The application records declared units in `dpa_adapt.json` in each system.
+It rejects inconsistent widths and conflicting declared units before
+publishing any selected column. Check units yourself when the input gives
+none. The `polar` fitting definition names the `polarizability.npy` column.
 
 ## Supply conditions
 
@@ -94,8 +115,10 @@ publishing any system if a conversion or validation check fails.
 
 For a DeePMD system, pass the system directory with `--fmt deepmd/npy`.
 Conversion preserves set boundaries, frame order and all `.npy` columns.
-With `--type-map`, it maps both static and per-frame types by element name,
-preserving virtual sites. For unnamed systems supply the original order.
+With `--type-map`, it maps occupied sites by element name and preserves
+virtual sites. Mixed systems take their elements from `real_atom_types.npy`
+in each set. Their `type.raw` supplies only the slot count. For unnamed
+systems supply the original order.
 
 Choose an empty destination for each system. For structure files,
 `--overwrite` replaces the sets, type files and boundary flag of each

@@ -6,6 +6,9 @@ import logging
 from pathlib import (
     Path,
 )
+from shutil import (
+    copytree,
+)
 
 import numpy as np
 import pytest
@@ -228,10 +231,6 @@ def test_conversion_validation(
 
 
 def test_npy_column_alignment(tmp_path: Path) -> None:
-    from shutil import (
-        copytree,
-    )
-
     source = write_system(tmp_path / "source", nframes=2, gap=np.arange(2))
     first = source / "set.000"
     second = copytree(first, source / "set.001")
@@ -254,6 +253,7 @@ def test_npy_column_alignment(tmp_path: Path) -> None:
         ({"type": "property", "property_name": "gap", "task_dim": 1}, "gap", 1),
         ({"property_name": "homo"}, "homo", 1),
         ({"type": "dos", "numb_dos": 250}, "dos", 250),
+        ({"type": "polar"}, "polarizability", 9),
     ],
 )
 def test_attach_labels(tmp_path: Path, head: str | dict, key: str, width: int) -> None:
@@ -295,12 +295,14 @@ def test_replacing_one_label_preserves_others(tmp_path: Path) -> None:
     assert coord.read_bytes() == before
     attach_labels(root, "energy", np.array([1.0, 2.0, 3.0]))
     attach_labels(root, "bandgap", np.array([4.0, 5.0, 6.0]))
-    attach_labels(root, "energy", np.array([9.0, 8.0, 7.0]))
+    with pytest.raises(FileExistsError, match="overwrite"):
+        attach_labels(root, "energy", np.array([9.0, 8.0, 7.0]))
+    attach_labels(root, "energy", np.array([9.0, 8.0, 7.0]), overwrite=True)
     np.testing.assert_array_equal(np.load(root / "set.000/energy.npy"), [9, 8, 7])
     outside = tmp_path / "other.npy"
     np.save(outside, np.arange(5))
     (coord.parent / "energies.npy").hardlink_to(outside)
-    attach_labels(root, "energies", np.arange(3))
+    attach_labels(root, "energies", np.arange(3), overwrite=True)
     np.testing.assert_array_equal(np.load(outside), np.arange(5))
     np.testing.assert_array_equal(
         load_labels(load_data(root), "energies"), np.arange(3)
@@ -322,6 +324,10 @@ def test_condition_columns_protected_from_label_writes(tmp_path: Path) -> None:
     for head in (
         "fparam",
         "FPARAM",
+        "numb_copy",
+        "frame_mask",
+        "atype",
+        "atom_types",
         "aparam",
         "charge_spin",
         "spin",
@@ -365,11 +371,31 @@ def test_invalid_coordinate_set(tmp_path: Path) -> None:
         attach_labels(root, "energy", np.ones(3))
 
 
-def test_multiple_sets_unsupported(tmp_path: Path) -> None:
+def test_labels_follow_set_boundaries(tmp_path: Path) -> None:
     root = write_system(tmp_path / "sys")
-    (root / "set.001").mkdir()
-    with pytest.raises(NotImplementedError, match="Multiple set"):
-        attach_labels(root, "energy", np.ones(3))
+    copytree(root / "set.000", root / "set.001")
+    gap = {"property_name": "gap", "task_dim": 1, "unit": "eV"}
+    values = np.arange(6.0)
+    attach_labels(root, gap, values)
+    for index in range(2):
+        np.testing.assert_array_equal(
+            np.load(root / f"set.{index:03d}/gap.npy"),
+            values[3 * index : 3 * index + 3],
+        )
+    with pytest.raises(ValueError, match="frames"):
+        attach_labels(root, gap, (values[:2], values[2:]), overwrite=True)
+    with pytest.raises(ValueError, match="width"):
+        attach_labels(root, gap, np.ones((6, 2)), overwrite=True)
+    with pytest.raises(ValueError, match="eV"):
+        attach_labels(root, {**gap, "unit": "meV"}, values, overwrite=True)
+    with pytest.raises(ValueError, match="finite"):
+        attach_labels(
+            root,
+            [gap, "other"],
+            {"gap": values + 1, "other": np.array([1, 2, 3, 4, 5, np.nan])},
+            overwrite=True,
+        )
+    np.testing.assert_array_equal(load_labels(load_data(root), "gap"), values)
 
 
 @pytest.mark.parametrize(
@@ -439,6 +465,7 @@ def test_attach_labels_with_nested_log(tmp_path: Path) -> None:
         str(labels),
         "--head",
         "gap",
+        "--overwrite",
         "--log-path",
     ]
     target = child / "set.000/gap.npy"

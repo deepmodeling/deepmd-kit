@@ -34,7 +34,7 @@ _LAZY = {
     "cross_validate": ".cv",
     "train_test_split": ".cv",
     "SmilesDataResult": ".data",
-    "attach_labels": ".data.conversion",
+    "attach_labels": ".data.labels",
     "check_data": ".data",
     "convert": ".data.conversion",
     "load_dataset": ".data",

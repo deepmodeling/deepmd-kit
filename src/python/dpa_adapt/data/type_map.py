@@ -107,21 +107,16 @@ def remap_atom_types(
     """Map the system's species into checkpoint order, preserving atom order."""
     if not checkpoint:
         return atom_types
-    indices = []
-    if type_map:
-        indices = _element_indices(checkpoint, type_map, "type_map", DPADataError)
-    if names:
-        indices = _element_indices(checkpoint, names, "atom_names", DPADataError)
-    size = len(indices or checkpoint)
+    from deepmd.structures import (
+        InvalidFrameError,
+    )
+    from deepmd.structures import remap_atom_types as remap
+
+    source = names or type_map
     try:
-        validate_atom_types(atom_types, "Atom types", size, dtype=np.int64)
-    except ValueError as exc:
-        raise DPADataError(f"Atom type index out of range or invalid. {exc}") from exc
-    atom_types = atom_types.astype(np.int64, copy=False)
-    if not indices:
-        return atom_types
-    # A final sentinel preserves virtual atoms under NumPy's negative indexing.
-    return np.asarray([*indices, -1], dtype=np.int64)[atom_types]
+        return remap(atom_types, tuple(source) if source else None, tuple(checkpoint))
+    except InvalidFrameError as exc:
+        raise DPADataError(f"Atom type out of range or not supported. {exc}") from exc
 
 
 def read_data_type_map_union(systems: list) -> list[str]:
