@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tensor models and the shared geometric response of their atomic predictions."""
 
-import json
 from contextlib import (
     nullcontext,
 )
@@ -174,12 +173,6 @@ class AtomicPrediction(NamedTuple):
 
 class GraphModel(Module):
     """Apply one derivative contract to ordinary and paired-site predictions."""
-
-    def get_model_def_script(self) -> str:
-        """Expose the same effective options to in-memory prediction and export."""
-        if hasattr(self, "_definition"):
-            return json.dumps(self.definition)
-        return self.model_def_script
 
     def observe_contacts(self, graph: NeighborGraph, atype: torch.Tensor) -> None:
         """Update active contact limits before evaluating a training graph.

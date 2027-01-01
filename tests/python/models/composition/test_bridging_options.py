@@ -147,7 +147,7 @@ def test_bridge_uses_the_learned_neighborhood() -> None:
 
 
 class TestInvalidComposition:
-    """The shared model factory rejects inconsistent composition options."""
+    """Model construction rejects inconsistent composition options."""
 
     def test_three_children(self) -> None:
         cfg = _canonical_config()

@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import json
 from abc import (
     ABC,
     abstractmethod,
@@ -230,16 +229,10 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         fitting = BaseFitting.deserialize(data["fitting"])
         return cls.for_fitting(fitting).deserialize({**data, "fitting": fitting})
 
-    model_def_script: str
-    """The model definition script."""
     min_nbor_dist: float | None
     """The minimum distance between two atoms. Used for model compression.
     None when skipping neighbor statistics.
     """
-
-    @abstractmethod
-    def get_model_def_script(self) -> str:
-        """Get the model definition script."""
 
     @abstractmethod
     def get_min_nbor_dist(self) -> float | None:
@@ -265,14 +258,6 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
     @abstractmethod
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
         """Resolve the component's neighbor settings before construction."""
-
-    @abstractmethod
-    def get_observed_type_list(self) -> list[str]:
-        """Estimate observed elements when observation metadata is unavailable.
-
-        A type is inferred to be present if any component of its first output
-        bias exceeds 1e-6 in magnitude.
-        """
 
     def enable_compression(
         self,
@@ -305,6 +290,4 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         """Construct a registered model whose input fields are constructor arguments."""
         options = model_params.copy()
         options.pop("type", None)
-        model = cls(**options)
-        model.model_def_script = json.dumps(model_params)
-        return model
+        return cls(**options)

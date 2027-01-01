@@ -230,7 +230,9 @@ def test_cached_oxygen_bias(case: str, tmp_path: Path) -> None:
         np.testing.assert_allclose(
             item.get_out_bias().cpu().numpy(), expected, rtol=1e-10, atol=1e-10
         )
-        assert item.get_observed_type_list() == ["O"]
+        # A bias-only cache carries no observation history. Its nonzero
+        # rows cannot establish which elements were present in training.
+        assert item.atomic_model.observed_type is None
     torch.testing.assert_close(
         restored.atomic_model.out_std, model.atomic_model.out_std
     )

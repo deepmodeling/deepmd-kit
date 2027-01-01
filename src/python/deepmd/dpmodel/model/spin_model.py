@@ -473,23 +473,9 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         """List the fitted quantities and the backbone's atomic mask."""
         return self.backbone_model.model_output_type()
 
-    def get_observed_type_list(self) -> list[str]:
-        """Return observed physical elements, excluding their virtual sites."""
-        observed = self.backbone_model.get_observed_type_list()
-        return [name for name in self.get_type_map() if name in observed]
-
     def fold_vacuum_reference(self) -> None:
         """Fold the reference in the precision of the backbone implementation."""
         self.backbone_model.fold_vacuum_reference()
-
-    @property
-    def model_def_script(self) -> str:
-        """Model definition shared by the wrapper and its backbone."""
-        return self.backbone_model.get_model_def_script()
-
-    @model_def_script.setter
-    def model_def_script(self, value: str) -> None:
-        self.backbone_model.model_def_script = value
 
     @property
     def min_nbor_dist(self) -> float | None:

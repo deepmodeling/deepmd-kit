@@ -83,7 +83,7 @@ class UniMolPretrainFitting(BaseFitting):
     type_map : list[str], optional
         Element names in model order.
     mixed_types : bool, optional
-        Neighbor layout supplied by the model factory. All heads operate on
+        Neighbor layout supplied by the model builder. All heads operate on
         tokens independently of the neighbor layout.
     layer_records : dict, optional
         Serialized prediction heads supplied by :meth:`deserialize`.

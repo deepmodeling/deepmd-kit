@@ -38,12 +38,12 @@ from ..support.dpa4_parity import (
 )
 
 
-class TestGetModelDPA4(unittest.TestCase):
+class TestDPA4Construction(unittest.TestCase):
     def setUp(self) -> None:
         self.device = env.DEVICE
 
     @pytest.mark.usefixtures("deterministic_reductions")
-    def test_get_model_normalized_config(self) -> None:
+    def test_normalized_model_config(self) -> None:
         """Direct and normalized presets preserve parameter order and predictions."""
         config = {
             "preset": "dpa4-nano-v20260911",

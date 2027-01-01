@@ -174,7 +174,7 @@ class DescrptUniMol(BaseDescriptor):
     type_map_tokens : list[str], optional
         Vocabulary in checkpoint order, including special tokens.
     ntypes : int, optional
-        Type count supplied by the model factory. The token mapping uses
+        Type count supplied by the model builder. The token mapping uses
         the element names in ``type_map`` independently of this count.
     layer_records : dict, optional
         Serialized backbone layers supplied by :meth:`deserialize`.

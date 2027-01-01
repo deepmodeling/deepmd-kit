@@ -63,7 +63,6 @@ class AtomicModelBinding:
         atomic_model_: BaseAtomicModel | None = None,
         **kwargs: Any,
     ) -> None:
-        self.model_def_script = ""
         self.min_nbor_dist = None
         if atomic_model_ is None:
             atomic_model_ = self.atomic_model_cls(*args, **kwargs)
@@ -117,24 +116,6 @@ class AtomicModelBinding:
     def get_out_bias(self) -> Array:
         """Get the output bias."""
         return self.atomic_model.get_out_bias()
-
-    def get_observed_type_list(self) -> list[str]:
-        """Estimate observed elements when observation metadata is unavailable.
-
-        Include a type if any absolute component of its first output bias
-        exceeds 1e-6. A zero fitted bias can hide an observed element, and
-        a nonzero preset can include an element absent from the samples.
-        """
-        type_map = self.get_type_map()
-        out_bias = self.get_out_bias()[0]
-        assert out_bias is not None, "No out_bias found in the model."
-        assert out_bias.ndim == 2, "The supported out_bias should be a 2D array."
-        assert out_bias.shape[0] == len(type_map), (
-            "The out_bias shape does not match the type_map length."
-        )
-        xp = array_api_compat.array_namespace(out_bias)
-        bias_mask = xp.any(xp.abs(out_bias) > 1e-6, axis=-1)
-        return [type_map[i] for i in range(len(type_map)) if bias_mask[i]]
 
     def set_out_bias(self, out_bias: Array) -> None:
         """Set the output bias."""
@@ -412,10 +393,6 @@ class AtomicModelBinding:
         self.atomic_model.compute_or_load_stat(
             sampled_func, stat_file_path, preset_observed_type=preset_observed_type
         )
-
-    def get_model_def_script(self) -> str:
-        """Get the model definition script."""
-        return self.model_def_script
 
     def get_min_nbor_dist(self) -> float | None:
         """Get the minimum distance between two atoms."""
