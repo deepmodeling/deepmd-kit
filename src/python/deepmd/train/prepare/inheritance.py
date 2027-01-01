@@ -35,13 +35,27 @@ from deepmd.checkpoint.definition import (
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
 )
-from deepmd.config.multi_task import (
-    SharedReference,
+from deepmd.config.task_names import (
+    DEFAULT_TASK_KEY,
+    RANDOM_HEAD,
+    is_reserved_task,
+    task_aliases,
 )
-from deepmd.dpmodel.builder import (
+from deepmd.dpmodel.assembly.build import (
     resolve_fitting_widths,
 )
-from deepmd.dpmodel.definition import (
+from deepmd.dpmodel.assembly.sharing import (
+    SharedReference,
+)
+from deepmd.dpmodel.definition.constraints import (
+    fitting_type_of,
+    resolve_spin_protection,
+    resolve_task_options,
+)
+from deepmd.dpmodel.definition.names import (
+    NEURON_ALIAS,
+)
+from deepmd.dpmodel.definition.records import (
     component_records,
 )
 from deepmd.dpmodel.elements.type_map import (
@@ -51,33 +65,21 @@ from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
     transfer_rows_and_has_new_types,
 )
-from deepmd.dpmodel.nn.experts import (
+from deepmd.dpmodel.nn.experts.configuration import (
     element_names,
 )
-from deepmd.dpmodel.options.composition import (
-    fitting_type_of,
-    resolve_spin_protection,
-    resolve_task_options,
-)
-from deepmd.dpmodel.options.descriptor import (
+from deepmd.dpmodel.options.descriptor.choices import (
     descrpt_variant_type_args,
 )
-from deepmd.dpmodel.options.fitting import (
-    NEURON_ALIAS,
+from deepmd.dpmodel.options.model.fitting import (
     fitting_variant_type_args,
 )
-from deepmd.dpmodel.spin import (
+from deepmd.dpmodel.options.model.spin import (
     spin_selection,
-)
-from deepmd.options import (
-    DEFAULT_TASK_KEY,
-    RANDOM_HEAD,
-    is_reserved_task,
-    task_aliases,
 )
 
 if TYPE_CHECKING:
-    from deepmd.config.multi_task import (
+    from deepmd.dpmodel.assembly.sharing import (
         SharedGroup,
     )
     from deepmd.train.progress.checkpoint import (

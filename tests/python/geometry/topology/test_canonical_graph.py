@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from __future__ import (
+    annotations,
+)
+
 from dataclasses import (
     replace,
 )
@@ -9,13 +13,11 @@ from unittest import (
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     append_isolated_frames,
-    attach_edge_csr,
-    build_neighbor_graph,
 )
-from deepmd.execution.neighbor.canonical_graph import (
+from deepmd.execution.geometry.compact import (
     INT32_MAX,
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
@@ -27,12 +29,35 @@ from deepmd.execution.neighbor.canonical_graph import (
     validate_canonical_graph_shapes,
     validate_reciprocal_canonical_graph,
 )
-
-from ...support.devices import (
-    DEVICES,
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
 )
-from ..search.graph_checks import (
+from deepmd.execution.runtime.target import (
+    is_nvidia,
+)
+from deepmd.execution.search import nvalchemi_ragged as ragged_nv_graph
+from deepmd.execution.search import vesin as vesin_builder
+from deepmd.execution.search.dense import (
+    build_neighbor_graph,
+)
+from deepmd.execution.search.method import (
+    build_ragged_neighbor_graph,
+)
+from deepmd.execution.search.nvalchemi_availability import (
+    is_nv_available,
+)
+from deepmd.execution.search.vesin import (
+    VesinNeighborSearch,
+    is_vesin_torch_available,
+)
+from tests.cases.data.graphs import (
+    graph_system,
+)
+from tests.support.execution.edges import (
     assert_canonical_edges,
+)
+from tests.support.pytest.targets import (
+    DEVICES,
 )
 
 
@@ -411,3 +436,123 @@ def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> Non
     else:
         with pytest.raises(ValueError, match="bidirectional"):
             validate_reciprocal_canonical_graph(lean)
+
+
+_REQUIRES_CUDA_NV = pytest.mark.skipif(
+    not is_nv_available("cuda"),
+    reason="ragged NV graph parity tests require CUDA + nvalchemi-toolkit-ops",
+)
+
+_REQUIRES_CUDA_OPS = pytest.mark.skipif(
+    not (
+        is_nvidia("cuda")
+        and torch.cuda.is_available()
+        and ragged_nv_graph.has_ragged_kernels()
+    ),
+    reason="requires CUDA + compiled ragged neighbor kernels",
+)
+
+
+@pytest.mark.cuda_ci
+@_REQUIRES_CUDA_OPS
+@_REQUIRES_CUDA_NV
+def test_compact_nv_preserves_images_and_empty_frame_offsets() -> None:
+    """Both periodic self images and the final frame survive CSR omission."""
+    coord = torch.zeros((3, 3), dtype=torch.float64, device="cuda")
+    coord[2, 0] = 1.0
+    box = torch.eye(3, dtype=coord.dtype, device=coord.device).repeat(3, 1, 1) * 8
+    box[0, 0, 0] = 2.0
+    counts = torch.tensor([1, 0, 2], device=coord.device)
+    atype = torch.zeros(len(coord), dtype=torch.int64, device=coord.device)
+    edges = build_ragged_neighbor_graph("nv", coord, atype, counts, box, 2.1, None)
+    source, center = edges.edge_index[:, edges.edge_mask]
+    for with_source_csr in (False, True):
+        graph = canonical_graph_from_pairs(
+            center,
+            source,
+            edges.edge_vec[edges.edge_mask],
+            edges.n_node,
+            len(coord),
+            with_source_csr=with_source_csr,
+        )
+        assert graph.n_node.tolist() == [1, 0, 2]
+        assert graph.source.tolist() == [0, 0, 2, 1]
+        assert graph.destination_row_ptr.tolist() == [0, 2, 3, 4]
+        assert sorted(graph.edge_vec[:2, 0].tolist()) == [-2.0, 2.0]
+        assert graph.edge_vec[2:, 0].tolist() == [1.0, -1.0]
+        assert not torch.count_nonzero(graph.edge_vec[:, 1:])
+        if with_source_csr:
+            assert graph.source_row_ptr.tolist() == [0, 2, 3, 4]
+            assert graph.source_order.tolist() == [0, 1, 3, 2]
+        else:
+            assert graph.source_row_ptr.tolist() == [0, 0]
+            assert graph.source_order.tolist() == [0, 0]
+
+
+def _requires_vesin(device: str) -> pytest.MarkDecorator:
+    return pytest.mark.skipif(
+        not is_vesin_torch_available(device), reason=f"Vesin unavailable on {device}"
+    )
+
+
+_DEVICES = [
+    pytest.param("cpu", marks=(pytest.mark.cpu_ci, _requires_vesin("cpu"))),
+    pytest.param("cuda", marks=(pytest.mark.cuda_ci, _requires_vesin("cuda"))),
+]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("periodic", "nloc", "nframes"),
+    [
+        (False, 0, 1),
+        (True, 0, 2),
+        (True, 1, 1),
+        (False, 1, 2),
+        (False, 4, 1),
+        (True, 4, 1),
+        (False, 4, 2),
+        (True, 4, 2),
+    ],
+)
+def test_canonical_vesin_matches_dense(
+    device: str, periodic: bool, nloc: int, nframes: int
+) -> None:
+    coord, atype, box = graph_system(periodic)
+    coord = coord[:nloc].unsqueeze(0).repeat(nframes, 1, 1).to(device)
+    atype = atype[:, :nloc].repeat(nframes, 1).to(device)
+    box = box.unsqueeze(0).repeat(nframes, 1, 1).to(device) if periodic else None
+    if nloc == 4:
+        atype[0, 1] = -1
+        if periodic and nframes == 2:
+            # The pair crosses more cells than a signed 32-bit lattice index can encode.
+            box[0] = 8 * torch.eye(3, dtype=coord.dtype, device=device)
+            coord[0, 0] = coord.new_tensor([-8589934592, 0, 0])
+            coord[0, 2] = coord.new_tensor([8589934592.25, 0, 0])
+    # Sorted frame blocks remain destination-major after masking and offsets.
+    search = VesinNeighborSearch(sorted=nframes > 1)
+    for step in range(3 if nloc else 1):
+        points = coord.clone()
+        if nloc:
+            points[-1, 0, 0] += step * 0.3
+        with mock.patch.object(search, "compute", wraps=search.compute) as compute:
+            edges = vesin_builder.build_neighbor_graph_vesin(
+                points, atype, box, 2.0, search=search, canonicalize=True
+            )
+        actual = canonical_graph_from_neighbor_graph(
+            replace(edges, n_local=edges.n_node)
+        )
+        assert [len(call.args[0]) for call in compute.call_args_list] == [
+            count for count in (atype >= 0).sum(1).tolist() if count
+        ]
+        reference = build_neighbor_graph(points, atype, box, 2.0, canonicalize=True)
+        validate_canonical_graph_shapes(actual, nframes * nloc)
+        torch.testing.assert_close(actual.n_node, reference.n_node)
+        source, center = reference.edge_index[:, reference.edge_mask]
+        assert_canonical_edges(
+            actual,
+            center,
+            source,
+            reference.edge_vec[reference.edge_mask],
+            tolerance=1e-6,
+        )

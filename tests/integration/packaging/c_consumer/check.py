@@ -38,13 +38,22 @@ def _invalid_programs(program: Path, directory: Path) -> list[Path]:
                 archive.writestr(name, json.dumps(declaration))
         return path
 
-    # Swapping whole output definitions preserves their static consistency.
-    # The actual runner emits them in the original order.
+    def secondary(declaration: dict) -> dict:
+        return next(
+            entry
+            for entry in declaration["entries"]
+            if entry["device"] == "cpu"
+            and entry["layout"] == "padded"
+            and entry["boundary"] == "open"
+        )
+
+    # Swapping whole output definitions keeps the declaration consistent
+    # while disagreeing with the order returned by the actual runner.
     mismatch = deepcopy(original)
-    outputs = mismatch["entries"][0]["outputs"]
+    outputs = secondary(mismatch)["outputs"]
     outputs[0], outputs[1] = outputs[1], outputs[0]
     incomplete = deepcopy(original)
-    del incomplete["entries"][0]["inputs"][0]["axes"]
+    del secondary(incomplete)["inputs"][0]["axes"]
     unbounded = deepcopy(original)
     unbounded["entries"][0]["inputs"].append(
         {"name": "charge_spin", "dtype": "int64", "axes": [2], "unit": "1"}

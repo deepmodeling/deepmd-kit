@@ -32,23 +32,28 @@ from deepmd.dpmodel.long_range.multipole import (
 from deepmd.dpmodel.long_range.reciprocal import (
     prepare_reciprocal,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
-    K_GRID,
-    PME_MESH,
     build_pair_graph,
-    build_topologies,
-    pair_force_virial,
     unordered_pair_index,
 )
-from deepmd.dpmodel.options.interactions import (
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
+    K_GRID,
+    PME_MESH,
+)
+from deepmd.dpmodel.options.model.long_range import (
     long_range_args,
 )
-
-from ....cases.models.long_range import (
+from deepmd.execution.geometry.topology import (
+    build_topologies,
+)
+from deepmd.execution.response.edges import (
+    pair_force_virial,
+)
+from tests.cases.compositions.long_range import (
     KERNELS,
 )
-from .reference import (
+from tests.python.models.long_range.systems import (
     _cells,
     _long_range,
 )

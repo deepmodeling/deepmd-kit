@@ -17,34 +17,34 @@ from dargs.json_schema import (
 from deepmd import (
     __version__,
 )
-from deepmd.components import (
-    DPA4_DESCRIPTOR_TYPES,
+from deepmd.config.task_names import (
+    RANDOM_HEAD,
 )
-from deepmd.config.loss import (
-    ENERGY_LOSS_FUNCTIONS,
-)
-from deepmd.config.multi_task import (
+from deepmd.dpmodel.assembly.sharing import (
     LONG_RANGE_COMPONENTS,
     MODEL_COMPONENTS,
     SHARED_COMPONENTS,
     SHARED_ENTRIES,
 )
-from deepmd.config.preset_data import (
+from deepmd.dpmodel.definition.constraints import (
+    TASK_OPTIONS,
+)
+from deepmd.dpmodel.definition.names import (
+    DPA4_DESCRIPTOR_TYPES,
+)
+from deepmd.dpmodel.definition.preset_data import (
     MODEL_PRESETS,
 )
-from deepmd.config.training import (
+from deepmd.dpmodel.options.model.spin import (
+    DEFAULT_SPIN_SCHEME,
+)
+from deepmd.train.options.loss import (
+    ENERGY_LOSS_FUNCTIONS,
+)
+from deepmd.train.options.training import (
     EPOCH_ALIASES,
     STEP_ALIASES,
     ZERO_STAGES,
-)
-from deepmd.dpmodel.options.composition import (
-    TASK_OPTIONS,
-)
-from deepmd.dpmodel.spin import (
-    DEFAULT_SPIN_SCHEME,
-)
-from deepmd.options import (
-    RANDOM_HEAD,
 )
 
 

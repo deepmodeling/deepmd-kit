@@ -26,19 +26,17 @@ from typing import (
 
 import torch
 
-from deepmd.device import (
-    resolve_device,
-)
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
 from deepmd.execution.runtime.policy import (
     infer_activation_checkpointing,
     infer_amp_enabled,
     infer_matmul_precision,
 )
 from deepmd.execution.runtime.target import (
+    is_nvidia,
     use_amp_infer,
+)
+from deepmd.tensors.device import (
+    resolve_device,
 )
 
 if TYPE_CHECKING:

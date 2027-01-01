@@ -12,7 +12,7 @@ import numpy as np
 from deepmd import (
     infer,
 )
-from deepmd.structures import (
+from deepmd.atomistic.frames import (
     AtomicFrames,
 )
 

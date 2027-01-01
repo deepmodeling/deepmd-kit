@@ -10,43 +10,51 @@ import pytest
 import torch
 
 from deepmd.dpmodel.long_range import (
-    COULOMB_CONSTANT,
     LESKernel,
 )
 from deepmd.dpmodel.long_range.reciprocal import (
     kspace_energy,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
+)
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
     PME_MESH,
+)
+from deepmd.execution.geometry.frames import (
+    forward_graph,
+)
+from deepmd.execution.geometry.reciprocal import (
     build_fixed_k_grid,
     build_k_grid,
-)
-from deepmd.execution.programs.graph import (
-    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
 )
-
-from ....cases.data.long_range import (
-    _periodic_case,
-)
-from ....cases.data.water import (
-    six_atom_inputs,
-)
-from ...support.long_range import (
+from tests.cases.compositions.long_range import (
+    KERNELS,
     _batch,
-    _interaction_gradients,
     _model,
     _periodic_model,
     _set_constant_charges,
     _tensor,
 )
-from .reference import (
-    CHARGES,
+from tests.cases.data.periodic import (
+    _periodic_case,
+)
+from tests.cases.data.water import (
+    six_atom_inputs,
+)
+from tests.python.models.long_range.reference import (
     _kspace_reference,
+    water_response,
+)
+from tests.python.models.long_range.systems import (
+    CHARGES,
+)
+from tests.support.numerics.derivatives import (
+    _interaction_gradients,
 )
 
 
@@ -73,10 +81,12 @@ def test_periodic_energy_matches_kspace_reference(
         model, _tensor(coord), _tensor(atype, torch.int64), box=_tensor(box)
     )
     charge = CHARGES[kernel][atype[0]]
-    expected = _kspace_reference(coord[0], charge, box[0], kernel, tolerance or 1e-8)
+    expected = _kspace_reference(
+        coord[0], charge, box[0], KERNELS[kernel], tolerance or 1e-8
+    )
     if tolerance is not None:
         # The configured truncation differs measurably from the default one.
-        default = _kspace_reference(coord[0], charge, box[0], kernel)
+        default = _kspace_reference(coord[0], charge, box[0], KERNELS[kernel])
         assert abs(expected.sum() - default.sum()) > 1e-6, (expected, default)
     # The default mesh approximates the explicit sum to a few parts per million.
     rtol, atol = (1e-5, 0.0) if mode == "pme" else (1e-9, 1e-9)
@@ -251,7 +261,9 @@ def test_periodic_fixed_grid_truncates_oversized_cells() -> None:
         )
     bounds = model.atomic_model.long_range.k_grid_bounds.detach().cpu().numpy()
     charge = CHARGES["les"][atype[0]]
-    expected = _kspace_reference(coord[0], charge, big_box[0], "les", bounds=bounds)
+    expected = _kspace_reference(
+        coord[0], charge, big_box[0], KERNELS["les"], bounds=bounds
+    )
     np.testing.assert_allclose(
         out["energy"].item(), expected.sum(), rtol=1e-9, atol=1e-9
     )
@@ -396,30 +408,6 @@ def test_water_reciprocal_response() -> None:
         )
     grid.strain.requires_grad_()
     energy = kspace_energy(charge, grid, kernel).sum()
-    # The Ewald reference uses 14.39964535475697 eV Å/e² and excludes
-    # the LES self-energy correction, -alpha/sqrt(pi) times sum(q²).
-    reciprocal = (energy / COULOMB_CONSTANT + 24 / np.sqrt(np.pi)) * 14.39964535475697
-    force, virial = torch.autograd.grad(-reciprocal, (positions, grid.strain))
-    expected_force = positions.new_tensor(
-        [
-            [-5.493702571587445, 5.665981700630842, 0.3805942602830131],
-            [2.521096279191594, -2.6383552457553545, -0.48998411247787405],
-            [2.7390037416771147, -3.2890571945143514, 0.3805762025845032],
-            [6.756183284357835, -1.370728768111192, 2.7733203842981604],
-            [-3.3297964389679557, 1.040496723812084, -1.8035649784287722],
-            [-3.1927842946711418, 0.5916627839379712, -1.2409417562590299],
-        ]
-    )
-    expected_virial = positions.new_tensor(
-        [
-            [0.650880811574189, 1.9076542856278367, -0.9801007702695539],
-            [1.9076542856278367, 1.3101841366497322, 0.19794445391572657],
-            [-0.9801007702695539, 0.19794445391572657, 1.9232614011636004],
-        ]
-    )
-    torch.testing.assert_close(
-        (reciprocal, force, virial[0]),
-        (energy.new_tensor(4.721580834039223), expected_force, expected_virial),
-        rtol=0,
-        atol=1e-10,
-    )
+    force, virial = torch.autograd.grad(-energy, (positions, grid.strain))
+    expected = tuple(positions.new_tensor(value) for value in water_response())
+    torch.testing.assert_close((energy, force, virial[0]), expected, rtol=0, atol=1e-10)

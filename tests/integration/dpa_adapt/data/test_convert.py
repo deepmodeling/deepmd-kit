@@ -17,8 +17,7 @@ from dpa_adapt.data import (
     DPADataError,
     convert,
 )
-
-from ..fixtures.systems import (
+from tests.integration.dpa_adapt.fixtures.systems import (
     write_system,
 )
 

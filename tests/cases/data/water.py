@@ -25,7 +25,7 @@ DEFAULT_FPARAM = 0.25852028
 
 def water_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return batched coordinates, zero-based types and the flattened cell."""
-    from deepmd.dpmodel.precision import (
+    from deepmd.dpmodel.definition.precision import (
         GLOBAL_NP_FLOAT_PRECISION,
     )
 

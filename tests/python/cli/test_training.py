@@ -14,12 +14,13 @@ import pytest
 from deepmd.cli.main import (
     main,
 )
-
-from ...cases.models.dpa4 import (
+from tests.cases.model_inputs.dpa4 import (
     single_block_config,
 )
-from ...cases.training.config import (
+from tests.cases.sources.npy import (
     _create_small_system,
+)
+from tests.cases.training.config import (
     minimal_input,
 )
 

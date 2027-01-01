@@ -13,22 +13,30 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.descriptor import (
-    BaseDescriptor,
+from deepmd.dpmodel.descriptor.dpa3.descriptor import (
     DescrptDPA3,
+)
+from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
     DescrptDPA4,
+)
+from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.representation.backbone import (
+    BaseDescriptor,
+)
+from deepmd.dpmodel.descriptor.representation.hybrid import (
     DescrptHybrid,
 )
-from deepmd.dpmodel.fitting import (
+from deepmd.dpmodel.fitting.heads.energy import (
     EnergyFittingNet,
 )
-from deepmd.execution.kernels.fitting.graph import (
-    evaluate_fitting,
-)
-from deepmd.execution.kernels.tabulation import (
+from deepmd.execution.kernels.graph.tabulation import (
     TABULATED_DESCRIPTORS,
     tabulate_points,
+)
+from deepmd.execution.kernels.readout.fitting import (
+    evaluate_fitting,
 )
 from deepmd.execution.runtime.precision import (
     _descriptor_autocast,

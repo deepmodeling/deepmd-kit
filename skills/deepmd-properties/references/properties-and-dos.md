@@ -49,7 +49,7 @@ dp test -m model.ckpt-2.pt -s molecule -d check &&
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 frames = AtomicFrames(xyz, [0, 1, 1], type_map=("O", "H"))
@@ -126,7 +126,7 @@ dp test -m model.ckpt-2.pt -s molecule -a -d check &&
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 frames = AtomicFrames(xyz, [0, 1, 1], type_map=("O", "H"))

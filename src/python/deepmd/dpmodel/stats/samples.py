@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Lazy statistical samples and transformations of their physical inputs."""
 
-from collections.abc import (
-    Callable,
+from __future__ import (
+    annotations,
 )
+
 from functools import (
     cache,
 )
 from typing import (
     TYPE_CHECKING,
+    Protocol,
+    Self,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Mapping,
+        Sequence,
+    )
+
+    import numpy as np
+
     from deepmd.dpmodel.stats.env_mat import (
         ParentNeighborhood,
     )
@@ -19,6 +30,31 @@ if TYPE_CHECKING:
 # A supplemental frame contributes only to outputs missing from the original
 # sample. Its other labels already have established sampling weights.
 OutputRows = list[tuple[dict, frozenset[str]]]
+
+
+class StatCache(Protocol):
+    """Calibration groups supplied by the training operation."""
+
+    mode: str
+
+    def __truediv__(self, key: str) -> Self: ...
+    def scope(self, settings: dict) -> Self: ...
+    def item_key(self, name: str, settings: dict) -> str: ...
+    def load_required_items(
+        self, names: Sequence[str]
+    ) -> dict[str, np.ndarray] | None: ...
+    def save_items(self, items: Mapping[str, np.ndarray]) -> None: ...
+    def load_observed_types(self) -> list[str] | None: ...
+    def save_observed_types(self, elements: list[str]) -> None: ...
+    def load_output_stats(
+        self, settings: Mapping[str, Mapping[str, np.ndarray]]
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]] | None: ...
+    def save_output_stats(
+        self,
+        settings: Mapping[str, Mapping[str, np.ndarray]],
+        bias: Mapping[str, np.ndarray],
+        std: Mapping[str, np.ndarray],
+    ) -> None: ...
 
 
 class StatBatch(dict):
@@ -76,7 +112,7 @@ class StatSampler:
         query_type: int | None = None,
         defer_grid: bool = False,
         after_merge: list[Callable[[], None]] | None = None,
-        selection: "ParentNeighborhood | None" = None,
+        selection: ParentNeighborhood | None = None,
         pair_exclude_types: tuple[tuple[int, int], ...] = (),
     ) -> None:
         self._read = cache(read)
@@ -90,9 +126,9 @@ class StatSampler:
     def with_neighborhood(
         self,
         *,
-        selection: "ParentNeighborhood | None" = None,
+        selection: ParentNeighborhood | None = None,
         pair_exclude_types: tuple[tuple[int, int], ...] = (),
-    ) -> "StatSampler":
+    ) -> StatSampler:
         """Share the cached sample under a child's neighborhood context."""
         return StatSampler(
             self._read,

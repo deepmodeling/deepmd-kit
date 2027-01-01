@@ -11,21 +11,21 @@ import numpy as np
 import pytest
 import torch
 
-import deepmd.dpmodel.neighbor.default as default_nlist
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
+import deepmd.execution.search.dense as default_nlist
+from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    build_bounded_graph,
-    search,
+from deepmd.dpmodel.neighbor.local.selection import (
+    format_nlist,
 )
-from deepmd.dpmodel.neighbor.nlist import (
+from deepmd.execution.search import bins as search
+from deepmd.execution.search.dense import (
+    build_bounded_graph,
     build_neighbor_list,
     extend_coord_with_ghosts,
-    format_nlist,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 

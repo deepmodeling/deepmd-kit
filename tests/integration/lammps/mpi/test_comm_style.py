@@ -9,19 +9,19 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ....cases.paths import (
+from tests.cases.data.paths import (
     REFERENCE,
 )
-from .. import (
+from tests.integration.lammps.fixtures import (
     constants,
 )
-from ..launch import (
+from tests.integration.lammps.fixtures.launch import (
     kokkos_options,
     read_force_dump,
     run_lmp,
     run_mpi,
 )
-from ..models import (
+from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
 )
 

@@ -26,40 +26,36 @@ import torch
 from deepmd.checkpoint.definition import (
     restore_definition,
 )
+from deepmd.config.task_names import (
+    DEFAULT_TASK_KEY,
+)
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    learned_atomic_models,
+from deepmd.dpmodel.assembly.expert_merge import (
+    branch_local_parameters,
 )
-from deepmd.dpmodel.composition import (
+from deepmd.dpmodel.assembly.tasks import (
+    assign_case_codes,
+    eligible_owners,
+)
+from deepmd.dpmodel.composition.evaluation.model import (
+    model_uses_bounded_neighbors,
+)
+from deepmd.dpmodel.composition.evaluation.selection import (
     BaseModel,
 )
-from deepmd.dpmodel.descriptor.base_descriptor import (
+from deepmd.dpmodel.composition.terms.linear import (
+    learned_atomic_models,
+)
+from deepmd.dpmodel.descriptor.representation.backbone import (
     BaseDescriptor,
 )
 from deepmd.dpmodel.elements.output_bias import (
     preset_type_check,
 )
-from deepmd.dpmodel.model.base_model import (
-    model_uses_bounded_neighbors,
-)
-from deepmd.dpmodel.model.expert_merge import (
-    branch_local_parameters,
-)
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
-)
-from deepmd.dpmodel.stats.cache import (
-    open_stat_file,
-    stat_file_specs_by_task,
-)
-from deepmd.dpmodel.tasks import (
-    assign_case_codes,
-    eligible_owners,
-)
-from deepmd.execution.neighbor.statistics import (
-    UpdateSel,
 )
 from deepmd.execution.runtime import (
     env,
@@ -67,15 +63,10 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.precision import (
     precision_scope,
 )
-from deepmd.options import (
-    DEFAULT_TASK_KEY,
-)
-from deepmd.train.input import (
-    TrainingTaskConfig,
-    bind_tasks,
-)
-from deepmd.train.loss import (
+from deepmd.train.loss.potential.energy import (
     EnergyLoss,
+)
+from deepmd.train.loss.supervision.definition import (
     build_loss,
 )
 from deepmd.train.prepare.bias import (
@@ -88,13 +79,20 @@ from deepmd.train.prepare.finetune import (
     resolve_shared_transfers,
     transfer_finetune_weights,
 )
+from deepmd.train.prepare.neighbors import DeviceUpdateSel as UpdateSel
 from deepmd.train.prepare.spin import (
     compute_native_spin_input_stats,
 )
 from deepmd.train.prepare.stat_cache import (
+    open_stat_file,
     sample_cache,
+    stat_file_specs_by_task,
 )
-from deepmd.train.tasks import (
+from deepmd.train.session.input import (
+    TrainingTaskConfig,
+    bind_tasks,
+)
+from deepmd.train.session.tasks import (
     TrainingTask,
     bind_task_data,
 )
@@ -106,23 +104,23 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.config.multi_task import (
+    from deepmd.dpmodel.assembly.sharing import (
         SharedGroup,
         SharedReference,
-    )
-    from deepmd.data.sources import (
-        NeighborStatData,
-    )
-    from deepmd.train.objective import (
-        TrainingObjective,
     )
     from deepmd.train.prepare.inheritance import (
         FinetuneRuleItem,
     )
+    from deepmd.train.prepare.neighbors import (
+        NeighborStatData,
+    )
     from deepmd.train.progress.checkpoint import (
         TrainingSource,
     )
-    from deepmd.train.tasks import (
+    from deepmd.train.session.objective import (
+        TrainingObjective,
+    )
+    from deepmd.train.session.tasks import (
         TrainingBindings,
     )
 
@@ -233,7 +231,7 @@ def configure_neighbor_graph_method(
     tasks: Mapping[str, TrainingTask], requested: str
 ) -> None:
     """Select the search backend independently of how frames are packed."""
-    from deepmd.execution.neighbor.graph_builder import (
+    from deepmd.execution.search.method import (
         resolve_neighbor_graph_method,
     )
 

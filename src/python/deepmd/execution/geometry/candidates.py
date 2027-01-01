@@ -14,70 +14,505 @@ from functools import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
+    NamedTuple,
 )
 
+import array_api_compat
 import torch
 
 from deepmd.atomistic.cell import (
+    cell_indices,
+    image_translations,
+    normalize_coord,
     validate_cells,
 )
 from deepmd.atomistic.neighbors import (
+    NeighborList,
+    SelectedSlots,
     stable_id_rows,
 )
-from deepmd.dpmodel.array_api import (
-    xp_check_all,
-)
-from deepmd.dpmodel.atomic_model.geometry import (
-    AtomicNeighborhood,
-    GraphSearch,
-    build_ranked_graph,
-)
-from deepmd.dpmodel.neighbor.graph import (
-    GraphLayout,
-    NeighborGraph,
-    apply_pair_exclusion,
-    build_neighbor_graph,
-    pad_and_guard_edges,
-)
-from deepmd.dpmodel.neighbor.graph.builder import (
-    ImageEdges,
-    image_candidates,
-    ranked_image_graph,
-)
-from deepmd.dpmodel.neighbor.graph.selection import (
-    nearest_neighbors,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    extend_coordinates,
-)
-from deepmd.dpmodel.neighbor.region import (
-    cell_indices,
-    image_bounds,
-    image_shifts,
-    normalize_coord,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     get_xp_precision,
 )
-from deepmd.execution.neighbor.edge_list import (
-    frame_pairs,
-    image_positions,
-    image_search_radius,
+from deepmd.dpmodel.neighbor.local.graph import (
+    GraphLayout,
+    ImageEdges,
+    NeighborGraph,
+    apply_pair_exclusion,
+    pad_and_guard_edges,
+)
+from deepmd.dpmodel.neighbor.local.images import (
+    image_bounds,
+)
+from deepmd.dpmodel.neighbor.local.selection import (
+    finalize_neighbor_graph,
+    format_nlist,
+    nearest_neighbors,
+    rank_candidate_rows,
+    ranked_image_graph,
+)
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
     order_full_neighbors,
+)
+from deepmd.execution.search.dense import (
+    _mapped_images,
+    build_neighbor_graph,
+    candidate_radius,
+    extend_coordinates,
+    image_candidates,
+    image_shifts,
+)
+from deepmd.tensors.array_api import (
+    xp_asarray_nodetach,
+    xp_check_all,
+    xp_take_rows,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.atomic_model.base_atomic_model import (
-        BaseAtomicModel,
+    from collections.abc import (
+        Callable,
+        Iterator,
     )
-    from deepmd.dpmodel.computation import (
+
+    from ase.neighborlist import (
+        NewPrimitiveNeighborList,
+    )
+
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
+    from deepmd.dpmodel.composition.evaluation.computation import (
         FrameExchange,
     )
-    from deepmd.execution.binding import (
+    from deepmd.dpmodel.composition.terms.site import (
+        BaseAtomicModel,
+    )
+    from deepmd.dpmodel.neighbor.local.exclusions import (
+        PairExclusions,
+    )
+    from deepmd.dpmodel.neighbor.local.neighborhood import (
+        GraphSearch,
+    )
+    from deepmd.execution.binding.evaluator import (
         Evaluator,
     )
-    from deepmd.structures import (
-        AtomicFrames,
+    from deepmd.tensors.array_api import (
+        Array,
+    )
+
+
+def neighbor_graph_from_ijs(
+    i: Array,
+    j: Array,
+    S: Array,
+    coord: Array,
+    box: Array | None,
+    nframe_id: Array,
+    n_node: Array,
+    layout: GraphLayout | None = None,
+    *,
+    with_csr: bool = False,
+    canonicalize: bool = False,
+    destination_sorted: bool = False,
+) -> NeighborGraph:
+    """Convert a sparse ``(i, j, S)`` edge list into a :class:`NeighborGraph`.
+
+    Search providers must supply aligned columns with valid frame indices
+    and frame-local endpoints. Recompute displacements from coordinates and
+    cells to preserve derivatives.
+
+    Parameters
+    ----------
+    i
+        (E,) int per-edge center, index within its own frame.
+    j
+        (E,) int per-edge neighbor, index within its own frame.
+    S
+        (E, 3) int periodic-image shift: the neighbor sits at ``coord[j] + S @ box``.
+    coord
+        (N, 3) local coordinates, frame-major over ``n_node``.
+    box
+        (nf, 3, 3) simulation cell, or ``None`` for non-periodic (``S`` ignored).
+    nframe_id
+        (E,) int frame index of each edge.
+    n_node
+        (nf,) int atoms per frame. Frames occupy contiguous blocks of the node
+        axis in order, so the prefix sums of this vector are the frame offsets
+        that turn a within-frame index into a node index. A batch padded to a
+        common width is the special case where every entry is that width.
+    layout
+        Edge capacity and number of guards for a dynamic edge axis.
+    with_csr
+        Whether to construct destination/source CSR views for a consumer that
+        requires edge-grouped reductions.
+    canonicalize
+        Whether to reorder every edge field into destination-major form. Implies
+        ``with_csr=True``.
+    destination_sorted
+        Whether the flattened destination index ``i + frame_offset`` already
+        ascends across the complete edge list, so that destination grouping
+        holds without a sort. Sorting ``i`` independently inside each frame is
+        sufficient only when the frame edge blocks themselves are ordered.
+
+    Returns
+    -------
+    NeighborGraph
+        ``edge_index`` holds node indices (src=neighbor, dst=center) and
+        ``edge_vec = coord[j] + S@box - coord[i]``.
+    """
+    if layout is None:
+        layout = GraphLayout()
+    xp = array_api_compat.array_namespace(coord)
+    dev = array_api_compat.device(coord)
+    n_node = xp.asarray(n_node, device=dev, dtype=xp.int64)
+    nf = n_node.shape[0]
+    coord_flat = xp.reshape(coord, (-1, 3))
+    i = xp.asarray(i, device=dev, dtype=xp.int64)
+    j = xp.asarray(j, device=dev, dtype=xp.int64)
+    nframe_id = xp.asarray(nframe_id, device=dev, dtype=xp.int64)
+    # Within-frame indices become node indices through the frame offsets.
+    if nf == 1:
+        i_flat, j_flat = i, j
+    else:
+        offset = xp.take(xp.cumulative_sum(n_node) - n_node, nframe_id, axis=0)
+        i_flat = i + offset
+        j_flat = j + offset
+    r_i = xp.take(coord_flat, i_flat, axis=0)
+    r_j = xp.take(coord_flat, j_flat, axis=0)
+    edge_vec = r_j - r_i
+    if box is not None:
+        box = xp_asarray_nodetach(xp, box, device=dev)
+        box = xp.reshape(box, (nf, 3, 3))
+        box_per_edge = box if nf == 1 else xp.take(box, nframe_id, axis=0)
+        S = xp.asarray(S, device=dev, dtype=box.dtype)
+        # shift[e, b] = sum_a S[e, a] * box[e, a, b]
+        shift = xp.sum(S[:, :, None] * box_per_edge, axis=1)  # (E, 3)
+        edge_vec = edge_vec + shift
+    edge_index = xp.stack([j_flat, i_flat], axis=0)
+    edge_index, edge_vec, edge_mask = pad_and_guard_edges(
+        edge_index,
+        edge_vec,
+        layout.edge_capacity,
+        layout.edge_guards(coord_flat.shape[0]),
+    )
+    graph = NeighborGraph(
+        n_node=n_node,
+        edge_index=edge_index,
+        edge_vec=edge_vec,
+        edge_mask=edge_mask,
+    )
+    if with_csr or canonicalize:
+        graph = attach_edge_csr(
+            graph,
+            coord_flat.shape[0],
+            canonicalize=canonicalize,
+            destination_sorted=destination_sorted,
+        )
+    return graph
+
+
+def image_search_radius(
+    rcut: float, dtype: torch.dtype, box: torch.Tensor | None
+) -> float:
+    """Cover rounding at the scale of the wrapped Cartesian endpoints.
+
+    Strict providers take a host scalar. A periodic device batch transfers
+    only the maximum cell extent used for the candidate tolerance.
+    """
+    extent = 0.0
+    if box is not None and box.numel():
+        extent = float(box.detach().reshape(-1, 3, 3).abs().sum(1).amax())
+    eps = torch.finfo(dtype).eps
+    if box is not None:
+        eps = max(eps, torch.finfo(box.dtype).eps)
+    return candidate_radius(rcut, eps=eps, extent=extent)
+
+
+def _unique_images(
+    src: torch.Tensor, shifts: torch.Tensor, nodes: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Group selected ghosts by flat source and integer lattice shift."""
+    if src.device.type == "cpu":
+        # A scalar key avoids per-row comparisons on the CPU. The width
+        # bounds every shifted digit and the source occupies the high part.
+        lo, hi = torch.aminmax(shifts)
+        width = int(hi) - int(lo) + 1
+        if nodes * width**3 < 1 << 63:
+            x, y, z = (shifts.to(torch.int64) - lo).unbind(1)
+            packed = ((src * width + x) * width + y) * width + z
+            keys, inverse = torch.unique(packed, sorted=True, return_inverse=True)
+            image = torch.stack(
+                ((keys // width**2) % width, (keys // width) % width, keys % width),
+                dim=1,
+            )
+            return keys // width**3, image + lo, inverse
+
+    keys, inverse = torch.unique(
+        torch.cat((src[:, None], shifts), dim=1),
+        dim=0,
+        sorted=True,
+        return_inverse=True,
+    )
+    return keys[:, 0], keys[:, 1:], inverse
+
+
+def image_positions(
+    coord: torch.Tensor,
+    cell: torch.Tensor | None,
+    src: torch.Tensor,
+    shifts: torch.Tensor | None,
+) -> torch.Tensor:
+    """Form each differentiable source image before subtracting its center."""
+    source = coord.reshape(-1, 3).index_select(0, src)
+    if cell is None or shifts is None:
+        return source
+    # A symbolic batch must also accept a single frame at replay.
+    if not isinstance(cell.shape[0], int) or cell.shape[0] != 1:
+        cell = cell.index_select(0, src // coord.shape[1])
+    return source + image_translations(shifts, cell)
+
+
+class ImageCandidates(NamedTuple):
+    """Periodic neighbor candidates on a rectangular frame-major atom axis."""
+
+    coord: torch.Tensor
+    cell: torch.Tensor | None
+    dst: torch.Tensor
+    src: torch.Tensor
+    shifts: torch.Tensor | None
+    counts: torch.Tensor
+    destination_sorted: bool
+    width: int | None = None
+
+    @torch.no_grad()
+    def _rank(
+        self, images: torch.Tensor, rcut: float, limit: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return candidate IDs and slots after ranking by distance, shift and owner."""
+        centers = self.coord.reshape(-1, 3).index_select(0, self.dst)
+        distance = torch.linalg.vector_norm(images - centers, dim=-1)
+        owners, shifts = self.src, self.shifts
+        group = None
+        if not self.destination_sorted:
+            group = torch.argsort(self.dst, stable=True)
+            distance = distance[group]
+            owners = owners[group]
+            if shifts is not None:
+                shifts = shifts[group]
+        ids, slots = rank_candidate_rows(
+            distance,
+            self.counts,
+            limit,
+            rcut,
+            width=self.width,
+            owners=owners,
+            shifts=shifts,
+        )
+        return (ids if group is None else group[ids]), slots
+
+    def ranked_edges(self, rcut: float, limit: int) -> ImageEdges:
+        """Keep selected image coordinates differentiable on the original node axis."""
+        images = image_positions(self.coord, self.cell, self.src, self.shifts)
+        ids, _ = self._rank(images, rcut, limit)
+        return ImageEdges(
+            self.coord.reshape(-1, 3),
+            self.dst.index_select(0, ids),
+            self.src.index_select(0, ids),
+            images.index_select(0, ids),
+        )
+
+    def extended(
+        self, atype: torch.Tensor, rcut: float, limit: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Materialize each selected periodic image once on its host frame."""
+        coord = self.coord
+        nf, nloc = coord.shape[:2]
+        device = coord.device
+        mapping = torch.arange(nloc, dtype=torch.int64, device=device).expand(nf, -1)
+        rows = torch.full((nf, nloc, limit), -1, dtype=torch.int64, device=device)
+        if not self.dst.numel():
+            return coord, atype, rows, mapping
+
+        with torch.no_grad():
+            images = image_positions(self.coord, self.cell, self.src, self.shifts)
+            ids, slots = self._rank(images, rcut, limit)
+        dst = self.dst.index_select(0, ids)
+        src = self.src.index_select(0, ids)
+        columns = src % nloc
+        if self.shifts is not None:
+            shifts = self.shifts.index_select(0, ids)
+            (shifted,) = torch.where(torch.any(shifts != 0, dim=1))
+            if shifted.numel():
+                image_src, image_shifts, inverse = _unique_images(
+                    src[shifted], shifts[shifted], nf * nloc
+                )
+                images = image_positions(self.coord, self.cell, image_src, image_shifts)
+                coord, atype, mapping, ghosts = self._extend(
+                    atype, mapping, image_src, images
+                )
+                columns[shifted] = ghosts[inverse]
+        rows.view(-1, limit)[dst, slots] = columns
+        return coord, atype, rows, mapping
+
+    def _extend(
+        self,
+        atype: torch.Tensor,
+        mapping: torch.Tensor,
+        src: torch.Tensor,
+        images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Append unique images in source order, padding to a common width."""
+        nf, nloc = atype.shape
+        rank = torch.arange(len(src), dtype=torch.int64, device=atype.device)
+        if nf == 1:
+            positions = images[None]
+            species = atype[:, src]
+            owners = src[None]
+        else:
+            # Sorting by flat source first makes each frame's ghosts contiguous.
+            frame, owner = src // nloc, src % nloc
+            counts = torch.bincount(frame, minlength=nf)
+            rank -= (counts.cumsum(0) - counts)[frame]
+            width = int(counts.max())
+            positions = self.coord.new_zeros((nf, width, 3))
+            species = atype.new_full((nf, width), -1)
+            owners = mapping.new_zeros((nf, width))
+            positions[frame, rank] = images
+            species[frame, rank] = atype[frame, owner]
+            owners[frame, rank] = owner
+        return (
+            torch.cat((self.coord, positions), dim=1),
+            torch.cat((atype, species), dim=1),
+            torch.cat((mapping, owners), dim=1),
+            nloc + rank,
+        )
+
+
+def search_frames(
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    node_mask: torch.Tensor | None,
+    search: Callable[
+        [int, torch.Tensor, torch.Tensor | None],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ],
+) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Search only physical atoms and restore each endpoint to its original frame slot."""
+    nf, width = coord.shape[:2]
+    for frame in range(nf if width else 0):
+        points = coord[frame]
+        nodes = None
+        if node_mask is not None:
+            (occupied,) = torch.where(node_mask[frame])
+            if not occupied.numel():
+                continue
+            if occupied.numel() != width:
+                nodes = occupied
+                points = points.index_select(0, nodes)
+        center, source, geometry = search(
+            frame, points, box[frame] if box is not None else None
+        )
+        if nodes is not None:
+            center = nodes.index_select(0, center)
+            source = nodes.index_select(0, source)
+        yield frame, center, source, geometry
+
+
+def frame_pairs(
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    node_mask: torch.Tensor | None,
+    compute: Callable[
+        [int, torch.Tensor, torch.Tensor | None],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ],
+    *,
+    return_vectors: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lift per-frame image shifts or displacements onto the flat node axis."""
+    parts = []
+    for frame, dst, src, values in search_frames(coord, box, node_mask, compute):
+        if frame:
+            offset = frame * coord.shape[1]
+            dst, src = dst + offset, src + offset
+        parts.append((dst, src, values))
+    if not parts:
+        empty = coord.new_empty(0, dtype=torch.int64)
+        geometry = coord.new_empty((0, 3)) if return_vectors else empty.reshape(0, 3)
+        return empty, empty, geometry
+    if len(parts) == 1:
+        return parts[0]
+    dst, src, values = zip(*parts, strict=True)
+    return torch.cat(dst), torch.cat(src), torch.cat(values)
+
+
+def build_neighbor_graph_from_frames(
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    layout: GraphLayout | None,
+    search: Callable[
+        [int, torch.Tensor, torch.Tensor | None],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ],
+    *,
+    destination_sorted: bool,
+    pair_excl: PairExclusions | None,
+    compact: bool,
+    with_csr: bool,
+    canonicalize: bool,
+) -> NeighborGraph:
+    """Combine single-frame searches in frame order on the coordinate device.
+
+    Detached indices refer to the original slots so coordinate and lattice
+    derivatives remain on their physical inputs.
+    """
+    if coord.ndim != 3:
+        # A flattened Cartesian axis still contains one row per frame.
+        shape = atype.shape if atype.ndim == 2 else (1, -1)
+        coord = coord.reshape(*shape, 3)
+    nf, nloc, _ = coord.shape
+    if box is not None:
+        box = box.reshape(nf, 3, 3)
+    device = coord.device
+    types = torch.as_tensor(atype, device=device).reshape(nf, nloc)
+    parts = [
+        (center, source, image, torch.full_like(center, frame))
+        for frame, center, source, image in search_frames(
+            coord, box, types >= 0, search
+        )
+    ]
+    if not parts:
+        center = source = frame_id = torch.empty(0, dtype=torch.int64, device=device)
+        image = center.reshape(0, 3)
+    elif len(parts) == 1:
+        center, source, image, frame_id = parts[0]
+    else:
+        center, source, image, frame_id = (
+            torch.cat(fields) for fields in zip(*parts, strict=True)
+        )
+
+    graph = neighbor_graph_from_ijs(
+        center,
+        source,
+        image,
+        coord,
+        box,
+        frame_id,
+        torch.full((nf,), nloc, dtype=torch.int64, device=device),
+        layout=layout,
+    )
+    return finalize_neighbor_graph(
+        graph,
+        nf * nloc,
+        atype=types,
+        pair_excl=pair_excl,
+        compact=compact,
+        with_csr=with_csr,
+        canonicalize=canonicalize,
+        destination_sorted=destination_sorted,
     )
 
 
@@ -276,20 +711,25 @@ def bind_search(evaluate: Evaluator, *, method: str | None = None) -> Evaluator:
     Ranked neighborhoods use the model's adaptive image search. Complete
     molecules and displaced sites own their respective site construction.
     """
+    from deepmd.dpmodel.neighbor.local.neighborhood import (
+        AtomicNeighborhood,
+        build_ranked_graph,
+    )
+
     local = evaluate.computation.neighborhood
     if method is None and (not isinstance(local, AtomicNeighborhood) or local.bounded):
         return evaluate
 
-    from deepmd.execution.neighbor.cell_graph_builder import (
+    from deepmd.execution.search.cell_list import (
         cell_search_ijs,
     )
-    from deepmd.execution.neighbor.graph_builder import (
+    from deepmd.execution.search.method import (
         resolve_graph_builder,
     )
-    from deepmd.execution.neighbor.nvalchemi.ragged import (
+    from deepmd.execution.search.nvalchemi_ragged import (
         rectangular_image_pairs,
     )
-    from deepmd.execution.neighbor.vesin.search import (
+    from deepmd.execution.search.vesin import (
         VesinNeighborSearch,
     )
 
@@ -444,3 +884,119 @@ def build_candidates(
         wraps = cell_indices(positions.double(), cell.double()).long()
         shifts = axes[image // width] - wraps[batch, src] + wraps[batch, dst % width]
     return offsets, batch * width + src, shifts
+
+
+def build_external_graph(
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    rcut: float,
+    sel: list[int],
+    *,
+    neighbor_list: NeighborList | NewPrimitiveNeighborList | ImageEdges,
+    pair_excl: PairExclusions | None,
+    edge_dtype: Any,
+    coord_dtype: Any,
+    sort_neighbors: bool,
+    mixed_types: bool = True,
+    with_csr: bool = False,
+) -> NeighborGraph:
+    """Build a bounded graph from image pairs or an external candidate list.
+
+    ASE searches NumPy arrays on the host. Other backends supply its
+    preselected image pairs as ImageEdges. An extended-coordinate provider
+    supplies either candidates before pair exclusions or SelectedSlots
+    with the final physical order and vacancies.
+    """
+    xp = array_api_compat.array_namespace(coord, atype)
+    distance = occupied = None
+    if not isinstance(neighbor_list, (NeighborList, ImageEdges)):
+        if not array_api_compat.is_numpy_array(coord):
+            raise TypeError("ASE requires NumPy inputs or precomputed ImageEdges.")
+        from deepmd.execution.search.ase import (
+            ase_image_edges,
+        )
+
+        neighbor_list = ase_image_edges(
+            neighbor_list, coord, atype, box, rcut, limit=sum(sel)
+        )
+    if isinstance(neighbor_list, ImageEdges):
+        edges = neighbor_list
+        # Rounding in the model's distance calculation can change ties and
+        # cutoff membership after the original search selected the images.
+        distance = xp.linalg.vector_norm(
+            edges.images - xp_take_rows(edges.centers, edges.dst), axis=-1
+        )
+    else:
+        nf, nloc = atype.shape
+        result = neighbor_list.build(
+            xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel
+        )
+        selected = isinstance(result, SelectedSlots)
+        if selected:
+            sort_neighbors = False
+        edges, occupied = _candidate_images(
+            *result, box, rcut, sum(sel), selected=selected
+        )
+    return ranked_image_graph(
+        edges,
+        atype,
+        rcut,
+        sel,
+        pair_excl=pair_excl,
+        edge_dtype=edge_dtype,
+        coord_dtype=coord_dtype,
+        sort_neighbors=sort_neighbors,
+        occupied=occupied,
+        distance=distance,
+        mixed_types=mixed_types,
+        with_csr=with_csr,
+    )
+
+
+def _candidate_images(
+    positions: Array,
+    types: Array,
+    rows: Array,
+    owners: Array,
+    box: Array | None,
+    rcut: float,
+    limit: int,
+    *,
+    selected: bool,
+) -> tuple[ImageEdges, Array]:
+    """Rank candidates or retain the original columns of physical slots."""
+    xp = array_api_compat.array_namespace(positions)
+    nf, nloc, width = rows.shape
+    nall = owners.shape[1]
+    positions = xp.reshape(positions, (nf, nall, 3))
+    centers = xp.reshape(positions[:, :nloc, :], (-1, 3))
+    if selected and width > limit:
+        raise ValueError(f"Expected at most {limit} selected slots, got {width}.")
+    width = min(width, limit)
+    rows = format_nlist(
+        positions,
+        rows,
+        width,
+        rcut,
+        extra_nlist_sort=not selected,
+        real_atoms=(types >= 0) & (owners >= 0) & (owners < nloc),
+        owners=owners,
+        box=box,
+    )
+    rows = xp.reshape(rows, (nf * nloc, width))
+    valid = rows >= 0
+    if selected and width:
+        columns = xp.arange(width, dtype=xp.int64, device=array_api_compat.device(rows))
+        stop = xp.max(xp.where(valid, columns + 1, 0), axis=1)
+        valid = columns < stop[:, None]
+    dst, slot = xp.nonzero(valid)
+    image = xp_take_rows(xp.reshape(rows, (-1,)), dst * width + slot)
+    # A hole carries its center's position at every precision. An unrelated
+    # atom can be a nonfinite placeholder even in a row with valid neighbors.
+    occupied = image >= 0
+    lookup, src, occupied = _mapped_images(
+        owners, nloc, dst, xp.where(occupied, image, dst % nloc), occupied
+    )
+    source = xp_take_rows(xp.reshape(positions, (-1, 3)), lookup)
+    return ImageEdges(centers, dst, src, source), occupied

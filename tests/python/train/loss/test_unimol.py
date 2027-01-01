@@ -7,20 +7,20 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.unimol import (
+from deepmd.dpmodel.descriptor.unimol.vocabulary import (
     UNIMOL_ELEMENTS,
 )
-from deepmd.train.loss.property import (
+from deepmd.train.loss.properties.frame import (
     PropertyLoss,
 )
-from deepmd.train.loss.reduction import (
+from deepmd.train.loss.supervision.reduction import (
     BatchMetrics,
 )
-from deepmd.train.loss.unimol import (
-    UniMolLoss,
-)
-from deepmd.train.loss.unimol_transform import (
+from deepmd.train.loss.unimol.corruption import (
     UniMolFrameTransform,
+)
+from deepmd.train.loss.unimol.pretraining import (
+    UniMolLoss,
 )
 
 

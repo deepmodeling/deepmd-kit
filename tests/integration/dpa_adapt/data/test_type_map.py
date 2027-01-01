@@ -22,8 +22,7 @@ from dpa_adapt.data.type_map import (
     remap_atom_types,
     system_types,
 )
-
-from ..fixtures.systems import (
+from tests.integration.dpa_adapt.fixtures.systems import (
     write_system,
 )
 

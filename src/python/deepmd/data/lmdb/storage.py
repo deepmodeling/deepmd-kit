@@ -20,7 +20,7 @@ from typing import (
 import lmdb
 import numpy as np
 
-from deepmd.files import (
+from deepmd.files.identity import (
     FileIdentity,
     file_identity,
 )

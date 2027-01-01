@@ -18,29 +18,28 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.inspection import (
+from deepmd.cli.inspection import (
     checkpoint_report,
 )
 from deepmd.train import (
     run,
 )
-from deepmd.train.loop import (
-    Trainer,
-)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
-from deepmd.train.workflow import (
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from deepmd.train.session.workflow import (
     resolve_training,
 )
-
-from ....cases.data.columns import (
+from tests.cases.sources.npy import (
     write_system,
 )
-from ....cases.training.config import (
+from tests.cases.training.config import (
     _make_config,
 )
-from ....cases.training.multitask import (
+from tests.cases.training.multitask import (
     _make_multitask_config,
 )
 

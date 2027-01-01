@@ -17,6 +17,9 @@ import pytest
 from deepmd import (
     infer,
 )
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.cli.main import (
     main,
 )
@@ -26,16 +29,15 @@ from deepmd.deploy.package import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.structures import (
-    AtomicFrames,
+from tests.cases.model_inputs.dpa4c import (
+    water_model,
 )
-
-from ...cases.models.water_model import (
+from tests.cases.model_inputs.water import (
     _config,
-    _write_checkpoint,
 )
-from ...cases.training.checkpoints import (
+from tests.support.checkpoint.writing import (
     _save_pt_checkpoint,
+    _write_checkpoint,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -105,7 +107,7 @@ def test_freeze_preserves_dpa1_neighborhood(
 
 def test_freeze_compression_uses_neutral_reference(tmp_path: Path) -> None:
     """Fold each element's isolated reference before fixing the deployment state."""
-    config = _config("dpa4c")
+    config = water_model()
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1, 2])
     config["fitting_net"]["vacuum_ref"] = True
     config["preset_out_bias"] = {

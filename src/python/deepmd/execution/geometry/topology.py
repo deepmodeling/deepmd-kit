@@ -1,218 +1,286 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Explicit derivatives of pair and reciprocal-space topologies."""
+"""Build, flatten and restore the topologies declared by a model."""
+
+from __future__ import (
+    annotations,
+)
 
 import dataclasses
-from collections.abc import (
-    Sequence,
+from typing import (
+    TYPE_CHECKING,
+    Any,
 )
 
-import torch
+import array_api_compat
 
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
+    ALL_PAIRS,
+    build_pair_graph,
+    check_complete_frames,
+    empty_pair_graph,
+)
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
+    K_GRID,
+    PME_MESH,
+    GroupedMesh,
     KGrid,
     MeshGrid,
-    PairGraph,
-    frame_id_from_n_node,
-    node_ownership_mask,
-    node_validity_mask,
-    pair_force_virial,
-    segment_sum,
+    MeshGroup,
+    MeshPlan,
 )
-from deepmd.execution.runtime.fx import (
-    stop_gradient,
+from deepmd.dpmodel.neighbor.topology.requirements import (
+    TOPOLOGY_TYPES,
+    has_periodic_topology,
+)
+from deepmd.execution.geometry.reciprocal import (
+    build_fixed_k_grid,
+    build_k_grid,
+    build_mesh_grid,
+    empty_k_grid,
+    empty_mesh_grid,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+        Sequence,
+    )
 
-def releaf_topologies(
-    topologies: dict[str, PairGraph | KGrid | MeshGrid],
-    *,
-    link_inputs: bool = False,
-) -> dict[str, PairGraph | KGrid | MeshGrid]:
-    """Expose independent partial derivatives for every topology.
+    from deepmd.dpmodel.neighbor.local.exclusions import (
+        PairExclusions,
+    )
+    from deepmd.dpmodel.neighbor.topology.requirements import (
+        Topology,
+    )
+    from deepmd.tensors.array_api import (
+        Array,
+    )
 
-    A pair displacement and a reciprocal coordinate can originate at
-    the same position. Distinct views isolate their partial derivatives.
-    Link these views to the input geometry for a simultaneous total force
-    or virial. A lower with explicit endpoint assembly takes detached leaves.
 
-    The leaves are made from the inputs of a traced graph lower, so that the
-    backward roots at its inputs: a leaf created inside a ``make_fx`` trace
-    has a NaN gradient under inductor.
-    """
-
-    def make_leaf(tensor: torch.Tensor) -> torch.Tensor:
-        if tensor.is_inference():
-            tensor = tensor.clone()
-        value = tensor.view_as(tensor) if link_inputs else stop_gradient(tensor)
-        return value.requires_grad_(True)
-
-    return {
-        name: dataclasses.replace(
-            topology,
-            **{leaf: make_leaf(getattr(topology, leaf)) for leaf in topology.LEAVES},
+def _build_reciprocal(
+    name: str,
+    box: Array,
+    coord: Array,
+    n_node: Array,
+    params: dict[str, Any],
+    packed_mesh: bool,
+) -> KGrid | MeshGrid:
+    """Build a reciprocal-space topology of periodic frames from its parameters."""
+    if "builder" in params:
+        return params["builder"](box, coord)
+    required = {K_GRID: "k_max", PME_MESH: "spacing"}[name]
+    if required not in params:
+        raise ValueError(
+            f"the {name!r} topology requires its `{required}` build parameter"
         )
-        for name, topology in topologies.items()
-    }
+    if name == PME_MESH:
+        return build_mesh_grid(
+            box, params["spacing"], coord, n_node, packed=packed_mesh
+        )
+    if "bounds" in params:
+        return build_fixed_k_grid(box, params["bounds"], params["k_max"], coord, n_node)
+    return build_k_grid(box, params["k_max"], coord, n_node)
 
 
-def _cell_force_virial(
-    g_coord: torch.Tensor,
-    g_strain: torch.Tensor | None,
-    coord: torch.Tensor,
-    n_node: torch.Tensor,
-    n_local: torch.Tensor | None,
-    node_mask: torch.Tensor | None,
-    do_atomic_virial: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Force and virial of a reciprocal-space energy from its geometry leaves.
+def build_topologies(
+    names: Iterable[str],
+    coord: Array,
+    n_node: Array,
+    box: Array | None = None,
+    node_mask: Array | None = None,
+    *,
+    atype: Array,
+    pair_excl: PairExclusions | None = None,
+    topology_params: dict[str, dict[str, Any]] | None = None,
+    packed_mesh: bool = False,
+) -> dict[str, Topology]:
+    """Build the topologies an atomic model declares, beside its neighbor graph.
 
-    The gradient with respect to the node positions is the negative force,
-    and that with respect to the zero strain of every frame the negative
-    virial. Each valid owned node takes ``F_i (x) r_i``, the force index
-    first as for the edge virial. These nodes share the remaining cell
-    contribution evenly so that their atomic virials sum to the frame virial.
+    A batch is periodic when it carries cells. A declaration of the pairs
+    alone serves non-periodic batches only. Beside a reciprocal-space
+    topology, the pairs of a periodic batch come back guard-only and the
+    reciprocal-space topology of a non-periodic batch masked, so that one
+    model serves both.
 
     Parameters
     ----------
-    g_coord
-        (N, 3) gradient of the energy with respect to the positions.
-    g_strain
-        (nf, 3, 3) gradient of the energy with respect to the strain, or
-        ``None`` for a coordinate-only derivative.
+    names
+        The declared topology names.
     coord
-        (N, 3) node positions.
+        Node coordinates with shape ``(N, 3)``, frame-major over ``n_node``.
     n_node
-        (nf,) per-frame node counts.
-    n_local
-        Owned prefix lengths with shape (nf,). If omitted, all valid nodes
-        are owned.
+        Per-frame node counts with shape ``(nf,)``.
+    box
+        Simulation cells with shape ``(nf, 9)`` or ``(nf, 3, 3)``, or
+        ``None`` for non-periodic systems.
     node_mask
-        (N,) mask of nodes included in the reciprocal sum, or ``None``
-        when all owned nodes participate.
-    do_atomic_virial
-        Whether to return the per-node virial.
+        Validity of the nodes with shape ``(N,)``, or ``None`` when every
+        node is valid.
+    atype
+        Node types with shape ``(N,)``; invalid nodes carry any type.
+    pair_excl
+        The model-level pair exclusion, or ``None``.
+    topology_params
+        Build parameters by name: ``{"k_max": ...}`` for the k grid, with
+        ``"bounds"`` for a fixed integer grid (see
+        :func:`~.reciprocal.build_fixed_k_grid`), and
+        ``{"spacing": ...}`` for the mesh.
+    packed_mesh
+        Pack all PME groups into one fixed-length tensor signature.
 
     Returns
     -------
-    force
-        (N, 3) per-node force.
-    atom_virial
-        (N, 3, 3) per-node virial, or ``None``.
-    virial
-        (nf, 3, 3) per-frame virial, or ``None``.
+    dict[str, PairGraph | KGrid | MeshGrid]
+        Each declared topology under its name; empty when none is declared.
+
+    Raises
+    ------
+    NotImplementedError
+        If cells are given for a declaration of the pairs alone, or a pair
+        exclusion for a periodic batch, whose reciprocal-space sum is global.
+    ValueError
+        If a name is unknown, a build parameter is missing, or a cell spans
+        no lattice.
     """
-    force = -g_coord
-    if g_strain is None:
-        return force, None, None
-    virial = -g_strain
-    if not do_atomic_virial:
-        return force, None, virial
-    n_total = force.shape[0]
-    frame_id = frame_id_from_n_node(n_node, n_total)
-    if n_local is None:
-        owned = node_validity_mask(n_node, n_total)
-        count = n_node
-    else:
-        owned = node_ownership_mask(n_node, n_local, n_total, frame_id=frame_id)
-        count = n_local
-    if node_mask is not None:
-        owned = owned & node_mask.bool()
-        count = segment_sum(owned.to(n_node.dtype), frame_id, n_node.shape[0])
-    # A zero force cannot suppress a nonfinite position in the outer product.
-    coord = torch.where(owned[:, None], coord, 0.0)
-    atom_virial = force[:, :, None] * coord.to(force.dtype)[:, None, :]
-    remainder = virial - segment_sum(atom_virial, frame_id, n_node.shape[0])
-    share = owned.to(force.dtype) / count.to(force.dtype).clamp_min(1)[frame_id]
-    atom_virial = atom_virial + remainder[frame_id] * share[:, None, None]
-    return force, atom_virial, virial
-
-
-def _leaf_names(
-    topology: PairGraph | KGrid | MeshGrid, compute_virial: bool
-) -> tuple[str, ...]:
-    """Select the geometry fields in their declared differentiation order."""
-    if compute_virial:
-        return topology.LEAVES
-    return tuple(name for name in topology.LEAVES if name != "strain")
-
-
-def topology_force_virial(
-    topologies: Sequence[PairGraph | KGrid | MeshGrid],
-    g_leaves: Sequence[torch.Tensor],
-    n_node: torch.Tensor,
-    node_capacity: int,
-    *,
-    n_local: torch.Tensor | None = None,
-    node_mask: torch.Tensor | None = None,
-    compute_virial: bool = True,
-    do_atomic_virial: bool = False,
-    force: torch.Tensor | None = None,
-    atom_virial: torch.Tensor | None = None,
-    virial: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Accumulate topology pullbacks in leaf order, optionally onto local forces."""
-    fields = [_leaf_names(topology, compute_virial) for topology in topologies]
-    expected = sum(len(names) for names in fields)
-    if len(g_leaves) != expected:
-        raise ValueError(
-            f"Expected {expected} topology gradients, got {len(g_leaves)}."
+    names = tuple(names)
+    periodic = has_periodic_topology(names)
+    if box is None:
+        nf = n_node.shape[0]
+        return {
+            name: (
+                build_pair_graph(coord, n_node, atype, node_mask, pair_excl)
+                if name == ALL_PAIRS
+                else empty_k_grid(nf, coord)
+                if name == K_GRID
+                else empty_mesh_grid(nf, coord, packed=packed_mesh)
+            )
+            for name in names
+        }
+    if not periodic:
+        if names:
+            check_complete_frames(box)
+        return {}
+    if pair_excl is not None:
+        raise NotImplementedError(
+            "the reciprocal-space sum of a periodic system is global; "
+            "`pair_exclude_types` cannot exclude pairs from it"
         )
-    gradients = iter(g_leaves)
-    for topology, names in zip(topologies, fields, strict=True):
-        grad = {name: next(gradients) for name in names}
-        if isinstance(topology, PairGraph):
-            leaf_force, leaf_atom_virial, leaf_virial = pair_force_virial(
-                grad["vec"],
-                topology.vec,
-                topology.index,
-                topology.mask,
-                n_node,
-                node_capacity=node_capacity,
-                compute_virial=compute_virial,
+    params = topology_params or {}
+    return {
+        name: (
+            empty_pair_graph(coord)
+            if name == ALL_PAIRS
+            else _build_reciprocal(
+                name, box, coord, n_node, params.get(name, {}), packed_mesh
             )
-        else:
-            leaf_force, leaf_atom_virial, leaf_virial = _cell_force_virial(
-                grad["coord"],
-                grad.get("strain"),
-                topology.coord,
-                n_node,
-                n_local,
-                node_mask,
-                do_atomic_virial,
-            )
-        if force is None:
-            force, atom_virial, virial = leaf_force, leaf_atom_virial, leaf_virial
-            continue
-        force = force + leaf_force.to(force.dtype)
-        if compute_virial:
-            assert virial is not None and leaf_virial is not None
-            virial = virial + leaf_virial.to(virial.dtype)
-        if do_atomic_virial:
-            assert atom_virial is not None and leaf_atom_virial is not None
-            atom_virial = atom_virial + leaf_atom_virial.to(atom_virial.dtype)
-    assert force is not None
-    return force, atom_virial if do_atomic_virial else None, virial
+        )
+        for name in names
+    }
 
 
-def active_topology_leaves(
-    topologies: Sequence[PairGraph | KGrid | MeshGrid],
-    *,
-    compute_virial: bool,
-) -> tuple[tuple[PairGraph | KGrid | MeshGrid, ...], tuple[torch.Tensor, ...]]:
-    """Select topologies with explicit geometry derivatives and their leaves.
+def topology_flat_fields(topology: Topology) -> tuple[Array, ...]:
+    """The tensor fields in declaration order, with one block per FFT group."""
+    if isinstance(topology, GroupedMesh):
+        return (
+            *(getattr(topology, field.name) for field in dataclasses.fields(MeshGrid)),
+            *(value for group in topology.groups for value in group),
+        )
+    return tuple(
+        getattr(topology, field.name) for field in dataclasses.fields(topology)
+    )
 
-    A PME mesh without spectral modes contributes only its self correction,
-    which has no explicit coordinate or cell derivative; its dependence on
-    the fitted sources remains in the descriptor and edge pullbacks.
+
+def flatten_topologies(topologies: dict[str, Topology]) -> tuple[Array, ...]:
+    """Lay topologies out as positional inputs of a graph lower.
+
+    A compiled or exported graph lower receives the fields of every topology,
+    in the order of the dict and of the declaration of each dataclass, after
+    its other inputs; :func:`unflatten_topologies` restores them.
+
+    Parameters
+    ----------
+    topologies
+        The topologies by name.
+
+    Returns
+    -------
+    tuple
+        The fields of every topology, concatenated.
     """
-    active = tuple(
-        topology
-        for topology in topologies
-        if not isinstance(topology, MeshGrid) or topology.needs_geometry_gradients()
+    return tuple(
+        value
+        for topology in topologies.values()
+        for value in topology_flat_fields(topology)
     )
-    leaves = tuple(
-        getattr(topology, name)
-        for topology in active
-        for name in _leaf_names(topology, compute_virial)
+
+
+def unflatten_topologies(
+    names: Sequence[str], values: Sequence[Array], *, mesh_groups: int | None = 1
+) -> dict[str, Topology]:
+    """Restore topologies laid out by :func:`flatten_topologies`.
+
+    Parameters
+    ----------
+    names
+        The topology names, in the order they were laid out.
+    values
+        The fields of every topology, concatenated.
+    mesh_groups
+        Number of FFT groups, or None for a tensor-supplied group layout.
+
+    Returns
+    -------
+    dict[str, PairGraph | KGrid | MeshGrid]
+        The topologies by name.
+
+    Raises
+    ------
+    ValueError
+        If a name is unknown, or the number of values does not match the
+        layout of the names.
+    """
+    topologies = {}
+    offset = 0
+    for name in names:
+        if name not in TOPOLOGY_TYPES:
+            raise ValueError(f"unknown topology {name!r}")
+        if name == PME_MESH and mesh_groups is not None and mesh_groups > 1:
+            start = offset + len(dataclasses.fields(MeshGrid))
+            width = len(MeshGroup._fields)
+            end = start + width * mesh_groups
+            if end > len(values):
+                break
+            groups = tuple(
+                MeshGroup(*values[i : i + width]) for i in range(start, end, width)
+            )
+            topologies[name] = GroupedMesh(*values[offset:start], groups)
+            offset = end
+            continue
+        cls = (
+            MeshPlan
+            if name == PME_MESH and mesh_groups is None
+            else TOPOLOGY_TYPES[name]
+        )
+        arity = len(dataclasses.fields(cls))
+        if offset + arity > len(values):
+            break
+        topologies[name] = cls(*values[offset : offset + arity])
+        offset += arity
+    if len(topologies) != len(names) or offset != len(values):
+        raise ValueError(
+            f"{len(values)} flattened values given, which do not lay out the "
+            f"topologies {tuple(names)}"
+        )
+    return topologies
+
+
+def cast_topology_geometry(topology: Topology, dtype: Any) -> Topology:
+    """Cast geometry fields to ``dtype``, sharing arrays of the requested precision."""
+    xp = array_api_compat.array_namespace(getattr(topology, topology.GEOMETRY[0]))
+    return dataclasses.replace(
+        topology,
+        **{
+            name: xp.astype(getattr(topology, name), dtype, copy=False)
+            for name in topology.GEOMETRY
+        },
     )
-    return active, leaves

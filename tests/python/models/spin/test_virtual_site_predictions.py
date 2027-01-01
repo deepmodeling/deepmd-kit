@@ -11,42 +11,41 @@ from pathlib import (
 import numpy as np
 import torch
 
-from deepmd.device import (
-    to_torch_tensor,
+from deepmd.atomistic.cell import (
+    normalize_coord,
 )
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.neighbor.nlist import (
-    extend_coord_with_ghosts,
+from deepmd.dpmodel.definition.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
-)
-from deepmd.dpmodel.options.model import (
+from deepmd.dpmodel.options.model.composition import (
     model_args,
 )
-from deepmd.dpmodel.precision import (
-    GLOBAL_NP_FLOAT_PRECISION,
+from deepmd.execution.geometry.frames import (
+    GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
-from deepmd.execution.programs.graph import (
-    GraphInputs,
-    forward_graph,
+from deepmd.execution.search.dense import (
+    extend_coord_with_ghosts,
 )
-
-from ....cases.data.water import (
-    water_inputs,
+from deepmd.tensors.transfer import (
+    to_torch_tensor,
 )
-from ....cases.models.virtual_spin import (
+from tests.cases.compositions.virtual_spin import (
     SPIN_DATA,
 )
-from ....cases.reference.model_predictions import (
+from tests.cases.data.water import (
+    water_inputs,
+)
+from tests.python.models.outputs.reference.model_predictions import (
     assert_predictions,
 )
-from ...support.model_statistics import (
+from tests.python.models.statistics.cache_checks import (
     check_cached_statistics,
 )
 

@@ -20,22 +20,21 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.dpmodel.descriptor.dpa4c import (
+    from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
         DescrptDPA4C,
     )
-    from deepmd.dpmodel.neighbor.graph import (
+    from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
 
 
 def bind_descriptor(descriptor: DescrptDPA4C) -> Callable:
     """Select the graph operator without changing the shared descriptor."""
+    from deepmd.execution.kernels.device.nv.readout.dpa4c import (
+        dpa4c_graph_compress,
+    )
     from deepmd.execution.runtime.precision import (
         _autocast_dtype,
-    )
-
-    from .graph_compress import (
-        dpa4c_graph_compress,
     )
 
     def evaluate(layer: DescrptDPA4C, *args: Any, **kwargs: Any) -> Any:
@@ -78,12 +77,12 @@ def resolve_fused_energy_force(
         or graph.source_row_ptr is None
     ):
         return None
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
+    from deepmd.execution.kernels.device.nv.readout.dpa4c import (
         dpa4c_graph_compress_energy_force,
         ef_op_available,
         graph_operator_eligible,
     )
-    from deepmd.execution.kernels.fitting.graph import (
+    from deepmd.execution.kernels.readout.fitting import (
         FittingLayout,
         fitting_layout,
     )

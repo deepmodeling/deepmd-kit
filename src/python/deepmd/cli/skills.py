@@ -7,7 +7,7 @@ from pathlib import (
     Path,
 )
 
-from deepmd import (
+from deepmd.files import (
     resources,
 )
 

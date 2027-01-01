@@ -11,7 +11,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.fields import (
+from deepmd.data.reading.fields import (
     validate_atom_types,
 )
 from deepmd.dpmodel.elements.type_map import (
@@ -106,10 +106,10 @@ def remap_atom_types(
     """Map the system's species into checkpoint order, preserving atom order."""
     if not checkpoint:
         return atom_types
-    from deepmd.structures import (
+    from deepmd.atomistic.frames import (
         InvalidFrameError,
     )
-    from deepmd.structures import remap_atom_types as remap
+    from deepmd.atomistic.frames import remap_atom_types as remap
 
     source = names or type_map
     try:

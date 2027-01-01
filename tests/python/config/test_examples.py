@@ -11,17 +11,16 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.data.config import (
-    data_group_configs,
-)
-from deepmd.options import (
+from deepmd.config.input import (
     read_json,
 )
-from deepmd.train.workflow import (
+from deepmd.train.options.data import (
+    data_group_configs,
+)
+from deepmd.train.session.workflow import (
     resolve_training,
 )
-
-from ...cases.paths import (
+from tests.cases.data.paths import (
     EXAMPLES,
 )
 
@@ -81,7 +80,7 @@ def test_explicit_dpa4c_matches_preset() -> None:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.execution.programs.graph import (
+    from deepmd.execution.geometry.frames import (
         forward_graph,
     )
     from deepmd.execution.runtime.env import (

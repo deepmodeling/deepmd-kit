@@ -20,17 +20,17 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    Array,
-)
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.charge_state import (
     validate_charge_state,
+)
+from deepmd.atomistic.frames import (
+    InvalidFrameError,
 )
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
-from deepmd.structures import (
-    InvalidFrameError,
+from deepmd.tensors.array_api import (
+    Array,
 )
 
 # Each key has one entry per type. Outputs use nested lists, spin moments

@@ -12,12 +12,11 @@ import pytest
 from deepmd.deploy.package import (
     inspect,
 )
-
-from ..launch import (
+from tests.integration.lammps.fixtures.launch import (
     read_force_dump,
     run_lmp,
 )
-from ..models import (
+from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
 )
 

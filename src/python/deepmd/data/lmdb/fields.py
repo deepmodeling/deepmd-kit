@@ -22,7 +22,18 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.columns import (
+from deepmd.atomistic.charge_state import (
+    CHARGE_STATE_WIDTH,
+    charge_state_values,
+    check_charge_state_cast,
+)
+from deepmd.atomistic.pair_distance import (
+    compute_min_pair_margin_single,
+)
+from deepmd.atomistic.quantities import (
+    component_size,
+)
+from deepmd.data.reading.columns import (
     canonical_data_key,
     expand_atomic_labels,
     matches_shape,
@@ -30,30 +41,19 @@ from deepmd.data.columns import (
     source_columns,
     source_shapes,
 )
-from deepmd.data.distance import (
-    compute_min_pair_margin_single,
-)
-from deepmd.data.fields import (
+from deepmd.data.reading.fields import (
     DataRequirementItem,
     SampledFrameTransform,
     frame_major_extent,
     frame_type_counts,
     validate_atom_types,
 )
-from deepmd.dpmodel.charge_state import (
-    CHARGE_STATE_WIDTH,
-    charge_state_values,
-    check_charge_state_cast,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.numeric import (
+from deepmd.tensors.dtypes import (
     is_real_dtype,
-)
-from deepmd.quantities import (
-    component_size,
 )
 
 from .codec import (

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tasks of an MoE model in training and fine-tuning."""
-
+import copy
 import os
 import tempfile
 import unittest
@@ -27,40 +26,59 @@ from torch.utils._pytree import (
 from deepmd.checkpoint import (
     read,
 )
-from deepmd.dpmodel.model.expert_merge import (
+from deepmd.dpmodel import (
+    build,
+)
+from deepmd.dpmodel.assembly.expert_merge import (
     branch_local_parameters,
+)
+from deepmd.dpmodel.assembly.tasks import (
+    TaskModels,
+)
+from deepmd.execution.geometry.frames import (
+    forward_graph,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train.loop import (
-    Trainer,
-)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
-from deepmd.train.tasks import (
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from deepmd.train.session.tasks import (
     TrainingTask,
 )
-from deepmd.train.workflow import (
+from deepmd.train.session.workflow import (
     resolve_training,
 )
-
-from ....cases.data.columns import (
-    write_system,
-)
-from ....cases.models.dpa4 import (
-    dpa4_model_config,
-)
-from ....cases.paths import (
+from tests.cases.data.paths import (
     WATER_TRAIN,
 )
-from ....cases.training.config import (
+from tests.cases.model_inputs.dpa4 import (
+    EXPERTS,
+    activate_experts,
+    dpa4_model_config,
+    expert_inputs,
+    expert_model_params,
+    hybrid_expert_params,
+)
+from tests.cases.sources.npy import (
+    write_system,
+)
+from tests.cases.training.config import (
     _make_config,
+)
+from tests.support.training.experts import (
+    assert_same_output,
+    save_checkpoint,
 )
 
 # Every frame uses the weights of its elements, so that two steps train them.
 _MOE = {"n_experts": 2, "mat_prob": 0.0}
+
+
 _DESCRIPTOR = {
     "sel": 40,
     "seed": 1,
@@ -68,11 +86,21 @@ _DESCRIPTOR = {
     "default_chg_spin": [0.0, 1.0],
     "moe": _MOE,
 }
+
+
 _FITTING = {"seed": 1, "moe": _MOE}
+
+
 # A fitting network without MoE, which every branch owns.
 _PLAIN_FITTING = {"seed": 1}
+
+
 _LOSS = {"type": "ener", "start_pref_e": 1, "limit_pref_e": 1, "start_pref_f": 1}
+
+
 _DATA = {"training_data": {"systems": [WATER_TRAIN], "batch_size": 1}}
+
+
 _TRAINING = {"numb_steps": 2, "seed": 10, "disp_freq": 1, "save_freq": 2}
 
 
@@ -219,7 +247,10 @@ def test_element_updates_follow_routed_observations(
                 p.fill_(0.125)
         batch = trainer.next_batch()
         draws = batch.inputs["coord"].new_tensor([0.25, 0.75])
-        with patch("deepmd.dpmodel.computation.xp_uniform", return_value=draws):
+        with patch(
+            "deepmd.dpmodel.composition.evaluation.computation.xp_uniform",
+            return_value=draws,
+        ):
             for step in range(2):
                 labels = {
                     **batch.labels,
@@ -508,3 +539,81 @@ def test_expert_checkpoint(
     expected = uninterrupted.optimizer.state_dict()
     assert actual["param_groups"] == expected["param_groups"]
     torch.testing.assert_close(actual["state"], expected["state"])
+
+
+@pytest.mark.parametrize(
+    ("source", "trainable"),
+    [
+        (None, [False, True]),
+        ({"n_experts": 0, "element": False}, False),
+        ({"n_experts": 0}, True),
+    ],
+    ids=["plain", "task", "element"],
+)
+def test_growing_experts_preserves_energy_and_force(
+    source: dict | None, trainable: bool | list[bool], tmp_path: Path
+) -> None:
+    """Only the extra expert increments start at zero during weight transfer."""
+    batch = expert_inputs()
+    params = expert_model_params(source, source)
+    target_params = expert_model_params(EXPERTS, EXPERTS)
+    for config in (params, target_params):
+        config["fitting_net"]["trainable"] = trainable
+    original = activate_experts(build(copy.deepcopy(params)).to(DEVICE)).eval()
+    with torch.no_grad():
+        original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
+    expected = forward_graph(original, *batch)
+    target = build(copy.deepcopy(target_params)).to(DEVICE).eval()
+    assert not torch.allclose(
+        forward_graph(target, *batch)["energy"], expected["energy"]
+    )
+    with pytest.raises(RuntimeError, match="Missing key"):
+        copy.deepcopy(target).load_state_dict(original.state_dict())
+    path = tmp_path / "source.pt"
+    save_checkpoint(path, original, params)
+    record = TrainingSource.load(init_model=str(path))
+    record.restore_weights(TaskModels(target))
+    state = target.state_dict()
+    missing = state.keys() - original.state_dict().keys()
+    assert missing
+    for name in missing:
+        if ".expert_router." not in name:
+            assert not torch.count_nonzero(state[name]), name
+    assert_same_output(forward_graph(target, *batch), expected)
+
+    if source is None:
+        save_checkpoint(path, target, target_params)
+        with pytest.raises(ValueError, match="entries absent from the target model"):
+            TrainingSource.load(init_model=str(path)).restore_weights(
+                TaskModels(original)
+            )
+        key = next(iter(dict(original.named_parameters())))
+    else:
+        key = "atomic_model.fitting_net.task_weight.1"
+    record.model_state.pop(f"model.Default.{key}")
+    with pytest.raises(ValueError, match=key):
+        record.restore_weights(TaskModels(target))
+
+
+def test_existing_experts_require_complete_weights(tmp_path: Path) -> None:
+    """A missing router or task increment must not fall back to its initial value."""
+    params = hybrid_expert_params(EXPERTS, EXPERTS)
+    original = activate_experts(build(copy.deepcopy(params)).to(DEVICE)).eval()
+    path = tmp_path / "experts.pt"
+    save_checkpoint(path, original, params)
+    record = TrainingSource.load(init_model=str(path))
+    target = build(copy.deepcopy(params)).to(DEVICE).eval()
+    record.restore_weights(TaskModels(target))
+    assert_same_output(
+        forward_graph(target, *expert_inputs()),
+        forward_graph(original, *expert_inputs()),
+    )
+    for suffix in (
+        "descriptor.descrpt_list.0.expert_router.adamw_head",
+        "fitting_net.task_weight.1",
+    ):
+        key = f"model.Default.atomic_model.{suffix}"
+        saved = record.model_state.pop(key)
+        with pytest.raises(ValueError, match=suffix):
+            record.restore_weights(TaskModels(target))
+        record.model_state[key] = saved

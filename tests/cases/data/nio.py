@@ -7,7 +7,7 @@ type mask in both periodic and isolated systems.
 
 import numpy as np
 
-from . import (
+from tests.cases.data import (
     water,
 )
 

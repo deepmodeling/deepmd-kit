@@ -8,15 +8,14 @@ from pathlib import (
 
 import pytest
 
-from deepmd.train.workflow import (
+from deepmd.train.session.workflow import (
     resolve_training,
 )
 from dpa_adapt.neural.joint_task import (
     MFTFineTuner,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 
 def _recipe(tuner: MFTFineTuner, params: dict) -> dict:

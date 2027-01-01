@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+from __future__ import (
+    annotations,
+)
+
+import copy
+import math
+from contextlib import (
+    closing,
+)
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
+from typing import (
+    Any,
+)
+from unittest.mock import (
+    patch,
+)
+
+import numpy as np
+import pytest
+import torch
+
+from deepmd.execution.geometry.frames import (
+    forward_graph,
+)
+from deepmd.train import (
+    run,
+)
+from deepmd.train.sampling.delivery.batch import (
+    Batch,
+)
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from deepmd.train.session.workflow import (
+    resolve_training,
+)
+from tests.cases.model_inputs.dpa4 import (
+    dpa4_model_config,
+)
+from tests.cases.model_inputs.se_a import (
+    se_a_water_model,
+)
+from tests.cases.sources.lmdb import (
+    training_array,
+    training_frame,
+    write_mixed_lmdb,
+)
+from tests.cases.sources.npy import (
+    _create_small_system,
+)
+from tests.cases.training.config import (
+    _DESCRIPTOR_DPA1_NO_ATTN,
+    _decay_config,
+    normalize_model,
+)
+from tests.cases.training.multitask import (
+    _descriptor_se_e2_a,
+    _make_multitask_config,
+)
+
+
+@pytest.mark.parametrize("family", ["dpa4", "se", "dos"])
+def test_absent_center_state(water: dict, family: str) -> None:
+    """Only H centers participate, including normalized vacant O slots."""
+    _create_small_system("data", natoms_o=0, natoms_h=4, nframes=1)
+    model = dpa4_model_config() if family == "dpa4" else se_a_water_model()
+    model["descriptor"].update(precision="float64")
+    model["fitting_net"].update(precision="float64")
+    model["data_stat_nbatch"] = 1
+    if family == "se":
+        model["descriptor"]["type_one_side"] = False
+    if family == "dos":
+        np.save("data/set.000/atom_dos.npy", np.arange(12.0).reshape(1, 12))
+        model["fitting_net"].update(type="dos", numb_dos=3)
+    else:
+        model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model)
+    if family == "dos":
+        config["loss"] = {
+            "type": "dos",
+            "start_pref_ados": 1,
+            "limit_pref_ados": 1,
+            "start_pref_dos": 0,
+            "limit_pref_dos": 0,
+        }
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        atomic = task.model.atomic_model
+        descriptor = atomic.descriptor
+        before = {p: p.detach().clone() for p in atomic.parameters()}
+        assert trainer.train_step(task, 0).step_applied
+        state = trainer.optimizer.state
+        if family == "dpa4":
+            for table in (
+                descriptor.type_embedding.adam_type_embedding,
+                descriptor.env_seed_embedding.env_type_embed.adam_type_embedding,
+            ):
+                assert state[table]["step"].tolist() == [0, 1, 0]
+                assert torch.equal(table[0], before[table][0])
+                assert not torch.equal(table[1], before[table][1])
+        else:
+            nets = descriptor.embeddings if family == "se" else atomic.fitting_net.nets
+            absent = (0, 2) if family == "se" else (0,)
+            for index in absent:
+                for parameter in nets[index].parameters():
+                    assert parameter not in state
+                    assert torch.equal(parameter, before[parameter])
+            assert nets[1].layers[0].w.grad.abs().max() > 0
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+@pytest.mark.parametrize(
+    ("distance", "force", "exact"),
+    [(1.0, False, False), (2.5, True, False), (1.7, True, False), (1.7, True, True)],
+)
+def test_switch_participation(
+    water: dict, distance: float, force: bool, exact: bool
+) -> None:
+    """The additive offset contributes to force only inside the switch."""
+    _create_small_system("data", natoms_o=2, natoms_h=0, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[0, 0, 0, distance, 0, 0]])
+    np.save("data/set.000/force.npy", np.zeros((1, 6)))
+    np.save("data/set.000/energy.npy", [7.0])
+    radius = np.arange(1, 31) * 0.1
+    table = np.column_stack((radius, (3 - radius[:, None]) ** 2 * np.arange(1, 7)))
+    np.savetxt("pair.table", table)
+    model = se_a_water_model()
+    model.update(
+        type_map=["O", "H", "B"],
+        use_srtab="pair.table",
+        sw_rmin=1.2,
+        sw_rmax=2.2,
+        smin_alpha=0.1,
+        descriptor=copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN),
+        preset_out_bias={"energy": [0.0] * 3},
+    )
+    model["fitting_net"]["precision"] = "float64"
+    config = _decay_config(model, force=force)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        net = task.model.atomic_model.models[0].fitting_net.nets[0]
+        bias = net.output_layer.b
+        before = bias.detach().clone()
+        trainer.on_train_begin()
+        batch = trainer.next_batch()
+        labels = dict(batch.labels)
+        if exact:
+            labels["force"] = forward_graph(
+                task.model, **batch.inputs, request=frozenset(("energy", "force"))
+            )["force"].detach()
+        with patch.object(
+            trainer, "next_batch", return_value=Batch(batch.inputs, labels)
+        ):
+            result = trainer.train_step(task, 0)
+        assert result.step_applied == (distance > 1.2)
+        if distance < 1.2:
+            assert not trainer.optimizer.state
+        if distance == 1.7:
+            assert bias in trainer.optimizer.state
+            if exact:
+                assert torch.count_nonzero(bias.grad) == 0
+                torch.testing.assert_close(
+                    bias, before * (1 - 0.5 * result.learning_rate)
+                )
+            else:
+                assert bias.grad.abs().max() > 0
+        else:
+            assert bias not in trainer.optimizer.state
+            assert torch.equal(bias, before)
+
+
+@pytest.mark.parametrize("excluded", [False, True], ids=["zero_weight", "no_centers"])
+def test_inactive_term_has_no_update(water: dict, excluded: bool) -> None:
+    """An unused learned term has neither optimizer slots nor AdamW decay."""
+    children = [dpa4_model_config(), dpa4_model_config()]
+    if excluded:
+        _create_small_system("hydrogen", natoms_o=0, natoms_h=4, nframes=2)
+        water["training"]["training_data"]["systems"] = ["hydrogen"]
+        children[0]["atom_exclude_types"] = [1]
+    water["model"] = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "models": children,
+        "weights": [1.0 if excluded else 0.0, 1.0],
+        "preset_out_bias": {"energy": [0.0, 0.0]},
+    }
+    water["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    with closing(Trainer(*resolve_training(water))) as trainer:
+        task = trainer.tasks["Default"]
+        dormant, active = task.model.atomic_model.models
+        before = [p.detach().clone() for p in dormant.parameters()]
+        assert trainer.train_step(task, 0).step_applied
+        assert any(p in trainer.optimizer.state for p in active.descriptor.parameters())
+        for p, initial in zip(dormant.parameters(), before, strict=True):
+            assert p.grad is None
+            assert p not in trainer.optimizer.state
+            torch.testing.assert_close(p, initial, rtol=0, atol=0)
+
+
+def test_no_active_term_to_train(water: dict) -> None:
+    """An identically zero sum cannot learn even when both networks are unfrozen."""
+    water["model"] = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "models": [dpa4_model_config(), dpa4_model_config()],
+        "weights": [0.0, 0.0],
+        "preset_out_bias": {"energy": [0.0, 0.0]},
+    }
+    with pytest.raises(ValueError, match="No trainable parameter"):
+        run(water)
+    assert not list(Path().glob("*.pt"))
+
+
+@pytest.mark.parametrize("field", ["energy", "atom_ener_coeff", "atom_pref"])
+def test_nonfinite_mae_rejected_before_update(water: dict, field: str) -> None:
+    """Identify a shuffled source frame even when the MAE gradient stays finite."""
+    _create_small_system("water", nframes=4)
+    labels = np.zeros(4 if field == "energy" else (4, 6))
+    if field == "atom_ener_coeff":
+        water["loss"]["enable_atom_ener_coeff"] = True
+        labels[:, 0] = -1.0
+    if field == "atom_pref":
+        water["loss"].update(start_pref_pf=1.0, limit_pref_pf=1.0)
+    labels[2] = -1.0 if field == "atom_pref" else np.nan
+    np.save(f"water/set.000/{field}.npy", labels)
+    water["model"] = se_a_water_model()
+    water["model"]["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    water["loss"].update(loss_func="mae", start_pref_f=0, limit_pref_f=0)
+    water["training"]["training_data"].update(systems=["water"], batch_size=4)
+    water["training"]["disp_training"] = False
+    with closing(Trainer(*resolve_training(water))) as trainer:
+        with pytest.raises(RuntimeError if field == "energy" else ValueError) as error:
+            trainer.run()
+        message = str(error.value)
+        assert "Rank 0, task 'Default', source 0" in message
+        assert f"({Path('water').absolute()}), frame 2" in message
+        assert field in message
+        if field == "energy":
+            assert "Non-finite training loss for energy" in message
+        assert not trainer.optimizer.state
+        assert trainer.clock.updates_applied == 0
+    assert not list(Path().glob("*.pt"))
+
+
+@pytest.mark.parametrize(
+    ("gradient", "clip", "precision", "failure"),
+    [
+        (math.inf, 0.0, "float32", "gradient norm"),
+        (1e308, 1.0, "float64", "gradient norm"),
+        (1e21, 0.0, "float32", "optimizer state"),
+    ],
+)
+def test_nonfinite_update_stops_before_ema(
+    water: dict, gradient: float, clip: float, precision: str, failure: str
+) -> None:
+    """Reject a bad norm before AdamW and a bad moment before advancing time."""
+    water["model"] = se_a_water_model()
+    for component in ("descriptor", "fitting_net"):
+        water["model"][component]["precision"] = precision
+    water["training"].update(
+        gradient_max_norm=clip, disp_training=False, enable_ema=True
+    )
+    water["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    with closing(Trainer(*resolve_training(water))) as trainer:
+        parameter = next(
+            p
+            for p in trainer.wrapper.parameters()
+            if p.requires_grad and p.numel() >= 4
+        )
+        before = parameter.detach().clone()
+        shadows = copy.deepcopy(trainer.model_ema.shadow_params)
+        with (
+            parameter.register_hook(lambda grad: torch.full_like(grad, gradient)),
+            pytest.raises(FloatingPointError, match=failure),
+        ):
+            trainer.run()
+        if failure == "gradient norm":
+            assert not trainer.optimizer.state
+            torch.testing.assert_close(parameter, before, rtol=0, atol=0)
+        assert trainer.clock.updates_applied == 0
+        torch.testing.assert_close(
+            trainer.model_ema.shadow_params, shadows, rtol=0, atol=0
+        )
+    assert not list(Path().glob("*.pt"))
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+def test_missing_labels_and_zero_residual(
+    training_config: dict[str, Any],
+) -> None:
+    """Force supervision excludes a constant bias, a zero energy residual includes it."""
+    training_config["model"] = normalize_model(se_a_water_model())
+    training_config["training"].update(
+        enable_ema=True, ema_decay=0.5, disp_training=False
+    )
+    training_config["optimizer"].update(type="AdamW", weight_decay=0.5)
+    with closing(Trainer(training_config)) as trainer:
+        trainer.on_train_begin()
+        task = trainer.tasks["Default"]
+        batch = trainer.next_batch()
+        bias = task.model.get_fitting_net().nets[0][-1].b
+        name = next(name for name, p in task.model.named_parameters() if p is bias)
+        shadow = trainer.model_ema.shadow_params[name]
+        before = bias.detach().clone()
+        energy = torch.zeros(batch.frames, dtype=torch.bool, device=bias.device)
+        force = torch.zeros_like(energy)
+        labels = {**batch.labels, "find_energy": energy, "find_force": force}
+        with patch.object(
+            trainer, "next_batch", return_value=Batch(batch.inputs, labels)
+        ):
+            assert not trainer.train_step(task, 0).step_applied
+            assert not trainer.optimizer.state and trainer.clock.updates_applied == 0
+            force.fill_(True)
+            labels["force"] = forward_graph(
+                task.model, **batch.inputs, request=frozenset(("energy", "force"))
+            )["force"].detach()
+            assert trainer.train_step(task, 1).step_applied
+            projection = task.model.get_fitting_net().nets[0].output_layer.w
+            assert projection in trainer.optimizer.state
+            torch.testing.assert_close(
+                projection.grad, torch.zeros_like(projection), atol=0, rtol=0
+            )
+            assert bias.grad is None and bias not in trainer.optimizer.state
+            torch.testing.assert_close(bias, before, atol=0, rtol=0)
+            torch.testing.assert_close(shadow, before, atol=0, rtol=0)
+
+            output = forward_graph(
+                task.model, **batch.inputs, request=frozenset(("energy", "force"))
+            )
+            labels["energy"] = output["energy"].detach()
+            energy.fill_(True)
+            force.fill_(False)
+            fitted = trainer.train_step(task, 2)
+            assert fitted.step_applied and trainer.clock.updates_applied == 2
+            torch.testing.assert_close(
+                bias.grad, torch.zeros_like(bias), atol=0, rtol=0
+            )
+            torch.testing.assert_close(bias, before * (1 - 0.5 * fitted.learning_rate))
+            torch.testing.assert_close(shadow, (before + bias) * 0.5)
+
+
+@pytest.mark.parametrize("activation", ["tanh", "linear"])
+def test_shared_readouts_follow_labeled_species(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activation: str
+) -> None:
+    """A force-only species uses hidden weights but no additive energy bias."""
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(
+        _descriptor_se_e2_a, numb_steps=2, share_fitting=True
+    )
+    config["model"]["shared_dict"]["my_fitting"]["activation_function"] = activation
+    config["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    config["training"]["disp_training"] = False
+    for model in config["model"]["model_dict"].values():
+        model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    for observed, task in enumerate(config["training"]["data_dict"].values()):
+        frames = []
+        for species in range(2):
+            frame = training_frame(2, species)
+            frame.update(
+                atom_types=training_array(np.full(2, species, dtype=np.int64)),
+                atom_numbs=[2, 0] if species == 0 else [0, 2],
+                coords=training_array(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])),
+            )
+            if species != observed:
+                del frame["energies"]
+                if observed == 1:
+                    del frame["forces"]
+            frames.append(frame)
+        path = tmp_path / f"{observed}.lmdb"
+        write_mixed_lmdb(path, [2, 2], frames)
+        task["training_data"].update(systems=str(path), batch_size=2)
+        task.pop("validation_data")
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        first, second = trainer.tasks.values()
+        nets = first.model.get_fitting_net().nets
+        oxygen, hydrogen = nets[0], nets[1]
+        assert (
+            oxygen.output_layer.b
+            is second.model.get_fitting_net().nets[0].output_layer.b
+        )
+        # Hydrogen has forces but no energy. Its constant bias has no
+        # derivative path, despite being materialized by the shared readout.
+        assert trainer.train_step(first, 0).step_applied
+        bias = hydrogen.output_layer.b
+        assert bias.grad is None and bias not in trainer.optimizer.state
+        for layer in hydrogen.layers:
+            assert layer.w.grad is not None
+            constant = layer is hydrogen.output_layer or activation == "linear"
+            assert (layer.b.grad is None) == constant
+        # The second task observes only hydrogen. Neither decay nor existing
+        # moments may move any part of the oxygen network.
+        before = {
+            p: (p.detach().clone(), deepcopy(trainer.optimizer.state[p]))
+            for p in oxygen.parameters()
+        }
+        assert any(state["exp_avg"].count_nonzero() for _, state in before.values())
+        assert trainer.train_step(second, 1).step_applied
+        assert bias.grad is not None and bias in trainer.optimizer.state
+        for parameter, (weight, state) in before.items():
+            assert parameter.grad is None
+            torch.testing.assert_close(parameter, weight, atol=0, rtol=0)
+            torch.testing.assert_close(
+                trainer.optimizer.state[parameter], state, atol=0, rtol=0
+            )

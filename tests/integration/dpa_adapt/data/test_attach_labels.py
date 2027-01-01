@@ -18,8 +18,7 @@ from dpa_adapt.data import (
 from dpa_adapt.data.systems import (
     load_labels,
 )
-
-from ..fixtures.systems import (
+from tests.integration.dpa_adapt.fixtures.systems import (
     write_system,
 )
 

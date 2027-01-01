@@ -14,16 +14,16 @@ from types import (
 
 import numpy as np
 
-from deepmd.metrics.errors import (
-    comparable,
-)
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     ENERGY,
     FORCE,
     VIRIAL,
     ModelOutputs,
     ObservedValues,
     QuantitySpec,
+)
+from deepmd.metrics.errors import (
+    comparable,
 )
 
 POTENTIAL_OUTPUTS = MappingProxyType(

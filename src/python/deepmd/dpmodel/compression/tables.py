@@ -16,39 +16,39 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    Array,
-    to_numpy_array,
-    xp_asarray_nodetach,
-    xp_erf,
-    xp_sigmoid,
+from deepmd.dpmodel.definition.precision import (
+    get_promoted_dtype,
+    get_xp_precision,
 )
-from deepmd.dpmodel.neighbor.env_mat import (
+from deepmd.dpmodel.neighbor.environment.matrix import (
     compute_smooth_weight,
 )
-from deepmd.dpmodel.nn.activation import (
+from deepmd.dpmodel.nn.layers.activation import (
     GELU_CUBIC,
     GELU_SCALE,
     canonical_activation,
     get_activation_fn,
     silu_transition,
 )
-from deepmd.dpmodel.precision import (
-    get_promoted_dtype,
-    get_xp_precision,
+from deepmd.tensors.array_api import (
+    Array,
+    to_numpy_array,
+    xp_asarray_nodetach,
+    xp_erf,
+    xp_sigmoid,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.descriptor.attention import (
+    from deepmd.dpmodel.descriptor.dpa1.embedding import (
         DescrptBlockSeAtten,
     )
-    from deepmd.dpmodel.descriptor.se import (
+    from deepmd.dpmodel.descriptor.se.embedding import (
         SpeciesSE,
     )
-    from deepmd.dpmodel.descriptor.se_t_tebd import (
+    from deepmd.dpmodel.descriptor.se.se_t_tebd import (
         DescrptBlockSeTTebd,
     )
-    from deepmd.dpmodel.nn.network import (
+    from deepmd.dpmodel.nn.layers.network import (
         EmbeddingNet,
     )
 

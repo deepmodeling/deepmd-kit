@@ -21,19 +21,19 @@ from typing import (
 
 import numpy as np
 
-from deepmd.cache import (
+from deepmd.execution.runtime.cache import (
     BoundedCache,
 )
-from deepmd.files import (
+from deepmd.files.publication import (
     staged_file_path,
 )
 
 if TYPE_CHECKING:
-    from deepmd.data.batch import (
-        SampleBatch,
-    )
-    from deepmd.structures import (
+    from deepmd.atomistic.frames import (
         FrameRequirements,
+    )
+    from deepmd.data.reading.batch import (
+        SampleBatch,
     )
 
 

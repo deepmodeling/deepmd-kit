@@ -16,10 +16,10 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
 )
 
-from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
+from deepmd.dpmodel.descriptor.dpa4.equivariant.layout import (
     build_m_major_index,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
+from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (
     generate_monomials,
     lift_monomial_coefficients,
     wigner_monomial_coefficients,
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
     )
 

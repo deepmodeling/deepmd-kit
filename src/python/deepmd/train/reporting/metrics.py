@@ -17,7 +17,7 @@ from deepmd.metrics.reduction import (
     _check_weight,
     finalize_weighted,
 )
-from deepmd.train.loss.reduction import (
+from deepmd.train.loss.supervision.reduction import (
     Diagnostic,
 )
 
@@ -28,14 +28,14 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.data.batch import (
+    from deepmd.data.reading.batch import (
         FrameSelection,
     )
     from deepmd.metrics.reduction import (
         MetricTotal,
         Reduction,
     )
-    from deepmd.train.tasks import (
+    from deepmd.train.session.tasks import (
         TrainingTask,
     )
 

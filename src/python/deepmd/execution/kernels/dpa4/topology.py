@@ -12,10 +12,10 @@ from typing import (
 import torch
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
     )
-    from deepmd.dpmodel.neighbor.graph import (
+    from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
 

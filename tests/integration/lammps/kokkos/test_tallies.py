@@ -16,10 +16,10 @@ import pytest
     ("spin", "newton"), [(False, True), (True, False)], ids=["deepmd", "dpa4spin"]
 )
 def test_per_atom_energy_survives_capacity_growth(spin: bool, newton: bool) -> None:
-    from ..launch import (
+    from tests.integration.lammps.fixtures.launch import (
         kokkos_options,
     )
-    from ..models import (
+    from tests.integration.lammps.fixtures.models import (
         MODEL_DIR,
     )
 

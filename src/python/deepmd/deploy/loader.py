@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import json
 import math
 import warnings
 from contextlib import (
@@ -21,31 +20,29 @@ from typing import (
     Self,
 )
 
-from deepmd import (
-    _library,
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+    FrameRequirements,
+    condition_shape,
 )
 from deepmd.atomistic.neighbors import (
     original_first_types,
     stable_id_rows,
 )
-from deepmd.deploy.package import (
-    Entry,
-    Manifest,
-    Package,
-    TensorSpec,
-    open_package,
-)
-from deepmd.execution.runtime import (
-    TORCH_VERSION,
-    torch,
-)
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     ModelOutputs,
 )
-from deepmd.structures import (
-    AtomicFrames,
-    FrameRequirements,
-    condition_shape,
+from deepmd.deploy.aoti import (
+    load_program,
+    program_input,
+)
+from deepmd.deploy.package import (
+    Package,
+    open_package,
+)
+from deepmd.execution.runtime import native as _library
+from deepmd.execution.runtime.torch_version import (
+    torch,
 )
 
 if TYPE_CHECKING:
@@ -56,15 +53,20 @@ if TYPE_CHECKING:
         Path,
     )
 
+    from deepmd.atomistic.quantities import (
+        QuantitySpec,
+    )
+    from deepmd.deploy.manifest import (
+        Entry,
+        Manifest,
+        TensorSpec,
+    )
     from deepmd.execution import (
         Request,
         Target,
     )
-    from deepmd.execution.exchange import (
+    from deepmd.execution.exchange.rows import (
         Partition,
-    )
-    from deepmd.quantities import (
-        QuantitySpec,
     )
 
 
@@ -131,54 +133,12 @@ def _bind(
     """Load only the selected installed function or generated program."""
     if entry.layout == "domain":
         # AOTI resolves layer transfers while loading the program.
-        import deepmd.execution.programs.domain  # noqa: F401
+        import deepmd.execution.exchange.domain  # noqa: F401
 
     if entry.requires_native:
         return package.native_program().bind(entry, target)
 
-    installed = TORCH_VERSION.public
-    if entry.torch_version != installed:
-        raise ValueError(
-            f"{entry.entry_id} requires PyTorch {entry.torch_version}, got {installed}"
-        )
-    names = [slot.name for slot in entry.outputs]
-    names.extend(slot.validity for slot in entry.outputs if slot.validity)
-    names.extend(slot.contributors for slot in entry.outputs if slot.contributors)
-    from torch._inductor.package import (
-        AOTICompiledModel,
-    )
-    from torch.utils._pytree import (
-        treespec_loads,
-    )
-
-    path = package.program_path(entry.program)
-    device = target.index if target.index is not None else -1
-    loader = torch._C._aoti.AOTIModelPackageLoader(str(path), "model", False, 1, device)
-    program = AOTICompiledModel(loader)
-    metadata = program.get_metadata()
-    if metadata["AOTI_DEVICE_KEY"] != target.type:
-        raise ValueError(f"{entry.program} does not target {target.type}")
-    if target.type == "cuda":
-        major, minor = torch.cuda.get_device_capability(target)
-        capability = f"{major}{minor}"
-        if metadata.get("AOTI_COMPUTE_CAPABILITY") != capability:
-            raise ValueError(
-                f"{entry.program} does not target CUDA capability {capability}"
-            )
-    inputs, outputs = map(treespec_loads, loader.get_call_spec())
-    result = outputs.unflatten(range(outputs.num_leaves))
-    if (
-        json.loads(metadata.get("DEEPMD_INPUT_NAMES", "null"))
-        != [slot.name for slot in entry.arguments]
-        or inputs.unflatten(range(inputs.num_leaves))
-        != (tuple(range(len(entry.arguments))), {})
-        or not isinstance(result, dict)
-        or list(result) != names
-    ):
-        raise ValueError(
-            f"Call signature differs from deployment entry {entry.entry_id}"
-        )
-    return program
+    return load_program(package, entry, target)
 
 
 def _condition(
@@ -243,28 +203,6 @@ def _condition(
     if values.is_floating_point() and not torch.isfinite(values).all():
         raise ValueError(f"Nonfinite deployment values in {name}")
     return values
-
-
-def _program_input(value: torch.Tensor) -> torch.Tensor:
-    """Match AOTI's dense strides, including singleton and empty axes.
-
-    PyTorch accepts any stride on a dimension with one element and on
-    tensors with no elements. A contiguous view can therefore still have
-    a zero stride from broadcasting. Only these axes need a metadata change.
-    """
-    if not value.is_contiguous():
-        return value.contiguous()
-    if min(value.shape, default=2) > 1:
-        return value
-    size = 1
-    strides = []
-    for extent in reversed(value.shape):
-        strides.append(size)
-        size *= max(1, extent)
-    strides.reverse()
-    if value.stride() == tuple(strides):
-        return value
-    return value.as_strided(value.shape, strides)
 
 
 def _neighbors(
@@ -363,7 +301,7 @@ def _check_cells(info: Manifest, cells: torch.Tensor) -> None:
     validate_cells(cells, reciprocal=bool(info.periodic))
     if not info.periodic:
         return
-    from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
+    from deepmd.dpmodel.neighbor.topology.reciprocal import (
         k_grid_bounds_of_cells,
         mesh_dims_of_cells,
     )
@@ -443,7 +381,7 @@ class Evaluator:
         for entry in self._entries.values():
             inputs.update((slot.name, slot.quantity) for slot in entry.neighbor_inputs)
             if entry.layout == "domain":
-                from deepmd.execution.exchange import (
+                from deepmd.execution.exchange.rows import (
                     Partition,
                 )
 
@@ -529,7 +467,7 @@ class Evaluator:
             _check_cells(info, frames.cell)
         scope = nullcontext()
         if partition is not None:
-            from deepmd.execution.programs.domain import (
+            from deepmd.execution.exchange.domain import (
                 transport,
             )
 
@@ -544,7 +482,7 @@ class Evaluator:
             if entry.requires_native:
                 values = run(args, self.outputs)
             else:
-                values = run(*(_program_input(arg) for arg in args))
+                values = run(*(program_input(arg) for arg in args))
         if n == 0 and partition is None:
             values = dict(values)
             for slot in entry.outputs:
@@ -596,7 +534,7 @@ class Evaluator:
             elif "atom" in slot.axes and slot.quantity.row_axis is not None:
                 validity[slot.name] = types[:, :atoms] >= 0
         if partition is not None:
-            from deepmd.execution.exchange import (
+            from deepmd.execution.exchange.rows import (
                 return_outputs,
             )
 

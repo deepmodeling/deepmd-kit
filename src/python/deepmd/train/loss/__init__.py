@@ -1,37 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Bind training objectives to model outputs."""
 
-from collections.abc import (
-    Mapping,
+from importlib import (
+    import_module,
 )
 from typing import (
     Any,
 )
 
-from .base import (
+from deepmd.train.loss.supervision.definition import (
     Loss,
-)
-from .ener import (
-    EnergyLoss,
-)
-from .ener_spin import (
-    EnergySpinLoss,
-)
-from .grid_density import (
-    GridDensityLoss,
-)
-from .population import (
-    PopulationLoss,
-)
-from .property import (
-    PropertyLoss,
-)
-from .tensor import (
-    DOSLoss,
-    TensorLoss,
-)
-from .unimol import (
-    UniMolLoss,
+    build_loss,
 )
 
 __all__ = [
@@ -48,21 +27,21 @@ __all__ = [
 ]
 
 
-def build_loss(loss_params: Mapping[str, Any], model: Any, start_lr: float) -> Loss:
-    """Bind one objective to its output dimensions and reduction convention.
+def __getattr__(name: str) -> Any:
+    if name not in _OBJECTIVES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(_OBJECTIVES[name]), name)
+    globals()[name] = value
+    return value
 
-    Parameters
-    ----------
-    loss_params : Mapping[str, Any]
-        Normalized settings for this task's objective.
-    model
-        Model supplying the physical output names and dimensions.
-    start_lr : float
-        Reference rate for objectives with scheduled weights.
-    """
-    params = dict(loss_params)
-    kind = params.pop("type", "ener")
-    objective = Loss.find_class_by_type(kind)
-    if objective is None:
-        raise ValueError(f"Unsupported loss type: {kind}")
-    return objective.from_config(model, start_lr, **params)
+
+_OBJECTIVES = {
+    "EnergyLoss": "deepmd.train.loss.potential.energy",
+    "EnergySpinLoss": "deepmd.train.loss.potential.spin",
+    "GridDensityLoss": "deepmd.train.loss.properties.grid_density",
+    "PopulationLoss": "deepmd.train.loss.properties.population",
+    "PropertyLoss": "deepmd.train.loss.properties.frame",
+    "DOSLoss": "deepmd.train.loss.properties.tensor",
+    "TensorLoss": "deepmd.train.loss.properties.tensor",
+    "UniMolLoss": "deepmd.train.loss.unimol.pretraining",
+}

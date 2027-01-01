@@ -7,7 +7,7 @@ from collections.abc import (
 
 import numpy as np
 
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     ENERGY,
     FORCE,
     MAGNETIC_FORCE,

@@ -13,7 +13,7 @@ from typing import (
 import array_api_compat
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.array_api import (
+    from deepmd.tensors.array_api import (
         Array,
     )
 

@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import torch
+
+from deepmd.dpmodel.composition.evaluation.model import (
+    model_uses_bounded_neighbors,
+)
+from deepmd.dpmodel.composition.evaluation.selection import (
+    EnergyModel,
+)
+from deepmd.dpmodel.fitting.projection.invariant import (
+    InvarFitting,
+)
+from deepmd.dpmodel.neighbor.local.graph import (
+    NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.selection import (
+    format_nlist,
+    nlist_distinguish_types,
+)
+from deepmd.execution.geometry.batch import (
+    BatchGraph,
+)
+from deepmd.execution.geometry.frames import (
+    GraphInputs,
+    forward_graph,
+)
+from deepmd.execution.runtime import (
+    env,
+)
+from deepmd.execution.runtime.precision import (
+    hvp_scope,
+)
+from deepmd.execution.search.dense import (
+    DefaultNeighborList,
+)
+from tests.cases.data.seed import (
+    GLOBAL_SEED,
+)
+
+
+def _energy_model(
+    descriptor: torch.nn.Module,
+    type_map: list[str],
+    model_pairs: list[list[int]],
+) -> EnergyModel:
+    fitting = InvarFitting(
+        "energy",
+        len(type_map),
+        descriptor.get_dim_out(),
+        1,
+        neuron=[8, 8],
+        mixed_types=descriptor.mixed_types(),
+        precision=descriptor.precision,
+        seed=GLOBAL_SEED,
+    )
+    model = EnergyModel(
+        descriptor, fitting, type_map=type_map, pair_exclude_types=model_pairs
+    ).to(env.DEVICE)
+    model.atomic_model.out_bias.fill_(0.25)
+    assert model_uses_bounded_neighbors(model)
+    return model
+
+
+def _slot_inputs(
+    model: EnergyModel,
+    positions: torch.Tensor,
+    types: torch.Tensor,
+    cell: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build explicit periodic images and apply the mixed cap before species quotas."""
+    image, species, neighbors, mapping = DefaultNeighborList().build(
+        positions,
+        types,
+        cell,
+        model.get_rcut(),
+        model.get_sel(),
+        pair_excl=model.atomic_model.pair_excl,
+    )
+    image = image.reshape(len(types), -1, 3)
+    neighbors = format_nlist(
+        image,
+        neighbors,
+        sum(model.get_sel()),
+        model.get_rcut(),
+        extra_nlist_sort=model.need_sorted_nlist_for_lower(),
+    )
+    if not model.mixed_types():
+        neighbors = nlist_distinguish_types(neighbors, species, model.get_sel())
+    return image, species.clip(min=0), neighbors, mapping
+
+
+def _slot_prediction(
+    model: EnergyModel,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]]:
+    """Differentiate the descriptor and fitting on explicit image slots."""
+    image, species, neighbors, owners = _slot_inputs(model, coord, atype, box)
+    nf, nloc = atype.shape
+    points = image.reshape(-1, 3)
+    delta = torch.zeros_like(points, requires_grad=True)
+    # Differentiate the stored spline independently of native interpolation.
+    with hvp_scope("exact"):
+        invariant, rotation, *_ = model.get_descriptor()(
+            (points + delta).reshape_as(image),
+            species,
+            neighbors,
+            owners,
+            charge_spin=charge_spin,
+        )
+    types = species[:, :nloc]
+    values = model.get_fitting_net()(invariant, types, gr=rotation)
+    energy = values["energy"] + model.atomic_model.get_out_bias()[0, types]
+    atomic = energy * (atype[..., None] >= 0)
+    centers = image[:, :nloc].reshape(-1, 3)
+    owners = owners + torch.arange(nf, device=owners.device)[:, None] * nloc
+    prediction = _image_derivatives(
+        atomic.reshape(-1, 1),
+        centers,
+        points,
+        delta,
+        owners.flatten(),
+        atype.shape,
+    )
+    return prediction, (invariant, rotation)
+
+
+def _image_derivatives(
+    atomic: torch.Tensor,
+    centers: torch.Tensor,
+    points: torch.Tensor,
+    delta: torch.Tensor,
+    owners: torch.Tensor,
+    shape: torch.Size,
+) -> dict[str, torch.Tensor]:
+    """Fold image forces and site-centered virials onto the physical atoms."""
+    count = len(atomic)
+    force = -torch.autograd.grad(atomic.sum(), delta, create_graph=True)[0]
+
+    # For image j, sum -dE_i/dx_j (x_j - x_i)^T over energy centers i.
+    # The centers are fixed under image displacements, but both terms
+    # retain the dependence of each image force on the model parameters.
+    moment = (atomic * centers).sum(dim=0)
+    correction = torch.stack(
+        [torch.autograd.grad(x, delta, create_graph=True)[0] for x in moment],
+        dim=-1,
+    )
+    virial = force[:, :, None] * points[:, None, :] + correction
+
+    def fold(values: torch.Tensor) -> torch.Tensor:
+        result = torch.zeros_like(values[:count]).index_add(0, owners, values)
+        return result.reshape(*shape, -1)
+
+    atom_virial = fold(virial)
+    atomic = atomic.reshape(*shape, 1)
+    return {
+        "atom_energy": atomic,
+        "energy": atomic.sum(dim=1),
+        "force": fold(force),
+        "atom_virial": atom_virial,
+        "virial": atom_virial.sum(dim=1),
+    }
+
+
+def _prediction_with_features(
+    model: EnergyModel,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+    *,
+    prepared_batch: BatchGraph | None = None,
+) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]]:
+    """Read the physical descriptor rows and rotations passed to the fitting."""
+    physical = atype.flatten() >= 0
+    features = []
+
+    def capture(
+        module: torch.nn.Module,
+        args: tuple[torch.Tensor, ...],
+        kwargs: dict[str, torch.Tensor | None],
+    ) -> None:
+        rotation = kwargs["gr"]
+        if rotation is not None:
+            rotation = rotation.flatten(0, 1)[physical]
+        features.append((args[0].flatten(0, 1)[physical], rotation))
+
+    with model.get_fitting_net().register_forward_pre_hook(capture, with_kwargs=True):
+        prediction = forward_graph(
+            model,
+            coord,
+            atype,
+            box=box,
+            charge_spin=charge_spin,
+            do_atomic_virial=True,
+            prepared_batch=prepared_batch,
+        )
+    (rows,) = features
+    return prediction, rows
+
+
+def _assert_bounded_physics(
+    model: EnergyModel,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+    *,
+    prepared_batch: BatchGraph | None = None,
+) -> dict[str, torch.Tensor]:
+    """Compare graph features and image derivatives with explicit neighbor slots."""
+    assert model_uses_bounded_neighbors(model)
+    tol = {"rtol": 1e-12, "atol": 1e-12}
+    expected, expected_features = _slot_prediction(
+        model, coord, atype, box, charge_spin
+    )
+    prediction, features = _prediction_with_features(
+        model, coord, atype, box, charge_spin, prepared_batch=prepared_batch
+    )
+    for actual, values in zip(features, expected_features, strict=True):
+        if values is None:
+            assert actual is None
+            continue
+        torch.testing.assert_close(actual, values[atype >= 0], **tol)
+    torch.testing.assert_close(prediction["mask"], (atype >= 0).to(prediction["mask"]))
+    for key, target in expected.items():
+        torch.testing.assert_close(prediction[key], target, **tol)
+    _assert_parameter_gradients(model, prediction, expected)
+    return prediction
+
+
+def _weighted_virial(atom_virial: torch.Tensor) -> torch.Tensor:
+    """Weight sites differently so redistribution within a frame cannot cancel."""
+    weights = torch.arange(
+        1, atom_virial.shape[1] + 1, dtype=atom_virial.dtype, device=atom_virial.device
+    )[:, None]
+    return (atom_virial * weights).mean()
+
+
+def _assert_parameter_gradients(
+    model: EnergyModel,
+    prediction: dict[str, torch.Tensor],
+    reference: dict[str, torch.Tensor],
+) -> None:
+    """Check parameter gradients of forces and site virials."""
+    tol = {"rtol": 1e-12, "atol": 1e-12}
+    parameters = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def gradients(
+        output: dict[str, torch.Tensor],
+    ) -> dict[str, tuple[torch.Tensor | None, ...]]:
+        return {
+            "force": torch.autograd.grad(
+                output["force"].square().mean(),
+                parameters,
+                allow_unused=True,
+                retain_graph=True,
+            ),
+            "atom_virial": torch.autograd.grad(
+                _weighted_virial(output["atom_virial"]), parameters, allow_unused=True
+            ),
+        }
+
+    expected = gradients(reference)
+    for field, grads in expected.items():
+        assert any(g is not None and g.any() for g in grads), field
+    torch.testing.assert_close(gradients(prediction), expected, **tol)
+
+
+def _assert_compressed_physics(
+    model: EnergyModel, coord: torch.Tensor, atype: torch.Tensor
+) -> None:
+    """Verify spline derivatives and sensitivity to each stored interpolation table."""
+    tol = {"rtol": 1e-12, "atol": 1e-12}
+    descriptor = model.get_descriptor()
+    assert descriptor.compress
+    prediction = _assert_bounded_physics(model, coord, atype)
+    tables = [t for t in getattr(descriptor, "compress_data", ()) if t.numel()]
+    if getattr(descriptor, "type_embd_data", None) is not None:
+        tables.append(descriptor.type_embd_data)
+    assert tables
+    for table in tables:
+        saved = table.clone()
+        try:
+            table.add_(0.25)
+            changed = forward_graph(model, coord, atype, do_atomic_virial=True)
+            reference, _ = _slot_prediction(model, coord, atype)
+            for key, value in reference.items():
+                torch.testing.assert_close(changed[key], value, **tol)
+            assert not torch.allclose(changed["energy"], prediction["energy"], **tol)
+        finally:
+            table.copy_(saved)
+
+
+def _set_slot_statistics(descriptor: torch.nn.Module) -> None:
+    """Assign distinct means and scales to each slot of a multi-stage descriptor."""
+    means, scales = descriptor.get_stat_mean_and_stddev()
+    for mean, scale in zip(means, scales, strict=True):
+        values = torch.linspace(
+            0.05, 0.2, mean.numel(), dtype=mean.dtype, device=mean.device
+        )
+        mean.copy_(values.reshape_as(mean))
+        scale.add_(mean)
+
+
+def _assert_full_neighbors(
+    model: EnergyModel,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor,
+    prediction: dict[str, torch.Tensor],
+) -> NeighborGraph:
+    """Enumerate periodic images independently and differentiate their energy."""
+    assert coord.shape[0] == 1
+    cell = box.reshape(3, 3)
+    # The reciprocal basis bounds the lattice shifts for wrapped positions.
+    extent = torch.ceil(model.get_rcut() * torch.linalg.norm(cell.inverse(), dim=0))
+    shifts = (
+        torch.cartesian_prod(
+            *(torch.arange(-n, n + 1, device=coord.device) for n in extent.tolist())
+        ).to(coord)
+        @ cell
+    )
+    positions = coord[0].detach().requires_grad_()
+    images = positions[None] + shifts[:, None]
+    vectors = images[None] - positions[:, None, None]
+    distance = vectors.norm(dim=-1)
+    within = distance <= model.get_rcut()
+    # The central lattice shift is the middle of the symmetric product.
+    within[:, len(shifts) // 2, :].fill_diagonal_(False)
+    dst, shift, src = torch.where(within)
+    graph = NeighborGraph(
+        n_node=atype.new_tensor([len(positions)]),
+        edge_index=torch.stack((src, dst)),
+        edge_vec=vectors[dst, shift, src],
+        edge_mask=torch.ones_like(dst, dtype=torch.bool),
+    )
+    inputs = GraphInputs(graph, atype.flatten())
+    atomic = inputs.evaluate(model, {}, request=frozenset({"atom_energy"}))[
+        "atom_energy"
+    ]
+    energy = atomic.sum()
+    force = -torch.autograd.grad(energy, positions)[0]
+    torch.testing.assert_close(
+        prediction["energy"].squeeze(), energy, rtol=1e-10, atol=1e-10
+    )
+    torch.testing.assert_close(prediction["force"][0], force, rtol=1e-10, atol=1e-10)
+    return graph

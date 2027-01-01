@@ -18,22 +18,21 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from deepmd.data.progress import (
+from deepmd.train.progress.sampling import (
     DATA_PROGRESS_CHECKPOINT_KEY,
-)
-from deepmd.train.loop import (
-    Trainer,
 )
 from deepmd.train.reporting.selection import (
     TOPK_RECORDS_INFO_KEY,
 )
-
-from ...cases.training.checkpoint_guard import (
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from tests.integration.distributed.two_ranks import (
+    spawn_two_ranks,
+)
+from tests.support.training.publication import (
     checkpoint_trainer,
     validate_candidate,
-)
-from .ddp_launcher import (
-    spawn_two_ranks,
 )
 
 

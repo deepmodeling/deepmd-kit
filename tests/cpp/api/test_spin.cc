@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <array>
 #include <numeric>
 #include <string>
 
@@ -75,6 +76,58 @@ void check_prediction(const deepmd::Result& result,
   verify("atom_virial", "expected_atom_v");
 }
 
+// Insert a vacant slot before the second magnetic site. Its moment must
+// neither contribute to the energy nor shift the magnetic response.
+void vacant_spin(deepmd::Session& session,
+                 DP_Call call,
+                 WaterNeighbors list,
+                 const deepmd::Result& compact) {
+  const auto* positions =
+      static_cast<const double*>(call.frames.positions->data);
+  const auto* moments =
+      static_cast<const double*>(call.frames.inputs[0].values.data);
+  double xyz[21]{}, spin[21]{};
+  std::copy_n(positions, 9, xyz);
+  std::copy_n(positions + 9, 9, xyz + 12);
+  std::copy_n(moments, 9, spin);
+  spin[9] = 0.75;
+  std::copy_n(moments + 9, 9, spin + 12);
+  const int64_t types[] = {0, 1, 1, -1, 0, 1, 1};
+  const int64_t shape[] = {1, 7, 3}, rows = 8;
+  const int64_t offsets[] = {0, 5, 10, 15, 15, 20, 25, 30};
+  for (auto& source : list.source) {
+    if (source >= 3) {
+      ++source;
+    }
+  }
+  auto candidates = list.view();
+  candidates.offsets = {offsets,
+                        {cpu, DP_INT64, 1, &rows, nullptr, sizeof offsets}};
+  const DP_View padded{xyz, {cpu, DP_FLOAT64, 3, shape, nullptr, sizeof xyz}};
+  const DP_Input input{
+      "spin",
+      {spin, {cpu, DP_FLOAT64, 3, shape, nullptr, sizeof spin}},
+      nullptr,
+      nullptr};
+  call.frames.positions = &padded;
+  call.frames.atom_types = {
+      types, {cpu, DP_INT64, 1, shape + 1, nullptr, sizeof types}};
+  call.frames.inputs = &input;
+  call.neighbors = &candidates;
+  const auto verify = [&] {
+    const auto result = session.evaluate(call);
+    check_water_rows(result, compact, types, 0, 7, 7, true);
+    compare("energy", values(result, "energy", 1), values(compact, "energy", 1),
+            1);
+    compare("virial", values(result, "virial", 9), values(compact, "virial", 9),
+            9);
+  };
+  verify();
+  std::reverse(list.source, list.source + 5);
+  std::reverse(list.images, list.images + 5);
+  verify();
+}
+
 void spin(const deepmd::Program& program,
           const deepmd::Program& other,
           const ExpectedRef& reference,
@@ -105,6 +158,7 @@ void spin(const deepmd::Program& program,
   compare_members(result, second.evaluate(call));
   const auto section = boundary == DP_PERIODIC ? "pbc" : "nopbc";
   check_prediction(result, reference, section, true);
+  vacant_spin(session, call, list, result);
   if (boundary == DP_PERIODIC) {
     // Move one magnetic site by two lattice periods and exchange the first
     // two cell vectors. The physical moment stays in Cartesian coordinates.
@@ -170,9 +224,15 @@ void filtered_spin(const std::string& path) {
   }
 }
 
-void nickel_oxide(const std::string& stem,
-                  bool magnetic,
-                  bool conditioned = false) {
+struct PeriodicResponse {
+  double energy;
+  std::array<double, 18> force;
+};
+
+PeriodicResponse nickel_oxide(const std::string& stem,
+                              bool magnetic,
+                              bool conditioned = false) {
+  PeriodicResponse periodic{};
   ExpectedRef reference;
   reference.load(stem + ".expected");
   deepmd::Program program(stem + ".pt2");
@@ -227,10 +287,18 @@ void nickel_oxide(const std::string& stem,
       call.frames.input_count = 2;
       check_prediction(session.evaluate(call), reference, section + "_explicit",
                        true);
+      call.frames.input_count = 1;
+      check_prediction(session.evaluate(call), reference, section + "_default",
+                       true);
+    }
+    if (boundary == DP_PERIODIC) {
+      periodic.energy = *values(result, "energy", 1);
+      std::copy_n(values(result, "force", 18), 18, periodic.force.begin());
     }
     check_prediction(result, reference,
                      conditioned ? section + "_default" : section, magnetic);
   }
+  return periodic;
 }
 
 }  // namespace
@@ -239,8 +307,14 @@ int main(int, char** argv) {
   const auto prefix = std::string(argv[1]) + "/deeppot_dpa4_";
   filtered_spin(prefix + "spin_graph.pt2");
   nickel_oxide(prefix + "zbl_graph", false);
-  nickel_oxide(prefix + "spin_graph", true);
-  nickel_oxide(prefix + "spin_pairexcl", true);
+  const auto base = nickel_oxide(prefix + "spin_graph", true);
+  const auto excluded = nickel_oxide(prefix + "spin_pairexcl", true);
+  deepmd_test::check(std::abs(base.energy - excluded.energy) > 1e-6,
+                     "Excluding Ni-O pairs did not change the energy");
+  deepmd_test::check(
+      !std::equal(base.force.begin(), base.force.end(), excluded.force.begin(),
+                  [](double a, double b) { return std::abs(a - b) <= 1e-6; }),
+      "Excluding Ni-O pairs did not change the force");
   nickel_oxide(prefix + "spin_zbl_graph", true);
   nickel_oxide(prefix + "spin_chgspin", true, true);
   const auto stem = std::string(argv[1]) + "/deeppot_dpa_spin";

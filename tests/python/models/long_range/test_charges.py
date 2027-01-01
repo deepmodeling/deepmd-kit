@@ -11,40 +11,39 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.long_range import (
-    COULOMB_CONSTANT,
-)
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
+)
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
     PME_MESH,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
 )
-
-from ....cases.models.long_range import (
+from tests.cases.compositions.long_range import (
     KERNELS,
-    _config,
-)
-from ...support.energy import (
-    OUTPUT_NAMES,
-)
-from ...support.long_range import (
     _batch,
+    _config,
     _model,
     _periodic_model,
     _set_constant_charges,
     _tensor,
     _vacuum_model,
 )
-from .reference import (
+from tests.python.models.long_range.reference import (
+    COULOMB_CONSTANT,
+)
+from tests.python.models.long_range.systems import (
     CHARGES,
+)
+from tests.support.deployment.artifacts.responses import (
+    ENERGY_OUTPUTS,
 )
 
 
@@ -160,7 +159,7 @@ def test_atomic_reductions_and_padding() -> None:
             atype[frame : frame + 1, :nloc],
             do_atomic_virial=True,
         )
-        for key in OUTPUT_NAMES:
+        for key in ENERGY_OUTPUTS:
             expected = out[key][frame]
             if key in atomic:
                 expected = expected[:nloc]
@@ -173,7 +172,7 @@ def test_atomic_reductions_and_padding() -> None:
         n_node=torch.tensor(counts, device=env.DEVICE),
         do_atomic_virial=True,
     )
-    for key in OUTPUT_NAMES:
+    for key in ENERGY_OUTPUTS:
         expected = out[key][keep] if key in atomic else out[key]
         torch.testing.assert_close(ragged[key], expected)
 
@@ -419,7 +418,7 @@ def test_linear_composition_combines_complete_energies() -> None:
             forward_graph(model, coord, atype, box=box, do_atomic_virial=True)
             for model in standalone
         ]
-        for name in OUTPUT_NAMES:
+        for name in ENERGY_OUTPUTS:
             expected = sum(
                 weight * child[name]
                 for weight, child in zip(weights, children, strict=True)

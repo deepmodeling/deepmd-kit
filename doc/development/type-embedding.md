@@ -25,12 +25,12 @@ projection of the fixed input features. For each table, inspect
 ## Trace the DPA-1 table
 
 [DPA-1](../model/representations/dpa1.md) constructs `TypeEmbedNet` in
-`src/python/deepmd/dpmodel/descriptor/dpa1.py`. The input to the network is
+`src/python/deepmd/dpmodel/descriptor/dpa1/descriptor.py`. The input to the network is
 a one-hot vector per species or, with `use_econf_tebd`, its electronic
 configuration. Each output vector has length `tebd_dim`.
 
 DPA-1 enables padding. For $n$ species the first $n$ rows follow
-`type_map` and row $n$ is zero. In `src/python/deepmd/dpmodel/nn/type_embed.py`,
+`type_map` and row $n$ is zero. In `src/python/deepmd/dpmodel/nn/layers/type_embed.py`,
 `take_type_embedding` maps negative types to this final row before
 gathering. With `type_map` equal to `["O", "H"]`, indices `[1, -1, 0]`
 therefore select hydrogen, padding and oxygen, in that order. A zero type
@@ -45,7 +45,7 @@ before tracing the type lookup.
 ## Trace one pair
 
 Trace the [DPA-1 pair input](../model/representations/dpa1.md#type-embedding)
-in `src/python/deepmd/dpmodel/descriptor/attention.py`. In `concat` mode,
+in `src/python/deepmd/dpmodel/descriptor/dpa1/embedding.py`. In `concat` mode,
 the neighbor vector precedes the center vector. Enabling `type_one_side`
 omits the center vector. In `strip` mode, follow the gate lookup in
 `_strip_embedding`. With `smooth_type_embedding` enabled, the cutoff

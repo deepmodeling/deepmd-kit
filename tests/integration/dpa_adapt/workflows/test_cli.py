@@ -16,9 +16,8 @@ from dpa_adapt.cli.arguments import (
 from dpa_adapt.cli.main import (
     main,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 
 @pytest.mark.cpu_ci
@@ -196,7 +195,7 @@ def test_cli_properties(
 
 @pytest.mark.cpu_ci
 def test_nested_training_input_is_protected(tmp_path: Path) -> None:
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
     )
 
@@ -237,8 +236,7 @@ def test_nested_source_order(
     from dpa_adapt import (
         extract_descriptors,
     )
-
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
     )
 

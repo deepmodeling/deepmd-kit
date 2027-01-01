@@ -7,9 +7,10 @@ the topologies it declares, and contributes an energy per atom. Every consumer
 of the atomic model therefore evaluates the complete potential.
 """
 
-from .base_long_range import (
+from deepmd.dpmodel.long_range.interaction import (
     BaseLongRange,
 )
+
 from .kernel import (
     COULOMB_CONSTANT,
     BaseInteractionKernel,

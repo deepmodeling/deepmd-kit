@@ -23,15 +23,17 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.npy import (
+from deepmd.data.npy.source import (
     NpySource,
 )
-from deepmd.data.paths import (
+from deepmd.data.reading.paths import (
     system_files,
 )
-from deepmd.files import (
+from deepmd.files.identity import (
     check_directory_inputs,
     check_output_paths,
+)
+from deepmd.files.publication import (
     publish_dataset,
 )
 from dpa_adapt.data.errors import (

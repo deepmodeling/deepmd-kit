@@ -5,29 +5,29 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.env_mat import (
+from deepmd.dpmodel.neighbor.environment.matrix import (
     EnvMat,
-)
-from deepmd.dpmodel.neighbor.graph import (
     edge_env_mat,
-    edge_force_virial,
-    from_dense_quartet,
-)
-from deepmd.dpmodel.neighbor.graph.env import (
     slot_env_mat,
 )
-from deepmd.dpmodel.neighbor.graph.selection import (
+from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,
     vacant_rows,
 )
-from deepmd.execution.kernels.graph.edge_force_virial import (
+from deepmd.execution.kernels.graph.force_virial import (
     edge_force_virial as native_response,
 )
-from deepmd.execution.runtime.cxx_op import (
+from deepmd.execution.kernels.matching.registration import (
     has_op,
+)
+from deepmd.execution.response.edges import (
+    edge_force_virial,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.execution.search.dense import (
+    from_dense_quartet,
 )
 
 

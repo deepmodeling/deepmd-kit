@@ -38,7 +38,7 @@ if TYPE_CHECKING:
         DomainCheck,
         StagedArtifact,
     )
-    from deepmd.deploy.package import (
+    from deepmd.deploy.manifest import (
         Entry,
         Manifest,
     )
@@ -69,11 +69,11 @@ class _TrialPartition(RemoteSources):
 
 def _verify_domain(model: DeePMDModelWrapper, entry: Entry, trial: DomainCheck) -> None:
     """Check a real inter-domain read and its transpose against the original rows."""
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
     from deepmd.execution.geometry.candidates import (
         build_candidates,
-    )
-    from deepmd.structures import (
-        AtomicFrames,
     )
 
     group = model.domain.mesh.get_group()
@@ -205,11 +205,11 @@ def freeze_domain(
     from deepmd.deploy.freezer import (
         Artifact,
     )
-    from deepmd.device import (
-        resolve_device,
-    )
-    from deepmd.integrations.freeze import (
+    from deepmd.integrations.potential.freeze import (
         select_potential,
+    )
+    from deepmd.tensors.device import (
+        resolve_device,
     )
 
     config = model.domain

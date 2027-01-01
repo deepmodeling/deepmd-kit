@@ -8,7 +8,7 @@ from copy import (
 import numpy as np
 import pytest
 
-from .integer_oracle import (
+from tests.python.geometry.selection.integer_oracle import (
     NTYPES,
     SCALE,
     as_data,
@@ -19,11 +19,9 @@ from .integer_oracle import (
 @pytest.fixture(params=["numpy", "torch"])
 def stat_type(request: pytest.FixtureRequest) -> type:
     if request.param == "numpy":
-        from deepmd.dpmodel.neighbor.neighbor_stat import (
-            NeighborStat,
-        )
+        from deepmd.execution.geometry.statistics import NeighborStatDP as NeighborStat
     else:
-        from deepmd.execution.neighbor.statistics import (
+        from deepmd.execution.geometry.statistics import (
             NeighborStat,
         )
 

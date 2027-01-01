@@ -6,7 +6,7 @@ import torch
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train.loss import (
+from deepmd.train.loss.properties.tensor import (
     DOSLoss,
 )
 

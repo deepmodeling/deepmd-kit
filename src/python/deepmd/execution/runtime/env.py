@@ -3,10 +3,7 @@
 
 import torch
 
-from deepmd.device import (
-    default_device,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     DEFAULT_PRECISION,
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
@@ -14,6 +11,9 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.execution.runtime.threads import (
     configure_threads,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 configure_threads()

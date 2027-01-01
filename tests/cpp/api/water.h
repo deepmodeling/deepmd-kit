@@ -1,62 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <algorithm>
-#include <cmath>
-#include <deepmd/deepmd.hpp>
-#include <functional>
-#include <iostream>
-#include <numeric>
-#include <stdexcept>
-#include <string>
-
-#include "../support/expected_ref.h"
+#include "expected_ref.h"
+#include "results.h"
 
 namespace deepmd_test {
-
-inline constexpr DP_Device cpu{DP_CPU, 0};
-
-inline void check(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename Operation>
-void reject(DP_Status expected, Operation operation) {
-  try {
-    operation();
-  } catch (const deepmd::Error& error) {
-    if (error.status != expected) {
-      throw;
-    }
-    return;
-  }
-  throw std::runtime_error("Unexpected success");
-}
-
-inline const DP_EntryInfo& entry(const deepmd::Program& program,
-                                 int boundary,
-                                 int layout = DP_PADDED) {
-  const auto& info = program.describe();
-  for (uint64_t i = 0; i < info.entry_count; ++i) {
-    const auto& item = info.entries[i];
-    if (item.device_kind == DP_CPU && item.boundary == boundary &&
-        item.layout == layout) {
-      return item;
-    }
-  }
-  throw std::runtime_error("Missing CPU deployment entry");
-}
-
-inline void request_energy(DP_Call& call, bool magnetic = false) {
-  static constexpr DP_OutputRequest outputs[] = {
-      {"atom_energy", nullptr, nullptr}, {"force", nullptr, nullptr},
-      {"energy", nullptr, nullptr},      {"virial", nullptr, nullptr},
-      {"atom_virial", nullptr, nullptr}, {"force_mag", nullptr, nullptr}};
-  call.outputs = outputs;
-  call.output_count = magnetic ? std::size(outputs) : std::size(outputs) - 1;
-}
 
 // The coordinates and type indices match the six-atom water references.
 // Broadcast the same geometry to isolate changes of frame conditions.
@@ -121,38 +69,42 @@ struct WaterNeighbors {
   }
 };
 
-inline const double* values(const deepmd::Result& result,
-                            const char* name,
-                            size_t count) {
-  const auto view = result.get_output(name).values;
-  const auto& layout = view.layout;
-  check(layout.dtype == DP_FLOAT64 && !layout.strides &&
-            layout.accessible_bytes >= count * sizeof(double) &&
-            std::accumulate(layout.shape, layout.shape + layout.rank, size_t{1},
-                            std::multiplies<>()) == count,
-        std::string("Unexpected layout for ") + name);
-  return static_cast<const double*>(view.data);
-}
-
-inline void check_shape(const DP_View& view,
-                        std::initializer_list<int64_t> shape) {
-  check(view.layout.rank == shape.size() &&
-            std::equal(shape.begin(), shape.end(), view.layout.shape),
-        "Unexpected tensor shape");
-}
-
-inline void compare(const char* name,
-                    const double* actual,
-                    const double* expected,
-                    size_t count,
-                    double tolerance = 1e-10) {
-  for (size_t i = 0; i < count; ++i) {
-    if (!(std::abs(actual[i] - expected[i]) <= tolerance)) {
-      std::cerr.precision(17);
-      std::cerr << name << '[' << i << "] expected " << expected[i] << ", got "
-                << actual[i] << '\n';
-      throw std::runtime_error("Inconsistent prediction");
+// Match one frame in the caller's slot order to a compact six-site result.
+inline void check_water_rows(const deepmd::Result& result,
+                             const deepmd::Result& compact,
+                             const int64_t* types,
+                             int start,
+                             int slots,
+                             int count,
+                             bool magnetic = false) {
+  const auto verify = [&](const char* name, int width) {
+    const auto* actual = values(result, name, count * width);
+    const auto* expected = values(compact, name, 6 * width);
+    const auto* mask = result.get_output(name).valid;
+    const auto* reference = compact.get_output(name).valid;
+    check(mask && reference && mask->layout.accessible_bytes >= size_t(count) &&
+              reference->layout.accessible_bytes >= 6,
+          "Missing site validity");
+    int atom = 0;
+    for (int i = start; i < start + slots; ++i) {
+      const bool occupied = types[i] >= 0;
+      check(!occupied || atom < 6, "Too many water sites");
+      const bool valid =
+          occupied && static_cast<const uint8_t*>(reference->data)[atom];
+      check(static_cast<const uint8_t*>(mask->data)[i] == valid,
+            std::string("Misplaced validity for ") + name);
+      if (occupied) {
+        compare(name, actual + i * width, expected + atom * width, width);
+        ++atom;
+      }
     }
+    check(atom == 6, "Missing water sites");
+  };
+  verify("force", 3);
+  verify("atom_energy", 1);
+  verify("atom_virial", 9);
+  if (magnetic) {
+    verify("force_mag", 3);
   }
 }
 

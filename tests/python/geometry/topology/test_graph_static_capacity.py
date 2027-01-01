@@ -5,16 +5,16 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.default import (
-    DefaultNeighborList,
-)
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.local.graph import (
     GraphLayout,
-    build_bounded_graph,
-    build_neighbor_graph,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.execution.search.dense import (
+    DefaultNeighborList,
+    build_bounded_graph,
+    build_neighbor_graph,
 )
 
 

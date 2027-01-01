@@ -1,0 +1,988 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# ruff: noqa: ANN001, ANN202
+"""Bindings and model entry for the fused SO(2) value path, training form.
+
+The CUDA operator ``deepmd::sezm_so2_value_fwd`` gathers node features,
+rotates them into the edge frame, mixes radial degrees, computes the
+cross-focus competition weight from the ``l = 0`` scalars and evaluates the
+gated stack with its final residual linear layer. The descriptor selects
+attention aggregation separately. Narrow layouts retain activations in a
+resident tile. Wide layouts use rotation kernels and strided cuBLASLt
+contractions. Both paths retain the inputs to the mixing projections and
+the final value before competition scaling for the corresponding derivatives.
+
+The first backward (``deepmd::sezm_so2_value_bwd``) differentiates the
+stack and competition head and reduces node gradients over the endpoint
+CSR views. It recomputes the rotated input for RMS normalization or weight
+contractions. The active autograd task determines which parameters need
+gradients. The second backward
+(``deepmd::sezm_so2_value_bwd2``) differentiates source and destination
+feature gradients, packed Wigner gradients and radial kernel gradients
+for force losses. The force loss may depend on these input gradients
+only. Gradients of the saved pre-activations, unscaled rows and competition
+weights then re-enter the first backward.
+
+A two-source block gathers ``x[src] + x_dst[dst]`` as the message of every
+edge, with ``x_dst`` the destination feature buffer of the edge cache. The
+operator takes ``x_dst`` and ``dst`` as optional inputs, adds the destination
+row in the gather of every edge, reduces the destination gradient over the
+destination CSR view (the trailing ``grad_x_dst`` output of the backward), and
+carries the destination cotangent of the force loss through the second order.
+
+Supported configuration
+-----------------------
+The fused local value path requires ``mmax == 1``, degree 1 to 6, a gated
+stack with an identity final layer, supported focus widths,
+and a radial mixer that is absent or ``degree_channel`` with rank at most 4.
+Its additional bounds are at most 256 wide channels for degrees 1--5, or 384
+wide channels at degree 6, and at most 4 focus streams. The competition head
+is evaluated entirely inside the operator, with an identity competition norm
+or the per-focus RMS norm (``focus_norm=True``), whose learnable scales enter
+as the ``norm_scale`` input and receive closed-form gradients to both orders.
+Unsupported blocks keep the narrower fused paths.
+
+The kernels compute in float32 or bfloat16, the latter under automatic mixed
+precision. Their float64 instantiations serve only the numerical validation of
+the operator and exist in a build with ``DEEPMD_ENABLE_DPA4_FP64=ON``; see
+:func:`float64_available`.
+"""
+
+from __future__ import (
+    annotations,
+)
+
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+)
+
+import torch
+from torch import (
+    Tensor,
+)
+
+from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+    destination_operand,
+)
+from deepmd.dpmodel.descriptor.dpa4.equivariant.norm import (
+    ScalarRMSNorm,
+)
+from deepmd.execution.kernels.dpa4.so2 import (
+    mixing_weights,
+    value_path_supported,
+    value_radial_inputs,
+)
+from deepmd.execution.kernels.dpa4.topology import (
+    cached_edge_csr,
+)
+from deepmd.execution.kernels.dpa4.wigner_tables import (
+    cached_wigner_runs,
+    wigner_run_tables,
+)
+from deepmd.execution.kernels.matching.registration import (
+    bind_operator,
+    operator_available,
+)
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
+        EdgeCache,
+    )
+    from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+        SO2Convolution,
+    )
+
+__all__ = [
+    "SO2ValueTrainCuda",
+    "float64_available",
+    "make_cuda_so2_value",
+    "op_available",
+]
+
+
+def op_available() -> bool:
+    """The training layer must support the full force-loss traversal."""
+    return all(
+        operator_available(name, device="cuda")
+        for name in (
+            "sezm_so2_value_fwd",
+            "sezm_so2_value_bwd",
+            "sezm_so2_value_bwd2",
+        )
+    )
+
+
+def float64_available() -> bool:
+    """Return whether the loaded operator carries its float64 kernels.
+
+    Training never reaches them: the model binds the operator for float32
+    parameters only, and automatic mixed precision runs in bfloat16. The
+    float64 instantiations serve the numerical validation of the operator and
+    are compiled by a build with ``DEEPMD_ENABLE_DPA4_FP64=ON``.
+    """
+    return op_available() and bool(torch.ops.deepmd.sezm_so2_value_supports_float64())
+
+
+def _alpha_dtype(working: torch.dtype) -> torch.dtype:
+    """Accumulator precision of the competition head and its unscaled input."""
+    return torch.float64 if working is torch.float64 else torch.float32
+
+
+def _fwd_fake(
+    x,
+    src,
+    src_order,
+    src_rowptr,
+    runs,
+    kc,
+    cb,
+    w_fc,
+    fc_bias,
+    norm_scale,
+    w0_all,
+    w1_all,
+    gw_all,
+    lmax,
+    n_focus,
+    rank,
+    apply_alpha,
+    softmax_tau,
+    label_smoothing,
+    norm_eps,
+    x_dst=None,
+    dst=None,
+    dst_order=None,
+    dst_rowptr=None,
+):
+    n_edge = src.shape[0]
+    cf = x.shape[2] // n_focus
+    row = (3 * lmax + 1) * cf
+    return (
+        x.new_empty((n_edge, n_focus, row)),
+        x.new_empty((gw_all.shape[0], n_focus, n_edge, row)),
+        x.new_empty((gw_all.shape[0], n_focus, n_edge, row)),
+        x.new_empty((n_edge, n_focus), dtype=_alpha_dtype(x.dtype)),
+        x.new_empty(
+            (n_edge if apply_alpha else 0, n_focus, row), dtype=_alpha_dtype(x.dtype)
+        ),
+    )
+
+
+def _bwd_fake(
+    grad_x_local,
+    x,
+    src,
+    src_order,
+    src_rowptr,
+    runs,
+    kc,
+    cb,
+    w_fc,
+    fc_bias,
+    norm_scale,
+    w0_all,
+    w1_all,
+    gw_all,
+    unscaled,
+    z_all,
+    u_all,
+    probability,
+    h_z,
+    h_unscaled,
+    h_probability,
+    lmax,
+    n_focus,
+    rank,
+    apply_alpha,
+    softmax_tau,
+    label_smoothing,
+    norm_eps,
+    keep_state,
+    with_weights,
+    x_dst=None,
+    dst=None,
+    dst_order=None,
+    dst_rowptr=None,
+    with_basis=True,
+):
+    # Every output of the operator is a fresh contiguous allocation;
+    # ``new_empty`` (never ``empty_like``) keeps the fake from inheriting
+    # the strides of a non-contiguous graph input.
+    n_gated, n_focus_z, n_edge, row = z_all.shape
+    lg = lmax * (row // (3 * lmax + 1))
+    if keep_state:
+        kept = (
+            u_all.new_empty((n_focus_z, n_edge, row)),
+            z_all.new_empty((n_gated, n_focus_z, n_edge, row)),
+            z_all.new_empty((n_gated, n_focus_z, n_edge, row)),
+            z_all.new_empty((n_gated, n_focus_z, n_edge, lg)),
+            (
+                probability.new_empty((n_edge, n_focus_z))
+                if apply_alpha
+                else probability.new_empty((0, n_focus_z))
+            ),
+        )
+    else:
+        kept = (
+            x.new_empty(0),
+            x.new_empty(0),
+            x.new_empty(0),
+            x.new_empty(0),
+            probability.new_empty((0, n_focus_z)),
+        )
+    return (
+        x.new_empty(x.shape),
+        runs.new_empty(runs.shape),
+        kc.new_empty(kc.shape),
+        cb.new_empty(cb.shape) if rank > 0 and with_basis else x.new_empty(0),
+        (
+            w_fc.new_empty(w_fc.shape)
+            if (with_weights and apply_alpha and w_fc is not None)
+            else x.new_empty(0)
+        ),
+        (
+            fc_bias.new_empty(fc_bias.shape)
+            if (with_weights and apply_alpha and fc_bias is not None)
+            else x.new_empty(0)
+        ),
+        (w0_all.new_empty(w0_all.shape) if with_weights else x.new_empty(0)),
+        (w1_all.new_empty(w1_all.shape) if with_weights else x.new_empty(0)),
+        (gw_all.new_empty(gw_all.shape) if with_weights else x.new_empty(0)),
+        *kept,
+        (
+            norm_scale.new_empty(norm_scale.shape)
+            if (with_weights and apply_alpha and norm_scale is not None)
+            else x.new_empty(0)
+        ),
+        x_dst.new_empty(x_dst.shape) if x_dst is not None else x.new_empty(0),
+    )
+
+
+def _bwd2_fake(
+    h_gx,
+    h_gruns,
+    h_gkc,
+    grad_x_local,
+    x,
+    src,
+    src_order,
+    src_rowptr,
+    runs,
+    kc,
+    cb,
+    w_fc,
+    fc_bias,
+    norm_scale,
+    w0_all,
+    w1_all,
+    gw_all,
+    unscaled,
+    z_all,
+    probability,
+    kept_grad_u0,
+    kept_upstream,
+    kept_grad_z,
+    kept_gate_logit,
+    kept_grad_alpha_mix,
+    lmax,
+    n_focus,
+    rank,
+    apply_alpha,
+    softmax_tau,
+    label_smoothing,
+    norm_eps,
+    h_gxd=None,
+    x_dst=None,
+    dst=None,
+    dst_order=None,
+    dst_rowptr=None,
+):
+    return (
+        grad_x_local.new_empty(grad_x_local.shape),
+        x.new_empty(x.shape),
+        runs.new_empty(runs.shape),
+        kc.new_empty(kc.shape),
+        cb.new_empty(cb.shape) if rank > 0 else x.new_empty(0),
+        (
+            w_fc.new_empty(w_fc.shape)
+            if apply_alpha and w_fc is not None
+            else x.new_empty(0)
+        ),
+        (
+            fc_bias.new_empty(fc_bias.shape)
+            if apply_alpha and fc_bias is not None
+            else x.new_empty(0)
+        ),
+        (
+            norm_scale.new_empty(norm_scale.shape)
+            if (apply_alpha and norm_scale is not None)
+            else x.new_empty(0)
+        ),
+        w0_all.new_empty(w0_all.shape),
+        w1_all.new_empty(w1_all.shape),
+        gw_all.new_empty(gw_all.shape),
+        unscaled.new_empty(unscaled.shape),
+        (
+            probability.new_empty(probability.shape)
+            if apply_alpha
+            else probability.new_empty((0, probability.shape[1]))
+        ),
+        z_all.new_empty(z_all.shape),
+        x_dst.new_empty(x_dst.shape) if x_dst is not None else x.new_empty(0),
+    )
+
+
+def _value_train_op(
+    x: Tensor,
+    src: Tensor,
+    src_order: Tensor,
+    src_rowptr: Tensor,
+    runs: Tensor,
+    kc: Tensor,
+    cb: Tensor,
+    w_fc: Tensor | None,
+    fc_bias: Tensor | None,
+    norm_scale: Tensor | None,
+    w0_all: Tensor,
+    w1_all: Tensor,
+    gw_all: Tensor,
+    lmax: int,
+    n_focus: int,
+    rank: int,
+    apply_alpha: bool,
+    softmax_tau: float,
+    label_smoothing: float,
+    norm_eps: float,
+    x_dst: Tensor | None = None,
+    dst: Tensor | None = None,
+    dst_order: Tensor | None = None,
+    dst_rowptr: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Prepare working precision before autograd records the CUDA inputs."""
+    return torch.ops.deepmd.sezm_so2_value_fwd(
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs.contiguous(),
+        kc.to(x.dtype),
+        cb.to(x.dtype),
+        w_fc.to(x.dtype) if w_fc is not None else None,
+        fc_bias.to(x.dtype) if fc_bias is not None else None,
+        norm_scale.to(x.dtype) if norm_scale is not None else None,
+        w0_all,
+        w1_all,
+        gw_all,
+        int(lmax),
+        int(n_focus),
+        int(rank),
+        bool(apply_alpha),
+        float(softmax_tau),
+        float(label_smoothing),
+        float(norm_eps),
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+    )
+
+
+class _ValueGradients(NamedTuple):
+    """Output slots of deepmd::sezm_so2_value_bwd and their cotangents."""
+
+    grad_x: Tensor | None
+    grad_runs: Tensor | None
+    grad_kc: Tensor | None
+    grad_cb: Tensor | None
+    grad_w_fc: Tensor | None
+    grad_bias: Tensor | None
+    grad_w0_all: Tensor | None
+    grad_w1_all: Tensor | None
+    grad_gw_all: Tensor | None
+    kept_grad_u0: Tensor | None
+    kept_upstream: Tensor | None
+    kept_grad_z: Tensor | None
+    kept_gate_logit: Tensor | None
+    kept_grad_alpha_mix: Tensor | None
+    grad_scale: Tensor | None
+    grad_x_dst: Tensor | None
+
+    def saved_state(self) -> tuple[Tensor | None, ...]:
+        """Pack the five linearization tensors in the second backward's order."""
+        return (
+            self.kept_grad_u0,
+            self.kept_upstream,
+            self.kept_grad_z,
+            self.kept_gate_logit,
+            self.kept_grad_alpha_mix,
+        )
+
+
+def _value_train_bwd_setup_context(
+    ctx: Any, inputs: tuple[Any, ...], output: tuple[Tensor, ...]
+) -> None:
+    (
+        grad_x_local,
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        _u_all,
+        probability,
+        h_z,
+        h_unscaled,
+        h_probability,
+        lmax,
+        n_focus,
+        rank,
+        apply_alpha,
+        softmax_tau,
+        label_smoothing,
+        norm_eps,
+        keep_state,
+        _with_weights,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+        _with_basis,
+    ) = inputs
+    kept = _ValueGradients(*output).saved_state() if keep_state else ()
+    ctx.save_for_backward(
+        grad_x_local,
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        probability,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+        *kept,
+    )
+    ctx.set_materialize_grads(False)
+    ctx.had_upstream = (
+        h_z is not None or h_unscaled is not None or h_probability is not None
+    )
+    ctx.input_count = len(inputs)
+    ctx.lmax = lmax
+    ctx.n_focus = n_focus
+    ctx.rank = rank
+    ctx.apply_alpha = apply_alpha
+    ctx.softmax_tau = softmax_tau
+    ctx.label_smoothing = label_smoothing
+    ctx.norm_eps = norm_eps
+
+
+def _value_train_bwd_backward(
+    ctx: Any, *cotangents: Tensor | None
+) -> tuple[Tensor | None, ...]:
+    """Analytic second order, force-loss regime.
+
+    The force graph sends cotangents through the node-feature, packed-run
+    and degree-kernel gradients, whose producers precede this operator on
+    the coordinate graph, and through the destination-operand gradient of a
+    two-source call; the parameter gradients feed the optimizer and carry
+    none. The whole linearization runs as one CUDA operator call.
+    """
+    if all(h is None for h in cotangents):
+        return (None,) * ctx.input_count
+    if ctx.had_upstream:
+        raise NotImplementedError(
+            "Double backward requires the incoming gradients for z_all, "
+            "the unscaled value and probability to be None."
+        )
+    h = _ValueGradients(*cotangents)
+    unsupported = (
+        h.grad_cb,
+        h.grad_w_fc,
+        h.grad_bias,
+        h.grad_w0_all,
+        h.grad_w1_all,
+        h.grad_gw_all,
+        h.grad_scale,
+        *h.saved_state(),
+    )
+    if any(value is not None for value in unsupported):
+        raise NotImplementedError(
+            "sezm_so2_value_bwd supports double backward only through "
+            "grad_x, grad_runs, grad_kc and grad_x_dst."
+        )
+    (
+        grad_x_local,
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        probability,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+        *kept,
+    ) = ctx.saved_tensors
+    apply_alpha = bool(ctx.apply_alpha)
+    rank = int(ctx.rank)
+    (
+        grad_grad_x_local,
+        gx2,
+        gruns2,
+        gkc2,
+        gcb2,
+        gwfc2,
+        gbias2,
+        gscale2,
+        gw02,
+        gw12,
+        ggw2,
+        g_unscaled,
+        g_probability,
+        gz2,
+        gxd2,
+    ) = torch.ops.deepmd.sezm_so2_value_bwd2(
+        h.grad_x if h.grad_x is not None else torch.zeros_like(x),
+        h.grad_runs,
+        h.grad_kc,
+        grad_x_local,
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        probability,
+        *kept,
+        int(ctx.lmax),
+        int(ctx.n_focus),
+        rank,
+        apply_alpha,
+        float(ctx.softmax_tau),
+        float(ctx.label_smoothing),
+        float(ctx.norm_eps),
+        h.grad_x_dst,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+    )
+    # inputs: grad_x_local, x, src, src_order, src_rowptr, runs, kc, cb,
+    # w_fc, fc_bias, norm_scale, w0_all, w1_all, gw_all, unscaled, z_all,
+    # u_all, probability, h_z, h_unscaled, h_probability, lmax, n_focus, rank, apply_alpha,
+    # softmax_tau, label_smoothing, norm_eps, keep_state, with_weights,
+    # x_dst, dst, dst_order, dst_rowptr, with_basis.
+    return (
+        grad_grad_x_local,
+        gx2,
+        None,
+        None,
+        None,
+        gruns2,
+        gkc2,
+        gcb2 if rank > 0 else None,
+        gwfc2 if (apply_alpha and w_fc is not None) else None,
+        gbias2 if (apply_alpha and fc_bias is not None) else None,
+        gscale2 if (apply_alpha and norm_scale is not None) else None,
+        gw02,
+        gw12,
+        ggw2,
+        g_unscaled if apply_alpha else None,
+        gz2,
+        None,
+        g_probability if apply_alpha else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        gxd2 if x_dst is not None else None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+def _value_train_setup_context(
+    ctx: Any, inputs: tuple[Any, ...], output: tuple[Tensor, ...]
+) -> None:
+    (
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        lmax,
+        n_focus,
+        rank,
+        apply_alpha,
+        softmax_tau,
+        label_smoothing,
+        norm_eps,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+    ) = inputs
+    _, z_all, u_all, probability, unscaled = output
+    ctx.mark_non_differentiable(u_all)
+    ctx.save_for_backward(
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        u_all,
+        probability,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+    )
+    # The anchors have no consumer outside this context; their cotangents
+    # must stay ``None`` rather than materialize as zero surfaces.
+    ctx.set_materialize_grads(False)
+    ctx.lmax = lmax
+    ctx.n_focus = n_focus
+    ctx.rank = rank
+    ctx.apply_alpha = apply_alpha
+    ctx.softmax_tau = softmax_tau
+    ctx.label_smoothing = label_smoothing
+    ctx.norm_eps = norm_eps
+
+
+def _value_train_backward(
+    ctx: Any,
+    grad_x_local: Tensor | None,
+    h_z: Tensor | None,
+    _h_u: None,
+    h_probability: Tensor | None,
+    h_unscaled: Tensor | None,
+) -> tuple[Tensor | None, ...]:
+    """First order of the fused value path, one CUDA operator call."""
+    (
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        u_all,
+        probability,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+    ) = ctx.saved_tensors
+    apply_alpha = bool(ctx.apply_alpha)
+    rank = int(ctx.rank)
+    if grad_x_local is None:
+        row = (3 * ctx.lmax + 1) * (x.shape[2] // ctx.n_focus)
+        grad_x_local = x.new_zeros((src.shape[0], ctx.n_focus, row))
+    keep_state = torch.is_grad_enabled()
+    # A geometry-only grad call prunes parameter edges even for trainable
+    # tensors. Resolve these flags while tracing each backward traversal.
+    with_basis, with_weights = torch.ops.deepmd.sezm_so2_value_grad_targets(
+        sum(t is not None for t in (w_fc, fc_bias, norm_scale))
+    )
+    res = torch.ops.deepmd.sezm_so2_value_bwd(
+        grad_x_local,
+        x,
+        src,
+        src_order,
+        src_rowptr,
+        runs,
+        kc,
+        cb,
+        w_fc,
+        fc_bias,
+        norm_scale,
+        w0_all,
+        w1_all,
+        gw_all,
+        unscaled,
+        z_all,
+        u_all,
+        probability,
+        h_z,
+        h_unscaled,
+        h_probability,
+        int(ctx.lmax),
+        int(ctx.n_focus),
+        rank,
+        apply_alpha,
+        float(ctx.softmax_tau),
+        float(ctx.label_smoothing),
+        float(ctx.norm_eps),
+        keep_state,
+        with_weights,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+        with_basis,
+    )
+    grads = _ValueGradients(*res)
+    weighted_head = with_weights and apply_alpha
+    return (
+        grads.grad_x,
+        None,
+        None,
+        None,
+        grads.grad_runs,
+        grads.grad_kc,
+        grads.grad_cb if rank > 0 and with_basis else None,
+        grads.grad_w_fc if weighted_head and w_fc is not None else None,
+        grads.grad_bias if weighted_head and fc_bias is not None else None,
+        grads.grad_scale if weighted_head and norm_scale is not None else None,
+        grads.grad_w0_all if with_weights else None,
+        grads.grad_w1_all if with_weights else None,
+        grads.grad_gw_all if with_weights else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        grads.grad_x_dst if x_dst is not None else None,
+        None,
+        None,
+        None,
+    )
+
+
+bind_operator(
+    "sezm_so2_value_fwd",
+    _fwd_fake,
+    backward=_value_train_backward,
+    setup_context=_value_train_setup_context,
+)
+bind_operator(
+    "sezm_so2_value_bwd",
+    _bwd_fake,
+    backward=_value_train_bwd_backward,
+    setup_context=_value_train_bwd_setup_context,
+)
+bind_operator("sezm_so2_value_bwd2", _bwd2_fake)
+if op_available():
+    # The adjoints consume saved competition weights in accumulator precision.
+    torch.library.register_autocast(
+        "deepmd::sezm_so2_value_fwd", "cuda", torch.bfloat16
+    )
+
+
+class SO2ValueTrainCuda:
+    """Per-convolution entry running the value path through the fused kernel.
+
+    The call contract mirrors ``_TritonSO2ValuePath``: it returns the
+    post-focus-compete local features ``(E, F, D_m, Cf)`` and the projected
+    radial features whose ``l = 0`` slice feeds the attention aggregation.
+
+    The competition head runs entirely inside the operator. A convolution
+    with a real (non-identity) competition norm passes the norm's learnable
+    scales through the ``norm_scale`` input; the operator folds the
+    per-focus RMS normalization into the head and returns the scales'
+    gradients alongside the other head parameters'.
+
+    The stacked weights are assembled from the live parameters on every call
+    and must not be cached across calls: the first call may run inside a
+    ``make_fx`` fake-tensor trace, where a cache would capture fake weights,
+    and eager weights may change when a checkpoint is loaded after
+    construction.
+    """
+
+    def __init__(self, conv: SO2Convolution) -> None:
+        self._conv = conv
+
+        run_coeff, run_exponents = wigner_run_tables(conv.lmax).host
+        self.run_coeff = run_coeff.to(device=next(conv.parameters()).device)
+        self._run_exponents = [int(value) for value in run_exponents.reshape(-1)]
+
+    @torch.amp.autocast("cuda", enabled=False)
+    def _build_runs(self, quaternion: Tensor) -> Tensor:
+        """Evaluate the training rotation in the quaternion's precision."""
+        from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.wigner_monomials import (
+            wigner_monomials,
+        )
+
+        monomials = wigner_monomials(
+            quaternion, self._run_exponents, 2 * self._conv.lmax
+        )
+        coeff = self.run_coeff.to(dtype=monomials.dtype)
+        return torch.matmul(monomials, coeff.transpose(0, 1))
+
+    def edge_runs(self, edge_cache: EdgeCache) -> Tensor:
+        """Return the packed Wigner rows shared by the training blocks."""
+        return cached_wigner_runs(edge_cache, self._conv.lmax, self._build_runs)
+
+    def __call__(
+        self,
+        x: Tensor,
+        edge_cache: Any,
+        radial_feat: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute the SO(2) local features and radial features.
+
+        Parameters
+        ----------
+        x : Tensor
+            Node features with shape (N, D, C_wide).
+        edge_cache : EdgeCache
+            Precomputed edge cache providing the edge endpoints, the
+            quaternions and, for a two-source block, the destination feature
+            buffer ``destination_message`` with shape (N, D, C_wide).
+        radial_feat : Tensor
+            Per-edge radial features with shape (E, lmax+1, C).
+
+        Returns
+        -------
+        x_local : Tensor
+            Post-focus-compete local features with shape (E, F, D_m, Cf).
+        rad_feat : Tensor
+            Projected radial features with shape (E, lmax+1, C_wide).
+        """
+        conv = self._conv
+        src = edge_cache.src
+        runs = self.edge_runs(edge_cache)
+        w0_all, w1_all, gw_all = mixing_weights(conv, differentiable=conv.training)
+        rad_feat, kc, cb, rank = value_radial_inputs(conv, radial_feat)
+
+        # A two-source block also reduces gradients over destination rows.
+        src_order, src_rowptr = cached_edge_csr(edge_cache, "src", x.shape[0])
+        x_dst = destination_operand(conv, edge_cache)
+        dst, dst_order, dst_rowptr = None, None, None
+        if x_dst is not None:
+            dst = edge_cache.dst
+            dst_order, dst_rowptr = cached_edge_csr(edge_cache, "dst", x_dst.shape[0])
+        apply_alpha = bool(conv.focus_compete and conv.n_focus > 1)
+        # The competition head folds in per-focus RMS normalization when
+        # the convolution supplies its learnable scales.
+        norm = conv.focus_compete_norm if apply_alpha else None
+        x_local, *_ = _value_train_op(
+            x,
+            src,
+            src_order,
+            src_rowptr,
+            runs,
+            kc,
+            cb,
+            conv.adamw_focus_compete_w if apply_alpha else None,
+            conv.focus_compete_bias if apply_alpha else None,
+            norm.adam_scale if norm is not None else None,
+            w0_all,
+            w1_all,
+            gw_all,
+            conv.lmax,
+            conv.n_focus,
+            rank,
+            apply_alpha,
+            float(conv.focus_softmax_tau),
+            float(conv.focus_label_smoothing),
+            float(norm.eps) if norm is not None else 0.0,
+            x_dst,
+            dst,
+            dst_order,
+            dst_rowptr,
+        )
+        n_edge = src.shape[0]
+        reduced_dim = 3 * conv.lmax + 1
+        return (
+            x_local.view(n_edge, conv.n_focus, reduced_dim, conv.so2_focus_dim),
+            rad_feat,
+        )
+
+
+def make_cuda_so2_value(conv: SO2Convolution) -> SO2ValueTrainCuda | None:
+    """Build the fused CUDA value-path entry for a convolution block.
+
+    Returns ``None`` unless the CUDA operator is loaded and ``conv`` matches
+    the supported configuration; the caller then keeps the narrower fused
+    paths. The CUDA kernel imposes additional bounds on the local value stream.
+    """
+    if not op_available() or not value_path_supported(conv):
+        return None
+    c_wide = conv.n_focus * conv.so2_focus_dim
+    if conv.n_focus > 4 or c_wide > 384 or (c_wide > 256 and conv.lmax != 6):
+        return None
+    norm = conv.focus_compete_norm
+    if norm is not None and not isinstance(norm, ScalarRMSNorm):
+        return None
+    return SO2ValueTrainCuda(conv)

@@ -29,12 +29,10 @@ from torch.profiler import (
     profile,
 )
 
-from deepmd import (
-    _library,
-)
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
 )
+from deepmd.execution.runtime import native as _library
 
 
 def periodic_neighbor_search() -> list[str]:
@@ -45,11 +43,11 @@ def periodic_neighbor_search() -> list[str]:
     from deepmd import (
         execution,
     )
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
     from deepmd.dpmodel import (
         build,
-    )
-    from deepmd.structures import (
-        AtomicFrames,
     )
     from tests.cases.model_inputs.dpa4c import (
         _config,

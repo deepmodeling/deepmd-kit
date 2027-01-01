@@ -11,17 +11,16 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.execution.neighbor.nvalchemi.runtime import (
-    is_nv_available,
-)
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-
-from .ddp_launcher import (
+from deepmd.execution.runtime.target import (
+    is_nvidia,
+)
+from deepmd.execution.search.nvalchemi_availability import (
+    is_nv_available,
+)
+from tests.integration.distributed.two_ranks import (
     spawn_two_ranks,
 )
 
@@ -49,17 +48,18 @@ def _halo_prediction(rank: int) -> None:
     from deepmd.integrations.nvalchemi import (
         DeePMDModelWrapper,
     )
-
-    from ...cases.models.canonical import (
-        _CONFIG,
-        _model,
+    from tests.cases.model_inputs.dpa4 import (
+        THREE_BLOCK_CONFIG,
+        three_block_model,
     )
 
     mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("domain",))
-    config = deepcopy(_CONFIG)
+    config = deepcopy(THREE_BLOCK_CONFIG)
     for block in ("descriptor", "fitting_net"):
         config[block]["precision"] = "float64"
-    with DeePMDModelWrapper(_model("plain", config), compute_stress=True) as model:
+    with DeePMDModelWrapper(
+        three_block_model("plain", config, device=DEVICE), compute_stress=True
+    ) as model:
         domain = DomainConfig(
             mesh=mesh,
             cutoff=model.rcut,
@@ -170,9 +170,8 @@ def _spin_trajectory(
     from deepmd.integrations.nvalchemi import (
         DeePMDModelWrapper,
     )
-
-    from ...cases.models.canonical import (
-        _model,
+    from tests.cases.model_inputs.dpa4 import (
+        three_block_model,
     )
 
     # The central pair exchanges owners while the outer pair crosses the
@@ -181,7 +180,7 @@ def _spin_trajectory(
     # Rank zero sees a vacant domain, then just a copy, then a new owner.
     config = deepcopy(config)
     config["fitting_net"].update(numb_fparam=1, default_fparam=[0.25], numb_aparam=1)
-    potential = _model("spin", config)
+    potential = three_block_model("spin", config, device=DEVICE)
     with DeePMDModelWrapper(
         potential,
         magnetic_moments_key="node_attrs",
@@ -367,9 +366,8 @@ def _open_clusters(
     from deepmd.integrations.nvalchemi.domain import (
         open_box,
     )
-
-    from ...cases.models.canonical import (
-        _model,
+    from tests.cases.model_inputs.dpa4 import (
+        three_block_model,
     )
 
     # Neither cluster enters the other domain's halo. The two domains
@@ -382,7 +380,7 @@ def _open_clusters(
     data.charge = data.positions.new_ones((1, 1))
     data.spin = data.positions.new_ones((1, 1))
     owned = (data.positions[:, 0] >= 12) == rank
-    source = _model("plain", config)
+    source = three_block_model("plain", config, device=DEVICE)
     with ExitStack() as resources:
         model = resources.enter_context(DeePMDModelWrapper(source, compute_stress=True))
         domain = DomainConfig(
@@ -462,12 +460,11 @@ def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) ->
     from deepmd.integrations.nvalchemi.domain import (
         open_box,
     )
-
-    from ...cases.models.canonical import (
-        _model,
-    )
-    from ...cases.models.long_range import (
+    from tests.cases.compositions.long_range import (
         long_range_config,
+    )
+    from tests.cases.model_inputs.dpa4 import (
+        three_block_model,
     )
 
     for kernel in ("les", "sog"):
@@ -479,7 +476,7 @@ def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) ->
     # the edge between atoms on opposite sides of the split.
     atoms = Atoms("CONC", pbc=False)
     atoms.positions[:, 0] = [0.0, 11.8, 12.2, 24.0]
-    with DeePMDModelWrapper(_model("plain", config)) as model:
+    with DeePMDModelWrapper(three_block_model("plain", config, device=DEVICE)) as model:
         domain = DomainConfig(
             mesh=mesh,
             cutoff=model.rcut,
@@ -529,15 +526,15 @@ def _deploy_clusters(rank: int, kernel: str, constrained: bool) -> None:
         init_device_mesh,
     )
 
-    from ...cases.models.canonical import (
-        _CONFIG,
-    )
-    from ...cases.models.long_range import (
+    from tests.cases.compositions.long_range import (
         long_range_config,
+    )
+    from tests.cases.model_inputs.dpa4 import (
+        THREE_BLOCK_CONFIG,
     )
 
     mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("domain",))
-    config = deepcopy(_CONFIG)
+    config = deepcopy(THREE_BLOCK_CONFIG)
     for block in ("descriptor", "fitting_net"):
         config[block]["precision"] = "float64"
     constraint = {"source": "charge_spin"} if constrained else None

@@ -25,7 +25,7 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.data.dataset import (
+from deepmd.data.reading.dataset import (
     Dataset,
 )
 from deepmd.metrics.errors import (
@@ -50,7 +50,7 @@ from dpa_adapt.evaluation.scoring import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.composition import (
+    from deepmd.dpmodel.composition.evaluation.selection import (
         BaseModel,
     )
 
@@ -112,10 +112,10 @@ class NeuralModel:
         from deepmd import (
             deploy,
         )
-        from deepmd.files import (
+        from deepmd.files.identity import (
             check_output_paths,
         )
-        from deepmd.loggers import (
+        from deepmd.files.log_file import (
             log_destinations,
         )
 

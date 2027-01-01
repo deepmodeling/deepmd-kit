@@ -6,7 +6,7 @@ from pathlib import (
     Path,
 )
 
-from deepmd.loggers import (
+from deepmd.cli.log_setup import (
     command_logging,
 )
 from deepmd.pretrained.registry import (

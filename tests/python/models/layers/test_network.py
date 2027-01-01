@@ -5,7 +5,10 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.definition.precision import (
+    PRECISION_DICT,
+)
+from deepmd.dpmodel.nn.layers.network import (
     EmbeddingNet,
     FittingNet,
     LayerNorm,
@@ -13,14 +16,10 @@ from deepmd.dpmodel.nn.network import (
     NativeNet,
     NetworkCollection,
 )
-from deepmd.dpmodel.precision import (
-    PRECISION_DICT,
-)
 from deepmd.execution.runtime import (
     env,
 )
-
-from ....cases.seed import (
+from tests.cases.data.seed import (
     GLOBAL_SEED,
 )
 

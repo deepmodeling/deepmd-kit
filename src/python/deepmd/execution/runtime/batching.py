@@ -18,11 +18,11 @@ import array_api_compat
 import numpy as np
 import torch
 
-from deepmd.cache import (
-    BoundedCache,
-)
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.cache import (
+    BoundedCache,
 )
 
 log = logging.getLogger(__name__)

@@ -22,7 +22,7 @@ from deepmd.metrics.reduction import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.quantities import (
+    from deepmd.atomistic.quantities import (
         Array,
         ModelOutputs,
         ObservedValues,

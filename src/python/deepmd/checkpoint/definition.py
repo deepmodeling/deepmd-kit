@@ -15,46 +15,46 @@ from typing import (
     Any,
 )
 
-from deepmd.components import (
-    DPA4_DESCRIPTOR_TYPES,
-    DPA4_TYPES,
-    canonical_descriptor_type,
+from deepmd.config.task_names import (
+    DEFAULT_TASK_KEY,
 )
-from deepmd.config.bridging import (
-    BRIDGING_OPTIONS,
-)
-from deepmd.config.multi_task import (
+from deepmd.dpmodel.assembly.sharing import (
     split_shared_reference,
 )
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
+from deepmd.dpmodel.definition.bridging import (
+    BRIDGING_OPTIONS,
 )
-from deepmd.dpmodel.definition import (
-    MODEL_VERSION,
-    TaskDefinition,
-    component_records,
-    descriptor_options,
-)
-from deepmd.dpmodel.descriptor.hybrid import (
-    DescrptHybrid,
-)
-from deepmd.dpmodel.descriptor.type_tables import (
-    TypeSelection,
-)
-from deepmd.dpmodel.options.composition import (
+from deepmd.dpmodel.definition.constraints import (
     TASK_OPTIONS,
     descriptor_leaves,
     has_bridging,
     validate_linear_sharing,
 )
-from deepmd.dpmodel.options.fitting import (
+from deepmd.dpmodel.definition.names import (
+    DPA4_DESCRIPTOR_TYPES,
+    DPA4_TYPES,
+    canonical_descriptor_type,
+)
+from deepmd.dpmodel.definition.records import (
+    MODEL_VERSION,
+    TaskDefinition,
+    component_records,
+    descriptor_options,
+)
+from deepmd.dpmodel.descriptor.embedding.type_tables import (
+    TypeSelection,
+)
+from deepmd.dpmodel.descriptor.representation.hybrid import (
+    DescrptHybrid,
+)
+from deepmd.dpmodel.options.model.fitting import (
     fitting_output_kind,
 )
-from deepmd.dpmodel.spin import (
+from deepmd.dpmodel.options.model.spin import (
     normalize_spin_scheme,
 )
-from deepmd.options import (
-    DEFAULT_TASK_KEY,
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 if TYPE_CHECKING:

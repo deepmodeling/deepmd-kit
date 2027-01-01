@@ -14,7 +14,7 @@ and use `session.predict` as in `dp skills read deepmd-predict`.
 python -c 'import dpdata; print(dpdata.driver.Driver.get_driver("dp"))'
 ```
 
-Expect `deepmd.integrations.dpdata.DPDriver`. If discovery fails, check
+Expect `deepmd.integrations.dpdata.driver.DPDriver`. If discovery fails, check
 that `python -m pip show dpdata deepmd-kit` reports both packages in the
 active environment. The plugin registers `dp`, `deepmd` and `deepmd-kit`.
 

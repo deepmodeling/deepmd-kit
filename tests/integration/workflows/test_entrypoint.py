@@ -27,22 +27,23 @@ from deepmd.train import (
 from deepmd.train.prepare.initialization import (
     prepare_task_configs,
 )
-from deepmd.train.workflow import (
+from deepmd.train.session.parallel import (
     _training_process_group,
+)
+from deepmd.train.session.workflow import (
     resolve_training,
 )
-
-from ...cases.data.columns import (
-    write_system,
+from tests.cases.data.paths import (
+    WATER_VALIDATION,
 )
-from ...cases.data.neighbor_batches import (
-    write_neighbor_batches,
-)
-from ...cases.models.energy import (
+from tests.cases.model_inputs.se_a import (
     energy_model_params,
 )
-from ...cases.paths import (
-    WATER_VALIDATION,
+from tests.cases.sources.neighbor_batches import (
+    write_neighbor_batches,
+)
+from tests.cases.sources.npy import (
+    write_system,
 )
 
 
@@ -148,7 +149,7 @@ def test_training_launch_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The launch directory binds paths while names and shared references survive."""
-    from ...cases.training.restart import (
+    from tests.cases.training.restart import (
         _config,
         _write_directory,
     )
@@ -278,7 +279,9 @@ def test_full_neighbor_presets_need_no_survey(
     original = deepcopy(config)
     with (
         caplog.at_level(logging.INFO),
-        patch("deepmd.data.sources.DataSelection.neighbor_data") as reader,
+        patch(
+            "deepmd.train.sampling.plan.sources.DataSelection.neighbor_data"
+        ) as reader,
     ):
         tasks = prepare_task_configs(config, compute_neighbor_stats=True)
     reader.assert_not_called()
@@ -295,7 +298,7 @@ def test_auto_selection_uses_selected_device(
 ) -> None:
     import torch
 
-    from deepmd.dpmodel.neighbor.neighbor_stat import (
+    from deepmd.execution.geometry.statistics import (
         NeighborStatOP,
     )
     from deepmd.execution.runtime.env import (

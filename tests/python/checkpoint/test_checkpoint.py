@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for PyTorch checkpoint compatibility helpers."""
-
+import copy
 import logging
 from pathlib import (
     Path,
@@ -9,7 +8,16 @@ from pathlib import (
 import numpy as np
 import pytest
 import torch
+from dargs.dargs import (
+    ArgumentKeyError,
+)
 
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
+from deepmd.atomistic.quantities import (
+    ModelOutputs,
+)
 from deepmd.checkpoint import (
     read,
     write,
@@ -19,23 +27,17 @@ from deepmd.checkpoint.tasks import (
     decode_group,
     encode_group,
 )
-from deepmd.config.multi_task import (
-    SharedReference,
-)
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.tasks import (
+from deepmd.dpmodel.assembly.sharing import (
+    SharedReference,
+)
+from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
 from deepmd.infer import (
     open_session,
-)
-from deepmd.quantities import (
-    ModelOutputs,
-)
-from deepmd.structures import (
-    AtomicFrames,
 )
 from deepmd.train.prepare.inheritance import (
     apply_checkpoint_defaults,
@@ -43,18 +45,26 @@ from deepmd.train.prepare.inheritance import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
-
-from ...cases.models.dpa4c import (
+from deepmd.train.session.input import (
+    normalize,
+)
+from deepmd.train.session.workflow import (
+    resolve_training,
+)
+from tests.cases.compositions.long_range import _config as long_range_model_config
+from tests.cases.data.paths import (
+    REFERENCE,
+)
+from tests.cases.model_inputs.dpa4c import (
     _compressed_config,
     activate_blocks,
 )
-from ...cases.models.long_range import _config as long_range_model_config
-from ...cases.paths import (
-    REFERENCE,
-)
-from ...cases.training.checkpoints import (
+from tests.cases.model_inputs.se_a import (
     _build_model_and_params,
     model_params,
+)
+from tests.cases.training.config import (
+    single_species_input,
 )
 
 
@@ -81,7 +91,7 @@ def test_pt_expt_versioned_preset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Stored options and omitted defaults survive removal of the installed preset."""
-    from deepmd.config.presets import (
+    from deepmd.dpmodel.definition.presets import (
         MODEL_PRESETS,
     )
 
@@ -679,3 +689,43 @@ def test_shared_reference_checkpoint_roundtrip() -> None:
     for invalid in (True, -1):
         with pytest.raises(ValueError, match="sharing level"):
             decode_group({"links": [{**link, "shared_level": invalid}]})
+
+
+@pytest.mark.cpu_ci
+def test_training_input_and_checkpoint_precision(tmp_path: Path) -> None:
+    """An archived execution option is invalid in a training definition."""
+    import torch
+
+    from deepmd.checkpoint import (
+        read,
+    )
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
+    )
+
+    data = single_species_input({"systems": "dataset"})
+    data["model"].update(type="dpa4", descriptor={"type": "dpa4", "use_amp": False})
+    data["training"].update(enable_tf32=False, enable_amp="bf16")
+    data["learning_rate"] = {"start_lr": 1e-3}
+    with pytest.raises(ArgumentKeyError, match="use_amp"):
+        normalize(data)
+
+    model = copy.deepcopy(data["model"])
+    model.update(use_compile=False, enable_tf32=True, data_stat_full=False, lora=None)
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"_extra_state": {"model_params": model}}, checkpoint)
+    state = read(checkpoint).state
+    archived = state["_extra_state"]["model_params"]
+    for mode in ("init", "finetune"):
+        source = TrainingSource(str(checkpoint), mode, archived, state)
+        with pytest.raises(ArgumentKeyError, match="use_amp"):
+            resolve_training(data, source, use_pretrain_script=True)
+    del data["model"]["descriptor"]["use_amp"]
+    assert archived == data["model"]
+    settings = normalize(data)["training"]
+    assert settings["enable_tf32"] is False
+    assert settings["enable_amp"] == "bf16"
+    model["lora"] = {"rank": 2}
+    torch.save({"_extra_state": {"model_params": model}}, checkpoint)
+    with pytest.raises(ValueError, match="LoRA"):
+        read(checkpoint)

@@ -7,14 +7,14 @@ from collections.abc import (
 
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
 from deepmd.dpmodel.stats.samples import (
     StatBatch,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 

@@ -16,19 +16,19 @@ import torch
 from deepmd.checkpoint.definition import (
     checkpoint_descriptor,
 )
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+from deepmd.dpmodel.assembly.expert_merge import (
+    branch_local_parameters,
+)
+from deepmd.dpmodel.composition.terms.linear import (
     LinearEnergyAtomicModel,
     learned_atomic_models,
 )
-from deepmd.dpmodel.definition import (
+from deepmd.dpmodel.definition.records import (
     expand_model_composition,
 )
-from deepmd.dpmodel.descriptor.base_descriptor import (
+from deepmd.dpmodel.descriptor.representation.backbone import (
     EnvironmentDescriptor,
     SelectableDescriptor,
-)
-from deepmd.dpmodel.model.expert_merge import (
-    branch_local_parameters,
 )
 from deepmd.execution.runtime import (
     env,

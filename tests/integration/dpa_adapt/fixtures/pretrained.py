@@ -70,7 +70,7 @@ def pretrained(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
 

@@ -18,23 +18,23 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    compress_learned_models,
-)
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    learned_atomic_models,
-)
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.charge_state import (
     validate_charge_state,
 )
-from deepmd.dpmodel.conditions import (
+from deepmd.dpmodel.composition.terms.learned import (
+    compress_learned_models,
+)
+from deepmd.dpmodel.composition.terms.linear import (
+    learned_atomic_models,
+)
+from deepmd.dpmodel.conditions.inputs import (
     frame_default_values,
 )
-from deepmd.dpmodel.descriptor.base_descriptor import (
+from deepmd.dpmodel.descriptor.representation.backbone import (
     CompressionSettings,
     CompressionUnavailable,
 )
-from deepmd.files import (
+from deepmd.files.identity import (
     InputFile,
 )
 
@@ -47,16 +47,16 @@ if TYPE_CHECKING:
         Path,
     )
 
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
-    from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-        DPAtomicModel,
-    )
-    from deepmd.dpmodel.composition import (
+    from deepmd.dpmodel.composition.evaluation.selection import (
         BaseModel,
     )
-    from deepmd.dpmodel.descriptor.base_descriptor import (
+    from deepmd.dpmodel.composition.terms.learned import (
+        DPAtomicModel,
+    )
+    from deepmd.dpmodel.descriptor.representation.backbone import (
         BaseDescriptor,
     )
 
@@ -67,7 +67,7 @@ def _distance_windows(
     model: BaseModel, dataset: Dataset, limit: int | None
 ) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
     """Visit each selected original frame once, independently of training draws."""
-    from deepmd.data.batch import (
+    from deepmd.data.reading.batch import (
         FrameSelection,
     )
     from deepmd.execution.geometry.distance import (
@@ -124,21 +124,19 @@ def _measure_distance(
 ) -> dict[str, Any]:
     """Reduce the original-row scan and retain source ordinals without file paths."""
     from deepmd.config.sources import (
+        BatchRule,
         training_sources,
     )
     from deepmd.data import (
         open_dataset,
     )
-    from deepmd.data.config import (
-        BatchRule,
-    )
-    from deepmd.data.paths import (
+    from deepmd.data.reading.paths import (
         system_files,
     )
-    from deepmd.files import (
+    from deepmd.files.identity import (
         check_output_paths,
     )
-    from deepmd.loggers import (
+    from deepmd.files.log_file import (
         log_destinations,
     )
 

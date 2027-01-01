@@ -15,86 +15,91 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.atomic_model import (
-    BaseAtomicModel,
-    DPAtomicModel,
-    LinearEnergyAtomicModel,
-)
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.charge_state import (
     check_folded_charge_spin,
 )
-from deepmd.dpmodel.composition import (
+from deepmd.dpmodel.composition.evaluation.computation import (
+    DirectValues,
+)
+from deepmd.dpmodel.composition.evaluation.model import (
+    model_uses_bounded_neighbors,
+)
+from deepmd.dpmodel.composition.evaluation.selection import (
     EnergyModel,
     LinearEnergyModel,
     NativeSpinEnergyModel,
 )
-from deepmd.dpmodel.computation import (
-    DirectValues,
+from deepmd.dpmodel.composition.terms.learned import (
+    DPAtomicModel,
 )
-from deepmd.dpmodel.descriptor.dpa4c import (
+from deepmd.dpmodel.composition.terms.linear import (
+    LinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
-    supports_compression_profile,
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
-    compressed_operator_arguments,
+from deepmd.execution.compile.capture import (
+    has_module_hooks,
 )
-from deepmd.dpmodel.model.base_model import (
-    model_uses_bounded_neighbors,
-)
-from deepmd.dpmodel.neighbor.graph.csr import (
-    masked_endpoint_csr,
-)
-from deepmd.execution.contract import (
-    resolve_readout,
-)
-from deepmd.execution.kernels.dispatch import (
-    fused_energy_force_enabled,
-    fused_operators_enabled,
-    operator_available,
+from deepmd.execution.kernels.device.nv.readout.dpa4c import (
+    graph_layout_supported,
 )
 from deepmd.execution.kernels.dpa4c.availability import (
     cuda_shape_available,
 )
-from deepmd.execution.kernels.fitting.graph import (
+from deepmd.execution.kernels.dpa4c.profile import (
+    supports_compression_profile,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    compressed_operator_arguments,
+)
+from deepmd.execution.kernels.matching.compact import (
+    resolve_readout,
+)
+from deepmd.execution.kernels.matching.composition import (
+    fused_energy_force_enabled,
+    fused_operators_enabled,
+)
+from deepmd.execution.kernels.matching.registration import (
+    operator_available,
+)
+from deepmd.execution.kernels.readout.fitting import (
     FittingLayout,
     fitting_layout,
     node_tile,
 )
-from deepmd.execution.kernels.long_range import (
+from deepmd.execution.kernels.readout.long_range import (
     charge_constraint_arguments,
     interaction_parameters,
 )
-from deepmd.execution.programs.compiler import (
-    has_module_hooks,
-)
-from deepmd.execution.vacuum import (
-    fused_atom_bias,
-)
-
-from .graph_compress import (
-    graph_layout_supported,
+from deepmd.tensors.segments import (
+    masked_endpoint_csr,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.atomic_model.geometry import (
-        CandidateSearch,
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
     )
-    from deepmd.dpmodel.neighbor.graph import (
+    from deepmd.dpmodel.composition.terms.site import (
+        BaseAtomicModel,
+    )
+    from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
-    from deepmd.execution.binding import (
-        Evaluator,
+    from deepmd.dpmodel.neighbor.local.neighborhood import (
+        CandidateSearch,
     )
-    from deepmd.execution.contract import (
-        ModelParts,
+    from deepmd.execution.binding.evaluator import (
+        Evaluator,
     )
     from deepmd.execution.geometry.candidates import (
         CandidateRows,
     )
-    from deepmd.structures import (
-        AtomicFrames,
+    from deepmd.execution.kernels.matching.compact import (
+        ModelParts,
     )
 
 _DESCRIPTOR = ("dpa4c_graph_compress", "dpa4c_graph_compress_backward")

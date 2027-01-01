@@ -18,56 +18,49 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_vector_norm,
+)
+from deepmd.dpmodel.neighbor.environment.matrix import (
+    raw_edge_env_mat,
+)
+from deepmd.dpmodel.neighbor.local.exclusions import (
+    PairExclusions,
+)
+from deepmd.dpmodel.neighbor.local.graph import (
+    NeighborGraph,
+    apply_pair_exclusion,
+)
+from deepmd.dpmodel.neighbor.local.selection import (
+    ranked_graph_view,
+    type_slots,
+)
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    build_site_graph,
+    site_selection,
+)
+from deepmd.dpmodel.stats.moments import (
+    StatItem,
+    merge_statistic,
+    valid_moments,
+)
+from deepmd.dpmodel.stats.samples import (
+    StatCache,
+    StatSampler,
+)
+from deepmd.execution.search.dense import (
+    build_bounded_graph,
+)
+from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
     xp_add_at,
     xp_take_rows,
     xp_type_indices,
 )
-from deepmd.dpmodel.math.safe_gradient import (
-    safe_for_vector_norm,
-)
-from deepmd.dpmodel.neighbor.env_mat import (
-    raw_edge_env_mat,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
-    PairExclusions,
-)
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
-    apply_pair_exclusion,
-    build_bounded_graph,
-)
-from deepmd.dpmodel.neighbor.graph.selection import (
-    ranked_graph_view,
-    type_slots,
-)
-from deepmd.dpmodel.neighbor.spin import (
-    build_site_graph,
-    site_selection,
-)
-from deepmd.dpmodel.sharing import (
-    merge_statistic,
-)
-from deepmd.dpmodel.stats import (
-    StatItem,
-    get_hash,
-)
-from deepmd.dpmodel.stats.cache import (
-    load_required_items,
-    save_items,
-    valid_moments,
-)
-from deepmd.dpmodel.stats.samples import (
-    StatSampler,
-)
-from deepmd.files.paths import (
-    DPPath,
-)
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.descriptor.descriptor import (
+    from deepmd.dpmodel.descriptor.blocks.normalization import (
         DescriptorOp,
     )
 
@@ -82,13 +75,13 @@ def canonical_pair_exclusions(
 
 
 def pair_exclusion_stat_path(
-    path: DPPath | None, pairs: Sequence[tuple[int, int]]
-) -> DPPath | None:
+    path: StatCache | None, pairs: Sequence[tuple[int, int]]
+) -> StatCache | None:
     """Separate input statistics for children with different visible pairs."""
     if path is None or not pairs:
         return path
     excluded = list(canonical_pair_exclusions(pairs))
-    return path / get_hash({"pair_exclude_types": excluded})
+    return path.scope({"pair_exclude_types": excluded})
 
 
 @dataclass(frozen=True)
@@ -309,7 +302,7 @@ def _build_sample_graph(
 def compute_env_stats(
     descriptor: "DescriptorOp",
     merged: Callable[[], list[dict]] | list[dict],
-    path: DPPath | None = None,
+    path: StatCache | None = None,
 ) -> None:
     """Fit a standalone descriptor or one bound to a parent neighborhood."""
     selection = (
@@ -323,7 +316,7 @@ def compute_env_stats(
 def compute_group_env_stats(
     targets: Sequence[tuple["DescriptorOp", ParentNeighborhood]],
     merged: Callable[[], list[dict]] | list[dict],
-    path: DPPath | None = None,
+    path: StatCache | None = None,
 ) -> None:
     """Fit every free normalization term using the parent graph of its descriptor."""
     stats = [
@@ -332,7 +325,10 @@ def compute_group_env_stats(
         if not (block.set_davg_zero and block.set_stddev_constant)
     ]
     _collect_moments(
-        [(stat, None if path is None else path / stat.get_hash()) for stat in stats],
+        [
+            (stat, None if path is None else path.scope(stat.settings()))
+            for stat in stats
+        ],
         merged,
     )
     for stat in stats:
@@ -340,7 +336,7 @@ def compute_group_env_stats(
 
 
 def _collect_moments(
-    blocks: Sequence[tuple["EnvMatStat", DPPath | None]],
+    blocks: Sequence[tuple["EnvMatStat", StatCache | None]],
     data: Callable[[], list[dict]] | list[dict],
 ) -> None:
     """Build one parent graph per system for all uncached child views."""
@@ -545,9 +541,9 @@ class EnvMatStat:
             f"{component}_{type_i}" for type_i in centers for component in components
         ]
 
-    def _load_moments(self, path: DPPath) -> dict[str, StatItem] | None:
+    def _load_moments(self, path: StatCache) -> dict[str, StatItem] | None:
         """Reject a malformed observation before constructing any defaulted fields."""
-        items = load_required_items(path, self._keys())
+        items = path.load_required_items(self._keys())
         if items is None:
             return None
         moments = {}
@@ -566,7 +562,7 @@ class EnvMatStat:
 
     def _load_cached(
         self,
-        path: DPPath | None,
+        path: StatCache | None,
         query_type: int | None,
     ) -> tuple[bool, int | None]:
         """Load cached moments and report whether measurement is still required."""
@@ -587,7 +583,7 @@ class EnvMatStat:
     def _finish_measured(
         self,
         totals: np.ndarray,
-        path: DPPath | None,
+        path: StatCache | None,
         center_type: int | None,
     ) -> None:
         """Record measured moments and persist them when the cache is writable."""
@@ -603,8 +599,7 @@ class EnvMatStat:
                 path,
             )
             return
-        save_items(
-            path,
+        path.save_items(
             {
                 key: np.array([item.number, item.sum, item.squared_sum])
                 for key, item in measured.items()
@@ -615,7 +610,7 @@ class EnvMatStat:
     def load_or_compute_stats(
         self,
         data: Callable[[], list[dict]] | list[dict],
-        path: DPPath | None = None,
+        path: StatCache | None = None,
     ) -> None:
         """Restore environment moments or estimate them from the supplied sample.
 
@@ -640,7 +635,7 @@ class EnvMatStat:
         """
         _collect_moments([(self, path)], data)
 
-    def get_hash(self) -> str:
+    def settings(self) -> dict[str, Any]:
         """Identify the sampled neighborhood and the radial transformation."""
         dscpt_type = "se_a" if self.last_dim == 4 else "se_r"
         settings = {
@@ -661,7 +656,7 @@ class EnvMatStat:
         if excluded:
             settings["exclude_types"] = sorted(excluded)
         settings.update(self.selection.cache_key(self.descriptor))
-        return get_hash(settings)
+        return settings
 
     def __call__(self) -> tuple[np.ndarray, np.ndarray]:
         """Repeat each type's radial and angular normalization across slots."""
@@ -675,7 +670,7 @@ class EnvMatStat:
             stddev[type_i, :, 0] = radial.compute_std()
             if self.last_dim == 4:
                 # A common scale and zero offset preserve rotational symmetry.
-                stddev[type_i, :, 1:] = self.stats[f"a_{type_i}"].compute_std()
+                stddev[type_i, :, 1:] = self.stats[f"a_{type_i}"].compute_rms()
         return mean, stddev
 
     def apply(self, *, shared: bool) -> None:

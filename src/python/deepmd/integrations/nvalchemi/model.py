@@ -37,28 +37,28 @@ from deepmd import (
     execution,
     infer,
 )
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.cell import (
+    cell_volume,
+)
+from deepmd.atomistic.charge_state import (
     validate_charge_state,
 )
-from deepmd.dpmodel.elements import (
+from deepmd.atomistic.elements import (
     PERIODIC_TABLE,
     atomic_number,
 )
-from deepmd.dpmodel.neighbor.region import (
-    cell_volume,
+from deepmd.atomistic.frames import (
+    check_type_index,
 )
-from deepmd.integrations.freeze import (
+from deepmd.atomistic.virial import (
+    stress_from_virial,
+    symmetric_part,
+)
+from deepmd.integrations.potential.freeze import (
     freeze_potential,
 )
 from deepmd.integrations.potential.outputs import (
     POTENTIAL_OUTPUTS,
-)
-from deepmd.structures import (
-    check_type_index,
-)
-from deepmd.virial import (
-    stress_from_virial,
-    symmetric_part,
 )
 
 from .matrix import (
@@ -90,11 +90,11 @@ if TYPE_CHECKING:
         NeighborListHook,
     )
 
+    from deepmd.atomistic.quantities import (
+        ModelOutputs,
+    )
     from deepmd.deploy.freezer import (
         Artifact,
-    )
-    from deepmd.quantities import (
-        ModelOutputs,
     )
 
 _INDEX_DTYPES = (torch.int32, torch.int64)
@@ -122,7 +122,7 @@ def _parameter_rows(
             raise ValueError(f"Expected real numeric {key}, got {value.dtype}")
         tensor = value.to(device=device, dtype=torch.float64)
     else:
-        from deepmd.numeric import (
+        from deepmd.tensors.dtypes import (
             is_real_scalar,
         )
 

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+from pathlib import (
+    Path,
+)
+
+import pytest
+
+from deepmd.train.sampling.plan.sources import (
+    resolve_data_groups,
+)
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
+@pytest.mark.parametrize("systems_as_list", [False, True])
+def test_multi_lmdb_accepts_size_and_uniform_auto_prob(
+    tmp_path: Path, systems_as_list: bool
+) -> None:
+    first = tmp_path / "first.lmdb"
+    second = tmp_path / "nested" / "second.lmdb"
+    first.mkdir()
+    second.mkdir(parents=True)
+    systems = [str(second), str(first)] if systems_as_list else str(tmp_path)
+    expected = tuple(systems) if systems_as_list else None
+
+    for policy in (None, "prob_sys_size", "prob_uniform"):
+        config = {"systems": systems}
+        if policy is not None:
+            config["auto_prob"] = policy
+        (group,) = resolve_data_groups(config)
+        if expected is None:
+            assert sorted(group.systems) == sorted((str(first), str(second)))
+            expected = group.systems
+        assert group.systems == expected
+        assert group.auto_prob == policy
+    with pytest.raises(ValueError, match="auto_prob must be prob_sys_size"):
+        resolve_data_groups({"systems": systems, "auto_prob": "prob_sys_size;0:1:1"})
+    with pytest.raises(ValueError, match="sys_probs is not supported"):
+        resolve_data_groups({"systems": systems, "sys_probs": [-1, -1]})
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
+def test_single_lmdb_groups_retain_internal_auto_prob() -> None:
+    groups = resolve_data_groups(
+        [
+            {
+                "systems": "first.lmdb",
+                "auto_prob": "prob_sys_size;0:10:0.5;10:30:0.5",
+                "prob": 0.6,
+            },
+            {"systems": "second.lmdb", "prob": 0.4},
+        ]
+    )
+
+    assert groups[0].auto_prob == "prob_sys_size;0:10:0.5;10:30:0.5"
+    assert groups[1].auto_prob is None
+    with pytest.raises(ValueError, match="sys_probs is not supported"):
+        resolve_data_groups({"systems": "first.lmdb", "sys_probs": [1.0]})
+    assert [group.prob for group in groups] == [0.6, 0.4]
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
+def test_numpy_parent_discovery_preserves_format_scope(tmp_path: Path) -> None:
+    numpy = tmp_path / "numpy"
+    numpy.mkdir()
+    (numpy / "type.raw").touch()
+    lmdb = tmp_path / "frames.lmdb"
+    lmdb.mkdir()
+    groups = resolve_data_groups({"systems": str(tmp_path)}, formats=("deepmd",))
+    assert groups[0].systems == (str(numpy),)

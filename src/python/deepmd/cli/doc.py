@@ -11,7 +11,7 @@ from typing import (
     Any,
 )
 
-from deepmd.loggers import (
+from deepmd.cli.log_setup import (
     command_logging,
 )
 
@@ -67,7 +67,7 @@ def _document_fields(field: Argument) -> None:
 
 def gen_args(multi_task: bool = False) -> list[Argument]:
     """Collect the documented fields without changing the accepted input syntax."""
-    from deepmd.train.input import (
+    from deepmd.train.session.input import (
         training_arguments,
     )
 
@@ -93,7 +93,7 @@ def gen_args_multi_task() -> Argument:
 
 def gen_preset_doc() -> str:
     """Describe model presets and overrides for online and offline references."""
-    from deepmd.config.preset_data import (
+    from deepmd.dpmodel.definition.preset_data import (
         MODEL_PRESETS,
     )
 
@@ -149,7 +149,7 @@ def gen_json_schema(multi_task: bool = False) -> str:
     from deepmd.config.schema import (
         training_schema,
     )
-    from deepmd.train.input import (
+    from deepmd.train.session.input import (
         training_arguments,
     )
 

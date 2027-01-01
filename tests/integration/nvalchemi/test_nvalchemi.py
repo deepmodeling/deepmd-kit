@@ -46,6 +46,9 @@ from nvalchemi.neighbors import (
 from deepmd import (
     infer,
 )
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.dpmodel import (
     build,
 )
@@ -58,23 +61,21 @@ from deepmd.integrations.ase import (
 from deepmd.integrations.nvalchemi import (
     DeePMDModelWrapper,
 )
-from deepmd.structures import (
-    AtomicFrames,
-)
-
-from ...cases.models.canonical import (
-    _CONFIG,
-    _model,
-)
-from ...cases.models.dpa1 import (
+from tests.cases.compositions.long_range import _config as long_range_config
+from tests.cases.model_inputs.dpa1 import (
     SMALL_DPA1_CONFIG,
 )
-from ...cases.models.dpa4c import (
+from tests.cases.model_inputs.dpa4 import (
+    THREE_BLOCK_CONFIG,
+    three_block_model,
+)
+from tests.cases.model_inputs.dpa4c import (
     _compressed_config,
 )
-from ...cases.models.long_range import _config as long_range_config
-from ...cases.models.water_model import (
+from tests.cases.model_inputs.water import (
     _config,
+)
+from tests.support.checkpoint.writing import (
     _write_checkpoint,
 )
 
@@ -305,11 +306,13 @@ def test_shared_cpu_metadata() -> None:
 def test_magnetic_batch() -> None:
     """Native moments remain differentiable inside an inference context."""
     # The two hosts can traverse the same neighbors in different orders.
-    config = copy.deepcopy(_CONFIG)
+    config = copy.deepcopy(THREE_BLOCK_CONFIG)
     for block in ("descriptor", "fitting_net"):
         config[block]["precision"] = "float64"
     with (
-        infer.open_session(_model("spin", config), device="cpu") as potential,
+        infer.open_session(
+            three_block_model("spin", config, device=env.DEVICE), device="cpu"
+        ) as potential,
         DeePMDModelWrapper(potential, atomic_number_to_type={8: 0, 1: 2}) as model,
     ):
         batch = _batch(model, 3)

@@ -20,57 +20,57 @@ import torch
 from deepmd.atomistic.cell import (
     validate_cells,
 )
-from deepmd.dpmodel.array_api import (
-    xp_check_all,
-    xp_type_indices,
+from deepmd.atomistic.neighbors import (
+    NeighborList,
 )
-from deepmd.dpmodel.atomic_model.geometry import (
+from deepmd.dpmodel.composition.evaluation.model import (
+    model_uses_bounded_neighbors,
+)
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
+from deepmd.dpmodel.fitting.projection.site_outputs import (
+    OutputVariableDef,
+)
+from deepmd.dpmodel.neighbor.local.graph import (
+    ImageEdges,
+    NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.neighborhood import (
     BoundedGeometry,
     assemble_bounded_graph,
     check_external_neighbors,
     check_single_domain_ownership,
     restore_model_output,
 )
-from deepmd.dpmodel.model.base_model import (
-    model_uses_bounded_neighbors,
-)
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
-    build_bounded_graph,
-    has_periodic_topology,
-)
-from deepmd.dpmodel.neighbor.graph.builder import (
-    ImageEdges,
-)
-from deepmd.dpmodel.neighbor.graph.frames import (
-    bind_molecular_edges,
-)
-from deepmd.dpmodel.neighbor.graph.selection import (
+from deepmd.dpmodel.neighbor.local.selection import (
     ordered_edge_view,
 )
-from deepmd.dpmodel.neighbor.neighbor_list import (
-    NeighborList,
+from deepmd.dpmodel.neighbor.local.sites import (
+    bind_molecular_edges,
 )
-from deepmd.dpmodel.output_def import (
-    OutputVariableDef,
+from deepmd.dpmodel.neighbor.topology.requirements import (
+    has_periodic_topology,
 )
-from deepmd.dpmodel.precision import (
-    get_xp_precision,
+from deepmd.execution.search import method as graph_builder
+from deepmd.execution.search.dense import (
+    build_bounded_graph,
 )
-from deepmd.execution.neighbor import (
-    graph_builder,
+from deepmd.execution.search.method import build_ranked_graph as device_ranked_graph
+from deepmd.tensors.array_api import (
+    xp_check_all,
+    xp_type_indices,
 )
-from deepmd.execution.neighbor.ranked import build_ranked_graph as device_ranked_graph
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.neighbor.graph.topology import (
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
+    from deepmd.dpmodel.neighbor.topology.requirements import (
         Topology,
     )
-    from deepmd.execution.binding import (
+    from deepmd.execution.binding.evaluator import (
         Evaluator,
-    )
-    from deepmd.structures import (
-        AtomicFrames,
     )
 
 
@@ -114,7 +114,7 @@ def check_owned_frames(
     )
 
     if communicator is not None and not is_fake(communicator):
-        from deepmd.execution.runtime.communication import (
+        from deepmd.execution.exchange.local import (
             check_local_communicator,
         )
 

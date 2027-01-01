@@ -46,12 +46,14 @@ from uuid import (
     uuid4,
 )
 
-from deepmd.files import (
-    append_file,
+from deepmd.files.identity import (
     check_output_paths,
 )
-from deepmd.loggers import (
+from deepmd.files.log_file import (
     log_destinations,
+)
+from deepmd.files.publication import (
+    append_file,
 )
 
 if TYPE_CHECKING:

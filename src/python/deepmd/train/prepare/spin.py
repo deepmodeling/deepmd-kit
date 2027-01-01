@@ -14,19 +14,19 @@ from functools import (
 
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
     DescrptDPA4,
 )
-from deepmd.dpmodel.descriptor.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
-from deepmd.dpmodel.fitting.dpa4_ener import (
+from deepmd.dpmodel.fitting.heads.dpa4_energy import (
     GLUFittingNet,
 )
-from deepmd.dpmodel.nn.expert_linear import (
+from deepmd.dpmodel.nn.experts.linear import (
     is_expert_parameter,
 )
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.layers.network import (
     residual_copies,
 )
 from deepmd.train.prepare.weights import (

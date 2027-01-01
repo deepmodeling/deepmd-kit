@@ -12,11 +12,11 @@ from functools import (
 
 import torch
 
-from deepmd.dpmodel.neighbor.contact_clamp import (
+from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     CONTACT_BIN_SCALE,
     ContactClamp,
 )
-from deepmd.execution.runtime.device import (
+from deepmd.execution.runtime.target import (
     is_nvidia,
 )
 
@@ -24,7 +24,7 @@ from deepmd.execution.runtime.device import (
 @cache
 def _has_contact_kernel(name: str) -> bool:
     """Check the registered CUDA implementation for a contact record overload."""
-    from deepmd.execution.runtime.cxx_op import (
+    from deepmd.execution.kernels.matching.registration import (
         has_op,
     )
 

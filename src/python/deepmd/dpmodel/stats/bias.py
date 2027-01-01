@@ -12,17 +12,13 @@ from collections.abc import (
 
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
+from deepmd.atomistic.frames import (
+    InvalidFrameError,
 )
 from deepmd.dpmodel.elements.output_bias import (
     PresetTypeCheck,
     make_preset_out_bias,
     override_assigned_bias,
-)
-from deepmd.dpmodel.stats.cache import (
-    load_output_stats,
-    save_output_stats,
 )
 from deepmd.dpmodel.stats.output import (
     broadcast_output_scale,
@@ -37,14 +33,12 @@ from deepmd.dpmodel.stats.output import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatBatch,
+    StatCache,
     StatSample,
     StatSampler,
 )
-from deepmd.files.paths import (
-    DPPath,
-)
-from deepmd.structures import (
-    InvalidFrameError,
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 log = logging.getLogger(__name__)
@@ -74,7 +68,7 @@ def collect_observed_types(
         Sorted list of observed element symbols. Negative virtual atom types
         and indices outside ``type_map`` are ignored.
     """
-    from deepmd.dpmodel.elements import (
+    from deepmd.atomistic.elements import (
         sort_element_type,
     )
 
@@ -167,9 +161,12 @@ def _output_samples(
         index = len(rows)
         labeled = False
         for key in fields:
-            if (labels is None or "atom_" + key in labels) and row.get(
-                "find_atom_" + key
-            ):
+            atomic_reference = (
+                labels is None
+                or "atom_" + key in labels
+                or (key == "energy" and key in labels)
+            )
+            if atomic_reference and row.get("find_atom_" + key):
                 atomic[key].append(index)
                 labeled = True
             if (labels is None or key in labels) and row.get("find_" + key):
@@ -238,7 +235,7 @@ def compute_output_stats(
     merged: Callable[[], list[dict]] | list[dict],
     ntypes: int,
     keys: str | list[str],
-    stat_file_path: DPPath | None = None,
+    stat_file_path: StatCache | None = None,
     rcond: float | None = None,
     preset_bias: dict[str, list[np.ndarray | None]] | None = None,
     model_forward: Callable | None = None,
@@ -330,7 +327,7 @@ def compute_output_stats(
             )
             for key in keys
         }
-        cached = load_output_stats(stat_file_path, settings)
+        cached = stat_file_path.load_output_stats(settings)
         # Undeclared outputs can be absent when no training label exists.
         if cached is not None and (labels is None or cached[0].keys() >= set(keys)):
             return cached
@@ -364,7 +361,7 @@ def compute_output_stats(
     )
 
     if stat_file_path is not None:
-        save_output_stats(stat_file_path, settings, bias, std)
+        stat_file_path.save_output_stats(settings, bias, std)
     return bias, std
 
 

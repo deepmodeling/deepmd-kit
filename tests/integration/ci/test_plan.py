@@ -6,6 +6,9 @@ import tomllib
 import pytest
 import yaml
 
+from tests.cases.data.paths import (
+    REPO_ROOT,
+)
 from tools.ci.results.gate import (
     incomplete,
     verify_run,
@@ -19,10 +22,6 @@ from tools.ci.scheduling.plan import (
 )
 from tools.ci.testing.verify_suite import (
     digest,
-)
-
-from ...cases.paths import (
-    REPO_ROOT,
 )
 
 

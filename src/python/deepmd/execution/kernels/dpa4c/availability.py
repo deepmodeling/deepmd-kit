@@ -7,11 +7,9 @@ from typing import (
 
 import torch
 
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
 from deepmd.execution.runtime.target import (
     backend_device_type,
+    is_nvidia,
 )
 
 

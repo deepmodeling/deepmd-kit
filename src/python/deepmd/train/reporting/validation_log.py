@@ -13,7 +13,7 @@ from typing import (
     ClassVar,
 )
 
-from deepmd.config.arguments.validation import (
+from deepmd.train.options.validation import (
     FullValidationMetricProfile,
     MetricFamily,
 )

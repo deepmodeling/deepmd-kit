@@ -19,27 +19,27 @@ from typing import (
 import array_api_compat
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
+from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
     DynamicRadialDegreeMixer,
     SO2Convolution,
     SO2Linear,
     destination_operand,
 )
-from deepmd.dpmodel.precision import (
-    get_xp_precision,
-)
-from deepmd.execution.kernels.dispatch import (
+from deepmd.execution.kernels.device.nv.launch.policy import (
     cuda_infer_level,
     cuda_train_enabled,
     use_cute_infer,
     use_cutile_infer,
 )
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
 from deepmd.execution.runtime.precision import (
     evaluation_amp_enabled,
     supports_block_kernels,
+)
+from deepmd.execution.runtime.target import (
+    is_nvidia,
 )
 
 from .so2 import (
@@ -54,10 +54,10 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
     )
-    from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+    from deepmd.dpmodel.descriptor.dpa4.network.functions import (
         DPA4Functions,
     )
 
@@ -88,12 +88,12 @@ def bind_diagonal_matmul(layer: SO2Linear, target: KernelTarget) -> Callable:
     # coefficient block is aligned to its output tile.
     kernel = None
     if max(target.infer, target.train) >= 1:
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-            TRITON_AVAILABLE,
-        )
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_block_gemm import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_block_gemm import (
             block_diag_gemm,
             slices_supported,
+        )
+        from deepmd.execution.kernels.device.nv.launch.triton_operands import (
+            TRITON_AVAILABLE,
         )
 
         if TRITON_AVAILABLE and slices_supported(layer._block_diag_slices):
@@ -131,7 +131,7 @@ def bind_mix_compact(layer: DynamicRadialDegreeMixer, target: KernelTarget) -> C
         and uniform_mixer(layer)
         and layer.mmax == 1
     ):
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.radial_mix import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.radial_mix import (
             radial_mix_block,
         )
 
@@ -459,7 +459,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     rotate_to_local_fn = None
     rotate_back_fn = None
     if max(target.infer, target.train) >= 1:
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotation import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.so2_rotation import (
             rotate_back_block_so2,
             rotate_back_dense,
             rotate_to_local_block,
@@ -480,19 +480,19 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     triton_value_path = None
     cutile_value_path = None
     if target.infer >= 2:
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_value_path import (
             make_triton_value_path,
         )
 
         triton_value_path = make_triton_value_path(layer, infer_level=target.infer)
     elif use_cute:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cute import (
+        from deepmd.execution.kernels.device.nv.dpa4.cute.operator import (
             make_cute_value_path,
         )
 
         cute_value_path = make_cute_value_path(layer)
     elif use_cutile:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cutile.so2_value_path import (
+        from deepmd.execution.kernels.device.nv.dpa4.cutile.so2_value_path import (
             make_cutile_value_path,
         )
 
@@ -502,7 +502,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     # Its factory checks both the degree layout and the hidden width.
     triton_rotate_mix = None
     if max(target.infer, target.train) >= 1:
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_value_path import (
             make_triton_rotate_mix,
         )
 
@@ -511,7 +511,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     # Training fuses the value path up to attention aggregation.
     cuda_value_train = None
     if cuda_train_enabled():
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.so2_value import (
             make_cuda_so2_value,
         )
 
@@ -529,7 +529,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     flash_atten_fn = None
     flash_atten_train_fn = None
     if flash_layout and use_cutile:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cutile.flash_atten import (
+        from deepmd.execution.kernels.device.nv.dpa4.cutile.flash_attention import (
             flash_atten_aggregate,
             flash_layout_supported,
         )
@@ -537,7 +537,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
         if flash_layout_supported(layer.so2_focus_dim, layer.n_atten_head):
             flash_atten_fn = flash_atten_aggregate
     if flash_layout and (use_triton or target.train >= 1):
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.flash_atten import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.attention.flash_attention import (
             flash_atten_aggregate,
         )
 
@@ -550,7 +550,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     # and aggregation operators and forms its own logits.
     cuda_conv_fn = None
     if cuda_infer_level() >= 2 and flash_layout:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv import (
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.so2_conv import (
             make_cuda_so2_conv,
         )
 
@@ -561,12 +561,12 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     # Segment softmax and flash aggregation share destination CSR rows.
     segment_softmax_fn = None
     if max(target.infer, target.train) >= 1 and layer.compute_precision == "float32":
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-            TRITON_AVAILABLE,
-        )
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.attention.segment_softmax import (
             MAX_CHANNELS,
             _segment_softmax_for_target,
+        )
+        from deepmd.execution.kernels.device.nv.launch.triton_operands import (
+            TRITON_AVAILABLE,
         )
 
         channels = layer.attn_n_focus * layer.n_atten_head
@@ -582,7 +582,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     elif triton_value_path is not None and flash_atten_fn is not None:
         # Without flash aggregation the inverse rotation needs the
         # dense matrix, even if the forward rotation accepts packed rows.
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.wigner_runs import (
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.wigner_runs import (
             WignerRuns,
             op_available,
         )

@@ -15,10 +15,10 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.neighbor.region import (
+from deepmd.atomistic.cell import (
     cell_volume,
 )
-from deepmd.structures import (
+from deepmd.atomistic.frames import (
     AtomicFrames,
 )
 

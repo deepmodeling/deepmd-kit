@@ -14,11 +14,11 @@ from typing import (
 
 import numpy as np
 
-from deepmd.numeric import (
-    is_real_dtype,
-)
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     QuantitySpec,
+)
+from deepmd.tensors.dtypes import (
+    is_real_dtype,
 )
 from dpa_adapt.data.errors import (
     DPAConditionError,
@@ -43,10 +43,10 @@ if TYPE_CHECKING:
         Path,
     )
 
-    from deepmd.data.batch import (
+    from deepmd.data.reading.batch import (
         SampleBatch,
     )
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
     from dpa_adapt.data.samples import (

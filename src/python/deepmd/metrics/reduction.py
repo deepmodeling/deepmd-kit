@@ -16,7 +16,7 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     Array,
 )
 

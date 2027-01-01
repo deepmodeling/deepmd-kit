@@ -32,9 +32,11 @@ from dpdata.periodic_table import (
     ELEMENTS,
 )
 
-from deepmd.files import (
+from deepmd.files.identity import (
     check_directory_inputs,
     file_identity,
+)
+from deepmd.files.publication import (
     staged_directory,
 )
 from dpa_adapt.data.labels import (

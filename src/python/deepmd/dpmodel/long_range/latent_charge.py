@@ -11,61 +11,63 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
+from deepmd.atomistic.cell import (
+    check_periodic_cells,
 )
-from deepmd.dpmodel.array_api import (
-    Array,
-    to_numpy_array,
-)
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.charge_state import (
     CHARGE_STATE_WIDTH,
     validate_charge_state,
 )
-from deepmd.dpmodel.fitting.latent_charge import (
+from deepmd.dpmodel.definition.versions import (
+    check_version_compatibility,
+)
+from deepmd.dpmodel.long_range.charge_net import (
     LatentChargeFitting,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.long_range.interaction import (
+    BaseLongRange,
+)
+from deepmd.dpmodel.neighbor.local.graph import (
+    frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
+    DomainPairs,
+    PairGraph,
+)
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
     PME_MESH,
-    PairGraph,
-    check_periodic_cells,
-    frame_id_from_n_node,
     k_grid_bounds_of_cells,
-    segment_sum,
-)
-from deepmd.dpmodel.neighbor.graph.pair_graph import (
-    DomainPairs,
-)
-from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
     validate_k_grid_bounds,
 )
-from deepmd.dpmodel.nn.module import (
+from deepmd.dpmodel.nn.state.module import (
     cached_inference_weights,
     set_buffer,
 )
-from deepmd.dpmodel.nn.seed import (
+from deepmd.dpmodel.nn.state.seed import (
     child_seed,
 )
-from deepmd.dpmodel.options.interactions import (
+from deepmd.dpmodel.options.model.long_range import (
     CHARGE_NET_NEURON,
     CHARGE_TARGET_SOURCES,
     PME_ORDER,
 )
-from deepmd.dpmodel.stats import (
+from deepmd.dpmodel.stats.moments import (
     DEFAULT_STAT_PROTECT,
 )
 from deepmd.dpmodel.stats.samples import (
+    StatCache,
     StatSampler,
 )
-from deepmd.files.paths import (
-    DPPath,
+from deepmd.tensors.array_api import (
+    Array,
+    to_numpy_array,
+)
+from deepmd.tensors.segments import (
+    segment_sum,
 )
 
-from .base_long_range import (
-    BaseLongRange,
-)
 from .kernel import (
     COULOMB_CONSTANT,
     BaseInteractionKernel,
@@ -105,7 +107,7 @@ class LatentChargeLongRange(BaseLongRange):
     with the energy fitting; padding and atoms owned by another rank carry no
     charge. For a non-periodic batch the energy is the direct sum over the
     pairs of atoms of each frame listed by the
-    :data:`~deepmd.dpmodel.neighbor.graph.ALL_PAIRS` topology, each
+    :data:`~deepmd.dpmodel.neighbor.topology.all_pairs.ALL_PAIRS` topology, each
     unordered pair once; for a periodic batch (with ``periodic=True``) it is
     the lattice sum of the kernel over the images of the cell, evaluated in
     reciprocal space (see :mod:`~deepmd.dpmodel.long_range.reciprocal`),
@@ -146,7 +148,7 @@ class LatentChargeLongRange(BaseLongRange):
     periodic
         Whether the module serves periodic systems: it then declares a
         reciprocal-space topology beside
-        :data:`~deepmd.dpmodel.neighbor.graph.ALL_PAIRS` and evaluates
+        :data:`~deepmd.dpmodel.neighbor.topology.all_pairs.ALL_PAIRS` and evaluates
         a batch by its cells. Non-periodic batches keep working.
     kspace_tolerance
         The relative weight of the slowest-decaying kernel mode at the
@@ -756,7 +758,7 @@ class LatentChargeLongRange(BaseLongRange):
         self,
         merged: Callable[[], list[dict]] | list[dict],
         protection: float = DEFAULT_STAT_PROTECT,
-        stat_file_path: DPPath | None = None,
+        stat_file_path: StatCache | None = None,
     ) -> None:
         defer_grid = isinstance(merged, StatSampler) and merged.defer_grid
         if not defer_grid and self.needs_grid_stats():
@@ -771,7 +773,7 @@ class LatentChargeLongRange(BaseLongRange):
         self,
         merged: Callable[[], list[dict]] | list[dict],
         protection: float = DEFAULT_STAT_PROTECT,
-        stat_file_path: DPPath | None = None,
+        stat_file_path: StatCache | None = None,
     ) -> None:
         """Collect input moments independently of the task's reciprocal grid."""
         self.charge_net.compute_input_stats(

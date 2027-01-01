@@ -5,14 +5,13 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.data.array.reader import (
-    DeepmdData,
-)
-from deepmd.train.loss import (
+from deepmd.train.loss.potential.energy import (
     EnergyLoss,
 )
-
-from ....cases.paths import (
+from deepmd.train.sampling.npy.stream import (
+    DeepmdData,
+)
+from tests.cases.data.paths import (
     EXAMPLES,
 )
 

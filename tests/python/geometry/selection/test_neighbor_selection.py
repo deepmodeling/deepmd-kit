@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Model-level neighbor limits and command-line statistics on NPY geometry."""
-
 import copy
 from pathlib import (
     Path,
@@ -9,51 +7,28 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.cli.neighbor_stat import (
-    neighbor_stat,
-)
-from deepmd.data.sources import (
-    DataSelection,
-)
-from deepmd.dpmodel.descriptor.base_descriptor import (
-    BaseDescriptor,
-)
-from deepmd.dpmodel.model.base_model import (
+from deepmd.dpmodel.composition.evaluation.model import (
     BaseModel,
 )
-from deepmd.dpmodel.neighbor.update_sel import (
+from deepmd.dpmodel.descriptor.representation.backbone import (
+    BaseDescriptor,
+)
+from deepmd.train.prepare.neighbors import (
     UpdateSel,
 )
-from deepmd.train.input import (
+from deepmd.train.sampling.plan.sources import (
+    DataSelection,
+)
+from deepmd.train.session.input import (
     normalize,
 )
-
-
-def test_periodic_image_counts_with_absent_type(tmp_path: Path) -> None:
-    """Only the real atom contributes periodic self images to the simple cubic cell."""
-    frame = tmp_path / "set.000"
-    frame.mkdir()
-    (tmp_path / "type.raw").write_text("0 0\n")
-    (tmp_path / "type_map.raw").write_text("H\nO\n")
-    np.save(frame / "coord.npy", np.zeros((1, 6)))
-    np.save(frame / "box.npy", np.eye(3).reshape(1, 9))
-    np.save(frame / "real_atom_types.npy", [[0, -1]])
-    shells = np.mgrid[-4:5, -4:5, -4:5]
-    squared = np.sum(shells**2, axis=0)
-    for rcut, mixed in ((0.5, True), (1.001, False), (4.001, False)):
-        minimum, counts = neighbor_stat(
-            system=str(tmp_path), rcut=rcut, type_map=["H", "O"], mixed_type=mixed
-        )
-        assert minimum == 1.0
-        total = np.count_nonzero((squared > 0) & (squared < rcut**2))
-        np.testing.assert_array_equal(counts, [total] if mixed else [total, 0])
 
 
 @pytest.mark.parametrize(
     ("descriptor", "expected"),
     [
         ({"type": "dpa1", "rcut": 6.0}, 28),
-        ({"type": "se_e2_a", "rcut": 6.0, "sel": [16, 16]}, [16, 16]),
+        ({"type": "se_e2_a", "rcut": 6.0, "sel": [20, 24]}, [20, 24]),
         (
             {
                 "type": "hybrid",

@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+from dataclasses import (
+    replace,
+)
+
+import numpy as np
+import pytest
+
+from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
+    EdgeCache,
+    _edge_cache_from_arrays,
+    apply_edge_mask,
+    edge_cache_to_dtype,
+    restrict_edge_cache,
+)
+
+
+def test_fused_builders_replace_reference_and_initialize_step_cache() -> None:
+    calls: dict[str, int] = {"radial": 0, "wigner": 0}
+    keep_seen: list[np.ndarray] = []
+
+    def unexpected_reference(_: np.ndarray) -> np.ndarray:
+        raise AssertionError("the reference builder must not run")
+
+    def fused_radial(
+        edge_len: np.ndarray, edge_keep: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        calls["radial"] += 1
+        keep_seen.append(edge_keep.copy())
+        edge_env = 2.0 * edge_len * edge_keep
+        edge_rbf = np.concatenate([edge_len, edge_len * edge_len], axis=-1)
+        return edge_env, edge_rbf * edge_keep
+
+    def fused_wigner(quaternion: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        calls["wigner"] += 1
+        marker = np.arange(quaternion.shape[0], dtype=quaternion.dtype)[:, None, None]
+        return marker + 1.0, -(marker + 1.0)
+
+    cache = _edge_cache_from_arrays(
+        type_ebed=np.array([[1.0, 2.0], [3.0, 5.0], [7.0, 11.0]]),
+        edge_index=np.array([[1, 2, 0], [0, 0, 1]], dtype=np.int64),
+        edge_vec=np.array([[3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 2.0]]),
+        edge_mask=np.array([True, False, True]),
+        compute_dtype=np.float64,
+        eps=1.0e-12,
+        deg_norm_floor=1.0,
+        read_distance=None,
+        edge_envelope=unexpected_reference,
+        radial_basis=unexpected_reference,
+        random_gamma=False,
+        wigner_calc=fused_wigner,
+        fused_radial=fused_radial,
+    )
+
+    assert calls == {"radial": 1, "wigner": 1}
+    np.testing.assert_array_equal(keep_seen[0], np.array([[1.0], [0.0], [1.0]]))
+    np.testing.assert_allclose(cache.edge_env, np.array([[6.0], [0.0], [4.0]]))
+    np.testing.assert_allclose(
+        cache.edge_rbf,
+        np.array([[3.0, 9.0], [0.0, 0.0], [2.0, 4.0]]),
+    )
+    np.testing.assert_allclose(cache.D_full[:, 0, 0], np.array([1.0, 2.0, 3.0]))
+    np.testing.assert_allclose(cache.Dt_full[:, 0, 0], np.array([-1.0, -2.0, -3.0]))
+    assert cache.csr_cache == {}
+
+    cache.csr_cache["dst"] = (np.array([0, 2, 1]), np.array([0, 2, 3, 3]))
+    cache.wigner_runs[2] = object()
+    converted = edge_cache_to_dtype(cache, np.float32)
+    assert converted.wigner_runs == {}
+    assert 2 in cache.wigner_runs
+    assert converted.csr_cache is not cache.csr_cache
+    assert converted.csr_cache["dst"] is cache.csr_cache["dst"]
+
+    cache.csr_cache = None
+    assert edge_cache_to_dtype(cache, np.float32).csr_cache is None
+
+
+def test_apply_edge_mask_folds_once_and_skips_unmasked_cache() -> None:
+    """Explicit masks zero invalid envelopes once without mutating the input."""
+    env = np.array([[0.4], [np.nan], [0.8]], dtype=np.float64)
+    unmasked = EdgeCache(
+        src=np.array([0, 1, 2], dtype=np.int64),
+        dst=np.array([1, 2, 0], dtype=np.int64),
+        edge_type_feat=np.zeros((3, 2), dtype=np.float64),
+        edge_vec=np.ones((3, 3), dtype=np.float64),
+        edge_len=np.ones((3, 1), dtype=np.float64),
+        edge_rbf=np.ones((3, 2), dtype=np.float64),
+        edge_env=np.array([[0.4], [0.6], [0.8]], dtype=np.float64),
+        deg=np.ones(3, dtype=np.float64),
+        inv_sqrt_deg=np.ones((3, 1, 1), dtype=np.float64),
+    )
+    assert apply_edge_mask(unmasked) is unmasked
+
+    for mask in (
+        np.array([1.0, 0.0, 1.0], dtype=np.float64),
+        np.array([[True], [False], [True]]),
+    ):
+        raw = replace(unmasked, edge_env=env.copy(), edge_mask=mask)
+        folded = apply_edge_mask(raw)
+        assert folded.edge_mask is None
+        assert apply_edge_mask(folded) is folded
+        np.testing.assert_array_equal(
+            folded.edge_env, np.array([[0.4], [0.0], [0.8]], dtype=np.float64)
+        )
+        assert raw.edge_mask is mask
+        assert np.isnan(raw.edge_env[1, 0])
+
+
+@pytest.mark.parametrize(("n_nodes", "expected_edges"), [(0, 0), (1, 2)])
+def test_restrict_edge_cache_empty_graph_guards(
+    n_nodes: int, expected_edges: int
+) -> None:
+    """Zero-node restrictions emit no tail rows; nonempty graphs keep two guards."""
+    cache = _edge_cache_from_arrays(
+        type_ebed=np.zeros((n_nodes, 2), dtype=np.float64),
+        edge_index=np.empty((2, 0), dtype=np.int64),
+        edge_vec=np.empty((0, 3), dtype=np.float64),
+        edge_mask=np.empty((0,), dtype=bool),
+        compute_dtype=np.float64,
+        eps=1.0e-12,
+        deg_norm_floor=0.25,
+        read_distance=None,
+        edge_envelope=lambda r, rcut=3.5: np.ones_like(r),
+        radial_basis=lambda r, rcut=3.5: np.ones((r.shape[0], 2), dtype=r.dtype),
+        random_gamma=False,
+        wigner_calc=lambda q: (
+            np.empty((q.shape[0], 1, 1), dtype=q.dtype),
+            np.empty((q.shape[0], 1, 1), dtype=q.dtype),
+        ),
+    )
+    restricted = restrict_edge_cache(
+        cache,
+        2.0,
+        deg_norm_floor=0.25,
+        edge_envelope=lambda r, rcut=2.0: np.ones_like(r),
+        radial_basis=lambda r, rcut=2.0: np.ones((r.shape[0], 2), dtype=r.dtype),
+    )
+    assert restricted.src.shape == (expected_edges,)
+    assert restricted.dst.shape == (expected_edges,)
+    assert restricted.deg.shape == (n_nodes,)
+    assert not restricted.edge_env.any()
+    assert not restricted.edge_rbf.any()
+
+
+def test_edge_cartesian_float16_small_eps_stays_finite() -> None:
+    """Half-precision blocks retain compute-precision edge_vec and avoid NaN norms."""
+    import torch
+
+    from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
+        DescrptDPA4,
+    )
+    from deepmd.execution.search.dense import (
+        build_neighbor_graph,
+    )
+
+    cache = _edge_cache_from_arrays(
+        type_ebed=np.zeros((2, 4), dtype=np.float32),
+        edge_index=np.array([[1, 0], [0, 1]], dtype=np.int64),
+        edge_vec=np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float32),
+        edge_mask=np.array([True, True]),
+        compute_dtype=np.float32,
+        eps=1e-8,
+        deg_norm_floor=0.25,
+        read_distance=None,
+        edge_envelope=lambda r: np.ones_like(r),
+        radial_basis=lambda r: np.ones((r.shape[0], 2), dtype=r.dtype),
+        random_gamma=False,
+        wigner_calc=None,
+    )
+    assert edge_cache_to_dtype(cache, np.float16).edge_vec.dtype == np.float32
+
+    desc = (
+        DescrptDPA4(
+            rcut=4.0,
+            ntypes=2,
+            channels=8,
+            lmax=1,
+            n_blocks=1,
+            edge_cartesian=True,
+            precision="float16",
+            eps=1e-8,
+            seed=7,
+        )
+        .cpu()
+        .eval()
+    )
+    for separation in (0.0, 1e-9):
+        coord = torch.tensor(
+            [[[0.0, 0.0, 0.0], [separation, 0.0, 0.0]]],
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        atype = torch.tensor([[0, 1]], dtype=torch.int64)
+        graph = build_neighbor_graph(coord, atype, None, 4.0)
+        out = desc.call_graph(graph, atype.reshape(-1)).invariant
+        (grad,) = torch.autograd.grad(out.sum(), coord)
+        assert torch.isfinite(out).all()
+        assert torch.isfinite(grad).all()

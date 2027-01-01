@@ -14,9 +14,9 @@ Predictions and features
 .. autoclass:: deepmd.infer.Session
    :members: prepare, predict, iter_batches, type_embeddings, close
 
-.. autoclass:: deepmd.structures.AtomicFrames
+.. autoclass:: deepmd.atomistic.frames.AtomicFrames
 
-.. autoclass:: deepmd.quantities.ModelOutputs
+.. autoclass:: deepmd.atomistic.quantities.ModelOutputs
    :members: valid
 
 Use :doc:`model deviation <test/model-deviation>` to compare energy
@@ -96,5 +96,5 @@ for setup and examples. For batches of simulations on one device, see
 
 .. autoclass:: deepmd.integrations.ase.SpinFilter
 
-.. autoclass:: deepmd.integrations.dpdata.DPDriver
+.. autoclass:: deepmd.integrations.dpdata.driver.DPDriver
    :members: label

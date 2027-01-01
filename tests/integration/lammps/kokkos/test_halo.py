@@ -15,23 +15,20 @@ import pytest
 from deepmd.deploy.package import (
     inspect,
 )
-
-from ....cases.deployment.expected import (
-    read_expected_ref,
-)
-from ..launch import (
+from tests.integration.lammps.fixtures.launch import (
     run_mpi,
     run_pair,
 )
-from ..models import (
+from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
     check_halo_model,
 )
-from ..systems import (
+from tests.integration.lammps.fixtures.systems import (
     write_lmp_data,
-)
-from .lattice import (
     write_migrating_lattice,
+)
+from tests.support.deployment.artifacts.expected import (
+    read_expected_ref,
 )
 
 pytestmark = [pytest.mark.kokkos, pytest.mark.mpi]

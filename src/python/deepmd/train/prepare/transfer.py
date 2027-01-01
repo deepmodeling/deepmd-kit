@@ -6,16 +6,25 @@ import copy
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
 )
-from deepmd.components import (
-    FITTING_TYPE_ALIASES,
+from deepmd.config.task_names import (
+    DEFAULT_TASK_KEY,
 )
-from deepmd.config.bridging import (
+from deepmd.dpmodel.definition.bridging import (
     BRIDGING_OPTIONS,
     bridge_index,
     resolve_bridging_options,
     route_canonical_learned_options,
 )
-from deepmd.config.output_bias import (
+from deepmd.dpmodel.definition.constraints import (
+    TASK_OPTIONS,
+    descriptor_leaves,
+)
+from deepmd.dpmodel.definition.names import (
+    FITTING_FIELD_ALIASES,
+    FITTING_TYPE_ALIASES,
+    canonical_fields,
+)
+from deepmd.dpmodel.definition.records import (
     normalize_preset_out_bias,
 )
 from deepmd.dpmodel.elements.output_bias import (
@@ -25,19 +34,6 @@ from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
     map_pair_exclude_types,
     source_rows_for_target_types,
-)
-from deepmd.dpmodel.options.common import (
-    canonical_fields,
-)
-from deepmd.dpmodel.options.composition import (
-    TASK_OPTIONS,
-    descriptor_leaves,
-)
-from deepmd.dpmodel.options.fitting import (
-    FITTING_FIELD_ALIASES,
-)
-from deepmd.options import (
-    DEFAULT_TASK_KEY,
 )
 from deepmd.train.prepare.inheritance import (
     project_network,

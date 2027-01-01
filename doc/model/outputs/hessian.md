@@ -130,7 +130,7 @@ from pathlib import Path
 import numpy as np
 
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 system = Path("datasets/hessian-rhf/H10C5N2O")
 data = system / "set.000"

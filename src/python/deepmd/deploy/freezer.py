@@ -33,8 +33,8 @@ from deepmd import (
     checkpoint,
     execution,
 )
-from deepmd.citation import (
-    model_citation_keys,
+from deepmd.atomistic.charge_state import (
+    CHARGE_STATE_TABLE_RANGES,
 )
 from deepmd.deploy.compression import (
     compress,
@@ -42,54 +42,60 @@ from deepmd.deploy.compression import (
 from deepmd.deploy.loader import (
     bind_entries,
 )
-from deepmd.deploy.package import (
+from deepmd.deploy.manifest import (
     Constant,
     Entry,
     Manifest,
     TensorSpec,
     frame_inputs,
+)
+from deepmd.deploy.package import (
     open_package,
     write,
 )
-from deepmd.device import (
-    parameter_placement,
-    resolve_device,
-)
-from deepmd.dpmodel.charge_state import (
-    CHARGE_STATE_TABLE_RANGES,
-)
-from deepmd.dpmodel.conditions import (
-    frame_default_values,
-)
-from deepmd.dpmodel.model.base_model import (
-    model_output_kind,
-)
-from deepmd.dpmodel.model.expert_merge import (
+from deepmd.dpmodel.assembly.expert_merge import (
     has_expert_router,
 )
-from deepmd.dpmodel.model.native_spin_model import (
-    NativeSpinModelBase,
+from deepmd.dpmodel.composition.evaluation.model import (
+    model_output_kind,
 )
-from deepmd.dpmodel.model.spin_model import (
+from deepmd.dpmodel.composition.models.deep_spin import (
     SpinModelBase,
 )
-from deepmd.execution.runtime import (
-    TORCH_VERSION,
-    torch,
+from deepmd.dpmodel.composition.models.native_spin import (
+    NativeSpinModelBase,
+)
+from deepmd.dpmodel.conditions.inputs import (
+    frame_default_values,
+)
+from deepmd.dpmodel.definition.citations import (
+    model_citation_keys,
+)
+from deepmd.dpmodel.nn.state.parameters import (
+    parameter_placement,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,
 )
-from deepmd.files import (
+from deepmd.execution.runtime.torch_version import (
+    TORCH_VERSION,
+    torch,
+)
+from deepmd.files.identity import (
     InputFile,
     check_output_paths,
-    staged_file_path,
 )
-from deepmd.loggers import (
+from deepmd.files.log_file import (
     log_destinations,
 )
-from deepmd.pretrained import (
+from deepmd.files.models import (
     resolve_model_path,
+)
+from deepmd.files.publication import (
+    staged_file_path,
+)
+from deepmd.tensors.device import (
+    resolve_device,
 )
 
 if TYPE_CHECKING:
@@ -99,14 +105,14 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.execution.compilers import (
-        Program,
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
     )
-    from deepmd.quantities import (
+    from deepmd.atomistic.quantities import (
         ModelOutputs,
     )
-    from deepmd.structures import (
-        AtomicFrames,
+    from deepmd.execution.binding.entry import (
+        Program,
     )
 
 log = logging.getLogger(__name__)
@@ -407,7 +413,7 @@ def _examples(
     model: torch.nn.Module,
     entries: tuple[tuple[execution.Request, execution.Target], ...],
 ) -> list[tuple[execution.Request, AtomicFrames, ModelOutputs]]:
-    from deepmd.execution.compilers import (
+    from deepmd.execution.binding.entry import (
         verification_frames,
     )
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPA4 and DPA4C descriptor settings."""
+"""DPA4 descriptor settings."""
 
 from collections.abc import (
     Mapping,
@@ -12,19 +12,27 @@ from dargs import (
     Argument,
 )
 
-from deepmd.dpmodel.options.descriptor.fields import (
+from deepmd.dpmodel.definition.names import (
     DESCRIPTOR_FIELD_ALIASES,
 )
-
-from ..common import (
-    ACTIVATION_CHOICES,
+from deepmd.dpmodel.options.layers import (
+    embedding,
+    environment,
+)
+from deepmd.dpmodel.options.layers.environment import (
     valid_pairs,
 )
-from ..experts import (
-    moe_argument,
+from deepmd.dpmodel.options.layers.radial import (
+    _DENSITY_FLOOR,
+    _ENV_EXP,
+    _FULL_NEIGHBORS,
+    _radial_basis,
 )
-from . import (
-    fields,
+from deepmd.dpmodel.options.layers.variants import (
+    ACTIVATION_CHOICES,
+)
+from deepmd.dpmodel.options.model.experts import (
+    moe_argument,
 )
 
 DEFAULT_ENV_EXP = (7, 5)
@@ -32,9 +40,6 @@ DEFAULT_SEL = 256
 DEFAULT_RADIAL_MLP = (0,)
 DEFAULT_SANDWICH_NORM = (False, True, True, False)
 DEFAULT_S2_ACTIVATION = (False, True)
-
-SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
-SUPPORTED_LMAX = (2, 3, 4)
 
 ATTN_RES_MODES = ("none", "independent", "dependent")
 RADIAL_SO2_MODES = ("none", "degree", "degree_channel")
@@ -50,6 +55,15 @@ def normalize_mode(
         allowed = ", ".join(map(repr, choices))
         raise ValueError(f"`{name}` must be one of {allowed}, got {value!r}")
     return mode
+
+
+def parse_depth_attn_res(full_attn_res: str, block_attn_res: str) -> tuple[str, str]:
+    """Resolve mutually exclusive unit and block histories."""
+    full = normalize_mode("full_attn_res", full_attn_res)
+    block = normalize_mode("block_attn_res", block_attn_res)
+    if full != "none" and block != "none":
+        raise ValueError("`full_attn_res` and `block_attn_res` cannot both be enabled")
+    return full, block
 
 
 def radial_mixing(mode: str, rank: int) -> tuple[str, int]:
@@ -69,18 +83,6 @@ def validate_dpa4_options(config: Mapping[str, Any]) -> None:
     )
 
 
-_DENSITY_FLOOR = (
-    "A positive value sets the normalization floor to this multiple of the "
-    "mean neighborhood mass measured during training. For each atom, sum the "
-    "squared cutoff weights of its neighbors to obtain this mass. The floor "
-    "limits amplification in sparse neighborhoods. "
-)
-
-_FULL_NEIGHBORS = (
-    "Use every eligible neighbor within each cutoff. You can omit ``sel``. "
-    "Values such as ``auto`` and ``auto:factor`` neither trigger a neighbor "
-    "survey nor affect normalization."
-)
 _ATTN_RES = (
     "The ``independent`` mode learns queries. The ``dependent`` mode derives "
     "queries from the current state. Select ``none`` to disable this attention."
@@ -89,146 +91,6 @@ _GRID_PATHS = (
     "A single value applies to all paths. Lists follow "
     "``[node_wise, message_node, ffn]``. The final readout is independent."
 )
-
-
-def _radial_basis() -> list[Argument]:
-    return [
-        Argument(
-            "basis_type",
-            str,
-            optional=True,
-            default="bessel",
-            doc=(
-                "Use ``bessel`` or ``gaussian`` to train the frequencies or centers. "
-                "Use ``bessel/fix`` or ``gaussian/fix`` to keep them fixed."
-            ),
-        ),
-        Argument(
-            "n_radial",
-            int,
-            optional=True,
-            default=16,
-            doc="Number of radial basis functions.",
-        ),
-    ]
-
-
-def descrpt_dpa4c_args() -> list[Argument]:
-    """Return the DPA4C descriptor arguments."""
-    return [
-        Argument("sel", str, optional=True, doc=_FULL_NEIGHBORS),
-        Argument(
-            "rcut",
-            [float, list[float]],
-            optional=True,
-            default=6.0,
-            doc=(
-                "Supply one positive cutoff in Å for all blocks or a non-increasing "
-                "list of ``n_blocks`` positive cutoffs in Å. The first cutoff sets "
-                "the range of the neighbor graph and radial basis. Each block uses "
-                "its own cutoff for messages."
-            ),
-        ),
-        Argument(
-            "channels",
-            int,
-            optional=True,
-            default=32,
-            doc=(
-                "Width of scalar and edge features. For standard profiles, "
-                f"choose from {', '.join(map(str, SUPPORTED_CHANNELS))}."
-            ),
-        ),
-        Argument(
-            "lmax",
-            int,
-            optional=True,
-            default=2,
-            doc=f"Maximum angular degree. Choose from {', '.join(map(str, SUPPORTED_LMAX))}.",
-        ),
-        *_radial_basis(),
-        Argument(
-            "radial_modes",
-            int,
-            optional=True,
-            default=0,
-            doc=(
-                "Number of shared radial profiles that each ordered pair of atom "
-                "types mixes with its own coefficients. At zero, each pair rescales "
-                "one shared radial function."
-            ),
-        ),
-        Argument(
-            "n_blocks",
-            int,
-            optional=True,
-            default=1,
-            doc=(
-                "Number of message-passing blocks, at least one. Each block adds "
-                "one hop to the receptive field. Use ``rcut`` to set each hop's range."
-            ),
-        ),
-        Argument(
-            "exclude_types",
-            list[list[int]],
-            optional=True,
-            default=[],
-            extra_check=valid_pairs,
-            doc=fields.EXCLUDE_TYPES,
-        ),
-        Argument(
-            "precision", str, optional=True, default="float32", doc=fields.PRECISION
-        ),
-        Argument("trainable", bool, optional=True, default=True, doc=fields.TRAINABLE),
-        Argument(
-            "add_chg_spin_ebd",
-            bool,
-            optional=True,
-            default=False,
-            doc=(
-                "Condition the central type embedding and the hidden state of "
-                "the ordered type-pair encoder on the frame. " + fields.CHARGE_SPIN
-            ),
-        ),
-        fields.default_chg_spin(
-            " The default also applies to isolated atoms without an explicit "
-            "reference condition. Compression requires a default and supports "
-            "one condition per request.",
-        ),
-        Argument(
-            "density_floor",
-            float,
-            optional=True,
-            default=0.0,
-            doc=_DENSITY_FLOOR + "Use zero for a fixed floor.",
-        ),
-        Argument(
-            "degree_channels",
-            [list[int], None],
-            optional=True,
-            default=None,
-            doc=(
-                "Supply 3 to 5 positive integer widths, one per degree starting "
-                "at zero. The first sets ``channels`` and must be a multiple of 8. "
-                "No width may exceed the first. The list length sets ``lmax`` to "
-                "that length minus one. Omit ``degree_channels`` to use the standard "
-                "profile derived from ``channels`` and ``lmax``, as required for native "
-                "spin and compression."
-            ),
-        ),
-        Argument(
-            "swiglu_width_multiple",
-            int,
-            optional=True,
-            default=8,
-            doc=(
-                "Round SwiGLU hidden widths up to a multiple of this positive "
-                "integer in the radial and pair encoders and, when enabled, the "
-                "charge and spin multiplicity embedding."
-            ),
-        ),
-        Argument("seed", [int, None], optional=True, default=None, doc=fields.SEED),
-    ]
 
 
 def descrpt_se_zm_args() -> list[Argument]:
@@ -282,13 +144,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             [int, list[int]],
             optional=True,
             default=list(DEFAULT_ENV_EXP),
-            doc=(
-                "C³ cutoff envelope exponents for the radial basis and messages, "
-                "in that order. A zero first entry disables the radial-basis "
-                "envelope. A single positive integer sets the message exponent "
-                "and disables the radial-basis envelope. Larger exponents give "
-                "weaker suppression."
-            ),
+            doc=_ENV_EXP,
         ),
         Argument(
             "channels",
@@ -813,19 +669,22 @@ def descrpt_se_zm_args() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc="Add the frame condition to the type embedding. " + fields.CHARGE_SPIN,
+            doc="Add the frame condition to the type embedding. "
+            + embedding.CHARGE_SPIN,
         ),
-        fields.default_chg_spin(" The default also applies during ``.pt2`` inference."),
+        embedding.default_chg_spin(
+            " The default also applies during ``.pt2`` inference."
+        ),
         Argument(
             "exclude_types",
             list[list[int]],
             optional=True,
             default=[],
             extra_check=valid_pairs,
-            doc=fields.EXCLUDE_TYPES,
+            doc=environment.EXCLUDE_TYPES,
         ),
         Argument(
-            "precision", str, optional=True, default="float32", doc=fields.PRECISION
+            "precision", str, optional=True, default="float32", doc=embedding.PRECISION
         ),
         Argument(
             "eps",
@@ -834,8 +693,10 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=1e-07,
             doc="Regularization constant for division and normalization.",
         ),
-        Argument("trainable", bool, optional=True, default=True, doc=fields.TRAINABLE),
-        Argument("seed", [int, None], optional=True, default=None, doc=fields.SEED),
+        Argument(
+            "trainable", bool, optional=True, default=True, doc=embedding.TRAINABLE
+        ),
+        Argument("seed", [int, None], optional=True, default=None, doc=embedding.SEED),
         moe_argument(
             "Mix experts in the block and readout FFNs. Routing depends on the "
             "task and, when enabled, the element and the frame's charge and spin "

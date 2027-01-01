@@ -24,14 +24,14 @@ from dpdata.plugins.deepmd import (
     register_spin,
 )
 
-from deepmd.data.array.columns import (
+from deepmd.data.npy.sets import (
     column_path,
     frame_count,
 )
-from deepmd.data.fields import (
+from deepmd.data.reading.fields import (
     validate_atom_types,
 )
-from deepmd.data.sources import (
+from deepmd.train.sampling.plan.sources import (
     DataSelection,
 )
 from dpa_adapt.data.errors import (

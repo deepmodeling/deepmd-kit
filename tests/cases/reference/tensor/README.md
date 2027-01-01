@@ -1,6 +1,6 @@
 # Dipole and polarizability reference
 
-`case.json` contains one periodic water frame and float64 predictions from the CPU PyTorch models at `ff78ea25652927d55a888ba6c433073aba02a125` (PyTorch 2.13.0, NumPy 2.3.5). The two model files contain portable array records, including the model definitions, weights and normalization statistics. Decode the `model` arrays with `read_weights` from `tests.cases.reference.weights`, load the weights with `BaseModel.deserialize` and restore the recorded neighborhood rule.
+`case.json` contains one periodic water frame and float64 predictions from the CPU PyTorch models at `ff78ea25652927d55a888ba6c433073aba02a125` (PyTorch 2.13.0, NumPy 2.3.5). The two model files contain portable array records, including the model definitions, weights and normalization statistics. Decode the `model` arrays with `read_weights` from `tests.cases.reference.inference.weights`, load the weights with `BaseModel.deserialize` and restore the recorded neighborhood rule.
 
 ## Reproduce the models
 

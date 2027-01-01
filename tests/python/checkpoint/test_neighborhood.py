@@ -19,21 +19,20 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
         checkpoint,
         infer,
     )
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.model.base_model import (
+    from deepmd.dpmodel.assembly.tasks import (
+        TaskModels,
+    )
+    from deepmd.dpmodel.composition.evaluation.model import (
         model_output_kind,
         model_uses_bounded_neighbors,
     )
-    from deepmd.dpmodel.tasks import (
-        TaskModels,
-    )
-    from deepmd.structures import (
-        AtomicFrames,
-    )
-
-    from ...cases.models.dpa1 import (
+    from tests.cases.model_inputs.dpa1 import (
         DPA1_CONFIG,
     )
 
@@ -114,11 +113,10 @@ def test_element_rows_survive_checkpoint(tmp_path: Path) -> None:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
-
-    from ...cases.models.dpa1 import (
+    from tests.cases.model_inputs.dpa1 import (
         DPA1_CONFIG,
     )
 

@@ -8,32 +8,32 @@ from dargs.dargs import (
     ArgumentKeyError,
 )
 
-from deepmd.config.bridging import (
-    expand_bridging_method,
-    resolve_bridging_options,
-)
-from deepmd.config.multi_task import (
-    task_models,
-)
-from deepmd.config.presets import (
-    resolve_model_input,
+from deepmd.config.task_names import (
+    resolve_task,
 )
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.neighbor.short_range import (
+from deepmd.dpmodel.assembly.sharing import (
+    task_models,
+)
+from deepmd.dpmodel.definition.bridging import (
+    expand_bridging_method,
+    resolve_bridging_options,
+)
+from deepmd.dpmodel.definition.presets import (
+    resolve_model_input,
+)
+from deepmd.dpmodel.options.model.short_range import (
     drop_retired_descriptor_options,
-)
-from deepmd.options import (
-    resolve_task,
-)
-from deepmd.train.input import (
-    normalize,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
-from deepmd.train.workflow import (
+from deepmd.train.session.input import (
+    normalize,
+)
+from deepmd.train.session.workflow import (
     resolve_training,
 )
 

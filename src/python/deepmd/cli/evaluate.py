@@ -12,7 +12,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.loggers import (
+from deepmd.cli.log_setup import (
     command_logging,
 )
 
@@ -96,7 +96,7 @@ def _embed(args: argparse.Namespace) -> None:
 
 
 def _neighbors(args: argparse.Namespace) -> None:
-    from .neighbor_stat import (
+    from deepmd.infer.analysis.neighbors import (
         neighbor_stat,
     )
 

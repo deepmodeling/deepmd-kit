@@ -20,11 +20,8 @@ from typing import (
 
 import torch
 
-from deepmd.device import (
+from deepmd.dpmodel.nn.state.parameters import (
     parameter_placement,
-)
-from deepmd.execution.runtime.device import (
-    is_nvidia,
 )
 from deepmd.execution.runtime.policy import (
     infer_amp_enabled,
@@ -46,6 +43,22 @@ class _Target(NamedTuple):
 
 
 _target: ContextVar[_Target | None] = ContextVar("kernel_target", default=None)
+
+
+def is_nvidia(device: torch.device | str) -> bool:
+    """Identify an NVIDIA target without probing a GPU during tracing.
+
+    PyTorch uses the CUDA device type and dispatch key for ROCm as well.
+    The target and PyTorch build identify the vendor independently of the
+    example tensors, visible devices and registered operators.
+    """
+    if isinstance(device, str):
+        device = torch.device(device)
+    return (
+        device.type == "cuda"
+        and torch.version.cuda is not None
+        and torch.version.hip is None
+    )
 
 
 def backend_device(device: torch.device | str | None = None) -> torch.device:

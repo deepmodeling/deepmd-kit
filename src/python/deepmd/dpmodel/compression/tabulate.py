@@ -5,12 +5,12 @@ from collections.abc import (
 
 import array_api_compat
 
-from deepmd.dpmodel.array_api import (
+from deepmd.dpmodel.definition.precision import (
+    is_half_precision,
+)
+from deepmd.tensors.array_api import (
     Array,
     xp_asarray_nodetach,
-)
-from deepmd.dpmodel.precision import (
-    is_half_precision,
 )
 
 

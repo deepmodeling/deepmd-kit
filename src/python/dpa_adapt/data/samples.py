@@ -25,16 +25,16 @@ from typing import (
 
 import numpy as np
 
-from deepmd.files import (
-    FileIdentity,
-    file_identity,
+from deepmd.atomistic.frames import (
+    AtomicFrames,
 )
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     ObservedValues,
     QuantitySpec,
 )
-from deepmd.structures import (
-    AtomicFrames,
+from deepmd.files.identity import (
+    FileIdentity,
+    file_identity,
 )
 from dpa_adapt.data.labels import (
     metadata,
@@ -62,17 +62,17 @@ if TYPE_CHECKING:
 
     import dpdata
 
-    from deepmd.data.batch import (
-        SampleBatch,
+    from deepmd.atomistic.frames import (
+        FrameRequirements,
     )
-    from deepmd.data.dataset import (
-        Dataset,
-    )
-    from deepmd.data.npy import (
+    from deepmd.data.npy.source import (
         NpySource,
     )
-    from deepmd.structures import (
-        FrameRequirements,
+    from deepmd.data.reading.batch import (
+        SampleBatch,
+    )
+    from deepmd.data.reading.dataset import (
+        Dataset,
     )
 
 
@@ -117,10 +117,10 @@ def open_sources(
     from deepmd.data import (
         open_dataset,
     )
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
-    from deepmd.data.paths import (
+    from deepmd.data.reading.paths import (
         process_systems,
     )
 
@@ -253,11 +253,11 @@ def source_batches(
     include: np.ndarray | None = None,
 ) -> Iterator[SampleBatch]:
     """Read the requested conditions and references in the same physical window."""
-    from deepmd.data.batch import (
+    from deepmd.data.reading.batch import (
         FrameSelection,
         SampleBatch,
     )
-    from deepmd.infer.batching import (
+    from deepmd.data.reading.windows import (
         windows,
     )
 

@@ -36,7 +36,6 @@ from typing import (
 
 from deepmd import (
     checkpoint,
-    sampling_rng,
 )
 from deepmd.checkpoint.archive import (
     write_snapshot,
@@ -49,29 +48,29 @@ from deepmd.checkpoint.tasks import (
     shared_links,
     task_state,
 )
-from deepmd.data.progress import (
-    DATA_PROGRESS_CHECKPOINT_KEY,
-)
-from deepmd.files import (
-    check_output_paths,
-)
-from deepmd.loggers import (
-    log_destinations,
-)
-from deepmd.options import (
+from deepmd.config.task_names import (
     DEFAULT_TASK_KEY,
     validate_tasks,
 )
-from deepmd.pretrained import (
+from deepmd.files.identity import (
+    check_output_paths,
+)
+from deepmd.files.log_file import (
+    log_destinations,
+)
+from deepmd.files.models import (
     resolve_model_path,
 )
-from deepmd.train.progress import (
-    EMA_CHECKPOINT_KEY,
+from deepmd.train.progress.result import (
     PublishedCheckpoint,
+)
+from deepmd.train.progress.sampling import (
+    DATA_PROGRESS_CHECKPOINT_KEY,
 )
 from deepmd.train.progress.storage import (
     checkpoint_files,
 )
+from deepmd.train.sampling.plan import rng as sampling_rng
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -81,14 +80,14 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.config.multi_task import (
+    from deepmd.checkpoint.tasks import (
+        CheckpointHead,
+    )
+    from deepmd.dpmodel.assembly.sharing import (
         SharedGroup,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
-    )
-    from deepmd.options import (
-        CheckpointHead,
     )
     from deepmd.train.progress.storage import (
         CheckpointStore,
@@ -99,14 +98,14 @@ if TYPE_CHECKING:
     from deepmd.train.reporting.selection import (
         ValidationProposal,
     )
-    from deepmd.train.tasks import (
-        TrainingTask,
-    )
-    from deepmd.train.update.amp import (
+    from deepmd.train.schedule.precision import (
         TrainingAmpPolicy,
     )
-    from deepmd.train.update.ema import (
+    from deepmd.train.session.ema import (
         ModelEMA,
+    )
+    from deepmd.train.session.tasks import (
+        TrainingTask,
     )
 
 log = logging.getLogger(__name__)
@@ -114,6 +113,7 @@ log = logging.getLogger(__name__)
 type TrainingMode = Literal["init", "restart", "finetune"]
 
 _TRAINING_VERSION = 4
+EMA_CHECKPOINT_KEY = "ema"
 
 
 def check_finite_updates(
@@ -129,7 +129,7 @@ def check_finite_updates(
     """
     import torch
 
-    from deepmd.train.update.optimizer_state import (
+    from deepmd.train.optimizer.state import (
         nonfinite_flags,
     )
 
@@ -439,7 +439,7 @@ class TrainingSource:
         # Output checks may run in a different working directory. Preserve
         # the selected entry as well as any numbered target it points to.
         path = str(Path(path).absolute())
-        from deepmd.dpmodel.definition import (
+        from deepmd.dpmodel.definition.records import (
             MODEL_VERSION,
         )
 
@@ -812,7 +812,7 @@ class CheckpointWriter:
         """Collect the complete optimizer state alongside the chief's model."""
         model = self.wrapper.state_dict()
         if self.shard_optimizer:
-            from deepmd.train.update.zero import (
+            from deepmd.train.optimizer.zero import (
                 collect_optimizer_state,
             )
 
@@ -828,7 +828,7 @@ class CheckpointWriter:
         progress: dict[str, Any] | None = None,
         validation_state: dict[str, Any] | None = None,
     ) -> None:
-        from deepmd.train.update.ema import (
+        from deepmd.train.session.ema import (
             EMA_MODEL_STATE_KEY,
         )
 

@@ -25,19 +25,14 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.dpmodel.tasks import (
+from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
 from deepmd.metrics.reduction import (
     MetricTotal,
 )
-from deepmd.train.loop import (
-    Trainer,
-)
-from deepmd.train.progress import (
-    EMA_CHECKPOINT_KEY,
-)
 from deepmd.train.progress.checkpoint import (
+    EMA_CHECKPOINT_KEY,
     TrainingProgress,
     TrainingSource,
     optimizer_parameters,
@@ -45,8 +40,10 @@ from deepmd.train.progress.checkpoint import (
 from deepmd.train.reporting.selection import (
     TOPK_RECORDS_INFO_KEY,
 )
-
-from ....cases.training.checkpoint_guard import (
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from tests.support.training.publication import (
     checkpoint_trainer,
     validate_candidate,
 )
@@ -60,10 +57,10 @@ def trainer(tmp_path: Path) -> Iterator[Trainer]:
 
 def test_optimizer_group_is_valid_before_the_first_update() -> None:
     """Empty moments after an overflow do not erase the optimizer's update rule."""
-    from deepmd.train.update.hybrid_muon import (
+    from deepmd.train.optimizer.hybrid_muon import (
         HybridMuonOptimizer,
     )
-    from deepmd.train.update.optimizer import (
+    from deepmd.train.optimizer.plan import (
         OptimizerPlan,
     )
 
@@ -384,7 +381,7 @@ def test_checkpoint_rejects_nonfinite_update(trainer: Trainer) -> None:
 
 def test_failed_log_rollback_keeps_original_rows(tmp_path: Path) -> None:
     """Failure to truncate a partial append leaves a recoverable copy."""
-    from deepmd.files import (
+    from deepmd.files.publication import (
         append_file,
     )
 

@@ -21,8 +21,7 @@ from dpa_adapt.data.systems import (
     load_labels,
     system_inputs,
 )
-
-from ..fixtures.systems import (
+from tests.integration.dpa_adapt.fixtures.systems import (
     write_system,
 )
 

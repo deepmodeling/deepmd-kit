@@ -16,9 +16,8 @@ from dpa_adapt import (
 from dpa_adapt.data.errors import (
     DPADataError,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 
 @pytest.mark.cpu_ci
@@ -78,12 +77,11 @@ def test_selection_batch_rules_and_nested_systems(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Validate batch rules and preserve nested parent/child order without rediscovery."""
-    from deepmd.data import paths as data_paths
+    from deepmd.data.reading import paths as data_paths
     from dpa_adapt.neural.training import (
         training_selection,
     )
-
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
     )
 
@@ -153,7 +151,7 @@ def test_conditions_per_set(systems_npy: list[str]) -> None:
 @pytest.mark.cpu_ci
 def test_conditions_across_npy_sources(tmp_path: Path) -> None:
     """Expand a glob across systems while retaining a literal validation path."""
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
     )
 

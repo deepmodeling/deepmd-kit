@@ -12,10 +12,10 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.tasks import (
+from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.train.prepare.finetune import (
@@ -27,8 +27,7 @@ from deepmd.train.prepare.inheritance import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
-
-from ....cases.paths import (
+from tests.cases.data.paths import (
     EXAMPLES,
 )
 

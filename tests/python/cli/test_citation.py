@@ -3,11 +3,15 @@
 
 import pytest
 
-from deepmd.citation import (
+from deepmd.cli.export import (
+    log_citations,
+)
+from deepmd.dpmodel.definition.citations import (
+    model_citation_keys,
+)
+from deepmd.files.citation import (
     SOFTWARE_KEY,
     bibliography,
-    log_citations,
-    model_citation_keys,
 )
 
 
@@ -88,7 +92,7 @@ def test_log_citations_deduplicates_selected_papers(
         }
     )
     assert keys == ["Li_2026_DPA4", "Zhang_2026_multitaskfinetuning"]
-    with caplog.at_level("INFO", logger="deepmd.citation"):
+    with caplog.at_level("INFO", logger="deepmd.cli.export"):
         log_citations([*keys, *keys])
     (message,) = caplog.messages
     entries = bibliography()

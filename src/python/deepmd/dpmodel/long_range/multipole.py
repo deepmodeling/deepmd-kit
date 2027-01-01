@@ -8,11 +8,13 @@ from typing import (
 
 import array_api_compat
 
-from deepmd.dpmodel.array_api import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
+    PairGraph,
+)
+from deepmd.tensors.array_api import (
     Array,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    PairGraph,
+from deepmd.tensors.segments import (
     segment_sum,
 )
 

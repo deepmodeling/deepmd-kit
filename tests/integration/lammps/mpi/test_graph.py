@@ -11,24 +11,26 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from ....cases.data import (
+from tests.cases.data import (
     nio,
     water,
 )
-from ....cases.deployment.expected import (
-    read_expected_ref,
-)
-from ..launch import (
+from tests.integration.lammps.fixtures.launch import (
     run_pair,
 )
-from ..models import (
+from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
 )
-from ..pair import (
+from tests.integration.lammps.fixtures.pair import (
     CENTROID_ORDER,
 )
-from ..systems import (
+from tests.integration.lammps.fixtures.reference import reference_eval as reference_eval
+from tests.integration.lammps.fixtures.systems import water_data as water_data
+from tests.integration.lammps.fixtures.systems import (
     write_lmp_data,
+)
+from tests.support.deployment.artifacts.expected import (
+    read_expected_ref,
 )
 
 pytestmark = pytest.mark.mpi

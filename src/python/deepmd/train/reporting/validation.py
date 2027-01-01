@@ -24,30 +24,18 @@ import torch.distributed as dist
 from deepmd import (
     execution,
 )
-from deepmd.config.arguments.validation import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE,
-    FullValidationMetricProfile,
-)
-from deepmd.config.training import (
-    DEFAULT_FULL_VAL_START,
-    full_validation_modes,
-    resolve_full_validation_start_step,
-    validate_full_validation_task,
-)
-from deepmd.data.fields import (
-    ATOM_ENER_COEFF,
-    ENERGY_LABELS,
-    MAGNETIC_FORCE_LABEL,
-)
-from deepmd.data.sampling import (
-    test_chunk_atoms,
-)
-from deepmd.device import (
-    to_torch_tensor,
-)
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.charge_state import (
     validate_charge_states,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
+from deepmd.atomistic.virial import (
+    stress_from_virial,
+    symmetric_part,
+)
+from deepmd.data.reading.windows import (
+    test_chunk_atoms,
 )
 from deepmd.execution.runtime import (
     env,
@@ -64,19 +52,31 @@ from deepmd.execution.runtime.policy import (
 from deepmd.metrics.errors import (
     compute_error_stat,
 )
-from deepmd.structures import (
-    AtomicFrames,
+from deepmd.metrics.reduction import (
+    WeightedMetrics,
 )
-from deepmd.train.loss.ener import (
+from deepmd.tensors.transfer import (
+    to_torch_tensor,
+)
+from deepmd.train.loss.potential.energy import (
     EnergyLoss,
     weighted_energy,
 )
-from deepmd.train.loss.ener_spin import (
+from deepmd.train.loss.potential.spin import (
     EnergySpinLoss,
 )
-from deepmd.train.loss.reduction import (
+from deepmd.train.loss.supervision.reduction import (
     has_labels,
     label_frames,
+)
+from deepmd.train.options.validation import (
+    DEFAULT_FULL_VAL_START,
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
+    FullValidationMetricProfile,
+    full_validation_modes,
+    resolve_full_validation_start_step,
+    validate_full_validation_task,
 )
 from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
@@ -84,6 +84,8 @@ from deepmd.train.progress.storage import (
     ema_path,
 )
 from deepmd.train.reporting.metrics import (
+    MetricResults,
+    check_sampled_metrics,
     metric_failure,
 )
 from deepmd.train.reporting.selection import (
@@ -94,12 +96,13 @@ from deepmd.train.reporting.selection import (
 from deepmd.train.reporting.validation_log import (
     validation_report,
 )
-from deepmd.train.tasks import (
-    failing_frame,
+from deepmd.train.sampling.delivery.fields import (
+    ATOM_ENER_COEFF,
+    ENERGY_LABELS,
+    MAGNETIC_FORCE_LABEL,
 )
-from deepmd.virial import (
-    stress_from_virial,
-    symmetric_part,
+from deepmd.train.session.tasks import (
+    failing_frame,
 )
 
 if TYPE_CHECKING:
@@ -108,23 +111,26 @@ if TYPE_CHECKING:
         Mapping,
     )
 
-    from deepmd.data.sources import (
-        TestSystem,
-    )
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
     )
     from deepmd.metrics.reduction import (
         MetricTotal,
     )
-    from deepmd.train.objective import (
+    from deepmd.train.sampling.delivery.batch import (
+        Batch,
+    )
+    from deepmd.train.sampling.plan.sources import (
+        TestSystem,
+    )
+    from deepmd.train.session.ema import (
+        ModelEMA,
+    )
+    from deepmd.train.session.objective import (
         TrainingObjective,
     )
-    from deepmd.train.tasks import (
+    from deepmd.train.session.tasks import (
         TrainingTask,
-    )
-    from deepmd.train.update.ema import (
-        ModelEMA,
     )
 
 
@@ -570,3 +576,32 @@ def build_full_validators(
         make(live, averaged=False) if live is not None else None,
         make(ema, averaged=True) if ema is not None else None,
     )
+
+
+def sampled_metrics(
+    task: TrainingTask,
+    objective: TrainingObjective,
+    batches: Iterator[Batch],
+    learning_rate: float,
+    step: int | None,
+) -> MetricResults:
+    """Merge observed counts across all windows before computing diagnostics."""
+    metrics = WeightedMetrics()
+    windows = []
+    for val_input, val_label in batches:
+        loss, _, diagnostics, _ = objective(
+            **val_input,
+            cur_lr=learning_rate,
+            label=val_label,
+            task_key=task.key,
+            collect_metrics="totals",
+        )
+        assert diagnostics is not None
+        metrics.merge(diagnostics.totals)
+        if diagnostics.peaks:
+            windows.append((diagnostics.selection, diagnostics.peaks))
+        del loss, diagnostics, val_input, val_label
+    valid_results = metrics.result()
+    task.loss.finish_validation(valid_results)
+    check_sampled_metrics(task, valid_results, windows, step=step)
+    return valid_results

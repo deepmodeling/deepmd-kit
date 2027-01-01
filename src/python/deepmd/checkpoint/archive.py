@@ -34,14 +34,16 @@ from deepmd.checkpoint.tasks import (
     shared_links,
     task_state,
 )
-from deepmd.files import (
-    InputFile,
-    check_output_paths,
-    staged_file_path,
-)
-from deepmd.options import (
+from deepmd.config.task_names import (
     DEFAULT_TASK_KEY,
     validate_tasks,
+)
+from deepmd.files.identity import (
+    InputFile,
+    check_output_paths,
+)
+from deepmd.files.publication import (
+    staged_file_path,
 )
 
 if TYPE_CHECKING:
@@ -51,10 +53,10 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.config.multi_task import (
+    from deepmd.dpmodel.assembly.sharing import (
         SharedGroup,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
 
@@ -105,7 +107,7 @@ class Checkpoint:
 
     def restore(self, name: str | None = None) -> torch.nn.Module:
         """Restore the ordinary model or one explicitly resolved formal task."""
-        from deepmd.dpmodel.tasks import (
+        from deepmd.dpmodel.assembly.tasks import (
             TaskModels,
         )
 
@@ -118,7 +120,7 @@ class Checkpoint:
 
     def restore_tasks(self, names: Iterable[str] | None = None) -> TaskModels:
         """Restore an ordered collection with its own sharing declarations."""
-        from deepmd.dpmodel.tasks import (
+        from deepmd.dpmodel.assembly.tasks import (
             TaskModels,
         )
 
@@ -287,7 +289,7 @@ def _snapshot(models: torch.nn.Module | dict[str, Any]) -> dict[str, Any]:
     if isinstance(models, dict) and "_extra_state" in models:
         return copy(models)
 
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
 
@@ -368,7 +370,7 @@ def _validated_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         decode_definitions,
         resolve_precisions,
     )
-    from deepmd.device import (
+    from deepmd.dpmodel.nn.state.parameters import (
         parameter_placement,
     )
 

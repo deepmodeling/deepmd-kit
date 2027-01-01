@@ -14,8 +14,10 @@ from pathlib import (
 
 import lmdb
 
-from deepmd.files import (
+from deepmd.files.identity import (
     check_directory_inputs,
+)
+from deepmd.files.publication import (
     staged_directory,
 )
 

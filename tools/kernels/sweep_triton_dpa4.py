@@ -9,15 +9,15 @@ Sweep one shape or the missing inference entries of a training checkpoint::
 For an explicit shape, --kernels accepts the inference groups and two training
 groups, point_train and gated_second_order. Each training triple denotes
 (BLOCK_M, num_warps, num_stages). Checkpoint mode collects supported
-shapes from all model branches. Freeze tunes only active Triton paths. Both
-use the same numerical checks. Merge the printed shape entries
-into BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_config_data.
+shapes from all model branches. Both modes use the same numerical checks.
+Merge the printed shape entries
+into BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.device.nv.launch.triton_config_data.
 Use a saturated edge count for table generation. A small --edges value
 is suitable for checking launches. To reproduce the H20 training entries,
 pass --focus 1. The focus count changes the launch grid but is absent from
 the training table keys.
 
-The tile_configs module documents the keys and defaults. The tuning module
+The triton_configs module documents the keys and defaults. The triton_dpa4 module
 defines numerical checks and speedup thresholds. Explicit shape mode measures
 every requested group, including existing entries. None keeps the default
 path, including when no candidate qualified. An absent key has no recorded
@@ -43,20 +43,15 @@ from functools import (
 
 import torch
 from sweep import (
+    CHECK_EDGES,
+    best_launch,
+    launch_matches,
     positive,
     print_table,
     setup_device,
     sweep_parser,
 )
-
-from deepmd.execution.kernels.dispatch import (
-    triton_available,
-)
-from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
-    _TABLES,
-    GATE_BMM_MIN_FOCUS_DIM,
-)
-from deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning import (
+from triton_dpa4 import (
     INFERENCE_GROUPS,
     POINTWISE_AXES,
     SweepResult,
@@ -67,10 +62,13 @@ from deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning import (
     sweep_shape,
     tune_missing_configs,
 )
-from deepmd.execution.kernels.launch.autotune import (
-    CHECK_EDGES,
-    best_launch,
-    launch_matches,
+
+from deepmd.execution.kernels.device.nv.launch.policy import (
+    triton_available,
+)
+from deepmd.execution.kernels.device.nv.launch.triton_configs import (
+    _TABLES,
+    GATE_BMM_MIN_FOCUS_DIM,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,
@@ -111,7 +109,7 @@ def sweep_gated_second_order(
     """
     import triton
 
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
+    from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.gated_activation import (
         _second_order_kernel,
         gated_activation_second_order,
         gated_activation_second_order_reference,
@@ -288,7 +286,7 @@ def main() -> None:
         if args.heads is not None and args.cf % args.heads:
             parser.error("--heads must divide --cf")
 
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    from deepmd.execution.kernels.device.nv.launch.triton_operands import (
         TRITON_AVAILABLE,
     )
 
@@ -297,9 +295,7 @@ def main() -> None:
     device = setup_device(parser, args.device)
     if not triton_available(device):
         parser.error(f"Triton is unavailable on {device}.")
-    logging.getLogger("deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning").setLevel(
-        logging.DEBUG
-    )
+    logging.getLogger("triton_dpa4").setLevel(logging.DEBUG)
 
     if args.model is not None:
         shape_keys = _checkpoint_shapes(args.model)
@@ -328,7 +324,7 @@ def main() -> None:
         )
 
     if registered:
-        print_table("tile_config_data.py", registered, _TABLES.builtins)
+        print_table("triton_config_data.py", registered, _TABLES.builtins)
     else:
         print("All requested launch entries are present.")
 

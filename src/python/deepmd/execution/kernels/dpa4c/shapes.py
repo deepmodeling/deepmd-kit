@@ -3,7 +3,7 @@
 
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+from deepmd.execution.kernels.dpa4c.tables import (
     OperatorTables,
 )
 

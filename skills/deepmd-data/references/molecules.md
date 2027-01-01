@@ -95,7 +95,7 @@ from pathlib import Path
 
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 desc = json.loads(Path("molecules/expanded.json").read_text())["model"]["descriptor"]
 assert desc["add_chg_spin_ebd"] and desc["default_chg_spin"] is None

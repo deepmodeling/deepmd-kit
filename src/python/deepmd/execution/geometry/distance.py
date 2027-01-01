@@ -11,25 +11,25 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.model.spin_model import (
-    SpinModelBase,
-)
-from deepmd.dpmodel.neighbor.neighbor_stat import (
-    NeighborStatOP,
-)
-from deepmd.dpmodel.neighbor.spin import (
-    virtual_site_types,
-)
-from deepmd.quantities import (
-    QuantitySpec,
-)
-from deepmd.structures import (
+from deepmd.atomistic.frames import (
     AtomicFrames,
     FrameRequirements,
 )
+from deepmd.atomistic.quantities import (
+    QuantitySpec,
+)
+from deepmd.dpmodel.composition.models.deep_spin import (
+    SpinModelBase,
+)
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    virtual_site_types,
+)
+from deepmd.execution.geometry.statistics import (
+    NeighborStatOP,
+)
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.composition import (
+    from deepmd.dpmodel.composition.evaluation.selection import (
         BaseModel,
     )
 

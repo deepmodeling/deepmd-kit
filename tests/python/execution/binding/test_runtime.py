@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import runpy
+import sys
+from concurrent.futures import (
+    ThreadPoolExecutor,
+)
+from threading import (
+    Event,
+)
+
+import pytest
+import torch
+
+from deepmd.execution.runtime import (
+    threads,
+)
+from deepmd.execution.runtime.batching import (
+    AutoBatchSize,
+)
+from deepmd.execution.runtime.precision import (
+    MatmulPrecisionPolicy,
+)
+
+
+def test_parameter_placement() -> None:
+    """Host tracing overrides live parameter placement only inside its scope."""
+    from deepmd.dpmodel.nn.layers.network import (
+        NativeLayer,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    with kernel_target(torch.device("meta")):
+        assert NativeLayer(1, 1).w.is_meta
+        with kernel_target(torch.device("cuda"), trace_levels={}):
+            assert NativeLayer(1, 1).w.device.type == "cpu"
+        assert NativeLayer(1, 1).w.is_meta
+
+
+def test_overlapping_matmul_precision() -> None:
+    """Only the last forward restores the host's process-wide setting."""
+    host = torch.get_float32_matmul_precision()
+    level = "high" if host != "high" else "medium"
+    device = torch.device("cuda")
+    first = MatmulPrecisionPolicy(False, device=device, eval_precision=level)
+    second = MatmulPrecisionPolicy(False, device=device, eval_precision=level)
+    entered, released = Event(), Event()
+
+    def evaluate() -> None:
+        with second.applied(training=False):
+            entered.set()
+            assert released.wait(10)
+            assert torch.get_float32_matmul_precision() == level
+            with pytest.raises(ValueError, match="projection"):
+                with second.projected("exact"):
+                    assert torch.get_float32_matmul_precision() == "highest"
+                    raise ValueError("projection")
+            assert torch.get_float32_matmul_precision() == level
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with first.applied(training=False):
+            result = pool.submit(evaluate)
+            assert entered.wait(10)
+        released.set()
+        result.result(timeout=10)
+    assert torch.get_float32_matmul_precision() == host
+
+
+def test_threads_already_initialized(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A host that already owns the thread pools can still load the runtime."""
+
+    def initialized(count: int) -> None:
+        raise RuntimeError("thread pool already initialized")
+
+    monkeypatch.setattr(threads, "get_default_nthreads", lambda: (1, 1))
+    for pool in ("num_interop_threads", "num_threads"):
+        monkeypatch.setattr(torch, f"get_{pool}", lambda: 2)
+        monkeypatch.setattr(torch, f"set_{pool}", initialized)
+    monkeypatch.delitem(sys.modules, "deepmd.execution.runtime.env", raising=False)
+    runpy.run_module("deepmd.execution.runtime.env")
+    assert "Could not set torch interop threads" in caplog.text
+    assert "Could not set torch intra threads" in caplog.text
+
+
+def test_batch_cleanup_error_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cleanup failure must propagate even during an allocation failure."""
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "8")
+    batches = AutoBatchSize(device=torch.device("cpu"))
+
+    def evaluate(frames: int, start: int) -> tuple[int, int]:
+        try:
+            raise torch.OutOfMemoryError
+        finally:
+            raise RuntimeError("release failed")
+
+    with pytest.raises(RuntimeError, match="release failed"):
+        batches.execute(evaluate, 0, 2)
+    assert batches.current_batch_size == 8

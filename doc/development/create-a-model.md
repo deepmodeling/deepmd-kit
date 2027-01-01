@@ -11,7 +11,7 @@ If the features already express the information you need, check the
 a scalar averaged over valid atoms can use the property head with
 `task_dim` set to 1 and `intensive` enabled. A distinct head declares its shape
 and reduction in `output_def`. See `PropertyFittingNet` in
-`src/python/deepmd/dpmodel/fitting/property_fitting.py`.
+`src/python/deepmd/dpmodel/fitting/heads/property.py`.
 
 ## Follow one calculation
 
@@ -109,7 +109,7 @@ default for graph-only descriptors. When implementing explicit
 neighbor-slot evaluation for reference checks, `-1` marks a vacancy;
 select the slots by hand for a small system and compare the result to
 graph evaluation with identical weights and nonuniform statistics.
-See `tests/python/models/descriptors/descriptor_cases.py` in the repository.
+See `tests/python/models/descriptors/invariants/descriptor_checks.py` in the repository.
 
 ## Package an external component
 
@@ -159,7 +159,7 @@ so that graph evaluation uses the same equation.
 import torch
 
 from deepmd.dpmodel import Component, lookup
-from deepmd.dpmodel.descriptor import DescrptDPA4C
+from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import DescrptDPA4C
 
 
 class BoundedCenter(DescrptDPA4C):
@@ -260,10 +260,10 @@ root="$PWD"
 work=$(mktemp -d) &&
 cd "$work" &&
 dp doc-train-input --out-type json_schema > train.schema.json &&
-suite="$root/tests/python/models/descriptors/dpa4c/test_training.py" &&
+suite="$root/tests/python/models/descriptors/dpa4c/features/test_training.py" &&
 python -m pytest -q -rs \
     "${suite}::test_feature_and_force_losses_reach_the_parameters" \
-    "$root/tests/python/models/test_plugin.py"
+    "$root/tests/python/models/assembly/construction/test_plugin.py"
 ```
 
 - **Forces and virials.** Compare a force component with the negative

@@ -22,61 +22,55 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
 )
-from deepmd.dpmodel.descriptor import (
-    type_tables,
-)
-from deepmd.dpmodel.descriptor.dpa4 import (
-    DescrptDPA4,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
-    GatedActivation,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
     EdgeCache,
     _edge_cache_from_arrays,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
-    GeometricInitialEmbedding,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
-    EquivariantFFN,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
-    DPA4Functions,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
-    BaseGridNet,
-    S2GridNet,
-    SO3GridNet,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
-    EquivariantRMSNorm,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
     DynamicRadialDegreeMixer,
     SO2Convolution,
     SO2Linear,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
+from deepmd.dpmodel.descriptor.dpa4.equivariant.gating import (
+    GatedActivation,
+)
+from deepmd.dpmodel.descriptor.dpa4.equivariant.norm import (
+    EquivariantRMSNorm,
+)
+from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (
     WignerDCalculator,
 )
-from deepmd.dpmodel.precision import (
-    get_xp_precision,
+from deepmd.dpmodel.descriptor.dpa4.grid.network import (
+    BaseGridNet,
+    S2GridNet,
+    SO3GridNet,
 )
-from deepmd.execution.contract import (
-    CUDAFreezeProfile,
+from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
+    DescrptDPA4,
 )
-from deepmd.execution.kernels.dispatch import (
+from deepmd.dpmodel.descriptor.dpa4.network.embedding import (
+    GeometricInitialEmbedding,
+)
+from deepmd.dpmodel.descriptor.dpa4.network.ffn import (
+    EquivariantFFN,
+)
+from deepmd.dpmodel.descriptor.dpa4.network.functions import (
+    DPA4Functions,
+)
+from deepmd.dpmodel.descriptor.embedding import (
+    type_tables,
+)
+from deepmd.execution.kernels.device.nv.launch.policy import (
     cuda_infer_level,
     triton_infer_level,
     triton_train_level,
     use_cutile_infer,
 )
-from deepmd.execution.runtime.device import (
-    is_nvidia,
+from deepmd.execution.kernels.matching.compact import (
+    CUDAFreezeProfile,
 )
 from deepmd.execution.runtime.policy import (
     infer_activation_checkpointing,
@@ -86,6 +80,12 @@ from deepmd.execution.runtime.precision import (
     evaluation_amp_enabled,
     hvp_method,
     supports_block_kernels,
+)
+from deepmd.execution.runtime.target import (
+    is_nvidia,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 from .convolution import (
@@ -104,7 +104,7 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.dpmodel.neighbor.graph import (
+    from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
 
@@ -127,7 +127,7 @@ def bind_gated_activation(
         and register_footprint_ok
         and max(target.infer, target.train) >= 1
     ):
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.gated_activation import (
             fused_gated_activation,
         )
 
@@ -167,7 +167,7 @@ def bind_equivariant_norm(
     # 64 values per lane across eight warps.
     width = (layer.lmax + 1) ** 2 * layer.channels
     if target.train and layer.n_focus == 1 and width <= 16384:
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        from deepmd.execution.kernels.device.nv.launch.triton_operands import (
             TRITON_AVAILABLE,
         )
 
@@ -187,7 +187,7 @@ def equivariant_norm(layer: EquivariantRMSNorm, x: torch.Tensor) -> torch.Tensor
         or x.dtype not in (torch.float32, torch.bfloat16)
     ):
         return None
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.equivariant_rms import (
+    from deepmd.execution.kernels.device.nv.dpa4.triton.node.equivariant_rms import (
         equivariant_rms,
     )
 
@@ -211,7 +211,7 @@ def bind_zonal_product(
         cuda_infer_level() >= 1
         and get_xp_precision(torch, layer.precision) is torch.float32
     ):
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.zonal_scatter import (
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.zonal_scatter import (
             op_available,
             supported,
         )
@@ -241,7 +241,7 @@ def zonal_product(
     ):
         return None
 
-    from deepmd.execution.kernels.dpa4.gpu.nv.cuda.zonal_scatter import (
+    from deepmd.execution.kernels.device.nv.dpa4.cuda.zonal_scatter import (
         zonal_scatter,
     )
 
@@ -287,11 +287,11 @@ def _accelerated_monomials(
         and supports_block_kernels(layer.training)
     ):
         if use_cutile:
-            from deepmd.execution.kernels.dpa4.gpu.nv.cutile.wigner_monomials import (
+            from deepmd.execution.kernels.device.nv.dpa4.cutile.wigner_monomials import (
                 wigner_monomials as monomial_basis,
             )
         else:
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_monomials import (
+            from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.wigner_monomials import (
                 wigner_monomials as monomial_basis,
             )
 
@@ -346,7 +346,7 @@ def prepare_sphere_grid(module: Any) -> None:
     from deepmd.dpmodel.math.lebedev import (
         product_quadrature,
     )
-    from deepmd.execution.kernels.dpa4.sphere_grid import (
+    from deepmd.execution.kernels.dpa4.grid import (
         GRID_PRODUCT_ATOL,
         GRID_PRODUCT_RTOL,
         product_tensor,
@@ -433,7 +433,7 @@ class GridProduct:
         layer = self.layer
         kernel = self.training if layer.training else self.inference
         if layer.training and kernel is not None:
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+            from deepmd.execution.kernels.device.nv.launch.triton_operands import (
                 supports_tensor,
             )
 
@@ -472,12 +472,12 @@ def bind_grid(layer: BaseGridNet, target: KernelTarget) -> GridProduct | None:
     # Inversion uses disjoint parity tiles at every width. Ordinary
     # training grids cross the measured fusion threshold at 75 slots.
     if target.train and (layer._project_inversion or slots >= 75):
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        from deepmd.execution.kernels.device.nv.launch.triton_operands import (
             TRITON_AVAILABLE,
         )
 
         if TRITON_AVAILABLE:
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
+            from deepmd.execution.kernels.device.nv.dpa4.triton.node.grid_pair import (
                 grid_pair_train,
             )
 
@@ -493,7 +493,7 @@ def _cuda_product(
     layer: BaseGridNet, slots: int, target: KernelTarget
 ) -> tuple[Callable | None, bool]:
     """Choose the CUDA product and its scalar quadrature convention."""
-    from deepmd.execution.kernels.dpa4.gpu.nv.cuda.grid_pair import (
+    from deepmd.execution.kernels.device.nv.dpa4.cuda.grid_pair import (
         FULL_READOUT_SLOTS,
         SUPPORTED_PARITY_SLOTS,
         SUPPORTED_SLOTS,
@@ -745,10 +745,10 @@ def _geometry(
             training_runs = widest.cuda_value_train
     radial = wigner = None
     if cuda_infer_level() >= 1:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.edge_radial import (
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.edge_radial import (
             make_cuda_edge_radial,
         )
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.wigner_dense import (
+        from deepmd.execution.kernels.device.nv.dpa4.cuda.wigner_dense import (
             make_cuda_wigner_dense,
         )
 

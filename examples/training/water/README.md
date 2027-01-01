@@ -47,7 +47,7 @@ change in table weight across the switch.
 ```python
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 with infer.open_session("zbl/model.ckpt-2.pt", device="cpu") as session:
     for distance in (0.4, 0.65):

@@ -62,7 +62,7 @@ still valid, even if its label is zero.
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 grid = np.load("molecule/set.000/grid.npy")

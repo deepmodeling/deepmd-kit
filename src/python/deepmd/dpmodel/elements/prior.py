@@ -21,7 +21,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.elements import (
+from deepmd.atomistic.elements import (
     PERIODIC_TABLE,
     atomic_number,
 )

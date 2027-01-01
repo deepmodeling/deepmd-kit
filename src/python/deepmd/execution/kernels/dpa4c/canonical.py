@@ -15,18 +15,18 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4c_nn import (
+from deepmd.execution.kernels.dpa4c import (
     profile,
 )
-from deepmd.execution.kernels.dispatch import (
+from deepmd.execution.kernels.matching.composition import (
     fused_energy_force_enabled,
-    operator_available,
 )
-from deepmd.execution.runtime.device import (
-    is_nvidia,
+from deepmd.execution.kernels.matching.registration import (
+    operator_available,
 )
 from deepmd.execution.runtime.target import (
     backend_device_type,
+    is_nvidia,
 )
 
 from . import (
@@ -43,15 +43,15 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.execution.contract import (
-        CanonicalRoute,
-        ModelParts,
+    from deepmd.execution.exchange.local import (
+        BorderPlan,
     )
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.compact import (
         CanonicalGraph,
     )
-    from deepmd.execution.runtime.communication import (
-        BorderPlan,
+    from deepmd.execution.kernels.matching.compact import (
+        CanonicalRoute,
+        ModelParts,
     )
 
 NAME = "dpa4c"
@@ -97,23 +97,21 @@ def _canonical_layout(
         The source ordering and fitting networks consumed by the operator,
         or the first condition that prevents the model from using it.
     """
-    from deepmd.dpmodel.atomic_model import (
+    from deepmd.dpmodel.composition.evaluation.selection import (
         BUILTIN_ATOMIC_MODELS,
-    )
-    from deepmd.dpmodel.composition import (
         BUILTIN_MODELS,
     )
-    from deepmd.execution.contract import (
+    from deepmd.execution.compile.capture import (
+        has_module_hooks,
+    )
+    from deepmd.execution.kernels.matching.compact import (
         CanonicalRoute,
         CanonicalStatus,
         ReadoutMode,
         resolve_readout,
     )
-    from deepmd.execution.kernels.fitting.graph import (
+    from deepmd.execution.kernels.readout.fitting import (
         fitting_rejection,
-    )
-    from deepmd.execution.programs.compiler import (
-        has_module_hooks,
     )
 
     if not is_nvidia(device):
@@ -281,7 +279,7 @@ def check_canonical(
         ``REJECTED`` with a diagnostic when compressed deployment cannot
         safely fall back, or ``FALLBACK`` otherwise.
     """
-    from deepmd.execution.contract import (
+    from deepmd.execution.kernels.matching.compact import (
         CanonicalRoute,
         CanonicalStatus,
     )
@@ -387,11 +385,11 @@ def evaluate(
     torch.Tensor,
 ]:
     """Evaluate compressed DPA4C through the canonical engine interface."""
-    from deepmd.execution.contract import (
-        ReadoutMode,
-    )
-    from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
+    from deepmd.execution.kernels.device.nv.readout.routes import (
         fitting_routes,
+    )
+    from deepmd.execution.kernels.matching.compact import (
+        ReadoutMode,
     )
 
     assert route.parts is not None

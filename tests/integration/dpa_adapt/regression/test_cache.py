@@ -18,7 +18,7 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     ModelOutputs,
 )
 from dpa_adapt import (
@@ -29,9 +29,8 @@ from dpa_adapt import (
 from dpa_adapt.data import (
     DPADataError,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 pytestmark = pytest.mark.cpu_ci
 

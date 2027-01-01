@@ -21,8 +21,10 @@ from pathlib import (
     Path,
 )
 
-from ...cases.paths import (
+from tests.cases.data.paths import (
     REFERENCE,
+)
+from tests.support.deployment.artifacts.paths import (
     model_dir,
 )
 

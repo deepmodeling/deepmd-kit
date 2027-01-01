@@ -22,10 +22,10 @@ from deepmd.cli.doc import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.train.input import (
+from deepmd.train.session.input import (
     normalize,
 )
-from deepmd.train.workflow import (
+from deepmd.train.session.workflow import (
     resolve_training,
 )
 

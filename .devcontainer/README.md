@@ -15,7 +15,7 @@ are available.
 dp --version
 python -c 'import deepmd; print(deepmd.__file__)'
 dp skills list
-python -m pytest tests/integration/packaging/test_build_backend.py
+python -m pytest tests/integration/packaging/wheel/test_build_backend.py
 ```
 
 Use the SDK prefix printed by setup as `CMAKE_PREFIX_PATH` when configuring

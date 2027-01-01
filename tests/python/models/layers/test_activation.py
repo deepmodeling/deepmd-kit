@@ -11,23 +11,21 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
+from deepmd.dpmodel.definition.precision import (
+    PRECISION_DICT,
 )
-from deepmd.dpmodel.nn.activation import (
+from deepmd.dpmodel.nn.layers.activation import (
+    VALID_ACTIVATION,
     get_activation_fn,
 )
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.layers.network import (
     NativeLayer,
-)
-from deepmd.dpmodel.options.common import (
-    VALID_ACTIVATION,
-)
-from deepmd.dpmodel.precision import (
-    PRECISION_DICT,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 

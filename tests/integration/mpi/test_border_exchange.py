@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from deepmd.execution.exchange import (
+from deepmd.execution.exchange.rows import (
     add_to_owners,
     frame_sum,
     read_rows,
@@ -292,20 +292,17 @@ def test_open_charge_sources(partition: MPI.Comm) -> None:
     from deepmd import (
         execution,
     )
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
     from deepmd.dpmodel import (
         build,
     )
     from deepmd.dpmodel.long_range import (
         COULOMB_CONSTANT,
     )
-    from deepmd.structures import (
-        AtomicFrames,
-    )
-
-    from ...cases.models.long_range import (
+    from tests.cases.compositions.long_range import (
         _config,
-    )
-    from ...python.support.long_range import (
         _set_constant_charges,
     )
 
@@ -409,17 +406,16 @@ def test_multilayer_force_training_after_migration(
     from deepmd import (
         execution,
     )
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.structures import (
-        AtomicFrames,
-    )
-
-    from ...cases.models.bridging import (
+    from tests.cases.compositions.bridging import (
         ZBL_CONFIG,
     )
-    from ...cases.models.virtual_spin import (
+    from tests.cases.compositions.virtual_spin import (
         SPIN_DPA3_DATA,
     )
 

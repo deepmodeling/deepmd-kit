@@ -16,28 +16,30 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
+from deepmd.dpmodel.definition.precision import (
+    PRECISION_DICT,
+)
+from deepmd.dpmodel.definition.registry import (
     PluginRegistry,
+)
+from deepmd.dpmodel.definition.versions import (
     check_version_compatibility,
 )
-from deepmd.dpmodel.array_api import (
-    Array,
-    to_numpy_array,
-    xp_asarray_nodetach,
-    xp_erf,
-)
-from deepmd.dpmodel.nn.module import (
+from deepmd.dpmodel.nn.state.module import (
     Module,
     matching_weights,
     set_parameter,
     share_parameters,
 )
-from deepmd.dpmodel.nn.parameters import (
+from deepmd.dpmodel.nn.state.parameters import (
     restore_parameters,
     serialize_parameters,
 )
-from deepmd.dpmodel.precision import (
-    PRECISION_DICT,
+from deepmd.tensors.array_api import (
+    Array,
+    to_numpy_array,
+    xp_asarray_nodetach,
+    xp_erf,
 )
 
 COULOMB_CONSTANT = 14.3996454784255

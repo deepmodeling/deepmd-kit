@@ -5,7 +5,7 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.array_api import (
+from deepmd.tensors.array_api import (
     to_numpy_array,
 )
 

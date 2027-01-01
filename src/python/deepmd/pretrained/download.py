@@ -10,7 +10,7 @@ from pathlib import (
     Path,
 )
 
-from deepmd.files import (
+from deepmd.files.publication import (
     staged_file_path,
 )
 from deepmd.pretrained.registry import (

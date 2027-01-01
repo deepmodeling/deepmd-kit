@@ -134,7 +134,7 @@ variation of the switch. The tolerance assumes double precision. Keep
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 h = 1e-5
 xyz = np.zeros((3, 2, 3))

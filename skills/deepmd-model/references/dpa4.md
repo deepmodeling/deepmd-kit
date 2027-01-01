@@ -106,7 +106,7 @@ component defaults.
 python - <<'PY' &&
 import json
 from pathlib import Path
-from deepmd.config.presets import expand_model_preset
+from deepmd.dpmodel.definition.presets import expand_model_preset
 
 config = json.loads(Path("quickstart/dpa4.5.json").read_text())
 config["model"] = expand_model_preset(config["model"])

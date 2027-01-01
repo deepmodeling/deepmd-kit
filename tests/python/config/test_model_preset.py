@@ -1,33 +1,198 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for named model presets and their expansion."""
-
 import copy
 import logging
 
 import pytest
+from dargs import (
+    Argument,
+)
+from dargs.dargs import (
+    ArgumentError,
+)
 
-from deepmd.config.multi_task import (
+from deepmd.atomistic.elements import (
+    PERIODIC_TABLE,
+)
+from deepmd.dpmodel.assembly.sharing import (
     SharedReference,
     preprocess_shared_params,
 )
-from deepmd.config.presets import (
+from deepmd.dpmodel.definition.presets import (
     MODEL_PRESETS,
     expand_model_preset,
     get_model_preset,
     resolve_model_input,
 )
-from deepmd.dpmodel.elements import (
-    PERIODIC_TABLE,
+from deepmd.dpmodel.descriptor.representation.backbone import (
+    BaseDescriptor,
 )
-from deepmd.train.input import (
+from deepmd.dpmodel.options.layers.variants import (
+    ComponentFields,
+    argument_scope,
+)
+from deepmd.train.session.input import (
     normalize,
 )
-
-from ...cases.training.config import (
+from tests.cases.training.config import (
     normalize_model,
+    single_species_input,
 )
 
-pytestmark = pytest.mark.cpu_ci
+
+@pytest.mark.cpu_ci
+def test_multitask_descriptor_defaults() -> None:
+    """Explicit links determine sharing even when Python reuses a container."""
+    tasks = ("first", "second")
+    template = {"type_map": ["H"], "descriptor": "radial", "fitting_net": {}}
+    config = {
+        "model": {
+            "shared_dict": {"radial": {"type": "se_e2_r", "sel": [1]}},
+            "model_dict": dict.fromkeys(tasks, template),
+        },
+        "training": {
+            "numb_steps": 1,
+            "data_dict": {key: {"training_data": {"systems": key}} for key in tasks},
+        },
+    }
+    config["model"], links = preprocess_shared_params(config["model"])
+    assert [ref.task for ref in links["radial"].links] == list(tasks)
+    models = normalize(config)["model"]["model_dict"]
+    models["first"]["descriptor"]["exclude_types"].append([0, 0])
+    second = models["second"]["descriptor"]
+    assert second["exclude_types"] == []
+    assert BaseDescriptor(ntypes=1, **second).get_ntypes() == 1
+
+    # The model type determines the head of each shared Python dictionary.
+    first, second = config["model"]["model_dict"].values()
+    first.update(type="dpa4", descriptor={"type": "dpa4"})
+    second["fitting_net"] = first["fitting_net"]
+    for order in (tasks, tasks[::-1]):
+        config["model"]["model_dict"] = {
+            key: config["model"]["model_dict"][key] for key in order
+        }
+        models = normalize(config)["model"]["model_dict"]
+        assert models["first"]["fitting_net"]["type"] == "dpa4_ener"
+        assert models["second"]["fitting_net"]["type"] == "ener"
+    assert first["fitting_net"] == {}
+    first["model_branch_alias"] = ["second"]
+    with pytest.raises(ValueError, match="already belongs"):
+        normalize(config)
+
+
+@pytest.mark.cpu_ci
+def test_fitting_widths_and_frame_defaults() -> None:
+    source = single_species_input({"systems": "dataset"})
+    model = source["model"]
+    model["descriptor"] = {"type": "dpa4c"}
+    for kind, widths in (("ener", []), ("ener", [4]), ("dpa4_ener", [4, 0])):
+        model["fitting_net"] = {"type": kind, "neuron": widths}
+        assert normalize(source)["model"]["fitting_net"]["neuron"] == widths
+    for widths in ([0], [4, 0, 4], [True]):
+        model["fitting_net"] = {"neuron": widths}
+        with pytest.raises(ArgumentError, match="neuron"):
+            normalize(source)
+
+    model["fitting_net"] = {"default_fparam": [1.0]}
+    with pytest.raises(ValueError, match="default_fparam"):
+        normalize(source)
+    model["fitting_net"].update(numb_fparam=1, default_fparam=[1e7], precision="double")
+    model["long_range"] = {"type": "latent_charge", "charge_net": {"neuron": [0]}}
+    with pytest.raises(ArgumentError, match="neuron"):
+        normalize(source)
+    model["long_range"]["charge_net"] = {"neuron": [], "precision": "half"}
+    with pytest.raises(ValueError, match="default_fparam"):
+        normalize(source)
+    model["fitting_net"]["default_fparam"] = [True]
+    with pytest.raises(ValueError, match="default_fparam"):
+        normalize(source)
+    model["fitting_net"]["default_fparam"] = [0.5]
+    normalize(source)
+
+
+@pytest.mark.cpu_ci
+def test_tensor_and_population_fitting_options() -> None:
+    source = single_species_input({"systems": "dataset"})
+    for options in (
+        {"type": "polar", "trainable": False},
+        {"type": "dipole", "trainable": [False, True], "neuron": [8]},
+        {"type": "population", "numb_fparam": 1, "default_fparam": [0.75]},
+    ):
+        source["model"]["fitting_net"] = options
+        normalized = normalize(source)
+        fitting = normalized["model"]["fitting_net"]
+        assert all(fitting[key] == value for key, value in options.items())
+        assert normalize(normalized) == normalized
+
+
+@pytest.mark.cpu_ci
+def test_charge_embedding_defaults() -> None:
+    source = single_species_input({"systems": "dataset"})
+    descriptor = {"type": "dpa4c", "add_chg_spin_ebd": True}
+    source["model"]["descriptor"] = descriptor
+    for pair in (None, [-100.0, 0], [99, 99.0]):
+        descriptor["default_chg_spin"] = pair
+        assert normalize(source)["model"]["descriptor"]["default_chg_spin"] == pair
+    for pair in ([0], [0.5, 1], [100, 1], [0, 100]):
+        descriptor["default_chg_spin"] = pair
+        with pytest.raises(ValueError, match=r"charge|multiplicity"):
+            normalize(source)
+
+
+@pytest.mark.cpu_ci
+def test_shared_reference_constraints() -> None:
+    config = {
+        "shared_dict": {"types": ["H"], "backbone": {"type": "dpa4c"}},
+        "type_map": "types",
+        "descriptor": "backbone",
+    }
+    expanded, groups = preprocess_shared_params({**config, "model_dict": {"task": {}}})
+    assert not groups
+    assert expanded["model_dict"]["task"]["descriptor"] == {"type": "dpa4c"}
+    for branch in (
+        {"type_map": "types:0"},
+        {"descriptor": "backbone:-1"},
+        {"descriptor": "backbone:1"},
+        None,
+    ):
+        with pytest.raises(ValueError, match="task"):
+            preprocess_shared_params({**config, "model_dict": {"task": branch}})
+
+
+@pytest.mark.cpu_ci
+def test_nested_plugin_defaults() -> None:
+    """One definition serves all nested uses without sharing mutable defaults."""
+    plugins = ComponentFields("descriptor")
+    revision = 0
+
+    @plugins.register("leaf", alias=["legacy"])
+    def fields() -> list[Argument]:
+        nonlocal revision
+        revision += 1
+        return [Argument("items", list, optional=True, default=[revision])]
+
+    @plugins.register("parent", alias=["root"], doc="Nested field")
+    def parent() -> Argument:
+        leaf = plugins.get_argument("leaf")
+        leaf.doc = "Nested items"
+        return Argument("parent", dict, [leaf])
+
+    leaf, nested = plugins.choices()
+    assert leaf.alias == ("legacy",)
+    assert nested.alias == ("root",) and nested.doc == "Nested field"
+    with pytest.raises(ValueError, match="legacy"):
+        plugins.register("legacy")(parent)
+    direct = leaf.normalize_value({})
+    child = nested.normalize_value({"leaf": {}})["leaf"]
+    assert direct == child == {"items": [1]}
+    direct["items"].append(0)
+    assert child["items"] == [1]
+    assert plugins.get_argument("leaf").normalize_value({}) == {"items": [2]}
+    with argument_scope():
+        nested = plugins.get_argument("parent")
+        nested.sub_fields["leaf"].sub_fields["items"].default.append(4)
+        direct_leaf = plugins.get_argument("leaf")
+        assert not direct_leaf.doc
+        assert direct_leaf.normalize_value({}) == {"items": [3]}
 
 
 def _multi_task_input(model: dict, loss: dict) -> dict:
@@ -44,6 +209,7 @@ def _multi_task_input(model: dict, loss: dict) -> dict:
     }
 
 
+@pytest.mark.cpu_ci
 def test_explicit_entries_override_and_supplement(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -55,7 +221,7 @@ def test_explicit_entries_override_and_supplement(
         "data_stat_protect": 0.005,
     }
     original = copy.deepcopy(model)
-    with caplog.at_level(logging.INFO, logger="deepmd.config.presets"):
+    with caplog.at_level(logging.INFO, logger="deepmd.dpmodel.definition.presets"):
         expanded = expand_model_preset(model)
     assert model == original
     assert expand_model_preset(expanded) is expanded
@@ -80,6 +246,7 @@ def test_explicit_entries_override_and_supplement(
     assert "seed" not in caplog.text
 
 
+@pytest.mark.cpu_ci
 def test_recorded_component_aliases() -> None:
     """An aliased saved type and its canonical tag describe the same component."""
     recorded = {
@@ -101,6 +268,7 @@ def test_recorded_component_aliases() -> None:
     }
 
 
+@pytest.mark.cpu_ci
 def test_restart_resolves_presets_from_recorded_tasks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -157,6 +325,7 @@ def test_restart_resolves_presets_from_recorded_tasks(
     assert normalize_model(processed["model_dict"]["a"]) == restored
 
 
+@pytest.mark.cpu_ci
 def test_unknown_or_malformed_preset_raises() -> None:
     with pytest.raises(ValueError, match="Unknown model preset"):
         expand_model_preset({"preset": "dpa4.5-huge-v20261111"})
@@ -164,6 +333,7 @@ def test_unknown_or_malformed_preset_raises() -> None:
         expand_model_preset({"preset": 3})
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("preset", "alias"),
     [("dpa4.5-nano-v20261111", "SeZM"), ("dpa4c-mini-v20261111", "DPA4C")],
@@ -200,6 +370,7 @@ def test_shared_property_and_energy_presets(preset: str, alias: str) -> None:
     assert not normalize_model(prop)["fitting_net"]["resnet_dt"]
 
 
+@pytest.mark.cpu_ci
 def test_multi_task_branches_expand_with_shared_references() -> None:
     model = {
         "preset": "dpa4.5-mini-v20261111",
@@ -241,6 +412,7 @@ def test_multi_task_branches_expand_with_shared_references() -> None:
     assert water_2["descriptor"]["n_focus"] == 2
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("family", "version", "options"),
     [
@@ -297,12 +469,14 @@ def test_version_descriptor_options(family: str, version: str, options: dict) ->
     assert model["fitting_net"]["vacuum_ref"] is (version == "v20261111")
 
 
+@pytest.mark.cpu_ci
 def test_duo_preset_adds_one_block_to_its_grade() -> None:
     single = get_model_preset("dpa4c-mini-v20261111")
     duo = get_model_preset("dpa4c-mini-duo-v20261111")
     assert duo == {**single, "descriptor": {**single["descriptor"], "n_blocks": 2}}
 
 
+@pytest.mark.cpu_ci
 def test_preset_type_order_and_runtime_settings() -> None:
     # Architecture grades share the element order. Training controls
     # remain user choices, independent of the selected grade.
@@ -313,6 +487,7 @@ def test_preset_type_order_and_runtime_settings() -> None:
             assert {"seed", "sel", "trainable"}.isdisjoint(preset[region]), name
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     "preset,shared_type_map",
     [("dpa4.5-nano-v20261111", False), ("dpa4c-nano-v20261111", True)],
@@ -349,6 +524,7 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
     assert set(normalized["model"]["model_dict"]) == {"water_1", "water_2"}
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("type_map", "valid"),
     [
@@ -378,6 +554,7 @@ def test_multi_task_checks_resolved_type_maps(
             preprocess_shared_params(model)
 
 
+@pytest.mark.cpu_ci
 def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     model = {
         "preset": "dpa4.5-nano-v20261111",
@@ -413,6 +590,7 @@ def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     assert "descriptor" not in processed
 
 
+@pytest.mark.cpu_ci
 def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
     model = {
         "preset": "dpa4.5-nano-v20261111",
@@ -471,6 +649,7 @@ def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
     assert expand_model_preset(branch_only)["shared_dict"] == branch_only["shared_dict"]
 
 
+@pytest.mark.cpu_ci
 def test_shared_descriptor_has_one_definition_inside_and_outside_hybrids() -> None:
     name = "dpa4c-nano-v20261111"
     descriptor = get_model_preset(name)["descriptor"]
@@ -505,6 +684,7 @@ def test_shared_descriptor_has_one_definition_inside_and_outside_hybrids() -> No
     assert expand_model_preset(model, recorded=expanded) == restored
 
 
+@pytest.mark.cpu_ci
 def test_shared_fitting_requires_an_unambiguous_default() -> None:
     name = "dpa4.5-nano-v20261111"
     model = {
@@ -527,6 +707,7 @@ def test_shared_fitting_requires_an_unambiguous_default() -> None:
         assert normalize_model(task)["fitting_net"]["type"] == "dpa4_ener"
 
 
+@pytest.mark.cpu_ci
 def test_multi_task_shared_settings_match_inline_entries() -> None:
     """A branch that names a shared `spin` or `preset_out_bias` entry is
     processed as the branch that writes the entry out.
@@ -565,6 +746,7 @@ def test_multi_task_shared_settings_match_inline_entries() -> None:
     assert normalized_branches(shared) == normalized_branches(inline)
 
 
+@pytest.mark.cpu_ci
 def test_multi_task_bridging_overrides() -> None:
     """Each task can override or disable the model-wide bridging method."""
     shared = {"type_map": "type_map", "descriptor": "descriptor"}
@@ -590,6 +772,7 @@ def test_multi_task_bridging_overrides() -> None:
         assert normalized[key]["bridging_method"] == method
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("preset", ["dpa4c-mini-v20261111", "dpa4.5-nano-v20261111"])
 def test_property_task_inherits_bridge_settings(preset: str) -> None:
     task = {

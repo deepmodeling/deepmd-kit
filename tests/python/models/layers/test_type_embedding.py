@@ -12,15 +12,14 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.nn.type_embed import (
+from deepmd.dpmodel.nn.layers.type_embed import (
     TypeEmbedNet,
 )
-
-from ....cases.models.dpa4 import (
-    dpa4_model_config,
-)
-from ....cases.seed import (
+from tests.cases.data.seed import (
     GLOBAL_SEED,
+)
+from tests.cases.model_inputs.dpa4 import (
+    dpa4_model_config,
 )
 
 

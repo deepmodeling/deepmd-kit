@@ -1,22 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+
 from copy import (
     deepcopy,
 )
-from pathlib import (
-    Path,
-)
 
-import numpy as np
-
-from ..data.columns import (
-    write_system,
-)
-from ..paths import (
+from tests.cases.data.paths import (
     WATER_TRAIN,
 )
-from .config import (
-    _make_config,
+from tests.cases.model_inputs.se_a import (
     se_a_water_model,
+)
+from tests.cases.training.config import (
+    _make_config,
 )
 
 _descriptor_se_e2_a = se_a_water_model()["descriptor"]
@@ -59,27 +54,18 @@ def _make_multitask_config(
     return config
 
 
-def _generate_random_data_dir(
-    path: str,
-    atom_types: list[int],
-    nframes: int,
-    seed: int,
-    nfparam: int = 0,
-    naparam: int = 0,
-) -> None:
-    """Create a minimal deepmd data directory with random data."""
-    rng = np.random.RandomState(seed)
-    natoms = len(atom_types)
-    # The cell is just wider than twice the 3 Å descriptor cutoff.
-    box_length = 6.5
-    fields = {
-        "box": np.tile((np.eye(3) * box_length).flatten(), (nframes, 1)),
-        "coord": rng.random((nframes, natoms * 3)) * box_length,
-        "energy": rng.random(nframes),
-        "force": rng.random((nframes, natoms * 3)),
-    }
-    if nfparam > 0:
-        fields["fparam"] = rng.random((nframes, nfparam))
-    if naparam > 0:
-        fields["aparam"] = rng.random((nframes, natoms * naparam))
-    write_system(Path(path), np.asarray(atom_types), [fields])
+_descriptor_dpa1 = {
+    "type": "se_atten",
+    "sel": 18,
+    "rcut_smth": 0.5,
+    "rcut": 3.0,
+    "neuron": [8, 16],
+    "axis_neuron": 4,
+    "attn": 16,
+    "attn_layer": 2,
+    "attn_dotr": True,
+    "attn_mask": False,
+    "set_davg_zero": True,
+    "type_one_side": True,
+    "seed": 1,
+}

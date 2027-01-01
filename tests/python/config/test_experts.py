@@ -9,17 +9,16 @@ from dargs.dargs import (
     ArgumentTypeError,
 )
 
-from deepmd.config.presets import (
+from deepmd.dpmodel.definition.presets import (
     expand_model_preset,
 )
-from deepmd.dpmodel.nn.experts import (
+from deepmd.dpmodel.nn.experts.configuration import (
     normalize_moe,
 )
-from deepmd.train.input import (
+from deepmd.train.session.input import (
     normalize,
 )
-
-from ...cases.training.config import (
+from tests.cases.training.config import (
     minimal_input,
 )
 

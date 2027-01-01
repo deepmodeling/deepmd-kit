@@ -32,27 +32,27 @@ from ase.outputs import (
 from deepmd import (
     infer,
 )
-from deepmd.dpmodel.charge_state import (
+from deepmd.atomistic.charge_state import (
     charge_state_values,
 )
-from deepmd.integrations.freeze import (
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+    check_type_index,
+)
+from deepmd.atomistic.virial import (
+    stress_from_virial,
+    symmetric_part,
+)
+from deepmd.integrations.potential.freeze import (
     freeze_potential,
 )
 from deepmd.integrations.potential.outputs import (
     POTENTIAL_OUTPUTS,
     check_potential_outputs,
 )
-from deepmd.numeric import (
+from deepmd.tensors.dtypes import (
     is_real_dtype,
     is_real_scalar,
-)
-from deepmd.structures import (
-    AtomicFrames,
-    check_type_index,
-)
-from deepmd.virial import (
-    stress_from_virial,
-    symmetric_part,
 )
 
 if TYPE_CHECKING:
@@ -68,14 +68,14 @@ if TYPE_CHECKING:
         Atoms,
     )
 
+    from deepmd.atomistic.quantities import (
+        ModelOutputs,
+    )
     from deepmd.deploy.freezer import (
         Artifact,
     )
-    from deepmd.infer.session import (
+    from deepmd.infer.prediction.session import (
         Prepared,
-    )
-    from deepmd.quantities import (
-        ModelOutputs,
     )
 
 _INFO_INPUTS = ("charge_spin", "fparam", "aparam")
@@ -382,16 +382,16 @@ class DP(Calculator):
 
         import torch
 
-        from deepmd.device import (
-            host_tensor,
-        )
-        from deepmd.dpmodel.neighbor.graph.ase_builder import (
+        from deepmd.execution.search.ase import (
             ase_candidates,
         )
-        from deepmd.infer.arrays import (
+        from deepmd.infer.prediction.arrays import (
             HostResults,
             bind_frames,
             device_frames,
+        )
+        from deepmd.tensors.transfer import (
+            host_tensor,
         )
 
         session = self.session

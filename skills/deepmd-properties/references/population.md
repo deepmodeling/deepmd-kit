@@ -43,7 +43,7 @@ if cancellation in their difference could hide an error.
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 ref = np.load("molecule/set.000/atomic_population.npy")

@@ -127,7 +127,7 @@ single-precision example.
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 with infer.open_session("reference/model.ckpt-2.pt") as session:
     assert session.type_map == ("O", "H")

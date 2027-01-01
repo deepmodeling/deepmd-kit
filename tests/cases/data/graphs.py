@@ -1,41 +1,43 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Fixed external neighborhoods and independent atomic energy references."""
-
-from collections.abc import (
-    Callable,
+from __future__ import (
+    annotations,
 )
+
 from dataclasses import (
     dataclass,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 import array_api_compat
 import numpy as np
-import torch
 
 from deepmd.atomistic.neighbors import (
+    NeighborList,
     SelectedSlots,
 )
-from deepmd.dpmodel.array_api import (
-    Array,
-)
-from deepmd.dpmodel.atomic_model.geometry import (
-    build_batch_graph,
-)
-from deepmd.dpmodel.composition import (
-    EnergyModel,
-)
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
-from deepmd.dpmodel.neighbor.neighbor_list import (
-    NeighborList,
+from deepmd.dpmodel.neighbor.local.neighborhood import (
+    build_batch_graph,
 )
-from deepmd.dpmodel.neighbor.nlist import (
-    extend_input_and_build_neighbor_list,
-)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
+    import torch
+
+    from deepmd.dpmodel.neighbor.local.graph import (
+        NeighborGraph,
+    )
+    from deepmd.tensors.array_api import (
+        Array,
+    )
 
 
 @dataclass
@@ -78,26 +80,15 @@ class FixedNeighbors(NeighborList):
         return graph, types
 
 
-def atomic_energy_reference(
-    model: EnergyModel,
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    box: torch.Tensor | None,
-    *,
-    fparam: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor]:
-    """Evaluate the atomic equations on explicit slots and sum by frame."""
-    atomic = model.atomic_model
-    positions, types, mapping, slots = extend_input_and_build_neighbor_list(
-        coord,
-        atype,
-        model.get_rcut(),
-        model.get_sel(),
-        mixed_types=model.mixed_types(),
-        box=box,
-        pair_excl=atomic.pair_excl,
+def graph_system(
+    periodic: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    import torch
+
+    coord = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 1.1, 0.0], [1.8, 1.8, 0.0]],
+        dtype=torch.float64,
     )
-    result = atomic.forward_common_atomic(
-        positions, types, slots, mapping=mapping, fparam=fparam
-    )
-    return {**result, "energy_redu": result["energy"].sum(dim=1)}
+    box = torch.eye(3, dtype=torch.float64) * 3.0 if periodic else None
+    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64)
+    return coord, atype, box

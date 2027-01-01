@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DeePMD-kit potentials for NVIDIA ALCHEMI Toolkit."""
 
-from deepmd.execution.neighbor.nvalchemi.runtime import (
+from deepmd.execution.search.nvalchemi_availability import (
     configure_warp_quiet,
 )
 

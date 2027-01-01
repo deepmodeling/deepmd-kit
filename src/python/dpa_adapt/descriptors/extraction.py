@@ -42,17 +42,17 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.data.batch import (
+    from deepmd.atomistic.quantities import (
+        ModelOutputs,
+    )
+    from deepmd.data.reading.batch import (
         SampleBatch,
     )
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
     from deepmd.infer import (
         Session,
-    )
-    from deepmd.quantities import (
-        ModelOutputs,
     )
     from dpa_adapt.data.systems import (
         _DataInput,
@@ -68,7 +68,7 @@ def validate_pooling(pooling: str) -> None:
 
 def resolve_pretrained(path: str | Path) -> str:
     """Resolve a local path or prefix to a source checkpoint."""
-    from deepmd.pretrained import (
+    from deepmd.files.models import (
         resolve_model_path,
     )
 

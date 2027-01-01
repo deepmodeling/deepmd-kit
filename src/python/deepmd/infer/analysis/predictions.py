@@ -15,19 +15,19 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.batch import (
+from deepmd.atomistic.quantities import (
+    VIRIAL,
+    ObservedValues,
+    QuantitySpec,
+)
+from deepmd.data.reading.batch import (
     SampleBatch,
 )
-from deepmd.infer.batching import (
+from deepmd.data.reading.windows import (
     windows,
 )
 from deepmd.metrics.errors import (
     comparable,
-)
-from deepmd.quantities import (
-    VIRIAL,
-    ObservedValues,
-    QuantitySpec,
 )
 
 if TYPE_CHECKING:
@@ -40,20 +40,20 @@ if TYPE_CHECKING:
         Path,
     )
 
-    from deepmd.data.batch import (
-        FrameSelection,
+    from deepmd.atomistic.frames import (
+        FrameRequirements,
     )
-    from deepmd.data.dataset import (
-        Dataset,
-    )
-    from deepmd.infer.session import (
-        Session,
-    )
-    from deepmd.quantities import (
+    from deepmd.atomistic.quantities import (
         ModelOutputs,
     )
-    from deepmd.structures import (
-        FrameRequirements,
+    from deepmd.data.reading.batch import (
+        FrameSelection,
+    )
+    from deepmd.data.reading.dataset import (
+        Dataset,
+    )
+    from deepmd.infer.prediction.session import (
+        Session,
     )
 
 

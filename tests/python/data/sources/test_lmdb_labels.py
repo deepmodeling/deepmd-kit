@@ -16,37 +16,30 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
 from deepmd.data.lmdb import (
     availability,
 )
 from deepmd.data.lmdb.batch import (
+    LmdbTestData,
     _merge_lmdb_chunks,
 )
-from deepmd.data.lmdb.reader import (
-    LmdbDataReader,
+from deepmd.data.reading.fields import (
+    DataRequirementItem,
 )
-from deepmd.data.lmdb.sampling import (
-    LmdbBatchSampler,
-    collect_lmdb_sampling_groups,
-)
-from deepmd.data.lmdb.validation import (
-    LmdbTestData,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-
-from ....cases.data.lmdb import (
+from deepmd.train.sampling.lmdb.plan import (
+    LmdbBatchSampler,
+    LmdbDataReader,
+    collect_lmdb_sampling_groups,
+)
+from tests.cases.sources.lmdb import (
     _array,
     _create_lmdb,
     _create_lmdb_with_extra_keys,
-    water_frame,
-)
-from ...support.lmdb import (
     incomplete_atomic_labels,
+    water_frame,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -486,7 +479,7 @@ def test_availability_groups_skip_an_empty_group(tmp_path: Path) -> None:
 
 def test_frame_component_axes(tmp_path: Path) -> None:
     """Only declared Cartesian axes admit a structured 3 by 3 frame tensor."""
-    from deepmd.quantities import (
+    from deepmd.atomistic.quantities import (
         QuantitySpec,
     )
 

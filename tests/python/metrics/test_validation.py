@@ -4,12 +4,12 @@
 import numpy as np
 import pytest
 
-from deepmd.config.arguments.validation import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE,
-)
 from deepmd.metrics.reduction import (
     merge_weighted_errors,
+)
+from deepmd.train.options.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
 )
 from deepmd.train.reporting.validation import (
     compute_system_metrics,

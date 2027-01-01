@@ -17,26 +17,25 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
 from deepmd.data.lmdb import (
     storage,
+)
+from deepmd.data.lmdb.batch import (
+    LmdbTestData,
 )
 from deepmd.data.lmdb.merge import (
     merge_lmdb,
 )
-from deepmd.data.lmdb.reader import (
-    LmdbDataReader,
-)
 from deepmd.data.lmdb.source import (
     LmdbIndex,
 )
-from deepmd.data.lmdb.validation import (
-    LmdbTestData,
+from deepmd.data.reading.fields import (
+    DataRequirementItem,
 )
-
-from ....cases.data.lmdb import (
+from deepmd.train.sampling.lmdb.plan import (
+    LmdbDataReader,
+)
+from tests.cases.sources.lmdb import (
     _create_lmdb,
     water_frame,
     write_lmdb,
@@ -103,7 +102,7 @@ from contextlib import closing
 if sys.argv[1] == "before":
     import dpdata
 from deepmd.data.lmdb.merge import merge_lmdb
-from deepmd.data.lmdb.reader import LmdbDataReader
+from deepmd.train.sampling.lmdb.plan import LmdbDataReader
 if sys.argv[1] == "after":
     import dpdata
 

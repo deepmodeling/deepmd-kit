@@ -10,30 +10,30 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+from deepmd.dpmodel.assembly.expert_merge import (
+    check_slot_elements,
+)
+from deepmd.dpmodel.composition.terms.learned import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+from deepmd.dpmodel.composition.terms.linear import (
     LinearEnergyAtomicModel,
 )
-from deepmd.dpmodel.definition import (
+from deepmd.dpmodel.definition.records import (
     component_records,
 )
-from deepmd.dpmodel.descriptor.unimol import (
+from deepmd.dpmodel.descriptor.unimol.descriptor import (
     DescrptUniMol,
 )
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
-from deepmd.dpmodel.model.expert_merge import (
-    check_slot_elements,
+from deepmd.dpmodel.nn.experts.configuration import (
+    normalize_moe,
 )
-from deepmd.dpmodel.nn.expert_linear import (
+from deepmd.dpmodel.nn.experts.linear import (
     expert_parameter_names,
     is_expert_parameter,
-)
-from deepmd.dpmodel.nn.experts import (
-    normalize_moe,
 )
 from deepmd.train.prepare.inheritance import (
     match_learned_paths,
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
 
@@ -90,7 +90,7 @@ def added_expert_banks(
     wrapper: TaskModels, tasks: Mapping[str, dict[str, Any]]
 ) -> Iterator[set[str]]:
     """Collect each component's additions to its recorded expert layout."""
-    from deepmd.dpmodel.nn.expert_route import (
+    from deepmd.dpmodel.nn.experts.routing import (
         ExpertComponent,
     )
 

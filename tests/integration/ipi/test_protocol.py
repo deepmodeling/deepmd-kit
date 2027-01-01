@@ -6,7 +6,7 @@ import struct
 
 import pytest
 
-from .driver_session import (
+from tests.integration.ipi.driver_session import (
     driver_session,
     receive,
 )

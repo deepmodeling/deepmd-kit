@@ -12,6 +12,10 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.dpmodel.definition.precision import (
+    is_half_precision,
+)
+
 
 def safe_for_sqrt(x: Any) -> Any:
     """Safe version of sqrt that has a gradient of 0 at x = 0."""
@@ -36,3 +40,33 @@ def safe_for_vector_norm(
     )
     norm = xp.where(xp.reshape(mask, norm.shape), norm, xp.zeros_like(norm))
     return xp.astype(norm, dtype) if promote else norm
+
+
+def safe_norm(x: Any, eps: float = 1e-7) -> Any:
+    """
+    Compute vector norm with smooth epsilon regularization.
+
+    Uses float32 for computation when input is fp16/bf16.
+
+    Parameters
+    ----------
+    x : Array
+        Vectors with shape (..., D).
+    eps : float
+        Lower bound for the norm.
+
+    Returns
+    -------
+    Array
+        Regularized norms with shape (..., 1).
+    """
+    xp = array_api_compat.array_namespace(x)
+    in_dtype = x.dtype
+    promote = is_half_precision(in_dtype)
+    if promote:
+        x = xp.astype(x, xp.float32)
+    eps_sq = float(eps) * float(eps)
+    norm = xp.sqrt(xp.sum(x * x, axis=-1, keepdims=True) + eps_sq)
+    if promote:
+        norm = xp.astype(norm, in_dtype)
+    return norm

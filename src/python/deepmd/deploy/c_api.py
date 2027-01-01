@@ -29,10 +29,8 @@ from weakref import (
     finalize,
 )
 
-from deepmd import (
-    _library,
-)
-from deepmd.execution.runtime import (
+from deepmd.execution.runtime import native as _library
+from deepmd.execution.runtime.torch_version import (
     torch,
 )
 
@@ -45,7 +43,7 @@ if TYPE_CHECKING:
         BinaryIO,
     )
 
-    from deepmd.deploy.package import (
+    from deepmd.deploy.manifest import (
         Entry,
         Manifest,
         TensorSpec,

@@ -13,21 +13,25 @@ from typing import (
 import numpy as np
 import pytest
 
-from ....cases.data import (
-    nio,
-)
-from ..constants import (
+from tests.integration.lammps.fixtures.constants import (
     HBAR_METAL,
 )
-from ..launch import (
+from tests.integration.lammps.fixtures.launch import (
     run_mpi,
 )
-from ..models import (
+from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
     check_halo_model,
 )
-from ..systems import (
-    write_magnetic_data,
+from tests.integration.lammps.fixtures.pair import (
+    CENTROID_ORDER,
+)
+from tests.integration.lammps.fixtures.systems import (
+    magnetic_system,
+    write_lmp_data,
+)
+from tests.support.deployment.artifacts.expected import (
+    read_expected_ref,
 )
 
 if TYPE_CHECKING:
@@ -37,10 +41,37 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.kokkos, pytest.mark.mpi]
 _MODEL = MODEL_DIR / "deeppot_dpa4c_spin_lmp_kokkos.pt2"
-_BOX = np.array([0.0, 14.0, 0.0, 14.0, 0.0, 14.0, 0.0, 0.0, 0.0])
-# Both ranks own atoms and interact across the x=7 domain boundary. The box
-# exceeds twice the cutoff, as required by the single-rank folded /kk graph.
-_COORD = nio.COORDS[0] + np.array([4.5, 3.0, 3.0])
+
+
+def _write_system(path: Path, magnitude: float, *, migrate: bool = False) -> np.ndarray:
+    box, coord, types, spin = magnetic_system(magnitude)
+    if migrate:
+        coord[2, 0] = 6.9
+    bounds = np.zeros(9)
+    bounds[1:6:2] = np.diag(box)
+    write_lmp_data(
+        bounds, coord, types + 1, path, spin=spin, migrating_atom=3 if migrate else None
+    )
+    return spin
+
+
+def _reference(magnitude: float, spin: np.ndarray) -> dict:
+    fields = read_expected_ref(_MODEL.with_suffix(".expected"))[str(magnitude)]
+    norm = np.linalg.norm(spin, axis=1, keepdims=True)
+    direction = np.divide(spin, norm, out=np.ones_like(spin), where=norm != 0)
+    # The SPIN atom style normalizes each input direction, including
+    # the arbitrary direction stored for a site with zero magnitude.
+    direction *= 1.0 / np.linalg.norm(direction, axis=1, keepdims=True)
+    return {
+        "step": 0,
+        "ids": list(range(1, len(spin) + 1)),
+        "spin": np.column_stack((direction, norm)),
+        "energy": fields["energy"].item(),
+        "force": fields["force"].reshape(-1, 3),
+        "magnetic_force": fields["force_mag"].reshape(-1, 3) * norm / HBAR_METAL,
+        "global_virial": fields["virial"][list(CENTROID_ORDER[:6])],
+        "virial": fields["atom_virial"].reshape(-1, 9)[:, CENTROID_ORDER],
+    }
 
 
 def _run(
@@ -49,19 +80,17 @@ def _run(
     model: Path,
     *,
     ranks: int,
-    kokkos: bool,
     cadence: bool = False,
 ) -> dict:
-    output = tmp_path / f"{'kokkos' if kokkos else 'host'}-{ranks}.json"
+    output = tmp_path / f"kokkos-{ranks}.json"
     run_mpi(
-        "dpa4spin",
+        "kokkos_spin",
         ranks,
         data,
         model,
         output,
         "--ranks",
         str(ranks),
-        *(["--kokkos"] if kokkos else []),
         *(["--cadence"] if cadence else []),
     )
     return json.loads(output.read_text())
@@ -74,11 +103,11 @@ def samples(
 ) -> tuple[dict, dict, dict]:
     directory = tmp_path_factory.mktemp(f"dpa4spin-kk-{request.param}")
     data = directory / "nio.lmp"
-    write_magnetic_data(data, _BOX, _COORD, magnitude=request.param)
+    spin = _write_system(data, request.param)
     return (
-        _run(directory, data, _MODEL, ranks=1, kokkos=False),
-        _run(directory, data, _MODEL, ranks=1, kokkos=True),
-        _run(directory, data, _MODEL, ranks=2, kokkos=True),
+        _reference(request.param, spin),
+        _run(directory, data, _MODEL, ranks=1),
+        _run(directory, data, _MODEL, ranks=2),
     )
 
 
@@ -135,16 +164,14 @@ def _gradient(snapshot: dict) -> np.ndarray:
 def _check_domains(sample: dict, ranks: int) -> None:
     local = sample["local_counts"]
     assert len(local) == ranks
-    assert sum(local) == len(_COORD)
+    assert sum(local) == 6
     assert min(local) > 0
     if ranks == 2:
         assert min(sample["ghost_counts"]) > 0
 
 
 def test_kokkos_matches_host_and_mpi(samples: tuple[dict, dict, dict]) -> None:
-    host, single, parallel = samples
-    reference = host["pair"]
-    initial = reference["snapshots"][0]
+    initial, single, parallel = samples
     if initial["spin"][0][3] > 0:
         assert np.linalg.norm(_gradient(initial)[0]) > 1e-7
     for ranks, result in ((1, single), (2, parallel)):
@@ -153,12 +180,12 @@ def test_kokkos_matches_host_and_mpi(samples: tuple[dict, dict, dict]) -> None:
         assert sample["newton_pair"] == 0
         actual = sample["snapshots"][0]
         np.testing.assert_array_equal(np.array(actual["magnetic_force"])[3:], 0.0)
-        _assert_snapshot(actual, reference["snapshots"][0])
+        _assert_snapshot(actual, {k: v for k, v in initial.items() if k != "virial"})
         for repeated in sample["snapshots"][1:]:
             _assert_snapshot(repeated, actual)
         virial_snapshots = sample["virial_snapshots"]
         first = virial_snapshots[0]
-        _assert_snapshot(first, reference["virial_snapshots"][0])
+        _assert_snapshot(first, initial)
         # Requesting the per-atom virial changes no force or energy.
         _assert_snapshot(first, actual)
         _assert_snapshot(virial_snapshots[1], first)
@@ -184,13 +211,9 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     assert model.is_file(), f"Generate the multiblock canonical fixture: {model}"
     check_halo_model(model)
     data = tmp_path / "nio.lmp"
-    coord = _COORD.copy()
-    # Atom 3 crosses x=7 before the step-2 rebuild. Its 150 Å/ps velocity
-    # changes the owned-node count and the halo plan on both ranks.
-    coord[2, 0] = 6.9
-    write_magnetic_data(data, _BOX, coord, migrating_atom=3)
+    _write_system(data, 0.0, migrate=True)
     single, parallel = (
-        _run(tmp_path, data, model, ranks=ranks, kokkos=True, cadence=True)["pair"]
+        _run(tmp_path, data, model, ranks=ranks, cadence=True)["pair"]
         for ranks in (1, 2)
     )
     for ranks, result in ((1, single), (2, parallel)):
@@ -205,23 +228,26 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     ):
         assert np.linalg.norm(expected["magnetic_force"]) > 1e-7
         _assert_snapshot(actual, expected)
+        for field in ("positions", "velocities"):
+            np.testing.assert_allclose(
+                actual[field], expected[field], atol=1e-7, rtol=1e-6
+            )
+    owners = [frame["owners"] for frame in parallel["snapshots"]]
+    assert owners[0] == owners[1] and owners[2] == owners[3]
+    assert (owners[0][2], owners[2][2]) == (0, 1)
 
 
 def test_kokkos_overlay_accumulates(samples: tuple[dict, dict, dict]) -> None:
-    host, single, parallel = samples
+    _, single, parallel = samples
     # The centroid tally leaves ghost forces for reverse communication.
     # Both substyles must contribute exactly once to each force field.
     for result, name in (
-        (host, "overlay"),
         (single, "overlay"),
         (parallel, "overlay"),
         (parallel, "overlay_newton"),
     ):
         overlay = result[name]
-        if result is not host:
-            assert overlay["newton_pair"] == int(name == "overlay_newton")
+        assert overlay["newton_pair"] == int(name == "overlay_newton")
         for key in ("snapshots", "virial_snapshots"):
             for snapshot in overlay[key]:
-                _assert_snapshot(snapshot, host["pair"][key][0], scale=2.0)
-                if result is not host:
-                    _assert_snapshot(snapshot, result["pair"][key][0], scale=2.0)
+                _assert_snapshot(snapshot, result["pair"][key][0], scale=2.0)

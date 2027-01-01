@@ -12,28 +12,27 @@ from deepmd.dpmodel.long_range import (
     LESKernel,
     SOGKernel,
 )
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
 )
-
-from ....cases.data.long_range import (
-    _periodic_case,
-)
-from ....cases.models.long_range import (
+from tests.cases.compositions.long_range import (
     KERNELS,
     _config,
-)
-from ...support.dpa4_parity import (
-    message_sensitive_descriptor,
-)
-from ...support.long_range import (
-    _assert_energy_derivatives,
     _model,
     _periodic_model,
     _tensor,
+)
+from tests.cases.data.periodic import (
+    _periodic_case,
+)
+from tests.cases.model_inputs.dpa4 import (
+    message_sensitive_descriptor,
+)
+from tests.python.models.long_range.derivatives import (
+    _assert_energy_derivatives,
 )
 
 

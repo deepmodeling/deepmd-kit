@@ -182,7 +182,7 @@ cell vectors and electronic conditions for systems that require them.
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 x = np.array([[[0., 0., 0.], [0.76, 0., 0.]]])
 z = np.array([[[1., 1., 1.], [-1., 1., -1.]]])

@@ -12,27 +12,26 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4c_nn import (
+from deepmd.execution.kernels.dpa4c import compact_ops  # noqa: F401
+from deepmd.execution.kernels.dpa4c import (
     profile,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+from deepmd.execution.kernels.dpa4c.reference import (
     pullback_operand,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+from deepmd.execution.kernels.dpa4c.tables import (
     compressed_operator_arguments,
 )
-from deepmd.execution.kernels.dispatch import (
+from deepmd.execution.kernels.matching.registration import (
     native_atom_types,
 )
 
-from . import canonical_ops  # noqa: F401
-
 if TYPE_CHECKING:
-    from deepmd.execution.neighbor.canonical_graph import (
-        CanonicalGraph,
-    )
-    from deepmd.execution.runtime.communication import (
+    from deepmd.execution.exchange.local import (
         BorderPlan,
+    )
+    from deepmd.execution.geometry.compact import (
+        CanonicalGraph,
     )
 
 
@@ -45,7 +44,7 @@ def _fused_arguments(
     spin: torch.Tensor | None = None,
 ) -> tuple:
     """Pack the common graph, descriptor and energy head of both fused operators."""
-    from deepmd.execution.kernels.fitting.graph import (
+    from deepmd.execution.kernels.readout.fitting import (
         fitting_operator_arguments,
         node_tile,
     )
@@ -160,7 +159,7 @@ def dpa4c_canonical_compress_energy_force(
         to the node energies and its slope to the edge gradient.
     fitting_routes
         Fitting-route table of the CUDA operator, which sets only its speed
-        (``deepmd.execution.kernels.fitting.gpu.nv.fitting_routes``). An empty
+        (``tools.kernels.fitting_routes``). An empty
         table or ``None`` selects the default routes.
     border
         Border plan of the node set for a descriptor of several blocks, whose
@@ -316,10 +315,10 @@ def dpa4c_canonical_compress_long_range_energy_force(
     mask
         Ownership mask with shape ``(N,)``, int32.
     """
-    from deepmd.execution.kernels.fitting.graph import (
+    from deepmd.execution.kernels.readout.fitting import (
         fitting_operator_arguments,
     )
-    from deepmd.execution.kernels.long_range import (
+    from deepmd.execution.kernels.readout.long_range import (
         interaction_arguments,
     )
 
@@ -374,15 +373,15 @@ def composed_energy_force(
     its combined bias and overwrites the descriptor with the local cotangent.
     The tensor fitting applies the model's own calibration and ownership mask.
     """
-    from deepmd.execution.kernels.fitting.graph import (
-        fitting_energy_and_gradient,
-        fitting_operator_arguments,
-    )
-    from deepmd.execution.kernels.graph.edge_force_virial import (
+    from deepmd.execution.kernels.graph.force_virial import (
         canonical_edge_force_virial,
         frame_scalar_sum,
     )
-    from deepmd.execution.kernels.long_range import (
+    from deepmd.execution.kernels.readout.fitting import (
+        fitting_energy_and_gradient,
+        fitting_operator_arguments,
+    )
+    from deepmd.execution.kernels.readout.long_range import (
         latent_charge_response,
     )
 

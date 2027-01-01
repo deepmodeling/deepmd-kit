@@ -16,14 +16,13 @@ from ase.neighborlist import (
 from deepmd import (
     infer,
 )
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.integrations.ase import (
     DP,
 )
-from deepmd.structures import (
-    AtomicFrames,
-)
-
-from ...cases.paths import (
+from tests.cases.data.paths import (
     REFERENCE,
 )
 

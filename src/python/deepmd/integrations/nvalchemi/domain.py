@@ -27,12 +27,12 @@ from nvalchemi.distributed.ops import (
 from deepmd import (
     execution,
 )
-from deepmd.dpmodel.charge_state import (
-    validate_charge_states,
-)
-from deepmd.dpmodel.neighbor.region import (
+from deepmd.atomistic.cell import (
     cell_volume,
     phys2inter,
+)
+from deepmd.atomistic.charge_state import (
+    validate_charge_states,
 )
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
         ParticleHaloMetadata,
     )
 
-    from deepmd.infer.session import (
+    from deepmd.infer.prediction.session import (
         Prepared,
     )
 

@@ -134,7 +134,7 @@ rows with `result.valid("force_mag")` before comparing to the detail file.
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 x = np.load("check/set.000/coord.npy").reshape(1, 2, 3)
 s = np.load("check/set.000/spin.npy")

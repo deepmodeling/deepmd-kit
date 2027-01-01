@@ -115,11 +115,11 @@ Check molecule sizes before conversion. For molecules with more than
 256 atoms, this command keeps a random subset of 256. Raising the
 model's `max_atoms` later cannot recover discarded atoms. To keep larger
 molecules intact, call `convert_unimol_lmdb` from
-`deepmd.data.lmdb.unimol` with `max_atoms=None` in Python.
+`deepmd.integrations.unimol.conversion` with `max_atoms=None` in Python.
 
 ```bash
-python -m deepmd.data.lmdb.unimol ligands/train.lmdb training.lmdb
-python -m deepmd.data.lmdb.unimol ligands/valid.lmdb validation.lmdb
+python -m deepmd.integrations.unimol.conversion ligands/train.lmdb training.lmdb
+python -m deepmd.integrations.unimol.conversion ligands/valid.lmdb validation.lmdb
 ```
 
 Use the output directories in `training_data.systems` and
@@ -186,7 +186,7 @@ property head or DeePMD-kit restart state. Match the presence of
 hydrogen atoms in your data to the chosen Uni-Mol v1 weights.
 
 ```python
-from deepmd.execution.bindings.unimol import descriptor_from_unimol_checkpoint
+from deepmd.checkpoint.unimol import descriptor_from_unimol_checkpoint
 
 descriptor = descriptor_from_unimol_checkpoint("mol_pre_all_h_220816.pt")
 ```

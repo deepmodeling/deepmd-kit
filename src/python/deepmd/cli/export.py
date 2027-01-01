@@ -3,8 +3,11 @@
 
 import argparse
 import logging
+from collections.abc import (
+    Iterable,
+)
 
-from deepmd.loggers import (
+from deepmd.cli.log_setup import (
     command_logging,
 )
 
@@ -16,12 +19,26 @@ from .arguments import (
 log = logging.getLogger(__name__)
 
 
+def log_citations(keys: Iterable[str]) -> None:
+    """Log the software paper and each distinct method used by a frozen model."""
+    from deepmd.files.citation import (
+        SOFTWARE_KEY,
+        bibliography,
+    )
+
+    if log.isEnabledFor(logging.INFO):
+        records = bibliography()
+        log.info(
+            "Please cite DeePMD-kit and the methods used by this model.\n\n%s",
+            "".join(
+                records[key] for key in dict.fromkeys((SOFTWARE_KEY, *keys))
+            ).rstrip(),
+        )
+
+
 def _freeze(args: argparse.Namespace) -> None:
     from deepmd import (
         deploy,
-    )
-    from deepmd.citation import (
-        log_citations,
     )
 
     with command_logging(

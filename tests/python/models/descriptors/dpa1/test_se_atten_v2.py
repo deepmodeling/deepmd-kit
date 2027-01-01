@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+import pytest
+
+from deepmd.dpmodel.descriptor.dpa1.descriptor import (
+    DescrptSeAttenV2,
+)
+from deepmd.execution.runtime import (
+    env,
+)
+from tests.cases.data.seed import (
+    GLOBAL_SEED,
+)
+from tests.python.models.descriptors.invariants.descriptor_checks import (
+    NSEL,
+    NTYPES,
+    RCUT,
+    RCUT_SMTH,
+    check_consistency,
+    check_export,
+)
+
+
+def test_compressed_state_round_trip() -> None:
+    """The task neighborhood and frozen table ownership survive reloads."""
+    descriptor = DescrptSeAttenV2(
+        RCUT,
+        RCUT_SMTH,
+        [NSEL],
+        NTYPES,
+        attn_layer=0,
+        neuron=[8, 16],
+        seed=GLOBAL_SEED,
+    ).eval()
+    descriptor.enable_compression(0.5)
+    assert descriptor.uses_full_neighbors()
+    restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
+    assert restored.state_dict().keys() == descriptor.state_dict().keys()
+    assert not restored.compress_data[0].requires_grad
+    assert not restored.compress_info[0].requires_grad
+    descriptor.select_ranked_neighbors()
+    restored.load_state_dict(descriptor.state_dict())
+    assert not restored.uses_full_neighbors()
+    restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
+    assert not restored.uses_full_neighbors()
+
+
+@pytest.mark.parametrize(
+    ("resnet_dt", "one_side", "econf"), [(False, True, False), (True, False, True)]
+)
+def test_consistency(resnet_dt: bool, one_side: bool, econf: bool) -> None:
+    descriptor = DescrptSeAttenV2(
+        RCUT,
+        RCUT_SMTH,
+        [NSEL],
+        NTYPES,
+        attn_layer=2,
+        precision="float64",
+        resnet_dt=resnet_dt,
+        type_one_side=one_side,
+        use_econf_tebd=econf,
+        type_map=["O", "H"] if econf else None,
+        seed=GLOBAL_SEED,
+    ).to(env.DEVICE)
+    check_consistency(descriptor)
+
+
+@pytest.mark.parametrize(("resnet_dt", "prec"), [(True, "float32"), (False, "float64")])
+def test_exportable(resnet_dt: bool, prec: str) -> None:
+    descriptor = DescrptSeAttenV2(
+        RCUT,
+        RCUT_SMTH,
+        [NSEL],
+        NTYPES,
+        attn_layer=2,
+        precision=prec,
+        resnet_dt=resnet_dt,
+        seed=GLOBAL_SEED,
+    ).to(env.DEVICE)
+    check_export(descriptor, prec)

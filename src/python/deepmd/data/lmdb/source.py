@@ -23,7 +23,7 @@ from pathlib import (
 import lmdb
 import numpy as np
 
-from deepmd.data.fields import (
+from deepmd.data.reading.fields import (
     model_indices_for_source_types,
     validate_atom_types,
     validate_stored_types,

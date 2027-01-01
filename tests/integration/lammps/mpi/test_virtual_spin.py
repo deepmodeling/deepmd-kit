@@ -12,16 +12,16 @@ from typing import (
 import numpy as np
 import pytest
 
-from ....cases.data import (
+from tests.cases.data import (
     water,
 )
-from ..launch import (
+from tests.integration.lammps.fixtures.launch import (
     run_pair,
 )
-from ..models import (
+from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
 )
-from ..systems import (
+from tests.integration.lammps.fixtures.systems import (
     NIO_COORD,
     NIO_SPIN,
     NIO_TYPES,

@@ -16,12 +16,12 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.quantities import (
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
+from deepmd.atomistic.quantities import (
     ModelOutputs,
     QuantitySpec,
-)
-from deepmd.structures import (
-    AtomicFrames,
 )
 from dpa_adapt import (
     DPARegressor,
@@ -36,9 +36,8 @@ from dpa_adapt.data import (
 from dpa_adapt.descriptors.extraction import (
     pool_descriptors,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 
 def test_descriptor_pooling_and_predictor(
@@ -238,7 +237,7 @@ def test_molecular_types(
 
 
 def test_mixed_lmdb_order(pretrained: str, tmp_path: Path) -> None:
-    from tests.cases.data.lmdb import (
+    from tests.cases.sources.lmdb import (
         water_frame,
         write_lmdb,
     )

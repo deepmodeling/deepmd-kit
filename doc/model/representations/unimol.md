@@ -107,7 +107,7 @@ uniform noise from $-1$ to $1$ Å in each coordinate. Set
 For a clean distance `r` in Å, the target is `(r - DIST_MEAN) / DIST_STD`.
 All datasets use the same mean and standard deviation.
 
-```{literalinclude} ../../../src/python/deepmd/train/loss/unimol.py
+```{literalinclude} ../../../src/python/deepmd/train/loss/unimol/pretraining.py
 ---
 language: python
 start-at: DIST_MEAN =
@@ -140,7 +140,7 @@ or any element outside the default vocabulary. To check the accepted
 symbols, run the following Python code.
 
 ```python
-from deepmd.dpmodel.descriptor.unimol import UNIMOL_ELEMENTS
+from deepmd.dpmodel.descriptor.unimol.descriptor import UNIMOL_ELEMENTS
 
 print(UNIMOL_ELEMENTS)
 ```
@@ -154,15 +154,15 @@ For molecules of up to 256 atoms, convert the two source files in
 `ligands/` separately.
 
 ```bash
-python -m deepmd.data.lmdb.unimol ligands/train.lmdb molecular_train
-python -m deepmd.data.lmdb.unimol ligands/valid.lmdb molecular_valid
+python -m deepmd.integrations.unimol.conversion ligands/train.lmdb molecular_train
+python -m deepmd.integrations.unimol.conversion ligands/valid.lmdb molecular_valid
 ```
 
 To retain complete molecules larger than 256 atoms, use the Python
 converter in place of those commands.
 
 ```python
-from deepmd.data.lmdb.unimol import convert_unimol_lmdb
+from deepmd.integrations.unimol.conversion import convert_unimol_lmdb
 
 for split in ("train", "valid"):
     counts = convert_unimol_lmdb(
@@ -205,7 +205,7 @@ The released Uni-Mol v1 encoder has 15 layers, width 512, 64 attention
 heads and 128 Gaussian functions. Its weights do not fit the two-layer
 example. To read a local `mol_pre_all_h_220816.pt` or
 `mol_pre_no_h_220816.pt` file, use
-`deepmd.execution.bindings.unimol.descriptor_from_unimol_checkpoint` with
+`deepmd.checkpoint.unimol.descriptor_from_unimol_checkpoint` with
 the file path. Match the presence of hydrogens to the chosen weights.
 The function returns the descriptor. It does not restore a DeePMD-kit
 training run or supply a trained property head.

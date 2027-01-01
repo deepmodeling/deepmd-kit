@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Selected image slots and predictions for bounded neighbor searches.
-
-An explicit search supplies a bounded neighborhood. The model's default
-search can include every neighbor inside the cutoff.
-"""
-
+import copy
 from unittest.mock import (
     patch,
 )
@@ -13,67 +8,175 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.atomistic.neighbors import (
+    NeighborList,
+)
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.atomic_model.geometry import build_batch_graph as reference_batch
-from deepmd.dpmodel.neighbor.default import (
-    DefaultNeighborList,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
+from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    build_bounded_graph,
-    edge_force_virial,
+from deepmd.dpmodel.neighbor.local.neighborhood import (
+    build_batch_graph as reference_batch,
 )
-from deepmd.dpmodel.neighbor.graph.selection import (
+from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,
     rank_candidate_rows,
     type_slots,
 )
-from deepmd.dpmodel.neighbor.neighbor_list import (
-    NeighborList,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.neighbor.nvalchemi.bounded import (
-    NvNeighborList,
-)
-from deepmd.execution.neighbor.nvalchemi.runtime import (
-    is_nv_available,
-)
-from deepmd.execution.neighbor.ranked import (
-    build_ranked_graph,
-)
-from deepmd.execution.neighbor.vesin.bounded import (
-    VesinNeighborList,
-)
-from deepmd.execution.neighbor.vesin.search import (
-    VesinNeighborSearch,
-    is_vesin_torch_available,
-)
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
+)
+from deepmd.execution.response.edges import (
+    edge_force_virial,
 )
 from deepmd.execution.runtime import (
     env,
 )
-
-from ....cases.data.graphs import (
+from deepmd.execution.search.dense import (
+    DefaultNeighborList,
+    build_bounded_graph,
+    build_neighbor_list,
+    extend_input_and_build_neighbor_list,
+)
+from deepmd.execution.search.method import (
+    build_ranked_graph,
+)
+from deepmd.execution.search.nvalchemi_availability import (
+    is_nv_available,
+)
+from deepmd.execution.search.nvalchemi_matrix import (
+    NvNeighborList,
+)
+from deepmd.execution.search.vesin import (
+    VesinNeighborList,
+    VesinNeighborSearch,
+    is_vesin_torch_available,
+)
+from tests.cases.data.graphs import (
     FixedNeighbors,
 )
-from ....cases.seed import (
+from tests.cases.data.seed import (
     GLOBAL_SEED,
 )
-from .neighbor_models import (
-    DESCRIPTORS,
-    model_config,
-)
+
+_RADIAL = {
+    "type": "se_e2_r",
+    "sel": [20, 20, 8],
+    "rcut_smth": 0.5,
+    "rcut": 4.0,
+    "neuron": [6, 12],
+    "resnet_dt": False,
+    "seed": 1,
+}
+
+_ANGULAR = {**_RADIAL, "type": "se_e2_a", "axis_neuron": 4}
+
+_ATTENTION = {
+    "sel": 40,
+    "rcut_smth": 0.5,
+    "rcut": 4.0,
+    "neuron": [6, 12, 24],
+    "axis_neuron": 4,
+    "attn": 16,
+    "attn_layer": 2,
+    "attn_dotr": True,
+    "attn_mask": False,
+    "activation_function": "tanh",
+    "seed": 1,
+}
+
+_DPA1 = {
+    **_ATTENTION,
+    "type": "se_atten",
+    "scaling_factor": 1.0,
+    "normalize": False,
+    "temperature": 1.0,
+    "set_davg_zero": True,
+    "type_one_side": True,
+}
+
+DESCRIPTORS = {
+    "se_e2_a": _ANGULAR,
+    "se_r": _RADIAL,
+    "se_e3": {**_RADIAL, "type": "se_e3", "sel": [12, 12, 4]},
+    "dpa1": {**_DPA1, "smooth_type_embedding": False},
+    "dpa1_smooth": {**_DPA1, "smooth_type_embedding": True},
+    "se_atten_v2": {**_ATTENTION, "type": "se_atten_v2", "set_davg_zero": False},
+    "dpa2": {
+        "type": "dpa2",
+        "repinit": {
+            "rcut": 6.0,
+            "rcut_smth": 2.0,
+            "nsel": 30,
+            "neuron": [2, 4, 8],
+            "axis_neuron": 4,
+            "activation_function": "tanh",
+        },
+        "repformer": {
+            "rcut": 4.0,
+            "rcut_smth": 0.5,
+            "nsel": 20,
+            "nlayers": 2,
+            "g1_dim": 8,
+            "g2_dim": 5,
+            "attn2_hidden": 3,
+            "attn2_nhead": 1,
+            "attn1_hidden": 5,
+            "attn1_nhead": 1,
+            "axis_neuron": 4,
+            "update_h2": False,
+            "update_g1_has_conv": True,
+            "update_g1_has_grrg": True,
+            "update_g1_has_drrd": True,
+            "update_g1_has_attn": True,
+            "update_g2_has_g1g1": True,
+            "update_g2_has_attn": True,
+            "attn2_has_gate": True,
+        },
+        "seed": 1,
+        "add_tebd_to_repinit_out": False,
+    },
+    "dpa3": {
+        "type": "dpa3",
+        "repflow": {
+            "n_dim": 12,
+            "e_dim": 8,
+            "a_dim": 6,
+            "nlayers": 2,
+            "e_rcut": 6.0,
+            "e_rcut_smth": 3.0,
+            "e_sel": 20,
+            "a_rcut": 4.0,
+            "a_rcut_smth": 2.0,
+            "a_sel": 10,
+            "axis_neuron": 4,
+            "update_angle": True,
+            "update_style": "res_residual",
+            "update_residual": 0.1,
+            "update_residual_init": "const",
+        },
+        "activation_function": "tanh",
+        "use_tebd_bias": False,
+        "concat_output_tebd": False,
+        "seed": 1,
+    },
+    "hybrid": {"type": "hybrid", "list": [copy.deepcopy(_ANGULAR), _RADIAL]},
+}
+
+
+def model_config(name: str) -> dict:
+    """Give each model independent descriptor settings and the same energy head."""
+    return {
+        "type_map": ["O", "H", "B"],
+        "descriptor": copy.deepcopy(DESCRIPTORS[name]),
+        "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
+    }
+
 
 # Smooth DPA1 attention includes vacant keys only on bounded graphs.
 # DPA2 compensates for padding and retains the tighter bound.
@@ -279,7 +382,7 @@ def test_selected_image_slots(
         ([5, 1], [1, 0], False, [1]),
         ([0, 2, 1], [1, 0], False, [1]),
         ([1, 2, 3], [1, 1], False, [1]),
-        ([4, 1], [1, 1], False, [1]),
+        ([4, 1], [2, 0], False, [1]),
         ([2, 1], [1, 1], True, [2]),
         ([2, 1], [1, 1], False, [1]),
     ],
@@ -354,6 +457,7 @@ def test_external_ties_before_pair_exclusions() -> None:
 requires_vesin = pytest.mark.skipif(
     not is_vesin_torch_available(), reason="vesin.torch is not installed"
 )
+
 requires_device_vesin = pytest.mark.skipif(
     not is_vesin_torch_available(env.DEVICE),
     reason="Vesin is unavailable on this device",
@@ -557,7 +661,7 @@ def test_canonical_tie_break_by_shift_shell_and_owner(
     if backend == "native":
         # Exercise cell bins on the same small geometries as the dense reference.
         monkeypatch.setattr(
-            "deepmd.dpmodel.neighbor.graph.search.supports_cell_list",
+            "deepmd.execution.search.bins.supports_cell_list",
             lambda *args, **kwargs: True,
         )
         provider = DefaultNeighborList()
@@ -641,3 +745,36 @@ def test_canonical_tie_break_by_shift_shell_and_owner(
             actual = _selected_images(*provider.build(*args))
             expected = _selected_images(*DefaultNeighborList().build(*args))
             torch.testing.assert_close(actual, expected, rtol=0, atol=1e-14)
+
+
+def test_overcut_matches_canonical() -> None:
+    config = model_config("se_r")
+    config["descriptor"]["sel"] = [46, 92, 4]
+    model = build(config).cpu().eval()
+    coord = 5.5 * np.random.default_rng(20240131).random((1, 6, 3))
+    atype = np.array([[0, 0, 1, 1, 2, 2]])
+    cell = 6.0 * np.eye(3)[None]
+    rcut = model.get_rcut()
+
+    def candidates(radius: float) -> FixedNeighbors:
+        positions, types, owners, rows = extend_input_and_build_neighbor_list(
+            coord, atype, radius, sum(model.get_sel()), mixed_types=True, box=cell
+        )
+        return FixedNeighbors(positions, types, rows, owners)
+
+    inputs = tuple(map(torch.from_numpy, (coord, atype, cell)))
+    reference = forward_graph(model, *inputs, neighbor_list=candidates(rcut))
+    extended = candidates(rcut + 2.0)
+    center, slot = np.nonzero(extended.slots[0] >= 0)
+    image = extended.slots[0, center, slot]
+    displacement = extended.positions.reshape(-1, 3)[image] - coord[0, center]
+    assert (np.linalg.norm(displacement, axis=1) > rcut).any()
+    for rows in (extended.slots, extended.slots[..., ::-1]):
+        provider = FixedNeighbors(
+            extended.positions, extended.types, rows, extended.owners, selected=False
+        )
+        actual = forward_graph(model, *inputs, neighbor_list=provider)
+        for key in ("energy", "atom_energy"):
+            torch.testing.assert_close(
+                actual[key], reference[key], rtol=1e-10, atol=1e-10
+            )

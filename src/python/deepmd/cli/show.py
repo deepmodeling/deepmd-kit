@@ -7,14 +7,14 @@ from collections.abc import (
     Iterator,
 )
 
-from deepmd.inspection import (
+from deepmd.cli.inspection import (
     checkpoint_report,
     deployment_report,
 )
-from deepmd.loggers import (
+from deepmd.cli.log_setup import (
     command_logging,
 )
-from deepmd.pretrained import (
+from deepmd.files.models import (
     MODEL_SUFFIXES,
     resolve_model_path,
 )

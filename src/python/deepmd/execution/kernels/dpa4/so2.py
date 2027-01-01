@@ -15,21 +15,21 @@ from torch import (
     Tensor,
 )
 
-from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
+from deepmd.dpmodel.descriptor.dpa4.equivariant.gating import (
     GatedActivation,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
+from deepmd.dpmodel.descriptor.dpa4.equivariant.layout import (
     compact_degree_kernel_size,
 )
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.layers.network import (
     Identity,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
     )
-    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
         DynamicRadialDegreeMixer,
         SO2Convolution,
     )
@@ -166,7 +166,7 @@ def value_wigner_operand(edge_cache: EdgeCache, provider: Any) -> Tensor:
     block-diagonal matrices. When every consumer reads only the structural
     nonzeros, one packed run per edge serves both directions. The slot for
     ``D[row, column]`` also stores ``Dt[column, row]`` in the inverse rotation.
-    See :mod:`deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed`.
+    See :mod:`deepmd.execution.kernels.device.nv.dpa4.triton.rotation.wigner_packed`.
 
     Parameters
     ----------

@@ -24,15 +24,14 @@ def test_trainer_evaluate_streams_without_concatenation(
     from deepmd.dpmodel import (
         build,
     )
-    from tests.cases.models.dpa3 import (
+    from tests.cases.model_inputs.dpa3 import (
         deployment_config,
     )
-    from tests.cases.training.checkpoints import (
-        _save_pt_checkpoint,
-    )
-
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
+    )
+    from tests.support.checkpoint.writing import (
+        _save_pt_checkpoint,
     )
 
     # The target architecture is identical for these two different backbones.
@@ -83,7 +82,7 @@ def test_trainer_evaluate_streams_without_concatenation(
     from deepmd import (
         infer,
     )
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
     from deepmd.infer.analysis.predictions import (
@@ -119,7 +118,7 @@ def test_trainer_evaluate_streams_without_concatenation(
 @pytest.mark.cpu_ci
 def test_summary_variance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A non-binary constant has zero variance for every evaluation chunk size."""
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
     )
 
@@ -146,7 +145,7 @@ def _scalar_model(root: Path, label: str, *, invalid: bool = False) -> NeuralMod
     from deepmd.train import (
         PublishedCheckpoint,
     )
-    from tests.cases.training.checkpoints import (
+    from tests.cases.model_inputs.se_a import (
         model_params,
     )
 
@@ -166,7 +165,7 @@ def _scalar_model(root: Path, label: str, *, invalid: bool = False) -> NeuralMod
 @pytest.mark.cpu_ci
 def test_masked_readout_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A literal type label is distinct from the atom types in each chunk."""
-    from tests.cases.data.lmdb import (
+    from tests.cases.sources.lmdb import (
         _array,
         water_frame,
         write_lmdb,

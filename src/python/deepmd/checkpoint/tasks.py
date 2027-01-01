@@ -22,21 +22,24 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
-from deepmd.config.multi_task import (
+from deepmd.config.task_names import (
+    DEFAULT_TASK_KEY,
+    resolve_task,
+)
+from deepmd.dpmodel.assembly.sharing import (
     SHARED_COMPONENTS,
     SharedGroup,
     SharedReference,
 )
-from deepmd.options import (
-    DEFAULT_TASK_KEY,
-    CheckpointHead,
-    resolve_checkpoint_head,
-)
 
 if TYPE_CHECKING:
     import torch
+
+
+type CheckpointHead = str | Literal[0] | None
 
 
 @dataclass(frozen=True)
@@ -59,12 +62,26 @@ class TaskDirectory:
         self, task: CheckpointHead = None, *, require_explicit: bool = False
     ) -> str | None:
         """Resolve a name or alias. An ordinary model has no named branch."""
-        return resolve_checkpoint_head(
-            self.script.get("model_dict"),
-            task,
-            require_head=require_explicit,
-            source_task=self.script.get("task"),
-        )
+        branches = self.script.get("model_dict")
+        if require_explicit and branches is not None and task is None:
+            raise ValueError(f"Select a task from {list(branches)}.")
+        if task is not None and not isinstance(task, str):
+            if type(task) is not int or task != 0:
+                raise ValueError(
+                    f"Expected a task name or 0 for the first task, got {task!r}."
+                )
+            return next(iter(branches)) if branches else None
+        if branches is not None:
+            return resolve_task(branches, task).name
+        names = [DEFAULT_TASK_KEY]
+        recorded = self.script.get("task")
+        if isinstance(recorded, str) and recorded != DEFAULT_TASK_KEY:
+            names.append(recorded)
+        if task is not None and not any(task.casefold() == n.casefold() for n in names):
+            raise ValueError(
+                f"Unknown task {task!r}. This single-task checkpoint provides {names}."
+            )
+        return None
 
     def branch(self, name: str | None) -> dict[str, Any]:
         """Return the recorded branch, retaining its aliases within the collection."""
@@ -275,7 +292,7 @@ def check_tensor_layout(
     """
     import torch
 
-    from deepmd.dpmodel.definition import (
+    from deepmd.dpmodel.definition.records import (
         MODEL_VERSION,
     )
 
@@ -324,7 +341,7 @@ def check_tensor_layout(
 
 def _contact_history(models: torch.nn.ModuleDict, key: str) -> bool:
     """The clamp validates empty slots encoded as positive infinity."""
-    from deepmd.dpmodel.neighbor.contact_clamp import (
+    from deepmd.dpmodel.neighbor.environment.contact_clamp import (
         ContactClamp,
     )
 
@@ -340,7 +357,7 @@ def restore_task(state: dict[str, Any]) -> torch.nn.Module:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
 

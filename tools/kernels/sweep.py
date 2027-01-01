@@ -13,21 +13,28 @@ from typing import (
 
 import torch
 
-from deepmd.device import (
-    resolve_device,
-)
-from deepmd.execution.kernels.launch.autotune import (
+from deepmd.execution.kernels.device.nv.launch.tables import (
     device_table_key,
 )
-from deepmd.execution.runtime.device import (
+from deepmd.execution.runtime.target import (
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    resolve_device,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterable,
         Mapping,
     )
+
+    from deepmd.execution.kernels.matching.compact import (
+        CanonicalRoute,
+    )
+
+log = logging.getLogger(__name__)
 
 
 def positive(value: str) -> int:
@@ -81,9 +88,7 @@ def setup_device(parser: argparse.ArgumentParser, requested: str) -> torch.devic
     if not is_nvidia(device):
         parser.error(f"An NVIDIA CUDA device is required, got {device}.")
     logging.basicConfig(format="%(message)s")
-    logging.getLogger("deepmd.execution.kernels.launch.autotune").setLevel(
-        logging.DEBUG
-    )
+    log.setLevel(logging.DEBUG)
     torch.cuda.set_device(device)
     torch.manual_seed(0)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -107,3 +112,133 @@ def print_table(
             print(f"            {key}: {config!r},")
         print("        },")
     print("    },")
+
+
+# At least one full block and a tail for every candidate edge tile.
+CHECK_EDGES = 257
+
+
+def block_diagonal_wigner(n_edge: int, lmax: int, device: torch.device) -> torch.Tensor:
+    """Generate an fp32 block-diagonal stand-in for Wigner D with shape (E, D, D)."""
+    dim = (lmax + 1) ** 2
+    wigner = torch.zeros(n_edge, dim, dim, device=device, dtype=torch.float32)
+    for degree in range(lmax + 1):
+        lo, hi = degree**2, (degree + 1) ** 2
+        wigner[:, lo:hi, lo:hi].normal_()
+    return wigner
+
+
+def benchmark_launch(
+    run: Callable[[], object], *, iters: int = 20, warmup: int = 3
+) -> float:
+    """Return mean device time per launch in milliseconds on the active stream."""
+    for _ in range(warmup):
+        run()
+    start = torch.cuda.Event(enable_timing=True)
+    stop = torch.cuda.Event(enable_timing=True)
+    torch.cuda.synchronize()
+    start.record()
+    for _ in range(iters):
+        run()
+    stop.record()
+    stop.synchronize()
+    return start.elapsed_time(stop) / iters
+
+
+def best_launch(
+    family: str,
+    candidates: Iterable[tuple[int, ...]],
+    prepare: Callable[..., Callable[[], object]],
+    validate: Callable[..., bool],
+    rejected: tuple[type[Exception], ...],
+    *,
+    iters: int = 20,
+    warmup: int = 3,
+    verbose: bool = True,
+) -> tuple[int, ...]:
+    """Time each launch and check candidates in order of increasing duration.
+
+    The validation runs outside the timed region. A short probe can exercise
+    a partial edge tile independently of the benchmark graph size.
+    """
+    ranked = []
+    for config in candidates:
+        try:
+            elapsed = benchmark_launch(prepare(*config), iters=iters, warmup=warmup)
+        except rejected as error:
+            if verbose:
+                log.debug("%s %s rejected: %s", family, config, error)
+            continue
+        if verbose:
+            log.debug("%s %s %.3f ms", family, config, elapsed)
+        ranked.append((elapsed, config))
+
+    for elapsed, config in sorted(ranked):
+        try:
+            valid = validate(*config)
+        except rejected as error:
+            if verbose:
+                log.debug("%s %s rejected: %s", family, config, error)
+            continue
+        if valid:
+            if verbose:
+                log.debug("BEST %s %s %.3f ms", family, config, elapsed)
+            return config
+        log.warning("%s %s failed numerical validation", family, config)
+    raise RuntimeError(f"No launch configuration passed validation for {family}.")
+
+
+@torch.no_grad()
+def relative_peak_error(value: torch.Tensor, target: torch.Tensor) -> float:
+    """Normalize the maximum absolute error by the reference peak."""
+    if value.shape != target.shape:
+        return float("inf")
+    dtype = torch.promote_types(
+        torch.float32, torch.promote_types(value.dtype, target.dtype)
+    )
+    reference = target.to(dtype)
+    error = (value.to(dtype) - reference).abs().amax()
+    return float(error / reference.abs().amax().clamp_min(1e-30))
+
+
+def launch_matches(
+    outputs: torch.Tensor | tuple[torch.Tensor, ...],
+    reference: torch.Tensor | tuple[torch.Tensor, ...],
+) -> bool:
+    """Bound the peak error of each output relative to its own reference scale."""
+    actual = (outputs,) if isinstance(outputs, torch.Tensor) else outputs
+    expected = (reference,) if isinstance(reference, torch.Tensor) else reference
+    if len(actual) != len(expected):
+        return False
+    for value, target in zip(actual, expected, strict=True):
+        # The training gate sums three bfloat16 products before the final
+        # store. Allow for intermediate rounding against the float32 reference.
+        tolerance = max(5e-6, 2 * torch.finfo(value.dtype).eps)
+        if not relative_peak_error(value, target) <= tolerance:
+            return False
+    return True
+
+
+def run_autotune(
+    model: torch.nn.Module, device: torch.device, lower_kind: str | CanonicalRoute
+) -> None:
+    """Measure fitting launches for a compact evaluator.
+
+    Graph evaluators use the built-in launches.
+    A measurement failure leaves the built-in defaults available to the trace.
+    """
+    if not is_nvidia(device) or not torch.cuda.is_available():
+        return
+    route = None if isinstance(lower_kind, str) else lower_kind
+    if route is not None and route.fitting_networks:
+        from tools.kernels.fitting_routes import (
+            tune_fitting_routes,
+        )
+
+        try:
+            tune_fitting_routes(model, route)
+        except (ImportError, RuntimeError):
+            log.warning(
+                "Autotuner graph_fitting_routes failed. Keeping default launches.",
+                exc_info=True,
+            )

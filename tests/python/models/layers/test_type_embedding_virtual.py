@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Regression tests for virtual types in dpmodel embedding gathers."""
-
 from collections.abc import (
     Callable,
 )
@@ -10,30 +8,28 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.device import (
-    to_torch_tensor,
-)
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
-)
-from deepmd.dpmodel.descriptor import (
+from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
-    DescrptDPA2,
-    DescrptDPA3,
-    DescrptSeTTebd,
 )
-from deepmd.dpmodel.descriptor.dpa2 import (
+from deepmd.dpmodel.descriptor.dpa2.descriptor import (
+    DescrptDPA2,
     RepformerArgs,
     RepinitArgs,
 )
-from deepmd.dpmodel.descriptor.dpa3 import (
-    RepFlowArgs,
-)
-from deepmd.dpmodel.descriptor.type_tables import (
+from deepmd.dpmodel.descriptor.embedding.type_tables import (
     SeZMTypeEmbedding,
 )
-from deepmd.dpmodel.nn.type_embed import (
+from deepmd.dpmodel.descriptor.se.se_t_tebd import (
+    DescrptSeTTebd,
+)
+from deepmd.dpmodel.nn.layers.type_embed import (
     take_type_embedding,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
+)
+from deepmd.tensors.transfer import (
+    to_torch_tensor,
 )
 
 
@@ -156,35 +152,3 @@ def test_dpa2_virtual_neighbor_matches_explicit_padding() -> None:
         seed=11,
     )
     _check_padding(descriptor, width=4, mapping=np.array([[0, 1, 0]], dtype=np.int64))
-
-
-def test_dpa3_mapped_images_use_their_local_owner() -> None:
-    """Looking up an image by its owner or by its element yields the same features."""
-    positions, slots = _neighbors(4)
-    inputs = [
-        to_torch_tensor(value)
-        for value in (positions, np.array([[0, 1, 0]]), slots, np.array([[0, 1, 0]]))
-    ]
-    outputs = []
-    for local in (False, True):
-        descriptor = DescrptDPA3(
-            ntypes=2,
-            repflow=RepFlowArgs(
-                n_dim=8,
-                e_dim=4,
-                a_dim=4,
-                nlayers=1,
-                e_rcut=4.0,
-                e_rcut_smth=0.5,
-                e_sel=4,
-                a_rcut=4.0,
-                a_rcut_smth=0.5,
-                a_sel=3,
-                axis_neuron=2,
-                update_angle=False,
-            ),
-            use_loc_mapping=local,
-            seed=17,
-        )
-        outputs.append(descriptor(*inputs))
-    torch.testing.assert_close(*outputs)

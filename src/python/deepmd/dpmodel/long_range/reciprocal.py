@@ -36,20 +36,18 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
+    K_GRID,
+    PME_MESH,
+    GroupedMesh,
+    KGrid,
+    MeshGrid,
+    UniformMesh,
+)
+from deepmd.tensors.array_api import (
     Array,
     xp_add_at,
     xp_complex_from_parts,
-)
-from deepmd.dpmodel.neighbor.graph import (
-    K_GRID,
-    PME_MESH,
-    KGrid,
-    MeshGrid,
-)
-from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
-    GroupedMesh,
-    UniformMesh,
 )
 
 from .kernel import (

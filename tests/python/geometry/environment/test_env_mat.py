@@ -10,7 +10,7 @@ import array_api_strict
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.neighbor.env_mat import (
+from deepmd.dpmodel.neighbor.environment.matrix import (
     EnvMat,
     compute_smooth_weight,
 )

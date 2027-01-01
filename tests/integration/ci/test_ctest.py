@@ -6,7 +6,7 @@ from pathlib import (
     Path,
 )
 
-from ...cases.paths import (
+from tests.cases.data.paths import (
     REPO_ROOT,
 )
 

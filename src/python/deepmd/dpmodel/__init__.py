@@ -6,13 +6,13 @@ from typing import (
     Any,
 )
 
-from .registry import (
+from deepmd.dpmodel.definition.registry import (
     Component,
     lookup,
 )
 
 if TYPE_CHECKING:
-    from .builder import (
+    from deepmd.dpmodel.assembly.build import (
         build,
     )
 
@@ -22,7 +22,7 @@ __all__ = ["Component", "build", "lookup"]
 def __getattr__(name: str) -> Any:
     """Import the model implementation only when construction is requested."""
     if name == "build":
-        from .builder import (
+        from deepmd.dpmodel.assembly.build import (
             build,
         )
 

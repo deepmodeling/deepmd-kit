@@ -5,8 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import hashlib
-import json
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -16,25 +14,21 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
-    xp_asarray_nodetach,
-)
-from deepmd.dpmodel.neighbor.cutoff import (
-    C3CutoffEnvelope,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
-    pair_keep_table,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     numpy_dtype,
 )
-from deepmd.dpmodel.sharing import (
+from deepmd.dpmodel.neighbor.environment.cutoff import (
+    C3CutoffEnvelope,
+)
+from deepmd.dpmodel.neighbor.local.exclusions import (
+    pair_keep_table,
+)
+from deepmd.dpmodel.stats.moments import (
     merge_statistic,
 )
-from deepmd.dpmodel.stats.cache import (
-    load_required_items,
-    save_items,
+from deepmd.tensors.array_api import (
+    to_numpy_array,
+    xp_asarray_nodetach,
 )
 
 if TYPE_CHECKING:
@@ -42,8 +36,8 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.files.paths import (
-        DPPath,
+    from deepmd.dpmodel.stats.samples import (
+        StatCache,
     )
 
 log = logging.getLogger(__name__)
@@ -83,11 +77,11 @@ def _edge_distances(
         cKDTree,
     )
 
-    from deepmd.dpmodel.neighbor.nlist import (
-        extend_coord_with_ghosts,
-    )
-    from deepmd.dpmodel.neighbor.region import (
+    from deepmd.atomistic.cell import (
         normalize_coord,
+    )
+    from deepmd.execution.search.dense import (
+        extend_coord_with_ghosts,
     )
 
     real = atype >= 0
@@ -211,18 +205,9 @@ def _finite_positive(values: np.ndarray) -> np.ndarray:
     return np.isfinite(values) & (values > 0.0)
 
 
-def _mass_key(
-    radii: list[float],
-    exponent: int,
-    pairs: list[tuple[int, int]],
-) -> str:
-    key = json.dumps([list(radii), exponent, pairs])
-    return f"dpa4_envelope_mass_{hashlib.sha256(key.encode()).hexdigest()[:16]}"
-
-
 def load_or_measure_envelope_mass(
     merged: Callable[[], list[dict[str, Any]]] | list[dict[str, Any]],
-    path: DPPath | None,
+    path: StatCache | None,
     *,
     radii: list[float],
     exponent: int,
@@ -243,7 +228,7 @@ def load_or_measure_envelope_mass(
     merged : Callable[[], list[dict]] or list[dict]
         Sampled systems (see :func:`mean_envelope_mass`), or a lazy callable
         that returns them; it is called only when no record exists.
-    path : DPPath or None
+    path : StatCache or None
         Statistics file directory, or None to measure without a record.
     radii, exponent, ntypes, exclude_types
         As in :func:`mean_envelope_mass`.
@@ -257,18 +242,13 @@ def load_or_measure_envelope_mass(
     """
     if path is not None:
         pairs = sorted({(min(i, j), max(i, j)) for i, j in exclude_types})
-        key = _mass_key(radii, exponent, pairs)
-        # Equivalent exclusion lists share the canonical key. A record
-        # keyed by the exact supplied list is valid for that same list.
-        original = sorted((i, j) for i, j in exclude_types)
-        source = key
-        if original != pairs and not (path / key).is_file():
-            alternate = _mass_key(radii, exponent, original)
-            if (path / alternate).is_file():
-                source = alternate
-        items = load_required_items(path, [source])
+        key = path.item_key(
+            "dpa4_envelope_mass",
+            {"radii": radii, "exponent": exponent, "pairs": pairs, "ntypes": ntypes},
+        )
+        items = path.load_required_items([key])
         if items is not None:
-            stored = items[source]
+            stored = items[key]
             if (
                 stored.shape == (1 + len(radii),)
                 and stored.dtype.kind in "fiu"
@@ -278,7 +258,7 @@ def load_or_measure_envelope_mass(
                 return stored[1:], int(stored[0])
             if path.mode == "r":
                 raise ValueError(
-                    f"Invalid envelope statistics {path / source}: expected a positive "
+                    f"Invalid envelope statistics {path / key}: expected a positive "
                     f"atom count and {len(radii)} finite positive masses."
                 )
     mass, count = mean_envelope_mass(
@@ -289,7 +269,7 @@ def load_or_measure_envelope_mass(
         exclude_types=exclude_types,
     )
     if path is not None:
-        save_items(path, {key: np.concatenate(([count], mass))})
+        path.save_items({key: np.concatenate(([count], mass))})
     log.info(
         "Mean envelope mass of %d training atoms at cutoffs %s Å: %s",
         count,

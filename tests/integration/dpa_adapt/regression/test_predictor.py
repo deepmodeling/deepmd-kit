@@ -13,9 +13,8 @@ from dpa_adapt import (
     FittedRegressor,
     extract_descriptors,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.systems import (
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.systems import (
     write_system,
 )
 

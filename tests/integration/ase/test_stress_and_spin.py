@@ -20,14 +20,10 @@ from ase.optimize import (
     BFGS,
 )
 
-from deepmd.infer import (
-    Session,
+from deepmd.atomistic.frames import (
+    AtomicFrames,
 )
-from deepmd.integrations.ase import (
-    DP,
-    SpinFilter,
-)
-from deepmd.quantities import (
+from deepmd.atomistic.quantities import (
     ENERGY,
     FORCE,
     MAGNETIC_FORCE,
@@ -35,8 +31,12 @@ from deepmd.quantities import (
     ModelOutputs,
     QuantitySpec,
 )
-from deepmd.structures import (
-    AtomicFrames,
+from deepmd.infer import (
+    Session,
+)
+from deepmd.integrations.ase import (
+    DP,
+    SpinFilter,
 )
 
 

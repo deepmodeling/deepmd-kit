@@ -7,24 +7,31 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor import (
+from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
-    DescrptSeA,
-    DescrptSeR,
-    DescrptSeT,
-    DescrptSeTTebd,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    build_neighbor_graph,
+from deepmd.dpmodel.descriptor.se.se_a import (
+    DescrptSeA,
+)
+from deepmd.dpmodel.descriptor.se.se_r import (
+    DescrptSeR,
+)
+from deepmd.dpmodel.descriptor.se.se_t import (
+    DescrptSeT,
+)
+from deepmd.dpmodel.descriptor.se.se_t_tebd import (
+    DescrptSeTTebd,
 )
 from deepmd.execution.runtime import (
     env,
 )
-
-from .....cases.seed import (
+from deepmd.execution.search.dense import (
+    build_neighbor_graph,
+)
+from tests.cases.data.seed import (
     GLOBAL_SEED,
 )
-from ..descriptor_cases import (
+from tests.python.models.descriptors.invariants.descriptor_checks import (
     NTYPES,
     RCUT,
     RCUT_SMTH,

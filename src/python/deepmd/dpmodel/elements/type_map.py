@@ -3,7 +3,7 @@
 
 import array_api_compat
 
-from deepmd.dpmodel.array_api import (
+from deepmd.tensors.array_api import (
     Array,
     xp_take_rows,
 )

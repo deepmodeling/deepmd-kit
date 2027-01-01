@@ -5,11 +5,11 @@ from dargs import (
     Argument,
 )
 
-from ..common import (
-    ACTIVATION_CHOICES,
+from deepmd.dpmodel.options.layers import (
+    embedding,
 )
-from . import (
-    fields,
+from deepmd.dpmodel.options.layers.variants import (
+    ACTIVATION_CHOICES,
 )
 
 
@@ -141,6 +141,6 @@ def descrpt_unimol_args() -> list[Argument]:
             default=128,
             doc="Number of Gaussian radial basis functions.",
         ),
-        fields.precision(),
-        Argument("seed", [int, list, None], optional=True, doc=fields.SEED),
+        embedding.precision(),
+        Argument("seed", [int, list, None], optional=True, doc=embedding.SEED),
     ]

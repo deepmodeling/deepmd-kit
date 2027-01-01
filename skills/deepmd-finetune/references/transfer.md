@@ -170,7 +170,7 @@ in the target.
 python - <<'PY'
 import numpy as np
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 from quickstart.check_predictions import read_frame
 
 frame = read_frame(0)

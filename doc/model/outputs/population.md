@@ -82,7 +82,7 @@ from pathlib import Path
 import numpy as np
 
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 data = Path("datasets/tio2/set.000")
 types = np.loadtxt(data.parent / "type.raw", dtype=int)

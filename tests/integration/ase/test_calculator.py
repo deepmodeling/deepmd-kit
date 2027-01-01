@@ -19,27 +19,31 @@ from ase import (
 from deepmd import (
     infer,
 )
+from deepmd.atomistic.quantities import (
+    ENERGY,
+    FORCE,
+    ModelOutputs,
+)
 from deepmd.dpmodel import (
     build,
 )
 from deepmd.integrations.ase import (
     DP,
 )
-from deepmd.quantities import (
-    ENERGY,
-    FORCE,
-    ModelOutputs,
+from tests.cases.data.paths import (
+    REFERENCE,
 )
-
-from ...cases.models.parameters import (
+from tests.cases.model_inputs.dpa4c import (
+    water_model,
+)
+from tests.cases.model_inputs.parameters import (
     resample_zero_parameters,
 )
-from ...cases.models.water_model import (
+from tests.cases.model_inputs.water import (
     _config,
-    _write_checkpoint,
 )
-from ...cases.paths import (
-    REFERENCE,
+from tests.support.checkpoint.writing import (
+    _write_checkpoint,
 )
 
 _CHECKPOINT = REFERENCE / "pt_expt" / "hybrid.pt"
@@ -97,7 +101,7 @@ def test_type_map_and_cell_changes(tmp_path: Path, kind: str, device: str) -> No
 
 def test_atomic_parameters_follow_atom_order(tmp_path: Path) -> None:
     """A scalar array is per atom even when the shared width equals the count."""
-    config = _config("dpa4c")
+    config = water_model()
     config["fitting_net"]["numb_aparam"] = 1
     path = _write_checkpoint(tmp_path / "params.pt", config)
     calc = DP(path, device="cpu")
@@ -157,7 +161,7 @@ def test_charge_spin_cache(tmp_path: Path) -> None:
 
 def test_failed_structure_switch(tmp_path: Path) -> None:
     """The saved frame parameters and properties belong to one successful call."""
-    config = _config("dpa4c")
+    config = water_model()
     config["fitting_net"]["numb_fparam"] = 1
     path = _write_checkpoint(tmp_path / "model.pt", config)
     calc = DP(path, device="cpu")
@@ -263,7 +267,7 @@ def test_freeze_requires_separate_destination(tmp_path: Path) -> None:
 @pytest.mark.cpu_ci
 def test_cached_parameter_kind(tmp_path: Path) -> None:
     """Both fresh and cached evaluations reject non-real parameters."""
-    config = _config("dpa4c")
+    config = water_model()
     config["fitting_net"].update(numb_fparam=1, numb_aparam=1)
     path = _write_checkpoint(tmp_path / "params.pt", config)
     atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]])

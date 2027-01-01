@@ -1,0 +1,843 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# pyright: reportMissingImports=false
+# ruff: noqa: ANN001, ANN202
+"""Fused Triton dynamic radial degree mixer for the SeZM/DPA4 descriptor.
+
+For low-rank degree_channel mixing with mmax = 1, DP_TRITON_INFER and
+DP_TRITON_TRAIN enable this operator independently at level 1 or above.
+The mixer computes, per edge e and output coefficient o::
+
+    out[e, o, c] = sum_r channel_basis[r, c] * sum_i K_r[e, o, i] * x[e, i, c]
+
+where ``K_r`` is the edge-conditioned degree kernel obtained by scattering the
+projected radial features ``compact`` into a ``(reduced_dim, reduced_dim)``
+matrix.  ``K_r`` is block-diagonal over the ``|m|`` groups, so for
+``mmax == 1`` only a ``(lmax+1) x (lmax+1)`` block (orders ``m = 0``) and two
+identical ``lmax x lmax`` blocks (orders ``m = -1`` and ``m = +1``) are
+non-zero.
+
+Each program reads one edge's compact coefficients and accumulates in
+float32. The backward computes the channel-basis gradient when requested.
+The registered second derivative supports force losses.
+"""
+
+from __future__ import (
+    annotations,
+)
+
+import torch
+from torch import (
+    Tensor,
+)
+from torch.library import (
+    wrap_triton,
+)
+
+from deepmd.dpmodel.descriptor.dpa4.equivariant.layout import (
+    compact_degree_kernel_blocks,
+)
+from deepmd.execution.kernels.device.nv.launch.triton_operands import (
+    TRITON_AVAILABLE,
+    has_no_edges,
+    supports_tensor,
+    tile_width,
+)
+from deepmd.execution.kernels.dpa4.multilinear import (
+    accumulate,
+    bilinear_second_order,
+)
+
+__all__ = [
+    "radial_mix_block",
+    "radial_mix_reference",
+]
+
+
+# ======================================================================
+# Eager reference / fallback implementation
+# ======================================================================
+def radial_mix_reference(
+    compact: Tensor, x_local: Tensor, channel_basis: Tensor, lmax: int
+) -> Tensor:
+    """Eager ground truth for :func:`radial_mix_block`.
+
+    Parameters
+    ----------
+    compact : Tensor
+        Projected radial degree kernel with shape ``(E, degree_kernel_size, R)``.
+    x_local : Tensor
+        Edge-local reduced features with shape ``(E, reduced_dim, C)``.
+    channel_basis : Tensor
+        Per-rank channel basis with shape ``(R, C)``.
+    lmax : int
+        Maximum spherical-harmonic degree.
+
+    Returns
+    -------
+    Tensor
+        Mixed features with shape ``(E, reduced_dim, C)``.
+    """
+    n_edge, reduced_dim, channels = x_local.shape
+    out = x_local.new_zeros(n_edge, reduced_dim, channels)
+    for coeff0, comp0, num_l in compact_degree_kernel_blocks(int(lmax), 1):
+        # K[e, o, i, r] = compact[e, comp0 + i * num_l + o, r]
+        block = compact[:, comp0 : comp0 + num_l * num_l, :].reshape(
+            n_edge, num_l, num_l, compact.shape[-1]
+        )
+        block = block.permute(0, 2, 1, 3)  # (E, o, i, R)
+        x_block = x_local[:, coeff0 : coeff0 + num_l, :]  # (E, i, C)
+        inner = torch.einsum("eoir,eic->eocr", block, x_block)  # (E, o, C, R)
+        out[:, coeff0 : coeff0 + num_l, :] = torch.einsum(
+            "eocr,rc->eoc", inner, channel_basis
+        )
+    return out
+
+
+def radial_mix_backward_reference(
+    grad_out: Tensor, compact: Tensor, x_local: Tensor, channel_basis: Tensor, lmax: int
+) -> tuple[Tensor, Tensor]:
+    """Closed-form eager backward of :func:`radial_mix_reference`.
+
+    The analytic backward also supports frozen force graphs replayed under
+    torch.no_grad, where differentiating a nested forward is unavailable.
+
+    Parameters
+    ----------
+    grad_out : Tensor
+        Upstream gradient with shape ``(E, reduced_dim, C)``.
+    compact : Tensor
+        Projected radial degree kernel with shape ``(E, degree_kernel_size, R)``.
+    x_local : Tensor
+        Edge-local reduced features with shape ``(E, reduced_dim, C)``.
+    channel_basis : Tensor
+        Per-rank channel basis with shape ``(R, C)``.
+    lmax : int
+        Maximum spherical-harmonic degree.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor]
+        Gradients ``(grad_compact, grad_x_local)``, matching ``compact`` and
+        ``x_local`` in shape respectively.
+    """
+    n_edge, _, channels = x_local.shape
+    grad_x_local = x_local.new_zeros(x_local.shape)
+    grad_compact = compact.new_zeros(compact.shape)
+    for coeff0, comp0, num_l in compact_degree_kernel_blocks(int(lmax), 1):
+        # Forward of this block (see ``radial_mix_reference``):
+        #   out[e, o, c] = sum_{i, r} K[e, o, i, r] * x[e, i, c] * cb[r, c]
+        #   with K[e, o, i, r] = compact[e, comp0 + i * num_l + o, r].
+        k_block = (
+            compact[:, comp0 : comp0 + num_l * num_l, :]
+            .reshape(n_edge, num_l, num_l, compact.shape[-1])
+            .permute(0, 2, 1, 3)
+        )  # (E, o, i, R)
+        x_block = x_local[:, coeff0 : coeff0 + num_l, :]  # (E, i, C)
+        g_block = grad_out[:, coeff0 : coeff0 + num_l, :]  # (E, o, C)
+
+        # grad_x[e, i, c] = sum_r cb[r, c] * sum_o K[e, o, i, r] * g[e, o, c].
+        gx = torch.einsum("eoir,eoc->eicr", k_block, g_block)  # (E, i, C, R)
+        grad_x_local[:, coeff0 : coeff0 + num_l, :] += torch.einsum(
+            "eicr,rc->eic", gx, channel_basis
+        )
+
+        # grad_K[e, o, i, r] = sum_c cb[r, c] * x[e, i, c] * g[e, o, c], scattered
+        # back to the compact slot comp0 + i * num_l + o. The shared m = +-1
+        # blocks address the same slots, so the in-place add accumulates both.
+        gk = torch.einsum("eoc,eic,rc->eoir", g_block, x_block, channel_basis)
+        grad_compact[:, comp0 : comp0 + num_l * num_l, :] += gk.permute(
+            0, 2, 1, 3
+        ).reshape(n_edge, num_l * num_l, compact.shape[-1])
+    return grad_compact, grad_x_local
+
+
+# ======================================================================
+# Triton kernels (mmax == 1; LMAX and RANK are constexpr; channels vectorized)
+# ======================================================================
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
+    # The per-edge work is tiny and memory-light, so only the warp count and
+    # pipeline depth are swept, keyed on the channel width.
+    _CONFIGS = [
+        triton.Config({}, num_warps=1, num_stages=1),
+        triton.Config({}, num_warps=2, num_stages=1),
+        triton.Config({}, num_warps=4, num_stages=1),
+        triton.Config({}, num_warps=2, num_stages=2),
+        triton.Config({}, num_warps=4, num_stages=2),
+    ]
+    _KEY = ["channels"]
+
+    @triton.jit
+    def _mix_fwd_block(
+        edge,
+        chan,
+        cmask,
+        x_ptr,
+        k_ptr,
+        cb_ptr,
+        out_ptr,
+        x_se,
+        x_sr,
+        x_sc,
+        k_se,
+        k_sk,
+        k_sr,
+        cb_sr,
+        cb_sc,
+        o_se,
+        o_sr,
+        o_sc,
+        COEFF0: tl.constexpr,
+        COMPACT0: tl.constexpr,
+        NUM_L: tl.constexpr,
+        RANK: tl.constexpr,
+    ):
+        """Contract one diagonal block: ``out[o] = sum_r cb[r] sum_i K_r[o,i] x[i]``."""
+        for o in tl.static_range(0, NUM_L):
+            acc = tl.zeros(chan.shape, dtype=tl.float32)
+            for r in tl.static_range(0, RANK):
+                partial = tl.zeros(chan.shape, dtype=tl.float32)
+                for i in tl.static_range(0, NUM_L):
+                    kval = tl.load(
+                        k_ptr
+                        + edge * k_se
+                        + (COMPACT0 + i * NUM_L + o) * k_sk
+                        + r * k_sr
+                    ).to(tl.float32)
+                    x_vec = tl.load(
+                        x_ptr + edge * x_se + (COEFF0 + i) * x_sr + chan * x_sc,
+                        mask=cmask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    partial += kval * x_vec
+                cb_vec = tl.load(
+                    cb_ptr + r * cb_sr + chan * cb_sc, mask=cmask, other=0.0
+                ).to(tl.float32)
+                acc += partial * cb_vec
+            tl.store(
+                out_ptr + edge * o_se + (COEFF0 + o) * o_sr + chan * o_sc,
+                acc.to(out_ptr.dtype.element_ty),
+                mask=cmask,
+            )
+
+    @triton.autotune(configs=_CONFIGS, key=_KEY)
+    @triton.jit
+    def _radial_mix_fwd_kernel(
+        x_ptr,
+        k_ptr,
+        cb_ptr,
+        out_ptr,
+        channels,
+        x_se,
+        x_sr,
+        x_sc,
+        k_se,
+        k_sk,
+        k_sr,
+        cb_sr,
+        cb_sc,
+        o_se,
+        o_sr,
+        o_sc,
+        LMAX: tl.constexpr,
+        RANK: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        edge = tl.program_id(0).to(tl.int64)
+        chan = tl.arange(0, BLOCK_C)
+        cmask = chan < channels
+        num_l0: tl.constexpr = LMAX + 1
+        strides = (
+            x_se,
+            x_sr,
+            x_sc,
+            k_se,
+            k_sk,
+            k_sr,
+            cb_sr,
+            cb_sc,
+            o_se,
+            o_sr,
+            o_sc,
+        )
+        # m = 0 block, then the shared m = -1 and m = +1 blocks.
+        _mix_fwd_block(
+            edge,
+            chan,
+            cmask,
+            x_ptr,
+            k_ptr,
+            cb_ptr,
+            out_ptr,
+            *strides,
+            0,
+            0,
+            num_l0,
+            RANK,
+        )
+        _mix_fwd_block(
+            edge,
+            chan,
+            cmask,
+            x_ptr,
+            k_ptr,
+            cb_ptr,
+            out_ptr,
+            *strides,
+            num_l0,
+            num_l0 * num_l0,
+            LMAX,
+            RANK,
+        )
+        _mix_fwd_block(
+            edge,
+            chan,
+            cmask,
+            x_ptr,
+            k_ptr,
+            cb_ptr,
+            out_ptr,
+            *strides,
+            num_l0 + LMAX,
+            num_l0 * num_l0,
+            LMAX,
+            RANK,
+        )
+
+    @triton.jit
+    def _mix_bwd_grad_x_block(
+        edge,
+        chan,
+        cmask,
+        go_ptr,
+        k_ptr,
+        cb_ptr,
+        gx_ptr,
+        go_se,
+        go_sr,
+        go_sc,
+        k_se,
+        k_sk,
+        k_sr,
+        cb_sr,
+        cb_sc,
+        gx_se,
+        gx_sr,
+        gx_sc,
+        COEFF0: tl.constexpr,
+        COMPACT0: tl.constexpr,
+        NUM_L: tl.constexpr,
+        RANK: tl.constexpr,
+    ):
+        """Input gradient of one diagonal block.
+
+        Computes ``grad_x[i] = sum_r cb[r] sum_o K_r[o,i] grad_out[o]``. Each edge
+        owns its rows and the three blocks address disjoint coefficient rows, so
+        the result is written once with a plain store rather than an atomic add.
+        """
+        for i in tl.static_range(0, NUM_L):
+            grad_x = tl.zeros(chan.shape, dtype=tl.float32)
+            for r in tl.static_range(0, RANK):
+                cb_vec = tl.load(
+                    cb_ptr + r * cb_sr + chan * cb_sc, mask=cmask, other=0.0
+                ).to(tl.float32)
+                partial = tl.zeros(chan.shape, dtype=tl.float32)
+                for o in tl.static_range(0, NUM_L):
+                    kval = tl.load(
+                        k_ptr
+                        + edge * k_se
+                        + (COMPACT0 + i * NUM_L + o) * k_sk
+                        + r * k_sr
+                    ).to(tl.float32)
+                    go_vec = tl.load(
+                        go_ptr + edge * go_se + (COEFF0 + o) * go_sr + chan * go_sc,
+                        mask=cmask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    partial += kval * go_vec
+                grad_x += cb_vec * partial
+            tl.store(
+                gx_ptr + edge * gx_se + (COEFF0 + i) * gx_sr + chan * gx_sc,
+                grad_x.to(gx_ptr.dtype.element_ty),
+                mask=cmask,
+            )
+
+    @triton.jit
+    def _mix_bwd_grad_k_block(
+        edge,
+        chan,
+        cmask,
+        go_ptr,
+        x_ptr,
+        cb_ptr,
+        gk_ptr,
+        go_se,
+        go_sr,
+        go_sc,
+        x_se,
+        x_sr,
+        x_sc,
+        cb_sr,
+        cb_sc,
+        gk_se,
+        gk_sk,
+        gk_sr,
+        COEFF0: tl.constexpr,
+        COEFF1: tl.constexpr,
+        COMPACT0: tl.constexpr,
+        NUM_L: tl.constexpr,
+        RANK: tl.constexpr,
+        SHARED: tl.constexpr,
+    ):
+        """Kernel gradient of one diagonal block.
+
+        Computes ``grad_K_r[o,i] = sum_c cb[r,c] x[i,c] grad_out[o,c]``. The
+        ``m = -1`` and ``m = +1`` blocks (``SHARED``) write the same ``compact``
+        slots. Their contributions are summed in registers and stored once.
+        """
+        for o in tl.static_range(0, NUM_L):
+            go_vec = tl.load(
+                go_ptr + edge * go_se + (COEFF0 + o) * go_sr + chan * go_sc,
+                mask=cmask,
+                other=0.0,
+            ).to(tl.float32)
+            if SHARED:
+                go_vec_sh = tl.load(
+                    go_ptr + edge * go_se + (COEFF1 + o) * go_sr + chan * go_sc,
+                    mask=cmask,
+                    other=0.0,
+                ).to(tl.float32)
+            for i in tl.static_range(0, NUM_L):
+                x_vec = tl.load(
+                    x_ptr + edge * x_se + (COEFF0 + i) * x_sr + chan * x_sc,
+                    mask=cmask,
+                    other=0.0,
+                ).to(tl.float32)
+                prod = go_vec * x_vec
+                if SHARED:
+                    x_vec_sh = tl.load(
+                        x_ptr + edge * x_se + (COEFF1 + i) * x_sr + chan * x_sc,
+                        mask=cmask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    prod += go_vec_sh * x_vec_sh
+                for r in tl.static_range(0, RANK):
+                    cb_vec = tl.load(
+                        cb_ptr + r * cb_sr + chan * cb_sc, mask=cmask, other=0.0
+                    ).to(tl.float32)
+                    grad_k = tl.sum(tl.where(cmask, prod * cb_vec, 0.0))
+                    tl.store(
+                        gk_ptr
+                        + edge * gk_se
+                        + (COMPACT0 + i * NUM_L + o) * gk_sk
+                        + r * gk_sr,
+                        grad_k.to(gk_ptr.dtype.element_ty),
+                    )
+
+    @triton.autotune(configs=_CONFIGS, key=_KEY)
+    @triton.jit
+    def _radial_mix_bwd_kernel(
+        go_ptr,
+        x_ptr,
+        k_ptr,
+        cb_ptr,
+        gx_ptr,
+        gk_ptr,
+        channels,
+        go_se,
+        go_sr,
+        go_sc,
+        x_se,
+        x_sr,
+        x_sc,
+        k_se,
+        k_sk,
+        k_sr,
+        cb_sr,
+        cb_sc,
+        gx_se,
+        gx_sr,
+        gx_sc,
+        gk_se,
+        gk_sk,
+        gk_sr,
+        LMAX: tl.constexpr,
+        RANK: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        edge = tl.program_id(0).to(tl.int64)
+        chan = tl.arange(0, BLOCK_C)
+        cmask = chan < channels
+        num_l0: tl.constexpr = LMAX + 1
+
+        # === Step 1. Input gradient: three disjoint coefficient blocks ===
+        grad_x_strides = (
+            go_se,
+            go_sr,
+            go_sc,
+            k_se,
+            k_sk,
+            k_sr,
+            cb_sr,
+            cb_sc,
+            gx_se,
+            gx_sr,
+            gx_sc,
+        )
+        _mix_bwd_grad_x_block(
+            edge,
+            chan,
+            cmask,
+            go_ptr,
+            k_ptr,
+            cb_ptr,
+            gx_ptr,
+            *grad_x_strides,
+            0,
+            0,
+            num_l0,
+            RANK,
+        )
+        _mix_bwd_grad_x_block(
+            edge,
+            chan,
+            cmask,
+            go_ptr,
+            k_ptr,
+            cb_ptr,
+            gx_ptr,
+            *grad_x_strides,
+            num_l0,
+            num_l0 * num_l0,
+            LMAX,
+            RANK,
+        )
+        _mix_bwd_grad_x_block(
+            edge,
+            chan,
+            cmask,
+            go_ptr,
+            k_ptr,
+            cb_ptr,
+            gx_ptr,
+            *grad_x_strides,
+            num_l0 + LMAX,
+            num_l0 * num_l0,
+            LMAX,
+            RANK,
+        )
+
+        # === Step 2. Kernel gradient: m=0 block, then summed m=+-1 blocks ===
+        grad_k_strides = (
+            go_se,
+            go_sr,
+            go_sc,
+            x_se,
+            x_sr,
+            x_sc,
+            cb_sr,
+            cb_sc,
+            gk_se,
+            gk_sk,
+            gk_sr,
+        )
+        _mix_bwd_grad_k_block(
+            edge,
+            chan,
+            cmask,
+            go_ptr,
+            x_ptr,
+            cb_ptr,
+            gk_ptr,
+            *grad_k_strides,
+            0,
+            0,
+            0,
+            num_l0,
+            RANK,
+            False,
+        )
+        _mix_bwd_grad_k_block(
+            edge,
+            chan,
+            cmask,
+            go_ptr,
+            x_ptr,
+            cb_ptr,
+            gk_ptr,
+            *grad_k_strides,
+            num_l0,
+            num_l0 + LMAX,
+            num_l0 * num_l0,
+            LMAX,
+            RANK,
+            True,
+        )
+
+
+# ======================================================================
+# Operator implementations
+# ======================================================================
+def _forward_impl(
+    compact: Tensor, x_local: Tensor, channel_basis: Tensor, lmax: int
+) -> Tensor:
+    if not supports_tensor(x_local):
+        return radial_mix_reference(compact, x_local, channel_basis, lmax)
+    n_edge, _, channels = x_local.shape
+    rank = int(compact.shape[-1])
+    out = x_local.new_empty(x_local.shape)
+    if has_no_edges(n_edge):
+        return out
+    wrap_triton(_radial_mix_fwd_kernel)[(n_edge,)](
+        x_local,
+        compact,
+        channel_basis,
+        out,
+        channels,
+        x_local.stride(0),
+        x_local.stride(1),
+        x_local.stride(2),
+        compact.stride(0),
+        compact.stride(1),
+        compact.stride(2),
+        channel_basis.stride(0),
+        channel_basis.stride(1),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        LMAX=int(lmax),
+        RANK=rank,
+        BLOCK_C=tile_width(channels),
+    )
+    return out
+
+
+def _backward_impl(
+    grad_out: Tensor,
+    compact: Tensor,
+    x_local: Tensor,
+    channel_basis: Tensor,
+    lmax: int,
+) -> tuple[Tensor, Tensor]:
+    if not supports_tensor(x_local):
+        return radial_mix_backward_reference(
+            grad_out, compact, x_local, channel_basis, lmax
+        )
+    n_edge, _, channels = x_local.shape
+    rank = int(compact.shape[-1])
+    # Input rows are disjoint. Both signed orders share one register sum
+    # per coefficient, so each output element has a unique writer.
+    grad_x = x_local.new_empty(x_local.shape)
+    grad_compact = compact.new_empty(compact.shape)
+    if has_no_edges(n_edge):
+        return grad_compact, grad_x
+    wrap_triton(_radial_mix_bwd_kernel)[(n_edge,)](
+        grad_out,
+        x_local,
+        compact,
+        channel_basis,
+        grad_x,
+        grad_compact,
+        channels,
+        grad_out.stride(0),
+        grad_out.stride(1),
+        grad_out.stride(2),
+        x_local.stride(0),
+        x_local.stride(1),
+        x_local.stride(2),
+        compact.stride(0),
+        compact.stride(1),
+        compact.stride(2),
+        channel_basis.stride(0),
+        channel_basis.stride(1),
+        grad_x.stride(0),
+        grad_x.stride(1),
+        grad_x.stride(2),
+        grad_compact.stride(0),
+        grad_compact.stride(1),
+        grad_compact.stride(2),
+        LMAX=int(lmax),
+        RANK=rank,
+        BLOCK_C=tile_width(channels),
+    )
+    return grad_compact, grad_x
+
+
+# ======================================================================
+# Functional triton_op + fake + autograd registration
+# ======================================================================
+_radial_mix_op = torch.library.triton_op(
+    "sezm_triton::radial_mix_block", mutates_args=()
+)(_forward_impl)
+
+_radial_mix_bwd_op = torch.library.triton_op(
+    "sezm_triton::radial_mix_block_bwd", mutates_args=()
+)(_backward_impl)
+
+
+@_radial_mix_op.register_fake
+def _(compact, x_local, channel_basis, lmax):
+    return x_local.new_empty(x_local.shape)
+
+
+@_radial_mix_bwd_op.register_fake
+def _(grad_out, compact, x_local, channel_basis, lmax):
+    return compact.new_empty(compact.shape), x_local.new_empty(x_local.shape)
+
+
+def channel_basis_grad(
+    grad_out: Tensor, compact: Tensor, x_local: Tensor, lmax: int
+) -> Tensor:
+    """Contract the degree kernel and the activation against the cotangent.
+
+    The forward is trilinear,
+    ``out[e, o, c] = sum_{i, r} K[e, o, i, r] x[e, i, c] cb[r, c]``, so the
+    basis gradient ``sum_{e, o, i} K x g`` does not involve ``cb`` itself. It
+    contracts both degree axes and the edge axis with at least float32
+    precision. The caller casts the final result to the basis dtype.
+    The ATen contraction remains differentiable.
+
+    Parameters
+    ----------
+    grad_out : Tensor
+        Upstream gradient with shape ``(E, reduced_dim, C)``.
+    compact : Tensor
+        Projected radial degree kernel with shape ``(E, degree_kernel_size, R)``.
+    x_local : Tensor
+        Edge-local reduced features with shape ``(E, reduced_dim, C)``.
+    lmax : int
+        Maximum spherical-harmonic degree.
+
+    Returns
+    -------
+    Tensor
+        Gradient of the per-rank channel basis with shape ``(R, C)``.
+    """
+    n_edge = x_local.shape[0]
+    dtype = torch.promote_types(x_local.dtype, torch.float32)
+    grad_basis: Tensor | None = None
+    # Promote before contracting degrees. Rounding either the contraction
+    # or its product with the activation can erase a residual across edges.
+    with torch.autocast(x_local.device.type, enabled=False):
+        for coeff0, comp0, num_l in compact_degree_kernel_blocks(int(lmax), 1):
+            kernel = compact[:, comp0 : comp0 + num_l * num_l, :].reshape(
+                n_edge, num_l, num_l, compact.shape[-1]
+            )  # (E, i, o, R)
+            x_block = x_local[:, coeff0 : coeff0 + num_l, :]
+            g_block = grad_out[:, coeff0 : coeff0 + num_l, :]
+            # Contract output degrees first. The rank-major result avoids
+            # transposing the edge tensor before the final reduction.
+            weighted = torch.einsum(
+                "eior,eoc->reic", kernel.to(dtype), g_block.to(dtype)
+            )
+            term = (weighted * x_block.unsqueeze(0)).sum(dim=(1, 2))
+            grad_basis = term if grad_basis is None else grad_basis + term
+    return grad_basis
+
+
+def _radial_mix_setup_context(ctx, inputs, output):
+    compact, x_local, channel_basis, lmax = inputs
+    ctx.save_for_backward(compact, x_local, channel_basis)
+    ctx.lmax = lmax
+
+
+def _radial_mix_backward(ctx, grad_out):
+    compact, x_local, channel_basis = ctx.saved_tensors
+    grad_compact, grad_x = _radial_mix_bwd_op(
+        grad_out, compact, x_local, channel_basis, ctx.lmax
+    )
+    grad_basis = (
+        channel_basis_grad(grad_out, compact, x_local, ctx.lmax).to(channel_basis.dtype)
+        if ctx.needs_input_grad[2]
+        else None
+    )
+    return grad_compact, grad_x, grad_basis, None
+
+
+def _radial_mix_bwd_setup_context(ctx, inputs, output):
+    grad_out, compact, x_local, channel_basis, lmax = inputs
+    ctx.save_for_backward(grad_out, compact, x_local, channel_basis)
+    ctx.set_materialize_grads(False)
+    ctx.lmax = lmax
+
+
+def _radial_mix_bwd_backward(ctx, grad_grad_compact, grad_grad_x):
+    """Second order of the mixer, trilinear in ``(compact, x_local, basis)``.
+
+    This operator emits only the ``compact`` and ``x_local`` gradients, so the
+    differentiated scalar is
+    ``<h_K, B_K(g, x, cb)> + <h_x, B_x(g, K, cb)>``, which the adjoint identity
+    turns into ``<g, F(h_K, x, cb)> + <g, F(K, h_x, cb)>``. Each remaining
+    derivative substitutes exactly one cotangent, so no cross terms appear and
+    every term is one existing launch.
+    """
+    grad_out, compact, x_local, channel_basis = ctx.saved_tensors
+    lmax = ctx.lmax
+    grad_grad_out, grad_compact, grad_x = bilinear_second_order(
+        lambda k, x: _radial_mix_op(k, x, channel_basis, lmax),
+        lambda k, x: _radial_mix_bwd_op(grad_out, k, x, channel_basis, lmax),
+        compact,
+        x_local,
+        grad_grad_compact,
+        grad_grad_x,
+        ctx.needs_input_grad[0],
+    )
+
+    # The basis sees two independent substitutions, never their cross term.
+    grad_basis = None
+    if ctx.needs_input_grad[3]:
+        if grad_grad_compact is not None:
+            grad_basis = channel_basis_grad(grad_out, grad_grad_compact, x_local, lmax)
+        if grad_grad_x is not None:
+            grad_basis = accumulate(
+                grad_basis, channel_basis_grad(grad_out, compact, grad_grad_x, lmax)
+            )
+        if grad_basis is not None:
+            grad_basis = grad_basis.to(channel_basis.dtype)
+    return grad_grad_out, grad_compact, grad_x, grad_basis, None
+
+
+_radial_mix_op.register_autograd(
+    _radial_mix_backward, setup_context=_radial_mix_setup_context
+)
+_radial_mix_bwd_op.register_autograd(
+    _radial_mix_bwd_backward, setup_context=_radial_mix_bwd_setup_context
+)
+
+# Under AMP the edge activations arrive in bfloat16 while ``channel_basis`` is
+# still a float32 parameter; the autocast rule aligns them the way the built-in
+# matmuls do and lets the parameter keep a float32 gradient. It is inert outside
+# an autocast region.
+_radial_mix_op.register_autocast("cuda", torch.bfloat16)
+
+
+# ======================================================================
+# Public API
+# ======================================================================
+def radial_mix_block(
+    compact: Tensor, x_local: Tensor, channel_basis: Tensor, lmax: int
+) -> Tensor:
+    """Apply the block-diagonal dynamic radial degree mixer (``mmax == 1``).
+
+    Computes the same operation as :func:`radial_mix_reference` while avoiding
+    the dense scattered kernel and the tiny batched matmul on CUDA.
+
+    Parameters
+    ----------
+    compact : Tensor
+        Projected radial degree kernel with shape ``(E, degree_kernel_size, R)``.
+    x_local : Tensor
+        Edge-local reduced features with shape ``(E, reduced_dim, C)``.
+    channel_basis : Tensor
+        Per-rank channel basis with shape ``(R, C)``.
+    lmax : int
+        Maximum spherical-harmonic degree.
+
+    Returns
+    -------
+    Tensor
+        Mixed features with shape ``(E, reduced_dim, C)``.
+    """
+    return _radial_mix_op(compact, x_local, channel_basis, int(lmax))

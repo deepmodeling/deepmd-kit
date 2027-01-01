@@ -27,34 +27,34 @@ import numpy as np
 from deepmd import (
     train,
 )
-from deepmd.data.array.columns import (
-    frame_count,
-)
-from deepmd.data.config import (
+from deepmd.config.sources import (
     BatchRule,
 )
-from deepmd.data.paths import (
+from deepmd.data.npy.sets import (
+    frame_count,
+)
+from deepmd.data.reading.paths import (
     is_lmdb,
 )
-from deepmd.data.sources import (
-    DataSelection,
-)
-from deepmd.dpmodel.options.common import (
-    canonical_fields,
-)
-from deepmd.dpmodel.options.composition import (
+from deepmd.dpmodel.definition.constraints import (
     descriptor_leaves,
 )
-from deepmd.dpmodel.options.fitting import (
+from deepmd.dpmodel.definition.names import (
     FITTING_FIELD_ALIASES,
+    canonical_fields,
 )
-from deepmd.files import (
+from deepmd.files.identity import (
     check_output_paths,
+)
+from deepmd.files.publication import (
     publish_dataset,
 )
 from deepmd.train.prepare.transfer import (
     TrainingSource,
     learned_model,
+)
+from deepmd.train.sampling.plan.sources import (
+    DataSelection,
 )
 from dpa_adapt.data.errors import (
     DPADataError,

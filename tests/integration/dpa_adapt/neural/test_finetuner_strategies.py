@@ -12,13 +12,13 @@ import pytest
 from deepmd import (
     checkpoint,
 )
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.infer import (
     open_session,
 )
-from deepmd.structures import (
-    AtomicFrames,
-)
-from deepmd.train.workflow import (
+from deepmd.train.session.workflow import (
     resolve_training,
 )
 from dpa_adapt import (
@@ -28,9 +28,8 @@ from dpa_adapt import (
 from dpa_adapt.neural.joint_task import (
     MFTFineTuner,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 
 @pytest.mark.parametrize("strategy", ["frozen_head", "finetune"])
@@ -175,14 +174,14 @@ def test_frozen_contact_geometry(
     """Frozen features retain task increments and both sides of the contact clamp."""
     import torch
 
-    from deepmd.config.bridging import (
-        expand_bridging_method,
-    )
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
+    )
+    from deepmd.dpmodel.definition.bridging import (
+        expand_bridging_method,
     )
 
     params = {
@@ -213,7 +212,7 @@ def test_frozen_contact_geometry(
                 parameter.normal_(std=0.05, generator=generator)
     state = TaskModels(model, params).state_dict()
     torch.save({"model": state}, source_path)
-    from ..fixtures.systems import (
+    from tests.integration.dpa_adapt.fixtures.systems import (
         write_system,
     )
 
@@ -252,7 +251,7 @@ def test_frozen_contact_geometry(
         register_optimizer_step_pre_hook,
     )
 
-    from deepmd.dpmodel.descriptor.features import (
+    from deepmd.dpmodel.descriptor.representation.features import (
         GraphFeatures,
     )
 
@@ -322,7 +321,7 @@ def test_auxiliary_potential(
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.tasks import (
+    from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
     from deepmd.train.prepare.finetune import (

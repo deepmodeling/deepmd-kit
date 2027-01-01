@@ -34,7 +34,7 @@ from pathlib import Path
 import torch
 
 from deepmd import dpmodel, execution
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 device = torch.device("cpu")
 config = json.loads(Path("examples/quickstart/dpa4c_explicit.json").read_text())

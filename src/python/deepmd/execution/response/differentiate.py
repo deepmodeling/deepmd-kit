@@ -20,30 +20,32 @@ from deepmd.atomistic.cell import (
     resolved_cells,
     validate_cells,
 )
-from deepmd.dpmodel.array_api import (
-    xp_check_all,
+from deepmd.atomistic.frames import (
+    AtomicFrames,
 )
-from deepmd.dpmodel.computation import (
+from deepmd.dpmodel.composition.evaluation.computation import (
     Computation,
     DirectValues,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.topology.requirements import (
     has_periodic_topology,
-)
-from deepmd.execution.geometry.derivatives import (
-    differentiable_geometry,
-)
-from deepmd.execution.geometry.virial import (
-    SiteVirial,
-)
-from deepmd.execution.response import (
-    Request,
-    Requirements,
 )
 from deepmd.execution.response.curvature import (
     assemble_hessian,
     force_vjp,
+)
+from deepmd.execution.response.edges import (
+    differentiable_geometry,
+)
+from deepmd.execution.response.request import (
+    Request,
+    Requirements,
+)
+from deepmd.execution.response.virial import (
+    SiteVirial,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
@@ -52,18 +54,18 @@ from deepmd.execution.runtime.precision import (
 from deepmd.execution.runtime.target import (
     kernel_target,
 )
-from deepmd.structures import (
-    AtomicFrames,
+from deepmd.tensors.array_api import (
+    xp_check_all,
 )
 
 if TYPE_CHECKING:
+    from deepmd.execution.binding.executor import (
+        ModelExecutor,
+    )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
     )
-    from deepmd.execution.programs.executor import (
-        ModelExecutor,
-    )
-    from deepmd.execution.programs.graph import (
+    from deepmd.execution.geometry.frames import (
         GraphPlan,
     )
 
@@ -559,7 +561,7 @@ def evaluate(
                 )
 
         if plan is not None:
-            from deepmd.execution.programs.graph import (
+            from deepmd.execution.geometry.frames import (
                 evaluate_frames,
             )
 

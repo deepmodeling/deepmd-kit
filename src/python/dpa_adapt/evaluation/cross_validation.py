@@ -51,7 +51,7 @@ if TYPE_CHECKING:
         Path,
     )
 
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
     from dpa_adapt.data.systems import (

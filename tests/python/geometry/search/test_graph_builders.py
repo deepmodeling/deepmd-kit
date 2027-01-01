@@ -9,33 +9,33 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.exclusions import (
+from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.execution.search import cell_list as cell_graph_builder
+from deepmd.execution.search import nvalchemi_matrix as nv_graph_builder
+from deepmd.execution.search import vesin as vesin_graph_builder
+from deepmd.execution.search.dense import (
     build_neighbor_graph,
 )
-from deepmd.execution.neighbor import (
-    cell_graph_builder,
+from deepmd.execution.search.method import (
+    build_neighbor_graph_for_method,
 )
-from deepmd.execution.neighbor.graph_builder import (
-    build_inference_graph,
-)
-from deepmd.execution.neighbor.nvalchemi import graph as nv_graph_builder
-from deepmd.execution.neighbor.nvalchemi.runtime import (
+from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,
 )
-from deepmd.execution.neighbor.vesin import graph as vesin_graph_builder
-from deepmd.execution.neighbor.vesin.search import (
-    VesinNeighborSearch,
+from deepmd.execution.search.vesin import (
     is_vesin_torch_available,
 )
-
-from .graph_checks import (
+from tests.cases.data.graphs import (
+    graph_system,
+)
+from tests.support.execution.edges import (
     assert_csr_consistent,
     edge_multiset,
-    graph_system,
 )
 
 requires_nv = pytest.mark.skipif(
@@ -162,19 +162,8 @@ def test_cell_cutoff_preserves_cartesian_endpoints_across_frames() -> None:
         box = (
             (10 * torch.eye(3, dtype=coord.dtype)).repeat(frames, 1, 1).requires_grad_()
         )
-        graph = build_inference_graph(
-            "cell",
-            coord,
-            types,
-            box,
-            2.0,
-            None,
-            automatic=False,
-            canonical=False,
-            with_source_csr=True,
-            edge_dtype=coord.dtype,
-            has_padding=width > 2,
-            search=VesinNeighborSearch(),
+        graph = build_neighbor_graph_for_method(
+            "cell", coord, types, box, 2.0, None, canonicalize=True
         )
         assert edge_multiset(graph) == [
             (start + i, start + 1 - i, (2.0 if i else -2.0, 0.0, 0.0))
@@ -298,7 +287,15 @@ def test_flattened_frames(build: Callable[..., NeighborGraph], device: str) -> N
 @pytest.mark.native_cpu_ci
 @requires_cell
 def test_cell_projection_and_image_limits() -> None:
-    """A skew-cell projection loses precision near a search-bin boundary."""
+    """Check directed pairs near bin boundaries and lattice size limits."""
+    search = cell_graph_builder.cell_search_ijs
+
+    def check_pair(xyz: torch.Tensor, cell: torch.Tensor, cutoff: float) -> None:
+        centers, sources, images = search(xyz, cell, cutoff)
+        assert centers.tolist() == [0, 1] and sources.tolist() == [1, 0]
+        assert images.tolist() == [[0, 0, 0], [0, 0, 0]]
+
+    # A skew-cell projection loses precision near a search-bin boundary.
     xyz = torch.tensor(
         [
             [233.97421356237317, 231.1457864376269, 2],
@@ -309,10 +306,18 @@ def test_cell_projection_and_image_limits() -> None:
     cell = xyz.new_tensor(
         [[174.53553390593282, 167.46446609406718, 0], [171, 171, 0], [0, 0, 5.1]]
     )
-    search = cell_graph_builder.cell_search_ijs
-    centers, sources, images = search(xyz, cell, np.nextafter(1.0, 2.0))
-    assert centers.tolist() == [0, 1] and sources.tolist() == [1, 0]
-    assert images.count_nonzero() == 0
+    check_pair(xyz, cell, np.nextafter(1.0, 2.0))
+
+    # More than INT_MAX cutoff-sized bins surround a single nearby pair.
+    axis = torch.eye(3, dtype=xyz.dtype)
+    check_pair(xyz.new_tensor([[0, 0, 0], [1, 0, 0]]), 8400 * axis, 6.0)
+    # Fractional projection can put the endpoints just inside the cutoff
+    # on opposite sides of two consecutive bin faces.
+    check_pair(
+        xyz.new_tensor([[48.000000000000007, 3, 3], [54, 3, 3]]),
+        xyz.new_tensor([294.00000000000006, 12.2, 12.2]).diag(),
+        6.0,
+    )
 
     # The lattice is a frame property, including for an empty frame.
     with pytest.raises(RuntimeError, match="invertible lattice"):
@@ -324,7 +329,6 @@ def test_cell_projection_and_image_limits() -> None:
         search(xyz[:1].float(), unresolved, 1.0)
 
     # Bound the image search before enumerating any bin or allocating edges.
-    axis = torch.eye(3, dtype=xyz.dtype)
     with pytest.raises(RuntimeError, match="image range exceeds int32"):
         search(xyz, axis, 2**31)
     # Each reach fits independently, but their Cartesian product does not.

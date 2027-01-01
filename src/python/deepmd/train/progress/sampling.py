@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Task selection and recovery of synchronized or rank-local random streams."""
+"""Checkpoint the consumed data cursors and random streams."""
 
 from __future__ import (
     annotations,
 )
 
-from bisect import (
-    bisect_right,
-)
 from collections.abc import (
-    Callable,
     Iterator,
     Mapping,
 )
@@ -23,57 +19,10 @@ from typing import (
 
 import numpy as np
 
+from deepmd.train.sampling.plan import rng as sampling_rng
+
 if TYPE_CHECKING:
     import torch
-
-    from deepmd.train.tasks import (
-        TrainingTask,
-    )
-
-
-def bind_task_selection(
-    tasks: Mapping[str, TrainingTask],
-    probabilities: np.ndarray | None,
-    rng: np.random.Generator,
-    *,
-    saved: Mapping[str, float] | None = None,
-) -> Callable[[], TrainingTask]:
-    """Bind the task order and the restored random stream for this run."""
-    choices = tuple(tasks.values())
-    if not choices:
-        raise ValueError("At least one training task is required.")
-    if len(choices) == 1:
-        task = choices[0]
-        return lambda: task
-
-    assert probabilities is not None
-    if saved is not None:
-        if not isinstance(saved, Mapping) or tuple(saved) != tuple(tasks):
-            raise ValueError(
-                "The task order changed. Set training.reset_data_progress=true "
-                "to restart sampling."
-            )
-        stored = np.asarray(list(saved.values()), dtype=np.float64)
-        if stored.shape != probabilities.shape or not np.allclose(
-            stored, probabilities, rtol=1e-12, atol=0
-        ):
-            raise ValueError(
-                "Task probabilities changed. Set training.reset_data_progress=true "
-                "to restart sampling."
-            )
-        # Rounding on another host must not move a sample across a threshold.
-        probabilities = stored
-    for choice, probability in zip(choices, probabilities, strict=True):
-        choice.probability = float(probability)
-    # Match Generator.choice's normalization and right-open intervals,
-    # including zero-weight tasks, without rebuilding the CDF on every draw.
-    cumulative = np.cumsum(probabilities / probabilities.sum())
-    thresholds = (cumulative / cumulative[-1]).tolist()
-
-    def select() -> TrainingTask:
-        return choices[bisect_right(thresholds, rng.random())]
-
-    return select
 
 
 def make_task_rng(mode: str, seed: int | None, rank: int) -> np.random.Generator:
@@ -172,9 +121,6 @@ def preserve_training_streams(readers: Mapping[str, Any]) -> Iterator[None]:
     """Isolate validation and compiler warmup from sampling and model RNGs."""
     import torch
 
-    from deepmd.data.progress import (
-        preserve_training_data_progress,
-    )
     from deepmd.execution.runtime import (
         env,
     )
@@ -266,3 +212,94 @@ def restore_model_rng(
     torch.set_rng_state(state["cpu"])
     if device.type == "cuda" and "cuda" in state:
         torch.cuda.set_rng_state(state["cuda"], device)
+
+
+DATA_PROGRESS_CHECKPOINT_KEY = "data_progress"
+DATA_PROGRESS_VERSION = 1
+
+
+def collect_training_data_progress(
+    training_data_by_task: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Collect every training cursor and the shared data-source RNG."""
+    return {
+        "version": DATA_PROGRESS_VERSION,
+        "tasks": {
+            key: data.state_dict() for key, data in training_data_by_task.items()
+        },
+        "rng": sampling_rng.get_state(),
+    }
+
+
+def validate_training_data_progress(
+    training_data_by_task: Mapping[str, Any],
+    progress: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate the task cursors and random stream before a possible reset."""
+    if progress.get("version") != DATA_PROGRESS_VERSION:
+        raise ValueError(
+            f"Expected data-progress checkpoint version {DATA_PROGRESS_VERSION}, "
+            f"got {progress.get('version')!r}."
+        )
+    tasks = progress.get("tasks")
+    if not isinstance(tasks, Mapping):
+        raise ValueError("data-progress 'tasks' must be a mapping.")
+    if set(tasks) != set(training_data_by_task):
+        missing = sorted(training_data_by_task.keys() - tasks.keys())
+        extra = sorted(tasks.keys() - training_data_by_task.keys())
+        raise ValueError(
+            "Training tasks differ from the saved data sources. "
+            f"The checkpoint lacks {missing} and contains additional tasks {extra}."
+        )
+    try:
+        sampling_rng.numpy_state(progress["rng"])
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise ValueError("Invalid or missing data selection RNG state.") from error
+    for key, cursor in tasks.items():
+        if not isinstance(cursor, Mapping) or not cursor:
+            raise ValueError(f"Missing data cursor for task {key!r}.")
+    return tasks
+
+
+def prepare_training_data_schedule(
+    training_data_by_task: Mapping[str, Any],
+    progress: Mapping[str, Any],
+) -> None:
+    """Reconstruct the first pass used to determine steps and task weights.
+
+    A pass can change length with the shuffle. The original sampling rules
+    apply to epoch zero, irrespective of the checkpoint's consumed position.
+    """
+    tasks = validate_training_data_progress(training_data_by_task, progress)
+    for key, data in training_data_by_task.items():
+        data.prepare_initial_epoch(tasks[key])
+
+
+def restore_training_data_progress(
+    training_data_by_task: Mapping[str, Any],
+    progress: Mapping[str, Any] | None,
+) -> None:
+    """Restore cursors lazily when continuing an existing sampling stream.
+
+    The source implementations validate their sampling configuration and must
+    not read or decode data here. Restoring the shared RNG last also isolates
+    it from any source-specific reconstruction.
+    """
+    if progress is None:
+        return
+    tasks = validate_training_data_progress(training_data_by_task, progress)
+    for key, data in training_data_by_task.items():
+        data.load_state_dict(tasks[key])
+    sampling_rng.set_state(progress["rng"])
+
+
+@contextmanager
+def preserve_training_data_progress(
+    training_data_by_task: Mapping[str, Any],
+) -> Iterator[None]:
+    """Keep diagnostics and compilation from consuming the training stream."""
+    progress = collect_training_data_progress(training_data_by_task)
+    try:
+        yield
+    finally:
+        restore_training_data_progress(training_data_by_task, progress)

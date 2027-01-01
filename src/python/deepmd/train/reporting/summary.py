@@ -13,12 +13,12 @@ from typing import (
 )
 
 import deepmd
-from deepmd.citation import (
+from deepmd.dpmodel.definition.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.files.citation import (
     SOFTWARE_KEY,
     bibliography,
-)
-from deepmd.dpmodel.precision import (
-    GLOBAL_NP_FLOAT_PRECISION,
 )
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.train.tasks import (
+    from deepmd.train.session.tasks import (
         TrainingTask,
     )
 
@@ -156,3 +156,14 @@ def log_hessian_precision(
         log.info(
             "Hessian supervision disables %s. Model precision is preserved.", modes
         )
+
+
+def count_parameters(model: torch.nn.Module) -> tuple[int, int]:
+    """Count trainable and total parameter elements in a single traversal."""
+    trainable = total = 0
+    for parameter in model.parameters():
+        count = parameter.numel()
+        total += count
+        if parameter.requires_grad:
+            trainable += count
+    return trainable, total

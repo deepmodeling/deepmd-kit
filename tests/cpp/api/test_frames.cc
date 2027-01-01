@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <array>
 #include <filesystem>
+#include <random>
 #include <string>
 
 #include "water.h"
@@ -8,11 +9,34 @@
 namespace {
 using namespace deepmd_test;
 
+namespace fs = std::filesystem;
+
+struct ArchiveSample {
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("deepmd-" + std::to_string(std::random_device{}()));
+  const fs::path path = directory / "pinned.pt2";
+
+  ArchiveSample() {
+    check(fs::create_directory(directory), "Archive directory already exists");
+  }
+
+  ~ArchiveSample() {
+    std::error_code error;
+    fs::remove(path, error);
+    fs::remove(directory, error);
+    if (error) {
+      std::cerr << "Cannot remove " << directory << ": " << error.message()
+                << '\n';
+    }
+  }
+};
+
 // Replace the directory entry after opening the program and before loading
 // any runner. A session must still read the original, already opened archive.
 deepmd::Program open_water(const std::string& directory) {
-  namespace fs = std::filesystem;
-  const auto path = fs::current_path() / "pinned.pt2";
+  ArchiveSample archive;
+  const auto& path = archive.path;
   fs::copy_file(directory + "/deeppot_sea.pt2", path);
   deepmd::Program program(path.string());
   fs::remove(path);
@@ -133,6 +157,70 @@ void packed(const deepmd::Program& program) {
   }
 }
 
+// Each frame contains the same six sites. Move the three vacant slots
+// across the occupied block without reallocating any candidate arrays.
+void packed_vacancies(const deepmd::Program& program) {
+  deepmd::Session session(program,
+                          entry(program, DP_OPEN, DP_CANDIDATES).entry_id, cpu);
+  deepmd::Session single(program, entry(program, DP_OPEN).entry_id, cpu);
+  const auto one = water(DP_OPEN);
+  const auto compact = single.evaluate(one);
+  const WaterNeighbors list(DP_OPEN);
+  const int64_t shape[] = {18, 3}, ranges[] = {0, 9, 18};
+  const int64_t rows = 19, edges[] = {60, 3};
+  double xyz[54]{};
+  int64_t types[18], offsets[19], sources[60], shifts[60][3]{};
+  const DP_View positions{xyz,
+                          {cpu, DP_FLOAT64, 2, shape, nullptr, sizeof xyz}};
+  const DP_View boundaries{
+      ranges, {cpu, DP_INT64, 1, shape + 1, nullptr, sizeof ranges}};
+  const DP_Neighbors candidates{
+      {offsets, {cpu, DP_INT64, 1, &rows, nullptr, sizeof offsets}},
+      {sources, {cpu, DP_INT64, 1, edges, nullptr, sizeof sources}},
+      {shifts, {cpu, DP_INT64, 2, edges, nullptr, sizeof shifts}},
+      nullptr};
+  auto call = water<2>(DP_OPEN);
+  call.frames.positions = &positions;
+  call.frames.atom_types = {types,
+                            {cpu, DP_INT64, 1, shape, nullptr, sizeof types}};
+  call.frames.slot_offsets = &boundaries;
+  call.neighbors = &candidates;
+  const auto place = [&](int frame, int leading) {
+    const int start = 9 * frame, first = start + leading;
+    std::fill_n(types + start, 9, -1);
+    std::copy_n(static_cast<const int64_t*>(one.frames.atom_types.data), 6,
+                types + first);
+    std::copy_n(static_cast<const double*>(one.frames.positions->data), 18,
+                xyz + 3 * first);
+    for (int i = start; i <= start + 9; ++i) {
+      offsets[i] = 30 * frame + list.offsets[std::clamp(i - first, 0, 6)];
+    }
+    for (int i = 0; i < 30; ++i) {
+      sources[30 * frame + i] = first + list.source[i];
+    }
+  };
+  const auto verify = [&](const deepmd::Result& result, const int64_t* layout) {
+    for (int frame = 0; frame < 2; ++frame) {
+      check_water_rows(result, compact, layout, 9 * frame, 9, 18);
+      compare("energy", values(result, "energy", 2) + frame,
+              values(compact, "energy", 1), 1);
+    }
+  };
+  place(0, 0);
+  place(1, 3);
+  int64_t original[18];
+  std::copy_n(types, 18, original);
+  const auto first = session.evaluate(call);
+  place(0, 3);
+  place(1, 0);
+  const auto source = sources[0];
+  sources[0] = 9;
+  reject(DP_INVALID_ARGUMENT, [&] { session.evaluate(call); });
+  sources[0] = source;
+  verify(session.evaluate(call), types);
+  verify(first, original);
+}
+
 void water_model(const std::string& stem) {
   ExpectedRef reference;
   reference.load(stem + ".expected");
@@ -150,8 +238,7 @@ void water_model(const std::string& stem) {
   }
 }
 
-void edge_counts(const std::string& directory) {
-  deepmd::Program program(directory + "/deeppot_dpa1_graph.pt2");
+void edge_counts(const deepmd::Program& program, const std::string& directory) {
   const auto& info = program.describe();
   check(
       info.citation_count == 2 &&
@@ -298,30 +385,40 @@ void derivatives(const deepmd::Program& program) {
   auto call = water(DP_PERIODIC);
   const auto* initial = static_cast<const double*>(call.frames.positions->data);
   double positions[18];
-  double cell[] = {13, 0, 0, 1.5, 13, 0, 0, 0, 13};
+  double cell[9];
   DP_View xyz{positions, call.frames.positions->layout};
   DP_View box{cell, call.frames.cell->layout};
   call.frames.positions = &xyz;
   call.frames.cell = &box;
-  const auto evaluate = [&](double dx, double shear) {
+  const double initial_cell[] = {13, 0, 0, 1.5, 13, 0, 0, 0, 13};
+  const auto evaluate = [&](double dx, int axis, double strain) {
     std::copy_n(initial, 18, positions);
     positions[0] += dx;
-    // Transform x by x + shear*y in both the positions and cell rows.
+    // Transform x by x + strain*r_axis at fixed fractional coordinates.
     for (int i = 0; i < 18; i += 3) {
-      positions[i] += shear * positions[i + 1];
+      positions[i] += strain * initial[i + axis];
     }
-    cell[3] = 1.5 + 13 * shear;
+    std::copy_n(initial_cell, 9, cell);
+    for (int i = 0; i < 9; i += 3) {
+      cell[i] = initial_cell[i] + strain * initial_cell[i + axis];
+    }
     return session.evaluate(call);
   };
-  auto result = evaluate(0., 0.);
-  const auto energy = [&](double dx, double shear) {
-    return values(evaluate(dx, shear), "energy", 1)[0];
+  const auto result = evaluate(0., 0, 0.);
+  const auto energy = [&](double dx, int axis, double strain) {
+    return values(evaluate(dx, axis, strain), "energy", 1)[0];
   };
   for (double step : {1e-5, 5e-6}) {
-    const double force = (energy(-step, 0) - energy(step, 0)) / (2 * step);
-    const double virial = (energy(0, -step) - energy(0, step)) / (2 * step);
+    const double force =
+        (energy(-step, 0, 0) - energy(step, 0, 0)) / (2 * step);
+    check(std::abs(force) > 1e-6, "Insufficient force signal");
     compare("force", values(result, "force", 18), &force, 1, 1e-6);
-    compare("virial", values(result, "virial", 9) + 1, &virial, 1, 1e-6);
+    for (int axis : {0, 1}) {
+      const double virial =
+          (energy(0, axis, -step) - energy(0, axis, step)) / (2 * step);
+      check(std::abs(virial) > 1e-6, "Insufficient virial signal");
+      compare("virial", values(result, "virial", 9) + axis, &virial, 1, 1e-6);
+    }
   }
 }
 
@@ -363,7 +460,10 @@ int main(int, char** argv) {
   mixed_cells(program);
   derivatives(program);
   self_images(program);
-  edge_counts(directory);
+  deepmd::Program graph(directory + "/deeppot_dpa1_graph.pt2");
+  edge_counts(graph, directory);
+  packed_vacancies(graph);
+  derivatives(graph);
   for (const auto name :
        {"dpa1", "dpa1_graph", "dpa2", "dpa2_graph", "dpa3", "dpa4_graph"}) {
     water_model(directory + "/deeppot_" + name);

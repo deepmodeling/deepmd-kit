@@ -15,7 +15,7 @@ from typing import (
     Self,
 )
 
-from deepmd.data.config import (
+from deepmd.config.sources import (
     BatchRule,
 )
 from deepmd.train.prepare.transfer import (

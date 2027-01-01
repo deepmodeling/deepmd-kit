@@ -28,44 +28,44 @@ from typing import (
 
 import numpy as np
 
+from deepmd.atomistic.frames import (
+    FrameRequirements,
+)
 from deepmd.config.sources import (
     source_groups,
 )
-from deepmd.data.dataset import (
+from deepmd.data.reading.dataset import (
     Dataset,
     open_dataset,
 )
-from deepmd.data.paths import (
+from deepmd.data.reading.paths import (
     system_files,
 )
-from deepmd.files import (
+from deepmd.files.identity import (
     InputFile,
     check_output_paths,
+)
+from deepmd.files.log_file import (
+    log_destinations,
+)
+from deepmd.infer.analysis.comparison import (
+    Report,
+    test_outputs,
+)
+from deepmd.infer.analysis.details import (
+    Details,
 )
 from deepmd.infer.analysis.predictions import (
     interval_batch,
     predict_batch,
     prediction_batches,
 )
-from deepmd.infer.comparison import (
-    Report,
-    test_outputs,
-)
-from deepmd.infer.details import (
-    Details,
-)
-from deepmd.infer.publication import (
+from deepmd.infer.analysis.publication import (
     staged_results,
 )
-from deepmd.infer.session import (
+from deepmd.infer.prediction.session import (
     Session,
     open_session,
-)
-from deepmd.loggers import (
-    log_destinations,
-)
-from deepmd.structures import (
-    FrameRequirements,
 )
 
 if TYPE_CHECKING:
@@ -76,14 +76,14 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.data.batch import (
+    from deepmd.atomistic.quantities import (
+        ObservedValues,
+    )
+    from deepmd.data.reading.batch import (
         SampleBatch,
     )
-    from deepmd.infer.comparison import (
+    from deepmd.infer.analysis.comparison import (
         DatasetEvaluation,
-    )
-    from deepmd.quantities import (
-        ObservedValues,
     )
 
 log = logging.getLogger(__name__)
@@ -108,15 +108,17 @@ class DatasetSplit:
         data_task: str | None,
     ) -> tuple[list[str], str | None]:
         """Select data independently, then check the canonical task names."""
-        from deepmd.config.multi_task import (
-            task_models,
+        from deepmd.config.input import (
+            read_json,
         )
-        from deepmd.data.paths import (
+        from deepmd.config.task_names import (
+            resolve_task,
+        )
+        from deepmd.data.reading.paths import (
             process_systems,
         )
-        from deepmd.options import (
-            read_json,
-            resolve_task,
+        from deepmd.dpmodel.assembly.sharing import (
+            task_models,
         )
 
         if self.section not in ("training", "validation"):

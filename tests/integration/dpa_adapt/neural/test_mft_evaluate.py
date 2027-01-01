@@ -9,19 +9,18 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.infer import (
     open_session,
-)
-from deepmd.structures import (
-    AtomicFrames,
 )
 from dpa_adapt import (
     MFTFineTuner,
     NeuralModel,
 )
-
-from ..fixtures.pretrained import pretrained as pretrained
-from ..fixtures.pretrained import systems_npy as systems_npy
+from tests.integration.dpa_adapt.fixtures.pretrained import pretrained as pretrained
+from tests.integration.dpa_adapt.fixtures.pretrained import systems_npy as systems_npy
 
 
 @pytest.mark.parametrize("task", ["ener", "property"])

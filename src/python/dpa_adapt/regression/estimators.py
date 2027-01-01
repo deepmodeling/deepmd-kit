@@ -21,8 +21,10 @@ from typing import (
 
 import numpy as np
 
-from deepmd.files import (
+from deepmd.files.identity import (
     check_output_paths,
+)
+from deepmd.files.publication import (
     staged_file_path,
 )
 from dpa_adapt.data.labels import (
@@ -50,7 +52,7 @@ if TYPE_CHECKING:
         Pipeline,
     )
 
-    from deepmd.data.dataset import (
+    from deepmd.data.reading.dataset import (
         Dataset,
     )
     from dpa_adapt.data.systems import (

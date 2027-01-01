@@ -9,23 +9,23 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
+from deepmd.dpmodel.descriptor.dpa4.equivariant.so3 import (
     ChannelLinear,
     FocusLinear,
     SO3Linear,
 )
-from deepmd.dpmodel.nn.expert_linear import (
+from deepmd.dpmodel.nn.experts.linear import (
     MAP_EXPERT_ATTRS,
     ExpertWeights,
     linear_with_experts,
 )
-from deepmd.dpmodel.nn.expert_route import (
+from deepmd.dpmodel.nn.experts.routing import (
     RowLayout,
     UnitRoute,
     frame_states,
     layout_rows,
 )
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.layers.network import (
     NativeLayer,
 )
 

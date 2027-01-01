@@ -8,16 +8,14 @@ from collections.abc import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
-)
-from deepmd.dpmodel.stats.cache import (
-    load_required_items,
-    save_items,
+from deepmd.dpmodel.stats.moments import (
     valid_moments,
 )
-from deepmd.files.paths import (
-    DPPath,
+from deepmd.dpmodel.stats.samples import (
+    StatCache,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
 )
 
 
@@ -94,28 +92,34 @@ def _measure(samples: list[dict], name: str, width: int) -> np.ndarray:
 def parameter_moments(
     merged: Callable[[], list[dict]] | list[dict],
     widths: dict[str, int],
-    path: DPPath | None,
+    path: StatCache | None,
+    *,
+    default_fparam: list[float] | None,
 ) -> dict[str, np.ndarray]:
-    """Load or measure each input family from one common sample."""
-    keys = {name: f"{name}_centered_moments" for name, width in widths.items() if width}
-    if not keys:
-        return {}
-    cached = load_required_items(path, list(keys.values()))
-    if cached is not None:
-        for name, key in keys.items():
-            if valid_moments(cached[key], (widths[name],)):
+    """Load each family independently and measure missing entries on one sample."""
+    stats = {}
+    samples = None
+    for name, width in widths.items():
+        if not width:
+            continue
+        group = path
+        if group is not None and name == "fparam" and default_fparam is not None:
+            group = group.scope({"default_fparam": default_fparam})
+        key = f"{name}_centered_moments"
+        cached = None if group is None else group.load_required_items([key])
+        if cached is not None:
+            if valid_moments(cached[key], (width,)):
+                stats[name] = cached[key]
                 continue
-            if path.mode == "r":
+            if group.mode == "r":
                 raise ValueError(
-                    f"Invalid {name} statistics at {path / key}. Expected "
-                    f"{widths[name]} finite rows of count, mean and centered square "
+                    f"Invalid {name} statistics at {group / key}. Expected "
+                    f"{width} finite rows of count, mean and centered square "
                     "sum, with an all-zero row for each unobserved component."
                 )
-            break
-        else:
-            return {name: cached[key] for name, key in keys.items()}
-
-    samples = merged() if callable(merged) else merged
-    stats = {name: _measure(samples, name, widths[name]) for name in keys}
-    save_items(path, {key: stats[name] for name, key in keys.items()})
+        if samples is None:
+            samples = merged() if callable(merged) else merged
+        stats[name] = _measure(samples, name, width)
+        if group is not None:
+            group.save_items({key: stats[name]})
     return stats

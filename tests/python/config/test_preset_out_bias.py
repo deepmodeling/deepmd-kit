@@ -11,8 +11,7 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.config.output_bias import (
-    load_preset_out_bias_table,
+from deepmd.dpmodel.definition.records import (
     normalize_preset_out_bias,
     resolve_preset_out_bias_tables,
 )
@@ -21,6 +20,9 @@ from deepmd.dpmodel.elements.output_bias import (
     REFERENCE_SPIN_KEY,
     bundled_preset_out_bias_tables,
     check_preset_out_bias,
+)
+from deepmd.files.model_tables import (
+    load_preset_out_bias_table,
 )
 
 pytestmark = pytest.mark.cpu_ci

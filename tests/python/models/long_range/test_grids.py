@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from deepmd.dpmodel.long_range import (
-    COULOMB_CONSTANT,
     BaseInteractionKernel,
     LatentChargeLongRange,
     LESKernel,
@@ -19,34 +18,40 @@ from deepmd.dpmodel.long_range.reciprocal import (
     kspace_energy,
     mesh_energy,
 )
-from deepmd.dpmodel.neighbor.exclusions import (
+from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
+)
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_BLOCK,
     K_GRID,
     PME_MESH,
+    k_grid_bounds_of_cells,
+    mesh_dims_of_cells,
+)
+from deepmd.execution.geometry.reciprocal import (
     build_fixed_k_grid,
     build_k_grid,
     build_mesh_grid,
-    build_topologies,
+    empty_k_grid,
     enumerate_k_grid_bounds,
+)
+from deepmd.execution.geometry.topology import (
+    build_topologies,
     flatten_topologies,
-    k_grid_bounds_of_cells,
-    mesh_dims_of_cells,
     unflatten_topologies,
 )
-from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
-    empty_k_grid,
-)
-
-from ....cases.data.long_range import (
+from tests.cases.data.periodic import (
     _periodic_case,
 )
-from .reference import (
-    _cells,
+from tests.python.models.long_range.reference import (
+    COULOMB_CONSTANT,
     _kspace_reference,
+)
+from tests.python.models.long_range.systems import (
+    _cells,
     _long_range,
 )
 
@@ -554,7 +559,7 @@ def test_pme_energy_converges_to_direct_reference() -> None:
     charge = np.array([1.0, -0.5])[types[0], None]
     charge -= charge.mean(axis=0, keepdims=True)
     reference = _kspace_reference(
-        coord, charge, box[0], "les", tolerance=1e-10, alpha=0.3
+        coord, charge, box[0], {"type": "les", "alpha": 0.3}, tolerance=1e-10
     ).sum()
     frame_id = np.zeros(len(coord), dtype=np.int64)
     errors = []

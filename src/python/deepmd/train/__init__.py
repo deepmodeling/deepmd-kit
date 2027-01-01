@@ -6,13 +6,13 @@ from typing import (
     Any,
 )
 
-from .progress import (
+from .progress.result import (
     PublishedCheckpoint,
     TrainingResult,
 )
 
 if TYPE_CHECKING:
-    from .workflow import (
+    from deepmd.train.session.workflow import (
         ResolvedTraining,
         resolve,
         run,
@@ -31,7 +31,7 @@ def __getattr__(name: str) -> Any:
     """Keep training field queries independent of the workflow."""
     if name not in {"ResolvedTraining", "resolve", "run"}:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    from . import (
+    from .session import (
         workflow,
     )
 

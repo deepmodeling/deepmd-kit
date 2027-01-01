@@ -24,6 +24,9 @@ from deepmd import (
     execution,
     infer,
 )
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.cli.main import (
     main,
 )
@@ -33,25 +36,23 @@ from deepmd.deploy.package import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.structures import (
-    AtomicFrames,
-)
-
-from ...cases.models.bridging import (
+from tests.cases.compositions.bridging import (
     ZBL_CONFIG,
 )
-from ...cases.models.se_e2_a import (
+from tests.cases.model_inputs.se_a import (
     model_se_e2_a,
 )
-from ...cases.training.checkpoints import (
-    _save_pt_checkpoint,
-)
-from ...cases.training.config import (
+from tests.cases.sources.npy import (
     _create_small_system,
+)
+from tests.cases.training.config import (
     _make_config,
+)
+from tests.support.checkpoint.writing import (
+    _save_pt_checkpoint,
 )
 
 

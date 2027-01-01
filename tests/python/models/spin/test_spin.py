@@ -1,40 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Spin configuration and the layout of virtual sites."""
-
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.options.composition import (
-    env_protection_descriptors,
-)
-from deepmd.dpmodel.spin import (
+from deepmd.dpmodel.composition.models.spin_types import (
     Spin,
+)
+from deepmd.dpmodel.options.model.spin import (
     normalize_spin_use_spin,
     parse_spin_scheme,
 )
-
-
-def test_hybrid_only_configures_environment_matrix_children() -> None:
-    environment = {"type": "se_e2_a", "env_protection": 0.02}
-    dpa4 = {"type": "DPA4", "eps": 1e-7}
-    nested_environment = {"type": "se_atten"}
-    hybrid = {
-        "type": "hybrid",
-        "env_protection": 0.04,
-        "list": [nested_environment, {"type": "dpa4c"}, {"type": "SeZM"}],
-    }
-    descriptor = {
-        "type": "hybrid",
-        "env_protection": 0.03,
-        "list": [environment, dpa4, hybrid],
-    }
-    first, second = env_protection_descriptors(descriptor)
-    assert first is environment and second is nested_environment
-    assert environment["env_protection"] == 0.02
-    assert nested_environment["env_protection"] == 0.04
-    assert "env_protection" not in descriptor
-    assert "env_protection" not in hybrid
-    assert dpa4 == {"type": "DPA4", "eps": 1e-7}
 
 
 def test_magnetic_species_follow_type_order() -> None:

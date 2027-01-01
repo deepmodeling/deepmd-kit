@@ -24,8 +24,10 @@ from typing import (
 from deepmd.cli.arguments import (
     parse_log_level,
 )
-from deepmd.files import (
+from deepmd.files.identity import (
     check_output_paths,
+)
+from deepmd.files.publication import (
     staged_file_path,
 )
 from dpa_adapt.cli.arguments import (
@@ -126,7 +128,7 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     if not outputs:
         return
 
-    from deepmd.data.paths import (
+    from deepmd.data.reading.paths import (
         system_files,
     )
     from dpa_adapt.data.labels import (
@@ -491,7 +493,7 @@ def main(args: Sequence[str] | None = None) -> None:
                 and options.strategy != "frozen_sklearn"
                 and log_path
             ):
-                from deepmd.loggers import (
+                from deepmd.cli.log_setup import (
                     command_logging,
                 )
 

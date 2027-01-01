@@ -18,15 +18,17 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.paths import (
+from deepmd.data.reading.paths import (
     is_lmdb,
     system_files,
 )
-from deepmd.files import (
+from deepmd.files.identity import (
     check_output_paths,
+)
+from deepmd.files.publication import (
     publish_dataset,
 )
-from deepmd.numeric import (
+from deepmd.tensors.dtypes import (
     is_real_dtype,
 )
 

@@ -4,13 +4,13 @@
 import numpy as np
 import pytest
 
+from deepmd.atomistic.quantities import (
+    ModelOutputs,
+    ObservedValues,
+)
 from deepmd.metrics.deviation import (
     POTENTIAL_OUTPUTS,
     compare,
-)
-from deepmd.quantities import (
-    ModelOutputs,
-    ObservedValues,
 )
 
 

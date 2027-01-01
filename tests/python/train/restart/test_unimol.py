@@ -14,23 +14,22 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.data.lmdb.unimol import (
-    convert_unimol_lmdb,
-)
-from deepmd.dpmodel.composition import (
+from deepmd.dpmodel.composition.evaluation.selection import (
     UniMolPretrainModel,
 )
-from deepmd.train.loop import (
-    Trainer,
+from deepmd.integrations.unimol.conversion import (
+    convert_unimol_lmdb,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
-from deepmd.train.workflow import (
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from deepmd.train.session.workflow import (
     resolve_training,
 )
-
-from ....cases.models.unimol import (
+from tests.cases.model_inputs.unimol import (
     TYPE_MAP,
 )
 

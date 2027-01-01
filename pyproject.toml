@@ -128,6 +128,7 @@ sdist.include = [
     "/cmake/*.cmake",
     "/cmake/*.cmake.in",
     "/src/cpp/CMakeLists.txt",
+    "/src/cpp/cmake/*.cmake",
     "/src/cpp/api/exports.map",
     "/src/cpp/include/deepmd/c_api.h",
     "/src/cpp/include/deepmd/deepmd.hpp",
@@ -256,7 +257,7 @@ convention = "numpy"
 
 [tool.ruff.lint.flake8-tidy-imports]
 banned-module-level-imports = [
-    "deepmd.dpmodel.composition",
+    "deepmd.dpmodel.composition.evaluation.selection",
     "torch",
 ]
 
@@ -267,9 +268,9 @@ banned-module-level-imports = [
 runtime-evaluated-base-classes = ["torch.nn.Module"]
 
 [tool.ruff.lint.extend-per-file-ignores]
-"src/python/deepmd/dpmodel/{builder,tasks,composition}.py" = ["TID253"]
-"src/python/deepmd/dpmodel/{nn,descriptor,fitting,atomic_model,model,long_range}/**" = ["TID253"]
-"src/python/deepmd/dpmodel/neighbor/{contact_clamp,exclusions,cutoff}.py" = ["TID253"]
+"src/python/deepmd/{dpmodel/assembly/build,dpmodel/assembly/tasks,dpmodel/composition/evaluation/selection}.py" = ["TID253"]
+"src/python/deepmd/dpmodel/{nn,descriptor,fitting,composition,long_range}/**" = ["TID253"]
+"src/python/deepmd/{dpmodel/neighbor/environment/contact_clamp,dpmodel/neighbor/local/exclusions,dpmodel/neighbor/environment/cutoff}.py" = ["TID253"]
 "src/python/deepmd/integrations/nvalchemi/**" = ["TID253"]
 "src/python/deepmd/execution/**" = ["TID253", "B905"]
 "src/python/deepmd/train/**" = ["TID253", "B905"]

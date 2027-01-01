@@ -13,10 +13,10 @@ def resolve_presets(model: dict[str, Any]) -> None:
     alongside the expanded definition. In both cases the recorded fields
     take precedence, and a versioned preset supplies only missing values.
     """
-    from deepmd.config.preset_data import (
+    from deepmd.dpmodel.definition.preset_data import (
         pt_expt_presets,
     )
-    from deepmd.config.presets import (
+    from deepmd.dpmodel.definition.presets import (
         expand_model_preset,
     )
 

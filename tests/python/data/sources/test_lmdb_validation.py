@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""LMDB validation views, bounded frame streaming and geometry sampling."""
-
 from contextlib import (
     closing,
 )
@@ -16,40 +14,42 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.data.batch import (
-    frame_label,
-)
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
+from deepmd.data.lmdb import batch as validation
 from deepmd.data.lmdb import (
     fields,
-    validation,
+)
+from deepmd.data.lmdb.batch import (
+    LmdbTestData,
+    LmdbTestDataNlocView,
 )
 from deepmd.data.lmdb.fields import (
     decode_lmdb_frame,
 )
-from deepmd.data.lmdb.reader import (
-    LmdbDataReader,
-)
 from deepmd.data.lmdb.source import (
     LmdbIndex,
 )
-from deepmd.data.lmdb.system import (
-    LmdbDataSystem,
+from deepmd.data.reading.fields import (
+    DataRequirementItem,
 )
-from deepmd.data.lmdb.validation import (
-    LmdbTestData,
-    LmdbTestDataNlocView,
-)
-from deepmd.data.sources import (
-    DataSelection,
-)
-from deepmd.dpmodel.precision import (
+from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-
-from ....cases.data.lmdb import (
+from deepmd.train.prepare.samples import (
+    make_stat_input,
+)
+from deepmd.train.sampling.delivery.fields import (
+    frame_label,
+)
+from deepmd.train.sampling.lmdb.plan import (
+    LmdbDataReader,
+)
+from deepmd.train.sampling.lmdb.stream import (
+    LmdbDataSystem,
+)
+from deepmd.train.sampling.plan.sources import (
+    DataSelection,
+)
+from tests.cases.sources.lmdb import (
     _array,
     _create_lmdb,
     _create_mixed_nloc_lmdb,
@@ -57,9 +57,84 @@ from ....cases.data.lmdb import (
     write_lmdb,
 )
 
-pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
+
+@pytest.mark.cpu_ci
+def test_ragged_batches_statistics_and_chunked_validation(tmp_path: Path) -> None:
+    """Training, statistics and validation retain every frame of mixed sizes."""
+    path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed.lmdb"))
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size="mix:30", seed=1, num_workers=0)
+    ) as data:
+        data.add_data_requirements(
+            [
+                DataRequirementItem("energy", 1, high_prec=True),
+                DataRequirementItem("force", 3, atomic=True, must=False),
+            ]
+        )
+        data.use_ragged_batches(True)
+        batch = data.get_batch()
+        assert batch["atype"].ndim == 1
+        assert batch["coord"].shape[0] == int(batch["n_node"].sum())
+        assert (batch["atype"] >= 0).all()
+        pass_length = data.get_batch_pass_length()
+        assert pass_length == data.nbatches[0]
+        frame_ids = list(batch["fid"])
+        for _ in range(pass_length - 1):
+            frame_ids.extend(data.get_batch()["fid"])
+        np.testing.assert_array_equal(np.sort(frame_ids), np.arange(10))
+
+        expected = {
+            size: [
+                np.frombuffer(water_frame(size, i)["energies"]["data"])[0] for i in rows
+            ]
+            for size, rows in ((6, range(4)), (9, range(4, 8)), (12, range(8, 10)))
+        }
+        sampled = make_stat_input(data, 100)
+        assert {
+            sample["atype"].shape[1]: sample["energy"].ravel().tolist()
+            for sample in sampled
+        } == expected
+        observed = {}
+        for view in data.data_systems:
+            for chunk in view.iter_test(chunk_atoms=24):
+                assert chunk["type"].ndim == 2
+                observed.setdefault(chunk["type"].shape[1], []).extend(
+                    chunk["energy"].ravel()
+                )
+        assert observed == expected
 
 
+@pytest.fixture
+def mixed_missing(tmp_path: Path) -> str:
+    """A real zero, an absent energy, a masked force and a missing frame."""
+    path = _create_lmdb(str(tmp_path / "mixed_missing.lmdb"), nframes=4, natoms=6)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
+        meta["frame_nlocs"] = [6] * 4
+        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+
+        zero_frame = water_frame(natoms=6, seed=0)
+        zero_frame["energies"]["data"] = np.array([0.0], dtype=np.float64).tobytes()
+        zero_frame["forces"]["data"] = np.zeros((6, 3), dtype=np.float64).tobytes()
+        txn.put(b"000000000000", msgpack.packb(zero_frame, use_bin_type=True))
+
+        no_energy = water_frame(natoms=6, seed=1)
+        del no_energy["energies"]
+        txn.put(b"000000000001", msgpack.packb(no_energy, use_bin_type=True))
+
+        masked_force = water_frame(natoms=6, seed=2)
+        masked_force["energies"]["data"] = np.array([-5.0], dtype=np.float64).tobytes()
+        masked_force["find_force"] = 0.0
+        txn.put(b"000000000002", msgpack.packb(masked_force, use_bin_type=True))
+
+        # Remove frame 3 entirely to separate missing records from missing labels.
+        txn.delete(b"000000000003")
+
+    return path
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
     path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed"))
     data = LmdbTestData(path, type_map=["O", "H"])
@@ -100,6 +175,8 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
         np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 @pytest.mark.parametrize("indexed", [True, False])
 def test_neighbor_survey_reads_only_sampled_keys(tmp_path: Path, indexed: bool) -> None:
     """The slot index does not affect the permutation or require an extra pass."""
@@ -121,6 +198,8 @@ def test_neighbor_survey_reads_only_sampled_keys(tmp_path: Path, indexed: bool) 
         assert len(sample[0]) == 2
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
     """Geometry sampling respects the model type map and the frame limit."""
     frames = []
@@ -163,6 +242,8 @@ def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
         reader.add_data_requirements([DataRequirementItem("energy", 2)])
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_probe_preserves_source_periodicity(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "precision"), nframes=1)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
@@ -187,6 +268,8 @@ def test_probe_preserves_source_periodicity(tmp_path: Path) -> None:
             assert selected.get_test()["box"].dtype == dtype
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
     for missing, zero in ((0, False), (1, True)):
         path = _create_lmdb(str(tmp_path / f"mixed{missing}{zero}"), nframes=2)
@@ -218,9 +301,11 @@ def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
                 data.get_test_by_indices(indices)
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_full_validation_omits_sampled_projection(tmp_path: Path) -> None:
     """Energy-only validation needs no Hessian and leaves probe draws unchanged."""
-    from deepmd.train.loss.hvp import (
+    from deepmd.train.loss.potential.curvature import (
         HVPFrameTransform,
     )
 
@@ -253,6 +338,8 @@ def test_full_validation_omits_sampled_projection(tmp_path: Path) -> None:
             reader[0]
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
     """Budget and label availability bound runs in sampled order."""
     path = _create_lmdb(str(tmp_path / "hessian"), nframes=7, natoms=2)
@@ -314,6 +401,8 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_frame_major_runs_use_the_selected_grid_extent(tmp_path: Path) -> None:
     """Grid size bounds each chunk and distinguishes incompatible frames."""
     path = _create_lmdb(str(tmp_path / "grid"), nframes=5, natoms=2)
@@ -361,6 +450,8 @@ def test_frame_major_runs_use_the_selected_grid_extent(tmp_path: Path) -> None:
             reader.decode_batch([4])
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_type_property_cannot_replace_element_indices(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "labels"), nframes=1, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
@@ -380,6 +471,8 @@ def test_type_property_cannot_replace_element_indices(tmp_path: Path) -> None:
                 assert set(batch) == {"type", "coord", "box"}
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 @pytest.mark.parametrize(
     ("column", "key", "shape"),
     [("forces", "force", (2, 3)), ("atomic_virial", "atom_virial", (1, 3, 3))],
@@ -407,6 +500,8 @@ def test_atomic_component_axes_are_checked_before_reshaping(
                 read([4])
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_invalid_real_coordinates_and_periodic_cells(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "geometry"), nframes=4, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
@@ -435,6 +530,8 @@ def test_invalid_real_coordinates_and_periodic_cells(tmp_path: Path) -> None:
         np.testing.assert_array_equal(reader.decode_batch([3])["box"], 0.0)
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "incomplete"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
@@ -455,35 +552,8 @@ def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
                         read(rows)
 
 
-@pytest.fixture
-def mixed_missing(tmp_path: Path) -> str:
-    """A real zero, an absent energy, a masked force and a missing frame."""
-    path = _create_lmdb(str(tmp_path / "mixed_missing.lmdb"), nframes=4, natoms=6)
-    with lmdb.open(path) as env, env.begin(write=True) as txn:
-        meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
-        meta["frame_nlocs"] = [6] * 4
-        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
-
-        zero_frame = water_frame(natoms=6, seed=0)
-        zero_frame["energies"]["data"] = np.array([0.0], dtype=np.float64).tobytes()
-        zero_frame["forces"]["data"] = np.zeros((6, 3), dtype=np.float64).tobytes()
-        txn.put(b"000000000000", msgpack.packb(zero_frame, use_bin_type=True))
-
-        no_energy = water_frame(natoms=6, seed=1)
-        del no_energy["energies"]
-        txn.put(b"000000000001", msgpack.packb(no_energy, use_bin_type=True))
-
-        masked_force = water_frame(natoms=6, seed=2)
-        masked_force["energies"]["data"] = np.array([-5.0], dtype=np.float64).tobytes()
-        masked_force["find_force"] = 0.0
-        txn.put(b"000000000002", msgpack.packb(masked_force, use_bin_type=True))
-
-        # Remove frame 3 entirely to separate missing records from missing labels.
-        txn.delete(b"000000000003")
-
-    return path
-
-
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_missing_labels_and_true_zeros(mixed_missing: str) -> None:
     optional_reqs = [
         DataRequirementItem("energy", 1, high_prec=True, default=7.0),
@@ -511,6 +581,8 @@ def test_missing_labels_and_true_zeros(mixed_missing: str) -> None:
         direct.get_test_by_indices([1])
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_validation_stream_survives_training_reader_close(mixed_missing: str) -> None:
     with closing(LmdbDataReader(mixed_missing, ["O", "H"])) as reader:
         reader.add_data_requirements(
@@ -530,6 +602,8 @@ def test_validation_stream_survives_training_reader_close(mixed_missing: str) ->
     assert rest[1]["find_force"] == 0.0
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 def test_missing_frame_reports_original_key(mixed_missing: str) -> None:
     missing_pattern = (
         r"LMDB frame 3 \(key '000000000003'\) not found in '.*mixed_missing\.lmdb'"
@@ -550,6 +624,8 @@ def test_missing_frame_reports_original_key(mixed_missing: str) -> None:
             data_system.get_batch()
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.usefixtures("preserve_data_rng")
 @pytest.mark.parametrize("with_table", [True, False])
 def test_missing_first_key_preserves_pbc_probe_and_fails_when_selected(
     tmp_path: Path, with_table: bool

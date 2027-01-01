@@ -62,7 +62,7 @@ from pathlib import Path
 import numpy as np
 
 from deepmd import infer
-from deepmd.structures import AtomicFrames
+from deepmd.atomistic.frames import AtomicFrames
 
 system = Path("datasets/qm9/density/validation")
 data = system / "set.000"

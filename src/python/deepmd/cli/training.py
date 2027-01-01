@@ -3,10 +3,10 @@
 
 import argparse
 
-from deepmd.loggers import (
+from deepmd.cli.log_setup import (
     command_logging,
 )
-from deepmd.options import (
+from deepmd.config.task_names import (
     RANDOM_HEAD_DOC,
 )
 
@@ -36,7 +36,7 @@ def _train(args: argparse.Namespace) -> None:
 
 
 def _change_bias(args: argparse.Namespace) -> None:
-    from deepmd.train.prepare.bias import (
+    from deepmd.train.weights.change_bias import (
         change_bias,
     )
 
@@ -54,7 +54,7 @@ def _change_bias(args: argparse.Namespace) -> None:
 
 
 def _merge(args: argparse.Namespace) -> None:
-    from deepmd.train.prepare.moe_merge import (
+    from deepmd.train.weights.moe_merge import (
         moe_merge,
     )
 

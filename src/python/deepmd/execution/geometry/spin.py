@@ -5,40 +5,49 @@ from dataclasses import (
     replace,
 )
 
+import array_api_compat
 import torch
 
-from deepmd.dpmodel.model.spin_graph import build_spin_graph as expand_spin_graph
-from deepmd.dpmodel.model.spin_model import (
+from deepmd.atomistic.cell import (
+    cell_indices,
+)
+from deepmd.dpmodel.composition.models.deep_spin import (
     SpinModelBase,
 )
-from deepmd.dpmodel.neighbor.graph import (
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
+from deepmd.dpmodel.neighbor.local.graph import (
+    ImageEdges,
     NeighborGraph,
     compact_nodes,
 )
-from deepmd.dpmodel.neighbor.region import (
-    cell_indices,
-)
-from deepmd.dpmodel.neighbor.spin import (
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
     SiteIndex,
 )
-from deepmd.dpmodel.neighbor.spin import build_site_graph as rank_site_graph
-from deepmd.dpmodel.neighbor.spin import (
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    build_site_graph as rank_site_graph,
+)
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_selection,
+)
+from deepmd.execution.compile.fx import (
+    stop_gradient,
 )
 from deepmd.execution.geometry.batch import (
     SiteBatchGraph,
 )
-from deepmd.execution.geometry.derivatives import (
+from deepmd.execution.response.edges import (
     bind_edge_geometry,
-)
-from deepmd.execution.neighbor.graph_builder import (
-    pad_frames,
 )
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.fx import (
-    stop_gradient,
+from deepmd.execution.search.method import (
+    pad_frames,
+)
+from deepmd.tensors.array_api import (
+    Array,
 )
 
 
@@ -105,6 +114,52 @@ def project_site_geometry(
 
 
 @torch.no_grad()
+def expand_spin_graph(
+    model: SpinModelBase,
+    coord: Array,
+    atype: Array,
+    spin: Array,
+    n_node: Array,
+    n_local: Array | None,
+    edge_index: Array,
+    edge_mask: Array,
+    *,
+    mapping: Array | None = None,
+) -> tuple[NeighborGraph, Array]:
+    """Expand a physical candidate graph into ranked pairs of displaced sites.
+
+    Each unmasked edge names one physical image, excluding only the center's
+    own image. The input must cover the cutoff plus twice the maximum spin
+    displacement. Coordinates, types and spins include explicit ghosts,
+    with physical counts per frame. The owner and its virtual partner
+    share the same periodic translation.
+
+    For a periodic system whose images all have local owners, ``mapping``
+    maps extended physical rows to the flat owned atom axis. A partition
+    with remote ghosts keeps those rows and omits the mapping.
+    """
+    xp = array_api_compat.array_namespace(coord)
+    src, dst = edge_index
+    valid = edge_mask & (src != dst)
+    src, dst = src[valid], dst[valid]
+    precision = model.atomic_model.ranked_edge_precision()
+    return rank_site_graph(
+        coord,
+        atype,
+        model.virtual_displacement(spin, atype, model.virtual_scale_mask),
+        model.ntypes_real,
+        n_node,
+        n_local,
+        rcut=model.get_rcut(),
+        limit=model.atomic_model.get_nsel(),
+        pair_excl=model.atomic_model.pair_excl,
+        coord_dtype=get_xp_precision(xp, "global"),
+        edge_dtype=get_xp_precision(xp, precision) if precision is not None else None,
+        candidates=ImageEdges(coord, dst, src, coord[src]),
+        mapping=mapping,
+    )
+
+
 def build_spin_graph(
     model: SpinModelBase,
     coord: torch.Tensor,

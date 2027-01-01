@@ -7,7 +7,7 @@ Run from the repository root with cuda.tile installed::
     python tools/kernels/sweep_cutile_dpa4.py --kernels force_assembly --edges 16384
 
 Each pair is (tile width, occupancy). Merge the printed shape entries into
-BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.launch.gpu.nv.cutile_config_data.
+BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.device.nv.launch.cutile_config_data.
 Use the full graph size for table generation. Smaller --edges values are useful
 for checking launches but can favor launch latency over saturated throughput.
 """
@@ -26,37 +26,37 @@ from typing import (
 
 import torch
 from sweep import (
+    CHECK_EDGES,
+    best_launch,
+    block_diagonal_wigner,
+    launch_matches,
     print_table,
     setup_device,
     sweep_parser,
 )
 
-from deepmd.execution.kernels.dpa4.gpu.nv.cutile import (
-    flash_atten,
+from deepmd.execution.kernels.device.nv.dpa4.cutile import (
+    flash_attention as flash_atten,
+)
+from deepmd.execution.kernels.device.nv.dpa4.cutile import (
     so2_mixing_stack,
     so2_rotate_mix,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.cutile.indexing import (
+from deepmd.execution.kernels.device.nv.dpa4.cutile.indexing import (
     SO2TileLayout,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.cutile.so2_value_path import (
+from deepmd.execution.kernels.device.nv.dpa4.cutile.so2_value_path import (
     value_layout_supported,
 )
-from deepmd.execution.kernels.dpa4.topology import (
-    edge_csr,
-)
-from deepmd.execution.kernels.graph.gpu.nv import cutile_force as force_assembly
-from deepmd.execution.kernels.launch.autotune import (
-    CHECK_EDGES,
-    best_launch,
-    block_diagonal_wigner,
-    launch_matches,
-)
-from deepmd.execution.kernels.launch.gpu.nv.cutile_configs import (
+from deepmd.execution.kernels.device.nv.graph import cutile_force as force_assembly
+from deepmd.execution.kernels.device.nv.launch.cutile_configs import (
     _TABLES,
     CUTILE_AVAILABLE,
     LaunchConfig,
     register_tile_configs,
+)
+from deepmd.execution.kernels.dpa4.topology import (
+    edge_csr,
 )
 
 if TYPE_CHECKING:
@@ -157,7 +157,7 @@ def _wigner_blocks(
     gradient: torch.Tensor, lmax: int, *, transposed: bool = False
 ) -> torch.Tensor:
     """Keep the derivative on the degree-diagonal support of each rotation."""
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed import (
+    from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.wigner_packed import (
         dense_to_packed,
         packed_to_dense,
     )
@@ -194,7 +194,7 @@ def _so2_probe(
 
         @torch.enable_grad()
         def stack_reference() -> torch.Tensor:
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_stack import (
+            from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_stack import (
                 _mixing_stack_reference,
             )
 
@@ -221,7 +221,7 @@ def _so2_probe(
         x = randn(n_extended, dim, c_wide)
         mixer = randn(n_edge, layout.kernel_size)
         channel = randn(c_wide)
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_rotate_mix import (
             _rotate_mix_backward_reference,
             _rotate_mix_reference,
         )
@@ -260,7 +260,7 @@ def _so2_probe(
     x_local = randn(n_edge, n_focus, 3 * layout.lmax + 1, cf)
     alpha = torch.rand(n_edge, n_focus, n_head, device=device, dtype=torch.float32)
     rescale = torch.rand(dim, device=device, dtype=torch.float32) + 0.5
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.flash_atten import (
+    from deepmd.execution.kernels.device.nv.dpa4.triton.attention.flash_attention import (
         _flash_atten_backward_reference,
         flash_atten_aggregate_reference,
     )

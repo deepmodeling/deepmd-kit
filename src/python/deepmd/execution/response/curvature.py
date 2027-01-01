@@ -14,15 +14,21 @@ from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
 
-from deepmd.dpmodel.neighbor.graph import (
-    KGrid,
-    MeshGrid,
+from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
-    PairGraph,
-    edge_force_virial,
     expand_node_values,
 )
-from deepmd.execution.geometry.topology import (
+from deepmd.dpmodel.neighbor.topology.all_pairs import (
+    PairGraph,
+)
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
+    KGrid,
+    MeshGrid,
+)
+from deepmd.execution.response.edges import (
+    edge_force_virial,
+)
+from deepmd.execution.response.topology import (
     active_topology_leaves,
     topology_force_virial,
 )

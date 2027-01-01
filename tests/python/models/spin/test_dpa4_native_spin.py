@@ -18,50 +18,51 @@ from deepmd import (
     execution,
     infer,
 )
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.composition import (
+from deepmd.dpmodel.composition.evaluation.selection import (
     BaseModel,
     NativeSpinEnergyModel,
 )
-from deepmd.execution.bindings.forward import (
+from deepmd.execution.binding.outputs import (
     evaluate_graph_outputs,
 )
-from deepmd.execution.programs.graph import (
+from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.runtime import env as _env
-from deepmd.structures import (
-    AtomicFrames,
-)
-from deepmd.train.update.hybrid_muon import (
+from deepmd.train.optimizer.hybrid_muon import (
     parameter_roles,
 )
-
-from ....cases.models.dpa4 import (
-    four_atom_spin_inputs,
-    nio_model_config,
-    tetrahedral_spin_configurations,
-)
-from ....cases.models.native_spin import (
+from tests.cases.compositions.native_spin import (
     COMBINED_CHG_SPIN_CONFIG,
     NATIVE_SPIN_CONFIG,
     build_response_model,
 )
-from ....cases.seed import (
+from tests.cases.data.seed import (
     GLOBAL_SEED,
 )
-from ...support.dpa4_parity import (
-    check_inversion,
+from tests.cases.data.spin import (
+    four_atom_spin_inputs,
+    tetrahedral_spin_configurations,
+)
+from tests.cases.model_inputs.dpa4 import (
+    nio_model_config,
+)
+from tests.cases.model_inputs.parameters import (
     perturb_parameters,
 )
-from ...support.model_checks import (
-    _finite_difference,
-)
-from ...support.tracing import (
+from tests.support.execution.tracing import (
     graph_example,
     trace_graph,
+)
+from tests.support.numerics.derivatives import (
+    _finite_difference,
+    check_inversion,
 )
 
 
@@ -106,11 +107,11 @@ def test_graph_magnetic_force_and_hessian() -> None:
     coord, atype, spin, box = _spin_frame()
     spin = spin * (atype == 0)[..., None]
     plain = forward_graph(model, coord, atype, box)
-    from deepmd.dpmodel.neighbor.graph import (
-        build_neighbor_graph,
-    )
-    from deepmd.execution.programs.graph import (
+    from deepmd.execution.geometry.frames import (
         GraphInputs,
+    )
+    from deepmd.execution.search.dense import (
+        build_neighbor_graph,
     )
 
     graph = build_neighbor_graph(coord, atype, box, model.get_rcut())
@@ -164,7 +165,7 @@ def test_graph_magnetic_force_and_hessian() -> None:
 
 def test_native_spin_predictions_and_reload() -> None:
     """Only magnetic sites respond to the unmasked input moments."""
-    from deepmd.execution.contract import (
+    from deepmd.execution.kernels.matching.compact import (
         can_export_selected_graph,
     )
 
@@ -204,7 +205,7 @@ def test_padding_is_not_magnetic_when_last_type_is() -> None:
 
 def test_traced_magnetic_force_backward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Eager evaluation and the training trace preserve both node layouts."""
-    from deepmd.execution.programs.executor import (
+    from deepmd.execution.binding.executor import (
         ModelExecutor,
     )
 
