@@ -31,6 +31,29 @@ _requires_multipoles = pytest.mark.skipif(
 
 
 @pytest.mark.cuda_ci
+@_requires_multipoles
+def test_shared_mesh_capacity() -> None:
+    """The longest axes of three narrow meshes would overflow an int64 product."""
+    coord, moments, mask, counts, _ = _system([2, 2, 2], 4, 0, 15, 0.0)
+    axes = torch.eye(3, dtype=torch.float64) * (2**22 - 2) + 2
+    cell = torch.diag_embed(axes).reshape(3, 9)
+    code, coefficient = kernel_operator_arguments(KERNELS["les"]().to(coord.device))
+    with pytest.raises(RuntimeError, match=r"shared mesh.*int32"):
+        torch.ops.deepmd.multipole_sum(
+            coord,
+            moments.double(),
+            mask,
+            counts,
+            cell,
+            coefficient,
+            torch.zeros(1, dtype=torch.int64, device="cpu"),
+            code,
+            4,
+            1.0,
+        )
+
+
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("kernel_name", "order", "cell", "spacing", "mesh_shape", "knot"),
     [

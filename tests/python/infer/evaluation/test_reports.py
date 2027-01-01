@@ -650,25 +650,31 @@ def test_failed_dataset_close_preserves_details(
     assert list(tmp_path.glob("detail.*")) == [existing]
 
 
-def test_evaluation_partitions_disjoint_entries(pair: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("force_dtype", ["float64", "float32"])
+def test_evaluation_partitions_disjoint_entries(
+    pair: str, tmp_path: Path, force_dtype: str
+) -> None:
     """A joint request still requires one entry, independent testing does not."""
     from deepmd.deploy import (
+        manifest,
         package,
     )
 
-    energy = package.TensorSpec("energy", "float64", (), "eV", reference="energy")
-    force = package.TensorSpec(
+    energy = manifest.TensorSpec("energy", "float64", (), "eV", reference="energy")
+    force = manifest.TensorSpec(
         "force", "float64", ("atom", "xyz"), "eV/Å", reference="force"
     )
     entries = tuple(
-        package.Entry(
+        manifest.Entry(
             entry_id=slot.name,
             device="cpu",
             boundary="open",
             layout="padded",
             frame_count=0,
-            atom_count=0,
-            inputs=package.frame_inputs("float64", periodic=False),
+            slot_count=0,
+            inputs=manifest.frame_inputs(
+                force_dtype if slot is force else "float64", periodic=False
+            ),
             outputs=(slot,),
             program=f"data/deepmd/programs/{slot.name}.pt2",
             size=1,
@@ -676,7 +682,7 @@ def test_evaluation_partitions_disjoint_entries(pair: str, tmp_path: Path) -> No
         )
         for slot in (energy, force)
     )
-    info = package.Manifest("pair", None, ("O", "H"), 3.0, entries, output_kind="ener")
+    info = manifest.Manifest("pair", None, ("O", "H"), 3.0, entries, output_kind="ener")
     path = tmp_path / "pair.pt2"
     package.write(path, info, (b"E", b"F"))
     np.save(Path(pair) / "set.000" / "force.npy", np.zeros((1, 6)))
@@ -689,6 +695,10 @@ def test_evaluation_partitions_disjoint_entries(pair: str, tmp_path: Path) -> No
         pinned.bindings["force", cpu] = lambda pos, types: {"force": 2 * pos}
         with pytest.raises(ValueError, match="joint"):
             session.prepare(outputs=("energy", "force"))
+        if force_dtype == "float32":
+            with pytest.raises(ValueError, match="Incompatible geometry"):
+                evaluate_dataset(session, pair)
+            return
         report = evaluate_dataset(session, pair)
         assert report.metrics["mae_e"].value == 1
         assert report.metrics["mae_f"].value == pytest.approx(2 / 6)

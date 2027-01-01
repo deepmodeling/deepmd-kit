@@ -74,11 +74,9 @@ from deepmd.execution.kernels.device.nv.launch.policy import (
 from deepmd.execution.kernels.matching.compact import (
     CUDAFreezeProfile,
 )
-from deepmd.execution.runtime.policy import (
-    infer_activation_checkpointing,
-)
 from deepmd.execution.runtime.precision import (
     _autocast_dtype,
+    activation_checkpointing_enabled,
     evaluation_amp_enabled,
     hvp_method,
     supports_block_kernels,
@@ -726,7 +724,7 @@ def select_functions(
         wigner_runs=None if geometry is None else geometry.shared_wigner_runs,
         roll_angles=rotation_angles,
         autocast_dtype=_autocast_dtype,
-        checkpoint=not deployment and infer_activation_checkpointing(),
+        checkpoint=not deployment and activation_checkpointing_enabled(),
     )
 
 

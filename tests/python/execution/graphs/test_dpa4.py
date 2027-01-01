@@ -530,6 +530,33 @@ class TestDPA4RuntimeFeatures(RuntimeFrame):
             selected(DescrptDPA4.deserialize(data))
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_session_activation_checkpointing(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """Each request uses the recomputation policy of the open session."""
+    from deepmd import (
+        infer,
+    )
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
+
+    model = build(dpa4_model_config()).cpu()
+    frames = AtomicFrames(
+        [[0.0, 0.0, 0.0], [1.0, 0.2, 0.3], [0.3, 1.1, 0.5]], [0, 1, 1]
+    )
+    monkeypatch.setenv("DP_ACT_INFER", str(int(enabled)))
+    with infer.open_session(model, device="cpu") as session:
+        session.prepare(outputs=("energy",))
+        monkeypatch.setenv("DP_ACT_INFER", "invalid")
+        with patch.object(block, "checkpoint", wraps=block.checkpoint) as checkpoint:
+            session.predict(frames, outputs=("force",))
+            assert checkpoint.called is enabled
+    with pytest.raises(ValueError, match="DP_ACT_INFER"):
+        infer.open_session(model, device="cpu")
+
+
 def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
     """Activate zero-initialized residuals so that energies depend on edges."""
     model = build(dpa4_model_config()).to(device)

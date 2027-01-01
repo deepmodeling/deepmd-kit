@@ -4,6 +4,7 @@
 #include <ATen/core/Tensor.h>
 #include <deepmd/c_api.h>
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,12 +20,23 @@ struct EntrySource {
   std::vector<std::string> dependencies;
 };
 
+struct MeshLimits {
+  double spacing;
+  int64_t channels;
+};
+
+struct WaveLimits {
+  double cutoff;
+  std::optional<std::array<int64_t, 3>> bounds;
+};
+
 struct FrameLimits {
-  bool reciprocal = false;
-  double mesh_spacing = 0;
-  double ragged_cutoff = 0;
+  std::vector<MeshLimits> meshes;
+  std::vector<WaveLimits> waves;
   int64_t min_atoms = 0;
   int64_t max_atoms = INT64_MAX;
+
+  bool reciprocal() const { return !meshes.empty() || !waves.empty(); }
 };
 
 std::optional<int64_t> row_axis(const DP_Quantity& spec);

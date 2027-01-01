@@ -67,6 +67,47 @@ def test_overlapping_matmul_precision() -> None:
     assert torch.get_float32_matmul_precision() == host
 
 
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [
+        ("cpu", torch.bfloat16),
+        pytest.param("cuda", torch.float16, marks=pytest.mark.cuda_ci),
+        pytest.param("cuda", torch.bfloat16, marks=pytest.mark.cuda_ci),
+    ],
+)
+def test_projected_autocast(device: str, dtype: torch.dtype) -> None:
+    """Nested projections protect the forward, recomputation and pullback."""
+    from torch.utils.checkpoint import (
+        checkpoint,
+    )
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    if device == "cuda" and dtype == torch.bfloat16:
+        if not torch.cuda.is_bf16_supported():
+            pytest.skip("CUDA BF16 unavailable")
+    outer = MatmulPrecisionPolicy(False, device=torch.device("cpu"))
+    policy = MatmulPrecisionPolicy(True, device=torch.device(device))
+    weight = torch.eye(2, device=device, dtype=torch.float32, requires_grad=True)
+    calls = []
+
+    def compute(x: torch.Tensor) -> torch.Tensor:
+        calls.append(torch.is_autocast_enabled(device))
+        return (x @ x).sin()
+
+    with outer.projected("exact"), torch.autocast(device, dtype=dtype):
+        with pytest.raises(ValueError, match="projection"):
+            with policy.projected("exact"):
+                result = checkpoint(compute, weight, use_reentrant=False)
+                assert result.dtype == torch.float32
+                (grad,) = torch.autograd.grad(result.sum(), weight)
+                assert calls == [False, False]
+                torch.testing.assert_close(grad, 2 * weight.cos())
+                raise ValueError("projection")
+        assert torch.is_autocast_enabled(device)
+        assert torch.get_autocast_dtype(device) == dtype
+
+
 def test_threads_already_initialized(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

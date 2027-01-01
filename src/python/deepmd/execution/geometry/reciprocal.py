@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 import math
-import warnings
 from copy import (
     deepcopy,
 )
@@ -34,13 +33,13 @@ from deepmd.dpmodel.neighbor.topology.reciprocal import (
     MeshGroup,
     MeshPlan,
     UniformMesh,
-    _check_grid_size,
-    _mode_limits,
+    check_fixed_grid,
     fft_axis_sizes,
     k_grid_bounds_of_cells,
     mesh_dims_of_cells,
     mesh_modes,
     minimum_mesh_size,
+    mode_limits,
     validate_k_grid_bounds,
     within_cutoff,
 )
@@ -102,7 +101,6 @@ def enumerate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
 
 
 def _enumerate_grid(bounds: np.ndarray) -> np.ndarray:
-    _check_grid_size(2 * bounds[None].astype(object) + 1, components=3)
     grids = np.meshgrid(
         *[np.arange(-n, n + 1, dtype=np.int64) for n in bounds], indexing="ij"
     )
@@ -285,18 +283,8 @@ def build_fixed_k_grid(
     """
     box = _cells(box)
     cells = check_periodic_cells(box)
-    bounds = validate_k_grid_bounds(bounds)
+    bounds = check_fixed_grid(cells, bounds, k_max)
     n_grid = _enumerate_grid(bounds)
-    limits = _mode_limits(cells, k_max)
-    beyond = np.any(limits >= bounds[None, :] + 1, axis=1)
-    if np.any(beyond):
-        f = int(np.argmax(beyond))
-        warnings.warn(
-            f"The k-space sum for frame {f} may be truncated by the fixed "
-            f"grid {bounds.tolist()}. Increase `k_grid_bounds` to "
-            f"{[math.ceil(x) for x in limits[f]]} to guarantee coverage.",
-            stacklevel=2,
-        )
     modes, mask = _k_blocks([n_grid] * len(cells))
     active = mask.reshape(len(cells), mask.shape[1] * K_BLOCK)
     # The shared grid contracts the lattice axis in two lanes. A matrix
@@ -352,17 +340,24 @@ def mesh_grid_of_dims(
     device = array_api_compat.device(box)
     return UniformMesh(
         *_mesh_geometry(box, coord, mask),
-        *(mesh_modes(xp, n, coord.dtype, device) for n in dims),
+        *(mesh_modes(xp, n, xp.float64, device) for n in dims),
     )
 
 
 def build_mesh_grid(
-    box: Array, spacing: float, coord: Array, n_node: Array, *, packed: bool = False
+    box: Array,
+    spacing: float,
+    coord: Array,
+    n_node: Array,
+    *,
+    packed: bool = False,
+    channels: int = 1,
+    full_fft: bool = False,
 ) -> MeshGrid:
     """Pack geometry in frame order and batch only compatible meshes.
 
     The original cells determine the mesh dimensions and volumes. The
-    resulting geometry uses the precision and device of the coordinates.
+    geometry follows the coordinates. FFT indices remain exact in float64.
 
     Parameters
     ----------
@@ -377,10 +372,19 @@ def build_mesh_grid(
         Per-frame counts with shape (nf,) on the frame-major node axis.
     packed
         Supply the group layout as tensors for a dynamic FFT loop.
+    channels
+        Number of sources per frame in the FFT batch.
+    full_fft
+        Whether both halves of the complex spectrum are stored.
     """
     xp = array_api_compat.array_namespace(box)
     box = xp.astype(_cells(box), xp.float64, copy=False)
-    dims = mesh_dims_of_cells(check_periodic_cells(box), spacing)
+    dims = mesh_dims_of_cells(
+        check_periodic_cells(box),
+        spacing,
+        channels=channels,
+        full_fft=packed or full_fft,
+    )
     device = array_api_compat.device(coord)
     if array_api_compat.device(box) != device:
         box = array_api_compat.to_device(box, device)
@@ -408,7 +412,7 @@ def build_mesh_grid(
                 xp.asarray(frames, device=device, dtype=xp.int64),
                 xp.asarray(nodes, device=device, dtype=xp.int64),
                 xp.asarray(frame_id, device=device, dtype=xp.int64),
-                *(mesh_modes(xp, n, coord.dtype, device) for n in size),
+                *(mesh_modes(xp, n, xp.float64, device) for n in size),
             )
         )
     return GroupedMesh(*_mesh_geometry(box, coord, mask), tuple(groups))
@@ -592,8 +596,7 @@ class _WaveGeometry:
         # Each frame enumerates its own integer box. Combining per-axis
         # extrema from differently oriented cells can multiply three
         # unrelated large dimensions.
-        lengths = torch.linalg.vector_norm(cell, dim=-1)
-        bounds = (lengths * self.k_max / (2 * math.pi)).ceil().long()
+        bounds = mode_limits(cell, self.k_max).ceil().long()
         sizes = bounds * 2 + 1
         total = (sizes.prod(-1) - 1)[:, None]
         width = total.amax().item()

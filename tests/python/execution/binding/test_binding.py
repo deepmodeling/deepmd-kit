@@ -213,6 +213,22 @@ def test_analytical_training_step(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(step(Analytical), step(Dimer), rtol=0, atol=0)
 
 
+def test_mps_frame_reduction(mps_target: torch.device) -> None:
+    """A force still depends on the double-precision sum of site energies."""
+    model = checkpoint.read(SOURCE).restore().float()
+    target = execution.Target(mps_target, geometry_dtype=torch.float32)
+    force = execution.Request(("force",))
+    with pytest.raises(ValueError, match=r"reduction.*float64.*MPS"):
+        execution.bind(model, force, target)
+    with pytest.raises(ValueError, match=r"Ranked neighbor.*float64.*MPS"):
+        execution.bind(model, execution.Request(features=("descriptor",)), target)
+    with pytest.raises(ValueError, match=r"Deployment.*mps"):
+        execution.build_entry(model, execution.Request(("energy",)), target)
+    # A direct frame function needs no site reduction for the same derivative.
+    a, k = (torch.nn.Parameter(torch.ones((), dtype=torch.float32)) for _ in range(2))
+    assert execution.bind(Dimer(a, k, False), force, target).target == target
+
+
 def test_joint_checkpoint_prediction() -> None:
     """Use one descriptor call for the force and the invariant features."""
     model = checkpoint.read(SOURCE).restore().cpu().eval()

@@ -661,6 +661,10 @@ struct ChargeMeshes {
       work_bytes = std::max(work_bytes, transforms[f].plan->work_bytes);
     }
 
+    // The real grid and the fixed-point accumulation coexist before the FFT.
+    constexpr int64_t bytes_per_point = sizeof(float) + sizeof(int64_t);
+    TORCH_CHECK(points <= INT64_MAX / bytes_per_point,
+                "PME: the charge mesh batch exceeds the int64 address range");
     mesh_at = workspace.reserve<float>(points);
     spectrum_at = workspace.reserve<float2>(spectrum);
     // Before the forward transform, the fixed-point mesh can extend from

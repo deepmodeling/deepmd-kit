@@ -16,9 +16,6 @@ from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
     LESKernel,
 )
-from deepmd.dpmodel.long_range.latent_charge import (
-    PME_SPACING_FRACTION,
-)
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     mesh_dims_of_cells,
 )
@@ -475,7 +472,7 @@ def test_cpu_mesh_self_energy_derivatives() -> None:
         -1,
         COULOMB_CONSTANT,
         box=box,
-        spacing=PME_SPACING_FRACTION * np.pi / kernel.kspace_cutoff(),
+        spacing=0.75 * np.pi / kernel.kspace_cutoff(),
     )
     contact = 2 * COULOMB_CONSTANT * alpha / np.sqrt(np.pi)
     torch.testing.assert_close(energy, -0.5 * contact * charge.double().square())

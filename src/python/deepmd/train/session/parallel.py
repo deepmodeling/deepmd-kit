@@ -20,6 +20,9 @@ import torch.distributed as dist
 from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     ContactClamp,
 )
+from deepmd.execution.runtime.target import (
+    cuda_device,
+)
 
 
 @contextmanager
@@ -160,32 +163,32 @@ def _training_process_group(
 
     if process_group is not None and process_group is not dist.group.WORLD:
         raise ValueError("Training requires the initialized default process group.")
-    if env.DEVICE.type == "cuda":
-        if torch.version.cuda is None:
+    if env.DEVICE.type == "cuda" and torch.version.cuda is None:
+        raise RuntimeError("Distributed CUDA training requires an NVIDIA CUDA build.")
+    # NCCL object collectives use the current device from launch through teardown.
+    with cuda_device(env.DEVICE):
+        if "LOCAL_RANK" not in os.environ or (
+            dist.is_available() and dist.is_initialized()
+        ):
+            yield
+            return
+        if not dist.is_available() or not dist.is_gloo_available():
             raise RuntimeError(
-                "Distributed CUDA training requires an NVIDIA CUDA build."
+                "Distributed training requires PyTorch with Gloo support."
             )
-        torch.cuda.set_device(env.DEVICE)
-    if "LOCAL_RANK" not in os.environ or (
-        dist.is_available() and dist.is_initialized()
-    ):
-        yield
-        return
-    if not dist.is_available() or not dist.is_gloo_available():
-        raise RuntimeError("Distributed training requires PyTorch with Gloo support.")
-    backend = "gloo"
-    if env.DEVICE.type == "cuda":
-        if not dist.is_nccl_available():
-            raise RuntimeError(
-                f"Distributed training on {env.DEVICE} requires a PyTorch "
-                "build with the NCCL backend."
-            )
-        backend = "cuda:nccl,cpu:gloo"
-    dist.init_process_group(backend=backend)
-    try:
-        yield
-    finally:
-        dist.destroy_process_group()
+        backend = "gloo"
+        if env.DEVICE.type == "cuda":
+            if not dist.is_nccl_available():
+                raise RuntimeError(
+                    f"Distributed training on {env.DEVICE} requires a PyTorch "
+                    "build with the NCCL backend."
+                )
+            backend = "cuda:nccl,cpu:gloo"
+        dist.init_process_group(backend=backend)
+        try:
+            yield
+        finally:
+            dist.destroy_process_group()
 
 
 @contextmanager

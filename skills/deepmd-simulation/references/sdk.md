@@ -43,6 +43,11 @@ identity. A Python process using the same runtime must load that build.
 Check the model's task, element order, units, device and declared inputs
 before submitting a frame.
 
+For a CUDA comparison with Python deployment, configure the SDK host
+process to use `highest` float32 matrix multiplication precision in
+LibTorch and disable CUDA autocast on the calling thread. External BLAS
+calls can depend on the host setting.
+
 In C, check the `DP_Status` after each call. Stop on any status other
 than `DP_OK`. Supply a writable message buffer and its capacity in
 `DP_Error` for diagnostics. Handle `DP_ABI_MISMATCH` using the status
@@ -113,10 +118,17 @@ stride pointer means contiguous row-major data. A view returned by
 To retain values after release, copy them first or use your own buffers.
 
 For an entry supporting device streams, supply the producer stream
-with the call. Establish a dependency on the consumer stream with
-`dp_wait` before reading. Join all readers on the last reader stream
+with the call. Serialize submissions on the host. Even when you switch
+producer streams within a session, the next production waits on the
+device for the preceding production to finish. Call `dp_wait` on each
+consumer stream before reading. Join all readers on the last reader stream
 before passing that stream to `dp_release`. A host release requires
 all readers to have finished.
+
+`dp_destroy_session` waits for production and for readers registered
+through `dp_release`. If you release an outstanding result with a reader
+stream after destroying the session, `dp_release` waits on the host for
+that stream to finish.
 
 ## Dipoles and polarizabilities
 

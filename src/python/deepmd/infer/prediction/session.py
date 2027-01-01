@@ -63,8 +63,9 @@ from deepmd.execution.runtime.cache import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
-    evaluation_amp,
+    PredictionPrecision,
     prediction_precision,
+    prediction_scope,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,
@@ -95,6 +96,7 @@ from deepmd.tensors.device import (
 )
 from deepmd.tensors.transfer import (
     host_tensor,
+    require_state_dtypes,
 )
 
 if TYPE_CHECKING:
@@ -181,8 +183,18 @@ class Prepared:
         """Evaluate device tensors without transferring or splitting the frames."""
         return self._run(frames, None, **inputs)
 
+    def geometry_dtype(self, periodic: bool) -> torch.dtype:
+        """Return the coordinate and cell dtype for this request and boundary."""
+        session = self._session
+        session._require_open()
+        if session.deployed:
+            return getattr(torch, self._evaluate.entry(periodic).inputs[0].dtype)
+        assert session.precision is not None
+        return session.precision
+
     def _check_geometry(self, frames: AtomicFrames) -> None:
         session = self._session
+        dtype = self.geometry_dtype(frames.pbc)
         for name in ("positions", "cell"):
             value = getattr(frames, name)
             if value is None:
@@ -191,9 +203,9 @@ class Prepared:
                 raise TypeError(
                     f"Expected a tensor for {name}. Use predict for arrays."
                 )
-            if value.device != session.device or value.dtype != session.precision:
+            if value.device != session.device or value.dtype != dtype:
                 raise ValueError(
-                    f"Expected {name} with {session.precision} on {session.device}, "
+                    f"Expected {name} with {dtype} on {session.device}, "
                     f"got {value.dtype} on {value.device}"
                 )
 
@@ -201,13 +213,14 @@ class Prepared:
         self, frames: AtomicFrames, host: AtomicFrames | None, **inputs: Any
     ) -> Result:
         session = self._session
-        session._require_open()
         if host is None:
             self._check_geometry(frames)
             if frames.conditions:
                 requirements = self._evaluate.frame_requirements
                 session._check_conditions(frames, requirements)
                 frames.check_condition_rows(requirements.conditions)
+        else:
+            session._require_open()
         with (
             kernel_target(session.device),
             session._matmul.applied(training=False),
@@ -234,11 +247,12 @@ def _point_blocks(
     conditions = dict(frames.conditions)
     grid = conditions.pop("grid").values.reshape(frames.nframes, -1, 3)
     session = evaluate._session
+    dtype = evaluate.geometry_dtype(periodic)
     atoms = device_frames(
         replace(frames, conditions=conditions, point_offsets=None),
         periodic,
         session.device,
-        session.precision,
+        dtype,
         evaluate.frame_requirements.conditions,
     )
 
@@ -246,7 +260,7 @@ def _point_blocks(
         points = host_tensor(
             grid[:, start : start + size],
             device=session.device,
-            dtype=session.precision,
+            dtype=dtype,
         )
         inputs = replace(atoms, conditions={**atoms.conditions, "grid": points})
         return size, evaluate(inputs)
@@ -290,12 +304,15 @@ class Session:
     A device transfer takes an independent snapshot. Finish outstanding reads
     before updating borrowed tensors in place. Reopen after replacing tensors
     or changing the model definition, device or element order.
+
+    For deployments with multiple coordinate dtypes, ``precision`` is None.
+    Use ``Prepared.geometry_dtype(periodic)`` for a bound request.
     """
 
     selection: TaskSelection | None
     type_map: tuple[str, ...]
     device: torch.device
-    precision: torch.dtype
+    precision: torch.dtype | None
     _owner: torch.nn.Module | None = field(repr=False)
     deployed: bool
     source_file: InputFile | None
@@ -307,7 +324,7 @@ class Session:
     _resources: ExitStack = field(repr=False)
     _neighbors: Verlet | None = field(repr=False)
     _matmul: MatmulPrecisionPolicy = field(repr=False)
-    _amp: bool = field(default=False, repr=False)
+    _settings: PredictionPrecision | None = field(default=None, repr=False)
     _bindings: BoundedCache[tuple[execution.Request, execution.Target], Prepared] = (
         field(default_factory=BoundedCache, repr=False)
     )
@@ -510,7 +527,7 @@ class Session:
         if key not in self._bindings:
             reuse = self._neighbors is not None and target.layout == "padded"
             if reuse:
-                target = execution.Target(self.device, "candidates")
+                target = replace(target, layout="candidates")
             if self.deployed:
                 from deepmd import (
                     deploy,
@@ -518,7 +535,13 @@ class Session:
 
                 evaluate = deploy.load(self._source, request=request, target=target)
             else:
-                with evaluation_amp(self._amp):
+                assert self._settings is not None
+                if target.geometry_dtype not in (None, self.precision):
+                    raise ValueError(
+                        f"Source session requires {self.precision} geometry, "
+                        f"got {target.geometry_dtype}"
+                    )
+                with prediction_scope(self._settings):
                     evaluate = execution.bind(
                         self._source,
                         request,
@@ -552,6 +575,7 @@ class Session:
             if (entry.boundary == "periodic") == periodic
         ]
         remaining = outputs
+        requests = []
         while remaining:
             groups = (
                 tuple(name for name in remaining if name in specs) for specs in entries
@@ -562,8 +586,19 @@ class Session:
                     f"No whole-frame entry for {remaining} with "
                     f"periodic={periodic} on {self.device}"
                 )
-            yield group
+            requests.append(group)
             remaining = tuple(name for name in remaining if name not in group)
+        if self.precision is None and len(requests) > 1:
+            dtypes = {
+                self.prepare(outputs=group).geometry_dtype(periodic)
+                for group in requests
+            }
+            if len(dtypes) > 1:
+                raise ValueError(
+                    f"Incompatible geometry precisions for {requests} "
+                    f"with periodic={periodic}"
+                )
+        yield from requests
 
     def _check_conditions(
         self, frames: AtomicFrames, requirements: FrameRequirements
@@ -636,7 +671,7 @@ class Session:
                     adaptive=batch_size == "auto" and count == 1,
                 )
             inputs = device_frames(
-                selected, periodic, self.device, self.precision, requirements.conditions
+                selected, periodic, self.device, dtype, requirements.conditions
             )
             return count, evaluate._run(inputs, selected)
 
@@ -644,6 +679,7 @@ class Session:
             evaluate._batch_size = AutoBatchSize(device=self.device, silent=True)
         start = 0
         for end, width, periodic in groups(frames):
+            dtype = evaluate.geometry_dtype(periodic)
             if outputs and any(
                 self.output_specs[name].axes.count("atom") == 2 for name in outputs
             ):
@@ -777,22 +813,16 @@ def open_session(
         if device is None and "DEVICE" not in os.environ and devices == {"cpu"}:
             device = "cpu"
         target = resolve_device(device)
-        dtypes = {
-            slot.dtype
-            for entry in info.entries
-            if entry.device == target.type
-            for slot in entry.inputs
-            if slot.name == "positions"
-        }
-        if len(dtypes) != 1:
+        if target.type not in devices:
             raise ValueError(
-                f"Expected a single coordinate precision on {target}, got {dtypes}"
+                f"No deployment entry for {target}. Available devices: {sorted(devices)}"
             )
+        dtypes = {entry.inputs[0].dtype for entry in info.entries}
         return Session(
             selection=TaskSelection.fixed(info.task),
             type_map=info.type_map,
             device=target,
-            precision=getattr(torch, dtypes.pop()),
+            precision=getattr(torch, dtypes.pop()) if len(dtypes) == 1 else None,
             _owner=None,
             deployed=True,
             source_file=source.source_file,
@@ -839,7 +869,9 @@ def _open_model(
             parameter_placement(torch.device("cpu")),
             torch.random.fork_rng(devices=[]),
         ):
-            model = source.restore(name).eval().to(target)
+            model = source.restore(name).eval()
+            require_state_dtypes(model, target)
+            model.to(target)
     else:
         selected = getattr(source, "definition", {}).get("task")
         if task is not None and task != selected:
@@ -850,6 +882,7 @@ def _open_model(
             device = next(iter(states))
         settings = prediction_precision(device)
         target = settings.device
+        require_state_dtypes(source, target)
         if states.difference({target}):
             model = deepcopy(source).to(target).eval()
         else:
@@ -884,5 +917,5 @@ def _open_model(
         _matmul=MatmulPrecisionPolicy(
             False, device=target, eval_precision=settings.matmul_precision
         ),
-        _amp=settings.amp,
+        _settings=settings,
     )

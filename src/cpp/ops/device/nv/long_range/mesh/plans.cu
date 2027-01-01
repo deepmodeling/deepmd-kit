@@ -215,15 +215,11 @@ MeshShape frame_mesh_size(const double* cell, double spacing) {
                          std::sqrt(g * g + h * h + i * i);
   TORCH_CHECK(std::abs(det) > 1e-6 * lengths,
               "PME: a periodic cell is singular");
-  for (int axis = 0; axis < 3; ++axis) {
-    mesh.n[axis] = mesh_axis_size(cell + 3 * axis, spacing,
-                                  [](const std::string& message) {
-                                    TORCH_CHECK(false, "PME: ", message);
-                                  });
-  }
-  TORCH_CHECK(int64_t{mesh.n[0]} * mesh.n[1] * mesh.n[2] <
-                  std::numeric_limits<int>::max(),
-              "PME: the mesh of a cell exceeds 2^31 points");
+  // The stencil stores flattened offsets in signed 32-bit integers.
+  const auto shape = mesh_dimensions(
+      cell, spacing, std::numeric_limits<int>::max(),
+      [](const std::string& message) { TORCH_CHECK(false, "PME: ", message); });
+  std::copy(shape.begin(), shape.end(), mesh.n);
   return mesh;
 }
 

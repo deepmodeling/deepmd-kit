@@ -7,13 +7,25 @@ For compiler and toolkit selection, see [Build from source](/skills/deepmd-insta
 
 :::{envvar} DEVICE
 
-By default, Python uses a visible GPU when available and the CPU otherwise.
-Set `DEVICE=cpu` to select the CPU or `DEVICE=cuda` to require a GPU.
+By default, Python uses a visible CUDA device when available and the CPU
+otherwise. Set `DEVICE=cpu` to select the CPU or `DEVICE=cuda` to require CUDA.
 
-The default GPU index is `LOCAL_RANK` in a distributed job and 0 otherwise.
+The default CUDA index is `LOCAL_RANK` in a distributed job and 0 otherwise.
 Set `DEVICE=cuda:1`, for example, to select the second visible GPU.
 An unavailable device or an out-of-range index raises an error.
 A compiled `.pt2` file requires its target device.
+
+Apple Silicon defaults to CPU. To request PyTorch MPS, set `DEVICE=mps`
+or pass `device="mps"` to `infer.open_session`. Both select `mps:0`.
+Leave `PYTORCH_ENABLE_MPS_FALLBACK` unset before starting Python so
+unsupported operations fail on the requested device.
+
+MPS requires a compatible PyTorch build, model state, operations and
+derivatives. It cannot store float64 tensors. `DP_INTERFACE_PREC=low`
+selects float32 inputs and leaves model weights and frame reductions
+unchanged. Use CPU for training, periodic neighbor wrapping, total energies
+and their derivatives. Deployment targets are CPU and CUDA. MPS execution
+has not been verified on hardware.
 :::
 
 Use `CUDA_VISIBLE_DEVICES` to limit the devices
@@ -145,17 +157,18 @@ sampled validation, full validation and checkpoint selection.
 
 :::{envvar} DP_TF32_INFER
 
-Set the precision of float32 matrix multiplications controlled by
-PyTorch on the GPU. CPU evaluation uses the host process's precision.
+Choose the PyTorch float32 matrix multiplication precision before
+opening a source `.pt` checkpoint for independent CUDA inference.
 Values `0`, `1` and `2` select `highest`, `high` and `medium`.
-Setting `validating.tf32_infer` to true selects level `1`. Choose the
-level before opening a `.pt` checkpoint. For a
-compiled `.pt2` package, choose the level before freezing. Generated kernels
-retain the selected precision. External BLAS calls still use the host
-process's setting. PyTorch applies this setting process-wide, including
-CPU and GPU operations. Evaluations at a common precision can overlap.
-Use separate processes to run different levels simultaneously or isolate
-other PyTorch work from this setting.
+Setting `validating.tf32_infer` to true selects level `1` for validation.
+CPU evaluation retains the host's precision.
+
+Python uses `highest` for CUDA deployment code generation and direct
+`.pt2` execution regardless of this variable. Both operations disable
+the caller's autocast for the target device. PyTorch's matrix multiplication
+setting affects the whole process. DeePMD-kit restores the host setting
+after the last active evaluation. Use separate processes to isolate
+unrelated PyTorch work or run different levels simultaneously.
 :::
 
 :::{envvar} DP_AMP_INFER

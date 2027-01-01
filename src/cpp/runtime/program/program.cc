@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "ops/long_range/mesh_size.h"
 #include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
@@ -114,7 +115,7 @@ bool positive(const Json& value) {
          std::isfinite(value.get<double>());
 }
 
-void check_method(const Json& method) {
+void read_method(const Json& method, FrameLimits& limits) {
   const auto& source = method.at("source");
   const auto& target = method.at("method");
   verify((source == "fixed" || source == "ragged" || source == "pme") &&
@@ -123,16 +124,28 @@ void check_method(const Json& method) {
   if (target == "pme") {
     verify(positive(method.at("spacing")) && extent(method.at("order")) >= 2,
            "Invalid PME spacing or interpolation order.");
+    verify(method.contains("channels") && extent(method.at("channels")) > 0,
+           "Expected a positive PME channel count.");
+    limits.meshes.push_back(
+        {method.at("spacing").get<double>(), extent(method.at("channels"))});
     return;
   }
   verify(positive(method.at("k_max")), "Invalid wave-number cutoff.");
+  auto& wave = limits.waves.emplace_back();
+  wave.cutoff = method.at("k_max").get<double>();
   if (target == "fixed") {
     const auto& bounds = method.at("bounds");
     verify(bounds.is_array() && bounds.size() == 3,
            "Expected three wave-number bounds.");
-    for (const auto& bound : bounds) {
-      extent(bound);
+    auto& fixed = wave.bounds.emplace();
+    for (int d = 0; d < 3; ++d) {
+      fixed[d] = extent(bounds.at(d));
     }
+    verify(long_range::wave_table_fits(fixed, 1),
+           "Fixed wave-number bounds " + bounds.dump() +
+               " exceed float64 index or int64 address limits.");
+    verify(fixed[0] || fixed[1] || fixed[2],
+           "Fixed wave-number bounds cannot all be zero.");
   }
 }
 
@@ -234,6 +247,7 @@ struct Archive {
   std::map<std::string, Json> conditions;
   std::vector<std::vector<DP_Quantity>> quantities;
   std::vector<DP_EntryInfo> entries;
+  FrameLimits periodic;
   std::vector<FrameLimits> limits;
   std::vector<EntrySource> sources;
   std::vector<std::vector<int32_t>> exchanges;
@@ -563,9 +577,9 @@ struct Archive {
              "Remote sources require an open domain entry.");
     }
     auto& range = limits.emplace_back();
-    range.reciprocal = entry.boundary == DP_PERIODIC &&
-                       manifest.contains("periodic") &&
-                       !manifest.at("periodic").empty();
+    if (entry.boundary == DP_PERIODIC) {
+      range = periodic;
+    }
     if (field.contains("min_frame_size")) {
       range.min_atoms = extent(field.at("min_frame_size"));
     }
@@ -574,19 +588,6 @@ struct Archive {
       range.max_atoms = extent(field.at("max_frame_size"));
       verify(range.max_atoms > 0 && range.max_atoms >= range.min_atoms,
              "Invalid frame size limits for " + id);
-    }
-    if (range.reciprocal) {
-      for (const auto& method : manifest.at("periodic")) {
-        if (method.at("method") == "pme") {
-          const auto spacing = method.at("spacing").get<double>();
-          if (!range.mesh_spacing || spacing < range.mesh_spacing) {
-            range.mesh_spacing = spacing;
-          }
-        } else if (method.at("method") == "ragged") {
-          range.ragged_cutoff =
-              std::max(range.ragged_cutoff, method.at("k_max").get<double>());
-        }
-      }
     }
     entry.frame_count = extent(field.at("frame_count"));
     entry.slot_count = extent(field.at("slot_count"));
@@ -664,7 +665,7 @@ struct Archive {
       const auto& methods = manifest.at("periodic");
       verify(methods.is_array(), "Expected a list of periodic methods.");
       for (const auto& method : methods) {
-        check_method(method);
+        read_method(method, periodic);
       }
     }
     info.spin_scheme = optional_text(manifest, "spin_scheme");

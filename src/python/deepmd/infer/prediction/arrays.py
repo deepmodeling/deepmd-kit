@@ -254,6 +254,14 @@ class HostResults:
             # A missing mask in any other batch denotes full validity there.
             allocate = np.ones if target is self.validity else np.empty
             target[name] = allocate(shape, dtype=values.dtype)
+        elif not np.can_cast(values.dtype, target[name].dtype):
+            # Different boundaries may deliver the same quantity at different
+            # precisions. Preserve all completed rows when widening the result.
+            previous = target[name]
+            dtype = np.result_type(previous.dtype, values.dtype)
+            target[name] = np.empty(previous.shape, dtype=dtype)
+            prefix = (slice(None),) * axis + (slice(rows.start),)
+            target[name][prefix] = previous[prefix]
         target[name][(slice(None),) * axis + (rows,)] = values
 
     def put(self, rows: slice, batch: ModelOutputs) -> None:

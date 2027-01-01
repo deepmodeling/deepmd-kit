@@ -28,6 +28,9 @@ from deepmd.dpmodel.assembly.expert_merge import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.train import (
+    run,
+)
 from deepmd.train.schedule.budget import (
     compute_total_numb_batch,
 )
@@ -89,6 +92,50 @@ pytestmark = pytest.mark.skipif(
     DEVICE.type == "cuda" and torch.cuda.device_count() < 2,
     reason="NCCL training tests require at least two GPUs",
 )
+
+
+def _worker_training_device(rank: int) -> None:
+    group = dist.group.WORLD
+    caller = 1 - rank
+    config = _make_config(numb_steps=1, model=se_a_water_model())
+    gather = dist.all_gather_object
+
+    def gather_on_rank(*args: Any, **kwargs: Any) -> None:
+        assert torch.cuda.current_device() == rank
+        gather(*args, **kwargs)
+
+    def fail_step() -> None:
+        assert torch.cuda.current_device() == rank
+        raise RuntimeError("training interrupted")
+
+    with (
+        torch.cuda.device(caller),
+        patch.object(dist, "all_gather_object", gather_on_rank),
+    ):
+        with pytest.raises(ValueError, match="requires a model section"):
+            run({}, process_group=group)
+        assert torch.cuda.current_device() == caller
+        assert dist.group.WORLD is group
+
+        trainer = _trainer(deepcopy(config))
+        assert torch.cuda.current_device() == caller
+        with (
+            patch.object(trainer, "on_train_begin", fail_step),
+            pytest.raises(RuntimeError, match="training interrupted"),
+        ):
+            trainer.run()
+        assert torch.cuda.current_device() == caller
+
+        result = run(config, process_group=group)
+        assert result.updates_applied == 1
+        assert torch.cuda.current_device() == caller
+        assert dist.group.WORLD is group
+
+
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="Requires two CUDA devices")
+def test_training_restores_caller_device(tmp_path: Path) -> None:
+    """Borrow NCCL across failed launches, direct training and a complete run."""
+    spawn_two_ranks(_worker_training_device, tmp_path, device="cuda", timeout=60)
 
 
 def _worker_epoch_schedule(rank: int, data: tuple[str, str]) -> dict:

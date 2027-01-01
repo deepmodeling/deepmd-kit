@@ -192,6 +192,7 @@ def test_deployed_grid(
     assert method["method"] == ("pme" if periodic == "pme" else grid_mode)
     if method["method"] == "pme":
         assert method["spacing"] == 1.2 and method["order"] == 4
+        assert method["channels"] == model.atomic_model.long_range.charge_net.dim_out
     if method["method"] == "fixed":
         assert method["bounds"] == (2, 2, 2)
 

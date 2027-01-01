@@ -548,20 +548,17 @@ def _prepare_batch(
         )
     precision = coordinate_dtype(array_api_compat.array_namespace(coord), coord.dtype)
     dtype = geometry_dtype or env.GLOBAL_PT_FLOAT_PRECISION
+    coord = coord.to(dtype)
     if model.site_offsets is not None:
         if spin is None:
             raise ValueError(
                 "Virtual sites require spin vectors for the physical atoms."
             )
-        # Displace a site in the joint precision of its owner and offset.
-        # Rounding the owner before displacement can change distance ties.
+        # Site construction promotes positions and offsets for the search.
+        # Physical displacements and forces retain the bound coordinate dtype.
         spin = spin.to(torch.promote_types(spin.dtype, model.virtual_scale_mask.dtype))
-        precision = torch.promote_types(precision, spin.dtype)
-        coord = coord.to(precision)
-    else:
-        coord = coord.to(dtype)
-        if spin is not None:
-            spin = spin.to(precision).to(dtype)
+    elif spin is not None:
+        spin = spin.to(precision).to(dtype)
 
     def cast(value: torch.Tensor | None) -> torch.Tensor | None:
         return None if value is None else value.to(precision).to(dtype)

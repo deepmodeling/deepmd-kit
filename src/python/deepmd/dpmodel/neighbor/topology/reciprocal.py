@@ -14,6 +14,7 @@ from __future__ import (
 )
 
 import math
+import warnings
 from dataclasses import (
     dataclass,
 )
@@ -256,7 +257,15 @@ K_BLOCK = 128
 """Wave numbers per block of a row of a :class:`KGrid`."""
 
 
-def k_grid_bounds_of_cells(box: Array, k_max: float) -> np.ndarray:
+# Lattice indices become consecutive float64 values before contraction.
+_MAX_EXACT_INDEX = 1 << 53
+_WAVE_CAPACITY = np.iinfo(np.int64).max // (3 * 8)
+_SPECTRUM_CAPACITY = np.iinfo(np.int64).max // 16
+
+
+def k_grid_bounds_of_cells(
+    box: Array, k_max: float, *, batched: bool = False
+) -> np.ndarray:
     r"""Per-axis integer wave-number bounds the cells need at ``k_max``.
 
     A wave number :math:`\mathbf{k} = 2\pi B^{-1}\mathbf{n}` with
@@ -271,6 +280,8 @@ def k_grid_bounds_of_cells(box: Array, k_max: float) -> np.ndarray:
         the lattice vectors.
     k_max
         The wave-number cutoff, in Å⁻¹.
+    batched
+        Whether enumeration pads every frame to the largest integer box.
 
     Returns
     -------
@@ -278,43 +289,68 @@ def k_grid_bounds_of_cells(box: Array, k_max: float) -> np.ndarray:
         The per-frame, per-axis integer bounds with shape ``(nf, 3)``.
     """
     cell = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
-    limits = np.ceil(_mode_limits(cell, k_max))
-    _check_grid_size(2 * limits + 1, components=3)
+    limits = np.ceil(mode_limits(cell, k_max))
+    frames = len(cell) if batched else 1
+    for frame, row in enumerate(limits.tolist()):
+        if not all(0 <= n <= _MAX_EXACT_INDEX for n in row):
+            raise ValueError(
+                f"Reciprocal grid in frame {frame} exceeds the exact float64 "
+                f"index range with bounds {row}"
+            )
+        _check_wave_table([int(n) for n in row], frames, frame)
     return limits.astype(np.int64)
 
 
-def _check_grid_size(sizes: np.ndarray, *, components: int = 1) -> None:
-    """Check each Cartesian product before conversion, allocation or indexing."""
-    # Each integer wave vector holds three indices. A mesh has at least
-    # one scalar per point. Use Python integers to avoid a wrapping product.
-    capacity = np.iinfo(np.int64).max // (8 * components)
-    for frame, row in enumerate(sizes.tolist()):
-        if not all(math.isfinite(n) and 0 < n <= capacity for n in row) or (
-            math.prod(int(n) for n in row) > capacity
-        ):
-            raise ValueError(
-                f"Reciprocal grid in frame {frame} exceeds the int64 address range"
-            )
+def _check_wave_table(bounds: list[int], frames: int, frame: int) -> None:
+    # Each row stores three int64 indices. Form the product in Python
+    # integers before converting bounds to a fixed-width array.
+    if frames * math.prod(2 * n + 1 for n in bounds) > _WAVE_CAPACITY:
+        raise ValueError(
+            f"Reciprocal grid in frame {frame} exceeds the int64 address "
+            f"range with bounds {bounds} across {frames} frame(s)"
+        )
 
 
-def _mode_limits(cells: np.ndarray, k_max: float) -> np.ndarray:
+def mode_limits(cells: Array, k_max: float) -> Array:
     """Bound continuous lattice indices by projection onto each cell vector."""
-    return k_max * np.linalg.norm(cells, axis=-1) / (2.0 * math.pi)
+    xp = array_api_compat.array_namespace(cells)
+    x, y, z = xp.unstack(cells, axis=-1)
+    return xp.sqrt(x * x + y * y + z * z) * k_max / (2.0 * math.pi)
 
 
-def validate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
-    """Validate the three integer bounds before converting to int64."""
+def validate_k_grid_bounds(bounds: Array | list[int], *, frames: int = 1) -> np.ndarray:
+    """Check integer bounds and the table they actually enumerate."""
     values = bounds if isinstance(bounds, (list, tuple)) else to_numpy_array(bounds)
     if np.shape(values) != (3,) or not all(
         isinstance(value, (int, np.integer))
         and not isinstance(value, bool)
-        and 0 <= value <= np.iinfo(np.int64).max
+        and 0 <= value <= _MAX_EXACT_INDEX
         for value in values
     ):
         raise ValueError(
-            f"`k_grid_bounds` must be three non-negative integers, got {values}"
+            "`k_grid_bounds` must be three non-negative integers in the exact "
+            f"float64 range, got {values}"
         )
+    _check_wave_table([int(n) for n in values], frames, 0)
     return np.asarray(values, dtype=np.int64)
+
+
+def check_fixed_grid(box: Array, bounds: Array, k_max: float) -> np.ndarray:
+    """Warn about missing planes without sizing a hypothetical ragged table."""
+    cells = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
+    fixed = validate_k_grid_bounds(bounds, frames=len(cells))
+    limits = mode_limits(cells, k_max)
+    beyond = np.any(np.floor(limits) > fixed[None, :], axis=1)
+    if np.any(beyond):
+        f = int(np.argmax(beyond))
+        required = [math.ceil(x) if math.isfinite(x) else x for x in limits[f]]
+        warnings.warn(
+            f"The k-space sum for frame {f} may be truncated by the fixed "
+            f"grid {fixed.tolist()}. Increase `k_grid_bounds` to "
+            f"{required} to guarantee coverage.",
+            stacklevel=3,
+        )
+    return fixed
 
 
 def within_cutoff(vectors: Array, k_max: float) -> Array:
@@ -330,18 +366,16 @@ def within_cutoff(vectors: Array, k_max: float) -> Array:
 
 @cache
 def fft_axis_sizes() -> np.ndarray:
-    """List every even 7-smooth axis that fits in an int64-indexed 3D mesh.
+    """List every even 7-smooth axis with exact float64 mode indices.
 
-    The two other axes have at least two points each. Starting with one
-    factor of two and introducing primes in order enumerates each size
-    once. Both the host and a tensor program can use a single lower-bound
-    lookup without factoring a data-dependent number during evaluation.
+    Starting with one factor of two and introducing primes in order
+    enumerates each size once. The host and tensor program both use a
+    lower-bound lookup without factoring a data-dependent number.
     """
-    limit = np.iinfo(np.int64).max // 4
     sizes = [2]
     for prime in (2, 3, 5, 7):
         for value in sizes:
-            if value <= limit // prime:
+            if value <= _MAX_EXACT_INDEX // prime:
                 sizes.append(value * prime)
     values = np.asarray(sorted(sizes), dtype=np.int64)
     values.setflags(write=False)
@@ -355,7 +389,9 @@ def minimum_mesh_size(cell: Array, spacing: float) -> Array:
     return xp.ceil(xp.sqrt(x * x + y * y + z * z) / spacing)
 
 
-def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[tuple[int, int, int], ...]:
+def mesh_dims_of_cells(
+    box: Array, spacing: float, *, channels: int = 1, full_fft: bool = False
+) -> tuple[tuple[int, int, int], ...]:
     r"""Select an independent mesh for each cell, in input order.
 
     Along each lattice vector :math:`\mathbf{a}_d` the mesh holds the
@@ -368,18 +404,40 @@ def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[tuple[int, int, int]
         Simulation cells with shape (nf, 3, 3) or (nf, 9), in Å.
     spacing
         The largest mesh spacing :math:`h`, in Å.
+    channels
+        Independent sources transformed together per frame.
+    full_fft
+        Whether the FFT stores both halves of the spectrum.
     """
     cell = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
+    if not math.isfinite(spacing) or spacing <= 0:
+        raise ValueError(f"Expected positive finite PME spacing, got {spacing}")
+    if channels < 1:
+        raise ValueError(f"Expected a positive PME channel count, got {channels}")
     sizes = fft_axis_sizes()
-    index = np.searchsorted(sizes, minimum_mesh_size(cell, spacing))
+    minimum = minimum_mesh_size(cell, spacing)
+    index = np.searchsorted(sizes, minimum)
     if np.any(index == len(sizes)):
-        frame = int(np.nonzero(index == len(sizes))[0][0])
+        frame, axis = np.argwhere(index == len(sizes))[0]
         raise ValueError(
-            f"Reciprocal grid in frame {frame} exceeds the int64 axis range"
+            f"Reciprocal grid in frame {frame} exceeds the exact float64 "
+            f"index range on axis {axis} with {minimum[frame, axis]} points"
         )
-    dimensions = sizes[index]
-    _check_grid_size(dimensions)
-    return tuple(tuple(row) for row in dimensions.tolist())
+    dimensions = tuple(tuple(row) for row in sizes[index].tolist())
+    # Each group transforms all channels in one complex128 spectrum.
+    # The half spectrum also occupies more bytes than the real grid.
+    groups: dict[tuple[int, int, int], int] = {}
+    for frame, shape in enumerate(dimensions):
+        groups[shape] = groups.get(shape, 0) + 1
+        x, y, z = shape
+        modes = x * y * (z if full_fft else z // 2 + 1)
+        if groups[shape] * channels * modes > _SPECTRUM_CAPACITY:
+            raise ValueError(
+                f"Reciprocal grid in frame {frame} exceeds the int64 address "
+                f"range for a complex128 PME spectrum of mesh {shape}, "
+                f"{groups[shape]} frame(s) and {channels} channel(s)"
+            )
+    return dimensions
 
 
 def mesh_modes(xp: object, n: int, dtype: object, device: object) -> Array:

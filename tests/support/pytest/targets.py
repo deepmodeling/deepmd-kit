@@ -26,6 +26,25 @@ NATIVE_DEVICES = (pytest.param("cpu", marks=pytest.mark.native_cpu_ci), CUDA)
 
 
 @pytest.fixture
+def mps_target(monkeypatch: pytest.MonkeyPatch) -> torch.device:
+    """Exercise MPS selection and dtype checks without allocating device storage."""
+    import torch
+
+    target = torch.device("mps:0")
+
+    def capabilities(device: torch.device) -> dict[str, set[torch.dtype]]:
+        assert device == target
+        return {
+            "supported_dtypes": {torch.float32, torch.int32, torch.int64, torch.bool}
+        }
+
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "get_device_capability", capabilities)
+    return target
+
+
+@pytest.fixture
 def nvidia_target(monkeypatch: pytest.MonkeyPatch) -> Iterator[torch.device]:
     """Trace host tensors under the NVIDIA export policy without launching kernels."""
     import torch

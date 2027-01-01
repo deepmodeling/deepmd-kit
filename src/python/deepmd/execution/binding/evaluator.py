@@ -100,6 +100,11 @@ class Target:
             )
         object.__setattr__(self, "device", resolve_device(self.device))
 
+    def require_deployment(self) -> None:
+        """Reject unsupported targets before transferring weights or tracing."""
+        if self.device.type not in ("cpu", "cuda"):
+            raise ValueError(f"Deployment requires CPU or CUDA, got {self.device}.")
+
 
 def _detach(value: Output) -> Output:
     if isinstance(value, tuple):
@@ -144,6 +149,7 @@ class Evaluator:
             build_batch_graph,
         )
         from deepmd.execution.response.differentiate import (
+            _local_frames,
             _prepare_frames,
         )
 
@@ -152,8 +158,12 @@ class Evaluator:
         with torch.no_grad():
             original = frames
             frames = _prepare_frames(
-                frames, self.computation, packed=self.plan is not None
+                frames,
+                self.computation,
+                geometry_dtype=self.target.geometry_dtype,
+                packed=self.plan is not None,
             )
+            frames = _local_frames(frames)
             if self.plan is None:
                 batch = BatchGraph(*self.computation.neighborhood(frames))
                 return PreparedGraph.capture(self, original, batch)
@@ -471,6 +481,28 @@ class Evaluator:
         return outputs
 
 
+def _check_precision(model: Model, selected: Computation, target: Target) -> None:
+    """Check internal operations separately from host reader precision."""
+    import torch
+
+    from deepmd.dpmodel.definition.precision import (
+        get_xp_precision,
+    )
+    from deepmd.tensors.device import (
+        require_dtype,
+    )
+    from deepmd.tensors.transfer import (
+        require_state_dtypes,
+    )
+
+    for operation, dtype in selected.operation_precisions.items():
+        require_dtype(target.device, get_xp_precision(torch, dtype), operation)
+    if target.geometry_dtype is not None:
+        require_dtype(target.device, target.geometry_dtype, "Coordinate geometry")
+    if isinstance(model, torch.nn.Module):
+        require_state_dtypes(model, target.device)
+
+
 def _resolve(
     model: Model, request: Request, target: Target, *, deployment: bool = False
 ) -> Evaluator:
@@ -484,6 +516,14 @@ def _resolve(
 
     needs = requirements(model, request)
     selected = model.select_computation(needs.direct_outputs, request.features)
+    if selected.neighborhood is not None and target.geometry_dtype is None:
+        from deepmd.execution.runtime.env import (
+            GLOBAL_PT_FLOAT_PRECISION,
+        )
+
+        target = replace(target, geometry_dtype=GLOBAL_PT_FLOAT_PRECISION)
+    if target.device.type == "mps":
+        _check_precision(model, selected, target)
     if needs.atom_virial is not None and (
         selected.neighborhood is None or selected.virial_geometry is None
     ):
@@ -627,6 +667,7 @@ def build_entry(
 
     if request.parameter_gradients or request.feature_gradients:
         raise ValueError("Deployment cannot retain training gradients")
+    target.require_deployment()
     evaluate = _resolve(model, request, target, deployment=True)
 
     with evaluation_amp(evaluate.amp):

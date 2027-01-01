@@ -554,18 +554,27 @@ def _check_method(method: dict) -> None:
         raise ValueError(f"Invalid periodic method {source!r} -> {kind!r}")
     if kind == "pme":
         order = method.get("order")
-        if not _positive(method.get("spacing")) or type(order) is not int or order < 2:
-            raise ValueError("Invalid PME spacing or interpolation order")
+        channels = method.get("channels")
+        if (
+            not _positive(method.get("spacing"))
+            or type(order) is not int
+            or not 2 <= order <= np.iinfo(np.int64).max
+            or type(channels) is not int
+            or not 1 <= channels <= np.iinfo(np.int64).max
+        ):
+            raise ValueError(
+                "Invalid PME spacing, interpolation order or channel count"
+            )
     elif not _positive(method.get("k_max")):
         raise ValueError("Invalid wave-number cutoff")
     if kind == "fixed":
+        from deepmd.dpmodel.neighbor.topology.reciprocal import (
+            validate_k_grid_bounds,
+        )
+
         bounds = method.get("bounds")
-        if (
-            not isinstance(bounds, list)
-            or len(bounds) != 3
-            or any(type(v) is not int or v < 0 for v in bounds)
-        ):
-            raise ValueError("Expected three integer wave-number bounds")
+        if not isinstance(bounds, list) or not np.any(validate_k_grid_bounds(bounds)):
+            raise ValueError("Expected three wave-number bounds, not all zero")
 
 
 def decode(data: bytes, members: dict[str, int]) -> Manifest:

@@ -36,6 +36,7 @@ from deepmd.execution.runtime.target import (
     use_amp_infer,
 )
 from deepmd.tensors.device import (
+    require_dtype,
     resolve_device,
 )
 
@@ -78,12 +79,14 @@ def prediction_precision(
     precision = os.environ.get("DP_INTERFACE_PREC", "high").lower()
     if precision not in ("high", "low"):
         raise ValueError(f"Expected DP_INTERFACE_PREC=high or low, got {precision!r}")
+    dtype = torch.float32 if precision == "low" else torch.float64
+    require_dtype(target, dtype, "Source coordinate input")
     matmul = infer_matmul_precision()
     if target.type != "cuda":
         matmul = torch.get_float32_matmul_precision()
     return PredictionPrecision(
         target,
-        torch.float32 if precision == "low" else torch.float64,
+        dtype,
         matmul,
         infer_amp_enabled(),
         infer_activation_checkpointing(),
@@ -171,6 +174,9 @@ def amp_device_error(dtype: torch.dtype, device: torch.device) -> str | None:
 
 
 _evaluation_amp: ContextVar[bool | None] = ContextVar("evaluation_amp", default=None)
+_activation_checkpointing: ContextVar[bool | None] = ContextVar(
+    "activation_checkpointing", default=None
+)
 
 
 @contextmanager
@@ -181,6 +187,23 @@ def evaluation_amp(enabled: bool) -> Iterator[None]:
         yield
     finally:
         _evaluation_amp.reset(token)
+
+
+@contextmanager
+def prediction_scope(settings: PredictionPrecision) -> Iterator[None]:
+    """Bind source operations using the settings resolved at session open."""
+    with evaluation_amp(settings.amp):
+        token = _activation_checkpointing.set(settings.activation_checkpointing)
+        try:
+            yield
+        finally:
+            _activation_checkpointing.reset(token)
+
+
+def activation_checkpointing_enabled() -> bool:
+    """Resolve recomputation at binding time for calls outside a source session."""
+    enabled = _activation_checkpointing.get()
+    return infer_activation_checkpointing() if enabled is None else enabled
 
 
 @torch.compiler.assume_constant_result
@@ -334,7 +357,7 @@ class MatmulPrecisionPolicy:
         device: torch.device,
         eval_precision: str | None = None,
     ) -> None:
-        self._gpu = device.type == "cuda"
+        self._device_type = device.type
         self.train_precision = "high" if enable_tf32 else "highest"
         self.eval_precision = (
             infer_matmul_precision() if eval_precision is None else eval_precision
@@ -343,13 +366,12 @@ class MatmulPrecisionPolicy:
     @contextmanager
     def projected(self, method: str) -> Iterator[None]:
         """Keep coordinate second derivatives and their parameter pullbacks at model precision."""
-        if hvp_method() == method:
-            yield
-            return
+        # Nested projections can use another device or enter under a fresh autocast.
         with (
             hvp_scope(method),
             precision_scope(torch.float32),
             self.applied(training=True),
+            torch.autocast(self._device_type, enabled=False),
         ):
             yield
 
@@ -367,7 +389,7 @@ class MatmulPrecisionPolicy:
         training : bool
             Whether the block is a training forward.
         """
-        if not self._gpu:
+        if self._device_type != "cuda":
             return host_matmul_precision()
         precision = self.train_precision if training else self.eval_precision
         if hvp_method() is not None:

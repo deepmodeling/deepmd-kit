@@ -48,6 +48,9 @@ from deepmd.execution.geometry.candidates import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
+from deepmd.execution.runtime.precision import (
+    MatmulPrecisionPolicy,
+)
 from tests.cases.compositions.vacuum_reference import (
     PRESET,
 )
@@ -68,6 +71,21 @@ from tests.python.deploy.entries.frames import (
 from tests.support.deployment.artifacts.responses import (
     assert_energy_response,
 )
+
+
+@pytest.mark.cpu_ci
+def test_mps_freeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mps_target: torch.device
+) -> None:
+    """Reject explicit and default MPS targets before binding a source entry."""
+    path = tmp_path / "model.pt2"
+    target = execution.Target(mps_target)
+    request = execution.Request(("energy",))
+    monkeypatch.setenv("DEVICE", "mps")
+    for entries in (None, ((request, target),)):
+        with pytest.raises(ValueError, match=r"Deployment.*mps"):
+            deploy.freeze(SOURCE, path, entries=entries)
+        assert not path.exists()
 
 
 @pytest.mark.cpu_ci
@@ -95,6 +113,7 @@ def test_rejected_reference_fold(tmp_path: Path) -> None:
     model.train()
 
     def reject(artifact: Artifact) -> None:
+        assert not torch.is_autocast_enabled("cpu")
         assert artifact.path != path
         assert inspect(artifact.path).bounded_neighbors
         evaluate = deploy.load(artifact.path, request=request, target=target)
@@ -103,8 +122,10 @@ def test_rejected_reference_fold(tmp_path: Path) -> None:
         )
         raise RuntimeError("host refused the staged model")
 
-    with pytest.raises(RuntimeError, match="host refused"):
-        deploy.freeze(model, path, entries=((request, target),), accept=reject)
+    with torch.autocast("cpu"):
+        with pytest.raises(RuntimeError, match="host refused"):
+            deploy.freeze(model, path, entries=((request, target),), accept=reject)
+        assert torch.is_autocast_enabled("cpu")
     assert model.training and atomic.descriptor is descriptor
     assert atomic.fitting_net.needs_vacuum_descriptor()
     assert path.read_bytes() == prior and list(tmp_path.iterdir()) == [path]
@@ -116,10 +137,6 @@ def test_compiler_error_preserves_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Failed code generation cannot select a different program or publish partial data."""
-    from unittest import (
-        mock,
-    )
-
     config = _compressed_config()
     config["fitting_net"].update(vacuum_ref=True, dim_case_embd=3)
     config["type_map"] = ["O", "H"]
@@ -128,11 +145,18 @@ def test_compiler_error_preserves_source(
     model.get_fitting_net().set_case_embd(1)
     inputs = copy.deepcopy(model.state_dict())
     failure = RuntimeError("compiler failed")
-    compiler = mock.Mock(side_effect=failure)
+
+    def fail_compilation(*args: object, **kwargs: object) -> None:
+        assert not torch.is_autocast_enabled("cpu")
+        raise failure
+
+    compiler = Mock(side_effect=fail_compilation)
     monkeypatch.setattr(torch._inductor, "aoti_compile_and_package", compiler)
     path = tmp_path / "failed.pt2"
-    with pytest.raises(RuntimeError, match="compiler failed") as caught:
-        freeze_frames(model, path, ENERGY[:3], compression="auto")
+    with torch.autocast("cpu"):
+        with pytest.raises(RuntimeError, match="compiler failed") as caught:
+            freeze_frames(model, path, ENERGY[:3], compression="auto")
+        assert torch.is_autocast_enabled("cpu")
     assert caught.value is failure
     compiler.assert_called_once()
     assert not path.exists()
@@ -307,8 +331,20 @@ def test_session_requests(artifact: Artifact) -> None:
             session.prepare(outputs=("hessian",))
 
 
-@pytest.mark.cpu_ci
-def test_independent_frame_model(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("device_name", "dtype"),
+    [
+        pytest.param("cpu", None, marks=pytest.mark.cpu_ci),
+        pytest.param("cpu", torch.float32, marks=pytest.mark.cpu_ci),
+        pytest.param("cuda:0", torch.float32, marks=pytest.mark.cuda_default_ci),
+    ],
+)
+def test_independent_frame_model(
+    tmp_path: Path,
+    device_name: str,
+    dtype: torch.dtype | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A model without local atomic terms deploys only portable operations."""
 
     class Counts(torch.nn.Module):
@@ -328,17 +364,58 @@ def test_independent_frame_model(tmp_path: Path) -> None:
 
             return Computation(compute, type_map=("H",), deterministic=True)
 
+    device = torch.device(device_name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     path = tmp_path / "moments.pt2"
-    artifact = deploy.freeze(Counts(), path)
+    request = execution.Request(("moments",))
+    target = execution.Target(device, geometry_dtype=dtype)
+    entries = None if dtype is None else ((request, target),)
+    host = torch.get_float32_matmul_precision()
+    outer = MatmulPrecisionPolicy(False, device=device, eval_precision="high")
+    level = "high" if device.type == "cuda" else host
+
+    def check_precision() -> None:
+        assert not torch.is_autocast_enabled(device.type)
+        if device.type == "cuda":
+            assert torch.get_float32_matmul_precision() == "highest"
+
+    def accept(staged: Artifact) -> None:
+        check_precision()
+        expected = "float64" if dtype is None else "float32"
+        assert all(entry.inputs[0].dtype == expected for entry in staged.info.entries)
+
+    with outer.applied(training=False), torch.autocast(device.type):
+        artifact = deploy.freeze(Counts(), path, entries=entries, accept=accept)
+        assert torch.get_float32_matmul_precision() == level
+        assert torch.is_autocast_enabled(device.type)
     assert artifact.info.type_map == ("H",)
     assert artifact.info.cutoff == 0
-    evaluate = deploy.load(
-        path,
-        request=execution.Request(("moments",)),
-        target=execution.Target(torch.device("cpu")),
-    )
     frames = AtomicFrames(
-        torch.zeros(3, 2, 3, dtype=torch.float64),
-        torch.tensor([[0, 0], [-1, 0], [-1, -1]]),
+        torch.zeros(3, 2, 3, dtype=dtype or torch.float64, device=device),
+        torch.tensor([[0, 0], [-1, 0], [-1, -1]], device=device),
     )
-    assert evaluate(frames)["moments"].tolist() == [[2, 4], [1, 1], [0, 0]]
+    with (
+        outer.applied(training=False),
+        deploy.load(path, request=request, target=target) as evaluate,
+    ):
+        assert evaluate(frames)["moments"].tolist() == [[2, 4], [1, 1], [0, 0]]
+        assert torch.get_float32_matmul_precision() == level
+
+    def fail_run(*args: torch.Tensor) -> None:
+        check_precision()
+        raise RuntimeError("program failed")
+
+    monkeypatch.setattr(
+        "deepmd.deploy.loader.load_program", Mock(return_value=fail_run)
+    )
+    with (
+        outer.applied(training=False),
+        torch.autocast(device.type),
+        deploy.load(path, request=request, target=execution.Target(device)) as evaluate,
+    ):
+        with pytest.raises(RuntimeError, match="program failed"):
+            evaluate(frames)
+        assert torch.get_float32_matmul_precision() == level
+        assert torch.is_autocast_enabled(device.type)
+    assert torch.get_float32_matmul_precision() == host

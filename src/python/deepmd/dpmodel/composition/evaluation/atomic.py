@@ -53,6 +53,9 @@ from deepmd.dpmodel.composition.terms.site import (
 from deepmd.dpmodel.conditions.inputs import (
     bind_model_conditions,
 )
+from deepmd.dpmodel.definition.precision import (
+    GLOBAL_ENER_FLOAT_PRECISION,
+)
 from deepmd.dpmodel.descriptor.representation.backbone import (
     BaseDescriptor,
 )
@@ -321,7 +324,8 @@ class DPModelBase:
                     f"Expected a scalar energy with shape [1], got {shape}"
                 )
         conditions = self.input_specs
-        if not direct_outputs and features == ("descriptor",):
+        descriptor_only = not direct_outputs and features == ("descriptor",)
+        if descriptor_only:
             conditions.pop("fparam", None)
             conditions.pop("aparam", None)
         learned = learned_atomic_models(atomic)
@@ -337,6 +341,27 @@ class DPModelBase:
             not topologies or has_periodic_topology(topologies)
         )
         neighborhood = self._select_neighborhood()
+        bounded = model_uses_bounded_neighbors(self)
+        local = needs_ranked_view(atomic)
+        precisions = {}
+        if any(self.output_specs[name].row_axis is None for name in direct_outputs):
+            precisions["Frame reduction"] = GLOBAL_ENER_FLOAT_PRECISION.__name__
+        # Feature-only requests evaluate the first learned term. Mixed
+        # descriptors can reconstruct each child's endpoints at a different
+        # precision, even when their shared graph has no single edge dtype.
+        for index, term in enumerate(learned if direct_outputs else learned[:1]):
+            for child, leaf in enumerate(term.descriptor.iter_leaf_descriptors()):
+                if bounded and needs_ranked_view(leaf):
+                    operation = f"Ranked neighbor geometry {index}.{child}"
+                    precision = leaf.ranked_edge_precision()
+                else:
+                    operation = f"Descriptor {index}.{child}"
+                    precision = getattr(leaf, "precision", None)
+                if precision:
+                    precisions[operation] = precision
+            precision = getattr(term.fitting_net, "precision", None)
+            if not descriptor_only and precision:
+                precisions[f"Fitting {index}"] = precision
         return Computation(
             AtomicEvaluation(self, direct_outputs, features, atomic, neighborhood),
             FrameRequirements(conditions),
@@ -355,8 +380,8 @@ class DPModelBase:
             type_map=tuple(self.get_type_map()),
             boundaries=(True, False) if periodic else (False,),
             topologies=topologies,
-            cutoff=self.get_rcut() if needs_ranked_view(atomic) else None,
-            bounded_neighbors=model_uses_bounded_neighbors(self),
+            cutoff=self.get_rcut() if local else None,
+            bounded_neighbors=bounded,
             min_frame_size=atomic.min_frame_size(),
             fixed_charge_spin=self.fixed_charge_spin,
             neighborhood=neighborhood,
@@ -364,6 +389,7 @@ class DPModelBase:
             magnetic_mask=self.magnetic_mask if self.has_spin() else None,
             site_offsets=self.site_offsets,
             observe_contacts=atomic.observe_contacts if observe else None,
+            operation_precisions=precisions,
         )
 
     def needs_first_atom_type(self) -> bool:

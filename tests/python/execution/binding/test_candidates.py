@@ -13,9 +13,16 @@ from deepmd.atomistic.frames import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.binding.entry import (
+    sample_frames,
+    verification_frames,
+)
 from deepmd.execution.geometry.candidates import (
     build_candidates,
     with_candidates,
+)
+from deepmd.execution.runtime import (
+    env,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -122,7 +129,9 @@ def test_periodic_cutoff_rounds_at_the_source_image(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_bound_neighbor_precision(dtype: torch.dtype) -> None:
+def test_bound_neighbor_precision(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A distance tie in float32 resolves to the opposite atom in float64."""
     model = (
         build(
@@ -151,6 +160,11 @@ def test_bound_neighbor_precision(dtype: torch.dtype) -> None:
     )
     target = execution.Target(DEVICE, geometry_dtype=dtype)
     request = execution.Request(("energy", "force"))
+    default = torch.float32 if dtype == torch.float64 else torch.float64
+    monkeypatch.setattr(env, "GLOBAL_PT_FLOAT_PRECISION", default)
+    implicit = execution.bind(model, request, execution.Target(DEVICE))
+    assert implicit.target.geometry_dtype == default
+    assert sample_frames(implicit, periodic=False).positions.dtype == default
     positions = torch.tensor(
         [[[0, 0, 0], [1, 2**-12, 0], [-1, 0, 0]]], dtype=torch.float32, device=DEVICE
     )
@@ -158,6 +172,9 @@ def test_bound_neighbor_precision(dtype: torch.dtype) -> None:
     reference = None
     for method in (None, "dense", "auto"):
         evaluate = execution.bind(model, request, target, graph_method=method)
+        for sample in (sample_frames, verification_frames):
+            example = sample(evaluate, periodic=True)
+            assert example.positions.dtype == example.cell.dtype == dtype
         for source in (positions, positions.double()):
             frames = AtomicFrames(source, types)
             result = evaluate(frames)
@@ -168,3 +185,7 @@ def test_bound_neighbor_precision(dtype: torch.dtype) -> None:
             if reference is None:
                 reference = force
             torch.testing.assert_close(force, reference)
+            prepared = evaluate.prepare_graph(frames)
+            reused = evaluate(frames, prepared_batch=prepared)
+            torch.testing.assert_close(reused["force"], reference)
+            torch.testing.assert_close(reused["energy"], result["energy"])

@@ -52,6 +52,9 @@ from deepmd.execution.runtime.policy import (
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
+from deepmd.execution.runtime.target import (
+    cuda_device,
+)
 from deepmd.files.identity import (
     check_output_paths,
     file_identity,
@@ -59,6 +62,12 @@ from deepmd.files.identity import (
 from deepmd.files.log_file import (
     activate_file_logging,
     log_destinations,
+)
+from deepmd.tensors.device import (
+    require_dtype,
+)
+from deepmd.train.gradients.clipping import (
+    NORM_DTYPE,
 )
 from deepmd.train.gradients.participation import (
     ElementRows,
@@ -274,19 +283,20 @@ class Trainer:
         self._step_resources = ExitStack()
         source = bindings.source
         self.restart_training = source is not None and source.mode == "restart"
-        self._configure_run()
-        require_learning_rate(config)
-        configs = prepare_task_configs(
-            config,
-            shared_links=bindings.shared_links,
-            compute_neighbor_stats=compute_neighbor_stats,
-            launch_dir=bindings.launch_dir,
-            tasks=bindings.tasks,
-            recorded=source.task_params
-            if source is not None and source.mode != "finetune"
-            else None,
-        )
-        with ExitStack() as resources:
+        # The first replica check already uses NCCL's current device.
+        with cuda_device(env.DEVICE), ExitStack() as resources:
+            self._configure_run()
+            require_learning_rate(config)
+            configs = prepare_task_configs(
+                config,
+                shared_links=bindings.shared_links,
+                compute_neighbor_stats=compute_neighbor_stats,
+                launch_dir=bindings.launch_dir,
+                tasks=bindings.tasks,
+                recorded=source.task_params
+                if source is not None and source.mode != "finetune"
+                else None,
+            )
             registered = set()
 
             def register_reader(reader: Any) -> None:
@@ -322,11 +332,8 @@ class Trainer:
             self._readers = resources.pop_all()
 
     def _configure_run(self) -> None:
-        """Resolve device, rank, sampling stream and reporting options."""
-        # NCCL object collectives resolve the current device before
-        # the first forward. Bind the selected ordinal before any collective.
-        if env.DEVICE.type == "cuda":
-            torch.cuda.set_device(env.DEVICE)
+        """Check precision and resolve rank, sampling stream and reporting options."""
+        require_dtype(env.DEVICE, NORM_DTYPE, "Training gradient norm")
         model_params = self._config["model"]
         training_params = self._training
         self._configured_data_seed = training_params.get("seed")
@@ -1045,7 +1052,8 @@ class Trainer:
         ranks: list[Any] = [local_progress]
         if self.is_distributed:
             ranks = [None] * self.world_size
-            dist.all_gather_object(ranks, local_progress)
+            with cuda_device(env.DEVICE):
+                dist.all_gather_object(ranks, local_progress)
         return task_rng_checkpoint(
             sampling, self._configured_data_seed, self._task_rng, ranks
         )
@@ -1230,7 +1238,7 @@ class Trainer:
     @torch.enable_grad()
     def run(self) -> TrainingResult:
         """Publish the resolved input and train."""
-        with self._readers, self._step_resources:
+        with cuda_device(env.DEVICE), self._readers, self._step_resources:
             consumed = self.start_step
             published = None
             if consumed < self.num_steps:
@@ -1352,11 +1360,12 @@ class Trainer:
     @torch.enable_grad()
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Prepare the precision and gradient buffers for one attempt."""
-        self.optimizer.zero_grad(set_to_none=True)
-        switching = step == self.training_amp.cutoff_step and step > self.start_step
-        if switching:
-            self._switch_training_precision(step)
-        return attempt(self, task, step, switching=switching)
+        with cuda_device(env.DEVICE):
+            self.optimizer.zero_grad(set_to_none=True)
+            switching = step == self.training_amp.cutoff_step and step > self.start_step
+            if switching:
+                self._switch_training_precision(step)
+            return attempt(self, task, step, switching=switching)
 
     def evaluate_validation(
         self,

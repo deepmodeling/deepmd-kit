@@ -132,6 +132,8 @@ class Computation:
     the parameters and the delivered results have double precision.
     A training computation declares whether any differentiable descriptor
     region accepts the precision selected by the training schedule.
+    Operation precisions identify internal dtypes required independently
+    of the input arrays and model state, such as a frame sum in float64.
     """
 
     compute: Callable[[AtomicFrames], DirectValues] | GraphComputation
@@ -159,6 +161,7 @@ class Computation:
     magnetic_mask: Callable[[Array], Array] | None = None
     site_offsets: Callable[[AtomicFrames], Array] | None = None
     observe_contacts: Callable[["NeighborGraph", Array], None] | None = None
+    operation_precisions: Mapping[str, str] = field(default_factory=dict)
 
     def draw_mat(self, like: Array, nframes: int) -> tuple[Array | None, ...] | None:
         """Sample one routing decision for the prediction and its parameter pullback."""

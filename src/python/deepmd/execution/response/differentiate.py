@@ -57,6 +57,9 @@ from deepmd.execution.runtime.target import (
 from deepmd.tensors.array_api import (
     xp_check_all,
 )
+from deepmd.tensors.device import (
+    require_dtype,
+)
 
 if TYPE_CHECKING:
     from deepmd.execution.binding.executor import (
@@ -91,17 +94,16 @@ def _prepare_frames(
         if not cell.is_floating_point():
             cell = cell.double()
     if computation.neighborhood is not None:
-        from deepmd.execution.runtime.env import (
-            GLOBAL_PT_FLOAT_PRECISION,
-        )
-
-        positions = positions.to(geometry_dtype or GLOBAL_PT_FLOAT_PRECISION)
+        assert geometry_dtype is not None
+        positions = positions.to(geometry_dtype)
         if cell is not None and not has_periodic_topology(computation.topologies):
             cell = cell.to(positions.dtype)
         if frames.slot_offsets is not None and not packed:
             raise ValueError("The selected neighborhood requires padded frames")
         if not isinstance(frames.pbc, bool):
             raise ValueError("Group fully periodic and open frames separately")
+        if frames.pbc and computation.cutoff is not None:
+            require_dtype(positions.device, torch.float64, "Periodic neighbor wrapping")
     if frames.slot_offsets is None:
         if positions.ndim == 2:
             positions = positions.unsqueeze(0)
@@ -211,6 +213,13 @@ def _prepare_frames(
     )
 
 
+def _local_frames(frames: AtomicFrames) -> AtomicFrames:
+    """Use the bound geometry precision for images and retain the physical cell."""
+    if frames.pbc and frames.cell.dtype != frames.positions.dtype:
+        return replace(frames, cell=frames.cell.to(frames.positions.dtype))
+    return frames
+
+
 def _neighborhood(
     computation: Computation,
     frames: AtomicFrames,
@@ -222,12 +231,8 @@ def _neighborhood(
     """Only the measured geometry contributes contact observations."""
     if computation.neighborhood is None:
         return ()
-    # Reciprocal modes use the original cell. Local images and endpoints
-    # use the coordinate precision fixed by the binding.
-    if frames.pbc and frames.cell.dtype != frames.positions.dtype:
-        frames = replace(frames, cell=frames.cell.to(frames.positions.dtype))
     if prepared is None:
-        graph, nodes, index = computation.neighborhood(frames)
+        graph, nodes, index = computation.neighborhood(_local_frames(frames))
     else:
         graph, nodes, index = prepared
     if geometries is not None:
@@ -615,7 +620,8 @@ def evaluate(
             )
 
             with torch.no_grad():
-                prepared_batch = BatchGraph(*computation.neighborhood(frames))
+                local = _local_frames(frames)
+                prepared_batch = BatchGraph(*computation.neighborhood(local))
         program = frame_program or frame_response
         # A compiled source remains part of the tensor program's return.
         # Its tape must survive the internal gradient until the binding

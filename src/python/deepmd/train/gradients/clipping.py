@@ -26,9 +26,12 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "NORM_DTYPE",
     "clip_grad_norm_",
     "prepare_gradient_scale_",
 ]
+
+NORM_DTYPE = torch.float64
 
 
 def _positive_scale(scale: torch.Tensor) -> torch.Tensor:
@@ -38,7 +41,7 @@ def _positive_scale(scale: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def _total_norm(grads: list[torch.Tensor]) -> torch.Tensor:
     if not grads:
-        return torch.zeros((), dtype=torch.float64, device="cpu")
+        return torch.zeros((), dtype=NORM_DTYPE, device="cpu")
     device = grads[0].device
     if triton_available(device) and all(dense_cuda(g, device) for g in grads):
         from deepmd.execution.kernels.device.nv.optimizer.multi_tensor import (
@@ -48,10 +51,10 @@ def _total_norm(grads: list[torch.Tensor]) -> torch.Tensor:
         return cuda_norm(grads)
     # Combine lower-precision norms in FP64 before scaling. A tiny FP64
     # maximum can round to zero when divided into a narrower gradient.
-    wide = [g for g in grads if g.dtype == torch.float64]
+    wide = [g for g in grads if g.dtype == NORM_DTYPE]
     if len(wide) != len(grads):
-        narrow = [g for g in grads if g.dtype != torch.float64] if wide else grads
-        norms = torch.stack(torch._foreach_norm(narrow, 2.0, dtype=torch.float64))
+        narrow = [g for g in grads if g.dtype != NORM_DTYPE] if wide else grads
+        norms = torch.stack(torch._foreach_norm(narrow, 2.0, dtype=NORM_DTYPE))
         if not wide:
             return torch.linalg.vector_norm(norms)
         wide.append(norms)

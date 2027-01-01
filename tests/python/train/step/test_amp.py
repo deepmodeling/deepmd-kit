@@ -7,6 +7,7 @@ from __future__ import (
 
 from contextlib import (
     closing,
+    contextmanager,
 )
 from copy import (
     deepcopy,
@@ -72,6 +73,9 @@ from tests.cases.training.multitask import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
     from pathlib import (
         Path,
     )
@@ -84,22 +88,41 @@ def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = {"model": {}, "training": {"enable_amp": "bf16"}}
 
     target = torch.device("cuda:1")
-    bound: list[torch.device] = []
+    current = 0
+
+    @contextmanager
+    def select(device: torch.device) -> Iterator[None]:
+        nonlocal current
+        assert device == target and device.index is not None
+        previous, current = current, device.index
+        try:
+            yield
+        finally:
+            current = previous
+
+    def capability(device: torch.device) -> tuple[int, int]:
+        assert device == target and current == target.index
+        return compute_capability
+
+    compute_capability = (7, 5)
     monkeypatch.setattr(env, "DEVICE", target)
     monkeypatch.setattr(torch.version, "cuda", "12.0")
     monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(torch.cuda, "set_device", bound.append)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 5))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "device", select)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
     with pytest.raises(ValueError, match="fp16"):
         Trainer(cfg)
-    assert bound == [target]
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (6, 0))
+    assert current == 0
+    compute_capability = (6, 0)
     with pytest.raises(ValueError, match="Disable") as exc:
         Trainer(cfg)
     assert "fp16" not in str(exc.value)
     cfg["training"]["enable_amp"] = "fp16"
     with pytest.raises(ValueError, match=r"7\.0"):
         Trainer(cfg)
+    assert current == 0
 
 
 def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:

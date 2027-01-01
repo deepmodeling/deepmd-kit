@@ -5,10 +5,9 @@ from __future__ import (
     annotations,
 )
 
-import math
-import warnings
 from contextlib import (
     ExitStack,
+    contextmanager,
     nullcontext,
 )
 from dataclasses import (
@@ -41,6 +40,9 @@ from deepmd.deploy.package import (
     open_package,
 )
 from deepmd.execution.runtime import native as _library
+from deepmd.execution.runtime.precision import (
+    MatmulPrecisionPolicy,
+)
 from deepmd.execution.runtime.torch_version import (
     torch,
 )
@@ -48,6 +50,7 @@ from deepmd.execution.runtime.torch_version import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
     from pathlib import (
         Path,
@@ -70,6 +73,14 @@ if TYPE_CHECKING:
     )
 
 
+@contextmanager
+def deployment_precision(device: torch.device) -> Iterator[None]:
+    """Keep generation and execution at the deployment session's precision."""
+    policy = MatmulPrecisionPolicy(False, device=device, eval_precision="highest")
+    with policy.applied(training=False), torch.autocast(device.type, enabled=False):
+        yield
+
+
 def select_entries(
     info: Manifest, request: Request, target: Target
 ) -> tuple[Entry, ...]:
@@ -88,6 +99,10 @@ def select_entries(
         if (
             entry.layout == layout
             and entry.device == target.device.type
+            and (
+                target.geometry_dtype is None
+                or getattr(torch, entry.inputs[0].dtype) == target.geometry_dtype
+            )
             and requested <= entry.output_specs.keys()
         ):
             if entry.requires_native and _library.installed() is None:
@@ -302,30 +317,23 @@ def _check_cells(info: Manifest, cells: torch.Tensor) -> None:
     if not info.periodic:
         return
     from deepmd.dpmodel.neighbor.topology.reciprocal import (
+        check_fixed_grid,
         k_grid_bounds_of_cells,
         mesh_dims_of_cells,
     )
 
     # Validate dynamic extents before the compiled program narrows them
     # to int64 and allocates mode indices or FFT buffers.
+    box = cells.detach().cpu()
     for method in info.periodic:
         if method["method"] == "pme":
-            mesh_dims_of_cells(cells.detach(), method["spacing"])
+            mesh_dims_of_cells(
+                box, method["spacing"], channels=method["channels"], full_fft=True
+            )
         elif method["method"] == "ragged":
-            k_grid_bounds_of_cells(cells.detach(), method["k_max"])
+            k_grid_bounds_of_cells(box, method["k_max"], batched=True)
         else:
-            lengths = torch.linalg.vector_norm(cells.double(), dim=-1)
-            bounds = lengths.new_tensor(method["bounds"])
-            limits = lengths * (method["k_max"] / (2 * math.pi))
-            beyond = torch.any(limits >= bounds + 1, dim=-1).reshape(-1)
-            if torch.any(beyond):
-                frame = torch.nonzero(beyond)[0, 0].item()
-                required = [math.ceil(x) for x in limits.reshape(-1, 3)[frame].tolist()]
-                warnings.warn(
-                    f"The k-space sum for frame {frame} may be truncated by "
-                    f"the fixed grid {method['bounds']}. Increase k_grid_bounds to {required}.",
-                    stacklevel=3,
-                )
+            check_fixed_grid(box, method["bounds"], method["k_max"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,12 +365,14 @@ class Evaluator:
 
     @property
     def frame_requirements(self) -> FrameRequirements:
-        precision = {
-            slot.name: slot.dtype
-            for entry in self._entries.values()
-            for slot in entry.inputs
-            if slot.quantity.value_kind == "real"
-        }
+        # Readers can encounter either boundary before splitting the frames.
+        precision = {}
+        for entry in self._entries.values():
+            for slot in entry.inputs:
+                if slot.quantity.value_kind == "real" and (
+                    slot.name not in precision or slot.dtype == "float64"
+                ):
+                    precision[slot.name] = slot.dtype
         conditions = {
             slot.name: slot.quantity
             for entry in self._entries.values()
@@ -461,10 +471,12 @@ class Evaluator:
                 raise ValueError("Atom type index outside the deployment type map")
             if not torch.all(torch.isfinite(positions).all(dim=-1) | (types == -1)):
                 raise ValueError("Real atoms require finite positions")
+        # Native reciprocal entries validate their own FFT or mode layout
+        # in the SDK, including cells supplied directly on the device.
         if frames.pbc and (
-            not entry.requires_native or positions.is_cuda or info.periodic
+            not entry.requires_native or (positions.is_cuda and not info.periodic)
         ):
-            _check_cells(info, frames.cell)
+            _check_cells(info, args[2])
         scope = nullcontext()
         if partition is not None:
             from deepmd.execution.exchange.domain import (
@@ -477,7 +489,7 @@ class Evaluator:
             scope = transport(partition, owned, n)
         elif n == 0:
             _vacant_inputs(entry, args, nf)
-        with torch.cuda.device_of(positions), scope:
+        with torch.cuda.device_of(positions), deployment_precision(self.target), scope:
             run = _runner(self.package, entry, self.target)
             if entry.requires_native:
                 values = run(args, self.outputs)
@@ -588,7 +600,10 @@ def bind_entries(
     # Complete frames can still load each boundary on first use.
     for entry in entries:
         if entry.layout == "domain":
-            with torch.cuda.device(target) if target.type == "cuda" else nullcontext():
+            with (
+                torch.cuda.device(target) if target.type == "cuda" else nullcontext(),
+                deployment_precision(target),
+            ):
                 _runner(package, entry, target)
     return Evaluator(
         package,

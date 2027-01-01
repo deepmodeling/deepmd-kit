@@ -10,6 +10,7 @@ from deepmd.tensors.device import (
 )
 from deepmd.tensors.transfer import (
     host_tensor,
+    to_torch_tensor,
 )
 
 
@@ -35,6 +36,31 @@ def test_execution_device(monkeypatch: pytest.MonkeyPatch) -> None:
         resolve_device("cuda:256")
     with pytest.raises(ValueError, match="meta"):
         resolve_device("meta")
+
+
+def test_explicit_mps(
+    monkeypatch: pytest.MonkeyPatch, mps_target: torch.device
+) -> None:
+    """Apple GPU selection is explicit, independent of CUDA and the rank."""
+    monkeypatch.delenv("DEVICE", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_device() == torch.device("cpu")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("DEVICE", "mps")
+    assert resolve_device() == mps_target
+    assert resolve_device("cpu") == torch.device("cpu")
+    for transfer in (host_tensor, to_torch_tensor):
+        for device in (mps_target, "mps"):
+            with pytest.raises(ValueError, match=r"transfer.*float64.*MPS"):
+                transfer(np.ones(2), device=device)
+    with pytest.raises(ValueError, match="mps:1"):
+        resolve_device("mps:1")
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    with pytest.raises(RuntimeError, match="PYTORCH_ENABLE_MPS_FALLBACK"):
+        resolve_device()
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match=r"mps.*unavailable"):
+        resolve_device(torch.device("mps:0"))
 
 
 def test_host_tensor_storage() -> None:

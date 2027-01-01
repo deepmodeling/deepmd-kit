@@ -41,6 +41,7 @@ from deepmd.deploy.compression import (
 )
 from deepmd.deploy.loader import (
     bind_entries,
+    deployment_precision,
 )
 from deepmd.deploy.manifest import (
     Constant,
@@ -412,19 +413,18 @@ def _verify(artifact: Artifact, programs: list[Program], tolerance: float) -> No
 def _examples(
     model: torch.nn.Module,
     entries: tuple[tuple[execution.Request, execution.Target], ...],
-) -> list[tuple[execution.Request, AtomicFrames, ModelOutputs]]:
+) -> list[tuple[execution.Request, execution.Target, AtomicFrames, ModelOutputs]]:
     from deepmd.execution.binding.entry import (
         verification_frames,
     )
 
     checks = []
     for request, target in entries:
-        evaluate = execution.bind(
-            model.to(target.device), request, execution.Target(target.device)
-        )
+        whole = replace(target, layout="padded")
+        evaluate = execution.bind(model.to(whole.device), request, whole)
         for periodic in evaluate.computation.boundaries:
             frames = verification_frames(evaluate, periodic=periodic)
-            checks.append((request, frames, evaluate(frames)))
+            checks.append((request, whole, frames, evaluate(frames)))
     return checks
 
 
@@ -445,7 +445,11 @@ def _periodic_methods(
             module.use_mesh_evaluation()
         method = {"source": source, "method": module.k_grid_mode}
         if module.k_grid_mode == "pme":
-            method.update(spacing=module.mesh_spacing(), order=module.pme_order)
+            method.update(
+                spacing=module.mesh_spacing(),
+                order=module.pme_order,
+                channels=module.charge_net.dim_out,
+            )
         else:
             for parameters in module.topology_params().values():
                 method.update(
@@ -474,19 +478,13 @@ def _prepare(
     ):
         checks = _examples(model, entries)
         model.fold_vacuum_reference()
-        for request, frames, reference in checks:
-            target = frames.positions.device
-            evaluate = execution.bind(
-                model.to(target), request, execution.Target(target)
-            )
+        for request, target, frames, reference in checks:
+            evaluate = execution.bind(model.to(target.device), request, target)
             _check_outputs(evaluate(frames), reference, "isolated reference", tolerance)
     checks = _examples(model, entries) if periodic == "pme" else ()
     methods = _periodic_methods(model, periodic)
-    for request, frames, reference in checks:
-        target = frames.positions.device
-        result = execution.bind(model.to(target), request, execution.Target(target))(
-            frames
-        )
+    for request, target, frames, reference in checks:
+        result = execution.bind(model.to(target.device), request, target)(frames)
         if not frames.pbc or all(item["source"] == "pme" for item in methods):
             _check_outputs(result, reference, "periodic preparation", tolerance)
             continue
@@ -507,12 +505,14 @@ def _verify_compression(
     compiled: tuple[Program, ...],
     original: torch.nn.Module,
     request: execution.Request,
-    target: torch.device,
+    target: execution.Target,
     description: Mapping[str, Any],
     tolerance: float,
 ) -> list[ModelOutputs]:
     """Check that the generated computation depends on every claimed table."""
-    evaluate = execution.bind(original.to(target), request, execution.Target(target))
+    evaluate = execution.bind(
+        original.to(target.device), request, replace(target, layout="padded")
+    )
     references = []
     buffers = {table["buffer"] for table in description["tables"]}
     for program in compiled:
@@ -575,6 +575,7 @@ def freeze(
         )
         request = execution.Request(outputs=names)
         target = execution.Target(resolve_device())
+        target.require_deployment()
         entries = ((request, target),)
         evaluate = execution.bind(model, request, target)
         if evaluate.supports_candidates:
@@ -582,14 +583,21 @@ def freeze(
         if outputs := evaluate.domain_outputs:
             domain = execution.Target(target.device, "domain")
             entries += ((execution.Request(outputs=outputs), domain),)
-    if not entries or len({target.device.type for _, target in entries}) != 1:
+    elif not entries or len({target.device.type for _, target in entries}) != 1:
         raise ValueError("Specify one or more entries for a single device type")
+    else:
+        entries[0][1].require_deployment()
     programs = []
     checks = []
     devices = {
         target.device.index for _, target in entries if target.device.type == "cuda"
     }
-    with torch.random.fork_rng(devices=devices), torch.inference_mode(False):
+    device = entries[0][1].device
+    with (
+        deployment_precision(device),
+        torch.random.fork_rng(devices=devices),
+        torch.inference_mode(False),
+    ):
         if isinstance(source, (SelectedSource, torch.nn.Module)):
             model = deepcopy(model)
         model.eval().requires_grad_(False)
@@ -597,7 +605,7 @@ def freeze(
         # readout weights and their derivatives use single precision.
         single = any(p.dtype == torch.float32 for p in model.parameters())
         tolerance = 1e-5 if single else 1e-10
-        model.to(entries[0][1].device)
+        model.to(device)
         methods = _prepare(model, entries, periodic, tolerance)
         original = deepcopy(model) if compression != "off" else None
         description = compress(
@@ -621,7 +629,7 @@ def freeze(
                 references = [program.reference for program in compiled]
             else:
                 references = _verify_compression(
-                    compiled, original, request, target.device, description, tolerance
+                    compiled, original, request, target, description, tolerance
                 )
             if accept is not None and target.layout == "domain":
                 bound = tolerance if description is None else max(tolerance, 1e-8)
@@ -689,9 +697,10 @@ def freeze(
         artifact = Artifact(Path(staged), info)
         write(artifact.path, info, tuple(p.data for p in programs), constants=constants)
         staged_file = artifact.path.lstat()
-        _verify(artifact, programs, tolerance)
-        if accept is not None:
-            accept(StagedArtifact(artifact.path, info, tuple(checks)))
+        with deployment_precision(device):
+            _verify(artifact, programs, tolerance)
+            if accept is not None:
+                accept(StagedArtifact(artifact.path, info, tuple(checks)))
         check_output_paths([path, *log_destinations()], protected)
         current = artifact.path.lstat()
         if (

@@ -22,14 +22,26 @@ def resolve_device(device: torch.device | str | None = None) -> torch.device:
 
     An explicit API request for ``cuda`` uses PyTorch's current device.
     With no argument, ``DEVICE`` selects the process default and an
-    unindexed GPU uses ``LOCAL_RANK``. Only an unset ``DEVICE`` permits
-    automatic CPU selection when no GPU is available.
+    unindexed CUDA device uses ``LOCAL_RANK``. Automatic selection considers
+    CUDA and CPU only. MPS requires an explicit request and has one device.
     """
     import torch
 
     requested = os.environ.get("DEVICE") if device is None else str(device)
     if requested in ("cpu", "cpu:0"):
         return torch.device("cpu")
+    if requested in ("mps", "mps:0"):
+        if not torch.backends.mps.is_available():
+            raise RuntimeError(
+                f"Requested device {requested!r} is unavailable. "
+                "MPS requires a compatible PyTorch build on Apple Silicon."
+            )
+        if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") not in (None, "", "0"):
+            raise RuntimeError(
+                "Unset PYTORCH_ENABLE_MPS_FALLBACK before starting Python to "
+                "prevent unsupported MPS operations from running on the CPU."
+            )
+        return torch.device("mps", 0)
 
     index = None
     if requested is not None and requested != "cuda":
@@ -37,7 +49,7 @@ def resolve_device(device: torch.device | str | None = None) -> torch.device:
         kind, _, ordinal = requested.partition(":")
         if kind != "cuda" or not ordinal.isdecimal():
             raise ValueError(
-                f"Expected device 'cpu', 'cuda' or 'cuda:N', got {requested!r}."
+                f"Expected 'cpu', 'cuda', 'cuda:N', 'mps' or 'mps:0', got {requested!r}."
             )
         index = int(ordinal)
 
@@ -46,7 +58,7 @@ def resolve_device(device: torch.device | str | None = None) -> torch.device:
             return torch.device("cpu")
         raise RuntimeError(
             f"Requested device {requested!r} is unavailable. "
-            "PyTorch has no visible CUDA or ROCm device."
+            "PyTorch has no visible CUDA device."
         )
     if index is None:
         index = (
@@ -61,6 +73,23 @@ def resolve_device(device: torch.device | str | None = None) -> torch.device:
             f"Visible GPU count is {count}."
         )
     return torch.device("cuda", index)
+
+
+def require_dtype(device: torch.device, dtype: torch.dtype, operation: str) -> None:
+    """Check storage and conversion support before dispatching an operation.
+
+    Individual operators and their derivatives can impose further restrictions
+    at execution time.
+    """
+    if device.type != "mps":
+        return
+
+    import torch
+
+    if dtype not in torch.accelerator.get_device_capability(device)["supported_dtypes"]:
+        raise ValueError(
+            f"{operation} requires {dtype}, which MPS does not support. Use the CPU."
+        )
 
 
 @cache

@@ -33,6 +33,7 @@ from deepmd.train.session.parallel import (
 )
 from deepmd.train.session.workflow import (
     resolve_training,
+    run,
 )
 from tests.cases.model_inputs.dpa4 import (
     dpa4_model_config,
@@ -46,6 +47,19 @@ from tests.cases.sources.npy import (
 from tests.cases.training.config import (
     _decay_config,
 )
+
+
+def test_mps_training_precision(
+    water: dict, monkeypatch: pytest.MonkeyPatch, mps_target: torch.device
+) -> None:
+    """Even without clipping the optimizer checks a double-precision norm."""
+    from deepmd.execution.runtime import (
+        env,
+    )
+
+    monkeypatch.setattr(env, "DEVICE", mps_target)
+    with pytest.raises(ValueError, match=r"gradient norm.*float64.*MPS"):
+        run(water)
 
 
 def test_successful_training_reports_profiler_error_inside_except(

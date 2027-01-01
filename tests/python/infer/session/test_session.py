@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from deepmd import (
+    execution,
     infer,
 )
 from deepmd.atomistic.frames import (
@@ -67,6 +68,23 @@ class FrameProperty(torch.nn.Module):
             return result
 
         return Computation(compute)
+
+
+def test_mps_source_precision(
+    monkeypatch: pytest.MonkeyPatch, mps_target: torch.device
+) -> None:
+    """Reject unsupported inputs and model state before copying any weights."""
+    model = FrameProperty().float()
+    monkeypatch.setenv("DP_INTERFACE_PREC", "high")
+    with pytest.raises(ValueError, match=r"coordinate input.*float64.*MPS"):
+        infer.open_session(model, device=mps_target)
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    model.register_buffer("offset", torch.zeros((), dtype=torch.float64))
+    with pytest.raises(ValueError, match=r"offset.*float64.*MPS"):
+        infer.open_session(model, device="mps")
+    with infer.open_session(model, device="cpu") as session:
+        assert session.precision == torch.float32
+        assert model.offset.dtype == torch.float64
 
 
 def test_joint_prediction_borrows_parameters_and_owns_results() -> None:
@@ -444,3 +462,94 @@ def test_prediction_precision_is_bound_when_opened(
         assert session.precision == settings.dtype
         assert infer.prediction_precision("cpu").dtype == torch.float64
         assert session.device == settings.device
+        names = ("descriptor",)
+        assert session.prepare(outputs=names).geometry_dtype(False) == torch.float32
+        single = execution.Target(session.device, geometry_dtype=torch.float32)
+        bound = session.prepare(outputs=names, target=single)
+        assert bound.geometry_dtype(False) == settings.dtype
+        double = execution.Target(session.device, geometry_dtype=torch.float64)
+        with pytest.raises(ValueError, match=r"float32.*float64"):
+            session.prepare(outputs=names, target=double)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_deployment_geometry_per_request_and_boundary(
+    tmp_path: Path, reuse: bool
+) -> None:
+    """Use the entry selected for the request, including automatic candidate rows."""
+    from deepmd.deploy import (
+        manifest,
+        package,
+    )
+
+    def entry(name: str, periodic: bool, dtype: str) -> manifest.Entry:
+        outputs = (manifest.TensorSpec("energy", dtype, (), "eV"),)
+        if name == "double":
+            outputs += (manifest.TensorSpec("force", dtype, ("atom", "xyz"), "eV/Å"),)
+        return manifest.Entry(
+            entry_id=name,
+            device="cpu",
+            boundary="periodic" if periodic else "open",
+            layout="candidates" if reuse else "padded",
+            frame_count=0,
+            slot_count=0,
+            edge_count=0 if reuse else None,
+            inputs=manifest.frame_inputs(dtype, periodic=periodic, candidates=reuse),
+            outputs=outputs,
+            program=f"data/deepmd/programs/{name}.pt2",
+            size=1,
+            torch_version="2.13.0",
+        )
+
+    entries = (
+        entry("periodic", True, "float64"),
+        entry("single", False, "float32"),
+        entry("double", False, "float64"),
+    )
+    path = tmp_path / "mixed.pt2"
+    info = manifest.Manifest("mixed", None, ("H",), 2.0, entries)
+    package.write(path, info, (b"P", b"S", b"D"))
+    cpu = torch.device("cpu")
+    names = ("energy",)
+    with (
+        package.open_package(path) as pinned,
+        infer.open_session(
+            pinned, device=cpu, neighbor_skin=0.2 if reuse else 0
+        ) as session,
+    ):
+        for item in entries:
+            pinned.bindings[item.entry_id, cpu] = lambda pos, *args: {
+                "energy": pos[:, 0, 0],
+                "force": -pos,
+            }
+        assert session.precision is None
+        default = session.prepare(outputs=names)
+        assert default.frame_requirements.precision["positions"] == "float64"
+        assert default.geometry_dtype(False) == torch.float32
+        assert default.geometry_dtype(True) == torch.float64
+        double = execution.Target(cpu, geometry_dtype=torch.float64)
+        explicit = session.prepare(outputs=names, target=double)
+        assert session.prepare(outputs=names) is default
+        assert explicit.geometry_dtype(False) == torch.float64
+        single = execution.Target(cpu, geometry_dtype=torch.float32)
+        with pytest.raises(ValueError, match="boundary"):
+            session.prepare(outputs=names, target=single).geometry_dtype(True)
+        joint = ("energy", "force")
+        with pytest.raises(ValueError, match="float32"):
+            session.prepare(outputs=joint, target=single)
+
+        value = 1 + 2**-30
+        x = torch.tensor([[[value, 0, 0]]], dtype=torch.float64)
+        direct = AtomicFrames(x, torch.tensor([[0]]))
+        with pytest.raises(ValueError, match=r"positions.*float32"):
+            default(direct)
+        assert explicit(direct)["energy"].item() == value
+        assert session.prepare(outputs=joint)(direct)["energy"].item() == value
+        frames = AtomicFrames(
+            np.repeat(x.numpy(), 2, axis=0),
+            [0],
+            cell=10 * np.eye(3),
+            pbc=np.array([[False] * 3, [True] * 3]),
+        )
+        result = session.predict(frames, outputs=names)
+        np.testing.assert_array_equal(result["energy"], [1, value])

@@ -16,9 +16,15 @@ class Workspace {
  public:
   template <typename T>
   int64_t reserve(int64_t count) {
-    bytes_ = (bytes_ + kAlignment - 1) / kAlignment * kAlignment;
-    const int64_t offset = bytes_;
-    bytes_ += count * static_cast<int64_t>(sizeof(T));
+    const int64_t padding = (kAlignment - bytes_ % kAlignment) % kAlignment;
+    constexpr int64_t width = sizeof(T);
+    TORCH_CHECK(
+        count >= 0 && padding <= INT64_MAX - bytes_ &&
+            count <= (INT64_MAX - bytes_ - padding) / width,
+        "Long-range workspace exceeds the int64 address range: ", bytes_,
+        " bytes plus ", count, " elements of ", width, " bytes");
+    const int64_t offset = bytes_ + padding;
+    bytes_ = offset + count * width;
     return offset;
   }
 

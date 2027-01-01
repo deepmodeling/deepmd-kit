@@ -4,11 +4,13 @@
 #include <ATen/ops/arange.h>
 #include <ATen/ops/isfinite.h>
 #include <ATen/ops/where.h>
+#include <c10/util/Exception.h>
 #include <c10/util/strides.h>
 
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <string_view>
 
@@ -154,40 +156,73 @@ void check_boundary(Arrays& arrays,
           "Cell presence disagrees with the entry.");
 }
 
-void check_reciprocal_grid(const double* box,
-                           const FrameLimits& limits,
-                           int64_t frame) {
-  const auto reject = [frame](const std::string& reason) {
-    throw Failure(DP_INVALID_ARGUMENT, "Invalid reciprocal grid at frame " +
-                                           std::to_string(frame) + ": " +
-                                           reason);
-  };
-  if (limits.mesh_spacing > 0) {
-    int64_t points = 1;
-    for (int axis = 0; axis < 3; ++axis) {
-      points *= long_range::mesh_axis_size(box + 3 * axis, limits.mesh_spacing,
-                                           reject);
-    }
-    if (points >= std::numeric_limits<int>::max()) {
-      reject("the PME mesh exceeds the signed index range.");
+void check_reciprocal_grids(const double* cells,
+                            const FrameLimits& limits,
+                            int64_t frames,
+                            bool native_mesh) {
+  for (const auto& mesh : limits.meshes) {
+    // Generated programs batch equal shapes into a full complex128 FFT.
+    // The installed NV kernel indexes each frame with int32 stencils.
+    std::map<std::array<int64_t, 3>, int64_t> groups;
+    for (int64_t f = 0; f < frames; ++f) {
+      const auto reject = [f](const std::string& message) {
+        throw Failure(DP_INVALID_ARGUMENT, "Invalid reciprocal grid at frame " +
+                                               std::to_string(f) + ": " +
+                                               message);
+      };
+      const auto capacity = native_mesh
+                                ? INT32_MAX
+                                : long_range::kSpectrumCapacity / mesh.channels;
+      const auto shape = long_range::mesh_dimensions(
+          cells + 9 * f, mesh.spacing, capacity, reject);
+      if (!native_mesh && frames > 1 &&
+          ++groups[shape] > capacity / shape[0] / shape[1] / shape[2]) {
+        reject("The grouped PME spectrum with " +
+               std::to_string(mesh.channels) +
+               " channels exceeds the int64 address range.");
+      }
     }
   }
-  if (limits.ragged_cutoff > 0) {
-    // A generated program materializes three int64 indices per mode.
-    // Test each extent before conversion and divide out prior extents.
-    constexpr double two_pi = 6.283185307179586;
-    int64_t capacity = INT64_MAX / (3 * sizeof(int64_t));
-    for (int axis = 0; axis < 3; ++axis) {
-      const auto* row = box + 3 * axis;
-      const double length =
-          std::sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
-      const double bound = std::ceil(length * limits.ragged_cutoff / two_pi);
-      if (!(bound <= (capacity - 1) / 2)) {
-        reject("the wave-vector table exceeds the int64 address range.");
+  for (const auto& wave : limits.waves) {
+    // Generated programs pad each frame to the largest enumerated row.
+    // Fixed programs only materialize the declared integer box.
+    if (wave.bounds && !long_range::wave_table_fits(*wave.bounds, frames)) {
+      throw Failure(DP_INVALID_ARGUMENT,
+                    "Fixed wave-vector table exceeds the int64 address range "
+                    "across " +
+                        std::to_string(frames) + " frames.");
+    }
+    for (int64_t f = 0; f < frames; ++f) {
+      std::array<double, 3> required{};
+      std::array<int64_t, 3> bounds{};
+      bool truncated = false;
+      for (int d = 0; d < 3; ++d) {
+        const double length = long_range::axis_length(cells + 9 * f + 3 * d);
+        const double limit = length * wave.cutoff / 6.283185307179586;
+        required[d] = std::ceil(limit);
+        if (wave.bounds) {
+          truncated |= std::floor(limit) > (*wave.bounds)[d];
+        } else if (required[d] <= long_range::kMaxExactIndex) {
+          bounds[d] = static_cast<int64_t>(required[d]);
+        } else {
+          throw Failure(DP_INVALID_ARGUMENT,
+                        "Wave-vector bound at frame " + std::to_string(f) +
+                            " exceeds the exact float64 index range on axis " +
+                            std::to_string(d) + ": " +
+                            std::to_string(required[d]));
+        }
       }
-      capacity /= 2 * static_cast<int64_t>(bound) + 1;
-      if (!capacity) {
-        reject("the wave-vector table exceeds the int64 address range.");
+      if (!wave.bounds && !long_range::wave_table_fits(bounds, frames)) {
+        throw Failure(DP_INVALID_ARGUMENT,
+                      "Wave-vector table at frame " + std::to_string(f) +
+                          " exceeds the int64 address range across " +
+                          std::to_string(frames) + " frames.");
+      }
+      if (truncated) {
+        TORCH_WARN("The fixed wave-vector grid may truncate frame ", f,
+                   ". Increase k_grid_bounds to [", required[0], ", ",
+                   required[1], ", ", required[2], "] for coverage.");
+        break;
       }
     }
   }
@@ -198,7 +233,8 @@ at::Tensor read_cells(Arrays& arrays,
                       int64_t frames,
                       at::ScalarType precision,
                       const FrameLimits& limits,
-                      bool plan_on_host) {
+                      bool plan_on_host,
+                      bool native_mesh) {
   const bool host = input.layout.device.kind == DP_CPU;
   auto cell = arrays.read(input, "cell", host);
   if (cell.dim() == 2) {
@@ -207,13 +243,11 @@ at::Tensor read_cells(Arrays& arrays,
   require(cell.scalar_type() == precision &&
               cell.sizes() == at::IntArrayRef{frames, 3, 3},
           "Expected one cell per frame in the entry precision.");
-  if (!host) {
-    // Device producers validate the lattice. Only the host mesh planner
-    // needs a synchronous copy of the current cell.
-    return plan_on_host ? cell.to(at::kCPU, at::kDouble) : cell;
+  if (!host && !limits.reciprocal() && !plan_on_host) {
+    return cell;
   }
 
-  if (arrays.device.is_cuda()) {
+  if (host && arrays.device.is_cuda()) {
     require(cell.is_contiguous() && cell.is_pinned(),
             "A CUDA entry requires a device cell or contiguous pinned host "
             "cell.");
@@ -221,7 +255,9 @@ at::Tensor read_cells(Arrays& arrays,
     deepmd::runtime::device_stream(arrays.device, nullptr).synchronize();
   }
 
-  const auto lattice = cell.to(at::kDouble).contiguous();
+  // Reciprocal programs need checked extents before any generated
+  // conversion to integer indices or allocation of device workspaces.
+  const auto lattice = cell.to(at::kCPU, at::kDouble).contiguous();
   const auto* data = lattice.const_data_ptr<double>();
   const double epsilon = precision == at::kDouble
                              ? std::numeric_limits<double>::epsilon()
@@ -232,18 +268,17 @@ at::Tensor read_cells(Arrays& arrays,
                                    ? graph::representable_inverse<double>(box)
                                    : graph::representable_inverse<float>(box);
     if (!representable ||
-        !graph::valid_lattice(box, limits.reciprocal, nullptr, epsilon)) {
+        !graph::valid_lattice(box, limits.reciprocal(), nullptr, epsilon)) {
       throw Failure(
           DP_INVALID_ARGUMENT,
           "Invalid periodic cell at frame " + std::to_string(frame) +
-              (limits.reciprocal ? ": expected relative volume above 1e-6."
-                                 : ": expected finite independent vectors."));
-    }
-    if (limits.reciprocal) {
-      check_reciprocal_grid(box, limits, frame);
+              (limits.reciprocal() ? ": expected relative volume above 1e-6."
+                                   : ": expected finite independent vectors."));
     }
   }
-  if (plan_on_host) {
+  check_reciprocal_grids(data, limits, frames, native_mesh);
+  if (plan_on_host || (native_mesh && !limits.meshes.empty())) {
+    // The installed kernel plans on the host even without CUDA replay.
     return lattice;
   }
   if (arrays.device.is_cuda()) {
@@ -608,9 +643,10 @@ Inputs::Inputs(Arrays& arrays,
     require(valid, "Real atom count outside the entry's frame limits.");
   }
   if (frames.cell) {
-    arguments.push_back(read_cells(arrays, *frames.cell, batch.frames,
-                                   precision, limits,
-                                   bool(session.runner.prepare_cell)));
+    arguments.push_back(
+        read_cells(arrays, *frames.cell, batch.frames, precision, limits,
+                   bool(session.runner.prepare_cell),
+                   arrays.device.is_cuda() && bool(session.runner.installed)));
   }
   if (call.neighbors) {
     Candidates edges(arrays, batch, entry, *call.neighbors, call.partition);

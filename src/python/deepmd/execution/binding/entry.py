@@ -84,14 +84,16 @@ def sample_frames(
             "Expected a positive cutoff and a nonempty type map when given"
         )
     scale = 1.0 if cutoff is None else min(cutoff / 2, 1.5)
+    dtype = evaluate.target.geometry_dtype
+    if dtype is None:
+        precision = evaluate.frame_requirements.precision.get("positions", "float64")
+        dtype = getattr(torch, precision)
     positions = torch.tensor(
         [
             [[0.1, 0.3, 0.2], [0.8, 0.5, 0.6], [1.1, 1.3, 0.7], [1.5, 0.4, 0.9]],
             [[0.2, 0.4, 0.1], [0.6, 0.3, 0.5], [1.2, 0.9, 1.1], [1.9, 0.7, 1.3]],
         ],
-        dtype=getattr(
-            torch, evaluate.frame_requirements.precision.get("positions", "float64")
-        ),
+        dtype=dtype,
         device=target,
     )
     types = torch.arange(8, device=target, dtype=torch.int64).reshape(2, 4) % type_count
@@ -138,7 +140,9 @@ def _conditioned_frames(
             )
         else:
             shape = (frames.nframes, *(sizes.get(axis, axis) for axis in spec.axes))
-            rows = positions.new_ones(shape)
+            precision = evaluate.frame_requirements.precision.get(name)
+            dtype = getattr(torch, precision) if precision else positions.dtype
+            rows = positions.new_ones(shape, dtype=dtype)
             rows[0] *= 0.5
             values[name] = rows
     if evaluate.target.layout == "domain":

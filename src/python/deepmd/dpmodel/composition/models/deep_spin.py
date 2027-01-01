@@ -197,6 +197,8 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         box: Array | None,
         candidates: ImageEdges | None = None,
         n_local: Array | None = None,
+        *,
+        coord_dtype: Any,
     ) -> tuple[NeighborGraph, Array]:
         xp = array_api_compat.array_namespace(coord)
         precision = self.atomic_model.ranked_edge_precision()
@@ -211,7 +213,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             rcut=self.get_rcut(),
             limit=self.atomic_model.get_nsel(),
             pair_excl=self.atomic_model.pair_excl,
-            coord_dtype=get_xp_precision(xp, "global"),
+            coord_dtype=coord_dtype,
             edge_dtype=edge_dtype,
             candidates=candidates,
         )
@@ -257,7 +259,13 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
                         device=array_api_compat.device(types),
                     )
             graph, sites = self._paired_sites(
-                positions, types, offset, cell, images, n_local
+                positions,
+                types,
+                offset,
+                cell,
+                images,
+                n_local,
+                coord_dtype=frames.positions.dtype,
             )
             if candidates is not None and candidates.first_atom_type is not None:
                 graph.selection = replace(

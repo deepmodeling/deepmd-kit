@@ -114,6 +114,50 @@ def test_oversized_reciprocal_grids() -> None:
                 measure(cells, 1.0)
     with pytest.raises(ValueError, match="int64"):
         enumerate_k_grid_bounds([2**32, 2**32, 1])
+    # Enumeration before filtering pads rows only in the tensor program.
+    cells = np.stack([np.eye(3), 350000.0 * np.eye(3)])
+    k_grid_bounds_of_cells(cells, 2 * np.pi)
+    with pytest.raises(ValueError, match=r"frame 1 exceeds.*2 frame"):
+        k_grid_bounds_of_cells(cells, 2 * np.pi, batched=True)
+
+
+def test_mesh_capacity_by_transform() -> None:
+    """Plan large meshes without allocating the corresponding FFT buffers."""
+    sizes = ((2**20, 2, 2), (2048, 2048, 2048))
+    box = np.stack([np.diag(size) for size in sizes])
+    assert mesh_dims_of_cells(box, 1.0, full_fft=True) == sizes
+
+    # The exact product fits until rounding of the last axis raises it to
+    # 2**59 complex128 points. A real FFT stores only the half spectrum.
+    cell = np.diag([2**19, 2**20, 2**20 - 1])
+    assert mesh_dims_of_cells(cell, 1.0) == ((2**19, 2**20, 2**20),)
+    with pytest.raises(ValueError, match=r"frame 0 exceeds.*complex128"):
+        mesh_dims_of_cells(cell, 1.0, full_fft=True)
+
+    # Only equal mesh shapes are transformed together, across all channels.
+    cell = np.diag([2**18, 2**19, 2**20])
+    mixed = np.stack([cell, cell[::-1], cell])
+    assert len(mesh_dims_of_cells(mixed[:2], 1.0, channels=2, full_fft=True)) == 2
+    with pytest.raises(ValueError, match=r"frame 2 exceeds.*2 channel"):
+        mesh_dims_of_cells(mixed, 1.0, channels=2, full_fft=True)
+
+
+def test_fixed_grid_capacity_uses_only_saved_bounds() -> None:
+    """Missing planes warn even if a hypothetical ragged table cannot fit."""
+    cell = np.eye(3)[None] * 1e7
+    with pytest.warns(UserWarning, match=r"frame 0.*truncated"):
+        fixed = build_fixed_k_grid(
+            cell, [1, 1, 1], 1.0, np.zeros((1, 3)), np.array([1])
+        )
+    assert fixed.mask.sum() == 26
+
+    # Each frame fits by itself, but an integer box covering all three
+    # longest axes cannot be stored in a single shared table.
+    model = _long_range(periodic=True, k_grid_mode="fixed")
+    cells = np.stack([np.diag(row) for row in np.eye(3) * 1e7 + 1.0])
+    with pytest.raises(ValueError, match="int64 address"):
+        model.size_k_grid([{"box": cells}])
+    assert model.needs_grid_stats()
 
 
 def test_build_topologies_periodic_branching() -> None:

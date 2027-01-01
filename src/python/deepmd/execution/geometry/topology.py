@@ -75,7 +75,13 @@ def _build_reciprocal(
         )
     if name == PME_MESH:
         return build_mesh_grid(
-            box, params["spacing"], coord, n_node, packed=packed_mesh
+            box,
+            params["spacing"],
+            coord,
+            n_node,
+            packed=packed_mesh,
+            channels=params.get("channels", 1),
+            full_fft=params.get("full_fft", False),
         )
     if "bounds" in params:
         return build_fixed_k_grid(box, params["bounds"], params["k_max"], coord, n_node)

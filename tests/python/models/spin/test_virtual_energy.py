@@ -151,6 +151,50 @@ def test_flat_site_layout() -> None:
     torch.testing.assert_close(packed[index.virtual], rows + 7)
 
 
+def test_virtual_site_geometry_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FP64 binding keeps physical and virtual endpoints distinct at 2**24 Å."""
+    config = copy.deepcopy(SPIN_DATA)
+    config["spin"]["virtual_scale"] = [0.25]
+    model = build(config).cpu().eval()
+    monkeypatch.setattr(env, "GLOBAL_PT_FLOAT_PRECISION", torch.float32)
+    coord = torch.tensor([[[2**24, 0, 0], [2**24 + 1, 0, 0]]], dtype=dtype)
+    spin = coord.new_tensor([[[1, 0, 0], [-1, 0, 0]]])
+    types = torch.zeros((1, 2), dtype=torch.int64)
+    frames = AtomicFrames(coord, types, conditions={"spin": spin})
+    request = execution.Request(("energy",))
+    target = execution.Target(coord.device, geometry_dtype=dtype)
+    sites = torch.cat((coord[0], coord[0] + 0.25 * spin[0]))
+    owners = coord[0].repeat(2, 1)
+    batches = []
+    for method in (None, "dense"):
+        evaluate = execution.bind(model, request, target, graph_method=method)
+        evaluate(frames, geometries=batches)
+        batches.append(evaluate.prepare_graph(frames).batch)
+    batches.append(
+        build_spin_graph(
+            model,
+            coord[0],
+            types[0],
+            spin[0],
+            torch.tensor([2]),
+            None,
+            torch.tensor([[1, 0], [0, 1]]),
+            torch.ones(2, dtype=torch.bool),
+        )
+    )
+    for batch in batches:
+        graph = batch.graph
+        src, dst = graph.edge_index
+        assert src.numel() == 12
+        torch.testing.assert_close(graph.selection.centers, sites, rtol=0, atol=0)
+        torch.testing.assert_close(
+            graph.edge_vec, sites[src] - sites[dst], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            graph.selection.displacements, owners[src] - owners[dst], rtol=0, atol=0
+        )
+
+
 def test_signed_spin_image_derivatives() -> None:
     """Both sites of an image contribute to its owner's force and virial."""
     config = copy.deepcopy(SPIN_DATA)

@@ -84,6 +84,8 @@ def test_delayed_read_after_replacement(tmp_path: Path) -> None:
         ("output", "Inconsistent definitions"),
         ("geometry", "frame signature"),
         ("pme", "Invalid PME"),
+        ("channels", "Invalid PME"),
+        ("fixed", "int64 address"),
     ],
 )
 def test_reject_malformed_declaration(tmp_path: Path, change: str, error: str) -> None:
@@ -98,8 +100,18 @@ def test_reject_malformed_declaration(tmp_path: Path, change: str, error: str) -
         second = replace(second, outputs=(replace(second.outputs[0], axes=("atom",)),))
     if change == "geometry":
         second = replace(second, inputs=second.inputs[::-1])
-    if change == "pme":
-        method = {"source": "fixed", "method": "pme", "spacing": True, "order": 4}
+    if change in ("pme", "channels"):
+        method = {"source": "fixed", "method": "pme", "spacing": 1.0, "order": 4}
+        if change == "pme":
+            method.update(spacing=True, channels=1)
+        manifest = replace(manifest, periodic=(method,))
+    if change == "fixed":
+        method = {
+            "source": "fixed",
+            "method": "fixed",
+            "k_max": 1.0,
+            "bounds": [2**32, 2**32, 1],
+        }
         manifest = replace(manifest, periodic=(method,))
     manifest = replace(manifest, entries=(first, second))
     text = json.dumps(declaration.as_record(manifest))
@@ -218,6 +230,31 @@ def test_joint_selection_in_declaration_order() -> None:
     assert select_entries(info, Request(("energy",)), target) == (second,)
     with pytest.raises(ValueError, match="joint"):
         select_entries(info, Request(("force", "energy")), target)
+
+
+def test_geometry_precision_filters_joint_requests(tmp_path: Path) -> None:
+    """An explicit precision restricts the entire request before tie breaking."""
+    path = tmp_path / "precision.pt2"
+    info = _manifest("precision")
+    first, second = info.entries
+    force = declaration.TensorSpec("force", "float64", ("atom", "xyz"), "eV/Å")
+    first = replace(first, outputs=(*first.outputs, force))
+    second = replace(second, inputs=declaration.frame_inputs("float32", periodic=False))
+    package.write(path, replace(info, entries=(first, second)), (b"A", b"B"))
+    target = Target(torch.device("cpu"))
+    single = replace(target, geometry_dtype=torch.float32)
+    energy = Request(("energy",))
+    joint = Request(("energy", "force"))
+    with load(path, request=energy, target=target) as default:
+        assert default.entry(False) == first
+        with load(default.package, request=energy, target=single) as explicit:
+            assert explicit.entry(False) == second
+        with pytest.raises(ValueError, match="float32"):
+            load(default.package, request=joint, target=single)
+        double = replace(target, geometry_dtype=torch.float64)
+        assert select_entries(default.package.info, joint, double) == (first,)
+        with pytest.raises(ValueError, match="float32"):
+            load(default.package, request=Request(("force",)), target=single)
 
 
 def test_undeclared_difference_step_is_rejected() -> None:

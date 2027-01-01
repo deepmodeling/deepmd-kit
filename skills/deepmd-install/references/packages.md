@@ -21,8 +21,11 @@ that release before downloading.
 
 Use the general build for ordinary PyTorch calculations on Linux x86-64.
 On Windows x64, the scope is CPU training and prediction. On macOS use
-Apple Silicon and start with CPU. MPS requires separate checks for the
-requested precision and operations. For Linux ARM64, use the source
+Apple Silicon with the default CPU device. An explicit `DEVICE=mps`
+requests PyTorch MPS for compatible source calculations only. Use CPU
+for training and energy prediction. Both require float64 operations
+even with `DP_INTERFACE_PREC=low`. MPS execution has not been verified
+on hardware. For Linux ARM64, use the source
 instructions and verify the availability of every dependency. A pure
 Python wheel tag describes DeePMD-kit alone. PyTorch and other compiled
 dependencies determine the processor instruction and system library

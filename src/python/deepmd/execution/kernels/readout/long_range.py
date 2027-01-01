@@ -302,7 +302,9 @@ def _mesh_reference(
     with torch.inference_mode(False), torch.enable_grad():
         charges = leaf(q)
         positions = leaf(coord)
-        mesh = build_mesh_grid(box, spacing, positions, n_node_per_frame)
+        mesh = build_mesh_grid(
+            box, spacing, positions, n_node_per_frame, channels=charges.shape[1]
+        )
         mesh.strain.requires_grad_(True)
         frame_id = frame.clone() if frame.is_inference() else frame
         energy = mesh_energy(

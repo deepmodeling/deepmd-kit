@@ -280,8 +280,8 @@ __global__ void atomic_virial(MultipoleRows nodes,
   }
 }
 
-// mesh_dims_of_cells sizes each axis for the longest corresponding lattice
-// vector of the batch. The per-axis rounding to an FFT length is monotone.
+// The standalone multipole operator shares one mesh. Different frames can
+// supply the three maxima, so even their int64 product can overflow.
 MeshShape shared_mesh(const MultipoleSystem& sys) {
   MeshShape shape{};
   const auto* cells = sys.box.data_ptr<double>();
@@ -291,8 +291,13 @@ MeshShape shared_mesh(const MultipoleSystem& sys) {
       shape.n[d] = std::max(shape.n[d], frame.n[d]);
     }
   }
-  TORCH_CHECK(mesh_points(shape) < std::numeric_limits<int>::max(),
-              "PME: the shared mesh exceeds 2^31 points");
+  constexpr int limit = std::numeric_limits<int>::max();
+  TORCH_CHECK(shape.n[0] <= limit / shape.n[1] / shape.n[2],
+              "PME: shared mesh ", shape.n[0], " x ", shape.n[1], " x ",
+              shape.n[2], " exceeds the int32 index range");
+  constexpr int64_t bytes_per_point = 4 * sizeof(double);
+  TORCH_CHECK(sys.frames <= INT64_MAX / bytes_per_point / mesh_points(shape),
+              "PME: the multipole mesh batch exceeds the int64 address range");
   return shape;
 }
 

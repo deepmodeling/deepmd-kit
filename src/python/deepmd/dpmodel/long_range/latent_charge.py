@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import math
 from collections.abc import (
     Callable,
 )
@@ -11,9 +10,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.atomistic.cell import (
-    check_periodic_cells,
-)
 from deepmd.atomistic.charge_state import (
     CHARGE_STATE_WIDTH,
     validate_charge_state,
@@ -38,8 +34,6 @@ from deepmd.dpmodel.neighbor.topology.all_pairs import (
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
     PME_MESH,
-    k_grid_bounds_of_cells,
-    validate_k_grid_bounds,
 )
 from deepmd.dpmodel.nn.state.module import (
     cached_inference_weights,
@@ -68,6 +62,12 @@ from deepmd.tensors.segments import (
     segment_sum,
 )
 
+from .grid import (
+    default_mesh_spacing,
+    grid_bounds,
+    periodic_options,
+    sampled_grid_bounds,
+)
 from .kernel import (
     COULOMB_CONSTANT,
     BaseInteractionKernel,
@@ -79,9 +79,6 @@ from .reciprocal import (
 
 if TYPE_CHECKING:
     import torch
-
-PME_SPACING_FRACTION = 0.75
-"""Default mesh spacing as a fraction of the Nyquist spacing at the cutoff."""
 
 CHARGE_NET_SEED_INDEX = 10_000
 """Child index of the fitting seed that seeds a charge network configured without a seed.
@@ -226,10 +223,6 @@ class LatentChargeLongRange(BaseLongRange):
             raise ValueError(
                 f"`k_grid_mode='{self.k_grid_mode}'` requires `periodic=True`"
             )
-        if k_grid_bounds is not None and self.k_grid_mode != "fixed":
-            raise ValueError(
-                "`k_grid_bounds` is only meaningful with `k_grid_mode='fixed'`"
-            )
         self.decouple_k_grid = bool(decouple_k_grid)
         if self.decouple_k_grid and not self.periodic:
             raise ValueError("`decouple_k_grid` requires `periodic=True`")
@@ -239,24 +232,7 @@ class LatentChargeLongRange(BaseLongRange):
             if self.decouple_k_grid
             else None
         )
-        # The per-axis bounds of the shared integer grid of the fixed mode,
-        # zero until the data statistics size it (see
-        # :meth:`compute_input_stats`): an array of fixed shape, so that a
-        # backend keeping arrays in its state dict sees the same keys and
-        # shapes before and after the sizing, and a checkpoint restores the
-        # sized grid.
-        if k_grid_bounds is not None:
-            bounds = validate_k_grid_bounds(k_grid_bounds)
-            if not np.any(bounds):
-                raise ValueError(
-                    "`k_grid_bounds` must be three non-negative integers, not "
-                    f"all zero, got {list(k_grid_bounds)}"
-                )
-        elif self.k_grid_mode == "fixed":
-            bounds = np.zeros(3, dtype=np.int64)
-        else:
-            bounds = None
-        set_buffer(self, "k_grid_bounds", bounds)
+        set_buffer(self, "k_grid_bounds", grid_bounds(self.k_grid_mode, k_grid_bounds))
         set_buffer(self, "charge_state", None)
         # The spacing and interpolation order apply to each periodic frame.
         if not self.periodic and (pme_spacing is not None or pme_order is not None):
@@ -361,22 +337,8 @@ class LatentChargeLongRange(BaseLongRange):
             charge_net,
             kernel_cls(**kernel_config),
             config.get("charge_constraint"),
-            **cls._periodic_options(config),
+            **periodic_options(config),
         )
-
-    @staticmethod
-    def _periodic_options(config: dict) -> dict:
-        """Select cell and grid parameters shared by configuration and model records."""
-        keys = (
-            "periodic",
-            "kspace_tolerance",
-            "k_grid_mode",
-            "k_grid_bounds",
-            "decouple_k_grid",
-            "pme_spacing",
-            "pme_order",
-        )
-        return {key: config[key] for key in keys if key in config}
 
     @property
     def finetune_constants(self) -> tuple[str, ...]:
@@ -418,12 +380,12 @@ class LatentChargeLongRange(BaseLongRange):
     def mesh_spacing(self) -> float:
         r"""The largest spacing of the mesh of a periodic frame, in Å.
 
-        The configured ``pme_spacing``, or :data:`PME_SPACING_FRACTION` of the
+        The configured ``pme_spacing``, or three quarters of the
         Nyquist spacing :math:`\pi / k_{max}` of the wave-number cutoff.
         """
         if self.pme_spacing is not None:
             return self.pme_spacing
-        return PME_SPACING_FRACTION * math.pi / self._k_max()
+        return default_mesh_spacing(self._k_max())
 
     def use_mesh_evaluation(self, *, spacing: float | None = None) -> None:
         """Evaluate the reciprocal sum of every periodic batch on the mesh.
@@ -449,7 +411,7 @@ class LatentChargeLongRange(BaseLongRange):
         if self.training or (bounds is not None and bounds.is_inference()):
             return self._grid_parameters()
         # The grid depends on the interaction kernel and the task's own
-        # settings and bounds. The charge network does not enter its sizing.
+        # settings and bounds. The channel count determines FFT storage.
         return cached_inference_weights(
             self.kernel,
             self._grid_parameters,
@@ -457,6 +419,8 @@ class LatentChargeLongRange(BaseLongRange):
             layout=(
                 self.k_grid_mode,
                 self.pme_spacing,
+                self.charge_net.dim_out,
+                self._full_fft,
                 self.kspace_tolerance,
                 self.decouple_k_grid,
                 self.frozen_k_max,
@@ -478,7 +442,13 @@ class LatentChargeLongRange(BaseLongRange):
             If the fixed grid has not been sized.
         """
         if self.k_grid_mode == "pme":
-            return {PME_MESH: {"spacing": self.mesh_spacing()}}
+            return {
+                PME_MESH: {
+                    "spacing": self.mesh_spacing(),
+                    "channels": self.charge_net.dim_out,
+                    "full_fft": self._full_fft,
+                }
+            }
         params = {"k_max": self._k_max()}
         if self.k_grid_mode == "fixed":
             if not self._k_grid_sized():
@@ -794,28 +764,8 @@ class LatentChargeLongRange(BaseLongRange):
         kernel of that moment; frames that outgrow it later, by larger cells
         or a kernel whose cutoff grows, are truncated to the grid.
         """
-        k_max = self._k_max()
-        bounds = None
-        if callable(sampled):
-            sampled = sampled()
-        for frame in sampled:
-            box = frame.get("box")
-            if box is None:
-                continue
-            # Nonperiodic frames may carry a zero cell in mixed batches.
-            cells = to_numpy_array(box).reshape(-1, 3, 3)
-            cells = cells[cells.any(axis=(1, 2))]
-            if not len(cells):
-                continue
-            periodic = check_periodic_cells(cells)
-            frame_max = np.max(k_grid_bounds_of_cells(periodic, k_max), axis=0)
-            bounds = frame_max if bounds is None else np.maximum(bounds, frame_max)
-        if bounds is None:
-            raise ValueError(
-                "No sampled frame contains a cell. Supply periodic frames "
-                "or set `k_grid_bounds`."
-            )
-        set_buffer(self, "k_grid_bounds", bounds.astype(np.int64))
+        frames = sampled() if callable(sampled) else sampled
+        set_buffer(self, "k_grid_bounds", sampled_grid_bounds(frames, self._k_max()))
 
     def _k_grid_sized(self) -> bool:
         """Whether the fixed integer grid has its bounds."""
@@ -860,7 +810,7 @@ class LatentChargeLongRange(BaseLongRange):
     @classmethod
     def deserialize(cls, data: dict) -> "LatentChargeLongRange":
         check_version_compatibility(data["@version"], 1, 1)
-        options = cls._periodic_options(data)
+        options = periodic_options(data)
         # A periodic record without a mode uses explicit wave numbers.
         options.setdefault("k_grid_mode", "ragged")
         obj = cls(

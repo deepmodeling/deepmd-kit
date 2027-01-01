@@ -317,6 +317,9 @@ def run(
 ) -> TrainingResult:
     """Train from raw input or a previously resolved selection.
 
+    CUDA training restores the calling thread's current device on exit,
+    including when initialization or training fails.
+
     Parameters
     ----------
     config : str, Path, dict or ResolvedTraining
