@@ -2,19 +2,30 @@
 
 Choose a model whose training domain, reference method and intended outputs are documented. A {ref}`model preset <model-presets>` supplies an architecture. To reuse learned parameters, supply the model file itself.
 
-This release has no built-in pretrained model names. In installations that register models, a matching name takes precedence over a local filename. To select the local file, use `./model.pt` or pass `pathlib.Path("model.pt")` in Python.
+## Obtain a checkpoint
+
+If you already have a supported `.pt` file, pass its local path directly to `dp show`, `dp test` or the Python prediction API. These operations only look for local files. A prefix such as `model.ckpt-2` must match exactly one supported file for the operation. Give the full filename if both `.pt` and `.pt2` are present.
+
+Use `dp pretrained download --help` to check which model names your installation provides. An empty list means you need to supply your own checkpoint. If the list includes the release you want, replace `MODEL` with its registered name.
+
+```bash
+checkpoint=$(dp pretrained download MODEL --cache-dir ./weights) &&
+dp show "$checkpoint" type-map
+```
+
+The download command prints the local path on success. It checks the file against the registered SHA-256 digest and reuses a matching copy offline. If the file is missing or its digest differs, the command tries the HTTPS mirrors in order. Only a verified download replaces the cached file. Omit `--cache-dir` to use `~/.cache/deepmd/pretrained/models`.
 
 ## Inspect the model before preparing data
 
-A `.pt` training checkpoint can be evaluated directly. A frozen `.pte` or `.pt2` contains one exported task. For a compiled `.pt2`, use a compatible device and runtime. Keep the training checkpoint if you plan to export for another target.
+A `.pt` training checkpoint can be evaluated directly. A frozen `.pt2` contains one exported task and requires a compatible device and runtime for prediction. Keep the training checkpoint if you plan to export for another target.
 
-[Inspect the model](inspect.md) with `dp show`. For a multi-task checkpoint, choose the task matching your reference calculation and pass its name or alias with `--task` when inspecting, testing or freezing the model. A frozen archive already fixes the task and may report only its type map.
+[Inspect the model](inspect.md) with `dp show`. For a multi-task checkpoint, choose the task matching your reference calculation and pass its name or alias with `--task` when inspecting, testing or freezing the model. For a frozen archive, check the declared inputs and outputs with `dp show model.pt2 deployment`.
 
 Check the element names in your [system](../../data/system.md) and use the model's type order for integer IDs in [Python](../../inference/python.md). The [`observed-type` report](inspect.md#interpret-the-attributes) can help identify gaps in coverage. Neither list establishes accuracy for a new phase, composition or electronic state.
 
 ## Evaluate the target system
 
-Verify the energy reference, boundary conditions, electronic state and any required frame or atomic parameters. Reserve labeled structures from each target phase or composition for [testing](../../test/test.md). The {ref}`water example <water-rmse>` checks one training frame. To assess transfer, test all held-out frames.
+Verify the energy reference, boundary conditions, electronic state and any required frame or atomic parameters. Reserve labeled structures from each target phase or composition for [testing](../../test/test.md). The {ref}`water example <water-example>` checks both training frames. To assess transfer, test all held-out frames.
 
 For example, from the `examples/` directory of the [two-task water run](../../train/multi-task-training.md), evaluate the second task on the separate validation system.
 

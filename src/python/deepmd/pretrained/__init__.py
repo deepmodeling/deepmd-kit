@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Supported model files and model name resolution."""
+"""Local model files and explicit pretrained weight downloads."""
 
 from os import (
     PathLike,
@@ -7,10 +7,6 @@ from os import (
 )
 from pathlib import (
     Path,
-)
-
-from deepmd.pretrained.registry import (
-    MODEL_REGISTRY,
 )
 
 _PORTABLE = (".dp", ".yaml", ".yml")
@@ -21,23 +17,12 @@ MODEL_SUFFIXES = (*_PORTABLE, *TORCH_MODEL_SUFFIXES)
 def resolve_model_path(
     name: str | PathLike[str], *, suffixes: tuple[str, ...] = MODEL_SUFFIXES
 ) -> str:
-    """Resolve a name or a local prefix among formats accepted by the caller.
+    """Resolve an explicit filename or a unique local prefix.
 
-    String requests can name a registered model. Path objects identify local
-    files or prefixes, including files selected by an earlier lookup. Explicit
-    filenames are left to the reader for operation-specific diagnostics.
+    A registered name never initiates a download. Readers validate the contents
+    of explicit files and prefix matches alike.
     """
-    if isinstance(name, str):
-        alias = name.lower()
-        for registered in MODEL_REGISTRY:
-            if registered.lower() == alias:
-                from deepmd.pretrained.download import (
-                    download_model,
-                )
-
-                return str(download_model(registered))
-    else:
-        name = fspath(name)
+    name = fspath(name)
     if name.endswith(MODEL_SUFFIXES) or Path(name).is_file():
         return name
     matches = [name + ext for ext in suffixes if Path(name + ext).is_file()]

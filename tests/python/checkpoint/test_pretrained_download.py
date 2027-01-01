@@ -1,22 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for pretrained download/resolve helpers."""
-
-from __future__ import (
-    annotations,
-)
+"""Local model selection and explicit pretrained weight downloads."""
 
 import hashlib
 import http.client
-import tempfile
-import unittest
-import urllib.error
-from contextlib import (
-    chdir,
-    redirect_stdout,
-)
+import urllib.request
+import urllib.response
 from io import (
     BytesIO,
-    StringIO,
 )
 from pathlib import (
     Path,
@@ -25,128 +15,121 @@ from unittest.mock import (
     patch,
 )
 
+import pytest
+
 from deepmd.cli.main import (
     main,
     main_parser,
 )
-from deepmd.pretrained import download as dl
 from deepmd.pretrained import (
     resolve_model_path,
 )
 from deepmd.pretrained.registry import (
-    available_model_names,
+    MODEL_REGISTRY,
 )
 
+pytestmark = pytest.mark.usefixtures("isolated_logging")
 
-class TestPretrainedDownload(unittest.TestCase):
-    """Test download helper behavior."""
 
-    def test_verified_mirror_replacement(self) -> None:
-        """A cache entry changes only after a complete, verified response."""
-        payload = b"payload"
-        entry = {
-            "filename": "model.pt",
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "urls": ["https://a", "https://b", "https://b", "https://c"],
-        }
-        with (
-            tempfile.TemporaryDirectory() as td,
-            patch.dict(dl.MODEL_REGISTRY, {"Example": entry}, clear=True),
-            patch("urllib.request.urlopen") as fetch,
-        ):
-            target = Path(td) / entry["filename"]
-            target.write_bytes(b"existing")
-            fetch.side_effect = urllib.error.URLError("timeout")
-            with self.assertRaisesRegex(RuntimeError, "all sources"):
-                dl.download_model("Example", cache_dir=Path(td))
-            self.assertEqual(target.read_bytes(), b"existing")
-            self.assertEqual(list(Path(td).iterdir()), [target])
+def _response(
+    payload: bytes, *, redirect: str | None = None
+) -> urllib.response.addinfourl:
+    headers = {"location": redirect} if redirect else {}
+    response = urllib.response.addinfourl(
+        BytesIO(payload), headers, "https://example.org", 302 if redirect else 200
+    )
+    response.msg = "Moved" if redirect else "OK"
+    return response
 
-            fetch.reset_mock()
-            fetch.side_effect = [
-                http.client.IncompleteRead(b"truncated"),
-                BytesIO(b"corrupt"),
-                BytesIO(payload),
-            ]
-            path = dl.download_model("Example", cache_dir=Path(td))
-            self.assertEqual(
-                [call.args[0] for call in fetch.call_args_list],
-                ["https://a", "https://b", "https://c"],
-            )
-            self.assertEqual(path.read_bytes(), payload)
 
-    def test_empty_registry(self) -> None:
-        with patch.dict(dl.MODEL_REGISTRY, clear=True):
-            self.assertNotIn("pretrained", main_parser().format_help())
-            self.assertEqual(resolve_model_path("local.pt"), "local.pt")
-            with self.assertRaisesRegex(ValueError, "local model path"):
-                dl.download_model("unknown")
+def test_verified_download_and_offline_reuse(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An invalid response leaves the previous file intact and publishes no path."""
+    payload = b"weights"
+    entry = {
+        "filename": "model.pt",
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "urls": ["https://a", "https://b", "https://b", "https://c"],
+    }
+    target = tmp_path / "model.pt"
+    target.write_bytes(b"existing")
+    args = [
+        "pretrained",
+        "-v",
+        "DEBUG",
+        "download",
+        "Example",
+        "--cache-dir",
+        str(tmp_path),
+    ]
+    with (
+        patch.dict(MODEL_REGISTRY, {"Example": entry}, clear=True),
+        patch.object(urllib.request.HTTPSHandler, "https_open") as fetch,
+        patch.object(urllib.request.HTTPHandler, "http_open") as insecure,
+    ):
+        options = main_parser().parse_args([*args, "-l", "run.log"])
+        assert (options.log_level, options.log_path) == ("DEBUG", "run.log")
+        with pytest.raises(SystemExit):
+            main_parser().parse_args(["pretrained", "download", "missing"])
+        fetch.side_effect = [
+            http.client.IncompleteRead(b"truncated"),
+            _response(b"", redirect="http://example.org"),
+            _response(b"corrupt"),
+            _response(b"corrupt"),
+            _response(payload),
+        ]
+        with pytest.raises(RuntimeError, match="all sources"):
+            main(args)
+        assert capsys.readouterr().out == ""
+        assert target.read_bytes() == b"existing"
+        assert list(tmp_path.iterdir()) == [target]
+        insecure.assert_not_called()
 
-    def test_resolve_cached_model(self) -> None:
-        payload = b"payload"
-        entry = {
-            "filename": "model.pt",
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "urls": ["https://a"],
-        }
-        with (
-            tempfile.TemporaryDirectory() as td,
-            patch.dict(dl.MODEL_REGISTRY, {"Example": entry}, clear=True),
-            patch.object(dl, "_download_file") as download,
-        ):
-            target = Path(td) / entry["filename"]
-            target.write_bytes(payload)
-            self.assertEqual(available_model_names(), ["Example"])
-            command = ["pretrained", "download"]
-            options = main_parser().parse_args(
-                ["pretrained", "-v", "DEBUG", "download", "Example", "-l", "run.log"]
-            )
-            self.assertEqual(
-                (options.log_level, options.log_path), ("DEBUG", "run.log")
-            )
-            with (
-                patch("deepmd.loggers.set_log_handles"),
-                patch.object(dl, "DEFAULT_CACHE_DIR", Path(td) / "unused"),
-                redirect_stdout(StringIO()) as output,
-            ):
-                main([*command, "Example", "--cache-dir", td])
-            self.assertEqual(output.getvalue().strip(), str(target))
-            with self.assertRaises(SystemExit):
-                main_parser().parse_args([*command, "unknown"])
+        main(args)
+        assert capsys.readouterr().out == f"{target}\n"
+        assert target.read_bytes() == payload
+        assert [call.args[0].full_url for call in fetch.call_args_list] == [
+            "https://a",
+            "https://b",
+            "https://c",
+            "https://a",
+            "https://b",
+        ]
 
-            with patch.object(dl, "DEFAULT_CACHE_DIR", Path(td)):
-                for alias in ("Example", "example"):
-                    self.assertEqual(resolve_model_path(alias), str(target))
-                self.assertEqual(resolve_model_path("Example.pt"), "Example.pt")
-                for path in ("Example.pretrained", "models/Example"):
-                    with self.assertRaises(FileNotFoundError):
-                        resolve_model_path(path)
-            download.assert_not_called()
+        fetch.reset_mock()
+        main(args)
+        assert capsys.readouterr().out == f"{target}\n"
+        with pytest.raises(ValueError, match="conflicts"):
+            main([*args, "--log-path", str(target)])
+        assert target.read_bytes() == payload
+        fetch.assert_not_called()
 
-    def test_local_selection_survives_a_registered_filename(self) -> None:
-        """A resolved prefix remains local even if its filename is a model name."""
-        with tempfile.TemporaryDirectory() as td, chdir(td):
-            Path("water.pt").touch()
-            cached = Path("cache") / "source.pt"
-            entry = {"filename": cached.name, "sha256": "", "urls": []}
-            with (
-                patch.dict(dl.MODEL_REGISTRY, {"water.pt": entry}, clear=True),
-                patch.object(dl, "download_model", return_value=cached) as download,
-            ):
-                for prefix in ("water", "./water"):
-                    selected = Path(resolve_model_path(prefix))
-                    self.assertEqual(resolve_model_path(selected), "water.pt")
-                download.assert_not_called()
-                self.assertEqual(resolve_model_path("water.pt"), str(cached))
-                download.assert_called_once_with("water.pt")
 
-    def test_local_model_prefix(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            target = Path(td) / "model.pt"
-            target.touch()
-            prefix = str(target.with_suffix(""))
-            self.assertEqual(resolve_model_path(prefix), str(target))
-            target.with_suffix(".pt2").touch()
-            with self.assertRaisesRegex(ValueError, "Ambiguous model prefix"):
-                resolve_model_path(prefix)
-            self.assertEqual(resolve_model_path(prefix, suffixes=(".pt",)), str(target))
+def test_empty_registry(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.dict(MODEL_REGISTRY, clear=True):
+        assert "pretrained" in main_parser().format_help()
+        with pytest.raises(SystemExit) as result:
+            main(["pretrained", "download", "--help"])
+        assert result.value.code == 0
+        assert "local .pt file" in capsys.readouterr().out
+        assert resolve_model_path("local.pt") == "local.pt"
+        with pytest.raises(ValueError, match=r"local \.pt file"):
+            main(["pretrained", "download", "unknown"])
+
+
+def test_local_model_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strings and paths resolve locally, even when a registry key matches."""
+    monkeypatch.chdir(tmp_path)
+    source = Path("water.pt")
+    source.touch()
+    entry = {"filename": "other.pt", "sha256": "", "urls": []}
+    with patch.dict(MODEL_REGISTRY, {"water": entry, source.name: entry}, clear=True):
+        for name in ("water", Path("water"), source.name, source):
+            assert resolve_model_path(name) == source.name
+
+    deployed = Path("water.pt2")
+    deployed.touch()
+    with pytest.raises(ValueError, match=r"Ambiguous.*water.pt.*water.pt2"):
+        resolve_model_path("water")
+    assert resolve_model_path("water", suffixes=(".pt",)) == source.name

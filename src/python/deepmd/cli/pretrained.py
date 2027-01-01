@@ -18,21 +18,28 @@ from .arguments import (
 
 
 def add_command(commands: argparse._SubParsersAction) -> None:
-    """Offer downloads only when the registry contains verified models."""
+    """List verified sources and explain how to proceed without a registry."""
     names = available_model_names()
-    if not names:
-        return
+    guidance = (
+        "Print the verified model path, reusing a valid cached file."
+        if names
+        else "No verified models are listed. Supply a local .pt file directly."
+    )
     parser = command(
-        commands, "pretrained", _download, "Fetch a registered pretrained model."
+        commands,
+        "pretrained",
+        _download,
+        "Fetch a registered pretrained model.",
+        example=guidance,
     )
     actions = parser.add_subparsers(dest="pretrained_command", required=True)
     download = actions.add_parser(
         "download",
         help="Download a model and verify its checksum.",
-        description="Print the verified model path, reusing a valid cached file.",
+        description=guidance,
     )
     add_log_arguments(download, suppress_defaults=True)
-    download.add_argument("MODEL", choices=names, help="Registered model name.")
+    download.add_argument("MODEL", choices=names or None, help="Registered model name.")
     download.add_argument(
         "--cache-dir", type=Path, help="Directory for downloaded models."
     )
