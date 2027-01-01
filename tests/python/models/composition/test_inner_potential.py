@@ -83,7 +83,7 @@ def test_energy_and_force_at_the_cutoff(mode: str, precision: str) -> None:
     import torch
 
     pot = InnerPotential(["O"], mode=mode, precision=precision)
-    assert pot.pair_table.dtype == np.dtype(precision)
+    assert to_numpy_array(pot.pair_table).dtype == np.dtype(precision)
     end = _end_radius(pot, 0, 0)
     evaluation_end = float(np.asarray(end, dtype=precision))
     amplitude, rate = _pair_series(pot, 0, 0)
@@ -121,23 +121,27 @@ def test_pair_table_must_be_representable_in_compute_precision() -> None:
 
 def test_single_precision_pairs_keep_the_double_precision_sum() -> None:
     """The energy at a center is the FP64 sum of its incident half-pairs."""
+    import torch
+
     model = InnerPotentialAtomicModel(["O", "H"], rcut=3.0, precision="float32")
-    types = np.array([0, 1, 0])
-    coords = np.array([[0, 0, 0], [0.2, 0, 0], [0, 0.5, 0]], dtype=np.float32)
-    edges = np.array([[1, 2, 0, 0], [0, 0, 1, 2]])
+    coords = model.potential.pair_table.new_tensor(
+        [[0, 0, 0], [0.2, 0, 0], [0, 0.5, 0]]
+    )
+    types = torch.tensor([0, 1, 0], device=coords.device)
+    edges = types.new_tensor([[1, 2, 0, 0], [0, 0, 1, 2]])
     vectors = coords[edges[0]] - coords[edges[1]]
 
-    def energy(mask: list[bool]) -> np.ndarray:
+    def energy(mask: list[bool]) -> torch.Tensor:
         graph = NeighborGraph(
-            n_node=np.array([3]),
+            n_node=types.new_tensor([3]),
             edge_index=edges,
             edge_vec=vectors,
-            edge_mask=np.array(mask * 2),
+            edge_mask=torch.tensor(mask * 2, device=coords.device),
         )
-        return model.forward_common_atomic_graph(graph, types)["energy"]
+        return model(graph, types)["energy"]
 
     expected = energy([True, False]) + energy([False, True])
-    np.testing.assert_array_equal(energy([True, True]), expected)
+    torch.testing.assert_close(energy([True, True]), expected, rtol=0.0, atol=0.0)
 
 
 def test_edge_mask_zeroes_edges():
@@ -205,7 +209,7 @@ def _pair_series(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Amplitudes in eV Å and decay rates in Å⁻¹ of one ordered type pair."""
     stride = pot.ntypes + 1
-    row = np.asarray(pot.pair_table)[ia * stride + ib, :8]
+    row = to_numpy_array(pot.pair_table)[ia * stride + ib, :8]
     return row[:4], row[4:]
 
 
@@ -244,7 +248,7 @@ def test_nlh_screening_and_decay() -> None:
     pot = InnerPotential(type_map=_ALL_ELEMENTS, mode="nlh")
     charge = np.arange(1, 119, dtype=float)
     ntypes = len(_ALL_ELEMENTS)
-    table = np.asarray(pot.pair_table)[:, :8].reshape(ntypes + 1, ntypes + 1, 8)
+    table = to_numpy_array(pot.pair_table)[:, :8].reshape(ntypes + 1, ntypes + 1, 8)
     amp, rate = table[:ntypes, :ntypes, :4], table[:ntypes, :ntypes, 4:]
     assert amp.min() >= 0.0
     assert np.all(np.isfinite(rate))
@@ -304,7 +308,7 @@ def test_nlh_damaged_archive_pairs_match_their_neighbors():
 def test_symmetric_pairs_and_zero_padding(mode: str) -> None:
     """Swapping two types leaves the row unchanged and padding rows vanish."""
     pot = InnerPotential(type_map=["H", "O", "U"], mode=mode)
-    table = np.asarray(pot.pair_table).reshape(4, 4, -1)
+    table = to_numpy_array(pot.pair_table).reshape(4, 4, -1)
     np.testing.assert_array_equal(table, np.swapaxes(table, 0, 1))
     np.testing.assert_array_equal(table[3], 0.0)
     np.testing.assert_array_equal(table[:, 3], 0.0)
@@ -322,7 +326,9 @@ def test_nlh_change_type_map_rebuilds_from_symbols(options: dict) -> None:
         assert pot.pair_table.shape == ((len(symbols) + 1) ** 2, 16)
         np.testing.assert_allclose(_pair_series(pot, 1, 0)[0], original, rtol=1e-12)
         fresh = InnerPotential(type_map=symbols, mode="nlh", **options)
-        np.testing.assert_array_equal(pot.pair_table, fresh.pair_table)
+        np.testing.assert_array_equal(
+            to_numpy_array(pot.pair_table), to_numpy_array(fresh.pair_table)
+        )
 
 
 def test_nlh_provenance_records_the_source_and_the_modification():
@@ -505,34 +511,25 @@ def test_rejected_type_map_change_leaves_the_model_unchanged():
     model = InnerPotentialAtomicModel(
         ["O", "H"], mode="zbl", rcut=4.0, sel=8, truncation=1.2
     )
-    table = np.asarray(model.potential.pair_table).copy()
+    table = to_numpy_array(model.potential.pair_table).copy()
     with pytest.raises(ValueError, match="cutoff"):
         model.change_type_map(["O", "H", "Cs"])
     assert model.get_type_map() == ["O", "H"]
     assert model.potential.type_map == ["O", "H"]
-    np.testing.assert_array_equal(np.asarray(model.potential.pair_table), table)
+    np.testing.assert_array_equal(to_numpy_array(model.potential.pair_table), table)
 
 
-@pytest.mark.parametrize("backend", ["numpy", "torch"])
-def test_remap_analytical_pairs(backend: str) -> None:
+def test_remap_analytical_pairs() -> None:
     """Tables, atomic energies and device buffers follow the type map through reload."""
-    if backend == "torch":
-        import torch
+    import torch
 
-        from deepmd.execution.bindings.atomic_model import (
-            InnerPotentialAtomicModel as TensorModel,
-        )
-        from deepmd.execution.runtime import (
-            env,
-        )
+    from deepmd.execution.runtime import (
+        env,
+    )
 
-        model = TensorModel(type_map=["Ni", "O"], rcut=4.0, truncation=1.05).to(
-            env.DEVICE
-        )
-    else:
-        model = InnerPotentialAtomicModel(
-            type_map=["Ni", "O"], rcut=4.0, truncation=1.05
-        )
+    model = InnerPotentialAtomicModel(
+        type_map=["Ni", "O"], rcut=4.0, truncation=1.05
+    ).to(env.DEVICE)
 
     table = model.potential.pair_table
     xp = array_api_compat.array_namespace(table)
@@ -555,9 +552,8 @@ def test_remap_analytical_pairs(backend: str) -> None:
             assert current.get_type_map() == current.potential.type_map == symbols
             assert current.potential.truncation == 1.05
             table = current.potential.pair_table
-            if backend == "torch":
-                assert isinstance(table, torch.Tensor)
-                assert table.device == device
+            assert isinstance(table, torch.Tensor)
+            assert table.device == device
             assert table.shape == ((len(symbols) + 1) ** 2, 16)
             out = current.forward_common_atomic_graph(graph, types)
             np.testing.assert_allclose(

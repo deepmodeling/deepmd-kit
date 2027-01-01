@@ -3,9 +3,6 @@ import dataclasses
 from collections.abc import (
     Callable,
 )
-from contextlib import (
-    nullcontext,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,6 +15,7 @@ if TYPE_CHECKING:
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -47,7 +45,6 @@ from deepmd.dpmodel.conditions import (
     bind_model_charge_spin,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
-    BaseDescriptor,
     CompressionSettings,
     prepare_descriptor_tables,
 )
@@ -60,12 +57,6 @@ from deepmd.dpmodel.elements.output_bias import (
 from deepmd.dpmodel.elements.vacuum_reference import (
     reference_charge_spin,
     reference_spin,
-)
-from deepmd.dpmodel.fitting.base_fitting import (
-    BaseFitting,
-)
-from deepmd.dpmodel.long_range import (
-    BaseLongRange,
 )
 from deepmd.dpmodel.neighbor.graph.graph import (
     isolated_graph,
@@ -95,6 +86,18 @@ from deepmd.dpmodel.stats.env_mat import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.execution.descriptors import (
+    BaseDescriptor,
+)
+from deepmd.execution.heads import (
+    BaseFitting,
+)
+from deepmd.execution.interactions import (
+    BaseLongRange,
+)
+from deepmd.execution.runtime.precision import (
+    descriptor_amp_context,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -702,11 +705,6 @@ class DPAtomicModel(BaseAtomicModel):
         if self.long_range is not None and self.long_range.uses_charge_spin():
             self.long_range.fold_charge_state(self.descriptor.get_default_chg_spin())
 
-    @staticmethod
-    def _descriptor_amp_context(descriptor: BaseDescriptor) -> nullcontext:
-        """Provide the backend precision scope for physical or reference rows."""
-        return nullcontext()
-
     def forward_atomic(
         self,
         extended_coord: Array,
@@ -751,7 +749,7 @@ class DPAtomicModel(BaseAtomicModel):
             raise NotImplementedError(
                 "Long-range and additive site energies require a NeighborGraph."
             )
-        with self._descriptor_amp_context(self.descriptor):
+        with descriptor_amp_context(self.descriptor):
             descriptor, rot_mat, g2, h2, _ = self.descriptor(
                 extended_coord,
                 extended_atype,
@@ -866,7 +864,7 @@ class DPAtomicModel(BaseAtomicModel):
             precision=self.ranked_edge_precision() if ranked else None,
         )
         graph = self._with_query_vacancies(graph)
-        with self._descriptor_amp_context(self.descriptor):
+        with descriptor_amp_context(self.descriptor):
             features = self.descriptor(
                 graph,
                 atype,
@@ -969,6 +967,7 @@ class DPAtomicModel(BaseAtomicModel):
             min(dtype.itemsize for dtype in dtypes),
         )
 
+    @torch.no_grad()
     def fold_vacuum_reference(self) -> None:
         """Fold the vacuum reference so deployment carries no isolated reference atoms.
 
@@ -979,6 +978,15 @@ class DPAtomicModel(BaseAtomicModel):
         so inference never re-evaluates the descriptor on isolated reference
         atoms.
         """
+        from deepmd.execution.vacuum import (
+            can_fold_vacuum_in_fp64,
+            static_vacuum_bias,
+        )
+
+        if can_fold_vacuum_in_fp64(self):
+            self.fitting_net.bias_atom_e = static_vacuum_bias(self)
+            self.fitting_net.vacuum_ref = False
+            return
         fitting = self.fitting_net
         if not fitting.needs_vacuum_descriptor():
             return
@@ -1362,7 +1370,7 @@ class DPAtomicModel(BaseAtomicModel):
         if l1_channels:
             kwargs["return_l1"] = True
         type_embedding = self.descriptor.graph_type_embedding_table()
-        with self._descriptor_amp_context(self.descriptor):
+        with descriptor_amp_context(self.descriptor):
             features = self.descriptor(
                 graph,
                 types,

@@ -13,7 +13,7 @@ from deepmd.dpmodel.descriptor import BaseDescriptor as BaseDescriptorDP
 from deepmd.dpmodel.descriptor.descriptor import (
     DescriptorOp,
 )
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
     matching_weights,
     share_parameters,

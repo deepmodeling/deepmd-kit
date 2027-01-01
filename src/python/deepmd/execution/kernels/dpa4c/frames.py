@@ -15,6 +15,11 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    BaseAtomicModel,
+    DPAtomicModel,
+    LinearEnergyAtomicModel,
+)
 from deepmd.dpmodel.composition import (
     EnergyModel,
     LinearEnergyModel,
@@ -28,11 +33,6 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.neighbor.graph.csr import (
     masked_endpoint_csr,
-)
-from deepmd.execution.bindings.atomic_model import (
-    BaseAtomicModel,
-    DPAtomicModel,
-    LinearEnergyAtomicModel,
 )
 from deepmd.execution.contract import (
     resolve_readout,

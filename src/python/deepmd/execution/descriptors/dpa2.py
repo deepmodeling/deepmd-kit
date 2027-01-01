@@ -5,6 +5,9 @@ from deepmd.dpmodel.descriptor import (
     repformers,
 )
 from deepmd.dpmodel.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2DP
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
@@ -14,9 +17,6 @@ from deepmd.execution.descriptors.dpa1 import (
 )
 from deepmd.execution.descriptors.se_t_tebd import (
     DescrptBlockSeTTebd,
-)
-from deepmd.execution.layers.module import (
-    Module,
 )
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,

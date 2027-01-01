@@ -6,13 +6,13 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
+from deepmd.dpmodel.nn.module import (
+    matching_weights,
+    share_parameters,
+)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     check_saved_indices,
-)
-from deepmd.execution.layers.module import (
-    matching_weights,
-    share_parameters,
 )
 from deepmd.execution.layers.unimol import (
     GaussianLayer,

@@ -16,17 +16,17 @@ from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as InvarFittingDP
 from deepmd.dpmodel.nn.expert_route import (
     expert_parameter_roles,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+    matching_weights,
+    share_parameters,
+)
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
     layer_operations,
 )
 from deepmd.dpmodel.stats.parameters import (
     merge_parameter_moments,
-)
-from deepmd.execution.layers.module import (
-    Module,
-    matching_weights,
-    share_parameters,
 )
 from deepmd.execution.neighbor.exclusions import (
     AtomExclusions,

@@ -10,12 +10,12 @@ from deepmd.dpmodel.long_range import BaseLongRange as BaseLongRangeDP
 from deepmd.dpmodel.long_range.latent_charge import (
     LatentChargeLongRange as LatentChargeLongRangeDP,
 )
-from deepmd.execution.heads import (
-    LatentChargeFitting,
-)
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
     cached_inference_weights,
+)
+from deepmd.execution.heads import (
+    LatentChargeFitting,
 )
 from deepmd.execution.layers.radial import (
     BaseInteractionKernel,

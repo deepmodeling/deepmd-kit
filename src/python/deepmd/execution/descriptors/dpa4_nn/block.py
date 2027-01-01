@@ -29,7 +29,7 @@ from torch.utils.checkpoint import (
 from deepmd.dpmodel.descriptor.dpa4_nn.block import (
     SeZMInteractionBlock as SeZMInteractionBlockDP,
 )
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
 )
 from deepmd.execution.runtime.communication import (

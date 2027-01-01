@@ -10,6 +10,10 @@ from typing import (
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+    PairTabAtomicModel,
+)
 from deepmd.dpmodel.composition import (
     DPModel,
     DPZBLModel,
@@ -18,10 +22,6 @@ from deepmd.dpmodel.composition import (
     SpinModel,
 )
 from deepmd.execution import descriptors as descriptor
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
-    PairTabAtomicModel,
-)
 from deepmd.execution.heads import (
     DipoleFitting,
     DOSFittingNet,

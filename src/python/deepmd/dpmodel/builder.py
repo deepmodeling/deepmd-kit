@@ -21,6 +21,12 @@ from deepmd.config.bridging import (
 from deepmd.config.presets import (
     resolve_model_input,
 )
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+    InnerPotentialAtomicModel,
+    LinearEnergyAtomicModel,
+    PairTabAtomicModel,
+)
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
 )
@@ -68,12 +74,6 @@ from deepmd.dpmodel.stats import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
     assign_case_codes,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
-    InnerPotentialAtomicModel,
-    LinearEnergyAtomicModel,
-    PairTabAtomicModel,
 )
 from deepmd.execution.descriptors import (
     BaseDescriptor,

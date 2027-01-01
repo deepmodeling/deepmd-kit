@@ -21,6 +21,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
@@ -37,9 +40,6 @@ from deepmd.dpmodel.stats.cache import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,

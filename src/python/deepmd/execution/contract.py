@@ -39,7 +39,7 @@ from deepmd.execution.runtime.target import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.bindings.atomic_model import (
+    from deepmd.dpmodel.atomic_model import (
         BaseAtomicModel,
         DPAtomicModel,
         InnerPotential,
@@ -52,6 +52,10 @@ def has_portable_components(atomic: "DPAtomicModel") -> bool:
     An extension can inherit a component's methods and change its equation.
     A hybrid requires an explicit binding for the parent and every child.
     """
+    from deepmd.dpmodel.atomic_model import (
+        BUILTIN_ATOMIC_MODELS,
+    )
+
     fittings = atomic.base_fitting_cls._implementations.values()
     descriptors = atomic.base_descriptor_cls._implementations.values()
 
@@ -62,7 +66,7 @@ def has_portable_components(atomic: "DPAtomicModel") -> bool:
         )
 
     return (
-        type(atomic) in atomic._implementations.values()
+        type(atomic) in BUILTIN_ATOMIC_MODELS
         and type(atomic.fitting_net) in fittings
         and portable(atomic.descriptor)
     )

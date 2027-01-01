@@ -8,7 +8,7 @@ from collections.abc import (
 import torch
 
 from deepmd.dpmodel.descriptor import dpa4c_nn as reference
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
 )
 

@@ -2,7 +2,7 @@
 """Equivariant feed-forward layers for interaction blocks and readout."""
 
 from deepmd.dpmodel.descriptor.dpa4_nn.ffn import EquivariantFFN as EquivariantFFNDP
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
 )
 

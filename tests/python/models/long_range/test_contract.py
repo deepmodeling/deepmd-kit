@@ -10,15 +10,15 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     segment_sum,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,

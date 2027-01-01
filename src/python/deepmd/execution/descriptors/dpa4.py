@@ -26,6 +26,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.nn.expert_route import (
     expert_parameter_roles,
 )
+from deepmd.dpmodel.nn.module import (
+    share_parameters,
+)
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
@@ -37,9 +40,6 @@ from deepmd.execution.descriptors.base_descriptor import (
 )
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
-)
-from deepmd.execution.layers.module import (
-    share_parameters,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,

@@ -25,7 +25,7 @@ def test_atomic_extension_folds_its_own_vacuum_energy() -> None:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.execution.bindings.atomic_model import (
+    from deepmd.dpmodel.atomic_model import (
         DPAtomicModel,
     )
 

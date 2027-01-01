@@ -7,6 +7,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -15,9 +18,6 @@ from deepmd.dpmodel.neighbor.nlist import (
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,

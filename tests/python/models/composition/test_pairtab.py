@@ -11,11 +11,11 @@ from scipy.interpolate import (
     CubicSpline,
 )
 
+from deepmd.dpmodel.atomic_model import (
+    PairTabAtomicModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
-)
-from deepmd.execution.bindings.atomic_model import (
-    PairTabAtomicModel,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,

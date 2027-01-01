@@ -22,7 +22,6 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_take_first_n,
@@ -58,10 +57,6 @@ from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
 )
-from deepmd.dpmodel.neighbor.exclusions import (
-    AtomExclusions,
-    PairExclusions,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_topologies,
@@ -71,6 +66,9 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.neighbor.graph.graph import (
     count_frame_nodes,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -86,12 +84,16 @@ from deepmd.dpmodel.stats.samples import (
     StatSampler,
     map_stat_sampler,
 )
+from deepmd.execution.neighbor.exclusions import (
+    AtomExclusions,
+    PairExclusions,
+)
 from deepmd.files.paths import (
     DPPath,
 )
 
 
-class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic model"):
+class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic model"):
     """Base interface mapping local atomic environments to per-atom outputs.
 
     The local environment includes the selected neighbor indices and the
@@ -108,9 +110,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     fixed_charge_spin: tuple[float, float] | None = None
     uses_output_scale = False
-    _atom_exclusions_cls = AtomExclusions
-    _pair_exclusions_cls = PairExclusions
-    _stat_keys = ("out_bias", "out_std")
+    calibration_buffers = ("out_bias", "out_std")
     out_bias: Array
     out_std: Array
 
@@ -368,12 +368,12 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         set_buffer(self, "out_bias", out_bias)
 
     def __setitem__(self, key: str, value: Array) -> None:
-        if key not in self._stat_keys:
+        if key not in self.calibration_buffers:
             raise KeyError(key)
         set_buffer(self, key, value)
 
     def __getitem__(self, key: str) -> Array:
-        if key not in self._stat_keys:
+        if key not in self.calibration_buffers:
             raise KeyError(key)
         return getattr(self, key)
 
@@ -631,7 +631,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         if not exclude_types:
             self.atom_excl = None
         elif getattr(self, "atom_excl", None) is None:
-            self.atom_excl = self._atom_exclusions_cls(
+            self.atom_excl = AtomExclusions(
                 self.get_ntypes(), exclude_types, like=getattr(self, "out_bias", None)
             )
         else:
@@ -652,7 +652,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         if not exclude_types:
             self.pair_excl = None
         elif getattr(self, "pair_excl", None) is None:
-            self.pair_excl = self._pair_exclusions_cls(
+            self.pair_excl = PairExclusions(
                 self.get_ntypes(), exclude_types, like=getattr(self, "out_bias", None)
             )
         else:
@@ -1059,12 +1059,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         ret_dict["mask"] = xp.astype(atom_mask, xp.int32)
         return ret_dict
 
-    def call(self, *args: Any, **kwargs: Any) -> dict[str, Array]:
-        """Evaluate a graph or preselected neighbor rows in the reference model."""
-        graph = args[0] if args else kwargs.get("graph")
-        if isinstance(graph, NeighborGraph):
-            return self.forward_common_atomic_graph(*args, **kwargs)
-        return self.forward_common_atomic(*args, **kwargs)
+    forward = forward_common_atomic_graph
 
     def get_intensive(self) -> bool:
         """Whether the fitting property is intensive."""
@@ -1418,7 +1413,11 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             )
             return {key: to_numpy_array(value) for key, value in result.items()}
 
-        return model_forward
+        from deepmd.execution.runtime.batch_size import (
+            batch_stat_forward,
+        )
+
+        return batch_stat_forward(model_forward, self.out_bias.device)
 
     def serialize(self) -> dict:
         return {
@@ -1448,7 +1447,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         variables = data.pop("@variables", {})
         obj = cls(**data)
         if obj.uses_output_statistics and obj.output_calibration is not None:
-            required = obj._stat_keys if obj.uses_output_scale else ("out_bias",)
+            required = (
+                obj.calibration_buffers if obj.uses_output_scale else ("out_bias",)
+            )
             for name in required:
                 if name not in variables:
                     raise ValueError(

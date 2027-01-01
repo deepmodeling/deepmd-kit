@@ -22,13 +22,13 @@ from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     project_wigner,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Convolution as SO2ConvolutionDP
+from deepmd.dpmodel.nn.module import (
+    cached_inference_weights,
+)
 from deepmd.execution.kernels.dpa4.so2 import (
     gate_weights,
     mixing_stack_supported,
     uniform_mixer,
-)
-from deepmd.execution.layers.module import (
-    cached_inference_weights,
 )
 from deepmd.execution.runtime.target import (
     backend_device,

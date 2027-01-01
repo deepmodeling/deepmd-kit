@@ -5,6 +5,7 @@ from pathlib import (
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
@@ -30,7 +31,7 @@ def model(tmp_path: Path) -> PairTabAtomicModel:
 
 
 def test_pair_energies_and_reload(model: PairTabAtomicModel) -> None:
-    extended_coord = np.array(
+    extended_coord = model.tab_info.new_tensor(
         [
             [
                 [0.01, 0.01, 0.01],
@@ -48,25 +49,27 @@ def test_pair_energies_and_reload(model: PairTabAtomicModel) -> None:
     )
 
     # nframes=2, nall=4
-    extended_atype = np.array([[0, 1, 0, 1], [0, 0, 1, 1]])
+    extended_atype = torch.tensor(
+        [[0, 1, 0, 1], [0, 0, 1, 1]], device=extended_coord.device
+    )
 
     # nframes=2, nloc=2, nnei=2
-    nlist = np.array([[[1, 2], [0, 2]], [[1, 2], [0, 3]]])
+    nlist = extended_atype.new_tensor([[[1, 2], [0, 2]], [[1, 2], [0, 3]]])
 
     inputs = extended_coord, extended_atype, nlist
-    expected = np.array([[[1.2000], [1.3614]], [[1.2000], [0.4000]]])
-    np.testing.assert_allclose(
+    expected = extended_coord.new_tensor([[[1.2000], [1.3614]], [[1.2000], [0.4000]]])
+    torch.testing.assert_close(
         model.forward_atomic(*inputs)["energy"], expected, rtol=1e-4, atol=1e-4
     )
 
     nlist[0, 0, 1] = -1
     expected[0, 0] = 0.8
     masked = model.forward_atomic(*inputs)["energy"]
-    np.testing.assert_allclose(masked, expected, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(masked, expected, rtol=1e-4, atol=1e-4)
     restored = PairTabAtomicModel.deserialize(model.serialize())
-    np.testing.assert_allclose(restored.tab_data, model.tab_data)
-    np.testing.assert_allclose(restored.tab_info, model.tab_info)
-    np.testing.assert_allclose(
+    torch.testing.assert_close(restored.tab_data, model.tab_data)
+    torch.testing.assert_close(restored.tab_info, model.tab_info)
+    torch.testing.assert_close(
         restored.forward_atomic(*inputs)["energy"], masked, rtol=1e-4, atol=1e-4
     )
 
@@ -74,10 +77,10 @@ def test_pair_energies_and_reload(model: PairTabAtomicModel) -> None:
 def test_periodic_graph(model: PairTabAtomicModel) -> None:
     """An excluded closer pair displaces one image from the selection."""
     model.reinit_pair_exclude([(0, 0)])
-    atype = np.array([[0, 1, -1], [0, 1, 0]])
-    coord = np.zeros((2, 3, 3))
-    coord[:, :, 0] = [0.0, 0.01, 0.005]
-    box = np.tile(np.diag([0.025, 0.1, 0.1]), (2, 1, 1))
+    atype = torch.tensor([[0, 1, -1], [0, 1, 0]], device=model.tab_info.device)
+    coord = model.tab_info.new_zeros((2, 3, 3))
+    coord[:, :, 0] = coord.new_tensor([0.0, 0.01, 0.005])
+    box = torch.diag(coord.new_tensor([0.025, 0.1, 0.1])).repeat(2, 1, 1)
     frames = coord, atype, box, model.get_rcut()
     graph = build_bounded_graph(
         *frames,
@@ -88,7 +91,12 @@ def test_periodic_graph(model: PairTabAtomicModel) -> None:
     result = model.forward_common_atomic_graph(graph, atype.ravel())
     # Both H-O images at 0.01 and 0.015 contribute in the first frame.
     # The second frame selects the 0.005 H-H pair before excluding it.
-    np.testing.assert_allclose(result["energy"][:, 0], [1.3, 1.3, 0.0, 0.8, 1.8, 1.0])
+    torch.testing.assert_close(
+        result["energy"][:, 0],
+        coord.new_tensor([1.3, 1.3, 0.0, 0.8, 1.8, 1.0]),
+        rtol=1e-7,
+        atol=0.0,
+    )
 
     for incompatible in (
         build_neighbor_graph(*frames, pair_excl=model.pair_excl),
@@ -110,17 +118,20 @@ def test_rounded_last_interval(
     assert "does not decay to zero at rcut" not in caplog.text
 
     path = tmp_path / "pairs.txt"
-    coord = np.zeros((3, 2, 3))
-    atype = np.zeros((3, 2), dtype=np.int64)
-    neighbors = np.tile([[[1], [0]]], (3, 1, 1))
     for start, middle, end in ((1.28, 2.56, 3.84), (0.2, 0.55, 0.9)):
         np.savetxt(path, [[start, 2.0], [middle, 1.0], [end, 0.75]])
         table = PairTabAtomicModel(str(path), rcut=end, sel=1, type_map=["H"])
         assert "does not decay to zero at rcut" in caplog.text
-        coord[:, 1, 0] = [middle, np.nextafter(end, -np.inf), end]
+        coord = table.tab_info.new_zeros((3, 2, 3))
+        atype = torch.zeros((3, 2), dtype=torch.int64, device=coord.device)
+        neighbors = atype.new_tensor([[[1], [0]]]).repeat(3, 1, 1)
+        coord[:, 1, 0] = coord.new_tensor([middle, np.nextafter(end, -np.inf), end])
         energy = table.forward_atomic(coord, atype, neighbors)["energy"]
-        np.testing.assert_allclose(
-            energy.sum(axis=(1, 2)), [1.0, 0.75, 0.0], atol=1e-14
+        torch.testing.assert_close(
+            energy.sum(dim=(1, 2)),
+            coord.new_tensor([1.0, 0.75, 0.0]),
+            rtol=1e-7,
+            atol=1e-14,
         )
 
 
@@ -141,10 +152,12 @@ def test_extrapolation_nonzero_rmax(tmp_path: Path) -> None:
     ):
         table = PairTabAtomicModel(str(path), rcut=cutoff, sel=2, type_map=["S"])
         frames = len(distances)
-        coord = np.zeros((frames, 2, 3))
-        coord[:, 1, 1] = distances
-        atype = np.zeros((frames, 2), dtype=np.int64)
-        neighbors = np.tile([[[1], [-1]]], (frames, 1, 1))
+        coord = table.tab_info.new_zeros((frames, 2, 3))
+        coord[:, 1, 1] = coord.new_tensor(distances)
+        atype = torch.zeros((frames, 2), dtype=torch.int64, device=coord.device)
+        neighbors = atype.new_tensor([[[1], [-1]]]).repeat(frames, 1, 1)
         energy = table.forward_atomic(coord, atype, neighbors)["energy"]
-        np.testing.assert_allclose(energy[:, 0, 0], expected, rtol=1e-4, atol=1e-4)
-        np.testing.assert_array_equal(energy[:, 1, 0], 0.0)
+        torch.testing.assert_close(
+            energy[:, 0, 0], energy.new_tensor(expected), rtol=1e-4, atol=1e-4
+        )
+        assert not torch.count_nonzero(energy[:, 1, 0])

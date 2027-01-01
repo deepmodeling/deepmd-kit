@@ -19,7 +19,7 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
     CONTACT_BIN_SCALE,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampDP
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
 )
 from deepmd.execution.runtime.device import (

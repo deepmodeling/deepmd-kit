@@ -21,6 +21,9 @@ from deepmd.dpmodel.fitting.unimol_pretrain import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.execution.runtime.precision import (
+    descriptor_amp_context,
+)
 
 from .base_atomic_model import (
     BaseAtomicModel,
@@ -114,7 +117,7 @@ class DPUniMolAtomicModel(DPAtomicModel):
             The enabled head outputs and the two norm regularizers.
         """
         del mapping, fparam, aparam, comm_dict, charge_spin
-        with self._descriptor_amp_context(self.descriptor):
+        with descriptor_amp_context(self.descriptor):
             backbone = self.descriptor.forward_tokens(
                 extended_coord, extended_atype, nlist
             )
@@ -138,7 +141,7 @@ class DPUniMolAtomicModel(DPAtomicModel):
         feature_outputs: FeatureOutputs | None = None,
     ) -> dict[str, Array]:
         """Return one prediction per physical atom, retaining all token columns."""
-        with self._descriptor_amp_context(self.descriptor):
+        with descriptor_amp_context(self.descriptor):
             if (
                 feature_outputs is not None
                 and feature_outputs.names == ("descriptor",)

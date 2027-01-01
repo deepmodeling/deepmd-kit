@@ -8,6 +8,7 @@ from .dp_atomic_model import (
     DPAtomicModel,
 )
 from .inner_potential import (
+    InnerPotential,
     InnerPotentialAtomicModel,
 )
 from .linear_atomic_model import (
@@ -21,11 +22,15 @@ from .unimol_atomic_model import (
     DPUniMolAtomicModel,
 )
 
+BUILTIN_ATOMIC_MODELS = frozenset(BaseAtomicModel.get_plugins().values())
+
 __all__ = [
+    "BUILTIN_ATOMIC_MODELS",
     "BaseAtomicModel",
     "DPAtomicModel",
     "DPUniMolAtomicModel",
     "DPZBLLinearEnergyAtomicModel",
+    "InnerPotential",
     "InnerPotentialAtomicModel",
     "LinearEnergyAtomicModel",
     "PairTabAtomicModel",

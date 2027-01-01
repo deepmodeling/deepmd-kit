@@ -9,6 +9,9 @@ from unittest import (
 import pytest
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
@@ -16,9 +19,6 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_bounded_graph,
     graph_from_dense_quartet,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.execution.runtime import (
     env,

@@ -97,6 +97,9 @@ def _canonical_layout(
         The source ordering and fitting networks consumed by the operator,
         or the first condition that prevents the model from using it.
     """
+    from deepmd.dpmodel.atomic_model import (
+        BUILTIN_ATOMIC_MODELS,
+    )
     from deepmd.dpmodel.composition import (
         BUILTIN_MODELS,
     )
@@ -125,10 +128,8 @@ def _canonical_layout(
         )
     if (
         type(model) not in BUILTIN_MODELS
-        or type(atomic_model)
-        not in getattr(atomic_model, "_implementations", {}).values()
-        or type(parts.learned)
-        not in getattr(parts.learned, "_implementations", {}).values()
+        or type(atomic_model) not in BUILTIN_ATOMIC_MODELS
+        or type(parts.learned) not in BUILTIN_ATOMIC_MODELS
         or has_module_hooks(*model.modules())
     ):
         return "the model uses custom components or module hooks"

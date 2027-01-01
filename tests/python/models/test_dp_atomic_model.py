@@ -8,11 +8,11 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.composition import (
     EnergyModel,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,

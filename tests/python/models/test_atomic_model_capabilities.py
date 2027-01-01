@@ -17,13 +17,11 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
-from deepmd.dpmodel.descriptor import (
+from deepmd.execution.descriptors import (
+    DescrptDPA4,
     DescrptSeA,
 )
-from deepmd.dpmodel.descriptor.dpa4 import (
-    DescrptDPA4,
-)
-from deepmd.dpmodel.fitting import (
+from deepmd.execution.heads import (
     InvarFitting,
 )
 

@@ -22,15 +22,15 @@ from deepmd.dpmodel.descriptor.se import (
     prepare_embedding_tables,
 )
 from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DescrptSeAttenV2DP
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     NeighborSelectionState,
 )
 from deepmd.execution.descriptors.se import (
     TabulatedSE,
-)
-from deepmd.execution.layers.module import (
-    Module,
 )
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,

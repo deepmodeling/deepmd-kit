@@ -20,12 +20,12 @@ from typing import (
 from deepmd.dpmodel.descriptor.dpa4_nn import (
     activation,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.execution.kernels.dispatch import (
     triton_infer_level,
     triton_train_level,
-)
-from deepmd.execution.layers.module import (
-    Module,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,

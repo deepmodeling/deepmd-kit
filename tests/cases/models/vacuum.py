@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from deepmd.execution.bindings.atomic_model import (
+from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
 from deepmd.execution.descriptors import (

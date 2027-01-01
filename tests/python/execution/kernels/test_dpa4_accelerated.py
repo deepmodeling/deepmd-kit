@@ -651,7 +651,7 @@ def test_compensated_stack_checks_reloaded_weights(
 @pytest.mark.parametrize("operation", ["load", "share"])
 def test_packed_weights_follow_replaced_parameters(operation: str) -> None:
     """The next inference uses both weight planes of the replacement model."""
-    from deepmd.execution.layers.module import (
+    from deepmd.dpmodel.nn.module import (
         share_parameters,
     )
 

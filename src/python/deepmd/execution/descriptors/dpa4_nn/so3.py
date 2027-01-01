@@ -10,7 +10,7 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4_nn import (
     so3,
 )
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
 )
 

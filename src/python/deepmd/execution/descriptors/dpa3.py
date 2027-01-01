@@ -7,12 +7,12 @@ from deepmd.dpmodel.descriptor import (
     repflows,
 )
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3DP
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     EnvironmentDescriptor,
-)
-from deepmd.execution.layers.module import (
-    Module,
 )
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,

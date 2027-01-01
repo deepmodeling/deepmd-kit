@@ -15,14 +15,14 @@ from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
 
+from deepmd.dpmodel.nn.module import (
+    cached_inference_weights,
+)
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
 from deepmd.execution.contract import (
     has_portable_components,
-)
-from deepmd.execution.layers.module import (
-    cached_inference_weights,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,

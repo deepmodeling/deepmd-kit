@@ -47,12 +47,12 @@ from deepmd.dpmodel.descriptor.features import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.execution.descriptors.base_descriptor import (
-    DescriptorModule,
-)
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     share_parameters,
     unshare_parameters,
+)
+from deepmd.execution.descriptors.base_descriptor import (
+    DescriptorModule,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,

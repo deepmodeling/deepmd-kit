@@ -39,6 +39,9 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_TRUNCATION,
     truncation_fraction,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.dpmodel.options.interactions import (
     SUPPORTED_INNER_MODES,
 )
@@ -222,7 +225,7 @@ def nlh_provenance() -> dict[str, Any]:
         return json.loads(str(data["meta"]))
 
 
-class InnerPotential:
+class InnerPotential(Module):
     r"""Analytical close-contact pair potential.
 
     Every supported potential is a screened Coulomb series in the pair
@@ -409,8 +412,6 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         If the potential ends at or beyond ``rcut`` for some pair.
     """
 
-    _potential_cls = InnerPotential
-
     def __init__(
         self,
         type_map: list[str],
@@ -422,7 +423,7 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         **kwargs: Any,
     ) -> None:
         super().__init__(type_map, **kwargs)
-        self.potential = self._potential_cls(
+        self.potential = InnerPotential(
             type_map=list(type_map),
             mode=mode,
             truncation=truncation,

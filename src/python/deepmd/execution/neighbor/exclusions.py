@@ -9,7 +9,7 @@ import torch
 
 from deepmd.dpmodel.neighbor.exclusions import AtomExclusions as AtomExclusionsDP
 from deepmd.dpmodel.neighbor.exclusions import PairExclusions as PairExclusionsDP
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
 )
 

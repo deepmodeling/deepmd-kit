@@ -820,11 +820,11 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
     monkeypatch: pytest.MonkeyPatch, channels: int
 ) -> None:
     """An FP64 analytical term declines FP32 fused/canonical paths and keeps FP64 accuracy."""
+    from deepmd.dpmodel.atomic_model import (
+        InnerPotentialAtomicModel,
+    )
     from deepmd.execution.bindings import (
         forward,
-    )
-    from deepmd.execution.bindings.atomic_model import (
-        InnerPotentialAtomicModel,
     )
     from deepmd.execution.geometry.batch import (
         build_batch_graph,

@@ -31,6 +31,9 @@ from deepmd.dpmodel.model.atomic_binding import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.dpmodel.output_def import (
     OutputRequest,
     get_deriv_name,
@@ -55,9 +58,6 @@ from deepmd.execution.geometry.virial import (
 )
 from deepmd.execution.kernels.dispatch import (
     fused_energy_force_enabled,
-)
-from deepmd.execution.layers.module import (
-    Module,
 )
 from deepmd.execution.programs.compiler import (
     has_differentiable_input,
@@ -92,6 +92,9 @@ def _fused_energy_force_graph(
     spin: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor] | None:
     """Evaluate fused inference with the atomic masks and folded reference bias."""
+    from deepmd.dpmodel.atomic_model import (
+        BUILTIN_ATOMIC_MODELS,
+    )
     from deepmd.dpmodel.composition import (
         BUILTIN_MODELS,
     )
@@ -104,8 +107,8 @@ def _fused_energy_force_graph(
     learned, pair_potential = parts
     if (
         type(model) not in BUILTIN_MODELS
-        or type(am) not in getattr(am, "_implementations", {}).values()
-        or type(learned) not in getattr(learned, "_implementations", {}).values()
+        or type(am) not in BUILTIN_ATOMIC_MODELS
+        or type(learned) not in BUILTIN_ATOMIC_MODELS
         or has_module_hooks(*model.modules())
     ):
         return None

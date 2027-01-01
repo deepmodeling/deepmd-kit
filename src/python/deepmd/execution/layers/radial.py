@@ -6,7 +6,7 @@ import torch
 from deepmd.dpmodel.long_range import (
     kernel,
 )
-from deepmd.execution.layers.module import (
+from deepmd.dpmodel.nn.module import (
     Module,
     matching_weights,
     share_parameters,

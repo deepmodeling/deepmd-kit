@@ -106,7 +106,7 @@ def cached_inference_weights[Packed](
 
 
 class Module(torch.nn.Module):
-    """A production component sharing a portable implementation in its MRO.
+    """Own parameters, persistent buffers and derived inference values.
 
     PyTorch initializes the module containers before passing the original
     arguments to the physical layer. Constructors bind individual fields at

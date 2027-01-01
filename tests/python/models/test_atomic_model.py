@@ -9,17 +9,17 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+    DPZBLLinearEnergyAtomicModel,
+    PairTabAtomicModel,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 from deepmd.execution import (
     descriptors,
     heads,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
-    DPZBLLinearEnergyAtomicModel,
-    PairTabAtomicModel,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,

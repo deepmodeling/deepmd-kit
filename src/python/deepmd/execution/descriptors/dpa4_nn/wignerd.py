@@ -22,12 +22,12 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator as WignerDCalculatorDP,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.execution.kernels.dispatch import (
     triton_infer_level,
     use_cutile_infer,
-)
-from deepmd.execution.layers.module import (
-    Module,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,

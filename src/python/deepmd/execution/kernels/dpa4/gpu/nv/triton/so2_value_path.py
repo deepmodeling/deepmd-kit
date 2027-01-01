@@ -30,14 +30,14 @@ from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
 
+from deepmd.dpmodel.nn.module import (
+    cached_inference_weights,
+)
 from deepmd.execution.kernels.dpa4.so2 import (
     mixing_weights,
     rotate_mix_supported,
     value_path_supported,
     value_radial_inputs,
-)
-from deepmd.execution.layers.module import (
-    cached_inference_weights,
 )
 
 from . import (

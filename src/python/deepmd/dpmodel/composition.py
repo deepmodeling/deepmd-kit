@@ -7,6 +7,12 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+    DPUniMolAtomicModel,
+    DPZBLLinearEnergyAtomicModel,
+    LinearEnergyAtomicModel,
+)
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
@@ -24,12 +30,6 @@ from deepmd.dpmodel.model.native_spin_model import (
 )
 from deepmd.dpmodel.model.unimol_pretrain_model import (
     UniMolPretrainOutput,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
-    DPUniMolAtomicModel,
-    DPZBLLinearEnergyAtomicModel,
-    LinearEnergyAtomicModel,
 )
 from deepmd.execution.bindings.forward import (
     TorchModel,

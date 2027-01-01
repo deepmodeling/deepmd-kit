@@ -9,6 +9,9 @@ from typing import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.atomic_model import (
+    BaseAtomicModel,
+)
 from deepmd.dpmodel.binding import (
     set_buffer,
 )
@@ -20,9 +23,6 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.dpmodel.spin import (
     Spin,
-)
-from deepmd.execution.bindings.atomic_model import (
-    BaseAtomicModel,
 )
 
 

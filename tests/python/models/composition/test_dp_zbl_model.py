@@ -13,12 +13,12 @@ from deepmd import (
 from deepmd.deploy.freezer import (
     Artifact,
 )
+from deepmd.dpmodel.atomic_model import (
+    PairTabAtomicModel,
+)
 from deepmd.dpmodel.composition import (
     DPZBLModel,
     EnergyModel,
-)
-from deepmd.execution.bindings.atomic_model import (
-    PairTabAtomicModel,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,

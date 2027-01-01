@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from deepmd.execution.bindings.atomic_model import (
+from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
 from deepmd.execution.descriptors import (

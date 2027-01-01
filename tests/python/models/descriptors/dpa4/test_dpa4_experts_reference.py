@@ -20,6 +20,9 @@ from deepmd.config.presets import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
@@ -34,9 +37,6 @@ from deepmd.dpmodel.nn.expert_route import (
     ALL_ELEMENTS,
     ExpertComponent,
     ExpertScenario,
-)
-from deepmd.execution.bindings.atomic_model import (
-    DPAtomicModel,
 )
 
 from .....cases.models.dpa4 import (
