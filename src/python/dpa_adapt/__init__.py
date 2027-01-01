@@ -43,7 +43,7 @@ _LAZY = {
     "extract_descriptors": ".features",
     "MFTFineTuner": ".mft",
     "DPATrainer": ".trainer",
-    "NeuralTask": ".neural",
+    "NeuralModel": ".neural",
 }
 
 __all__ = list(_LAZY)

@@ -100,12 +100,12 @@ error. Ridge and a single MLP provide point estimates only.
 descriptor fixed. Choose `finetune` to update both. Supply separate
 validation systems and use a fresh `output_dir` for each experiment.
 
-Each call to `fit` starts an experiment. The returned `NeuralTask`
+Each call to `fit` starts an experiment. The returned `NeuralModel`
 identifies the numbered online checkpoint published by this run. The
 output directory also holds `result.json` with the checkpoint path,
 SHA-256 digest, downstream task, output name and width, consumed batches
 and applied updates. A run without a newly published checkpoint cannot
-supply a fitted task.
+supply a fitted model.
 
 ```python
 from dpa_adapt import DPATrainer
@@ -120,9 +120,9 @@ trainer = DPATrainer(
     max_steps=2,
     output_dir="adapt-head",
 )
-task = trainer.fit()
-print(task.checkpoint.path)
-metrics = task.evaluate("datasets/qm9/gap/test/*")
+model = trainer.fit()
+print(model.checkpoint.path)
+metrics = model.evaluate("datasets/qm9/gap/test/*")
 assert metrics.n_frames == 3
 ```
 
@@ -140,19 +140,19 @@ contributed to the scores. This distinguishes a missing reference from
 a measured zero. Use `include_arrays=False` for a summary only.
 
 ```python
-from dpa_adapt import NeuralTask
+from dpa_adapt import NeuralModel
 
-task = NeuralTask.load("adapt-head")
-values = task.predict("datasets/qm9/gap/test/*")
+model = NeuralModel.load("adapt-head")
+values = model.predict("datasets/qm9/gap/test/*")
 assert values.shape == (3, 1)
-print(task.evaluate("datasets/qm9/gap/test/*", include_arrays=False))
+print(model.evaluate("datasets/qm9/gap/test/*", include_arrays=False))
 ```
 
 Each operation checks the recorded digest before using the weights.
 Adding a higher-numbered file leaves the selection unchanged. Replacing
 the bound checkpoint with different contents raises an error. For a
-supported deployment target, `task.freeze("adapt-gap.pt2")` exports
-the same downstream task. The gap is in eV in both files.
+supported deployment target, `model.freeze(destination="adapt-gap.pt2")` exports
+the same downstream model. The gap is in eV in both files.
 
 ```sh
 dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test
@@ -189,7 +189,7 @@ default `aux_prob` of 0.5, the probability of drawing the auxiliary task
 is 1/2 for a property target and 1/3 for an energy target.
 
 Read the normalized sampling weights under `probabilities` in `result.json`. A saved task may have received no direct supervision.
-Check its training metrics before comparing results. The `NeuralTask`
+Check its training metrics before comparing results. The `NeuralModel`
 returned by `fit` selects the downstream output for prediction, evaluation
 and deployment. Energy evaluation compares total energies in eV.
 

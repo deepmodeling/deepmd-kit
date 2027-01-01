@@ -107,18 +107,18 @@ together. Prediction checks the recorded digest and reads only the
 required structure and condition columns. It works without `source.pt`.
 
 ```python
-from dpa_adapt import NeuralTask
+from dpa_adapt import NeuralModel
 
-task = NeuralTask.load("gap-head")
-print(task.checkpoint.path, task.task)
-values = task.predict("valid/*")
-print(task.evaluate("valid/*", include_arrays=False))
+model = NeuralModel.load("gap-head")
+print(model.checkpoint.path, model.task)
+values = model.predict("valid/*")
+print(model.evaluate("valid/*", include_arrays=False))
 ```
 
 To train a DPA3 property model from scratch in Python, use
 `DPATrainer` with `type_map`, `property_name`, `train_systems` and
 `valid_systems`. Omit `pretrained` and keep `freeze_backbone=False`.
-Its `fit()` returns the same kind of `NeuralTask`.
+Its `fit()` returns the same kind of `NeuralModel`.
 
 - Use `--no-intensive` for an extensive property summed over atoms.
   For a vector label, supply one array with shape `(n_frames, task_dim)`

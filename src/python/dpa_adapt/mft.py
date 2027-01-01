@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     )
 
     from dpa_adapt.neural import (
-        NeuralTask,
+        NeuralModel,
     )
 
 _ENER_LOSS = {
@@ -424,7 +424,7 @@ class MFTFineTuner(TrainingSchedule):
         valid_data: str | list[str] | None = None,
         *,
         process_group: ProcessGroup | None = None,
-    ) -> NeuralTask:
+    ) -> NeuralModel:
         """Fit on downstream and auxiliary systems with optional downstream validation."""
         aux_batch, downstream_batch = self._batch_sizes()
         train_cfg, train_systems = prepare_data_split(

@@ -11,13 +11,10 @@ import pytest
 from dpa_adapt import (
     DPATrainer,
     MFTFineTuner,
-    NeuralTask,
+    NeuralModel,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
-)
-from dpa_adapt.evaluation import (
-    ReadoutTester,
 )
 from dpa_adapt.scoring import (
     regression_scores,
@@ -244,30 +241,43 @@ def test_trainer_evaluate_streams_without_concatenation(
         batch_size=1,
         output_dir=str(tmp_path / "out"),
     )
-    task = trainer.fit()
-    manifest = task.checkpoint.path.with_name("manifest_train.txt")
+    trained = trainer.fit()
+    manifest = trained.checkpoint.path.with_name("manifest_train.txt")
     assert manifest.read_text().splitlines() == [sys_a]
     order = [sys_b, str(training), sys_b]
-    full = task.evaluate(order)
+    full = trained.evaluate(order)
     assert full.n_frames == 7
     assert full.n_systems == 3
     expected_labels = np.vstack((labels_b, labels_a, labels_b))
     np.testing.assert_array_equal(full.labels, expected_labels)
     assert full.predictions.shape == expected_labels.shape
 
-    evaluate_chunk = ReadoutTester.evaluate_chunk
+    from collections.abc import (
+        Iterator,
+    )
+
+    from deepmd import (
+        infer,
+    )
+    from deepmd.data.dataset import (
+        Dataset,
+    )
+    from deepmd.infer.test import (
+        PredictionBatch,
+    )
+
+    predict = infer.iter_predictions
     chunks = []
 
     def check_summary(
-        tester: ReadoutTester, data: object, test_data: dict, context: object
-    ) -> dict:
-        chunks.append(len(test_data["levels"]))
-        totals = evaluate_chunk(tester, data, test_data, context)
-        assert not tester.predictions and not tester.labels
-        return totals
+        session: infer.Session, dataset: Dataset, **kwargs: object
+    ) -> Iterator[PredictionBatch]:
+        for part in predict(session, dataset, **kwargs):
+            chunks.append(len(part.selection))
+            yield part
 
-    monkeypatch.setattr(ReadoutTester, "evaluate_chunk", check_summary)
-    streamed = task.evaluate(order, include_arrays=False)
+    monkeypatch.setattr(infer, "iter_predictions", check_summary)
+    streamed = trained.evaluate(order, include_arrays=False)
     assert chunks == [2, 2, 1, 2]
 
     diff = full.predictions - expected_labels
@@ -318,12 +328,12 @@ def test_training_result_identity(
         return run(config, **kwargs)
 
     monkeypatch.setattr(train, "run", publish_elsewhere)
-    task = trainer.fit()
-    assert task.checkpoint.path == directory / "online-1.pt"
-    assert task.task is None
+    trained = trainer.fit()
+    assert trained.checkpoint.path == directory / "online-1.pt"
+    assert trained.task is None
     record = directory / "result.json"
     saved = record.read_bytes()
-    published = train.TrainingResult(1, 1, task.checkpoint, (None,))
+    published = train.TrainingResult(1, 1, trained.checkpoint, (None,))
     for result, error, message in (
         (replace(published, final_checkpoint=None), RuntimeError, "no new checkpoint"),
         (replace(published, tasks=("Default",)), ValueError, "training tasks"),
@@ -338,11 +348,11 @@ def test_training_result_identity(
     trainer.seed += 1
     monkeypatch.setattr(train, "run", run)
     other = trainer.fit()
-    other.checkpoint.path.replace(task.checkpoint.path)
+    other.checkpoint.path.replace(trained.checkpoint.path)
     monkeypatch.setattr(train, "run", lambda *a, **k: published)
     with pytest.raises(ValueError, match="contents changed"):
         trainer.fit()
-    for bound in (task, NeuralTask.load(directory)):
+    for bound in (trained, NeuralModel.load(directory)):
         with pytest.raises(ValueError, match="contents changed"):
             bound.predict(systems_npy)
     assert record.read_bytes() == saved
@@ -359,15 +369,40 @@ def test_summary_variance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     const = np.full(3, 0.1)
     system = write_system(tmp_path / "const", levels=const)
     assert np.isnan(regression_scores(np.zeros(3), const)[2])
-    tester = ReadoutTester(
-        predict=lambda coord, box, types, output: {output: np.zeros(len(coord))},
-        label="levels",
-        width=1,
+    trained = _scalar_model(tmp_path, "levels")
+    result = trained.evaluate(str(system), include_arrays=False)
+    assert result.n_frames == 3
+    assert np.isnan(result.r2)
+    assert "labels" not in result and "predictions" not in result
+
+
+def _scalar_model(root: Path, label: str, *, invalid: bool = False) -> NeuralModel:
+    import hashlib
+
+    from deepmd import (
+        checkpoint,
     )
-    tester.evaluate(str(system))
-    assert tester.n_frames == 3
-    assert np.isnan(tester.variance.score())
-    assert not tester.labels and not tester.predictions
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from deepmd.train import (
+        PublishedCheckpoint,
+    )
+    from tests.cases.training.checkpoints import (
+        model_params,
+    )
+
+    params = model_params()
+    params["type_map"] = ["O", "H"]
+    params["fitting_net"].update(type="property", property_name=label, task_dim=1)
+    model = get_model(params)
+    if invalid:
+        # Finite atomic contributions overflow only when summed over the frame.
+        model.get_out_bias().fill_(np.finfo(np.float64).max)
+    path = root / ("invalid.pt" if invalid else f"{label}.pt")
+    checkpoint.write(path, model)
+    published = PublishedCheckpoint(path, hashlib.sha256(path.read_bytes()).hexdigest())
+    return NeuralModel(published, None, label, 1)
 
 
 @pytest.mark.cpu_ci
@@ -386,19 +421,16 @@ def test_masked_readout_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     ]
     meta = {"nframes": 3, "frame_idx_fmt": "012d", "type_map": ["O", "H"]}
     path = write_lmdb(tmp_path / "data.lmdb", meta, frames)
-    tester = ReadoutTester(
-        predict=lambda coord, box, types, output: {output: np.zeros(len(coord))},
-        label="type",
-        width=1,
-    )
-    errors = tester.evaluate(path).metrics
-    assert errors["mae"].value == 2.0 and errors["mae"].weight == 2
+    trained = _scalar_model(tmp_path, "type")
+    scores = trained.evaluate(str(path))
+    assert scores.n_valid == 2
+    np.testing.assert_array_equal(scores.comparable, [True, False, True])
+    errors = scores.predictions[[0, 2], 0] - [1.0, 3.0]
+    assert scores.mae == pytest.approx(np.mean(np.abs(errors)))
     frames[2]["type"] = _array(np.array(np.nan))
     invalid = write_lmdb(tmp_path / "bad.lmdb", meta, frames)
-    with pytest.raises(ValueError, match=r"Non-finite 'type'.*bad\.lmdb.*frame 2"):
-        tester.evaluate(invalid)
-    tester.predict = lambda coord, box, types, output: {
-        output: np.full(len(coord), np.inf)
-    }
-    with pytest.raises(ValueError, match=r"prediction for 'type'.*data\.lmdb.*frame 0"):
-        tester.evaluate(path)
+    with pytest.raises(ValueError, match=r"Non-finite.*type.*bad\.lmdb.*frame 2"):
+        trained.evaluate(str(invalid))
+    invalid_model = _scalar_model(tmp_path, "type", invalid=True)
+    with pytest.raises(ValueError, match=r"prediction for type.*data\.lmdb.*frame 0"):
+        invalid_model.evaluate(str(path))

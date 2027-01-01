@@ -71,9 +71,12 @@ from dpa_adapt._validation import (
 from dpa_adapt.data.loader import (
     training_selection,
 )
+from dpa_adapt.data.samples import (
+    check_condition_sources,
+)
 from dpa_adapt.neural import (
     RESULT_FILE,
-    NeuralTask,
+    NeuralModel,
     is_writer,
 )
 
@@ -316,7 +319,7 @@ def _input_records(
 def _publish_records(
     records: dict[Path, str],
     directory: Path,
-    result: NeuralTask,
+    result: NeuralModel,
     run: train.TrainingResult,
     weights: dict[str, float] | None,
 ) -> None:
@@ -355,6 +358,35 @@ def _publish_records(
         ) from exc
 
 
+def _check_training_columns(
+    model: dict, systems: dict[str, list[str]], task: str | None
+) -> None:
+    """Check the active input and supervision files for each fitted task."""
+    branches = model["model_dict"] if task is not None else {None: model}
+    for name, branch in branches.items():
+        fitting = branch["fitting_net"]
+        conditions = {key for key in ("fparam", "aparam") if fitting.get(f"numb_{key}")}
+        descriptor = branch["descriptor"]
+        if isinstance(descriptor, str):
+            descriptor = model["shared_dict"][descriptor]
+        if any(d.get("add_chg_spin_ebd") for d in descriptor_leaves(descriptor)):
+            conditions.add("charge_spin")
+        if branch.get("spin"):
+            conditions.add("spin")
+        if not conditions:
+            continue
+        targets = (
+            (fitting["property_name"],)
+            if "property_name" in fitting
+            else ("energy", "force", "virial")
+        )
+        if name == task:
+            paths = chain(systems["training_data"], systems.get("validation_data", ()))
+        else:
+            paths = systems["aux_data"]
+        check_condition_sources([Path(path) for path in paths], targets, conditions)
+
+
 def train_model(
     config: dict,
     source: TrainingSource | None,
@@ -363,11 +395,12 @@ def train_model(
     task: str | None = None,
     preserve_descriptor_task: bool = False,
     process_group: ProcessGroup | None = None,
-) -> NeuralTask:
+) -> NeuralModel:
     """Train and publish the downstream identity supplied by this invocation."""
     training = config["training"]
     directory = Path(training["save_ckpt"]).parent.resolve()
     model = config["model"]
+    _check_training_columns(model, systems, task)
     if task is None:
         tasks = (None,)
         input_path = directory / TRAINING_INPUT
@@ -390,7 +423,7 @@ def train_model(
     if run.tasks != tasks:
         raise ValueError(f"Expected training tasks {tasks}, got {run.tasks}.")
     checkpoint = run.final_checkpoint
-    result = NeuralTask(
+    result = NeuralModel(
         checkpoint,
         task,
         fitting.get("property_name", "energy"),

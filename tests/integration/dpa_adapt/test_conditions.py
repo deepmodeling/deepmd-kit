@@ -90,6 +90,15 @@ def test_condition_column_cannot_be_supervised_target(
     (root / "set.000/leak.npy").hardlink_to(root / "set.000/fparam.npy")
     with pytest.raises(ValueError, match="aliases condition"):
         tuner.fit(root, target_key="leak")
+    with pytest.raises(ValueError, match="aliases condition"):
+        DPATrainer(
+            train_systems=systems_npy,
+            valid_systems=systems_npy,
+            type_map=["O", "H"],
+            property_name="leak",
+            fparam_dim=1,
+            max_steps=1,
+        ).fit()
     mapped = np.load(root / "set.000/fparam.npy", mmap_mode="r")
     with pytest.raises(ValueError, match="aliases condition"):
         tuner.fit(root, labels=mapped[:, 0])

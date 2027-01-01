@@ -9,12 +9,19 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd import (
+    checkpoint,
+)
 from deepmd.infer import (
     DeepEval,
+    open_session,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from dpa_adapt import (
     DPATrainer,
-    NeuralTask,
+    NeuralModel,
 )
 
 
@@ -52,9 +59,8 @@ def test_train_selected_descriptor(
             register_optimizer_step_pre_hook,
         )
 
-        with DeepEval(pretrained, head="selected") as source:
-            descriptor = source.get_model().get_descriptor()
-            initial = descriptor.repflows.edge_embd.w.detach().clone()
+        descriptor = checkpoint.read(pretrained).restore("selected").get_descriptor()
+        initial = descriptor.repflows.edge_embd.w.detach().clone()
         gradients = []
 
         def verify_transfer(
@@ -72,12 +78,12 @@ def test_train_selected_descriptor(
             gradients.append(weight.grad.abs().max().item())
 
         with register_optimizer_step_pre_hook(verify_transfer):
-            task = trainer.fit()
+            trained = trainer.fit()
         assert gradients[0] > 0
     else:
-        task = trainer.fit()
-    checkpoint = task.checkpoint.path
-    assert checkpoint == output / "model.ckpt-2.pt"
+        trained = trainer.fit()
+    path = trained.checkpoint.path
+    assert path == output / "model.ckpt-2.pt"
     assert decoy.read_bytes() == b""
     config = json.loads((output / "input.json").read_text())
     expected_map = ["O", "H"] if strategy == "frozen_head" else ["H", "O"]
@@ -99,23 +105,24 @@ def test_train_selected_descriptor(
         "loss_func": "mse",
         "metric": ["mae", "rmse"],
     }
-    with DeepEval(checkpoint) as fitted:
-        if strategy == "frozen_head":
-            # Both like-species pairs are excluded, at different levels of the model.
-            coords = np.zeros((1, 4, 3))
-            coords[0, :, 0] = [0.0, 0.8, 1.5, 2.1]
-            species = ["H", "H", "O", "O"]
-            with DeepEval(pretrained, head="selected") as source:
-                before = source.eval_descriptor(coords, None, [0, 0, 1, 1])
-            after = fitted.eval_descriptor(
-                coords, None, [expected_map.index(t) for t in species]
-            )
-            np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
-        else:
-            updated = fitted.get_model().get_descriptor().repflows.edge_embd.w
-            assert (initial - updated).abs().max() > 1e-8
+    if strategy == "frozen_head":
+        # Both like-species pairs are excluded, at different levels of the model.
+        coords = np.zeros((1, 4, 3))
+        coords[0, :, 0] = [0.0, 0.8, 1.5, 2.1]
+        frames = AtomicFrames(coords, [0, 0, 1, 1], type_map=("H", "O"))
+        with (
+            open_session(pretrained, task="selected") as source,
+            open_session(path) as fitted,
+        ):
+            before = source.predict(frames, features=("descriptor",))["descriptor"]
+            after = fitted.predict(frames, features=("descriptor",))["descriptor"]
+        np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
+    else:
+        descriptor = checkpoint.read(path).restore().get_descriptor()
+        updated = descriptor.repflows.edge_embd.w
+        assert (initial - updated).abs().max() > 1e-8
 
-    result = task.evaluate(systems_npy)
+    result = trained.evaluate(systems_npy)
     np.testing.assert_allclose(result.labels[:, 0], [3.0, 3.4, 3.6])
     assert result.predictions.shape == (3, 1)
     assert result.n_frames == 3
@@ -124,8 +131,8 @@ def test_train_selected_descriptor(
     assert result.mae == pytest.approx(np.mean(np.abs(errors)))
     assert result.rmse == pytest.approx(np.sqrt(np.mean(errors**2)))
     Path(pretrained).unlink()
-    reopened = NeuralTask.load(output)
-    assert reopened == task
+    reopened = NeuralModel.load(output)
+    assert reopened == trained
     (Path(systems_npy[1]) / "set.000/gap.npy").unlink()
     partial = reopened.evaluate(systems_npy)
     np.testing.assert_array_equal(partial.comparable, [True, True, False])
@@ -212,13 +219,13 @@ def test_frozen_contact_geometry(
     )
     # A single short O-H contact would move the data edge of a trainable descriptor.
     np.save(Path(system) / "set.000" / "coord.npy", [[0.0, 0.0, 0.0, 0.8, 0.0, 0.0]])
-    task = trainer.fit()
-    checkpoint = task.checkpoint.path
+    trained = trainer.fit()
+    path = trained.checkpoint.path
     coords = np.zeros((2, 3, 3))
     coords[:, 1:, 0] = [[0.23, 2.0], [1.3, 2.8]]
     with (
         DeepEval(source_path) as source,
-        DeepEval(checkpoint) as fitted,
+        DeepEval(path) as fitted,
     ):
         before = source.eval_descriptor(coords, None, [0, 1, 1])
         after = fitted.eval_descriptor(coords, None, [0, 1, 1])
@@ -226,6 +233,6 @@ def test_frozen_contact_geometry(
             expected = fitted.predict(coords, None, [0, 1, 1], output="gap")["gap"]
     np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
     if canonical:
-        with DeepEval(task.freeze(tmp_path / "head.pt2")) as frozen:
+        with DeepEval(trained.freeze(tmp_path / "head.pt2")) as frozen:
             predicted = frozen.predict(coords, None, [0, 1, 1], output="gap")["gap"]
         np.testing.assert_allclose(predicted, expected, rtol=1e-10, atol=1e-12)

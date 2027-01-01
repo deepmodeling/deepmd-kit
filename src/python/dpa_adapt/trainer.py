@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     )
 
     from dpa_adapt.neural import (
-        NeuralTask,
+        NeuralModel,
     )
 
 
@@ -236,8 +236,8 @@ class DPATrainer(TrainingSchedule):
         config["loss"] = property_loss(self.loss_function)
         return config, selected
 
-    def fit(self, *, process_group: ProcessGroup | None = None) -> NeuralTask:
-        """Train a property model and return its published downstream task."""
+    def fit(self, *, process_group: ProcessGroup | None = None) -> NeuralModel:
+        """Train and return the published downstream property model."""
         if self.train_systems is None or self.valid_systems is None:
             raise ValueError(
                 "Both train_systems and valid_systems are required for fit()."

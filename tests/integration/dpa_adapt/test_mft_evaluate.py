@@ -14,7 +14,7 @@ from deepmd.infer import (
 )
 from dpa_adapt import (
     MFTFineTuner,
-    NeuralTask,
+    NeuralModel,
 )
 
 
@@ -69,7 +69,7 @@ def test_joint_training_and_evaluation(
     assert record["batches_consumed"] == record["updates_applied"] == 2
     Path(pretrained).unlink()
     (output / "model.ckpt-99.pt").touch()
-    selected = NeuralTask.load(output)
+    selected = NeuralModel.load(output)
     assert selected == trained
     result = selected.evaluate(systems_npy[::-1])
     assert result.n_frames == 3
@@ -94,7 +94,7 @@ def test_joint_training_and_evaluation(
 
     with pytest.raises(ValueError, match=r"\.pt2"):
         selected.freeze(tmp_path / "downstream.pth")
-    path = selected.freeze(tmp_path / "downstream.pt2")
+    path = selected.freeze(destination=tmp_path / "downstream.pt2")
     assert path == tmp_path / "downstream.pt2"
     with DeepEval(path) as frozen:
         actual = frozen.eval(coords, cells, [0, 1], fparam=fparam)

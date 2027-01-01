@@ -56,6 +56,7 @@ from dpa_adapt.data.type_map import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
+        Sequence,
     )
 
     import dpdata
@@ -143,10 +144,10 @@ def open_sources(
 
 
 def check_condition_sources(
-    sources: list[Source],
+    sources: Sequence[Source | Path],
     targets: tuple[str, ...],
     conditions: set[str],
-    labels: np.ndarray | None,
+    labels: np.ndarray | None = None,
 ) -> None:
     """Reject label and condition columns referring to the same physical input."""
     if not conditions or (not targets and labels is None):
@@ -159,6 +160,9 @@ def check_condition_sources(
         arrays = [] if supplied is None else [supplied]
         columns: dict[Path, set[str]] = {}
         for src in sources:
+            if isinstance(src, Path):
+                columns.setdefault(src, set()).update(keys)
+                continue
             for key in keys:
                 stored = key
                 if src.system is not None:
