@@ -349,6 +349,32 @@ def test_calculator_input_snapshot() -> None:
     assert calc.check_state(other) == ["charge_spin"]
 
 
+def test_atomic_parameters_follow_atom_order() -> None:
+    """Slicing and in-place edits preserve the association with each atom."""
+    config = _config("dpa4c")
+    config["fitting_net"]["numb_aparam"] = 1
+    model = get_model(config).eval()
+    resample_zero_parameters(model, seed=17, scale=0.05)
+    atoms = Atoms("OH2", positions=[[0, 0, 0], [0.8, 0.5, 0], [0.4, 1.3, 0.5]])
+    atoms.set_array("aparam", np.array([0.25, 0.5, 0.75]))
+    with DeepPot(model) as potential:
+        calc = atoms.calc = DP(potential)
+        initial = atoms.get_potential_energy()
+        atoms.arrays["aparam"][1] = 1.1
+        assert calc.check_state(atoms) == ["aparam"]
+        changed = atoms.get_potential_energy()
+        assert abs(initial - changed) > 1e-6
+        force = atoms.get_forces()
+        order = [2, 0, 1]
+        reordered = atoms[order]
+        reordered.calc = calc
+        assert reordered.get_potential_energy() == pytest.approx(changed)
+        np.testing.assert_allclose(reordered.get_forces(), force[order], atol=1e-6)
+        reordered.info["aparam"] = atoms.arrays["aparam"]
+        with pytest.raises(ValueError, match="aparam"):
+            reordered.get_potential_energy()
+
+
 def test_charge_spin_cache() -> None:
     """Equal-valued booleans and complex inputs cannot reuse a valid prediction."""
     config = _config("dpa4")

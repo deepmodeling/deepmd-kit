@@ -54,6 +54,10 @@ from deepmd.integrations.single_domain import (
 from deepmd.pretrained import (
     resolve_model_path,
 )
+from deepmd.virial import (
+    stress_from_virial,
+    symmetric_part,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -83,6 +87,22 @@ _PROPERTY_OUTPUTS: dict[str, str] = {
 }
 
 
+def _atomic_parameters(atoms: Atoms) -> np.ndarray | None:
+    """Use the per-atom array that ASE slices together with positions."""
+    values = atoms.arrays.get("aparam")
+    provided = atoms.info.get("aparam")
+    if values is None:
+        return None if provided is None else np.asarray(provided)
+    if provided is not None:
+        raise ValueError("Set aparam in either atoms.arrays or atoms.info, not both.")
+    # ASE defines the leading axis as the atom axis, even for scalar rows.
+    if values.ndim == 1:
+        return values[:, None]
+    if values.ndim != 2:
+        raise ValueError(f"Expected aparam rows with shape (N, D), got {values.shape}.")
+    return values
+
+
 class DP(Calculator):
     """Evaluate a DeePMD-kit potential on an ASE structure.
 
@@ -91,14 +111,16 @@ class DP(Calculator):
     checkpoint or program for forces and stress. Portable files use the
     NumPy reference. Call ``calc.reset()`` after editing live model weights.
 
-    Set ``charge_spin``, ``fparam`` and ``aparam`` in ``atoms.info`` when
-    required. Spin models take one three-component initial magnetic moment
-    per atom.
+    Supply ``charge_spin`` and ``fparam`` in ``atoms.info``. Use
+    ``atoms.set_array("aparam", values)`` for atomic parameters that follow
+    atoms when sliced. An ``atoms.info["aparam"]`` entry must already match
+    the current atom order. Spin models take one three-component initial
+    magnetic moment per atom.
 
     Parameters
     ----------
     model : str, Path or DeepPot
-        Model path, registered name, or an existing predictor. A predictor
+        Model path or an existing predictor. A predictor
         retains its selected head, compilation and neighbor settings.
     label : str, optional
         calculator label, by default "DP"
@@ -244,7 +266,7 @@ class DP(Calculator):
             self.ignored_changes.add("initial_magmoms")
         self._snapshot: Atoms | None = None
         self._cell: np.ndarray | None = None
-        self._inverse_volume = 0.0
+        self._volume = 0.0
         self._cached_numbers: np.ndarray | None = None
         self._cached_types: np.ndarray | None = None
         self._cached_type_dict: dict[str, int] = {}
@@ -307,10 +329,11 @@ class DP(Calculator):
                 changes.append(name)
         if not self._same_type_map() and "numbers" not in changes:
             changes.append("numbers")
-        if not atoms.info and not previous.info:
-            return changes
         for name in _INFO_INPUTS:
-            old, new = previous.info.get(name), atoms.info.get(name)
+            if name == "aparam":
+                old, new = _atomic_parameters(previous), _atomic_parameters(atoms)
+            else:
+                old, new = previous.info.get(name), atoms.info.get(name)
             if name == "charge_spin" and old is not None and new is not None:
                 new = charge_state_values(new)
             if old is not new and not np.array_equal(old, new):
@@ -420,12 +443,12 @@ class DP(Calculator):
         coord = target.positions.reshape(1, -1)
         if not periodic_axes:
             cell = None
-            inverse_volume = 0.0
+            volume = 0.0
         elif self._cell is not None and np.array_equal(self._cell, target.cell.array):
             cell = self._cell
-            inverse_volume = self._inverse_volume
+            volume = self._volume
         else:
-            inverse_volume = 0.0
+            volume = 0.0
             cell = target.cell.array.copy()
 
         numbers = target.numbers
@@ -457,11 +480,10 @@ class DP(Calculator):
             )
         elif "stress" in requested or "virial" in requested:
             output = (*self._force_outputs, "virial")
-            if cell is not None and not inverse_volume:
+            if cell is not None and not volume:
                 volume = target.get_volume()
                 if not math.isfinite(volume) or volume <= 0:
                     raise ValueError("Stress requires a finite, nonzero cell volume.")
-                inverse_volume = 1.0 / volume
         else:
             output = self._force_outputs
         outputs = self.dp.predict(
@@ -471,7 +493,7 @@ class DP(Calculator):
             output=output,
             charge_spin=target.info.get("charge_spin"),
             fparam=target.info.get("fparam"),
-            aparam=target.info.get("aparam"),
+            aparam=_atomic_parameters(target),
             spin=spin,
         )
 
@@ -491,14 +513,13 @@ class DP(Calculator):
             virial = outputs["virial"][0].reshape(3, 3)
             results["virial"] = virial
             if cell is not None:
-                # ASE uses tensile-positive symmetric stress in Voigt order.
-                stress = -0.5 * (virial + virial.T) * inverse_volume
+                stress = stress_from_virial(symmetric_part(virial), volume)
                 results["stress"] = stress.flat[[0, 4, 8, 5, 2, 1]]
 
         if not system_changes and self.results:
             self._repeated_requests.update(properties)
         self._cell = cell
-        self._inverse_volume = inverse_volume
+        self._volume = volume
         if atype is not self._cached_types:
             self._cached_types = atype
             self._cached_numbers = numbers.copy()
@@ -529,6 +550,8 @@ class SpinFilter(Filter):
             raise ValueError("The model marks no atoms in this structure as magnetic.")
         super().__init__(atoms, mask=mask)
         self._ncoords = len(atoms) if relax_positions else 0
+        self._numbers = atoms.numbers.copy()
+        self._cell = atoms.cell.copy()
 
     def __len__(self) -> int:
         return self._ncoords + super().__len__()
@@ -543,11 +566,26 @@ class SpinFilter(Filter):
             return np.concatenate((get_atomic(**kwargs), magnetic))
         return magnetic
 
+    def _check_active_atoms(self) -> None:
+        if not np.array_equal(self.atoms.numbers, self._numbers):
+            raise ValueError(
+                "The atomic order changed. Rebuild the SpinFilter and optimizer."
+            )
+        if not np.array_equal(self.atoms.cell, self._cell):
+            raise ValueError("The cell changed. Rebuild the SpinFilter and optimizer.")
+        mask = self.atoms.calc.get_property("magnetic_mask", self.atoms)
+        if not np.array_equal(mask, self.index):
+            raise ValueError(
+                "The magnetic atoms changed. Rebuild the SpinFilter and optimizer."
+            )
+
     def get_positions(self) -> np.ndarray:
+        self._check_active_atoms()
         moments = self.atoms.get_initial_magnetic_moments()[self.index]
         return self._pack(self.atoms.get_positions, moments)
 
     def set_positions(self, positions: np.ndarray, **kwargs: Any) -> None:
+        self._check_active_atoms()
         if self._ncoords:
             self.atoms.set_positions(positions[: self._ncoords], **kwargs)
         moments = self.atoms.get_initial_magnetic_moments()
@@ -557,10 +595,6 @@ class SpinFilter(Filter):
     positions = property(get_positions, set_positions)
 
     def get_forces(self, **kwargs: Any) -> np.ndarray:
+        self._check_active_atoms()
         magnetic = self.atoms.calc.get_property("magnetic_forces", self.atoms)
-        mask = self.atoms.calc.get_property("magnetic_mask", self.atoms)
-        if not np.array_equal(mask, self.index):
-            raise ValueError(
-                "The magnetic atoms changed. Rebuild the SpinFilter and optimizer."
-            )
         return self._pack(self.atoms.get_forces, magnetic[self.index], **kwargs)

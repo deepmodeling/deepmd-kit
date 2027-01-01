@@ -38,7 +38,7 @@ def test_stress_symmetrizes_flat_virial() -> None:
     )
     model.get_type_map.return_value = ["H"]
     model.get_ntypes.return_value = 1
-    virial = np.arange(1.0, 10.0).reshape(1, 9)
+    virial = np.array([[1.0, 2.0, 3.0, 6.0, 5.0, 4.0, 9.0, 2.0, 7.0]])
     model.predict.return_value = {
         "energy": np.array([[0.0]]),
         "force": np.zeros((1, 1, 3)),
@@ -50,14 +50,14 @@ def test_stress_symmetrizes_flat_virial() -> None:
     atoms = Atoms(
         "H",
         positions=[[0.0, 0.0, 0.0]],
-        cell=np.eye(3) * 2.0,
+        cell=[2.0, 2.0, 2.5],
         pbc=True,
         calculator=calculator,
     )
 
     np.testing.assert_allclose(
         atoms.get_stress(voigt=True),
-        -np.array([1.0, 5.0, 9.0, 7.0, 5.0, 3.0]) / atoms.get_volume(),
+        [-0.1, -0.5, -0.7, -0.3, -0.6, -0.4],
     )
     properties = atoms.get_properties(["energy", "forces", "stress"])
     np.testing.assert_array_equal(properties["stress"], atoms.get_stress())
@@ -133,9 +133,15 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
             atoms.positions, 0 if relax_positions else initial_positions, atol=1e-6
         )
 
-    atoms.numbers[[0, 1]] = atoms.numbers[[1, 0]]
+    packed = system.get_positions()
+    atoms.calc.type_dict.update(Fe=1, O=0)
     with pytest.raises(ValueError, match="magnetic atoms changed"):
-        system.get_forces()
+        system.get_positions()
+    atoms.calc.type_dict.update(Fe=0, O=1)
+    atoms.numbers[[0, 1]] = atoms.numbers[[1, 0]]
+    with pytest.raises(ValueError, match="atomic order changed"):
+        system.set_positions(packed)
+    np.testing.assert_array_equal(atoms.get_initial_magnetic_moments(), moments)
 
 
 def test_spin_reference_session_exposes_energy_and_mask_only() -> None:
