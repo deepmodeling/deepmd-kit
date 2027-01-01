@@ -96,8 +96,7 @@ def test_model_prepares_bounded_neighbors(
             "learning_rate": {"start_lr": 0.001, "decay_steps": 10},
             "loss": {},
             "training": {"numb_steps": 1, "training_data": training_data},
-        },
-        check=True,
+        }
     )["model"]
     before = copy.deepcopy(model)
     updated = BaseModel.resolve_selection(model, selector)

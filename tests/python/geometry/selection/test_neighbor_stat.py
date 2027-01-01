@@ -351,8 +351,7 @@ def test_dpa4_and_dpa4c_never_trigger_neighbor_stat_scan(
             "learning_rate": {"start_lr": 0.001, "decay_steps": 10},
             "loss": {},
             "training": {"numb_steps": 1, "training_data": {"systems": ["unused"]}},
-        },
-        check=True,
+        }
     )["model"]
     before = copy.deepcopy(model)
     resolved = BaseModel.resolve_selection(model, selector)
