@@ -19,6 +19,12 @@ from deepmd.data.batch import (
     SampleBatch,
     compact_hessian,
 )
+from deepmd.data.fields import (
+    frame_point_count,
+)
+from deepmd.numeric import (
+    is_real_dtype,
+)
 from deepmd.quantities import (
     Axis,
     ObservedValues,
@@ -97,6 +103,8 @@ def _decode(
     rows, data, source = group
     path = source.path
     values = data[key]
+    if key == "charge_spin" and not is_real_dtype(values.dtype):
+        raise ValueError(f"Charge and multiplicity in {path} must be real integers.")
     if (
         spec.value_kind == "index"
         and key != "atype"
@@ -270,10 +278,13 @@ def assemble(
             for rows, data, source in groups:
                 if key not in data:
                     continue
-                width = data[key][0].size // components
+                shape = data[key].shape[1:]
+                if source.format == "lmdb" and len(shape) > 1 and shape[0] == 1:
+                    shape = shape[1:]
+                width = frame_point_count(shape, components, f"{key} in {source.path}")
                 if np.any((points[rows] != 0) & (points[rows] != width)):
                     raise ValueError(
-                        f"Inconsistent point count for {key} in {source.path}"
+                        f"Inconsistent point extents for {key} in {source.path}"
                     )
                 points[rows] = width
         if packed:

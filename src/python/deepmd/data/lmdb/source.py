@@ -233,9 +233,19 @@ class LmdbSource:
         """Release the snapshot without invalidating previously delivered rows."""
         self._resources.close()
 
-    def read_slot_counts(self, frame_indices: np.ndarray) -> np.ndarray:
-        """Read original slot counts in the requested order, including vacancies."""
-        return self.index.atom_counts(self.transaction, frame_indices)
+    def read_slot_counts(self, frame_indices: np.ndarray | None = None) -> np.ndarray:
+        """Cache the complete width table only when a full pass needs it."""
+        if self.slot_counts is not None:
+            return (
+                self.slot_counts
+                if frame_indices is None
+                else self.slot_counts[frame_indices]
+            )
+        counts = self.index.atom_counts(self.transaction, frame_indices)
+        if frame_indices is None:
+            counts.setflags(write=False)
+            self.slot_counts = counts
+        return counts
 
     def read_records(
         self,

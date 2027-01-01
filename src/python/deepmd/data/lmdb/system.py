@@ -12,6 +12,7 @@ from functools import (
     cached_property,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -35,12 +36,20 @@ from deepmd.data.lmdb.sampling import (
     collect_lmdb_sampling_groups,
     compute_block_targets,
 )
+from deepmd.data.lmdb.source import (
+    LmdbSource,
+)
 from deepmd.data.lmdb.validation import (
     LmdbTestDataNlocView,
 )
 from deepmd.data.lmdb.workers import (
     get_lmdb_num_workers,
 )
+
+if TYPE_CHECKING:
+    from deepmd.data.dataset import (
+        Dataset,
+    )
 
 __all__ = ["LmdbDataSystem"]
 
@@ -83,7 +92,7 @@ class LmdbDataSystem:
 
     def __init__(
         self,
-        lmdb_path: str,
+        lmdb_path: str | LmdbSource,
         type_map: list[str] | None,
         batch_size: int | str = "auto",
         auto_prob_style: str | None = None,
@@ -93,6 +102,7 @@ class LmdbDataSystem:
         world_size: int = 1,
         source_index: int = 0,
     ) -> None:
+        self.owned_dataset: Dataset | None = None
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
         self._reader.decode_config.source_index = source_index
 
@@ -259,6 +269,8 @@ class LmdbDataSystem:
         reader = getattr(self, "_reader", None)
         if reader is not None:
             reader.close()
+        if self.owned_dataset is not None:
+            self.owned_dataset.close()
 
     def __del__(self) -> None:
         """Release worker processes during interpreter teardown."""

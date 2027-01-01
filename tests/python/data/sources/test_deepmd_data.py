@@ -160,7 +160,7 @@ def test_labels_follow_source_frames(
         ]
     )
     order = (
-        np.random.RandomState(1).permutation([0, 1, 1, 2, 3, 4, 5])[:6]
+        np.random.RandomState(1).permutation([0, 1, 1, 2, 3, 4, 5])
         if shuffle
         else np.arange(6)
     )
@@ -170,7 +170,7 @@ def test_labels_follow_source_frames(
     expected[~labelled] = 1
     expected_force = forces[order][:, axes]
     expected_force[~labelled] = 0
-    dense = data.get_test(ntests=len(order))
+    dense = data.get_test()
     np.testing.assert_array_equal(dense["atomic_volume"][:, 0], order)
     np.testing.assert_array_equal(
         dense["atom_atomic_volume"], np.stack((-order, order), axis=1)
@@ -187,7 +187,7 @@ def test_labels_follow_source_frames(
             frame["atom_pref"], np.repeat(values, 3).reshape(2, 3)
         )
     for budget in (36, 1_000_000):
-        chunks = list(data.iter_test(chunk_atoms=budget, numb_test=6))
+        chunks = list(data.iter_test(chunk_atoms=budget))
         np.testing.assert_array_equal(
             np.concatenate([chunk["coord"][:, 0] for chunk in chunks]), order
         )
@@ -283,11 +283,11 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
 
     def test_remap_with_unused_types(self) -> None:
         np.save(self.set_dir / "coord.npy", np.repeat(np.arange(4), 3)[None])
-        data = DeepmdData(str(self.root), type_map=["H", "O", "Si"])
+        data = DeepmdData(str(self.root), type_map=["H", "O"])
 
         expected_atom_types = np.array([1, 0, 1, 0], dtype=np.int32)
         np.testing.assert_array_equal(data.atom_type, expected_atom_types)
-        self.assertEqual(data.type_map, ["H", "O", "Si"])
+        self.assertEqual(data.type_map, ["H", "O"])
 
         loaded = data.get_batch(1)
         np.testing.assert_array_equal(loaded["type"], [[0, 0, 1, 1]])

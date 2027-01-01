@@ -7,8 +7,8 @@ from collections.abc import (
 )
 from dataclasses import (
     dataclass,
-    field,
 )
+from dataclasses import field as dataclass_field
 from functools import (
     lru_cache,
 )
@@ -24,21 +24,36 @@ from weakref import (
 
 import numpy as np
 
+from deepmd.data.batch import (
+    FrameSelection,
+    SampleBatch,
+    padded_hessian,
+)
+from deepmd.data.dataset import (
+    BatchReader,
+    Dataset,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
     batch_find_flag,
-    expand_atomic_labels,
     frame_point_count,
 )
 from deepmd.dpmodel.charge_state import (
     check_charge_state_cast,
-    check_charge_state_layout,
 )
 from deepmd.files.paths import (
     DPPath,
 )
-from deepmd.numeric import (
-    is_real_dtype,
+from deepmd.quantities import (
+    ENERGY,
+    FORCE,
+    MAGNETIC_FORCE,
+    VIRIAL,
+    ObservedValues,
+    QuantitySpec,
+)
+from deepmd.structures import (
+    FrameRequirements,
 )
 
 
@@ -121,8 +136,10 @@ class SetColumns:
     directory: DPPath
     nframes: int
     names: dict[str, tuple[str, ...]]
-    _paths: dict[str, DPPath | None] = field(default_factory=dict, init=False)
-    _arrays: dict[str, ref[np.memmap]] = field(default_factory=dict, init=False)
+    _paths: dict[str, DPPath | None] = dataclass_field(default_factory=dict, init=False)
+    _arrays: dict[str, ref[np.memmap]] = dataclass_field(
+        default_factory=dict, init=False
+    )
 
     def column(self, key: str, must: bool) -> Column | None:
         if key not in self._paths:
@@ -139,197 +156,207 @@ class SetColumns:
         return path, array
 
 
-@dataclass(frozen=True)
-class SetRows:
-    """One selection shared by every column of a set."""
-
-    source: SetColumns
-    rows: np.ndarray | None = None
-
-    @property
-    def count(self) -> int:
-        return self.source.nframes if self.rows is None else len(self.rows)
-
-    def read(self, array: np.memmap) -> np.ndarray:
-        """Read the selected frames before dtype conversion or reordering."""
-        if self.rows is None:
-            return array[...]
-        if self.source.nframes == 1:
-            # A single frame may omit its leading frame dimension.
-            return array[...].reshape(1, -1)[self.rows]
-        if array.ndim == 1 and array.size != self.source.nframes:
-            # Flat Cartesian matrices span consecutive scalar entries.
-            return array.reshape(self.source.nframes, -1)[self.rows]
-        return array[self.rows]
-
-    def atom_types(self, natoms: int) -> np.ndarray:
-        """Read the real types of just the selected mixed-type frames."""
-        column = self.source.column("real_atom_types", must=True)
-        assert column is not None
-        path, array = column
-        self._check_shape(path, array, (natoms,))
-        return self.read(array).reshape(self.count, natoms)
-
-    def _check_shape(
-        self,
-        path: DPPath,
-        array: np.memmap,
-        widths: tuple[int, ...],
-    ) -> None:
-        if (
-            self.source.nframes > 1
-            and array.ndim > 1
-            and array.shape[0] != self.source.nframes
-        ) or not any(array.size == self.source.nframes * width for width in widths):
-            raise ValueError(
-                f"Invalid shape {array.shape} in {path}: expected {self.source.nframes} "
-                f"frames of {' or '.join(map(str, widths))} entries"
-            )
-
-    def field(
-        self,
-        key: str,
-        requirement: DataRequirementItem,
-        atom_type: np.ndarray,
-        order: np.ndarray,
-    ) -> tuple[np.float32, np.ndarray]:
-        """Resolve one stored or defaulted column in model atom order."""
-        column = self.source.column(key, requirement.must)
+def batch_columns(
+    dataset: Dataset,
+    requirements: dict[str, DataRequirementItem],
+    type_map: tuple[str, ...] | None,
+) -> BatchReader:
+    """Resolve physical axes and bind one dataset read per training request."""
+    conditions = {}
+    columns = {}
+    selected = {}
+    precision = {}
+    for key, requirement in requirements.items():
+        if requirement.source_policy == "derived":
+            continue
+        name = requirement.source or key
         dtype = requirement.resolved_dtype
-        ndof = requirement.ndof
-        special = requirement.special_shape
-        if special == "frame_major":
-            if column is None:
-                return np.float32(0), np.empty((self.count, 0, ndof), dtype=dtype)
-            path, array = column
-            npoints = grid_extent(path, self.source.nframes, ndof, array.shape)
-            values = self.read(array).reshape(self.count, npoints, ndof)
-        elif special == "hessian":
-            values = self._hessian(column, requirement.default, dtype, order)
+        if dtype.kind == "f":
+            precision[{"coord": "positions", "box": "cell"}.get(name, name)] = (
+                dtype.name
+            )
+        if key in {"coord", "box"}:
+            continue
+        if requirement.special_shape == "hessian":
+            spec = QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²")
+        elif requirement.special_shape == "frame_major":
+            spec = QuantitySpec(("point", requirement.ndof))
         elif requirement.atomic:
-            values = self._atomic(column, requirement, dtype, atom_type, order)
-        elif column is None:
-            values = np.full((self.count, ndof), requirement.default, dtype=dtype)
+            if name == "force" and requirement.ndof == 3:
+                spec = FORCE
+            elif name == "force_mag" and requirement.ndof == 3:
+                spec = MAGNETIC_FORCE
+            else:
+                spec = QuantitySpec(("atom", requirement.ndof))
+            if requirement.type_sel is not None:
+                selected[name] = requirement.type_sel
+        elif name == "energy" and requirement.ndof == 1:
+            spec = ENERGY
+        elif name == "virial" and requirement.ndof == 9:
+            spec = VIRIAL
         else:
-            path, array = column
-            self._check_shape(path, array, (ndof,))
-            values = self.read(array)
-            if key == "charge_spin":
-                check_charge_state_layout(array.shape, real=is_real_dtype(array.dtype))
-                check_charge_state_cast(values, dtype)
-            values = values.reshape(self.count, ndof)
-
-        if requirement.repeat != 1:
-            values = np.repeat(values, requirement.repeat, axis=-1)
-        available = column is not None or requirement.source_policy == "default"
-        if key == "numb_copy" and column is not None:
-            _validate_numb_copy(values, dtype, self.source.directory)
-        values = values.astype(dtype, copy=not values.flags.writeable)
-        return np.float32(available), values
-
-    def _hessian(
-        self,
-        column: Column | None,
-        default: float,
-        dtype: np.dtype,
-        order: np.ndarray,
-    ) -> np.ndarray:
-        width = 3 * len(order)
-        if column is None:
-            return np.full((self.count, width * width), default, dtype=dtype)
-        path, array = column
-        self._check_shape(path, array, (width * width,))
-        values = self.read(array)
-        if np.any(order[1:] < order[:-1]):
-            # Apply the coordinate permutation to both Cartesian axes.
-            axes = (order[:, None] * 3 + np.arange(3, dtype=np.int64)).ravel()
-            values = values.reshape(self.count, width, width)[:, axes[:, None], axes]
-        return values.reshape(self.count, width * width)
-
-    def _atomic(
-        self,
-        column: Column | None,
-        requirement: DataRequirementItem,
-        dtype: np.dtype,
-        atom_type: np.ndarray,
-        order: np.ndarray,
-    ) -> np.ndarray:
-        ndof = requirement.ndof
-        selected = requirement.type_sel
-        full = not requirement.compact
-        natoms = len(order)
-        stored = natoms
-        if selected is not None and column is not None and self.source.nframes:
-            stored = column[1].size // (self.source.nframes * ndof)
-        nsel = stored
-        if selected is not None and (not full or stored != natoms):
-            mask = np.isin(atom_type, selected)
-            counts = np.atleast_1d(mask.sum(axis=-1))
-            if counts.size:
-                nsel = int(counts[0])
-            if np.any(counts != nsel):
-                raise ValueError(
-                    f"Compact labels in {self.source.directory} require the same "
-                    f"number of atoms of types {selected} in each frame. "
-                    "Use full-width labels and output_natoms_for_type_sel=True."
-                )
-        count = natoms if full else nsel
-        if column is None:
-            return np.full(
-                (self.count, count, ndof), requirement.default, dtype=dtype
-            ).reshape(self.count, count * ndof)
-
-        path, array = column
-        widths = (natoms * ndof,) if nsel == natoms else (natoms * ndof, nsel * ndof)
-        self._check_shape(path, array, widths)
-        values = self.read(array).reshape(self.count, stored, ndof)
-        if stored != natoms and full:
-            values = expand_atomic_labels(values, mask)
-        elif count != natoms:
-            if mask.ndim == 2:
-                # Mixed frames keep source order but select different positions.
-                if stored == natoms:
-                    values = values[mask]
-                return values.reshape(self.count, count * ndof)
-            # Fixed types select the same subsequence of the model order.
-            order = order[mask[order]]
-            if stored == nsel:
-                order = np.cumsum(mask)[order] - 1
-        if count != natoms or np.any(order[1:] < order[:-1]):
-            values = values[:, order]
-        return values.reshape(self.count, count * ndof)
+            spec = QuantitySpec((requirement.ndof,))
+        if name in {"fparam", "aparam", "spin", "charge_spin"} or (
+            name == "grid" and requirement.special_shape == "frame_major"
+        ):
+            conditions[name] = spec
+        else:
+            columns[name] = spec
+    return dataset.reader(
+        type_map=type_map,
+        frames=FrameRequirements(conditions=conditions, precision=precision),
+        columns=columns,
+        selected_types=selected,
+    )
 
 
-def _validate_numb_copy(
-    values: np.ndarray,
+def _cartesian_matrices(
+    observations: ObservedValues,
+    types: np.ndarray,
+    order: np.ndarray | None,
+    selection: FrameSelection,
+    source: str,
     dtype: np.dtype,
-    directory: DPPath,
-) -> None:
-    """Ensure stored copy weights are exact non-negative integers in range."""
-    kind = values.dtype.kind
-    if kind not in "iuf":
-        raise ValueError(
-            f"Invalid numb_copy dtype {values.dtype} in {directory}: "
-            "expected non-negative integer counts."
+) -> tuple[np.ndarray, np.ndarray]:
+    """Restore both Cartesian axes to the slot order used by the training loss."""
+    width = 3 * types.shape[1]
+    result = np.zeros((len(selection), width, width), dtype=dtype)
+    provided = np.zeros(len(selection), dtype=bool)
+    if order is not None:
+        axes = (3 * order[:, None] + np.arange(3, dtype=np.int64)).ravel()
+    for index, block in enumerate(observations.values):
+        if block is None:
+            continue
+        matrix = padded_hessian(
+            block,
+            types[index] != -1,
+            types.shape[1],
+            selection.frame_indices[index],
+            source,
         )
-    if kind == "f":
-        if not np.all(np.isfinite(values)):
-            raise ValueError(f"Non-finite numb_copy in {directory}")
-        if np.any(values < 0):
-            raise ValueError(f"Negative numb_copy in {directory}")
-        if np.any(np.floor(values) != values):
-            raise ValueError(f"Non-integer numb_copy in {directory}")
-        if np.issubdtype(dtype, np.integer):
-            # Signed integer upper bound + 1 is an exact power of two in binary
-            # floating point, so strict inequality prevents overflow on cast.
-            limit = float(np.iinfo(dtype).max + 1)
-            if float(np.finfo(values.dtype).max) >= limit and np.any(values >= limit):
-                raise ValueError(f"Out-of-range numb_copy in {directory}")
-        return
-    if kind == "i" and np.any(values < 0):
-        raise ValueError(f"Negative numb_copy in {directory}")
-    if np.issubdtype(dtype, np.integer) and np.any(values > np.iinfo(dtype).max):
-        raise ValueError(f"Out-of-range numb_copy in {directory}")
+        provided[index] = True
+        result[index] = matrix if order is None else matrix[axes[:, None], axes]
+    return result.reshape(len(selection), -1), provided
+
+
+def _field_values(
+    key: str,
+    field: DataRequirementItem,
+    observation: ObservedValues | None,
+    types: np.ndarray,
+    order: np.ndarray | None,
+    selection: FrameSelection,
+    source: str,
+) -> tuple[np.ndarray, np.float32 | np.ndarray]:
+    """Materialize one declared field with its own default and availability."""
+    size = len(selection)
+    dtype = field.resolved_dtype
+    if observation is None:
+        if field.must:
+            raise ValueError(
+                f"Missing required field {key!r} in frame {selection.frame_indices[0]} of {source}"
+            )
+        if field.special_shape == "frame_major":
+            return np.empty((size, 0, field.ndof), dtype=dtype), np.float32(0)
+        if field.special_shape == "hessian":
+            shape = (size, (3 * types.shape[1]) ** 2)
+        else:
+            shape = (
+                (size, types.shape[1], field.ndof)
+                if field.atomic
+                else (size, field.ndof)
+            )
+        values = np.full(shape, field.default, dtype=dtype)
+        present = np.float32(field.source_policy == "default")
+    else:
+        if field.special_shape == "hessian":
+            values, flags = _cartesian_matrices(
+                observation, types, order, selection, source, dtype
+            )
+        else:
+            values = observation.values
+            if key == "charge_spin":
+                check_charge_state_cast(values, dtype)
+            values = values.astype(dtype, copy=False)
+            flags = observation.frame_present
+            if observation.row_present is not None:
+                flags = observation.row_present.any(axis=1)
+        present = np.float32(1)
+        if flags is not None and not flags.all():
+            if field.must:
+                row = int(np.flatnonzero(~flags)[0])
+                raise ValueError(
+                    f"Missing required field {key!r} in frame {selection.frame_indices[row]} of {source}"
+                )
+            if field.source_policy != "default":
+                present = batch_find_flag(flags)
+            if np.any(field.default):
+                values = values.copy()
+                values[~flags] = field.default
+    if field.atomic:
+        if order is not None:
+            values = np.take(values, order, axis=1)
+        if field.compact:
+            source_types = types if order is None else np.take(types, order, axis=1)
+            keep = np.isin(source_types, field.type_sel)
+            counts = keep.sum(axis=1)
+            if np.any(counts != counts[0]):
+                raise ValueError(
+                    f"Compact labels in {source} require equal selected counts"
+                )
+            values = values[keep]
+    if field.special_shape != "frame_major":
+        values = values.reshape(size, -1)
+    if field.repeat != 1:
+        values = np.repeat(values, field.repeat, axis=-1)
+    return values, present
+
+
+def project_batch(
+    sample: SampleBatch,
+    requirements: dict[str, DataRequirementItem],
+    order: np.ndarray | None,
+    source: str,
+    *,
+    include_missing: bool,
+) -> dict[str, Any]:
+    """Place physical quantities on the rectangular axes used by training."""
+    frames = sample.frames
+    size = len(sample.selection)
+    types = frames.atom_types
+    coord = frames.positions
+    sorted_types = types
+    if order is not None:
+        coord = np.take(coord, order, axis=1)
+        sorted_types = np.take(types, order, axis=1)
+    coord = coord.astype(requirements["coord"].resolved_dtype, copy=False)
+    box_dtype = requirements["box"].resolved_dtype
+    box = (
+        np.zeros((size, 9), dtype=box_dtype)
+        if frames.cell is None
+        else frames.cell.reshape(size, 9).astype(box_dtype, copy=False)
+    )
+    data = {
+        "type": sorted_types.astype(np.int32, copy=False),
+        "coord": coord.reshape(size, -1),
+        "box": box,
+        "find_coord": np.float32(1),
+        "find_box": np.float32(frames.cell is not None),
+    }
+    if sample.eligible_frames is not True:
+        data["frame_mask"] = sample.eligible_frames
+    for key, field in requirements.items():
+        if key in {"coord", "box"} or field.source_policy == "derived":
+            continue
+        name = field.source or key
+        value = sample.columns.get(name, frames.conditions.get(name))
+        if not include_missing and field.special_shape == "hessian" and value is None:
+            data["find_" + key] = np.float32(0)
+            continue
+        data[key], data["find_" + key] = _field_values(
+            key, field, value, types, order, sample.selection, source
+        )
+    return data
 
 
 def _merged_column(
@@ -340,6 +367,9 @@ def _merged_column(
     pad_atoms: int | None,
 ) -> np.ndarray:
     """Allocate a destination with neutral padding for unavailable entries."""
+    if key == "frame_mask":
+        # Systems without an eligibility column contribute every drawn frame.
+        return np.ones(nframes, dtype=bool)
     if key.startswith("find_"):
         return np.empty(nframes, dtype=np.float32)
     if field is not None and field.special_shape == "frame_major":

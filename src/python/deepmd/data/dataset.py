@@ -18,6 +18,7 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
+    Protocol,
 )
 
 import numpy as np
@@ -40,7 +41,6 @@ from deepmd.structures import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Iterator,
         Mapping,
         Sequence,
@@ -62,6 +62,14 @@ if TYPE_CHECKING:
     from deepmd.structures import (
         FrameRequirements,
     )
+
+
+class BatchReader(Protocol):
+    """Read a frame selection with all bound columns or a named subset."""
+
+    def __call__(
+        self, selection: FrameSelection, *, columns: Sequence[str] | None = None
+    ) -> SampleBatch: ...
 
 
 def open_dataset(
@@ -99,7 +107,7 @@ def open_dataset(
 class Dataset(AbstractContextManager):
     """Source metadata and shared resources for independent readers."""
 
-    def __init__(self, paths: tuple[Path, ...]) -> None:
+    def __init__(self, paths: tuple[Path, ...], *, set_prefix: str = "set") -> None:
         self.paths = paths
         self._closed = False
         self._load = lru_cache(maxsize=128)(partial(np.load, mmap_mode="r"))
@@ -118,7 +126,7 @@ class Dataset(AbstractContextManager):
                         source = LmdbSource(path)
                         resources.callback(source.close)
                     else:
-                        source = NpySource(path)
+                        source = NpySource(path, set_prefix=set_prefix)
                     sources[identity] = source
                 index.append(sources[identity])
             self.index = tuple(index)
@@ -182,7 +190,7 @@ class Dataset(AbstractContextManager):
         frames: FrameRequirements | None = None,
         columns: Mapping[str, QuantitySpec] | None = None,
         selected_types: Mapping[str, Sequence[int]] | None = None,
-    ) -> Callable[[FrameSelection], SampleBatch]:
+    ) -> BatchReader:
         """Bind the model type order, conditions and requested reference columns.
 
         With no frame requirements the reader returns only the named columns.

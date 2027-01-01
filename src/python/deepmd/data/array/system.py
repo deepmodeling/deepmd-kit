@@ -12,6 +12,9 @@ from fractions import (
 from functools import (
     cached_property,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     Any,
 )
@@ -33,6 +36,9 @@ from deepmd.data.config import (
     check_type_map_consistency,
     is_batch_count,
 )
+from deepmd.data.dataset import (
+    Dataset,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -50,7 +56,7 @@ class DeepmdDataSystem:
 
     def __init__(
         self,
-        systems: list[str],
+        systems: list[str] | Dataset,
         batch_size: int | str | list[int],
         *,
         set_prefix: str = "set",
@@ -67,7 +73,7 @@ class DeepmdDataSystem:
         Parameters
         ----------
         systems
-            Paths to NPY directories in sampling order.
+            Array paths or an indexed dataset shared by the configured sources.
         batch_size
             Frame count per system or the configured atom-budget rule.
         set_prefix
@@ -90,22 +96,40 @@ class DeepmdDataSystem:
         source_indices
             Positions of retained systems in the expanded input list.
         """
-        if not systems:
-            raise ValueError("No systems provided")
-        source = array_source(systems, batch_size)
-        if not source.systems:
-            raise ValueError(f"No system left after applying {batch_size!r}")
-        batch_size = source.batch_size
+        self.owned_dataset: Dataset | None = None
+        if isinstance(systems, Dataset):
+            dataset = systems
+            indices = (
+                source_indices
+                if source_indices is not None
+                else tuple(range(len(dataset.index)))
+            )
+        else:
+            dataset = Dataset(
+                tuple(Path(path).absolute() for path in systems), set_prefix=set_prefix
+            )
+            self.owned_dataset = dataset
+            source = array_source(systems, batch_size, dataset=dataset)
+            indices = source.indices
+            batch_size = source.batch_size
+        if not indices:
+            raise ValueError("No array systems available for batching")
+        if source_indices is not None and len(source_indices) != len(indices):
+            raise ValueError("Each retained system requires one source index.")
+        self.source_indices = np.asarray(
+            indices if source_indices is None else source_indices, dtype=np.int64
+        )
         self.data_systems = [
             DeepmdData(
-                path,
+                dataset,
+                source_index=index,
                 set_prefix=set_prefix,
                 shuffle_test=shuffle_test,
                 type_map=type_map,
                 optional_type_map=optional_type_map,
                 sort_atoms=sort_atoms,
             )
-            for path in source.systems
+            for index in indices
         ]
         self.mixed_type = self.data_systems[0].mixed_type
         if any(system.mixed_type != self.mixed_type for system in self.data_systems):
@@ -136,9 +160,6 @@ class DeepmdDataSystem:
             ]
 
         self.nsystems = len(self.data_systems)
-        self.source_indices = np.asarray(
-            source.indices if source_indices is None else source_indices, dtype=np.int64
-        )
         self.sys_ntypes = max(system.get_ntypes() for system in self.data_systems)
         self.natoms = [system.natoms for system in self.data_systems]
         self.nbatches = [
@@ -408,6 +429,11 @@ class DeepmdDataSystem:
         if not self.data_systems[systems[0]].pbc:
             batch["box"] = None
         return batch
+
+    def close(self) -> None:
+        """Release the underlying source files if this sampler owns the dataset."""
+        if self.owned_dataset is not None:
+            self.owned_dataset.close()
 
     def get_type_map(self) -> list[str]:
         """Get the type map."""

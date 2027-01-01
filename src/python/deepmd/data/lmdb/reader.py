@@ -61,7 +61,7 @@ from deepmd.data.lmdb.layout import (
     BatchLayout,
 )
 from deepmd.data.lmdb.source import (
-    LmdbIndex,
+    LmdbSource,
 )
 from deepmd.data.lmdb.storage import (
     _group_positions_by_value,
@@ -106,8 +106,8 @@ class LmdbDataReader:
 
     Parameters
     ----------
-    lmdb_path : str
-        Path to the LMDB directory.
+    lmdb_path : str or LmdbSource
+        Directory to open or a source borrowed from the training dataset.
     type_map : list[str] or None
         Model element names. A missing map preserves the stored type indices.
     batch_size : int or str
@@ -127,23 +127,26 @@ class LmdbDataReader:
 
     def __init__(
         self,
-        lmdb_path: str,
+        lmdb_path: str | LmdbSource,
         type_map: list[str] | None,
         batch_size: int | str = "auto",
     ) -> None:
         self.batch_rule = BatchRule.parse(batch_size)
         if self.batch_rule.mode == "mixed":
             raise ValueError("The 'mixed' batch_size rule requires NPY systems.")
-        self.lmdb_path = str(Path(lmdb_path).resolve())
-        # Read large metadata records sequentially before opening the
-        # random-read environment for training.
-        self._source = LmdbIndex.read(self.lmdb_path)
-        self._type_map = list(type_map or [])
-        self._decode_config = self._source.decoder(self._type_map)
         with ExitStack() as resources:
-            self._txn = resources.enter_context(self._source.transaction())
+            if isinstance(lmdb_path, LmdbSource):
+                source = lmdb_path
+            else:
+                source = LmdbSource(Path(lmdb_path).resolve())
+                resources.callback(source.close)
+            self.lmdb_path = str(source.path)
+            self._source = source.index
+            self._type_map = list(type_map or [])
+            self._decode_config = self._source.decoder(self._type_map)
+            self._txn = source.transaction
             self.snapshot_id = self._source.snapshot_id
-            orig_frame_nlocs = self._source.atom_counts(self._txn)
+            orig_frame_nlocs = source.read_slot_counts()
             self._resources = resources.pop_all()
         self._closed = False
 

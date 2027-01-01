@@ -2,6 +2,9 @@
 """Copy-weighted training passes for NPY readers."""
 
 import warnings
+from contextlib import (
+    closing,
+)
 from fractions import (
     Fraction,
 )
@@ -80,6 +83,28 @@ def test_filter_reaches_last_copy_weighted_draw(
     np.testing.assert_array_equal(batch["coord"][:, 3], expected)
     assert data.get_batch_pass_length() == pass_length
     np.testing.assert_array_equal(data.get_epoch_batch_counts(1), [epoch])
+
+
+def test_mixed_batches_preserve_frame_eligibility(tmp_path: Path) -> None:
+    """An omitted frame mask retains the source's draws beside a masked source."""
+    systems = []
+    for index in (0, 1):
+        fields = {
+            "coord": np.full((2, 3), float(index)),
+            "box": np.tile(np.eye(3), (2, 1, 1)),
+        }
+        if index == 0:
+            fields["frame_mask"] = np.zeros(2, dtype=bool)
+        systems.append(write_system(tmp_path / str(index), np.array([0]), [fields]))
+    sampling_rng.seed(123)
+    selection = DataSelection({"systems": systems, "batch_size": "mixed:16"})
+    with closing(selection.open(["H"])) as data:
+        batch = next_training_batch(data)
+        sources = batch.selection.source_index
+        assert set(sources) == {0, 1}
+        np.testing.assert_array_equal(batch["frame_mask"], sources == 1)
+        (sample,) = make_stat_input(data, 1)
+        np.testing.assert_array_equal(sample["coord"], np.ones((2, 3)))
 
 
 def test_mixed_batches_preserve_compact_labels(tmp_path: Path) -> None:

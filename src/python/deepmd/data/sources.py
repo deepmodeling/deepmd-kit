@@ -5,11 +5,17 @@ import logging
 from collections.abc import (
     Iterator,
 )
+from contextlib import (
+    ExitStack,
+)
 from dataclasses import (
     dataclass,
 )
 from functools import (
     cached_property,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     TYPE_CHECKING,
@@ -28,6 +34,9 @@ from deepmd.data.config import (
     DataGroupConfig,
     check_type_map_consistency,
     resolve_data_groups,
+)
+from deepmd.data.dataset import (
+    Dataset,
 )
 from deepmd.data.fields import (
     min_pair_dist_requirement,
@@ -113,22 +122,50 @@ class DataSelection:
         """
         if seed is None and world_size > 1:
             seed = 0
+        # The configuration has already expanded each root and preserved
+        # explicit repetitions. Discovering these paths a second time would
+        # also reinsert descendants of systems that contain other systems.
+        paths = tuple(Path(path).absolute() for path in self.systems)
+        with ExitStack() as rollback:
+            dataset = rollback.enter_context(Dataset(paths))
+            sampler = self._bind_sources(
+                dataset,
+                type_map,
+                training=training,
+                seed=seed,
+                rank=rank,
+                world_size=world_size,
+            )
+            sampler.owned_dataset = dataset
+            rollback.pop_all()
+        return sampler
+
+    def _bind_sources(
+        self,
+        dataset: Dataset,
+        type_map: list[str] | None,
+        *,
+        training: bool,
+        seed: int | None,
+        rank: int,
+        world_size: int,
+    ) -> "DeepmdDataSystem | LmdbDataSystem | GroupedDataSystem":
+        """Assign separate cursors to all occurrences in the indexed snapshot."""
         groups = self.groups
-        selectors = int(len(groups) > 1) + sum(
-            len(group.sources) > 1 for group in groups
-        )
+        sources = [group.sources(dataset) for group in groups]
+        selectors = int(len(groups) > 1) + sum(len(items) > 1 for items in sources)
         seeds = iter(data_child_seeds(seed, selectors))
         group_sources = []
         arrays = []
-        for group in groups:
+        for group, items in zip(groups, sources, strict=True):
             margin = (
                 min_pair_dist_requirement(group.min_pair_dist) if training else None
             )
             children = []
-            for source in group.sources:
+            for source in items:
                 if source.format == "deepmd":
                     child = DeepmdDataSystem(
-                        systems=list(source.systems),
+                        systems=dataset,
                         batch_size=source.batch_size,
                         type_map=type_map,
                         sys_probs=group.sys_probs,
@@ -142,7 +179,7 @@ class DataSelection:
                     )
 
                     child = LmdbDataSystem(
-                        source.systems[0],
+                        dataset.index[source.indices[0]],
                         type_map,
                         batch_size=source.batch_size,
                         auto_prob_style=group.auto_prob,
@@ -195,7 +232,7 @@ class DataSelection:
             margin = (
                 min_pair_dist_requirement(group.min_pair_dist) if training else None
             )
-            for source in group.sources:
+            for source in group.sources():
                 for path in source.systems:
                     if source.format == "deepmd":
                         reader = DeepmdData(path, type_map=type_map)

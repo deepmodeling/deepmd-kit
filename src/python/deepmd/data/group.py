@@ -37,6 +37,9 @@ if TYPE_CHECKING:
         Fraction,
     )
 
+    from deepmd.data.dataset import (
+        Dataset,
+    )
     from deepmd.data.fields import (
         DataRequirementItem,
         SampledFrameTransform,
@@ -115,6 +118,7 @@ class GroupedDataSystem:
     ) -> None:
         if not children or len(children) != len(probabilities):
             raise ValueError("Data groups require one probability per nonempty child.")
+        self.owned_dataset: Dataset | None = None
         self.children = tuple(children)
         self._assigned_probabilities = tuple(probabilities)
         self._uniform = uniform
@@ -363,6 +367,8 @@ class GroupedDataSystem:
             close = getattr(child, "close", None)
             if close is not None:
                 close()
+        if self.owned_dataset is not None:
+            self.owned_dataset.close()
 
     def get_model_sampling_size(self) -> int:
         """Sum native data sizes without applying within-task batch probabilities."""

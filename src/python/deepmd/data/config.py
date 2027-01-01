@@ -9,10 +9,8 @@ from collections.abc import (
 from dataclasses import (
     dataclass,
 )
-from functools import (
-    cached_property,
-)
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -32,6 +30,11 @@ from deepmd.files.paths import (
 from deepmd.numeric import (
     is_finite_number,
 )
+
+if TYPE_CHECKING:
+    from deepmd.data.dataset import (
+        Dataset,
+    )
 
 type DataConfig = Mapping[str, Any] | list[Mapping[str, Any]]
 type BatchSize = int | str | list[int]
@@ -167,8 +170,7 @@ class DataGroupConfig:
     min_pair_dist: float
     offset: int
 
-    @cached_property
-    def sources(self) -> list[DataSourceConfig]:
+    def sources(self, dataset: "Dataset | None" = None) -> list[DataSourceConfig]:
         """Preserve source order for both training draws and calibration scans.
 
         Consecutive array systems share a selector. Each LMDB retains its
@@ -192,7 +194,10 @@ class DataGroupConfig:
                 if isinstance(size, list):
                     size = size[start:stop]
                 source = array_source(
-                    self.systems[start:stop], size, offset=self.offset + start
+                    self.systems[start:stop],
+                    size,
+                    offset=self.offset + start,
+                    dataset=dataset,
                 )
                 if source.systems:
                     sources.append(source)
@@ -205,7 +210,11 @@ class DataGroupConfig:
 
 
 def array_source(
-    systems: Sequence[str], batch_size: BatchSize, *, offset: int = 0
+    systems: Sequence[str],
+    batch_size: BatchSize,
+    *,
+    offset: int = 0,
+    dataset: "Dataset | None" = None,
 ) -> DataSourceConfig:
     """Resolve the retained array systems before assigning probabilities.
 
@@ -224,7 +233,11 @@ def array_source(
     indices = []
     sizes = []
     for index, path in enumerate(systems, start=offset):
-        natoms = (DPPath(path) / "type.raw").load_txt(ndmin=1).size
+        natoms = (
+            dataset.index[index].slot_counts
+            if dataset is not None
+            else (DPPath(path) / "type.raw").load_txt(ndmin=1).size
+        )
         if natoms <= rule.size:
             retained.append(path)
             indices.append(index)
