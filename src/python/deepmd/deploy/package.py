@@ -37,6 +37,11 @@ from zipfile import (
     ZipFile,
 )
 
+import numpy as np
+
+from deepmd.files import (
+    InputFile,
+)
 from deepmd.quantities import (
     QuantitySpec,
 )
@@ -243,6 +248,7 @@ class Package:
     info: Manifest
     _archive: ZipFile
     _root: str
+    source_file: InputFile | None
     bindings: dict[tuple[str, torch.device], Callable[..., dict[str, torch.Tensor]]] = (
         field(default_factory=dict)
     )
@@ -415,7 +421,7 @@ def _check_condition(slot: TensorSpec) -> None:
                 not isinstance(pair, tuple)
                 or len(pair) != 2
                 or any(type(x) is not int for x in pair)
-                or pair[0] >= pair[1]
+                or not -(2**63) <= pair[0] < pair[1] < 2**63
                 for pair in slot.index_ranges
             )
         ):
@@ -441,10 +447,11 @@ def _check_condition(slot: TensorSpec) -> None:
         raise ValueError(f"Conflicting default and fixed values for {slot.name}")
     values = slot.fixed_values if slot.fixed_values is not None else slot.default_values
     if values is not None:
+        limit = math.inf if slot.index_ranges else float(np.finfo(slot.dtype).max)
         if (
             slot.name not in ("fparam", "charge_spin")
             or len(values) != width
-            or not all(type(v) in (float, int) and math.isfinite(v) for v in values)
+            or not all(type(v) in (float, int) and abs(v) <= limit for v in values)
         ):
             raise ValueError(f"Invalid constants for {slot.name}")
         if slot.index_ranges and not all(
@@ -537,12 +544,10 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
                 and (entry.device != "cuda" or entry.layout != "candidates")
             )
             or len(entry.neighbor_inputs) not in (0, 3)
-            or (
-                entry.conditions
-                and (
-                    entry.device != "cuda"
-                    or tuple(slot.name for slot in entry.conditions) != ("spin",)
-                )
+            or any(
+                slot.fixed_values is None
+                and (entry.device != "cuda" or slot.name != "spin")
+                for slot in entry.conditions
             )
         ):
             raise ValueError(f"Invalid installed function for {entry.entry_id}")
@@ -761,6 +766,7 @@ def open_package(path: str | Path, *, expected: str | None = None) -> Package:
     """Pin a single file for inspection and all subsequent program reads."""
     with ExitStack() as resources:
         archive = resources.enter_context(ZipFile(path))
+        source_file = InputFile.from_stream(archive.fp)
         records = archive.infolist()
         if not records:
             raise ValueError("Empty deployment archive")
@@ -787,7 +793,7 @@ def open_package(path: str | Path, *, expected: str | None = None) -> Package:
         if expected is not None and info.identity != expected:
             raise ValueError(f"Expected deployment {expected!r}, got {info.identity!r}")
         resources.pop_all()
-        return Package(info, archive, root)
+        return Package(info, archive, root, source_file)
 
 
 def inspect(path: str | Path) -> Manifest:

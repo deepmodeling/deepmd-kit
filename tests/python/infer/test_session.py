@@ -46,8 +46,6 @@ class FrameProperty(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.scale = torch.nn.Parameter(torch.ones(()))
-        self.calls: list[tuple[int, int]] = []
-        self.capacity = 5
 
     def get_type_map(self) -> list[str]:
         return ["H"]
@@ -58,9 +56,6 @@ class FrameProperty(torch.nn.Module):
         def compute(frames: AtomicFrames) -> DirectValues:
             assert not self.training
             positions = frames.positions
-            self.calls.append((int(positions[0, 0, 0]), frames.nframes))
-            if frames.nframes > self.capacity:
-                raise torch.OutOfMemoryError("Insufficient frame workspace")
             result = DirectValues()
             if direct_outputs:
                 result.outputs["descriptor"] = positions[:, 0, :1] * self.scale
@@ -111,8 +106,24 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DP_INFER_BATCH_SIZE", "3")
-    model = FrameProperty().eval()
-    model.capacity = 2
+    calls = []
+    capacity = 2
+
+    class Limited(FrameProperty):
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            computation = super().select_computation(direct_outputs, features)
+
+            def compute(frames: AtomicFrames) -> DirectValues:
+                calls.append((int(frames.positions[0, 0, 0]), frames.nframes))
+                if frames.nframes > capacity:
+                    raise torch.OutOfMemoryError("Insufficient frame workspace")
+                return computation.compute(frames)
+
+            return Computation(compute)
+
+    model = Limited().eval()
     positions = np.zeros((5, 1, 3))
     positions[:, 0, 0] = np.arange(5)
     periodic = np.repeat((np.arange(5) >= 2)[:, None], 3, axis=1)
@@ -120,8 +131,8 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
     names = ("descriptor",)
     with infer.open_session(model, device="cpu") as session:
         result = session.predict(frames, outputs=names, features=names)
-        assert model.calls[:2] == [(0, 2), (2, 3)]
-        assert all(start >= 2 and count < 3 for start, count in model.calls[2:])
+        assert calls[:2] == [(0, 2), (2, 3)]
+        assert all(start >= 2 and count < 3 for start, count in calls[2:])
         np.testing.assert_array_equal(result.outputs["descriptor"][:, 0], np.arange(5))
         np.testing.assert_array_equal(result.features["descriptor"], positions)
         np.testing.assert_array_equal(
@@ -129,7 +140,7 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
         )
         with pytest.raises(torch.OutOfMemoryError):
             session.predict(frames, outputs=names, batch_size=3)
-        model.capacity = 0
+        capacity = 0
         with pytest.raises(OutOfMemoryError, match="Frame 0"):
             session.predict(frames, outputs=names)
 
@@ -357,3 +368,85 @@ def test_packed_vectors_keep_their_row_axes() -> None:
     np.testing.assert_array_equal(result.valid("vectors"), present)
     np.testing.assert_array_equal(result.point_offsets, frames.point_offsets)
     np.testing.assert_array_equal(result.slot_offsets, frames.slot_offsets)
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_borrowed_model_keeps_identity_and_live_bias(training: bool) -> None:
+    from deepmd import (
+        checkpoint,
+    )
+
+    from ...cases.paths import (
+        REFERENCE,
+    )
+
+    saved = checkpoint.read(REFERENCE / "pt_expt" / "hybrid.pt")
+    model = saved.restore().train(training)
+    frames = AtomicFrames(np.array([[0.0, 0, 0], [1.25, 0, 0]]), [0, 1])
+    with infer.open_session(model, device="cpu") as session:
+        before = session.predict(frames, outputs=("energy",))
+        bias = model.get_out_bias()
+        model.set_out_bias(bias + 0.5)
+        after = session.predict(frames, outputs=("energy",))
+        np.testing.assert_allclose(after["energy"], before["energy"] + 1)
+        assert model.get_out_bias() is bias
+        assert model.training == training
+        assert session.source_file is saved.source_file
+
+
+def test_direct_geometry_matches_session_precision() -> None:
+    model = FrameProperty().eval()
+    with infer.open_session(model, device="cpu") as session:
+        evaluate = session.prepare(outputs=("descriptor",))
+        x = torch.eye(3, dtype=session.precision)[None]
+        wrong = x.float() if session.precision == torch.float64 else x.double()
+        types = torch.zeros((1, 3), dtype=torch.int64)
+        with pytest.raises(ValueError, match="positions"):
+            evaluate(AtomicFrames(wrong, types))
+        with pytest.raises(ValueError, match="cell"):
+            evaluate(AtomicFrames(x, types, cell=wrong, pbc=True))
+        model.train()
+        assert evaluate(AtomicFrames(x, types))["descriptor"].item() == 1
+
+
+def test_partial_conditions_use_the_current_default() -> None:
+    from deepmd.dpmodel import (
+        build,
+    )
+
+    from ...cases.models.energy import (
+        energy_model_params,
+    )
+
+    config = energy_model_params()
+    config["fitting_net"].update(numb_aparam=0, default_fparam=[0.25])
+    model = build(config).eval()
+    positions = np.repeat(np.eye(3)[None], 2, axis=0)
+    with infer.open_session(model, device="cpu") as session:
+
+        def energies(**conditions: ObservedValues | np.ndarray) -> np.ndarray:
+            frames = AtomicFrames(positions, [0, 1, 1], conditions=conditions)
+            return session.predict(frames, outputs=("energy",))["energy"]
+
+        current = model.atomic_model.fitting_net.default_fparam_tensor
+        current.fill_(-0.5)
+        expected = energies(fparam=np.array([[-0.5], [0.0]]))
+        assert expected[0] != expected[1]
+        np.testing.assert_allclose(energies(), expected[0])
+        partial = ObservedValues(
+            np.zeros((2, 1)), frame_present=np.array([False, True])
+        )
+        np.testing.assert_allclose(energies(fparam=partial), expected)
+
+
+def test_prediction_precision_is_bound_when_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    settings = infer.prediction_precision("cpu")
+    assert settings.dtype == torch.float32
+    with infer.open_session(FrameProperty(), device="cpu") as session:
+        monkeypatch.setenv("DP_INTERFACE_PREC", "high")
+        assert session.precision == settings.dtype
+        assert infer.prediction_precision("cpu").dtype == torch.float64
+        assert session.device == settings.device

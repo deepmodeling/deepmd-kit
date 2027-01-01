@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import os
 from contextlib import (
     ExitStack,
     contextmanager,
@@ -21,14 +22,20 @@ from threading import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
 )
 
 import torch
 
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 from deepmd.execution.runtime.policy import (
+    infer_activation_checkpointing,
+    infer_amp_enabled,
     infer_matmul_precision,
 )
 
@@ -38,6 +45,48 @@ if TYPE_CHECKING:
     )
     from contextlib import (
         AbstractContextManager,
+    )
+
+
+class PredictionPrecision(NamedTuple):
+    """Effective settings for a source prediction and its cached features."""
+
+    device: torch.device
+    dtype: torch.dtype
+    matmul_precision: str
+    amp: bool
+    activation_checkpointing: bool
+
+
+def prediction_precision(
+    device: torch.device | str | None = None,
+) -> PredictionPrecision:
+    """Resolve independent source prediction settings before loading weights.
+
+    Parameters
+    ----------
+    device : torch.device or str, optional
+        Execution device. The default follows the process device selection.
+
+    Returns
+    -------
+    PredictionPrecision
+        Device, coordinate dtype, FP32 matrix multiplication precision and
+        requested BF16 and activation recomputation modes for supported layers.
+    """
+    target = resolve_device(device)
+    precision = os.environ.get("DP_INTERFACE_PREC", "high").lower()
+    if precision not in ("high", "low"):
+        raise ValueError(f"Expected DP_INTERFACE_PREC=high or low, got {precision!r}")
+    matmul = infer_matmul_precision()
+    if target.type != "cuda":
+        matmul = torch.get_float32_matmul_precision()
+    return PredictionPrecision(
+        target,
+        torch.float32 if precision == "low" else torch.float64,
+        matmul,
+        infer_amp_enabled(),
+        infer_activation_checkpointing(),
     )
 
 

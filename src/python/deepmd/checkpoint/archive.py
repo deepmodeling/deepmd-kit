@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    nullcontext,
+)
 from copy import (
     copy,
     deepcopy,
@@ -226,11 +229,16 @@ def read(path: str | Path | BinaryIO, *, include_progress: bool = False) -> Chec
         decode_definitions,
     )
 
-    if isinstance(path, (str, Path)) and Path(path).suffix != ".pt":
-        raise ValueError(f"Expected a .pt checkpoint, got {path!r}.")
-    filename = path if isinstance(path, (str, Path)) else getattr(path, "name", None)
-    source_file = InputFile(filename) if isinstance(filename, (str, Path)) else None
-    state, progress = _read_payload(path)
+    if isinstance(path, (str, Path)):
+        if Path(path).suffix != ".pt":
+            raise ValueError(f"Expected a .pt checkpoint, got {path!r}.")
+        source = Path(path).open("rb")
+    else:
+        source = nullcontext(path)
+    with source as stream:
+        stream.seek(0)
+        source_file = InputFile.from_stream(stream)
+        state, progress = _read_payload(stream)
     if not include_progress:
         progress = None
     definition = _definition(state)

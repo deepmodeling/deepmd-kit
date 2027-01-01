@@ -10,6 +10,10 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.execution.runtime.precision import (
+        prediction_precision,
+    )
+
     from .embed import (
         write_embeddings,
     )
@@ -34,6 +38,7 @@ __all__ = [
     "iter_predictions",
     "model_deviation",
     "open_session",
+    "prediction_precision",
     "write_embeddings",
     "write_model_deviation",
 ]
@@ -43,14 +48,16 @@ def __getattr__(name: str) -> Any:
     """Load only the operation requested by the caller."""
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    if name in {"Session", "open_session"}:
-        module = "session"
+    if name == "prediction_precision":
+        module = "deepmd.execution.runtime.precision"
+    elif name in {"Session", "open_session"}:
+        module = ".session"
     elif name == "write_embeddings":
-        module = "embed"
+        module = ".embed"
     elif name in {"model_deviation", "write_model_deviation"}:
-        module = "model_devi"
+        module = ".model_devi"
     else:
-        module = "test"
-    value = getattr(import_module(f".{module}", __name__), name)
+        module = ".test"
+    value = getattr(import_module(module, __name__), name)
     globals()[name] = value
     return value

@@ -364,8 +364,21 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         return self.out_bias
 
     def set_out_bias(self, out_bias: Array) -> None:
-        """Set the output bias."""
-        set_buffer(self, "out_bias", out_bias)
+        """Keep compatible storage live for borrowers of the calibrated bias."""
+        from deepmd.dpmodel.nn.parameters import (
+            state_tensor,
+        )
+
+        bias = state_tensor(self, out_bias, "out_bias")
+        current = self.out_bias
+        if (
+            current.shape == bias.shape
+            and current.dtype == bias.dtype
+            and current.device == bias.device
+        ):
+            current.copy_(bias.detach())
+        else:
+            set_buffer(self, "out_bias", bias)
 
     def __setitem__(self, key: str, value: Array) -> None:
         if key not in self.calibration_buffers:
@@ -1322,7 +1335,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
                 row[...] = values.reshape(ntypes, size)
             if std is not None and out_std is not None:
                 std[index, :, :size] = out_std[key].reshape(ntypes, size)
-        set_buffer(self, "out_bias", bias)
+        self.set_out_bias(bias)
         if std is not None:
             set_buffer(self, "out_std", std)
 

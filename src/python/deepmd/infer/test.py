@@ -43,6 +43,7 @@ from deepmd.data.paths import (
     system_files,
 )
 from deepmd.files import (
+    InputFile,
     check_output_paths,
 )
 from deepmd.infer.batching import (
@@ -523,7 +524,7 @@ def evaluate_dataset(
     if borrowed and (task is not None or device is not None):
         raise ValueError("Select task and device when opening the session.")
     launch = Path.cwd()
-    with ExitStack() as resources:
+    with ExitStack() as publication, ExitStack() as resources:
         session = (
             model
             if borrowed
@@ -531,7 +532,7 @@ def evaluate_dataset(
         )
         protected = [session.source_file] if session.source_file else []
         if isinstance(sources, DatasetSplit):
-            protected.append(Path(sources.path))
+            protected.append(InputFile(sources.path))
             # Only a newly selected checkpoint branch has an independent
             # lookup in both directories. A borrowed session is already fixed.
             selection = session.selection
@@ -547,7 +548,7 @@ def evaluate_dataset(
             dataset = sources
         else:
             if isinstance(sources, (str, PathLike)) and Path(sources).is_file():
-                protected.append(Path(sources))
+                protected.append(InputFile(sources))
             dataset = resources.enter_context(open_dataset(sources, base=launch))
 
         if logs := log_destinations():
@@ -563,7 +564,7 @@ def evaluate_dataset(
             prefix = Path(detail_file)
             if not prefix.name:
                 raise ValueError("Expected a detail filename prefix.")
-            directory = resources.enter_context(
+            directory = publication.enter_context(
                 staged_results(prefix.parent, protected, systems=dataset.paths)
             )
             prefix = directory / prefix.name

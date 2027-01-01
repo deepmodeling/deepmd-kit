@@ -64,34 +64,19 @@ if TYPE_CHECKING:
     )
 
 
-def _covers(entry: Entry, other: Entry) -> bool:
-    """Accept every shape supported by another entry on the same layout."""
-    return (
-        entry.frame_count in (0, other.frame_count)
-        and entry.atom_count in (0, other.atom_count)
-        and entry.edge_count in (0, other.edge_count)
-        and entry.min_frame_size <= other.min_frame_size
-        and (
-            entry.max_frame_size is None
-            or (
-                other.max_frame_size is not None
-                and entry.max_frame_size >= other.max_frame_size
-            )
-        )
-    )
-
-
 def select_entries(
     info: Manifest, request: Request, target: Target
 ) -> tuple[Entry, ...]:
-    """Prefer fewer required inputs and broader sizes, breaking ties in file order."""
+    """Choose the first minimal input set per boundary in declaration order."""
+    if request.step is not None:
+        raise ValueError("Deployment entries do not support a difference step")
     if request.features or request.parameter_gradients or request.feature_gradients:
         raise ValueError(
             "Feature extraction and parameter gradients require a .pt source"
         )
     layout = target.layout
     requested = set(request.outputs)
-    selected = {}
+    candidates: dict[str, list[tuple[frozenset[str], Entry]]] = {}
     missing_native = False
     for entry in info.entries:
         if (
@@ -107,18 +92,8 @@ def select_entries(
                 for slot in entry.conditions
                 if slot.default_values is None and slot.fixed_values is None
             )
-            current = selected.get(entry.boundary)
-            if (
-                current is None
-                or required < current[0]
-                or (
-                    required == current[0]
-                    and _covers(entry, current[1])
-                    and not _covers(current[1], entry)
-                )
-            ):
-                selected[entry.boundary] = (required, entry)
-    if not selected:
+            candidates.setdefault(entry.boundary, []).append((required, entry))
+    if not candidates:
         if missing_native:
             raise RuntimeError(
                 f"Deployment {info.identity} requires the native DeePMD library for {request.outputs}"
@@ -126,7 +101,14 @@ def select_entries(
         raise ValueError(
             f"No joint deployment entry for {request.outputs} with {layout} on {target}"
         )
-    return tuple(entry for _, entry in selected.values())
+    return tuple(
+        next(
+            entry
+            for required, entry in group
+            if not any(other < required for other, _ in group)
+        )
+        for group in candidates.values()
+    )
 
 
 def _runner(

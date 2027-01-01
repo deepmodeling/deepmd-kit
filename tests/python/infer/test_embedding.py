@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from deepmd import (
+    checkpoint,
     infer,
 )
 from deepmd.cli.main import (
@@ -782,3 +783,52 @@ class TestDPA4CEmbedding:
             atol=1e-12,
         )
         assert np.abs(plain["atomic_feature"][0, ~counted]).max() > 1e-3
+
+
+@pytest.mark.parametrize("source", ["path", "stream", "module"])
+def test_embeddings_protect_open_checkpoint(
+    dpa4_checkpoint: Path, tmp_path: Path, source: str
+) -> None:
+    """Rotation preserves the entry name, opened object and current target."""
+    original = tmp_path / "a.pt"
+    original.write_bytes(dpa4_checkpoint.read_bytes())
+    alias = tmp_path / "alias.pt"
+    alias.hardlink_to(original)
+    current = tmp_path / "b.pt"
+    current.write_bytes(b"replacement")
+    entry = tmp_path / "latest.pt"
+    entry.symlink_to(original)
+    system = tmp_path / "sample"
+    write_system(
+        system,
+        _ATYPES[0],
+        [{"coord": _COORDS[:1].reshape(1, -1), "box": _CELLS[:1]}],
+    )
+    np.save(system / "set.000" / "aparam.npy", _APARAM[:1])
+    with entry.open("rb") as stream:
+        if source == "path":
+            model = entry
+        elif source == "module":
+            model = checkpoint.read(entry).restore().eval()
+        else:
+            entry.unlink()
+            entry.symlink_to(current)
+            model = checkpoint.read(stream)
+        with infer.open_session(model, device="cpu") as session:
+            if source != "stream":
+                entry.unlink()
+                entry.symlink_to(current)
+            original.unlink()
+            original.write_bytes(b"successor")
+            for target in (alias, original, current, entry):
+                with pytest.raises(ValueError, match="conflicts with input"):
+                    infer.write_embeddings(session, system, target)
+            output = tmp_path / "features.h5"
+            infer.write_embeddings(session, system, output)
+            with h5py.File(output) as result:
+                assert list(result) == ["sample"]
+        assert not stream.closed
+    assert alias.read_bytes() == dpa4_checkpoint.read_bytes()
+    assert original.read_bytes() == b"successor"
+    assert entry.is_symlink()
+    assert current.read_bytes() == b"replacement"

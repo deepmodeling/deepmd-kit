@@ -32,9 +32,11 @@ from typing import (
     Literal,
     Self,
 )
+from weakref import (
+    WeakSet,
+)
 
 from deepmd import (
-    checkpoint,
     execution,
 )
 from deepmd.batch_size import (
@@ -42,6 +44,10 @@ from deepmd.batch_size import (
 )
 from deepmd.cache import (
     BoundedCache,
+)
+from deepmd.deploy.package import (
+    Package,
+    open_package,
 )
 from deepmd.device import (
     host_tensor,
@@ -59,12 +65,12 @@ from deepmd.execution.runtime.batch_size import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    prediction_precision,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,
 )
 from deepmd.files import (
-    InputFile,
     check_output_paths,
 )
 from deepmd.infer.arrays import (
@@ -95,15 +101,18 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.deploy.loader import Evaluator as Deployment
-    from deepmd.deploy.package import (
-        Package,
+    from deepmd import (
+        checkpoint,
     )
+    from deepmd.deploy.loader import Evaluator as Deployment
     from deepmd.dpmodel.descriptor.features import (
         TypeEmbedding,
     )
     from deepmd.execution.binding import (
         Evaluator,
+    )
+    from deepmd.files import (
+        InputFile,
     )
     from deepmd.structures import (
         AtomicFrames,
@@ -135,21 +144,23 @@ def _ordered_names(
     return tuple(name for name in specs if name in names)
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False, weakref_slot=True)
 class Prepared:
     """A joint computation bound to the lifetime of one session."""
 
     _session: Session
-    _evaluate: Evaluator | Deployment
+    _evaluate: Evaluator | Deployment | None
     _reuse_neighbors: bool
     _batch_size: AutoBatchSize | None = None
 
     @property
     def frame_requirements(self) -> FrameRequirements:
+        self._session._require_open()
         return self._evaluate.frame_requirements
 
     @property
     def input_specs(self) -> Mapping[str, FrameRequirements | QuantitySpec]:
+        self._session._require_open()
         specs = self._evaluate.input_specs
         if not self._reuse_neighbors:
             return specs
@@ -161,6 +172,21 @@ class Prepared:
 
     def __call__(self, frames: AtomicFrames, **inputs: Any) -> Result:
         """Evaluate device tensors without transferring or splitting the frames."""
+        session = self._session
+        session._require_open()
+        for name in ("positions", "cell"):
+            value = getattr(frames, name)
+            if value is None:
+                continue
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(
+                    f"Expected a tensor for {name}. Use predict for arrays."
+                )
+            if value.device != session.device or value.dtype != session.precision:
+                raise ValueError(
+                    f"Expected {name} with {session.precision} on {session.device}, "
+                    f"got {value.dtype} on {value.device}"
+                )
         return self._run(frames, None, **inputs)
 
     def _run(
@@ -249,11 +275,11 @@ def _point_blocks(
 class Session:
     """One selected task, with reusable functions for different output requests.
 
-    A same-device model lends its parameters and buffers. If a module is
-    training, the session isolates its evaluation mode and Python attributes
-    while retaining tensor identity. A device transfer takes a snapshot.
-    Finish outstanding reads before updating borrowed tensors in place.
-    Open a new session after changing the model's element order.
+    A same-device model lends its parameters and buffers. The session isolates
+    its evaluation mode and Python attributes while retaining tensor identity.
+    A device transfer takes an independent snapshot. Finish outstanding reads
+    before updating borrowed tensors in place. Reopen after replacing tensors
+    or changing the model definition, device or element order.
     """
 
     selection: TaskSelection | None
@@ -274,6 +300,7 @@ class Session:
     _bindings: BoundedCache[tuple[execution.Request, execution.Target], Prepared] = (
         field(default_factory=BoundedCache, repr=False)
     )
+    _prepared: WeakSet[Prepared] = field(default_factory=WeakSet, repr=False)
     _digest: str | None = field(default=None, init=False, repr=False)
 
     @property
@@ -410,6 +437,9 @@ class Session:
 
     def close(self) -> None:
         """Release cached bindings and stop accepting new evaluations."""
+        # A caller can retain a prepared function beyond cache eviction.
+        for prepared in self._prepared:
+            prepared._evaluate = None
         self._bindings.clear()
         object.__setattr__(self, "_owner", None)
         object.__setattr__(self, "_source", None)
@@ -479,6 +509,7 @@ class Session:
             else:
                 evaluate = execution.bind(self._source, request, target)
             self._bindings[key] = Prepared(self, evaluate, reuse)
+            self._prepared.add(self._bindings[key])
         return self._bindings[key]
 
     def _check_conditions(
@@ -656,32 +687,26 @@ def open_session(
         raise ValueError(f"Expected a task name, got {task!r}")
     if not math.isfinite(neighbor_skin) or neighbor_skin < 0:
         raise ValueError("neighbor_skin must be finite and nonnegative")
-    file = None
     if isinstance(source, (str, os.PathLike)):
         path = resolve_model_path(source)
         if logs := log_destinations():
             check_output_paths(logs, [path])
         if path.endswith(".pt"):
+            from deepmd import (
+                checkpoint,
+            )
+
             source = checkpoint.read(path)
         else:
-            file = InputFile(path)
-    if isinstance(source, (torch.nn.Module, checkpoint.Checkpoint)):
+            source = path
+    if not isinstance(source, (str, Package)):
         if expected is not None:
             raise ValueError("A deployment identity requires a .pt2 archive")
         return _open_model(source, task, device, neighbor_skin)
 
-    from deepmd.deploy.package import (
-        Package,
-        open_package,
-    )
-
     with ExitStack() as resources:
-        if file is not None:
-            source = resources.enter_context(open_package(file.path, expected=expected))
-        if not isinstance(source, Package):
-            raise TypeError(
-                f"Expected a model or deployment, got {type(source).__name__}"
-            )
+        if isinstance(source, str):
+            source = resources.enter_context(open_package(source, expected=expected))
         info = source.info
         if neighbor_skin and info.virtual_scale is not None:
             raise ValueError(
@@ -713,7 +738,7 @@ def open_session(
             precision=getattr(torch, dtypes.pop()),
             _owner=None,
             deployed=True,
-            source_file=file,
+            source_file=source.source_file,
             reference_columns=MappingProxyType(info.reference_columns),
             input_specs=MappingProxyType(info.input_specs),
             output_specs=MappingProxyType(info.output_specs),
@@ -733,8 +758,12 @@ def _open_model(
     device: str | torch.device | None,
     neighbor_skin: float,
 ) -> Session:
+    from deepmd import (
+        checkpoint,
+    )
+
     owner = None
-    file = None
+    file = getattr(source, "source_file", None)
     if isinstance(source, checkpoint.Checkpoint):
         name = source.tasks.resolve(task)
         selection = (
@@ -742,15 +771,15 @@ def _open_model(
             if name is not None
             else TaskSelection.fixed(source.definition.get("task"))
         )
-        file = source.source_file
-        target = resolve_device(device)
+        settings = prediction_precision(device)
+        target = settings.device
         with (
             kernel_target(target),
             parameter_placement(torch.device("cpu")),
             torch.random.fork_rng(devices=[]),
         ):
             model = source.restore(name).eval().to(target)
-    else:
+    elif isinstance(source, torch.nn.Module):
         selected = getattr(source, "definition", {}).get("task")
         if task is not None and task != selected:
             raise ValueError(f"The supplied model has task {selected!r}, got {task!r}")
@@ -758,25 +787,27 @@ def _open_model(
         states = {t.device for t in chain(source.parameters(), source.buffers())}
         if device is None and "DEVICE" not in os.environ and len(states) == 1:
             device = next(iter(states))
-        target = resolve_device(device)
+        settings = prediction_precision(device)
+        target = settings.device
         if states.difference({target}):
             model = deepcopy(source).to(target).eval()
         else:
-            owner = model = source
-            if any(module.training for module in source.modules()):
-                state = chain(source.parameters(), source.buffers())
-                model = deepcopy(source, {id(t): t for t in state}).eval()
+            owner = source
+            state = chain(source.parameters(), source.buffers())
+            model = deepcopy(source, {id(t): t for t in state}).eval()
+    else:
+        raise TypeError(f"Expected a model or deployment, got {type(source).__name__}")
 
     if neighbor_skin and not hasattr(model, "get_rcut"):
         raise ValueError("Neighbor reuse requires a model with a local cutoff")
-    precision = os.environ.get("DP_INTERFACE_PREC", "high").lower()
-    if precision not in ("high", "low"):
-        raise ValueError(f"Expected DP_INTERFACE_PREC=high or low, got {precision!r}")
+    for component in model.modules():
+        if getattr(component, "use_amp_infer", settings.amp) != settings.amp:
+            raise ValueError("The model BF16 mode differs from DP_AMP_INFER")
     return Session(
         selection=selection,
         type_map=tuple(model.get_type_map()),
         device=target,
-        precision=torch.float32 if precision == "low" else torch.float64,
+        precision=settings.dtype,
         _owner=owner,
         deployed=False,
         source_file=file,
@@ -787,5 +818,7 @@ def _open_model(
         _source=model,
         _resources=ExitStack(),
         _neighbors=Verlet(model.get_rcut(), neighbor_skin) if neighbor_skin else None,
-        _matmul=MatmulPrecisionPolicy(False, device=target),
+        _matmul=MatmulPrecisionPolicy(
+            False, device=target, eval_precision=settings.matmul_precision
+        ),
     )

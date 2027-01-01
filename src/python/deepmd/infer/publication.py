@@ -65,6 +65,8 @@ def staged_results(
     depend on the observed labels and frame groups. Validate the whole set
     of destinations before replacing any file or appending the new rows.
     """
+    inputs = tuple(inputs)
+    systems = tuple(systems)
     if targets is not None:
         outputs = [*targets, *log_destinations()]
         check_output_paths(
@@ -81,11 +83,12 @@ def staged_results(
         files = {directory / path.name: path for path in staged.iterdir()}
         if not files:
             return
-        if targets is None:
-            check_output_paths(
-                files,
-                chain(inputs, log_destinations(), system_files(systems, outputs=files)),
-            )
+        # A reader may close after its original path has been replaced.
+        # Check both pinned identities and current paths at publication.
+        check_output_paths(
+            files,
+            chain(inputs, log_destinations(), system_files(systems, outputs=files)),
+        )
         for target in files:
             if target.exists() and not target.is_file():
                 raise ValueError(f"Expected a regular output file, got {target}.")
@@ -94,7 +97,7 @@ def staged_results(
             return
         target, path = files.popitem()
         if append and target.exists():
-            with path.open("rb") as source, append_file(target) as output:
+            with append_file(target) as output, path.open("rb") as source:
                 copyfileobj(source, output)
         else:
             path.replace(target)

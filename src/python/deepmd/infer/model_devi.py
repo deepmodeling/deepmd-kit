@@ -245,7 +245,7 @@ def write_model_deviation(
     ):
         raise ValueError(f"frequency must be a positive integer, got {frequency}")
     target = Path(output)
-    with ExitStack() as stack:
+    with ExitStack() as publication, ExitStack() as stack:
         sessions = [
             model
             if isinstance(model, Session)
@@ -262,7 +262,7 @@ def write_model_deviation(
             columns=POTENTIAL_OUTPUTS if real_error else {},
         )
         inputs = [s.source_file for s in sessions if s.source_file is not None]
-        directory = stack.enter_context(
+        directory = publication.enter_context(
             staged_results(
                 target.parent, inputs, [target], systems=dataset.paths, append=True
             )

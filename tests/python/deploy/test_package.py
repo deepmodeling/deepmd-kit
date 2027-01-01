@@ -13,9 +13,17 @@ from zipfile import (
 )
 
 import pytest
+import torch
 
 from deepmd.deploy import (
     package,
+)
+from deepmd.deploy.loader import (
+    select_entries,
+)
+from deepmd.execution import (
+    Request,
+    Target,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -49,12 +57,15 @@ def test_delayed_read_after_replacement(tmp_path: Path) -> None:
     path, other = tmp_path / "water.pt2", tmp_path / "next.pt2"
     package.write(path, _manifest("original"), (b"A", b"B"))
     package.write(other, _manifest("replacement"), (b"C", b"D"))
+    original = path.stat()
     with package.open_package(path) as pinned:
         first, second = pinned.info.entries
         with pinned.open_member(first.program) as previous:
             assert previous.read() == b"A"
         other.replace(path)
         assert package.inspect(path).identity == "replacement"
+        assert pinned.source_file.identity == (original.st_dev, original.st_ino)
+        assert pinned.source_file.entry == path
         with pytest.raises(ValueError, match=r"original.*replacement"):
             package.open_package(path, expected=pinned.info.identity)
         with pinned.open_member(second.program) as delayed:
@@ -126,3 +137,72 @@ def test_virtual_sites_require_one_scale_per_element(
         archive.writestr(f"model/{entry.program}", b"A")
     with pytest.raises(ValueError, match="one finite virtual-site scale"):
         package.inspect(path)
+
+
+def test_fixed_state_is_not_an_installed_argument(tmp_path: Path) -> None:
+    """Keep the fixed charge constraint when the installed kernel omits it."""
+    info = _manifest("fixed")
+    entry = info.entries[0]
+    charge = package.TensorSpec(
+        "charge_spin",
+        "int64",
+        (2,),
+        "1",
+        fixed_values=(0, 1),
+        index_ranges=((-100, 100), (0, 100)),
+    )
+    member = "data/deepmd/constants/0.bin"
+    installed = replace(
+        entry,
+        inputs=(*entry.inputs, charge),
+        program=None,
+        size=0,
+        operators=("potential",),
+        constants=(package.Constant(member, "float32", (1,), "cpu"),),
+    )
+    path = tmp_path / "fixed.pt2"
+    package.write(
+        path,
+        replace(info, entries=(installed,)),
+        (None,),
+        constants={bytes(4): member},
+    )
+    loaded = package.inspect(path).entries[0]
+    assert loaded.conditions == (charge,)
+    assert loaded.arguments == entry.inputs
+
+
+def test_default_must_fit_declared_precision(tmp_path: Path) -> None:
+    info = _manifest("overflow")
+    entry = info.entries[0]
+    for dtype in ("float64", "float32"):
+        field = package.TensorSpec("fparam", dtype, (1,), "1", default_values=(1e40,))
+        program = replace(entry, inputs=(*entry.inputs, field))
+        package.write(tmp_path / dtype, replace(info, entries=(program,)), (b"A",))
+    assert package.inspect(tmp_path / "float64").default_values["fparam"] == (1e40,)
+    with pytest.raises(ValueError, match="fparam"):
+        package.inspect(tmp_path / "float32")
+
+
+def test_joint_selection_in_declaration_order() -> None:
+    """Remove all strict supersets before breaking ties between alternatives."""
+    info = _manifest("order")
+    first, second = info.entries
+    a = package.TensorSpec("aparam", "float64", ("atom", 1), "1")
+    b = package.TensorSpec("fparam", "float64", (1,), "1")
+    grid = package.TensorSpec("grid", "float64", ("point", "xyz"), "Å")
+    inputs = first.inputs
+    first = replace(first, inputs=(*inputs, a, b))
+    second = replace(second, inputs=(*inputs, grid))
+    third = replace(first, entry_id="third", inputs=(*inputs, b))
+    info = replace(info, entries=(first, second, third))
+    target = Target(torch.device("cpu"))
+    assert select_entries(info, Request(("energy",)), target) == (second,)
+    with pytest.raises(ValueError, match="joint"):
+        select_entries(info, Request(("force", "energy")), target)
+
+
+def test_undeclared_difference_step_is_rejected() -> None:
+    request = Request(("energy",), hvp_method="finite_difference", step=0.1)
+    with pytest.raises(ValueError, match="step"):
+        select_entries(_manifest("exact"), request, Target(torch.device("cpu")))

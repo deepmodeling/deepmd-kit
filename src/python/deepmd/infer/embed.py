@@ -7,10 +7,8 @@ from __future__ import (
 
 import logging
 from contextlib import (
+    ExitStack,
     nullcontext,
-)
-from itertools import (
-    chain,
 )
 from pathlib import (
     Path,
@@ -24,23 +22,18 @@ import numpy as np
 from deepmd.data import (
     open_dataset,
 )
-from deepmd.data.paths import (
-    system_files,
-)
 from deepmd.files import (
     InputFile,
-    check_output_paths,
-    staged_file_path,
 )
 from deepmd.infer.batching import (
     windows,
 )
+from deepmd.infer.publication import (
+    staged_results,
+)
 from deepmd.infer.session import (
     Session,
     open_session,
-)
-from deepmd.loggers import (
-    log_destinations,
 )
 from deepmd.pretrained import (
     resolve_model_path,
@@ -118,7 +111,7 @@ def write_embeddings(
         context = open_session(checkpoint, task=task)
 
     target = Path(output)
-    with context as session:
+    with ExitStack() as publication, context as session:
         if "spin" in session.input_specs:
             raise ValueError("Embedding extraction requires a nonmagnetic model")
         evaluate = session.prepare(features=_FEATURES)
@@ -126,18 +119,21 @@ def write_embeddings(
         if isinstance(sources, (str, Path)) and Path(sources).is_file():
             inputs.append(InputFile(sources))
         with open_dataset(sources) as dataset:
-            outputs = [target, *log_destinations()]
-            check_output_paths(
-                outputs, chain(inputs, system_files(dataset.paths, outputs=outputs))
+            directory = publication.enter_context(
+                staged_results(target.parent, inputs, [target], systems=dataset.paths)
             )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with staged_file_path(target.parent.resolve() / target.name) as staged:
-                _save(staged, session, dataset, evaluate.frame_requirements, dtype)
+            _save(
+                directory / target.name,
+                session,
+                dataset,
+                evaluate.frame_requirements,
+                dtype,
+            )
     log.info("Saved embeddings to %s", output)
 
 
 def _save(
-    path: str,
+    path: Path,
     session: Session,
     dataset: Dataset,
     requirements: FrameRequirements,

@@ -285,6 +285,8 @@ def compress(
     """
     if mode not in ("off", "required", "auto"):
         raise ValueError(f"Unknown compression mode {mode!r}")
+    if dynamic_charge_spin and not model.has_chg_spin_ebd():
+        raise ValueError("This model does not use charge_spin")
     if dynamic_charge_spin and model.fixed_charge_spin is not None:
         raise ValueError(f"Source requires fixed charge_spin {model.fixed_charge_spin}")
     if mode == "off":

@@ -623,3 +623,64 @@ def test_distinct_property_units(tmp_path: Path) -> None:
         path = tmp_path / f"result.property_{index}.out"
         assert f"# quantity {quantity} [{unit}]" in path.read_text()
         np.testing.assert_array_equal(np.loadtxt(path)[-2:], [0.0, error])
+
+
+def test_failed_dataset_close_preserves_details(
+    multi_pt: Path, pair: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deepmd.data.dataset import (
+        Dataset,
+    )
+
+    close = Dataset.close
+
+    def fail(dataset: Dataset) -> None:
+        close(dataset)
+        raise OSError("Dataset close failed")
+
+    existing = tmp_path / "detail.e.out"
+    existing.write_text("previous result")
+    monkeypatch.setattr(Dataset, "close", fail)
+    with pytest.raises(OSError, match="Dataset close failed"):
+        evaluate_dataset(multi_pt, pair, task="water", detail_file=tmp_path / "detail")
+    assert existing.read_text() == "previous result"
+    assert list(tmp_path.glob("detail.*")) == [existing]
+
+
+def test_staged_reader_close_rolls_back_append(tmp_path: Path) -> None:
+    from collections.abc import (
+        Iterator,
+    )
+    from contextlib import (
+        contextmanager,
+    )
+    from typing import (
+        BinaryIO,
+    )
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.infer.publication import (
+        staged_results,
+    )
+
+    destination = tmp_path / "trajectory"
+    destination.write_bytes(b"previous")
+    original = Path.open
+
+    @contextmanager
+    def fail_close(path: Path, mode: str) -> Iterator[BinaryIO]:
+        with original(path, mode) as stream:
+            yield stream
+        if mode == "rb":
+            raise OSError("staged read close failed")
+
+    with (
+        pytest.raises(OSError, match="staged read close failed"),
+        patch.object(Path, "open", fail_close),
+        staged_results(tmp_path, [], [destination], append=True) as staging,
+        original(staging / destination.name, "wb") as stream,
+    ):
+        stream.write(b"appended")
+    assert destination.read_bytes() == b"previous"

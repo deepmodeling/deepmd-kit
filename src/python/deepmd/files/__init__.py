@@ -2,6 +2,7 @@
 """File identity and publication of files and complete datasets."""
 
 import errno
+import io
 import os
 import shutil
 import stat
@@ -21,6 +22,7 @@ from pathlib import (
 )
 from typing import (
     BinaryIO,
+    Self,
 )
 
 type FileIdentity = tuple[int, int] | tuple[int, int, str]
@@ -103,9 +105,47 @@ def file_identity(path: str | Path) -> FileIdentity:
 class InputFile:
     """Preserve a loaded input across directory changes and file replacement."""
 
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path).resolve()
-        self.identity = file_identity(self.path)
+    def __init__(
+        self, path: str | Path | None, *, descriptor: int | None = None
+    ) -> None:
+        self.entry = Path(path).absolute() if path is not None else None
+        self.path = self.entry.resolve() if self.entry is not None else None
+        if descriptor is None:
+            if self.path is None:
+                raise ValueError("An input requires a path or an open descriptor.")
+            self.identity = file_identity(self.path)
+            return
+
+        info = os.fstat(descriptor)
+        self.identity = (info.st_dev, info.st_ino)
+        # A borrowed stream may predate rotation of the caller's link. On
+        # Linux its descriptor also records the opened file's physical name.
+        try:
+            opened = Path(f"/proc/self/fd/{descriptor}").readlink()
+        except (FileNotFoundError, PermissionError):
+            return
+        if opened.is_absolute() and file_identity(opened) == self.identity:
+            self.path = opened
+
+    @classmethod
+    def from_stream(cls, stream: BinaryIO) -> Self | None:
+        """Identify an open input without reopening its name or taking ownership."""
+        try:
+            descriptor = stream.fileno()
+        except (AttributeError, io.UnsupportedOperation):
+            return None
+        name = getattr(stream, "name", None)
+        return cls(
+            name if isinstance(name, (str, Path)) else None, descriptor=descriptor
+        )
+
+    def identities(self) -> Iterator[FileIdentity]:
+        """Yield the opened object and current occupants of its known names."""
+        yield self.identity
+        if self.entry is not None:
+            yield file_identity(self.entry)
+        if self.path is not None and self.path != self.entry:
+            yield file_identity(self.path)
 
 
 def check_output_paths(
@@ -126,17 +166,41 @@ def check_output_paths(
         targets[identity] = output
     for source in inputs:
         if isinstance(source, InputFile):
-            # A hard link can retain the original object after a rename.
-            identity = source.identity
-            source = source.path
-            if identity not in targets:
-                identity = file_identity(source)
+            identities = source.identities()
+            label = source.entry or source.path or source.identity
         else:
-            identity = file_identity(source)
-        if identity in targets:
-            raise ValueError(
-                f"Output {targets[identity]!r} conflicts with input {source!r}."
-            )
+            identities = (file_identity(source),)
+            label = source
+        for identity in identities:
+            if identity in targets:
+                raise ValueError(
+                    f"Output {targets[identity]!r} conflicts with input {label!r}."
+                )
+
+
+def _restore_length(descriptor: int, size: int, path: Path) -> None:
+    """Retain the intact prefix separately if truncating the open file fails."""
+    try:
+        os.ftruncate(descriptor, size)
+    except OSError as error:
+        # Only the exceptional recovery path copies historical rows. Read from
+        # the same descriptor even when the file's directory entry has changed.
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".backup-", delete=False
+        ) as backup:
+            remaining = size
+            while remaining:
+                chunk = os.read(descriptor, min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise OSError(
+                        f"Cannot recover {size} original bytes of {path}."
+                    ) from error
+                backup.write(chunk)
+                remaining -= len(chunk)
+        raise OSError(
+            f"Cannot restore {path} to {size} bytes. Original saved in {backup.name}."
+        ) from error
 
 
 @contextmanager
@@ -152,11 +216,12 @@ def append_file(path: Path) -> Iterator[BinaryIO]:
     if not path.is_file():
         raise ValueError(f"Expected a regular output file, got {path}.")
     with ExitStack() as handles, ExitStack() as rollback:
-        with path.open("ab") as stream:
+        with path.open("a+b") as stream:
             # The name can refer to a different file by the time close fails.
             descriptor = os.dup(stream.fileno())
             handles.callback(os.close, descriptor)
-            rollback.callback(os.ftruncate, descriptor, os.fstat(descriptor).st_size)
+            size = os.fstat(descriptor).st_size
+            rollback.callback(_restore_length, descriptor, size, path)
             yield stream
         rollback.pop_all()
 

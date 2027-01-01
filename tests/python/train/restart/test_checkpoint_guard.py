@@ -380,3 +380,24 @@ def test_checkpoint_rejects_nonfinite_update(trainer: Trainer) -> None:
             trainer.save_checkpoint(1)
         assert not trainer.ckpt_store.path_for(1).exists()
         value.zero_()
+
+
+def test_failed_log_rollback_keeps_original_rows(tmp_path: Path) -> None:
+    """Failure to truncate a partial append leaves a recoverable copy."""
+    from deepmd.files import (
+        append_file,
+    )
+
+    path = tmp_path / "validation.out"
+    original = b"step error\n1 0.5\n"
+    path.write_bytes(original)
+    with (
+        patch("os.ftruncate", side_effect=OSError("truncate failed")),
+        pytest.raises(OSError, match="Original saved") as failure,
+        append_file(path) as stream,
+    ):
+        stream.write(b"2 ")
+        raise OSError("write failed")
+    (backup,) = tmp_path.glob(".backup-*")
+    assert str(backup) in str(failure.value)
+    assert backup.read_bytes() == original

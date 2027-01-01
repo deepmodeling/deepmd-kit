@@ -83,3 +83,10 @@ def test_compression_respects_required_vectors(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(NotImplementedError, match="degree-one"):
         model.enable_compression()
     assert not learned.descriptor.compress
+
+
+@pytest.mark.parametrize("mode", ["off", "auto", "required"])
+def test_dynamic_state_requires_charge_input(mode: str) -> None:
+    model = build(_config("dpa4c")).eval()
+    with pytest.raises(ValueError, match="does not use charge_spin"):
+        compress(model, mode=mode, dynamic_charge_spin=True)

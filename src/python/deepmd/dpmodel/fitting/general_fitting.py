@@ -661,12 +661,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         return self.default_fparam is not None
 
     def get_default_fparam(self) -> list[float] | None:
-        """Read portable defaults or the host values bound at weight loading."""
-        if isinstance(self.default_fparam_tensor, np.ndarray):
-            return resolve_default_fparam(
-                self.default_fparam, self.default_fparam_tensor
-            )
-        return None if self.default_fparam is None else self.default_fparam.copy()
+        """Read the current default used for absent frame parameters."""
+        return resolve_default_fparam(self.default_fparam, self.default_fparam_tensor)
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
