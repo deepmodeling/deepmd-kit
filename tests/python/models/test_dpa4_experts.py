@@ -163,8 +163,7 @@ def _shared_models(model: dict) -> tuple[dict[str, BaseModel], dict]:
                 "model_prob": dict.fromkeys(model["model_dict"], 0.5),
                 "numb_steps": 1,
             },
-        },
-        multi_task=True,
+        }
     )
     models = {
         key: get_model(copy.deepcopy(params)).to(DEVICE)
