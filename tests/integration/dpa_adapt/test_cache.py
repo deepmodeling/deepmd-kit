@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Descriptor identity, invalidation and reuse across adaptation workflows."""
+"""Physical inputs and source identity across cache hits and bundle reloads."""
 
 import os
 import subprocess
@@ -7,163 +7,133 @@ import sys
 from pathlib import (
     Path,
 )
-from unittest.mock import (
-    Mock,
+from shutil import (
+    copyfile,
 )
 
 import numpy as np
 import pytest
 
-from dpa_adapt import (
-    DPAPredictor,
-    DPARegressor,
-    extract_descriptors,
+from deepmd import (
+    checkpoint,
+    infer,
 )
-from dpa_adapt.cv import (
-    cross_validate,
+from deepmd.quantities import (
+    ModelOutputs,
+    QuantitySpec,
+)
+from dpa_adapt import (
+    DPARegressor,
+    FittedRegressor,
+    extract_descriptors,
 )
 from dpa_adapt.data import (
     DPADataError,
 )
-from dpa_adapt.data.desc_cache import (
-    descriptor_key,
-    descriptor_path,
-)
-from dpa_adapt.data.loader import (
-    load_data,
-)
-from dpa_adapt.descriptors import (
-    cache_descriptors,
-)
-
-from .systems import (
-    write_system,
+from dpa_adapt.features import (
+    pool_descriptors,
 )
 
 pytestmark = pytest.mark.cpu_ci
 
 
-@pytest.mark.parametrize(
-    ("field", "value"), [("atom_names", ["Cu", "O"]), ("nopbc", True)]
-)
-def test_system_identity(tmp_path: Path, field: str, value: list[str] | bool) -> None:
-    (system,) = load_data(write_system(tmp_path / "sys"))
-    path = descriptor_path(system, "model")
-    assert descriptor_path(system, "model") == path
-    system.data[field] = value
-    assert descriptor_path(system, "model") != path
-
-
-def test_descriptor_identity(tmp_path: Path) -> None:
-    """A different checkpoint, element order, pooling or task invalidates a hit."""
-    checkpoints = [tmp_path / f"source-{index}.pt" for index in range(2)]
-    for path in checkpoints:
-        path.touch()
-    source, other = map(str, checkpoints)
-    key = descriptor_key(source)
-    assert key == descriptor_key(source)
-    assert key != descriptor_key(other)
-    assert key != descriptor_key(source, pooling="mean+std")
-    assert descriptor_key(source, "a") != descriptor_key(source, "b")
-    assert descriptor_key(source, type_map=("H", "O")) != descriptor_key(
-        source, type_map=("O", "H")
+def test_pool_only_valid_atoms() -> None:
+    values = np.array([[2.0], [100], [4], [-2], [0]])
+    mask = np.array([True, False, True, True, False])
+    result = ModelOutputs(
+        {"descriptor": values},
+        {"descriptor": QuantitySpec(("atom", 1))},
+        {"descriptor": mask},
+        slot_offsets=np.array([0, 3, 5]),
     )
-    checkpoints[0].write_bytes(b"replacement")
-    updated = descriptor_key(source)
-    assert key != updated
-
-    # A replacement checkpoint can retain the original size and timestamp.
-    stat = checkpoints[0].stat()
-    checkpoints[1].write_bytes(b"replacement".upper())
-    os.utime(checkpoints[1], ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    checkpoints[1].replace(checkpoints[0])
-    assert updated != descriptor_key(source)
+    expected = [[3, np.sqrt(2), 4, 2], [-2, 0, -2, -2]]
+    np.testing.assert_allclose(pool_descriptors(result, "mean+std+max+min"), expected)
+    np.testing.assert_allclose(pool_descriptors(result, "sum"), [[6], [-2]])
+    mask[3] = False
+    with pytest.raises(DPADataError, match="valid descriptor"):
+        pool_descriptors(result, "mean")
 
 
 def test_shared_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, descriptor_session: Mock
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pretrained: str,
+    systems_npy: list[str],
 ) -> None:
-    """Extract once for training, shuffled requests and lazy cross-validation."""
+    """A cache hit bypasses the backbone, never the source or label checks."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    first, second = load_data(
-        [
-            write_system(tmp_path / "first", nframes=2, energy=np.arange(2.0)),
-            write_system(tmp_path / "second", nframes=4, energy=np.arange(4.0)),
-        ]
+    calls = []
+    predict = infer.Session.predict
+    from unittest.mock import (
+        Mock,
     )
-    checkpoint = tmp_path / "model.pt"
-    checkpoint.touch()
-    source = str(checkpoint)
-    expected = extract_descriptors([first, second], source)
-    assert descriptor_session.call_count == 1
-    assert descriptor_session.return_value.eval_descriptor.call_count == 2
-    descriptor_session.reset_mock()
-    reordered = extract_descriptors([second, first, second], source)
-    np.testing.assert_array_equal(
-        reordered, np.concatenate([expected[2:], expected[:2], expected[2:]])
-    )
-    recipe = DPARegressor(source, predictor="ridge")
-    tuner = recipe.fit([first, second], labels=np.arange(len(expected)))
-    fitted = tuner.predict([second, first, second]).predictions
-    bundle = tuner.save(str(tmp_path / "predictor.pth"))
-    restored = DPAPredictor(bundle).predict([second, first, second]).predictions
-    np.testing.assert_array_equal(fitted, restored)
-    paths = cache_descriptors([first, second], source)
+
+    decode = Mock(wraps=checkpoint.read)
+    monkeypatch.setattr(checkpoint, "read", decode)
+
+    def record(session: infer.Session, *args: object, **kwargs: object) -> ModelOutputs:
+        calls.append(session.task)
+        return predict(session, *args, **kwargs)
+
+    monkeypatch.setattr(infer.Session, "predict", record)
+    first, second = systems_npy
+    x = extract_descriptors([first, second, first], pretrained, "source")
+    assert calls == ["selected", "selected"]
+    assert decode.call_count == 1
+    np.testing.assert_array_equal(x[:2], x[-2:])
     cache = tmp_path / "dpa_adapt" / "desc_cache"
-    assert all(path.is_relative_to(cache) for path in paths)
-    descriptor_session.assert_not_called()
-
-    second.data["coords"][0, 1, 0] += 0.5
-    updated = cache_descriptors([first, second], source)
-    assert updated[0] == paths[0] and updated[1] != paths[1]
-    assert not np.array_equal(np.load(updated[1]), expected[2:])
-    descriptor_session.assert_called_once()
-    descriptor_session.return_value.eval_descriptor.assert_called_once()
-
-    # A truncated result must not propagate to a cross-validation fold.
-    descriptor_session.reset_mock()
-    updated[0].write_bytes(b"")
-    result = cross_validate(recipe, [first, second], group_by=None, cv=2)
-    assert len(result["test_mae"]) == 2
-    np.testing.assert_array_equal(np.load(updated[0]), expected[:2])
-    descriptor_session.return_value.eval_descriptor.assert_called_once()
-
-    checkpoint.write_bytes(b"replacement")
-    with pytest.raises(DPADataError, match="backbone"):
-        tuner.predict([first])
-    with pytest.raises(DPADataError, match="backbone"):
-        DPAPredictor(bundle)
-
-
-def test_descriptor_cache_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, descriptor_session: Mock
-) -> None:
-    """The feature layout identifies the cached descriptor version."""
-    from dpa_adapt.data import (
-        desc_cache,
+    paths = sorted(cache.glob("*.npy"))
+    assert len(paths) == 2
+    folder = Path(first) / "set.000"
+    np.save(folder / "fparam.npy", [[1.0], [2.0]])
+    np.save(folder / "gap.npy", [3.0, 4.0])
+    fit = DPARegressor(pretrained, "selected", predictor="ridge", fparam_dim=1).fit(
+        first, target_key="gap"
     )
+    original = fit.predict(first).predictions
+    np.save(folder / "fparam.npy", [[2.0], [1.0]])
+    assert not np.array_equal(original, fit.predict(first).predictions)
+    assert len(calls) == 2
 
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    (system,) = load_data(write_system(tmp_path / "sys"))
-    checkpoint = tmp_path / "source.pt"
-    checkpoint.touch()
-    source = str(checkpoint)
-    original = cache_descriptors([system], source)
-    assert cache_descriptors([system], source) == original
-    descriptor_session.assert_called_once()
-    descriptor_session.reset_mock()
-    monkeypatch.setattr(desc_cache, "CACHE_VERSION", desc_cache.CACHE_VERSION + 1)
-    assert cache_descriptors([system], source) != original
-    descriptor_session.assert_called_once()
+    path = fit.save(tmp_path / "fit.pth")
+    copy = tmp_path / "copy.pt"
+    copyfile(pretrained, copy)
+    loaded = FittedRegressor.load(path, pretrained=copy)
+    np.testing.assert_array_equal(
+        loaded.predict(first).predictions, fit.predict(first).predictions
+    )
+    assert len(calls) == 2
+    assert decode.call_count == 1
+    # A readable but malformed block must not change the fitted feature width.
+    for file in paths:
+        np.save(file, np.zeros((len(np.load(file)), 1)))
+    restored = extract_descriptors([first, second], pretrained, "source")
+    np.testing.assert_array_equal(restored, x[:3])
+    assert len(calls) == 4
+
+    coords = np.load(folder / "coord.npy")
+    coords[0, 3] += 0.5
+    np.save(folder / "coord.npy", coords)
+    changed = extract_descriptors(first, pretrained, "source")
+    assert len(calls) == 5 and not np.array_equal(changed, x[:2])
+    stat = Path(pretrained).stat()
+    content = Path(pretrained).read_bytes()
+    Path(pretrained).write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+    os.utime(pretrained, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    for request in (lambda: fit.predict(first), lambda: FittedRegressor.load(path)):
+        with pytest.raises(DPADataError, match="backbone"):
+            request()
+    copy.unlink()
+    with pytest.raises(FileNotFoundError):
+        loaded.predict(first)
 
 
 def test_cache_modules_do_not_import_torch() -> None:
-    """Importing descriptor caching helpers must not trigger PyTorch initialization."""
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys; import dpa_adapt.data.desc_cache, dpa_adapt.descriptors; "
+            "import sys; import dpa_adapt.data.desc_cache, dpa_adapt.features; "
             "assert 'torch' not in sys.modules",
         ],
         check=True,

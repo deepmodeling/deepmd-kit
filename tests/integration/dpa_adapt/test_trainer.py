@@ -18,6 +18,8 @@ from dpa_adapt.data.errors import (
 )
 from dpa_adapt.evaluation import (
     ReadoutTester,
+)
+from dpa_adapt.scoring import (
     regression_scores,
 )
 

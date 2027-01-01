@@ -12,21 +12,21 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.infer import (
-    DeepEval,
+from deepmd import (
+    checkpoint,
+    infer,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from dpa_adapt import (
-    DPAPredictor,
     DPARegressor,
+    FittedRegressor,
     extract_descriptors,
 )
 from dpa_adapt.data import (
     load_data,
     read_checkpoint_type_map,
-)
-from dpa_adapt.data.desc_cache import (
-    descriptor_key,
-    descriptor_path,
 )
 
 
@@ -42,8 +42,8 @@ def test_descriptor_pooling_and_predictor(
         read_checkpoint_type_map(pretrained)
     assert read_checkpoint_type_map(pretrained, "source") == ["H", "O"]
     # There is exactly one neighbor per atom within the cutoff.
-    with DeepEval(pretrained, head="selected", device="cpu") as model, torch.no_grad():
-        descriptor = model.get_model().get_descriptor()
+    with torch.no_grad():
+        descriptor = checkpoint.read(pretrained).restore("selected").get_descriptor()
         coords = torch.zeros((3, 2, 3), dtype=torch.float64)
         coords[:, 1, 0] = coords.new_tensor([1.5, 1.7, 1.8])
         types = torch.tensor([[0, 1]]).repeat(3, 1)
@@ -85,14 +85,14 @@ def test_descriptor_pooling_and_predictor(
         pretrained, model_branch="source", predictor="ridge", pooling=pooling
     ).fit(systems_npy, target_key="gap")
     with pytest.raises(ValueError, match="predictor bundle"):
-        DPAPredictor(pretrained)
+        FittedRegressor.load(pretrained)
     for suffix in (".pt", ".pt2", ".json"):
         with pytest.raises(ValueError, match="predictor bundle"):
             tuner.save(str(tmp_path / f"predictor{suffix}"))
     bundle = tuner.save(str(tmp_path / "predictor.pth"))
-    predicted = DPAPredictor(bundle).predict(systems_npy)
+    predicted = FittedRegressor.load(bundle).predict(systems_npy)
     np.testing.assert_allclose(
-        predicted.predictions, tuner.predictor.predict(expected).reshape(-1, 1)
+        predicted.predictions, tuner.members[0].predict(expected).reshape(-1, 1)
     )
 
 
@@ -129,35 +129,40 @@ def test_conditioned_descriptor_cache(
     states = np.array([[1.0, 2.0], [-1.0, 2.0], [0.0, 1.0]])
     np.save(first / "charge_spin.npy", states[:2])
     system = load_data(root)[0]
-    inputs = system.data["coords"], system.data["cells"], [1, 0]
-    with DeepEval(pretrained, head="first") as model:
-        expected = model.eval_descriptor(*inputs, fp, ap, charge_spin=states).mean(
+    with infer.open_session(pretrained, task="first") as model:
+        frames = AtomicFrames(
+            system.data["coords"],
+            np.array([1, 0]),
+            cell=system.data["cells"],
+            pbc=True,
+            conditions={"charge_spin": states},
+        )
+        expected = model.predict(frames, features=("descriptor",))["descriptor"].mean(
             axis=1
         )
         states[0] = [0.0, 1.0]
-        changed = model.eval_descriptor(*inputs, fp, ap, charge_spin=states).mean(
+        changed = model.predict(frames, features=("descriptor",))["descriptor"].mean(
             axis=1
         )
     assert not np.allclose(expected[0], changed[0])
 
     monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "2")
     np.testing.assert_allclose(extract_descriptors(root, pretrained, "first"), expected)
-    key = descriptor_key(pretrained, "first")
-    np.testing.assert_allclose(np.load(descriptor_path(system, key)), expected)
     np.save(first / "charge_spin.npy", states[:2])
-    assert not descriptor_path(system, key).exists()
+    for folder in (first, last):
+        (folder / "aparam.npy").unlink()
     np.testing.assert_allclose(extract_descriptors(root, pretrained, "first"), changed)
 
     system.data["charge_spin"] = states
     tuner = DPARegressor(
         pretrained, model_branch="first", predictor="ridge", fparam_dim=1
     ).fit(system, target_key="energy")
-    assert tuner.predictor.n_features_in_ == changed.shape[1] + 1
+    assert tuner.members[0].n_features_in_ == changed.shape[1] + 1
     unconditioned_head = DPARegressor(
         pretrained, model_branch="first", predictor="ridge", fparam_dim=0
     )
     for condition in ("charge_spin", "fparam", "aparam"):
-        with pytest.raises(ValueError, match="selected model condition"):
+        with pytest.raises(ValueError, match="condition label"):
             unconditioned_head.fit(system, target_key=condition)
     states[0] = [1.0, 2.0]
     np.testing.assert_allclose(
@@ -200,11 +205,14 @@ def test_molecular_types(
     assert system.data["atom_names"] == ["O", "H"]
     assert rows.size == 2
     np.testing.assert_array_equal(load_labels([system], "gap").ravel(), gaps[rows])
-    with DeepEval(pretrained, head="selected") as model:
+    with infer.open_session(pretrained, task="selected") as model:
         expected = [
-            model.eval_descriptor(
-                xyz[None], None, [model.get_type_map().index(a) for a in atoms[i]]
-            ).mean(axis=1)
+            model.predict(
+                AtomicFrames(
+                    xyz[None], np.array([model.type_map.index(a) for a in atoms[i]])
+                ),
+                features=("descriptor",),
+            )["descriptor"].mean(axis=1)
             for i in rows
         ]
     features = extract_descriptors(system, pretrained, "selected")
@@ -216,3 +224,30 @@ def test_molecular_types(
     assert not check_data(system)
     assert "energies" not in system.data
     assert "forces" not in system.data
+
+
+def test_mixed_lmdb_order(pretrained: str, tmp_path: Path) -> None:
+    from tests.cases.data.lmdb import (
+        water_frame,
+        write_lmdb,
+    )
+
+    frames = [
+        {**water_frame(n, i), "gap": float(i), "frame_mask": i != 1}
+        for i, n in enumerate((2, 3, 2))
+    ]
+    metadata = {"nframes": len(frames), "frame_idx_fmt": "012d", "type_map": ["O", "H"]}
+    path = write_lmdb(tmp_path / "mixed.lmdb", metadata, frames)
+    model = DPARegressor(pretrained, "source", predictor="ridge").fit(
+        path, target_key=["gap", "energy"]
+    )
+    result = model.evaluate(path)
+    np.testing.assert_array_equal(result.labels[:, 0], np.arange(3))
+    assert result.n_valid == {"gap": 2, "energy": 2}
+    expected = [
+        model.predict(
+            write_lmdb(tmp_path / f"row-{i}.lmdb", {**metadata, "nframes": 1}, [frame])
+        ).predictions
+        for i, frame in enumerate(frames)
+    ]
+    np.testing.assert_allclose(result.predictions, np.concatenate(expected))

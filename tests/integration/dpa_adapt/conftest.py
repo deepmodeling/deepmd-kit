@@ -4,9 +4,6 @@
 from pathlib import (
     Path,
 )
-from unittest.mock import (
-    Mock,
-)
 
 import numpy as np
 import pytest
@@ -121,28 +118,3 @@ def systems_npy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         np.save(data / "gap.npy", np.array(distances)[:, None] * 2)
         systems.append(str(system))
     return systems
-
-
-@pytest.fixture
-def descriptor_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
-    """Provide deterministic atomic features for independent regressor checks."""
-
-    def descriptors(
-        coords: np.ndarray, boxes: np.ndarray | None, types: np.ndarray
-    ) -> np.ndarray:
-        xyz = coords.reshape(len(coords), -1, 3)
-        z = np.broadcast_to(types, xyz.shape[:2])[..., None]
-        return np.concatenate([xyz, z, np.sin(xyz), z * xyz[..., :1]], axis=-1)
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    (tmp_path / "fake.pt").touch()
-    session = Mock()
-    model = session.return_value
-    model.get_type_map.return_value = ["Cu", "O", "H"]
-    model.get_dim_fparam.return_value = 0
-    model.get_dim_aparam.return_value = 0
-    model.has_chg_spin_ebd.return_value = False
-    model.eval_descriptor.side_effect = descriptors
-    monkeypatch.setattr("deepmd.infer.DeepEval", session)
-    return session

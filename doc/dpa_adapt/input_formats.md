@@ -16,9 +16,12 @@ Check the structures before fitting.
 dpa-adapt data validate --data 'datasets/qm9/gap/train/*' 'datasets/qm9/gap/test/*'
 ```
 
-For validation and fixed descriptors, keep the same physical columns in
+For validation, keep the same physical columns in
 every set of a system. If only some sets have forces, put those sets in
 a separate system. Check [model conditions](#supply-conditions) separately.
+Fixed descriptors also accept DeePMD LMDB databases. The reader requests
+the conditions required by the descriptor, plus measured frame context
+only when requested by the regressor.
 
 Validation checks coordinates, atom types, cells and physical labels,
 including forces in systems without energies. It checks for nonfinite values
@@ -46,8 +49,10 @@ fitted together with `--target-key homo,lumo` for `frozen_sklearn`.
 Use a distinct name for each scalar. The prediction columns follow the
 requested order. Label names are plain file stems without the `.npy`
 suffix. Reserve structural fields such as `coord`, `box`, `atype`,
-`atom_types` and `stru_id` for the data reader. A scalar `type.npy`
-can coexist with the element file `type.raw`.
+`atom_types`, `grid` and `stru_id` for the data reader. Keep `find_*`
+for observation flags. A scalar `type.npy` can coexist with the element
+file `type.raw`. In a loaded dpdata system, `energies` refers to
+`energy.npy` unless the system has a literal `energies.npy` property.
 
 To attach labels to existing data, work on a copy. The following example
 uses the supplied training array in sorted system order. Use `--overwrite`

@@ -11,7 +11,7 @@ from pathlib import (
 )
 
 STRATEGIES = ("frozen_sklearn", "frozen_head", "finetune", "mft")
-REGRESSORS = ("rf", "linear", "ridge", "mlp")
+REGRESSORS = ("rf", "ridge", "mlp")
 POOLING_METHODS = ("mean", "sum", "mean+std", "mean+std+max+min")
 _STRUCTURE_FIELDS = frozenset(
     {
@@ -22,6 +22,7 @@ _STRUCTURE_FIELDS = frozenset(
         "stru_id",
         "numb_copy",
         "frame_mask",
+        "grid",
         "orig",
         "atom_types",
         "atype",
@@ -68,10 +69,15 @@ def resolve_pretrained(path: str | Path) -> str:
     return source
 
 
-def validate_predictor_path(path: str) -> None:
+def validate_predictor_path(path: str | Path) -> None:
     """Keep trusted estimator bundles separate from DeePMD model readers."""
     if Path(path).suffix != ".pth":
         raise ValueError(f"Expected a .pth predictor bundle, got {path!r}.")
+
+
+def _reserved_label(name: str) -> bool:
+    key = name.casefold()
+    return key in _RESERVED_LABEL_FIELDS or key.startswith("find_")
 
 
 def validate_property(property_name: str | None, task_dim: int) -> None:
@@ -81,10 +87,10 @@ def validate_property(property_name: str | None, task_dim: int) -> None:
             "property_name must be a valid Python identifier "
             f"(no spaces or slashes), got {property_name!r}."
         )
-    if property_name.casefold() in _RESERVED_LABEL_FIELDS:
+    if _reserved_label(property_name):
         raise ValueError(
             f"property_name {property_name!r} conflicts with a reserved "
-            "structure or model condition column."
+            "structure, condition or observation column."
         )
     if not isinstance(task_dim, int) or isinstance(task_dim, bool) or task_dim < 1:
         raise ValueError(f"task_dim must be an int >= 1, got {task_dim!r}.")
@@ -98,7 +104,7 @@ def label_name(name: str) -> str:
         or name in {".", ".."}
         or name.casefold().endswith(".npy")
         or PureWindowsPath(name).name != name
-        or name.casefold() in _RESERVED_LABEL_FIELDS
+        or _reserved_label(name)
     ):
         raise ValueError(
             f"Expected a non-structural, non-condition label name without .npy, got {name!r}."

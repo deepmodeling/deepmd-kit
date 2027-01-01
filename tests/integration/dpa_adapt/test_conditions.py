@@ -9,54 +9,33 @@ import numpy as np
 import pytest
 
 from dpa_adapt import (
-    ConditionManager,
     DPAConditionError,
-    DPAPredictor,
     DPARegressor,
+    FittedRegressor,
 )
 
 pytestmark = pytest.mark.cpu_ci
 
 
-def test_training_scale(tmp_path: Path) -> None:
-    context = ConditionManager()
-    with pytest.raises(DPAConditionError, match="before fit"):
-        context.transform({"T": np.array([1.0])})
-    for invalid in ({}, {"T": np.ones((2, 2))}, {"T": np.ones(2), "P": np.ones(3)}):
-        with pytest.raises(DPAConditionError):
-            context.fit(invalid)
-    values = np.array([[3.0, 300.0], [1.0, 400.0], [2.0, 500.0]])
-    scaled = context.fit_transform({"T": values[:, 1], "P": values[:, 0]})
-    expected = (values - values.mean(axis=0)) / values.std(axis=0)
-    np.testing.assert_allclose(scaled, expected)
-    path = str(tmp_path / "context.pkl")
-    context.save(path)
-    restored = ConditionManager.load(path)
-    np.testing.assert_array_equal(
-        restored.transform({"P": values[:1, 0], "T": values[:1, 1]}), scaled[:1]
-    )
-    with pytest.raises(DPAConditionError, match="missing from transform"):
-        restored.transform({"P": values[:, 0]})
-    with pytest.raises(DPAConditionError, match=r"finite.*T"):
-        restored.transform({"P": values[:, 0], "T": np.full(3, np.nan)})
-
-
-@pytest.mark.usefixtures("descriptor_session")
-def test_prediction_conditions(systems_npy: list[str], tmp_path: Path) -> None:
+def test_prediction_conditions(
+    systems_npy: list[str], tmp_path: Path, pretrained: str
+) -> None:
     system = systems_npy[0]
     folder = Path(system) / "set.000"
-    unconditioned = DPARegressor("fake.pt", predictor="linear").fit(
+    unconditioned = DPARegressor(pretrained, "selected", predictor="ridge").fit(
         system, target_key="energy"
     )
     original = unconditioned.predict(system).predictions
     np.save(folder / "fparam.npy", [[0.0], [1.0]])
     np.testing.assert_array_equal(unconditioned.predict(system).predictions, original)
 
-    tuner = DPARegressor("fake.pt", predictor="linear", fparam_dim=1).fit(
+    tuner = DPARegressor(pretrained, "selected", predictor="ridge", fparam_dim=1).fit(
         system, target_key="energy"
     )
-    assert tuner.predictor.n_features_in_ == unconditioned.predictor.n_features_in_ + 1
-    predictor = DPAPredictor(tuner.save(str(tmp_path / "predictor.pth")))
+    assert (
+        tuner.members[0].n_features_in_ == unconditioned.members[0].n_features_in_ + 1
+    )
+    predictor = FittedRegressor.load(tuner.save(str(tmp_path / "predictor.pth")))
     reference = tuner.predict(system).predictions
     np.testing.assert_allclose(predictor.predict(system).predictions, reference)
     np.save(folder / "fparam.npy", [[1.0], [0.0]])
@@ -68,9 +47,9 @@ def test_prediction_conditions(systems_npy: list[str], tmp_path: Path) -> None:
         predictor.predict(system)
 
 
-@pytest.mark.usefixtures("descriptor_session")
 def test_condition_column_cannot_be_supervised_target(
     systems_npy: list[str],
+    pretrained: str,
 ) -> None:
     """Reject fitting or configuring a property target that overlaps a condition."""
     from dpa_adapt import (
@@ -87,16 +66,16 @@ def test_condition_column_cannot_be_supervised_target(
         count = len(np.load(folder / "coord.npy"))
         np.save(folder / "fparam.npy", np.arange(count, dtype=float)[:, None])
 
-    tuner = DPARegressor("fake.pt", predictor="linear", fparam_dim=1)
-    for target in ("fparam", ["energy", "fparam"]):
-        with pytest.raises(ValueError, match="selected model condition"):
+    tuner = DPARegressor(pretrained, "selected", predictor="ridge", fparam_dim=1)
+    for target in ("fparam", "find_fparam", ["energy", "fparam"]):
+        with pytest.raises(ValueError, match="condition label"):
             tuner.fit(systems_npy, target_key=target)
-    with pytest.raises(ValueError, match="selected model condition"):
+    with pytest.raises(ValueError, match="condition label"):
         cross_validate(
             tuner, load_data(systems_npy), label_key="fparam", group_by=None, cv=2
         )
 
-    for reserved in ("fparam", "aparam", "charge_spin", "spin", "coord"):
+    for reserved in ("fparam", "aparam", "charge_spin", "spin", "coord", "find_coord"):
         with pytest.raises(ValueError, match="reserved"):
             DPATrainer(
                 train_systems=systems_npy,
@@ -106,6 +85,26 @@ def test_condition_column_cannot_be_supervised_target(
             )
         with pytest.raises(ValueError, match="reserved"):
             MFTFineTuner("model.pt", property_name=reserved)
+
+    root = Path(systems_npy[0])
+    (root / "set.000/leak.npy").hardlink_to(root / "set.000/fparam.npy")
+    with pytest.raises(ValueError, match="aliases condition"):
+        tuner.fit(root, target_key="leak")
+    mapped = np.load(root / "set.000/fparam.npy", mmap_mode="r")
+    with pytest.raises(ValueError, match="aliases condition"):
+        tuner.fit(root, labels=mapped[:, 0])
+
+    # The dpdata alias refers to energy.npy unless a literal column exists.
+    folder = root / "set.000"
+    (folder / "energy.npy").unlink()
+    (folder / "energy.npy").hardlink_to(folder / "fparam.npy")
+    loaded = load_data(root)
+    with pytest.raises(ValueError, match="aliases condition"):
+        tuner.fit(loaded, target_key="energies")
+    literal = np.arange(len(loaded[0])) + 10
+    np.save(folder / "energies.npy", literal)
+    fit = tuner.fit(loaded, target_key="energies")
+    np.testing.assert_array_equal(fit.evaluate(loaded).labels.ravel(), literal)
 
     # Literal "type" remains an accepted neural property target.
     trainer = DPATrainer(

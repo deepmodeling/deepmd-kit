@@ -25,7 +25,8 @@ For ordinary energy and force fine-tuning use `dp train --finetune`.
 Regressing a scalar energy from pooled features does not provide a force
 field. Only load trusted predictor bundles, since loading a serialized
 estimator can execute Python code. The bundle records the resolved
-absolute path and digest of the source checkpoint. Keep that file in place.
+absolute path and digest of the source checkpoint. Keep that file in place or provide a byte-identical
+copy with `--pretrained` when reopening the regressor.
 
 ## Fit and check a regressor offline
 
@@ -53,7 +54,7 @@ Check that the error matches the reported RMSE at the printed precision.
 MAE and RMSE have label units. R² is dimensionless and undefined for
 constant reference labels.
 
-Use `rf` for a random forest, `ridge` or `linear` for Ridge regression,
+Use `rf` for a random forest, `ridge` for Ridge regression,
 and `mlp` for a multilayer perceptron. For `d` features per real atom,
 `mean` and `sum` give `d` columns per frame. `mean+std` appends sample
 standard deviations, zero for a single atom. `mean+std+max+min` returns
@@ -181,13 +182,13 @@ dpa-adapt cv --pretrained source.pt --data 'train/*' --label-key gap \
     --predictor rf --group-by system --granularity frame --cv 3
 ```
 
-For related structures, put runs in one directory per group and use
-`--data 'train/*/*' --group-by formula`. The parent directory name
-defines the group. `frame` scores individual frames. `composition` averages
-features and scalar labels within each group. The CLI defaults to
-`composition`. Python's `cross_validate` defaults to `frame`. Set
-granularity explicitly when comparing scores.
-Check the reported group count before interpreting fold scores.
+Pass one explicit name per source with `--group-by A,A,B,C` to keep
+related structures together. The default uses recorded molecular groups
+or whole sources. Use `--granularity group` to average raw features,
+conditions and labels over each group before fitting and scoring.
+The default scores individual frames. Use `--split-seed` to vary the
+partition independently of the estimator seed. Check the reported group
+count and number of valid folds per metric.
 Use nonoverlapping globs. Repeated systems stay in one fold but count
 once per occurrence. Hold out the test systems.
 

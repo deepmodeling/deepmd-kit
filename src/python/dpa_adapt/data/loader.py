@@ -44,10 +44,6 @@ from deepmd.files.paths import (
 from dpa_adapt._validation import (
     label_name,
 )
-from dpa_adapt.conditions import (
-    DPAConditionError,
-    check_condition_values,
-)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
@@ -63,9 +59,6 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.infer import (
-        DeepEval,
-    )
 
 _LOG = logging.getLogger(__name__)
 _SOURCE_ATTR = "_dpa_source"
@@ -78,6 +71,7 @@ _LABEL_KEY_ALIASES = {
     "force": "forces",
     "virial": "virials",
 }
+_STORED_LABELS = {field: key for key, field in _LABEL_KEY_ALIASES.items()}
 
 
 # Type alias covering every form the public API accepts.
@@ -119,15 +113,14 @@ def _check_frame_parameters(
     count: int,
     width: int,
     source: str,
-    error: type[DPADataError | DPAConditionError],
 ) -> None:
     if len(shape) != 2 or (width and shape[1] != width):
-        raise error(
+        raise DPADataError(
             f"{source} has shape {shape}, expected a 2-D array "
             f"with shape ({count}, {width or 'fparam_dim'})."
         )
     if shape[0] != count:
-        raise error(f"{source} has {shape[0]} rows for {count} frames.")
+        raise DPADataError(f"{source} has {shape[0]} rows for {count} frames.")
 
 
 def resolve_system_paths(patterns: Sequence[str | Path], label: str) -> list[Path]:
@@ -181,124 +174,73 @@ def training_selection(
                 columns.nframes,
                 fparam_dim,
                 str(path),
-                DPADataError,
             )
     return selection
 
 
-def _condition_batches(
-    system: dpdata.System,
-    keys: Collection[str] = ("fparam", "aparam", "charge_spin"),
-) -> Iterator[tuple[slice, dict[str, np.ndarray]]]:
-    """Align condition columns with dpdata's concatenated coordinate frames.
+def _column_source(system: dpdata.System, key: str) -> tuple[str, np.ndarray | None]:
+    """Resolve the physical column and its optional in-memory representation.
 
-    Explicit arrays on the system take precedence. For the other fields,
-    retain set boundaries so an absent file can select the model default
-    independently of the neighboring sets.
+    A literal energies.npy is a separate property. Only in its absence
+    does dpdata's plural field refer to the energy.npy observations.
+    """
+    field = _LABEL_KEY_ALIASES.get(key, key)
+    stored = _STORED_LABELS.get(field, key)
+    if field not in system.data or (
+        key != stored
+        and any(
+            (folder.path / f"{key}.npy").is_file() for folder, _ in _system_sets(system)
+        )
+    ):
+        return key, None
+    return stored, np.asarray(system.data[field])
+
+
+def _column_batches(
+    system: dpdata.System,
+    keys: Collection[str],
+    include: np.ndarray | None,
+) -> Iterator[tuple[slice | np.ndarray, dict[str, np.ndarray]]]:
+    """Align measured columns with the original frames of an in-memory system.
+
+    The system's own arrays take precedence. Otherwise, each set supplies
+    its own conditions and labels, which can be absent in neighboring sets.
     """
     nframes = len(system)
-    arrays = {key: np.asarray(system.data[key]) for key in keys if key in system.data}
-    for key, values in arrays.items():
+    arrays = {}
+    missing = []
+    for key in keys:
+        _, values = _column_source(system, key)
+        if values is None:
+            missing.append(key)
+            continue
         if not values.ndim or len(values) != nframes:
             raise DPADataError(
                 f"Expected {key} for {nframes} frames, got shape {values.shape}."
             )
-    missing = [key for key in keys if key not in arrays]
+        arrays[key] = values
     folders = _system_sets(system) if missing else ()
-    if not folders:
-        yield slice(0, nframes), arrays
-        return
-
     start = 0
-    for directory, count in folders:
-        frames = slice(start, start + count)
-        batch = {key: value[frames] for key, value in arrays.items()}
-        for key in missing:
-            column = column_path(directory, key, must=False, names={})
-            if column is not None:
-                batch[key] = column.load_numpy()
-        yield frames, batch
+    for directory, count in folders or ((None, nframes),):
+        span = slice(start, start + count)
         start += count
+        selected = None if include is None else include[span]
+        if selected is not None and not selected.any():
+            continue
+        frames = span if selected is None else span.start + np.flatnonzero(selected)
+        batch = {key: value[frames] for key, value in arrays.items()}
+        if directory is not None:
+            for key in missing:
+                column = column_path(directory, key, must=False, names={})
+                if column is not None:
+                    values = column.load_numpy()
+                    _check_frame_axis(Path(str(column)), values, count)
+                    batch[key] = values if selected is None else values[selected]
+        yield frames, batch
     if start != nframes:
         raise DPADataError(
             f"Expected {nframes} frames for the system, found {start} in {_get_source(system)}."
         )
-
-
-def frame_parameters(systems: list[dpdata.System], width: int) -> np.ndarray:
-    """Read regressor conditions in frame order, retaining the input column order."""
-    rows = []
-    for index, system in enumerate(systems):
-        source = _get_source(system) or f"system {index}"
-        for frames, batch in _condition_batches(system, ("fparam",)):
-            values = batch.get("fparam")
-            if values is None:
-                raise DPAConditionError(
-                    f"A fit with fparam requires fparam.npy in {source} for "
-                    f"frames {frames.start}:{frames.stop}."
-                )
-            name = f"fparam.npy in {source}"
-            _check_frame_parameters(
-                values.shape,
-                frames.stop - frames.start,
-                width,
-                name,
-                DPAConditionError,
-            )
-            check_condition_values(values, name)
-            rows.append(values)
-    return np.concatenate(rows)
-
-
-def _descriptor_conditions(
-    system: dpdata.System, model: DeepEval
-) -> Iterator[tuple[slice, dict[str, np.ndarray]]]:
-    """Read only the selected head's inputs and preserve the per-frame layout."""
-    from deepmd.data.sampling import (
-        frames_per_test_chunk,
-        test_chunk_atoms,
-    )
-    from deepmd.evaluation.inputs import (
-        condition_batches,
-        model_conditions,
-    )
-
-    natoms = len(system.data["atom_types"])
-    stride = frames_per_test_chunk(test_chunk_atoms(), natoms, has_hessian=False)
-    # Embedding extraction accepts frame, atom and charge conditions.
-    # Spin inputs belong to prediction and are outside the descriptor API.
-    widths = {
-        field.key: field.ndof * natoms if field.atomic else field.ndof
-        for field in model_conditions(model)
-        if field.key != "spin"
-    }
-    for frames, conditions in _condition_batches(system, widths):
-        count = frames.stop - frames.start
-        for key, values in conditions.items():
-            width = widths[key]
-            if values.size != count * width or (
-                count > 1 and values.ndim > 1 and len(values) != count
-            ):
-                raise DPADataError(
-                    f"Expected {key} with {count} frames of {width} values, "
-                    f"got shape {values.shape}."
-                )
-            # The inference runtime shares writable NumPy buffers.
-            conditions[key] = np.require(
-                values.reshape(count, width), requirements=["C", "W"]
-            )
-        for span, chunk in condition_batches(
-            conditions, count, uniform_charge_spin=model.requires_uniform_charge_spin
-        ):
-            for start in range(span.start, span.stop, stride):
-                stop = min(span.stop, start + stride)
-                yield (
-                    slice(frames.start + start, frames.start + stop),
-                    {
-                        key: value[start - span.start : stop - span.start]
-                        for key, value in chunk.items()
-                    },
-                )
 
 
 def _check_frame_axis(path: Path, values: np.ndarray, count: int) -> None:
@@ -517,14 +459,10 @@ def load_data(
 
 def _label_source(system: dpdata.System, key: str) -> np.ndarray | list[Path] | None:
     """Resolve a validated label name against explicit files and dpdata aliases."""
-    if key not in _LABEL_KEY_ALIASES:
-        paths = _find_label_npys(system, key)
-        if paths:
-            return paths
-    field = _LABEL_KEY_ALIASES.get(key, key)
-    if field in system.data:
-        return np.asarray(system.data[field])
-    return None
+    stored, values = _column_source(system, key)
+    if values is not None:
+        return values
+    return _find_label_npys(system, stored) or None
 
 
 def load_dataset(data: _DataInput, label_key: str = "energy") -> list[dpdata.System]:
@@ -593,28 +531,6 @@ def load_labels(
             )
         columns.append(column)
     return columns[0] if len(columns) == 1 else np.column_stack(columns)
-
-
-def regression_targets(
-    systems: list[dpdata.System],
-    target_key: str | list[str] | None,
-    labels: np.ndarray | None,
-) -> tuple[np.ndarray, int]:
-    """Resolve one source of labels and flatten a single output for scikit-learn."""
-    if target_key is not None:
-        if labels is not None:
-            raise ValueError("target_key and labels are mutually exclusive.")
-        values = load_labels(systems, target_key)
-    elif labels is not None:
-        values = np.asarray(labels)
-    else:
-        raise ValueError("Either target_key or labels must be provided.")
-    count = sum(map(len, systems))
-    if values.ndim not in (1, 2) or len(values) != count or not values.shape[-1]:
-        raise DPADataError(
-            f"Expected a scalar or vector per frame for {count} frames, got {values.shape}."
-        )
-    return _normalize_label(values), 1 if values.ndim == 1 else values.shape[1]
 
 
 def cell_volumes(cells: np.ndarray) -> np.ndarray:

@@ -49,8 +49,9 @@ workflow only.
 The `.pth` bundle stores the estimator, the resolved absolute path of the
 source checkpoint and its SHA-256 digest. Keep that checkpoint in place.
 If you fit using a symlink, the predictor keeps using the original target
-when the link moves. Older bundles without a digest cannot verify the
-weights. Load only trusted bundles, since deserialization can execute
+when the link moves. To relocate the checkpoint, supply an identical copy with
+`--pretrained` or `FittedRegressor.load(path, pretrained=copy)`. Reopening
+checks the digest and the selected task even when the descriptor cache is warm. Load only trusted bundles, since deserialization can execute
 Python code.
 
 Evaluate the forest in Python. The separate `mean+std` extraction doubles
@@ -58,9 +59,9 @@ the feature width from 70 to 140 by adding one standard deviation per
 component.
 
 ```python
-from dpa_adapt import DPAPredictor, extract_descriptors
+from dpa_adapt import FittedRegressor, extract_descriptors
 
-with DPAPredictor("adapt-gap.pth") as model:
+with FittedRegressor.load("adapt-gap.pth") as model:
     result = model.evaluate("datasets/qm9/gap/test/*")
 assert result.predictions.shape == result.labels.shape == (3, 1)
 features = extract_descriptors(
@@ -76,27 +77,22 @@ components per frame. `mean+std` appends the sample standard deviation
 cached rows for matching systems, checkpoint, task, element order,
 conditions and pooling. Set `cache=False` or use `extract-descriptors --no-cache` to compute them afresh.
 
-Choose `rf` for a random forest, `ridge` or `linear` for Ridge regression,
-and `mlp` for a multilayer perceptron. The MLP reserves 10% of each
-training split for early stopping. Use enough frames to leave at least
-two for this check in every fold.
+Choose `rf` for a random forest, `ridge` for Ridge regression or `mlp` for
+a multilayer perceptron. The preprocessing pipeline fits its scale on
+the eligible training rows. For named targets, training uses rows carrying
+all requested labels. Evaluation reports the count and errors separately
+for each observed target. To fit an unnamed label matrix, pass `labels=`
+to `DPARegressor.fit` and supply matching columns to `evaluate`. Unnamed
+labels have no implicit file name.
 
-For uncertainty estimates, call
-`predict` with `return_uncertainty=True`. For a random forest this returns
-the mean and standard deviation across trees in the saved forest, even
-after fitting a committee. In that case ordinary prediction uses the
-committee mean. A threshold calibrated on differences between committee
-members does not apply to the spread across trees.
-
-For an MLP, load a bundle fitted with
-`--predictor mlp` and set `n_committee` greater than one in `DPAPredictor`.
-Before predicting, call `model.fit(train_data, target_key="gap")` or pass
-`labels` instead of `target_key` to fit independently seeded members.
-For multiple targets, supply each saved field name once. `fit` uses the
-saved column order even if you list the names in a different order.
-Arrange unnamed label arrays in that order yourself.
-The spread measures disagreement in label units. Ridge does not provide
-this estimate.
+For a random forest or MLP committee, set `--n-committee` or
+`DPARegressor(..., n_committee=3)` when fitting. The bundle retains every
+member. Ordinary prediction, evaluation and
+`predict(data, return_uncertainty=True)` use the same mean. The
+`uncertainty` array gives the population standard deviation of member
+predictions or, for a single random forest, of its trees. This measures
+disagreement in the label units. It does not calibrate the prediction
+error. Ridge and a single MLP provide point estimates only.
 
 ## Train a neural property head
 
@@ -201,32 +197,47 @@ and deployment. Energy evaluation compares total energies in eV.
 
 Keep related structures in the same fold. Use nonoverlapping globs.
 Repeated systems stay in one fold but count once per occurrence.
-For a hierarchy such as
-`data/CH4/run_1` and `data/CH4/run_2`, the default `formula` grouping uses
-the parent directory name. For independent molecules in a flat directory,
-select `system` or pass `group_by=None` to `cross_validate`. Here the three
-molecules excluded from source training form separate groups.
+By default each source is one group unless it carries per-frame molecular
+groups. Supply `--group-by CH4,CH4,NH3,H2O` for four systems where the
+first two must stay together, or pass the equivalent list as `group_by`
+in Python. Here the three molecules excluded from source training form
+separate groups.
 
 ```sh
 dpa-adapt cv --pretrained adapt-source-2.pt --predictor rf \
     --data 'datasets/qm9/gap/train/sys_000[234]' --label-key gap --group-by system --cv 3
 ```
 
-Cross-validation fits a fresh scikit-learn regressor per fold and keeps
-each group in one fold. Without a split manifest, folds follow sorted
-group names. The seed controls the regressor.
+Cross-validation fits a fresh pipeline on each training fold. Use
+`--split-seed` to shuffle ordered group names independently of the
+estimator seed. Each group appears in one validation fold. To reserve
+groups for a final test, pass `--manifest split.json` with an explicit
+partition covering all named groups once. For example,
 
-The CLI defaults to `--granularity composition`.
-It averages features and scalar labels over the frames of each group
-before fitting and scoring. Python's `cross_validate` defaults to
-`granularity="frame"` and fits and scores individual frames. Choose the
-same granularity explicitly when comparing the two interfaces.
+```json
+{
+  "parts": [
+    [
+      "CH4"
+    ],
+    [
+      "NH3"
+    ]
+  ],
+  "test": [
+    "H2O"
+  ]
+}
+```
 
-The reported mean and standard deviation summarize fold scores. R² is
-omitted from the aggregate for folds with fewer than three targets or
-constant labels.
-
-For custom groups in Python, pass one `group_by` entry per system to
-`cross_validate` or `train_test_split`. `load_dataset` reports and skips
-systems without the requested label. Match the group names to the
-remaining systems in the order returned.
+The CLI and Python default to scoring individual frames. Multi-target
+fitting uses frames with every requested label. Each validation score
+counts all eligible frames with that label, including frames missing
+other targets. A fold with no observations for a target reports zero
+valid frames and contributes no score for that target. With
+`--granularity group`, the regressor averages raw features, additional
+conditions and scalar labels over the same eligible frames in each group
+before fitting and scoring. The result gives equal-weight means and
+standard deviations across folds, counts of defined folds and pooled
+out-of-fold scores for each label. R² is undefined when the references
+in a fold have no variance.

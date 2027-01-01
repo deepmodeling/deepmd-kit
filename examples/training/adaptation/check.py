@@ -8,7 +8,7 @@ from pathlib import (
 import numpy as np
 
 from dpa_adapt import (
-    DPAPredictor,
+    FittedRegressor,
     extract_descriptors,
 )
 
@@ -19,7 +19,7 @@ def main() -> None:
     predictions = np.load("adapt-gaps.npy")
     assert predictions.shape == labels.shape == (3, 1)
     assert np.isfinite(predictions).all() and np.isfinite(labels).all()
-    with DPAPredictor("adapt-gap.pth") as model:
+    with FittedRegressor.load("adapt-gap.pth") as model:
         individual = np.concatenate(
             [model.predict(path).predictions for path in systems]
         )

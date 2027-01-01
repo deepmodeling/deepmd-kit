@@ -33,8 +33,10 @@ from dpa_adapt.data.loader import (
     data_selection,
 )
 from dpa_adapt.evaluation import (
-    DotDict,
     ReadoutTester,
+)
+from dpa_adapt.scoring import (
+    DotDict,
 )
 
 if TYPE_CHECKING:

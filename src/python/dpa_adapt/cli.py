@@ -84,7 +84,7 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
             FittedRegressor,
         )
 
-        args.bundle = FittedRegressor.load(args.model)
+        args.bundle = FittedRegressor.load(args.model, pretrained=args.pretrained)
         resources.callback(args.bundle.close)
         sources.extend([args.model, args.bundle.extractor.pretrained])
 
@@ -115,7 +115,6 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         import numpy as np
 
         from dpa_adapt.data.labels import (
-            METADATA,
             label_targets,
         )
 
@@ -126,18 +125,23 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     if args.command == "fit":
         for key in ("train_data", "valid_data", "aux_data"):
             setattr(args, key, _maybe_split_list(getattr(args, key)))
+    if args.command == "cv" and args.manifest:
+        sources.append(args.manifest)
     if not outputs:
         return
 
     from deepmd.data.paths import (
         system_files,
     )
+    from dpa_adapt.data.labels import (
+        METADATA,
+    )
     from dpa_adapt.data.loader import (
         resolve_system_paths,
         training_selection,
     )
 
-    if hasattr(args, "pretrained"):
+    if getattr(args, "pretrained", None):
         if args.command == "fit" and args.strategy != "frozen_sklearn":
             from dpa_adapt.training import (
                 check_training_log,
@@ -170,8 +174,19 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
                 systems.extend(selection.systems)
             else:
                 paths = resolve_system_paths(patterns, key)
+                if args.command != "data":
+                    from deepmd.data import (
+                        open_dataset,
+                    )
+
+                    sources.extend(paths)
+                    with open_dataset(
+                        paths[0] if len(paths) == 1 else paths, base=Path.cwd()
+                    ) as dataset:
+                        paths = list(dataset.paths)
                 setattr(args, key, paths)
                 systems.extend(map(str, paths))
+                sources.extend(path / METADATA for path in paths if path.is_dir())
     check_output_paths(outputs, chain(sources, system_files(systems, outputs=outputs)))
 
 
@@ -228,6 +243,7 @@ def _regressor(args: argparse.Namespace) -> DPARegressor:
         seed=args.seed,
         type_map=_maybe_split_list(args.type_map),
         fparam_dim=args.fparam_dim,
+        n_committee=args.n_committee,
     )
 
 
@@ -294,33 +310,41 @@ def _cmd_fit(args: argparse.Namespace) -> int:
 def _cmd_cv(args: argparse.Namespace) -> int:
     from dpa_adapt import (
         cross_validate,
-        load_dataset,
     )
-
-    systems = load_dataset(args.data, label_key=args.label_key)
-    _LOG.info("%s systems", len(systems))
 
     result = cross_validate(
         _regressor(args),
-        systems,
-        label_key=args.label_key,
+        args.data,
+        label_key=_maybe_split_list(args.label_key),
         cv=args.cv,
-        group_by=None if args.group_by == "system" else args.group_by,
+        group_by=None
+        if args.group_by == "system"
+        else _maybe_split_list(args.group_by),
         granularity=args.granularity,
-        seed=args.seed,
+        split_seed=args.split_seed,
+        manifest=args.manifest,
     )
-    aggregate = result["aggregate"]
-    for key, label in (("mae", "MAE"), ("rmse", "RMSE"), ("r2", "R²")):
-        if f"{key}_mean" in aggregate:
-            _LOG.info(
-                "%s = %.4f ± %.4f",
-                label,
-                aggregate[f"{key}_mean"],
-                aggregate[f"{key}_std"],
+    for name, scores in result["scores"].items():
+        _LOG.info("N valid[%s] = %s", name, scores["n_valid"])
+        aggregate = scores["aggregate"]
+        for key, label in (("mae", "MAE"), ("rmse", "RMSE"), ("r2", "R²")):
+            folds = aggregate[f"{key}_folds"]
+            summary = (
+                f"{aggregate[f'{key}_mean']:.4f} ± {aggregate[f'{key}_std']:.4f}"
+                if folds
+                else "undefined"
             )
-    _LOG.info("n   = %s groups", result["n_independent"])
-    for w in result.get("warnings", []):
-        _LOG.warning("%s", w)
+            _LOG.info(
+                "%s[%s] = %s (%d folds), pooled = %.4f",
+                label,
+                name,
+                summary,
+                folds,
+                scores["pooled"][key],
+            )
+    _LOG.info("%s groups", result["n_groups"])
+    for warning in result["warnings"]:
+        _LOG.warning("%s", warning)
     return 0
 
 
@@ -367,6 +391,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         ("MAE", metrics.mae),
         ("RMSE", metrics.rmse),
         ("R²", metrics.r2),
+        ("N valid", metrics.n_valid),
     ):
         if isinstance(values, dict):
             for target, value in values.items():
@@ -482,11 +507,17 @@ def get_parser() -> argparse.ArgumentParser:
         "--predictor",
         default="rf",
         choices=REGRESSORS,
-        help="Scikit-learn regressor (default: rf). Both linear and ridge use Ridge. "
-        "MLP reserves 10% of each training split for early stopping. "
-        "Allow at least two validation samples in that fraction.",
+        help="Scikit-learn regressor (default: rf).",
     )
-    regressor.add_argument("--seed", type=int, default=42, help="Random seed.")
+    regressor.add_argument(
+        "--seed", type=int, default=42, help="Estimator or training seed."
+    )
+    regressor.add_argument(
+        "--n-committee",
+        type=int,
+        default=1,
+        help="Independently fitted RF or MLP members.",
+    )
     regressor.add_argument(
         "--fparam-dim",
         type=int,
@@ -496,6 +527,9 @@ def get_parser() -> argparse.ArgumentParser:
     bundle = argparse.ArgumentParser(add_help=False, parents=[parser_log])
     bundle.add_argument(
         "--model", required=True, help="Path to a trusted predictor bundle (.pth)."
+    )
+    bundle.add_argument(
+        "--pretrained", help="Identical copy of the fitted source checkpoint."
     )
     bundle.add_argument("--data", required=True, nargs="+", help="System directories.")
 
@@ -542,7 +576,7 @@ def get_parser() -> argparse.ArgumentParser:
     )
     fixed = parser_fit.add_argument_group("Fixed features (frozen_sklearn)")
     fixed.add_argument(
-        "--output", default="frozen_model.pth", help="Scikit-learn predictor bundle."
+        "--output", default="regressor.pth", help="Scikit-learn predictor bundle."
     )
     neural = parser_fit.add_argument_group(
         "Neural training (frozen_head, finetune and mft)"
@@ -617,17 +651,18 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_cv.add_argument(
         "--group-by",
-        choices=["formula", "system"],
-        default="formula",
-        help="Keep systems under the same parent directory together (formula) "
-        "or group by distinct system path (system).",
+        default="system",
+        help="One group per source or recorded molecule (system), or comma-separated group names in source order.",
     )
     parser_cv.add_argument(
+        "--split-seed", type=int, default=42, help="Group shuffle seed."
+    )
+    parser_cv.add_argument("--manifest", help="JSON partitions of all named groups.")
+    parser_cv.add_argument(
         "--granularity",
-        default="composition",
-        choices=["frame", "composition"],
-        help="Fit and score individual frames (frame) or average features and labels "
-        "within each group before fitting and scoring (composition, the CLI default).",
+        default="frame",
+        choices=["frame", "group"],
+        help="Fit and score individual frames or group averages.",
     )
 
     parser_predict = subparsers.add_parser(

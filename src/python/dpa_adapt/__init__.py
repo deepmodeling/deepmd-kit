@@ -29,10 +29,9 @@ def _lazy_exports(namespace: dict, modules: dict[str, str]) -> Callable[[str], o
 
 
 _LAZY = {
-    "ConditionManager": ".conditions",
     "DPAConditionError": ".conditions",
     "cross_validate": ".cv",
-    "train_test_split": ".cv",
+    "train_test_split": ".split",
     "SmilesDataResult": ".data",
     "attach_labels": ".data.labels",
     "check_data": ".data",
@@ -41,9 +40,8 @@ _LAZY = {
     "smiles_to_npy": ".data",
     "DPARegressor": ".regression",
     "FittedRegressor": ".regression",
-    "extract_descriptors": ".descriptors",
+    "extract_descriptors": ".features",
     "MFTFineTuner": ".mft",
-    "DPAPredictor": ".regression",
     "DPATrainer": ".trainer",
     "NeuralTask": ".neural",
 }

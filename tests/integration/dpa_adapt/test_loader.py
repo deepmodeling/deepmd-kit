@@ -19,7 +19,6 @@ from dpa_adapt.data.loader import (
     load_data,
     load_dataset,
     load_labels,
-    regression_targets,
     system_inputs,
 )
 
@@ -186,9 +185,6 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
         ([b, a], np.array([3, 4, 5, 0, 1, 2], dtype=float)),
     ):
         systems = load_dataset(paths, label_key="gap")
-        values, width = regression_targets(systems, "gap", None)
-        assert width == 1
-        np.testing.assert_array_equal(values, expected)
         np.testing.assert_array_equal(load_labels(systems, "gap"), expected)
         stacked = load_labels(systems, ["gap", "energy"])
         np.testing.assert_array_equal(
@@ -197,19 +193,15 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
 
     # Multi-column labels keep their 2-D shape across systems.
     systems = load_dataset([a, b], label_key="vec")
-    vec, width = regression_targets(systems, "vec", None)
-    assert width == 2
+    vec = load_labels(systems, "vec")
     assert vec.shape == (6, 2)
     for keys in ([], ["gap", "gap"], ["vec", "energy"]):
         with pytest.raises(DPADataError, match=r"nonempty|scalar"):
-            regression_targets(systems, keys, None)
-    for shape in ((5,), (6, 2, 1)):
-        with pytest.raises(DPADataError, match="6 frames"):
-            regression_targets(systems, None, np.zeros(shape))
+            load_labels(systems, keys)
     for system, count in zip(systems, (2, 4), strict=True):
         system.data["custom"] = np.zeros(count)
     with pytest.raises(DPADataError, match="3 frames"):
-        regression_targets(systems, "custom", None)
+        load_labels(systems, "custom")
 
     # Mix (N,) and (N, 1) across sets within the same system.
     copytree(b / "set.000", a / "set.001")
@@ -224,10 +216,6 @@ def test_scalar_label_shapes_compatible_across_sets_and_systems(
 
 def test_literal_system_and_glob(tmp_path: Path) -> None:
     """A selected directory must not become a pattern in a second decoder."""
-    from dpa_adapt.data.loader import (
-        frame_parameters,
-    )
-
     for name, value in (("sys[01]", 10), ("sys1", 20)):
         write_system(
             tmp_path / name,
@@ -246,7 +234,6 @@ def test_literal_system_and_glob(tmp_path: Path) -> None:
         expected = np.repeat(values, 3)
         assert coords.dtype == np.float32
         np.testing.assert_array_equal(coords[:, 0], expected)
-        np.testing.assert_array_equal(frame_parameters(systems, 1)[:, 0], expected)
         labels = expected + np.tile(np.arange(3), len(values))
         np.testing.assert_array_equal(
             load_labels(systems, ["gap", "energy"]),

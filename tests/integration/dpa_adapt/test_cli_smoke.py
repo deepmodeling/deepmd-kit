@@ -186,7 +186,7 @@ def test_cli_properties(
         "--predictor",
         "ridge",
     )
-    assert "2 groups" in scores
+    assert "2 groups" in scores and "N valid[gap]" in scores
 
 
 @pytest.mark.cpu_ci

@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Inference and committee estimates for fitted scikit-learn predictors."""
+"""Fit, persist and evaluate scikit-learn models on pooled atomic features."""
 
 from __future__ import (
     annotations,
 )
 
-import logging
 from contextlib import (
     ExitStack,
 )
@@ -17,7 +16,6 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
     Self,
 )
 
@@ -25,37 +23,234 @@ import numpy as np
 
 from deepmd.files import (
     check_output_paths,
+    staged_file_path,
+)
+from deepmd.numeric import (
+    is_real_dtype,
+)
+from deepmd.quantities import (
+    QuantitySpec,
 )
 from dpa_adapt._validation import (
     REGRESSORS,
+    check_target_conditions,
+    label_name,
     validate_fparam_dim,
     validate_pooling,
     validate_predictor_path,
 )
-from dpa_adapt.data.loader import (
-    _DataInput,
-    load_data,
-    load_labels,
-    regression_targets,
+from dpa_adapt.conditions import (
+    DPAConditionError,
+    check_condition_values,
 )
-from dpa_adapt.descriptors import (
+from dpa_adapt.data.errors import (
+    DPADataError,
+)
+from dpa_adapt.data.labels import (
+    column_unit,
+)
+from dpa_adapt.data.samples import (
+    check_condition_sources,
+    open_sources,
+    source_batches,
+)
+from dpa_adapt.features import (
     DescriptorExtractor,
-    regression_features,
 )
-from dpa_adapt.evaluation import (
+from dpa_adapt.scoring import (
     DotDict,
     evaluate_regressor,
 )
 
 if TYPE_CHECKING:
-    import dpdata
+    from collections.abc import (
+        Iterable,
+        Iterator,
+        Sequence,
+    )
+
     from sklearn.pipeline import (
         Pipeline,
     )
 
-    from dpa_adapt.conditions import (
-        ConditionManager,
+    from deepmd.data.batch import (
+        SampleBatch,
     )
+    from deepmd.data.dataset import (
+        Dataset,
+    )
+    from dpa_adapt.data.loader import (
+        _DataInput,
+    )
+    from dpa_adapt.data.samples import (
+        Source,
+    )
+
+
+def target_names(target_key: str | Sequence[str]) -> tuple[str, ...]:
+    """Preserve the exact order of the requested scalar columns."""
+    names = (target_key,) if isinstance(target_key, str) else tuple(target_key)
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f"Expected distinct nonempty target names, got {names}.")
+    return tuple(label_name(key) for key in names)
+
+
+def regression_units(
+    sources: list[Source], keys: tuple[str, ...]
+) -> dict[str, str | None]:
+    result = {}
+    for key in keys:
+        units = {column_unit(key, src.info.get("units", {})) for src in sources} - {
+            None
+        }
+        if len(units) > 1:
+            raise ValueError(f"Conflicting units for {key!r}: {sorted(units)}.")
+        result[key] = next(iter(units), None)
+    return result
+
+
+@dataclass(frozen=True)
+class RegressionRows:
+    """One feature window with per-target comparability in original frame order."""
+
+    source: int
+    frames: range | np.ndarray
+    features: np.ndarray
+    labels: np.ndarray
+    comparable: np.ndarray
+
+    @property
+    def complete(self) -> np.ndarray:
+        """Rows available to fit a joint multi-target estimator."""
+        return self.comparable.all(axis=1)
+
+
+def _target_values(
+    batch: SampleBatch,
+    targets: tuple[str, ...],
+    labels: np.ndarray | None,
+    eligible: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Retain separate observation masks even when several targets share a frame."""
+    if labels is not None:
+        return labels, np.broadcast_to(eligible[:, None], labels.shape)
+    n = len(eligible)
+    values = np.zeros((n, len(targets)), dtype=np.float64)
+    comparable = np.zeros(values.shape, dtype=bool)
+    for i, key in enumerate(targets):
+        observed = batch.columns[key]
+        if observed is None:
+            continue
+        if observed.values.size != n:
+            raise ValueError(f"Expected one scalar per frame for {key!r}.")
+        values[:, i] = observed.values.reshape(n)
+        comparable[:, i] = eligible
+        if observed.frame_present is not None:
+            comparable[:, i] &= observed.frame_present
+    return values, comparable
+
+
+def _context(batch: SampleBatch, width: int, path: Path | None) -> np.ndarray:
+    """A model default never substitutes for an observed regression input."""
+    context = batch.columns["fparam"]
+    if context is None or (
+        context.frame_present is not None and not context.frame_present.all()
+    ):
+        raise DPAConditionError(
+            f"A fit with fparam requires measured fparam in {path}."
+        )
+    expected = (len(batch.selection), width)
+    if context.values.shape != expected:
+        raise DPAConditionError(
+            f"Expected fparam with shape {expected}, got {context.values.shape}."
+        )
+    check_condition_values(context.values, f"fparam.npy in {path}")
+    return context.values
+
+
+def regression_rows(
+    extractor: DescriptorExtractor,
+    sources: list[Source],
+    dataset: Dataset | None,
+    fparam_dim: int,
+    targets: tuple[str, ...] = (),
+    labels: np.ndarray | None = None,
+    include: dict[int, np.ndarray] | None = None,
+) -> Iterator[RegressionRows]:
+    """Read features, measured conditions and references in the same window."""
+    with extractor.open() as extract:
+        required = extractor.requirements
+        conditions = set(required.conditions)
+        columns = {name: QuantitySpec(()) for name in targets}
+        if fparam_dim:
+            conditions.add("fparam")
+            columns["fparam"] = required.conditions.get(
+                "fparam", QuantitySpec((fparam_dim,))
+            )
+        check_target_conditions(list(targets), conditions)
+        check_condition_sources(sources, targets, conditions, labels)
+        if labels is not None:
+            labels = np.asarray(labels)
+            count = sum(source.count for source in sources)
+            if (
+                labels.ndim not in (1, 2)
+                or not labels.size
+                or len(labels) != count
+                or not is_real_dtype(labels.dtype)
+            ):
+                raise DPADataError(
+                    f"Expected real labels for {count} frames, got {labels.shape}."
+                )
+            labels = labels.reshape(count, -1)
+        offset = 0
+        for source in sources:
+            for batch in source_batches(
+                source,
+                dataset,
+                required,
+                extractor.type_map,
+                extractor.unnamed_types,
+                columns,
+                include=None if include is None else include[source.index],
+            ):
+                rows = batch.selection.frame_indices
+                n = len(rows)
+                eligible = np.broadcast_to(batch.eligible_frames, (n,))
+                supplied = None if labels is None else labels[offset + np.asarray(rows)]
+                values, comparable = _target_values(batch, targets, supplied, eligible)
+                invalid = ~np.isfinite(values) & comparable
+                if invalid.any():
+                    i, j = np.argwhere(invalid)[0]
+                    key = targets[j] if targets else int(j)
+                    raise ValueError(
+                        f"Non-finite {key!r} in {source.path} at frame {rows[i]}."
+                    )
+                features = extract(batch)
+                if fparam_dim:
+                    features = np.column_stack(
+                        (features, _context(batch, fparam_dim, source.path))
+                    )
+                yield RegressionRows(source.index, rows, features, values, comparable)
+            offset += source.count
+
+
+def selected_arrays(
+    blocks: list[RegressionRows], masks: Iterable[np.ndarray]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gather aligned features, labels and target masks in source order."""
+    x, y, comparable = [], [], []
+    for block, keep in zip(blocks, masks, strict=True):
+        if not keep.any():
+            continue
+        rows = slice(None) if keep.all() else keep
+        x.append(block.features[rows])
+        y.append(block.labels[rows])
+        comparable.append(block.comparable[rows])
+    if not x:
+        raise ValueError("No eligible frames in the selected data.")
+    if len(x) == 1:
+        return x[0], y[0], comparable[0]
+    return np.concatenate(x), np.concatenate(y), np.concatenate(comparable)
 
 
 def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipeline:
@@ -67,7 +262,7 @@ def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipel
         StandardScaler,
     )
 
-    if predictor_type in ("linear", "ridge"):
+    if predictor_type == "ridge":
         from sklearn.linear_model import (
             Ridge,
         )
@@ -90,8 +285,6 @@ def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipel
             alpha=0.0,
             learning_rate_init=1e-3,
             random_state=seed,
-            early_stopping=True,
-            validation_fraction=0.1,
             n_iter_no_change=20,
         )
     else:
@@ -108,9 +301,18 @@ def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipel
     return make_pipeline(StandardScaler(), estimator)
 
 
+def member_predictions(
+    pipelines: tuple[Pipeline, ...], features: np.ndarray, width: int
+) -> np.ndarray:
+    """Return predictions with shape (members, rows, targets)."""
+    return np.stack(
+        [member.predict(features).reshape(-1, width) for member in pipelines]
+    )
+
+
 @dataclass(frozen=True)
 class DPARegressor:
-    """Fit a scikit-learn pipeline to pooled features from one checkpoint task."""
+    """Fit independent pipelines to features from one selected checkpoint task."""
 
     pretrained: str | Path
     model_branch: str | None = None
@@ -119,10 +321,28 @@ class DPARegressor:
     seed: int = 42
     fparam_dim: int = 0
     type_map: list[str] | None = None
+    n_committee: int = 1
 
     def __post_init__(self) -> None:
         validate_pooling(self.pooling)
         validate_fparam_dim(self.fparam_dim)
+        if self.predictor not in REGRESSORS:
+            raise ValueError(f"Expected one of {REGRESSORS}, got {self.predictor!r}.")
+        if type(self.n_committee) is not int or self.n_committee < 1:
+            raise ValueError("n_committee must be a positive integer.")
+        if self.n_committee > 1 and self.predictor == "ridge":
+            raise ValueError("Ridge regression provides only point estimates.")
+
+    def fit_members(
+        self, features: np.ndarray, labels: np.ndarray
+    ) -> tuple[Pipeline, ...]:
+        """Fit the full transform and estimator on the selected rows only."""
+        width = labels.shape[1]
+        y = labels[:, 0] if width == 1 else labels
+        return tuple(
+            build_regressor(self.predictor, self.seed + i, width).fit(features, y)
+            for i in range(self.n_committee)
+        )
 
     def fit(
         self,
@@ -131,48 +351,52 @@ class DPARegressor:
         labels: np.ndarray | None = None,
         fmt: str | None = None,
     ) -> FittedRegressor:
-        """Fit named target columns or an array in the same frame order."""
-        systems = load_data(data, fmt=fmt)
+        """Fit named scalar targets or unnamed arrays in original frame order."""
+        if (target_key is None) == (labels is None):
+            raise ValueError("Supply exactly one of target_key and labels.")
+        targets = target_names(target_key) if target_key is not None else ()
         extractor = DescriptorExtractor(
             self.pretrained, self.model_branch, self.pooling, self.type_map
         )
-        with ExitStack() as cleanup:
+        with open_sources(data, fmt) as (sources, dataset), ExitStack() as cleanup:
             cleanup.callback(extractor.close)
-            extractor.check_target_keys(target_key, fparam_dim=self.fparam_dim)
-            values, width = regression_targets(systems, target_key, labels)
-            extractor.bind_checkpoint()
-            features = regression_features(
-                extractor.extract(systems), systems, self.fparam_dim
+            units = regression_units(
+                sources, (*targets, "fparam") if self.fparam_dim else targets
             )
-            predictor = build_regressor(self.predictor, self.seed, width)
-            predictor.fit(features, values)
-            name = target_key if target_key is not None else "property"
+            blocks = list(
+                regression_rows(
+                    extractor, sources, dataset, self.fparam_dim, targets, labels
+                )
+            )
+            features, y, _ = selected_arrays(blocks, (b.complete for b in blocks))
+            members = self.fit_members(features, y)
             result = FittedRegressor(
                 extractor,
-                predictor,
-                list(name) if isinstance(name, list) else name,
-                width,
+                members,
+                targets,
+                y.shape[1],
                 self.predictor,
                 self.fparam_dim,
+                units,
             )
             cleanup.pop_all()
             return result
 
 
-@dataclass
+@dataclass(frozen=True)
 class FittedRegressor:
-    """A fitted pipeline and its exact descriptor, condition and target layout."""
+    """One fitted member set with its feature, condition and target layouts."""
 
     extractor: DescriptorExtractor
-    predictor: Pipeline
-    target_key: str | list[str]
-    task_dim: int
-    predictor_type: str | None
+    members: tuple[Pipeline, ...]
+    targets: tuple[str, ...]
+    width: int
+    method: str
     fparam_dim: int
-    condition_manager: ConditionManager | None = None
+    units: dict[str, str | None]
 
     def close(self) -> None:
-        """Release the descriptor session without discarding the estimator."""
+        """Release the descriptor session without discarding the estimators."""
         self.extractor.close()
 
     def __enter__(self) -> Self:
@@ -182,334 +406,178 @@ class FittedRegressor:
         self.close()
 
     @classmethod
-    def load(cls, path: str) -> FittedRegressor:
-        """Load the feature transform and estimator from a trusted bundle."""
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        pretrained: str | Path | None = None,
+        target_key: str | list[str] | None = None,
+    ) -> Self:
+        """Reopen a trusted bundle using the original source or an identical copy."""
         import torch
 
         validate_predictor_path(path)
         bundle = torch.load(path, map_location="cpu", weights_only=False)
-        if not isinstance(bundle, dict) or "predictor" not in bundle:
-            raise ValueError("Expected a dpa_adapt predictor bundle from save().")
-        version = bundle.get("format_version")
-        if version is not None and version != 1:
+        if not isinstance(bundle, dict) or bundle.get("format_version") != 2:
+            raise ValueError("Expected a version 2 dpa_adapt predictor bundle.")
+        targets = target_names(bundle["targets"]) if bundle["targets"] else ()
+        if target_key is not None and target_names(target_key) != targets:
             raise ValueError(
-                f"Unsupported frozen-model format version {version}. "
-                "Save the fitted model with format_version 1."
+                f"Expected saved targets in order {targets}, got {target_key}."
             )
-        if "pooling" not in bundle:
-            raise ValueError(
-                "The predictor bundle has no pooling method. "
-                "Save the fitted model again with save()."
-            )
-        source = bundle["pretrained"]
-        digest = bundle.get("checkpoint_digest")
+        definition = bundle["features"]
         extractor = DescriptorExtractor(
-            Path(source) if digest else source,
-            bundle.get("model_branch"),
-            bundle["pooling"],
-            bundle["type_map"],
+            pretrained if pretrained is not None else bundle["pretrained"],
+            definition["task"],
+            definition["pooling"],
+            definition["unnamed_types"],
+            expected=definition,
         )
-        if digest:
-            extractor.bind_checkpoint(digest)
-        return cls(
-            extractor,
-            bundle["predictor"],
-            bundle["target_key"],
-            bundle["task_dim"],
-            bundle.get("predictor_type"),
-            bundle.get("fparam_dim", 0),
-            bundle.get("condition_manager"),
-        )
+        with ExitStack() as cleanup:
+            cleanup.callback(extractor.close)
+            with extractor.open():
+                width = extractor.width
+            result = cls(
+                extractor,
+                bundle["members"],
+                targets,
+                bundle["width"],
+                bundle["method"],
+                bundle["fparam_dim"],
+                bundle["units"],
+            )
+            if (
+                not result.members
+                or (targets and len(targets) != result.width)
+                or tuple(result.units)
+                != ((*targets, "fparam") if result.fparam_dim else targets)
+                or any(
+                    member.n_features_in_ != width + result.fparam_dim
+                    for member in result.members
+                )
+            ):
+                raise ValueError(
+                    "Inconsistent feature or target layout in the predictor bundle."
+                )
+            cleanup.pop_all()
+            return result
 
-    def save(self, path: str) -> str:
-        """Persist the fitted feature layout together with the estimator."""
+    def save(self, path: str | Path) -> str | Path:
+        """Publish a trusted application bundle tied to the verified source."""
         import torch
 
-        from deepmd.files import (
-            staged_file_path,
-        )
-
         validate_predictor_path(path)
-        if self.extractor.checkpoint_digest is not None:
-            self.extractor.bind_checkpoint(self.extractor.checkpoint_digest)
-        check_output_paths([path], [self.extractor.pretrained])
+        with self.extractor.open():
+            check_output_paths([path], [self.extractor.pretrained])
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         bundle = {
-            "format_version": 1,
-            "pretrained": self.extractor.pretrained,
-            "checkpoint_digest": self.extractor.checkpoint_digest,
-            "model_branch": self.extractor.model_branch,
-            "pooling": self.extractor.pooling,
-            "type_map": self.extractor.type_map,
-            "predictor": self.predictor,
-            "target_key": self.target_key,
-            "task_dim": self.task_dim,
-            "predictor_type": self.predictor_type,
-            "condition_manager": self.condition_manager,
+            "format_version": 2,
+            "pretrained": str(self.extractor.pretrained),
+            "features": self.extractor.definition,
+            "targets": self.targets,
+            "width": self.width,
+            "members": self.members,
+            "method": self.method,
             "fparam_dim": self.fparam_dim,
+            "units": self.units,
         }
         with staged_file_path(path) as staged:
             torch.save(bundle, staged)
-        logging.getLogger(__name__).info("Saved predictor bundle to %s.", path)
         return path
 
-    def features(self, systems: list[dpdata.System]) -> np.ndarray:
-        return regression_features(
-            self.extractor.extract(systems),
-            systems,
-            self.fparam_dim,
-            self.condition_manager,
-        )
+    def _predict(self, features: np.ndarray, uncertainty: bool) -> DotDict:
+        if len(self.members) > 1:
+            samples = member_predictions(self.members, features, self.width)
+            result = DotDict(predictions=samples.mean(axis=0))
+            if uncertainty:
+                result.uncertainty = samples.std(axis=0)
+            return result
 
-    def predict(self, data: _DataInput) -> DotDict:
-        """Return one row per input frame, in the fitted target order."""
-        raw = self.predictor.predict(self.features(load_data(data)))
-        return DotDict(predictions=np.asarray(raw).reshape(-1, self.task_dim))
-
-    def evaluate(
-        self, data: _DataInput, predictions: np.ndarray | None = None
-    ) -> DotDict:
-        """Score a single estimator or supplied committee mean on the same frames."""
-        systems = load_data(data)
-        if predictions is None:
-            predictions = self.predict(systems).predictions
-        labels = load_labels(systems, self.target_key)
-        return evaluate_regressor(predictions, labels, self.target_key, systems)
-
-
-def _rf_tree_predictions(est: Any, features: np.ndarray) -> np.ndarray:
-    """Return RF per-tree predictions with shape ``(n_trees, n_frames, dim)``."""
-    from sklearn.ensemble import (
-        RandomForestRegressor,
-    )
-    from sklearn.multioutput import (
-        MultiOutputRegressor,
-    )
-
-    if isinstance(est, MultiOutputRegressor):
-        per_output = []
-        for rf in est.estimators_:
-            if not isinstance(rf, RandomForestRegressor):
-                raise TypeError(
-                    "Expected MultiOutputRegressor(RandomForestRegressor), "
-                    f"got wrapped estimator {type(rf).__name__!r}."
-                )
-            per_output.append(
-                np.array([tree.predict(features) for tree in rf.estimators_])
-            )
-        return np.stack(per_output, axis=-1)
-
-    if isinstance(est, RandomForestRegressor):
-        tree_preds = np.array([tree.predict(features) for tree in est.estimators_])
-        return tree_preds.reshape(len(est.estimators_), -1, 1)
-
-    raise TypeError(
-        "RF uncertainty requires RandomForestRegressor or "
-        f"MultiOutputRegressor(RandomForestRegressor), got {type(est).__name__!r}."
-    )
-
-
-class DPAPredictor:
-    """
-    Predict properties or fit a committee from a trusted scikit-learn bundle.
-
-    Parameters
-    ----------
-    model_path : str
-        Path to a trusted sklearn predictor bundle from ``FittedRegressor.save()``.
-    n_committee : int
-        Number of committee members for uncertainty estimation.
-        Default 1 uses the single estimator from the bundle unchanged.
-    """
-
-    def __init__(self, model_path: str, n_committee: int = 1) -> None:
-        self._result = FittedRegressor.load(model_path)
-        self.n_committee = n_committee
-        self.estimators_: list[Pipeline] = []
-
-    def close(self) -> None:
-        """Release the descriptor session while keeping the fitted predictors."""
-        self._result.extractor.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
-        self.close()
-
-    def fit(
-        self,
-        data: _DataInput,
-        target_key: str | list[str] | None = None,
-        labels: np.ndarray | None = None,
-        fmt: str | None = None,
-    ) -> None:
-        """Train committee members for uncertainty estimation.
-
-        Only valid when *n_committee* > 1.  Clones the frozen sklearn
-        pipeline *n_committee* times with different random seeds and
-        stores the ensemble as ``self.estimators_``. The 95th percentile
-        of training-set standard deviations gives ``uncertainty_threshold_``
-        for this committee. It does not apply to spread across trees of the
-        saved random forest.
-        Named targets must match the bundle and are read in its saved order.
-        Supply unnamed ``labels`` in that same order and width.
-        """
-        if self.n_committee <= 1:
-            raise RuntimeError(
-                "fit() requires n_committee > 1. "
-                "The single-estimator predictor is ready to use as-is."
-            )
-
-        from sklearn.base import (
-            clone,
-        )
-
-        if target_key is not None:
-            saved = self._result.target_key
-            expected = [saved] if isinstance(saved, str) else saved
-            keys = [target_key] if isinstance(target_key, str) else target_key
-            if len(keys) != len(expected) or set(keys) != set(expected):
-                raise ValueError(f"Expected saved targets {expected!r}, got {keys!r}.")
-            target_key = saved
-        self._result.extractor.check_target_keys(
-            target_key,
-            fparam_dim=self._result.fparam_dim,
-            has_condition_manager=self._result.condition_manager is not None,
-        )
-        systems = load_data(data, fmt=fmt)
-        values, width = regression_targets(systems, target_key, labels)
-        if width != self._result.task_dim:
+        (pipeline,) = self.members
+        predictions = pipeline.predict(features).reshape(-1, self.width)
+        result = DotDict(predictions=predictions)
+        if not uncertainty:
+            return result
+        if self.method != "rf":
             raise ValueError(
-                f"Expected {self._result.task_dim} outputs per frame, got {width}."
+                "Ridge regression and a single MLP provide only point estimates. "
+                "Use a random forest or a fitted committee."
             )
-        features = self._result.features(systems)
-        members = []
-        for seed in range(self.n_committee):
-            pipeline = clone(self._result.predictor)
-            head = pipeline[-1]
-            if "estimator__random_state" in head.get_params():
-                head.set_params(estimator__random_state=seed)
-            elif "random_state" in head.get_params(deep=False):
-                head.set_params(random_state=seed)
-            pipeline.fit(features, values)
-            members.append(pipeline)
-
-        predictions = self._member_predictions(features, members)
-        self.uncertainty_threshold_ = float(np.percentile(predictions.std(axis=0), 95))
-        self.estimators_ = members
-
-    def _member_predictions(
-        self, features: np.ndarray, members: list[Pipeline]
-    ) -> np.ndarray:
-        if not members:
-            raise RuntimeError("Call DPAPredictor.fit() before committee prediction.")
-        return np.stack(
+        scaled = pipeline[:-1].transform(features)
+        forests = (pipeline[-1],) if self.width == 1 else pipeline[-1].estimators_
+        result.uncertainty = np.column_stack(
             [
-                member.predict(features).reshape(-1, self._result.task_dim)
-                for member in members
+                np.std([tree.predict(scaled) for tree in forest.estimators_], axis=0)
+                for forest in forests
             ]
         )
+        return result
+
+    def _run(
+        self,
+        data: _DataInput,
+        fmt: str | None,
+        *,
+        uncertainty: bool = False,
+        score: bool = False,
+        labels: np.ndarray | None = None,
+    ) -> DotDict:
+        targets = self.targets if score else ()
+        with open_sources(data, fmt) as (sources, dataset):
+            units = regression_units(sources, tuple(self.units))
+            for key, unit in units.items():
+                if unit is not None and self.units[key] != unit:
+                    raise ValueError(
+                        f"Expected {key} in {self.units[key]}, got {unit}."
+                    )
+            blocks = regression_rows(
+                self.extractor, sources, dataset, self.fparam_dim, targets, labels
+            )
+            predictions, spreads, references, valid = [], [], [], []
+            for block in blocks:
+                result = self._predict(block.features, uncertainty)
+                if not np.isfinite(result.predictions).all():
+                    raise ValueError(f"Non-finite prediction in source {block.source}.")
+                predictions.append(result.predictions)
+                if uncertainty:
+                    spreads.append(result.uncertainty)
+                if score:
+                    references.append(block.labels)
+                    valid.append(block.comparable)
+        values = np.concatenate(predictions)
+        if score:
+            return evaluate_regressor(
+                values, np.concatenate(references), np.concatenate(valid), targets
+            )
+        result = DotDict(predictions=values)
+        if uncertainty:
+            result.uncertainty = np.concatenate(spreads)
+        return result
 
     def predict(
         self,
         data: _DataInput,
         fmt: str | None = None,
+        *,
         return_uncertainty: bool = False,
     ) -> DotDict:
+        """Predict all original rows, optionally returning population standard deviations.
+
+        The dispersion is over separately fitted members for a committee or
+        over trees for a single forest. It has the units of each target.
         """
-        Run inference on ``data``.
+        return self._run(data, fmt, uncertainty=return_uncertainty)
 
-        fparam is automatically read from ``set.*/fparam.npy`` when the
-        model was fit with fparam.
-
-        Parameters
-        ----------
-        data : str, Path, dpdata.System or list
-            DeePMD system directories or loaded systems.
-        fmt : str, optional
-            dpdata input format.
-        return_uncertainty : bool
-            When True, include ``"uncertainty"`` (per-sample std) in the
-            result. For a random forest, the mean and standard deviation
-            use the saved forest's trees, even when a committee was fitted.
-            For an MLP, both use the fitted committee. Ridge supports only
-            point estimates. Without uncertainty, a fitted committee supplies
-            the mean for all estimator types.
-
-        Returns
-        -------
-        DotDict
-            ``predictions`` : np.ndarray, shape (n_frames, task_dim)
-            ``uncertainty`` : np.ndarray, shape (n_frames, task_dim)  (if requested)
-        """
-        return self._predict(load_data(data, fmt=fmt), return_uncertainty)
-
-    def _predict(
-        self, systems: list[dpdata.System], return_uncertainty: bool = False
+    def evaluate(
+        self,
+        data: _DataInput,
+        fmt: str | None = None,
+        *,
+        labels: np.ndarray | None = None,
     ) -> DotDict:
-        if not return_uncertainty and self.n_committee <= 1:
-            return self._result.predict(systems)
-        features = self._result.features(systems)
-        if return_uncertainty:
-            members = self._uncertainty_samples(features)
-            return DotDict(
-                predictions=members.mean(axis=0), uncertainty=members.std(axis=0)
-            )
-        members = self._member_predictions(features, self.estimators_)
-        return DotDict(predictions=members.mean(axis=0))
-
-    def _uncertainty_samples(self, features: np.ndarray) -> np.ndarray:
-        """Use trees of the saved forest or independently fitted MLPs."""
-        from sklearn.ensemble import (
-            RandomForestRegressor,
-        )
-        from sklearn.linear_model import (
-            Ridge,
-        )
-        from sklearn.multioutput import (
-            MultiOutputRegressor,
-        )
-
-        pipeline = self._result.predictor
-        head = pipeline[-1]
-        base = head.estimator if isinstance(head, MultiOutputRegressor) else head
-        if isinstance(base, RandomForestRegressor):
-            return _rf_tree_predictions(head, pipeline[:-1].transform(features))
-        help_text = (
-            "Use DPARegressor with predictor='rf' or predictor='mlp'. "
-            "For an MLP, set n_committee > 1 and call DPAPredictor.fit()."
-        )
-        if isinstance(base, Ridge):
+        """Score the same point estimates on comparable rows of each target."""
+        if bool(self.targets) == (labels is not None):
             raise ValueError(
-                "Ridge regression provides only point estimates. " + help_text
+                "Supply labels only for a model fitted with unnamed arrays."
             )
-        if not self.estimators_:
-            raise RuntimeError(help_text)
-        return self._member_predictions(features, self.estimators_)
-
-    def evaluate(self, data: _DataInput, fmt: str | None = None) -> DotDict:
-        """
-        Predict on ``data`` and compute evaluation metrics against stored labels.
-
-        Parameters
-        ----------
-        data : str, Path, dpdata.System or list
-            DeePMD system directories or loaded systems with labels.
-        fmt : str, optional
-            dpdata input format.
-
-        Returns
-        -------
-        DotDict
-            Each of ``mae``, ``rmse`` and ``r2`` is a float for one label name,
-            including a vector-valued label. For a list of names, each metric
-            is a dictionary keyed by label name.
-            predictions   : np.ndarray, shape (n_frames, task_dim)
-            labels        : np.ndarray, shape (n_frames, task_dim)
-        """
-        systems = load_data(data, fmt=fmt)
-        predictions = (
-            self._predict(systems).predictions if self.n_committee > 1 else None
-        )
-        return self._result.evaluate(systems, predictions)
+        return self._run(data, fmt, score=True, labels=labels)
