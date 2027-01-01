@@ -80,9 +80,7 @@ def spin_args() -> list[Argument]:
         "For DPA4 and DPA4C, choose ``native:soc`` if the reference calculations "
         "include spin-orbit coupling, or ``native:nonsoc`` otherwise. The latter "
         "preserves invariance under independent global spin rotations. "
-        "``native`` and ``native:orbit`` are aliases for ``native:soc``. "
-        "``native:exchange`` is an alias for ``native:nonsoc``. Native spin "
-        "computes magnetic forces from the negative spin gradient of the "
+        "Native spin computes magnetic forces from the negative spin gradient of the "
         "energy. Other models use the default ``deepspin`` virtual sites."
     )
     doc_allow_missing_label = (

@@ -24,6 +24,12 @@ from deepmd.dpmodel.precision import (
 )
 
 DEFAULT_SPIN_SCHEME = "deepspin"
+_SPIN_MODES = {"native:soc": "orbit", "native:nonsoc": "exchange", "deepspin": None}
+_SPIN_ALIASES = {
+    "native": "native:soc",
+    "native:orbit": "native:soc",
+    "native:exchange": "native:nonsoc",
+}
 
 
 def validate_spin_mode(mode: str) -> str:
@@ -38,27 +44,30 @@ def virtual_type_map(type_map: list[str]) -> list[str]:
     return type_map + [name + "_spin" for name in type_map]
 
 
-def parse_spin_scheme(scheme: str) -> str | None:
-    """Return the native interaction mode, or None for virtual-atom DeepSpin.
-
-    The public names describe how the DFT training labels were generated.
-    Keep the internal mode names unchanged for serialized models.
-    """
-    schemes = {
-        "native:soc": "orbit",
-        "native:nonsoc": "exchange",
-        "native": "orbit",
-        "native:orbit": "orbit",
-        "native:exchange": "exchange",
-        "deepspin": None,
-    }
-    scheme = str(scheme).lower()
-    if scheme not in schemes:
+def _canonical_spin_scheme(scheme: str) -> str:
+    """Resolve the reference calculation's spin symmetry to its public name."""
+    name = str(scheme).lower()
+    name = _SPIN_ALIASES.get(name, name)
+    if name not in _SPIN_MODES:
         raise ValueError(
-            f"Unknown spin scheme {scheme!r}; expected deepspin, native:soc, "
-            "or native:nonsoc (aliases: native, native:orbit, native:exchange)"
+            f"Unknown spin scheme {scheme!r}. Expected deepspin, native:soc "
+            "or native:nonsoc."
         )
-    return schemes[scheme]
+    return name
+
+
+def parse_spin_scheme(scheme: str) -> str | None:
+    """Return the native interaction mode, or None for virtual-atom DeepSpin."""
+    return _SPIN_MODES[_canonical_spin_scheme(scheme)]
+
+
+def normalize_spin_scheme(model: dict[str, Any]) -> None:
+    """Canonicalize the spin scheme in a task without changing a borrowed spin block."""
+    spin = model.get("spin")
+    if isinstance(spin, dict) and "scheme" in spin:
+        scheme = _canonical_spin_scheme(spin["scheme"])
+        if scheme != spin["scheme"]:
+            model["spin"] = {**spin, "scheme": scheme}
 
 
 def virtual_neighbor_slots(kind: str, sel: list[int], ntypes: int) -> list[int]:

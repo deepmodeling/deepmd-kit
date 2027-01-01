@@ -139,7 +139,7 @@ class ModelFactory:
                 return self._native_spin_model(data, selection)
             if kind == "linear_ener":
                 raise NotImplementedError(
-                    "Spin linear_ener models support only spin scheme 'native'."
+                    "Spin linear_ener models require native:soc or native:nonsoc."
                 )
             return self._spin_model(data, selection)
         if kind == "linear_ener":
@@ -155,7 +155,7 @@ class ModelFactory:
         descriptor_cls = self.model_base._descriptor_base.get_class_by_type(kind)
         if "use_spin" in options and not descriptor_cls.accepts_native_spin:
             raise NotImplementedError(
-                f"Descriptor {kind!r} does not support native spin (spin.scheme='native')."
+                f"Descriptor {kind!r} does not support native spin."
             )
         options.update(ntypes=len(type_map), type_map=list(type_map))
         return descriptor_cls(**options)

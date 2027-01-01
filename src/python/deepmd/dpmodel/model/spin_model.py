@@ -144,7 +144,8 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         if backbone_model.atomic_model.requires_full_neighbors():
             raise ValueError(
                 "Full-neighborhood descriptors require a native spin model. "
-                "Set spin.scheme to 'native' instead of 'deepspin'."
+                "Choose 'native:soc' or 'native:nonsoc' for spin.scheme. "
+                "'deepspin' requires a bounded neighborhood."
             )
         if not backbone_model.atomic_output_def().is_energy():
             raise ValueError("Virtual spin requires a differentiable scalar energy.")

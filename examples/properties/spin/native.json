@@ -10,7 +10,7 @@
         true,
         false
       ],
-      "scheme": "native"
+      "scheme": "native:soc"
     },
     "descriptor": {
       "precision": "float64",

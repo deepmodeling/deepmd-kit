@@ -69,6 +69,9 @@ from deepmd.dpmodel.options.composition import (
 from deepmd.dpmodel.options.fitting import (
     fitting_output_kind,
 )
+from deepmd.dpmodel.spin import (
+    normalize_spin_scheme,
+)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
@@ -162,6 +165,7 @@ def _decode_model_options(
             _decode_model_options(branch, version, shared)
         return
 
+    normalize_spin_scheme(model)
     descriptor = model.get("descriptor")
     if isinstance(descriptor, str) and shared:
         descriptor = shared.get(split_shared_reference(descriptor)[0])
@@ -325,6 +329,7 @@ def record_definition(model: torch.nn.Module, params: dict[str, Any]) -> dict[st
         if model.spin.virtual_scale is not None:
             spin["virtual_scale"] = model.spin.virtual_scale.tolist()
         params["spin"] = spin
+        normalize_spin_scheme(params)
     info = params.get("info") or {}
     observed = atomic.observed_type
     if observed is None:

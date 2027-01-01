@@ -313,7 +313,7 @@ def test_type_names_are_unique_in_each_model(
         "type_map": ["Co", "Fe"],
         "models": [child],
         "weights": "sum",
-        "spin": {"scheme": "native:soc", "use_spin": [0]},
+        "spin": {"scheme": "NATIVE:ORBIT", "use_spin": [0]},
     }
     for model in (child, composition):
         data = _input(model)
@@ -324,7 +324,9 @@ def test_type_names_are_unique_in_each_model(
             get_model(model)
     child["type_map"] = ["Fe", "Co"]
     _assert_valid(validators[False], _input(composition))
-    model = get_model(resolve_training(_input(composition))[0]["model"])
+    resolved = resolve_training(_input(composition))[0]["model"]
+    assert resolved["spin"]["scheme"] == "native:soc"
+    model = get_model(resolved)
     assert model.atomic_model.models[0].descriptor.use_spin == [False, True]
 
 

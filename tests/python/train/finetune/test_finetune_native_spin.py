@@ -982,7 +982,7 @@ def test_spin_free_native_finetune_cli(
             learned_params["fitting_net"]["neuron"]
             == _learned(source).fitting_net.neuron
         )
-    assert model_params["spin"]["scheme"] == "native"
+    assert model_params["spin"]["scheme"] == "native:soc"
     assert model_params["spin"]["use_spin"] == [True, False]
     assert learned_params["descriptor"]["channels"] == source_channels
     assert saved["model"]["_extra_state"]["train_infos"]["step"] == 2

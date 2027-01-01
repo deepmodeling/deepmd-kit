@@ -12,8 +12,8 @@ same positions and cell but different spins and energies.
 
 ## Native spin
 
-The [DPA4C Nano input](native.json) uses the `native` scheme. The energy
-is invariant under joint rotations of positions and magnetic moments.
+The [DPA4C Nano input](native.json) uses `native:soc`. The energy is
+invariant under joint rotations of positions and magnetic moments.
 For calculations without spin–orbit coupling, use `native:nonsoc`.
 The example uses double precision to resolve small residual forces in
 symmetric cells.

@@ -58,10 +58,10 @@ the input omits it.
 [DPA4C](../representations/dpa4c.md#native-spin) use real atoms and their moment vectors
 directly. Set `model.spin.scheme` to match the reference calculations.
 
-| Reference calculation       | Scheme                                   | Symmetry                                                 |
-| --------------------------- | ---------------------------------------- | -------------------------------------------------------- |
-| With spin–orbit coupling    | `native:soc`, `native` or `native:orbit` | Spins and positions rotate together                      |
-| Without spin–orbit coupling | `native:nonsoc` or `native:exchange`     | All spins may rotate together independently of positions |
+| Reference calculation       | Scheme          | Symmetry                                                 |
+| --------------------------- | --------------- | -------------------------------------------------------- |
+| With spin–orbit coupling    | `native:soc`    | Spins and positions rotate together                      |
+| Without spin–orbit coupling | `native:nonsoc` | All spins may rotate together independently of positions |
 
 In zero external field, reversing all magnetic moments together leaves
 the native-spin energy unchanged and reverses the magnetic forces.

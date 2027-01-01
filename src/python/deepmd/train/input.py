@@ -68,6 +68,9 @@ from deepmd.dpmodel.options.composition import (
 from deepmd.dpmodel.options.model import (
     model_args,
 )
+from deepmd.dpmodel.spin import (
+    normalize_spin_scheme,
+)
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
 )
@@ -210,6 +213,7 @@ def normalize(
         saved = (recorded or {}).get("model_dict", {"": recorded})
         for key, task in tasks.items():
             resolve_task_options(task)
+            normalize_spin_scheme(task)
             resolve_spin_protection(task, saved.get(key))
     if multi_task:
         training = data.get("training")

@@ -14,11 +14,11 @@ dp skills read deepmd-data references/molecules.md
 Put `spin` alongside `descriptor` and `fitting_net` under `model`.
 The atomic spin model and `model.long_range` cannot be combined.
 
-| Model and labels                               | `model.spin.scheme`                            | Meaning                                                                                 |
-| ---------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------- |
-| DPA4, DPA4.5 or DPA4C with spin–orbit coupling | `native:soc` (also `native` or `native:orbit`) | Rotate positions and spins together.                                                    |
-| The same families without spin–orbit coupling  | `native:nonsoc` (also `native:exchange`)       | A common rotation of all spins leaves the energy invariant even at fixed positions.     |
-| Virtual sites with SE-A, DPA-1, DPA-2 or DPA-3 | `deepspin` (default)                           | A displacement proportional to the moment represents the spin. Specify `virtual_scale`. |
+| Model and labels                               | `model.spin.scheme`  | Meaning                                                                                 |
+| ---------------------------------------------- | -------------------- | --------------------------------------------------------------------------------------- |
+| DPA4, DPA4.5 or DPA4C with spin–orbit coupling | `native:soc`         | Rotate positions and spins together.                                                    |
+| The same families without spin–orbit coupling  | `native:nonsoc`      | A common rotation of all spins leaves the energy invariant even at fixed positions.     |
+| Virtual sites with SE-A, DPA-1, DPA-2 or DPA-3 | `deepspin` (default) | A displacement proportional to the moment represents the spin. Specify `virtual_scale`. |
 
 Choose a native scheme explicitly. Keep `descriptor.use_env_seed`
 enabled on DPA4 and DPA4.5; native spin also enables `descriptor.parity`
