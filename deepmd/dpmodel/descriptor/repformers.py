@@ -34,6 +34,7 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
+    center_edge_pairs,
     edge_env_mat,
     segment_softmax,
     segment_sum,
@@ -41,7 +42,7 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.attention import (
     block_center_chunk_size,
     block_dense_softmax,
-    build_block_dense_graph,
+    try_build_block_dense_graph,
 )
 from deepmd.dpmodel.neighbor.graph.segment import (
     _slot_occupancy,
@@ -619,21 +620,26 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
                 occ_center = segment_sum(theta_edge, dst, n_total)
                 free_center = xp.maximum(cap_edge - occ_center, xp.zeros_like(cap_edge))
 
+        pairs = None
         atten2_cache: dict[str, Any] | None = None
         if uses_pairs:
-            block = build_block_dense_graph(
+            block = try_build_block_dense_graph(
                 dst,
                 edge_mask,
                 n_total,
                 presorted=graph.destination_sorted,
                 static_nnei=static_nnei,
             )
-            sw_b = block.gather(sw) if self.smooth else None
-            theta_b = block.gather(theta_edge) if theta_edge is not None else None
-            h2_b_const = None
-            h2h2t_b_const = None
-            if not any(layer.update_h2 for layer in self.layers):
-                h2_b_const = block.gather(h2)
+            if block is None:
+                pairs = center_edge_pairs(
+                    dst,
+                    edge_mask,
+                    n_total,
+                    presorted=graph.destination_sorted,
+                    static_nnei=static_nnei,
+                )
+            else:
+                no_h2_update = not any(layer.update_h2 for layer in self.layers)
                 max_heads = max(
                     (
                         layer.attn2g_map.head_num
@@ -642,24 +648,69 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
                     ),
                     default=1,
                 )
-                if (
+                max_layer_channels = max(
+                    (
+                        max(
+                            self.g2_dim,
+                            self.g2_dim * layer.attn2g_map.head_num,
+                            2 * layer.attn2g_map.hidden_dim * layer.attn2g_map.head_num,
+                        )
+                        for layer in self.layers
+                        if layer.attn2g_map is not None
+                    ),
+                    default=self.g2_dim,
+                )
+                cache_channels = (
+                    (1 if self.smooth else 0)
+                    + (1 if theta_edge is not None else 0)
+                    + (3 if no_h2_update else 0)
+                )
+                single_chunk = (
                     not isinstance(n_total, int)
                     or block_center_chunk_size(
-                        n_total, block.dmax, max_heads, h2_b_const
+                        n_total,
+                        block.dmax,
+                        max_heads,
+                        h2,
+                        channels=max_layer_channels + cache_channels,
                     )
                     >= n_total
-                ):
-                    h2h2t_b_const = xp.matmul(
-                        h2_b_const, xp.matrix_transpose(h2_b_const)
+                )
+                if single_chunk:
+                    sw_b = block.gather(sw) if self.smooth else None
+                    theta_b = (
+                        block.gather(theta_edge) if theta_edge is not None else None
                     )
-            atten2_cache = {
-                "block": block,
-                "sw_b": sw_b,
-                "theta_b": theta_b,
-                "free_center": free_center,
-                "h2_b": h2_b_const,
-                "h2h2t_b": h2h2t_b_const,
-            }
+                    h2_b_const = block.gather(h2) if no_h2_update else None
+                    h2h2t_b_const = (
+                        xp.matmul(h2_b_const, xp.matrix_transpose(h2_b_const))
+                        if h2_b_const is not None
+                        else None
+                    )
+                    atten2_cache = {
+                        "block": block,
+                        "sw_b": sw_b,
+                        "theta_b": theta_b,
+                        "free_center": free_center,
+                        "h2_b": h2_b_const,
+                        "h2h2t_b": h2h2t_b_const,
+                    }
+                else:
+                    atten2_cache = {
+                        "block": block,
+                        "sw_b": None,
+                        "theta_b": None,
+                        "sw_pad": block.pad_edge(sw) if self.smooth else None,
+                        "theta_pad": (
+                            block.pad_edge(theta_edge)
+                            if theta_edge is not None
+                            else None
+                        ),
+                        "free_center": free_center,
+                        "h2_b": None,
+                        "h2_pad": block.pad_edge(h2) if no_h2_update else None,
+                        "h2h2t_b": None,
+                    }
 
         for ll in self.layers:
             if comm_dict is not None:
@@ -674,7 +725,7 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
                 sw,
                 n_total,
                 self.nnei,
-                None,
+                pairs,
                 vacant_count=vacant_count,
                 theta_edge=theta_edge,
                 free_center=free_center,
@@ -2701,13 +2752,13 @@ class RepformerLayer(NativeOP):
         assert self.attn2g_map is not None
         a2m = self.attn2g_map
         block = atten2_cache["block"]
-        g2_b = block.gather(g2)
         h2_b = atten2_cache["h2_b"]
-        if h2_b is None:
-            h2_b = block.gather(h2)
         h2h2t_b = atten2_cache["h2h2t_b"]
         sw_b = atten2_cache["sw_b"]
         theta_b = atten2_cache["theta_b"]
+        sw_pad = atten2_cache.get("sw_pad")
+        theta_pad = atten2_cache.get("theta_pad")
+        h2_pad_const = atten2_cache.get("h2_pad")
         free_b = atten2_cache["free_center"]
         n_total = block.n_total
         nh = a2m.head_num
@@ -2768,8 +2819,27 @@ class RepformerLayer(NativeOP):
                 h2_out_c = xp.squeeze(ev.head_map(ret_h2), axis=-1)
             return g2_out_c, h2_out_c
 
-        chunk = block_center_chunk_size(n_total, block.dmax, nh, g2_b)
+        chunk_channels = (
+            max(ng2, ng2 * nh, 2 * nd * nh)
+            + 3
+            + (1 if a2m.smooth else 0)
+            + (1 if theta_b is not None or theta_pad is not None else 0)
+        )
+        chunk = block_center_chunk_size(
+            n_total, block.dmax, nh, g2, channels=chunk_channels
+        )
         if not isinstance(n_total, int) or chunk >= n_total:
+            g2_b = block.gather(g2)
+            if h2_b is None:
+                h2_b = (
+                    block.gather_padded(h2_pad_const)
+                    if h2_pad_const is not None
+                    else block.gather(h2)
+                )
+            if sw_b is None and sw_pad is not None:
+                sw_b = block.gather_padded(sw_pad)
+            if theta_b is None and theta_pad is not None:
+                theta_b = block.gather_padded(theta_pad)
             g2_out_b, h2_out_b = _run_chunk(
                 g2_b,
                 h2_b,
@@ -2781,30 +2851,75 @@ class RepformerLayer(NativeOP):
                 block.degree,
                 vacant_count,
             )
-        else:
-            g2_chunks: list[Array] = []
-            h2_chunks: list[Array] = []
-            for c0 in range(0, n_total, chunk):
-                c1 = min(c0 + chunk, n_total)
-                g2_c, h2_c = _run_chunk(
-                    g2_b[c0:c1],
-                    h2_b[c0:c1],
-                    h2h2t_b[c0:c1] if h2h2t_b is not None else None,
-                    block.valid[c0:c1],
-                    sw_b[c0:c1] if sw_b is not None else None,
-                    theta_b[c0:c1] if theta_b is not None else None,
-                    free_b[c0:c1] if free_b is not None else None,
-                    block.degree[c0:c1],
-                    vacant_count[c0:c1] if vacant_count is not None else None,
+            g2_out = block.scatter_sum(g2_out_b) if g2_out_b is not None else None
+            h2_out = block.scatter_sum(h2_out_b) if h2_out_b is not None else None
+            return g2_out, h2_out
+
+        g2_pad = block.pad_edge(g2)
+        h2_pad = (
+            h2_pad_const
+            if h2_pad_const is not None
+            else (block.pad_edge(h2) if h2_b is None else None)
+        )
+        g2_val_chunks: list[Array] = []
+        g2_idx_chunks: list[Array] = []
+        h2_val_chunks: list[Array] = []
+        h2_idx_chunks: list[Array] = []
+        for c0 in range(0, n_total, chunk):
+            c1 = min(c0 + chunk, n_total)
+            g2_c = block.gather_padded(g2_pad, c0, c1)
+            if h2_b is not None:
+                h2_c = h2_b[c0:c1]
+            else:
+                assert h2_pad is not None
+                h2_c = block.gather_padded(h2_pad, c0, c1)
+            sw_c = (
+                sw_b[c0:c1]
+                if sw_b is not None
+                else (
+                    block.gather_padded(sw_pad, c0, c1) if sw_pad is not None else None
                 )
-                if g2_c is not None:
-                    g2_chunks.append(g2_c)
-                if h2_c is not None:
-                    h2_chunks.append(h2_c)
-            g2_out_b = xp.concat(g2_chunks, axis=0) if g2_chunks else None
-            h2_out_b = xp.concat(h2_chunks, axis=0) if h2_chunks else None
-        g2_out = block.scatter_sum(g2_out_b) if g2_out_b is not None else None
-        h2_out = block.scatter_sum(h2_out_b) if h2_out_b is not None else None
+            )
+            theta_c = (
+                theta_b[c0:c1]
+                if theta_b is not None
+                else (
+                    block.gather_padded(theta_pad, c0, c1)
+                    if theta_pad is not None
+                    else None
+                )
+            )
+            g2_c_out, h2_c_out = _run_chunk(
+                g2_c,
+                h2_c,
+                h2h2t_b[c0:c1] if h2h2t_b is not None else None,
+                block.valid[c0:c1],
+                sw_c,
+                theta_c,
+                free_b[c0:c1] if free_b is not None else None,
+                block.degree[c0:c1],
+                vacant_count[c0:c1] if vacant_count is not None else None,
+            )
+            if g2_c_out is not None:
+                v_c, i_c = block.extract_chunk_scatter(g2_c_out, c0, c1)
+                g2_val_chunks.append(v_c)
+                if i_c is not None:
+                    g2_idx_chunks.append(i_c)
+            if h2_c_out is not None:
+                v_c, i_c = block.extract_chunk_scatter(h2_c_out, c0, c1)
+                h2_val_chunks.append(v_c)
+                if i_c is not None:
+                    h2_idx_chunks.append(i_c)
+        g2_out = (
+            block.scatter_extracted(g2_val_chunks, g2_idx_chunks, g2, g2.shape[1:])
+            if self.update_g2_has_attn
+            else None
+        )
+        h2_out = (
+            block.scatter_extracted(h2_val_chunks, h2_idx_chunks, h2, h2.shape[1:])
+            if self.update_h2
+            else None
+        )
         return g2_out, h2_out
 
     def call_graph(

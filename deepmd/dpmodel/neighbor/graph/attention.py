@@ -30,6 +30,8 @@ from .segment import (
 
 _BLOCK_SIZE = 48
 _MAX_BLOCK_ELEMENTS = 4_000_000
+_DISPROPORTIONATE_PAD_FLOOR = 65_536
+_DISPROPORTIONATE_PAD_RATIO = 8
 
 
 def is_symbolic_tracing(x: Array) -> bool:
@@ -45,6 +47,11 @@ def is_symbolic_tracing(x: Array) -> bool:
         import jax
 
         return isinstance(x, jax.core.Tracer)
+    xp = array_api_compat.array_namespace(x)
+    if getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
+        import tensorflow as tf
+
+        return not tf.executing_eagerly()
     return False
 
 
@@ -66,17 +73,75 @@ class BlockDenseGraph(NamedTuple):
     static_nnei: int | None
     dmax: int | None
 
-    def gather(self, x: Array) -> Array:
-        """Gather edge-axis array ``(E, *C)`` to ``(N, D_max, *C)``."""
-        xp = array_api_compat.array_namespace(x)
+    def pad_edge(self, x: Array) -> Array:
+        """Append a zero sentinel row to ``(E, *C)`` for packed block gathers."""
         if self.static_nnei is not None:
-            return xp.reshape(x, (self.n_total, self.static_nnei, *x.shape[1:]))
-        assert self.e_idx is not None
+            return x
+        xp = array_api_compat.array_namespace(x)
         dev = array_api_compat.device(x)
         zero_row = xp.zeros((1, *x.shape[1:]), dtype=x.dtype, device=dev)
-        x_pad = xp.concat([x, zero_row], axis=0)
-        gathered = xp_take_rows(x_pad, xp.reshape(self.e_idx, (-1,)))
-        return xp.reshape(gathered, (*self.valid.shape, *x.shape[1:]))
+        return xp.concat([x, zero_row], axis=0)
+
+    def gather_padded(
+        self, x_pad: Array, c0: int | None = None, c1: int | None = None
+    ) -> Array:
+        """Gather a full or center-sliced block from ``pad_edge(x)``."""
+        xp = array_api_compat.array_namespace(x_pad)
+        if self.static_nnei is not None:
+            if c0 is None:
+                return xp.reshape(
+                    x_pad, (self.n_total, self.static_nnei, *x_pad.shape[1:])
+                )
+            assert c1 is not None
+            x_slice = x_pad[c0 * self.static_nnei : c1 * self.static_nnei]
+            return xp.reshape(x_slice, (c1 - c0, self.static_nnei, *x_pad.shape[1:]))
+        assert self.e_idx is not None
+        if c0 is None:
+            e_idx_c = self.e_idx
+            rows = self.valid.shape[0]
+        else:
+            assert c1 is not None
+            e_idx_c = self.e_idx[c0:c1]
+            rows = c1 - c0
+        gathered = xp_take_rows(x_pad, xp.reshape(e_idx_c, (-1,)))
+        return xp.reshape(gathered, (rows, *self.valid.shape[1:], *x_pad.shape[1:]))
+
+    def gather(self, x: Array, c0: int | None = None, c1: int | None = None) -> Array:
+        """Gather edge-axis array ``(E, *C)`` to ``(C_chunk, D_max, *C)``."""
+        return self.gather_padded(self.pad_edge(x), c0, c1)
+
+    def extract_chunk_scatter(
+        self, vals_c: Array, c0: int, c1: int
+    ) -> tuple[Array, Array | None]:
+        """Extract active edge values (and indices) for center chunk ``[c0, c1)``."""
+        xp = array_api_compat.array_namespace(vals_c)
+        trailing = vals_c.shape[2:]
+        if self.static_nnei is not None:
+            return xp.reshape(vals_c, (-1, *trailing)), None
+        assert self.e_idx is not None
+        flat_valid = xp.reshape(self.valid[c0:c1], (-1,))
+        flat_vals = xp.reshape(vals_c, (-1, *trailing))[flat_valid]
+        flat_idx = xp.reshape(self.e_idx[c0:c1], (-1,))[flat_valid]
+        return flat_vals, flat_idx
+
+    def scatter_extracted(
+        self,
+        val_chunks: list[Array],
+        idx_chunks: list[Array],
+        like: Array,
+        trailing: tuple[int, ...],
+    ) -> Array:
+        """Scatter active chunk outputs directly to ``(E, *C)`` without full padding."""
+        xp = array_api_compat.array_namespace(like)
+        dev = array_api_compat.device(like)
+        if not val_chunks:
+            return xp.zeros((self.e_tot, *trailing), dtype=like.dtype, device=dev)
+        if self.static_nnei is not None:
+            return xp.concat(val_chunks, axis=0)
+        all_vals = xp.concat(val_chunks, axis=0)
+        all_idx = xp.concat(idx_chunks, axis=0)
+        out = xp.zeros((self.e_tot, *trailing), dtype=all_vals.dtype, device=dev)
+        return xp_add_at(out, all_idx, all_vals)
 
     def scatter_sum(self, vals_b: Array) -> Array:
         """Scatter ``(N, D_max, *C)`` values back to ``(E, *C)``."""
@@ -97,14 +162,16 @@ class BlockDenseGraph(NamedTuple):
         return xp_take_first_n(out_pad, 0, self.e_tot)
 
 
-def build_block_dense_graph(
+def _build_block_dense_graph_impl(
     dst: Array,
     edge_mask: Array,
     n_total: int,
     *,
     presorted: bool = False,
     static_nnei: int | None = None,
-) -> BlockDenseGraph:
+    max_padded_ratio: int | None = None,
+    max_padded_floor: int = _DISPROPORTIONATE_PAD_FLOOR,
+) -> BlockDenseGraph | None:
     """Pack edges by center into a ``(N, D_max)`` block-dense index plan."""
     xp = array_api_compat.array_namespace(dst, edge_mask)
     dev = array_api_compat.device(dst)
@@ -146,6 +213,13 @@ def build_block_dense_graph(
             if array_api_compat.is_torch_array(dmax_t)
             else int(dmax_t)
         )
+        if (
+            max_padded_ratio is not None
+            and isinstance(n_total, int)
+            and n_total * dmax_int > max_padded_floor
+            and n_total * dmax_int > max_padded_ratio * max(edges.shape[0], 1)
+        ):
+            return None
         slots = xp.arange(dmax_int, dtype=xp.int64, device=dev)
     elif array_api_compat.is_torch_array(dmax_t):
         import torch
@@ -176,17 +250,63 @@ def build_block_dense_graph(
     )
 
 
+def build_block_dense_graph(
+    dst: Array,
+    edge_mask: Array,
+    n_total: int,
+    *,
+    presorted: bool = False,
+    static_nnei: int | None = None,
+) -> BlockDenseGraph:
+    """Pack edges by center into a ``(N, D_max)`` block-dense index plan."""
+    block = _build_block_dense_graph_impl(
+        dst,
+        edge_mask,
+        n_total,
+        presorted=presorted,
+        static_nnei=static_nnei,
+        max_padded_ratio=None,
+    )
+    assert block is not None
+    return block
+
+
+def try_build_block_dense_graph(
+    dst: Array,
+    edge_mask: Array,
+    n_total: int,
+    *,
+    presorted: bool = False,
+    static_nnei: int | None = None,
+    max_padded_ratio: int = _DISPROPORTIONATE_PAD_RATIO,
+    max_padded_floor: int = _DISPROPORTIONATE_PAD_FLOOR,
+) -> BlockDenseGraph | None:
+    """Pack edges into ``(N, D_max)`` unless padding is disproportionate to ``E``."""
+    return _build_block_dense_graph_impl(
+        dst,
+        edge_mask,
+        n_total,
+        presorted=presorted,
+        static_nnei=static_nnei,
+        max_padded_ratio=max_padded_ratio,
+        max_padded_floor=max_padded_floor,
+    )
+
+
 def block_center_chunk_size(
     n_total: int,
     dmax: int | None,
     n_heads: int,
     x: Array,
-    max_elements: int = _MAX_BLOCK_ELEMENTS,
+    max_elements: int | None = None,
+    channels: int = 0,
 ) -> int:
     """Return center chunk size for eager execution, or ``n_total`` when tracing."""
+    if max_elements is None:
+        max_elements = _MAX_BLOCK_ELEMENTS
     if dmax is None or not isinstance(n_total, int) or is_symbolic_tracing(x):
         return n_total
-    per_center = max(1, dmax * dmax * max(1, n_heads))
+    per_center = max(1, dmax * (dmax * max(1, n_heads) + max(0, channels)))
     chunk = max(1, max_elements // per_center)
     return min(n_total, chunk) if n_total > 0 else 0
 

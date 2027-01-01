@@ -57,13 +57,15 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
+    center_edge_pairs,
     edge_env_mat,
+    segment_softmax,
     segment_sum,
 )
 from deepmd.dpmodel.neighbor.graph.attention import (
     block_center_chunk_size,
     block_dense_softmax,
-    build_block_dense_graph,
+    try_build_block_dense_graph,
 )
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
@@ -1909,6 +1911,58 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         moments = segment_sum(gg[:, :, None] * basis[:, None, :], dst, n_total)
         return self._contract_moments(moments, graph.edge_vec.dtype)
 
+    def _graph_attention_pairs(
+        self,
+        gg: Array,
+        env: Array,
+        dst: Array,
+        n_total: int,
+        edge_mask: Array,
+        sw: Array,
+        static_nnei: int | None,
+        *,
+        presorted: bool = False,
+    ) -> Array:
+        """Fallback pair attention when padded block storage is disproportionate."""
+        xp = array_api_compat.array_namespace(gg)
+        query, key, valid = center_edge_pairs(
+            dst,
+            edge_mask,
+            n_total,
+            include_self=True,
+            ordered=True,
+            static_nnei=static_nnei,
+            presorted=presorted,
+        )
+        layers = self.dpa1_attention.attention_layers
+        angular = None
+        if any(layer.attention_layer.dotr for layer in layers):
+            direction = _attention_direction(env)
+            angular = xp.sum(
+                xp_take_rows(direction, query) * xp_take_rows(direction, key), axis=-1
+            )
+        if any(layer.attention_layer.smooth for layer in layers):
+            sw_q = xp_take_rows(sw[:, 0], query)
+            sw_k = xp_take_rows(sw[:, 0], key)
+
+        for layer in layers:
+            attention = layer.attention_layer
+            if attention.num_heads != 1:
+                raise NotImplementedError("DPA1 graph attention requires a single head")
+            q, k, v = attention._split_qkv(attention.in_proj.call(gg))
+            logits = xp.sum(xp_take_rows(q, query) * xp_take_rows(k, key), axis=-1)
+            if attention.smooth:
+                logits = (logits + _ATTENTION_SHIFT) * sw_q * sw_k - _ATTENTION_SHIFT
+                weights = segment_softmax(logits, query, gg.shape[0]) * sw_q * sw_k
+            else:
+                weights = segment_softmax(logits, query, gg.shape[0], mask=valid)
+            if attention.dotr:
+                weights = weights * angular
+            values = weights[:, None] * xp_take_rows(v, key)
+            output = attention.out_proj.call(segment_sum(values, query, gg.shape[0]))
+            gg = layer.attn_layer_norm.call(gg + output)
+        return gg
+
     def _graph_attention(
         self,
         gg: Array,
@@ -1927,19 +1981,29 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         if not layers:
             return gg
 
-        block = build_block_dense_graph(
+        block = try_build_block_dense_graph(
             dst,
             edge_mask,
             n_total,
             presorted=presorted,
             static_nnei=static_nnei,
         )
-        gg_b = block.gather(gg)
+        if block is None:
+            return self._graph_attention_pairs(
+                gg,
+                env,
+                dst,
+                n_total,
+                edge_mask,
+                sw,
+                static_nnei,
+                presorted=presorted,
+            )
+
         need_sw = any(layer.attention_layer.smooth for layer in layers)
         need_dotr = any(layer.attention_layer.dotr for layer in layers)
-        sw_b = block.gather(sw[:, 0]) if need_sw else None
-        dir_b = block.gather(_attention_direction(env)) if need_dotr else None
-        chunk = block_center_chunk_size(n_total, block.dmax, 1, gg_b)
+        channels = gg.shape[-1] * 3 + (3 if need_dotr else 0) + (1 if need_sw else 0)
+        chunk = block_center_chunk_size(n_total, block.dmax, 1, gg, channels=channels)
 
         def _run_chunk(
             gg_c: Array,
@@ -1980,21 +2044,30 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             return gg_c
 
         if not isinstance(n_total, int) or chunk >= n_total:
+            gg_b = block.gather(gg)
+            sw_b = block.gather(sw[:, 0]) if need_sw else None
+            dir_b = block.gather(_attention_direction(env)) if need_dotr else None
             gg_b = _run_chunk(gg_b, block.valid, sw_b, dir_b)
-        else:
-            outs = []
-            for c0 in range(0, n_total, chunk):
-                c1 = min(c0 + chunk, n_total)
-                outs.append(
-                    _run_chunk(
-                        gg_b[c0:c1],
-                        block.valid[c0:c1],
-                        sw_b[c0:c1] if sw_b is not None else None,
-                        dir_b[c0:c1] if dir_b is not None else None,
-                    )
-                )
-            gg_b = xp.concat(outs, axis=0)
-        return block.scatter_sum(gg_b)
+            return block.scatter_sum(gg_b)
+
+        gg_pad = block.pad_edge(gg)
+        sw_pad = block.pad_edge(sw[:, 0]) if need_sw else None
+        dir_pad = block.pad_edge(_attention_direction(env)) if need_dotr else None
+        val_chunks: list[Array] = []
+        idx_chunks: list[Array] = []
+        for c0 in range(0, n_total, chunk):
+            c1 = min(c0 + chunk, n_total)
+            gg_c = block.gather_padded(gg_pad, c0, c1)
+            sw_c = block.gather_padded(sw_pad, c0, c1) if sw_pad is not None else None
+            dir_c = (
+                block.gather_padded(dir_pad, c0, c1) if dir_pad is not None else None
+            )
+            out_c = _run_chunk(gg_c, block.valid[c0:c1], sw_c, dir_c)
+            val_c, idx_c = block.extract_chunk_scatter(out_c, c0, c1)
+            val_chunks.append(val_c)
+            if idx_c is not None:
+                idx_chunks.append(idx_c)
+        return block.scatter_extracted(val_chunks, idx_chunks, gg, gg.shape[1:])
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor block has message passing."""
