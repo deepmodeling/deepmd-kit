@@ -5,6 +5,8 @@ from __future__ import (
     annotations,
 )
 
+import hashlib
+import json
 import logging
 import traceback
 from dataclasses import (
@@ -54,18 +56,51 @@ if TYPE_CHECKING:
     from deepmd.metrics.reduction import (
         MetricTotal,
     )
-    from deepmd.metrics.validation import (
-        ValidationReport,
-    )
     from deepmd.train.progress.storage import (
         CheckpointTransaction,
+    )
+    from deepmd.train.reporting.validation_log import (
+        ValidationReport,
     )
 
 log = logging.getLogger(__name__)
 
+
 TOPK_RECORDS_INFO_KEY = "full_validation_topk_records"
 BEST_METRIC_NAME_INFO_KEY = "full_validation_metric"
 RANKING_ID_INFO_KEY = "full_validation_ranking_id"
+
+
+def validation_ranking_id(
+    report: ValidationReport,
+    sources: tuple[str, ...] = (),
+    *,
+    snapshot: str | None = None,
+    energy_coefficients: bool = False,
+    included_types: set[int] | None = None,
+    amp_infer: bool = False,
+    matmul_precision: str = "highest",
+) -> str:
+    """Identify comparable scores without storing local dataset paths.
+
+    The selected systems and their multiplicities define a full pass.
+    Reader batch sizes, sampling weights and display intervals do not.
+    """
+    identity: dict[str, Any] = {
+        "sources": sorted(str(Path(name).resolve()) for name in sources),
+        "snapshot": snapshot,
+        "metric": report.metric_name,
+        "quantity": report.metric_key,
+        "unit": (report.selected.unit, report.selected.scale),
+        "symm_virial": report.symm_virial,
+        "amp_infer": amp_infer,
+        "matmul_precision": matmul_precision,
+        "energy_coefficients": energy_coefficients,
+        "included_types": sorted(included_types)
+        if included_types is not None
+        else None,
+    }
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -145,7 +180,9 @@ class FullValidator[Batch]:
         self.max_best_ckpt = int(max_best_ckpt)
         self.metric_name = report.metric_name
         self.metric_key = report.metric_key
-        self.ranking_id = report.ranking_id() if ranking_id is None else ranking_id
+        self.ranking_id = (
+            validation_ranking_id(report) if ranking_id is None else ranking_id
+        )
         self._resume_ranking = (
             restart_training and state_store.get(RANKING_ID_INFO_KEY) == self.ranking_id
         )

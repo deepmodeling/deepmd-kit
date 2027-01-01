@@ -18,10 +18,6 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-    label_frames,
-)
 from deepmd.train.loss.base import (
     Loss,
     ScheduledLoss,
@@ -30,9 +26,11 @@ from deepmd.train.loss.base import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
     absolute_error,
     frame_atom_counts,
     label_atoms,
+    label_frames,
     mask_rows,
     record_atoms,
     safe_vector_norm,

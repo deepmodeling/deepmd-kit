@@ -19,10 +19,6 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-    label_frames,
-)
 from deepmd.structures import (
     InvalidFrameError,
 )
@@ -32,8 +28,10 @@ from deepmd.train.loss.base import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
     absolute_error,
     frame_atom_counts,
+    label_frames,
     mask_rows,
     observed_mean,
     safe_sqrt,

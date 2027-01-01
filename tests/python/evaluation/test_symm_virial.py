@@ -11,16 +11,6 @@ import pytest
 from deepmd import (
     infer,
 )
-from deepmd.metrics.errors import (
-    compute_energy_type_metrics,
-)
-from deepmd.metrics.reduction import (
-    merge_weighted_errors,
-)
-from deepmd.metrics.validation import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE,
-)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -28,33 +18,6 @@ from deepmd.structures import (
 from ...cases.paths import (
     REFERENCE,
 )
-
-
-def test_symmetric_metrics_use_nine_components() -> None:
-    prediction = {"energy": np.zeros((1, 1)), "virial": np.eye(3).reshape(1, 9)}
-    labels = {
-        "type": np.zeros((1, 2), dtype=np.int32),
-        "find_virial": 1.0,
-        "virial": np.zeros((1, 9)),
-        "box": (2 * np.eye(3)).reshape(1, 9),
-    }
-    totals = compute_energy_type_metrics(
-        prediction,
-        labels,
-        True,
-        symm_virial=True,
-        metric_keys={"virial": ("mae_v", "rmse_v"), "stress": ("mae_s", "rmse_s")},
-    )
-    result = merge_weighted_errors([totals])
-    assert result["mae_v"] == pytest.approx((1 / 3, 9))
-    assert result["rmse_v"] == pytest.approx((np.sqrt(1 / 3), 9))
-    assert result["mae_s"] == pytest.approx((1 / 24, 9))
-    for profile in (ENERGY_FULL_VALIDATION_PROFILE, SPIN_FULL_VALIDATION_PROFILE):
-        full = merge_weighted_errors(
-            [profile.compute_system_metrics(prediction, labels, True, symm_virial=True)]
-        )
-        assert full["rmse_v_per_atom"] == pytest.approx((np.sqrt(1 / 3) / 2, 9))
-        assert full["mae_s"] == pytest.approx((1 / 24, 9))
 
 
 @pytest.mark.parametrize("symmetric", [False, True])

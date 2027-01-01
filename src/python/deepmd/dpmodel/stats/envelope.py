@@ -118,7 +118,6 @@ def mean_envelope_mass(
     exponent: int,
     ntypes: int,
     exclude_types: list[tuple[int, int]],
-    atoms_per_system: int = 1024,
 ) -> tuple[np.ndarray, int]:
     """Mean envelope mass of the sampled neighborhoods at every cutoff.
 
@@ -130,10 +129,7 @@ def mean_envelope_mass(
     exclusions. The mean runs over the real atoms; padding atoms (negative
     type) are skipped.
 
-    Frames are evenly spaced among the nonempty frames of each system.
-    The largest real atom count determines the number of whole frames that
-    fit in the budget. Every nonempty system contributes at least one frame,
-    even when it exceeds the budget. Each sampled real atom has equal weight.
+    All selected frames contribute in proportion to their real atom counts.
 
     Parameters
     ----------
@@ -149,8 +145,6 @@ def mean_envelope_mass(
         Number of atom types.
     exclude_types : list[tuple[int, int]]
         Descriptor-level excluded type pairs.
-    atoms_per_system : int
-        Atom budget of the frames read from one sampled system.
 
     Returns
     -------
@@ -178,38 +172,25 @@ def mean_envelope_mass(
         nonempty = np.flatnonzero(counts)
         if nonempty.size == 0:
             continue
-        limit = max(1, atoms_per_system // counts.max())
-        indices = np.linspace(
-            0, nonempty.size - 1, min(nonempty.size, limit), dtype=np.float64
-        )
-        frames = nonempty[indices.round().astype(np.int64)]
-        atype = atype[frames]
-        nframes, nloc = atype.shape
-        coord = to_numpy_array(system["coord"]).astype(np.float64)[frames]
-        box = system.get("box")
-        box = None if box is None else to_numpy_array(box).astype(np.float64)[frames]
+        nloc = atype.shape[1]
+        coord = to_numpy_array(system["coord"])
+        box = to_numpy_array(system.get("box"))
         allowed = pair_keep_table(
             ntypes, [*exclude_types, *system.get("pair_exclude_types", [])]
         )
-        # === Step 1. Edge lengths of the training neighbor graph ===
-        distance = np.concatenate(
-            [
-                _edge_distances(
-                    coord[frame].reshape(nloc, 3),
-                    atype[frame],
-                    None if box is None else box[frame],
-                    rcut,
-                    allowed,
-                )
-                for frame in range(nframes)
-            ]
-        )
-        # === Step 2. Degree sum over the real atoms ===
-        # Every edge ends at a real atom, so the sum of the squared envelopes
-        # over the edges is the sum of the degrees over the real atoms.
-        atom_count += int(counts[frames].sum())
-        for index, radius in enumerate(cutoffs):
-            mass_sum[index] += float(np.sum(envelope.call(distance, rcut=radius) ** 2))
+        # A frame's edge distances serve every cutoff. Reduce immediately
+        # so the edge workspace never spans the entire calibration sample.
+        atom_count += int(counts.sum())
+        for frame in nonempty:
+            distance = _edge_distances(
+                coord[frame].astype(np.float64, copy=False).reshape(nloc, 3),
+                atype[frame],
+                None if box is None else box[frame].astype(np.float64, copy=False),
+                rcut,
+                allowed,
+            )
+            for index, radius in enumerate(cutoffs):
+                mass_sum[index] += np.sum(envelope.call(distance, rcut=radius) ** 2)
     if atom_count == 0:
         raise ValueError(
             "The statistics sample contains no real atoms. "

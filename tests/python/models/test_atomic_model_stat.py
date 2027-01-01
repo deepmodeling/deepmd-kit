@@ -133,19 +133,23 @@ def _unexpected_sample() -> NoReturn:
 
 @pytest.mark.parametrize("source", ["frame", "atomic", "partial"])
 def test_output_calibration(tmp_path: Path, source: str) -> None:
-    """Atomic observations take precedence, with global fallback per missing type."""
+    """Partial atomic coverage leaves the full frame fit unchanged."""
     samples = [_labels()]
     if source != "frame":
-        samples.insert(0, _labels(atomic=True, only_a=source == "partial"))
-    # An entirely unspecified preset leaves both observed types trainable.
-    preset = {"foo": [None, None]} if source == "frame" else None
+        atomic = _labels(atomic=True, only_a=source == "partial")
+        if source == "atomic":
+            samples[0].update(atomic)
+        else:
+            samples.insert(0, atomic)
+    # An empty output mapping leaves all observed types trainable.
+    preset = {} if source == "frame" else None
     model = _model(preset)
     initial = _predict(model)
     cache = tmp_path / "statistics.h5"
     with open_stat_file(StatFileSpec(str(cache))) as path:
         model.compute_or_load_out_stat(samples, stat_file_path=path)
     fitted = _predict(model)
-    bias = {"frame": [1, 3], "atomic": [5, 6], "partial": [6.5, 3]}[source]
+    bias = {"frame": [1, 3], "atomic": [5, 6], "partial": [1, 3]}[source]
     types = TYPES.ravel()
     np.testing.assert_allclose(
         fitted["foo"],
@@ -165,8 +169,6 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     )
     if source == "atomic":
         expected_std[0, 1, 0] = np.sqrt(2 / 3)
-    if source == "partial":
-        expected_std[0, 0, 0] = np.std([5, 5, 5, 5, 6, 13])
     np.testing.assert_allclose(
         to_numpy_array(model.out_std), expected_std, rtol=1e-12, atol=1e-12
     )
@@ -187,7 +189,7 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     loaded.change_out_bias(samples, bias_adjust_mode="change-by-statistic")
     calibrated = _predict(loaded)
     offsets = np.array(
-        {"frame": [2, -5], "atomic": [8 / 3, 4 / 3], "partial": [3, -5]}[source]
+        {"frame": [2, -5], "atomic": [8 / 3, 4 / 3], "partial": [2, -5]}[source]
     )
     np.testing.assert_allclose(
         calibrated["foo"], initial["foo"] + offsets[types, None], rtol=1e-12, atol=1e-12
@@ -201,8 +203,6 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     )
     if source == "atomic":
         expected_std[0, :, 0] = [np.std([4, 3, 1]), np.std([2, 1, 1])]
-    if source == "partial":
-        expected_std[0, 0, 0] = np.std([4, 3, 2, 1, 1, 7])
     np.testing.assert_allclose(
         to_numpy_array(loaded.out_std), expected_std, rtol=1e-12, atol=1e-12
     )

@@ -12,6 +12,7 @@ from dataclasses import (
 )
 from functools import (
     cached_property,
+    partial,
 )
 from pathlib import (
     Path,
@@ -40,9 +41,6 @@ from deepmd.data.samples import (
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
-)
-from deepmd.dpmodel.elements.output_bias import (
-    preset_type_check,
 )
 from deepmd.dpmodel.options.composition import (
     DEFAULT_STAT_NBATCH,
@@ -73,6 +71,9 @@ if TYPE_CHECKING:
     )
     from deepmd.data.fields import (
         DataRequirementItem,
+    )
+    from deepmd.dpmodel.elements.output_bias import (
+        PresetTypeCheck,
     )
     from deepmd.dpmodel.stats.samples import (
         StatSampler,
@@ -149,7 +150,8 @@ class TrainingTask:
     compile_validation: bool = False
     sample: StatSampler = field(init=False, repr=False)
     conditions: tuple[DataRequirementItem, ...] = field(init=False, default=())
-    check_preset: Callable[[np.ndarray], None] | None = field(init=False, default=None)
+    calibration_preset: dict = field(init=False, default_factory=dict)
+    check_preset: PresetTypeCheck | None = field(init=False, default=None)
 
     @property
     def executor(self) -> ModelExecutor | None:
@@ -169,30 +171,51 @@ class TrainingTask:
         self, selection: FrameSelection | None, row: int | None, *, training: bool
     ) -> str:
         """Identify the original source occurrence and frame of a failed comparison."""
-        import torch.distributed as dist
-
-        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-        context = f"Rank {rank}, task {self.key!r}"
-        if row is None:
-            return f"{context}, batch reduction"
-        if selection is None:
-            return f"{context}, batch frame {row}"
         data = self.training_data if training else self.validation_data
-        dataset = getattr(data, "owned_dataset", None)
-        paths = dataset.paths if dataset is not None else ()
-        return f"{context}, {selection.describe(row, paths)}"
+        return _frame_location(self.key, data, selection, row)
+
+    def validate_preset(
+        self, batch: dict[str, Any], atype: np.ndarray, *, training: bool
+    ) -> None:
+        """Check the host types before evaluating the requested outputs."""
+        if self.check_preset is None:
+            return
+        try:
+            self.check_preset(atype, batch.get("n_node"))
+        except InvalidFrameError as error:
+            raise self._frame_error(batch, error, training) from error
 
     def validate_batch(self, batch: dict[str, Any], *, training: bool = True) -> None:
         """Check the host data against this task before any device transfer."""
-        if self.check_preset is not None:
-            self.check_preset(batch["atype"])
+        self.validate_preset(batch, batch["atype"], training=training)
         try:
             self.loss.validate_batch(batch)
         except InvalidFrameError as error:
-            location = self.frame_location(
-                getattr(batch, "selection", None), error.frame, training=training
-            )
-            raise ValueError(f"{location}. {error}") from error
+            raise self._frame_error(batch, error, training) from error
+
+    def _frame_error(
+        self, batch: dict[str, Any], error: InvalidFrameError, training: bool
+    ) -> ValueError:
+        location = self.frame_location(
+            getattr(batch, "selection", None), error.frame, training=training
+        )
+        return ValueError(f"{location}. {error}")
+
+
+def _frame_location(
+    task: str, data: Any, selection: FrameSelection | None, row: int | None
+) -> str:
+    import torch.distributed as dist
+
+    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+    context = f"Rank {rank}, task {task!r}"
+    if row is None:
+        return f"{context}, batch reduction"
+    if selection is None:
+        return f"{context}, batch frame {row}"
+    dataset = getattr(data, "owned_dataset", None)
+    paths = dataset.paths if dataset is not None else ()
+    return f"{context}, {selection.describe(row, paths)}"
 
 
 def failing_frame(nframes: int, fails: Callable[[int, int], bool]) -> int | None:
@@ -321,13 +344,6 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
         replace(item, quantity=quantities.get(item.source or item.key, item.quantity))
         for item in task.loss.label_requirement
     ]
-    atomic = task.model.atomic_model
-    task.check_preset = preset_type_check(
-        atomic.preset_out_bias,
-        atomic.type_map,
-        atomic.bias_keys,
-        atomic.atom_exclude_types,
-    )
     task.conditions = tuple(
         get_additional_data_requirement(task.model, config.model_params)
     )
@@ -368,4 +384,5 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
         config.model_params.get("data_stat_nbatch", DEFAULT_STAT_NBATCH),
         filter_enabled=task.filter_enabled,
         labels=labels,
+        describe_frame=partial(_frame_location, task.key, task.training_data),
     )

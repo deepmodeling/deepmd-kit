@@ -39,6 +39,9 @@ from deepmd.dpmodel.composition import (
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.dpmodel.elements.output_bias import (
+    preset_type_check,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -88,6 +91,9 @@ from deepmd.train.prepare.finetune import (
 )
 from deepmd.train.prepare.spin import (
     compute_native_spin_input_stats,
+)
+from deepmd.train.prepare.stat_cache import (
+    sample_cache,
 )
 from deepmd.train.tasks import (
     TrainingTask,
@@ -251,6 +257,8 @@ def bind_task_layout(
     source: TrainingSource | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
     shared_links: Mapping[str, SharedGroup] | None,
+    *,
+    inherit_model: bool,
 ) -> dict[str, list[str] | None]:
     """Bind readers to the effective model layout and retain known element coverage."""
     observed: dict[str, list[str] | None] = {}
@@ -277,8 +285,20 @@ def bind_task_layout(
         wrapper.prepare_shared_parameters(shared_links, calibrate=source is None)
     if source is None and wrapper.multi_task:
         assign_case_codes(wrapper.model, shared_links)
+    # The source definition may retain a historical preset even when this
+    # training run uses the stored offsets as its starting point.
+    coverage = wrapper.train_infos.get("missing_preset_types", {})
     for key, task in wrapper.tasks.items():
+        atomic = task.model.atomic_model
+        if not inherit_model and (source is None or source.mode != "restart"):
+            if atomic.preset_out_bias:
+                coverage[key] = atomic.missing_preset_types(atomic.preset_out_bias)
+        if key in coverage:
+            task.calibration_preset = atomic.preset_out_bias
+            task.check_preset = preset_type_check(coverage[key], atomic.type_map)
         bind_task_data(task, configs[key])
+    if coverage:
+        wrapper.train_infos["missing_preset_types"] = coverage
     return observed
 
 
@@ -314,7 +334,7 @@ def initialize_statistics(
         ):
             task.model.compute_or_load_stat(
                 sampled_func=task.sample,
-                stat_file_path=path,
+                stat_file_path=sample_cache(path, task, configs[key]),
                 preset_observed_type=_saved_observed_type(configs[key].model_params),
             )
             observed[key] = task.model.atomic_model.observed_type

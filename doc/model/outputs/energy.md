@@ -209,8 +209,8 @@ parameters. If the fitting network uses a [case embedding](../../train/multi-tas
 to identify the task, both evaluations use the same embedding.
 An isolated atom in its reference state then contributes exactly $b_t$
 through this fitting network. With a preset alone the learned contribution
-can still be nonzero. Without an assigned energy bias the model fits the
-bias from training data and uses the ordinary network output. Do not
+can still be nonzero. Omit `model.preset_out_bias.energy` to fit the bias
+from training data and use the ordinary network output. Do not
 combine `vacuum_ref` with the fitting option `atom_ener`.
 
 ### Select the energy scale
@@ -248,7 +248,11 @@ The input `training/reference/input.json` in the source examples reads
 `examples/` and replace the illustrative values with energies from your
 reference calculation before fitting production data.
 
-Cover every contributing type in the training and validation data.
+An omitted, `null` or empty `model.preset_out_bias` mapping leaves every
+output available for fitting. Naming `energy` selects a preset even if
+the table is empty or has no entries in `type_map`. Supply a value for each
+contributing type in training and validation. A zero is a valid energy.
+A `null` entry leaves the type unassigned.
 If a rare element is absent from the statistics sample, a missing
 reference can surface when a later batch includes it. Extra table entries
 outside `type_map` are ignored. For a prescribed output, unassigned types

@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Per-type output biases and the isolated-atom states they reference.
 
-Assignments are stored as nested Python lists in model type order. An
-assigned output requires entries for all observed, non-excluded types.
-Other outputs remain eligible for statistical calibration.
+Assignments are stored as nested Python lists in model type order.
+Each declared output requires an entry for every contributing type used
+by the task. Other outputs remain eligible for statistical calibration.
 """
 
 import json
 from collections.abc import (
     Callable,
-    Iterable,
     Sequence,
 )
 from pathlib import (
@@ -30,10 +29,14 @@ from deepmd.dpmodel.charge_state import (
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
+from deepmd.structures import (
+    InvalidFrameError,
+)
 
 # Each key has one entry per type. Outputs use nested lists, spin moments
 # use scalars, and charge and spin multiplicity form a two-value list.
 CanonicalBias = dict[str, Sequence[list[Any] | float | None]]
+PresetTypeCheck = Callable[[np.ndarray, np.ndarray | None], None]
 
 REFERENCE_SPIN_KEY = "@spin"
 REFERENCE_CHARGE_SPIN_KEY = "@charge_spin"
@@ -201,8 +204,11 @@ def canonical_bias(
             continue
         if isinstance(spec, dict):
             entries = [spec.get(name) for name in type_map]
-        elif isinstance(spec, (list, tuple, np.ndarray)) and len(spec) == len(type_map):
-            entries = list(spec)
+        elif isinstance(spec, (list, tuple, np.ndarray)) and len(spec) in (
+            0,
+            len(type_map),
+        ):
+            entries = list(spec) or [None] * len(type_map)
         else:
             raise ValueError(
                 f"preset_out_bias['{key}'] must be a list with one entry per type "
@@ -324,8 +330,8 @@ def check_preset_out_bias(
     Raises
     ------
     ValueError
-        If the preset names an output the model does not produce, or assigns
-        a type while the statistics do not distinguish types.
+        If the preset names an output the model does not produce or its
+        statistics do not distinguish types.
     """
     if preset_out_bias is None:
         return
@@ -336,8 +342,7 @@ def check_preset_out_bias(
             f"preset_out_bias names the outputs {unknown} which the model does "
             f"not produce; its outputs are {keys}"
         )
-    assigned = any(preset_assigns(preset_out_bias, key) for key in outputs)
-    if assigned and distinguish_types is False:
+    if outputs and distinguish_types is False:
         raise ValueError(
             "preset_out_bias assigns the bias of individual atom types, but the "
             "output statistics of this model do not distinguish atom types"
@@ -385,43 +390,67 @@ def make_preset_out_bias(
     return np.asarray([missing if entry is None else entry for entry in ibias])
 
 
-def preset_type_check(
-    preset_out_bias: CanonicalBias | None,
-    type_map: list[str],
+def missing_preset_types(
+    preset: CanonicalBias | None,
     keys: list[str],
-    excluded_types: Iterable[int],
-) -> Callable[[np.ndarray], None] | None:
-    """Bind a coverage check for partial presets in model type order.
-
-    A finite statistics sample cannot establish that an unassigned element
-    never occurs. Check the types of each consumed batch on the host. Fully
-    covered outputs and outputs fitted from data require no per-batch work.
-    """
-    if not preset_out_bias:
-        return None
-    excluded = set(excluded_types)
+    contributing_types: set[int] | None,
+) -> dict[str, list[int]]:
+    """Identify unassigned contributing types for each declared output."""
     missing = {}
     for key in keys:
-        if not preset_assigns(preset_out_bias, key):
+        if preset is None or key not in preset:
             continue
-        # The final slot accepts the reader's -1 padding index.
         gaps = [
-            value is None and i not in excluded
-            for i, value in enumerate(preset_out_bias[key])
+            i
+            for i, value in enumerate(preset[key])
+            if value is None and (contributing_types is None or i in contributing_types)
         ]
-        if any(gaps):
-            missing[key] = np.asarray([*gaps, False])
+        if gaps:
+            missing[key] = gaps
+    return missing
+
+
+def preset_type_check(
+    missing: dict[str, list[int]], type_map: list[str]
+) -> PresetTypeCheck | None:
+    """Bind a host check for the unresolved assignments of one task.
+
+    A finite statistics sample cannot establish that an unassigned type never
+    occurs. The final mask entry accepts the reader's -1 padding index.
+    """
     if not missing:
         return None
+    masks = {}
+    for key, indices in missing.items():
+        mask = np.zeros(len(type_map) + 1, dtype=bool)
+        mask[indices] = True
+        masks[key] = mask
 
-    def check(atype: np.ndarray) -> None:
-        for key, mask in missing.items():
-            absent = mask[atype]
-            if absent.any():
-                names = [type_map[i] for i in np.unique(atype[absent])]
-                raise ValueError(
+    # The first failing frame takes precedence over output declaration order.
+    incomplete = np.logical_or.reduce(list(masks.values()))
+
+    def check(atype: np.ndarray, n_node: np.ndarray | None) -> None:
+        absent = incomplete[atype]
+        if not absent.any():
+            return
+        slot = int(absent.argmax())
+        if n_node is None:
+            frame = slot // atype.shape[-1]
+            atoms = np.atleast_2d(atype)[frame]
+        else:
+            # Repeated offsets delimit empty frames in a ragged batch.
+            ends = np.cumsum(n_node)
+            frame = int(np.searchsorted(ends, slot, side="right"))
+            stop = ends[frame]
+            atoms = atype[stop - n_node[frame] : stop]
+        for key, mask in masks.items():
+            indices = np.unique(atoms[mask[atoms]])
+            if indices.size:
+                names = [type_map[i] for i in indices]
+                raise InvalidFrameError(
+                    frame,
                     f"preset_out_bias[{key!r}] is missing values for observed, "
-                    f"non-excluded elements {names}."
+                    f"non-excluded elements {names}.",
                 )
 
     return check
@@ -435,7 +464,7 @@ def preset_out_bias_rows(
     keys: list[str],
     sizes: list[int],
     keep_unassigned: bool,
-    excluded_types: Iterable[int] = (),
+    contributing_types: set[int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Expand the preset into the per-type bias rows of every assigned output.
 
@@ -458,15 +487,13 @@ def preset_out_bias_rows(
     keep_unassigned
         Whether a type without preset keeps its stored bias; otherwise its
         bias is zero.
-    excluded_types
-        Types whose atomic contribution is excluded from the outputs, such as
-        the virtual types of a spin model; they need no preset.
+    contributing_types
+        Types that contribute to the output. None selects every type.
 
     Returns
     -------
     dict[str, np.ndarray]
-        For every output with at least one assigned type, the rows with shape
-        (ntypes, size).
+        For every declared output, the rows with shape (ntypes, size).
 
     Raises
     ------
@@ -475,20 +502,21 @@ def preset_out_bias_rows(
         output.
     """
     ntypes = len(type_map)
-    check = preset_type_check(preset_out_bias, type_map, keys, excluded_types)
-    if check is not None and observed_types:
-        observed = set(observed_types)
-        indices = [i for i, name in enumerate(type_map) if name in observed]
-        check(np.asarray(indices, dtype=np.intp))
+    if observed_types:
+        missing = missing_preset_types(preset_out_bias, keys, contributing_types)
+        check = preset_type_check(missing, type_map)
+        if check is not None:
+            observed = set(observed_types)
+            indices = [i for i, name in enumerate(type_map) if name in observed]
+            check(np.asarray(indices, dtype=np.intp), None)
     rows = {}
     for idx, (key, size) in enumerate(zip(keys, sizes, strict=True)):
-        preset = make_preset_out_bias(ntypes, preset_out_bias.get(key, [None] * ntypes))
-        if preset is None:
+        if key not in preset_out_bias:
             continue
-        preset = preset.reshape(ntypes, size)
-        unassigned = np.isnan(preset).any(axis=1)
-        fill = stored_bias[idx, :, :size] if keep_unassigned else np.zeros_like(preset)
-        rows[key] = np.where(unassigned[:, None], fill, preset)
+        preset = make_preset_out_bias(ntypes, preset_out_bias[key])
+        stored = stored_bias[idx, :, :size]
+        fill = stored if keep_unassigned else np.zeros_like(stored)
+        rows[key] = override_assigned_bias(fill, preset)
     return rows
 
 
@@ -555,9 +583,8 @@ def override_assigned_bias(
     """
     if assigned_bias is None:
         return bias
-    ntypes = bias.shape[0]
-    assigned = np.asarray(assigned_bias).reshape(ntypes, -1)
+    result = bias.reshape(bias.shape[0], -1).copy()
+    assigned = np.asarray(assigned_bias).reshape(result.shape)
     mask = ~np.isnan(assigned).any(axis=1)
-    result = bias.reshape(ntypes, -1).copy()
     result[mask] = assigned[mask]
     return result.reshape(bias.shape)

@@ -361,14 +361,21 @@ def test_ema_retention(
 
 @pytest.mark.parametrize("metric", ["e", "v"])
 def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
+    from deepmd.config.arguments.validation import (
+        ENERGY_FULL_VALIDATION_PROFILE,
+    )
     from deepmd.metrics.reduction import (
         MetricTotal,
     )
-    from deepmd.metrics.validation import (
-        ENERGY_FULL_VALIDATION_PROFILE,
-    )
     from deepmd.train.reporting.selection import (
         FullValidator,
+        validation_ranking_id,
+    )
+    from deepmd.train.reporting.validation import (
+        compute_system_metrics,
+    )
+    from deepmd.train.reporting.validation_log import (
+        validation_report,
     )
 
     state = {
@@ -381,10 +388,10 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     def resume(
         source: str = "water", *, save_best: bool = True, criterion: str = metric
     ) -> FullValidator:
-        report = ENERGY_FULL_VALIDATION_PROFILE.report(f"{criterion}:mae")
+        report = validation_report(ENERGY_FULL_VALIDATION_PROFILE, f"{criterion}:mae")
         validator = FullValidator(
             report=report,
-            ranking_id=report.ranking_id((source,)),
+            ranking_id=validation_ranking_id(report, (source,)),
             batches=(scores,),
             compare=lambda batch: batch,
             start_step=0,
@@ -400,7 +407,8 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
         validator.restore()
         return validator
 
-    scores = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
+    scores = compute_system_metrics(
+        ENERGY_FULL_VALIDATION_PROFILE,
         {"energy": np.ones((2, 1)), "virial": np.full((2, 9), 2.0)},
         {
             "type": np.array([[0, -1], [0, 1]]),

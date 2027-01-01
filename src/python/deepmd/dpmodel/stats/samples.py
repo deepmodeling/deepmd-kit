@@ -35,7 +35,7 @@ class StatSample(list[dict]):
     def __init__(
         self,
         rows: list[dict],
-        supplement: Callable[[frozenset[str]], OutputRows],
+        supplement: Callable[[frozenset[str], Callable[[dict], bool]], OutputRows],
     ) -> None:
         super().__init__(rows)
         self.supplement = supplement
@@ -152,8 +152,11 @@ def map_stat_sampler(
 
         read = source.supplement
 
-        def supplement(keys: frozenset[str]) -> OutputRows:
-            return [(mapped(row), fields) for row, fields in read(keys)]
+        def supplement(
+            keys: frozenset[str], eligible: Callable[[dict], bool]
+        ) -> OutputRows:
+            selected = read(keys, lambda row: eligible(mapped(row)))
+            return [(mapped(row), fields) for row, fields in selected]
 
         return StatSample(rows, supplement)
 

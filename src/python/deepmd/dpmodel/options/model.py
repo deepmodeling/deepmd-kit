@@ -136,8 +136,11 @@ def _bias_doc() -> str:
         '- An element mapping, for example ``{"energy": {"O": -430.1, "H": -13.6}}``.\n'
         '- A list in ``type_map`` order. In ``{"energy": [-430.1, null]}``, '
         "the second type must be absent from the data or excluded.\n\n"
-        "Cover every non-excluded element present in the data for each preset "
-        "output. Elements outside ``type_map`` are ignored. Dipole models take no bias.\n\n"
+        "Omit an output to fit its bias. Naming an output reserves it for the "
+        "preset even when the table is empty. Supply a value for every contributing "
+        "element used in training or validation. Zero is a value. A null entry "
+        "leaves that element unassigned. Elements outside ``type_map`` are ignored. "
+        "Dipole models take no bias.\n\n"
         "With ``vacuum_ref``, the bias fixes the output for an isolated atom in "
         "its reference state. An element entry can specify ``value`` and the "
         'state, for example ``{"value": -3.4, "spin": 3.0}``. For native spin, '
@@ -182,7 +185,9 @@ def _term_fields() -> list[Argument]:
             "preset_out_bias",
             dict[
                 str,
-                list[float | list | dict | None] | dict[str, float | list | dict] | str,
+                list[float | list | dict | None]
+                | dict[str, float | list | dict | None]
+                | str,
             ],
             optional=True,
             default=defaults["preset_out_bias"],

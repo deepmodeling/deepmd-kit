@@ -369,7 +369,6 @@ def test_envelope_mass_matches_dense_graph(
         exponent=5,
         ntypes=3,
         exclude_types=[(0, 1)],
-        atoms_per_system=nframes * (nloc - padding),
     )
     expected, expected_count = _dense_envelope_mass(system, radii, 3, [(0, 1)])
     assert count == expected_count

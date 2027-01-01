@@ -21,6 +21,9 @@ import torch
 from deepmd.inspection import (
     checkpoint_report,
 )
+from deepmd.train import (
+    run,
+)
 from deepmd.train.loop import (
     Trainer,
 )
@@ -161,6 +164,42 @@ def test_transferred_elements(
     assert override["info"]["observed_type"] == ["O", "Au"]
 
 
+def test_preset_coverage_follows_the_training_run(
+    tmp_path: Path, water_checkpoint: Path
+) -> None:
+    """Initialization keeps the reference while restart keeps the active checks."""
+    gold = _system(tmp_path / "gold", [0, 2])
+    cfg = _config(gold, change_bias_after=True)
+    initialized = run(
+        cfg,
+        launch_dir=tmp_path,
+        init_model=water_checkpoint,
+        use_pretrain_script=True,
+        skip_neighbor_stat=True,
+    )
+    cfg["training"].update(numb_steps=2, save_dir="resumed")
+    resumed = run(
+        cfg,
+        launch_dir=tmp_path,
+        restart=initialized.final_checkpoint.path,
+        skip_neighbor_stat=True,
+    )
+    assert resumed.updates_applied == 2
+    cfg["training"].update(reset_data_progress=True, save_dir="original")
+    with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['Au'\]"):
+        run(cfg, launch_dir=tmp_path, restart=water_checkpoint, skip_neighbor_stat=True)
+
+
+@pytest.mark.parametrize("table", [{}, {"Au": 0.0}, [None, None, None]])
+def test_declared_output_needs_contributing_elements(
+    tmp_path: Path, table: dict | list
+) -> None:
+    water = _system(tmp_path / "water", [0, 1, 1])
+    cfg = _config(water, preset={"energy": table})
+    with pytest.raises(ValueError, match=r"frame 0.*preset_out_bias.*\['O', 'H'\]"):
+        run(cfg, launch_dir=tmp_path, skip_neighbor_stat=True)
+
+
 def test_init_without_observed_elements(tmp_path: Path, water_checkpoint: Path) -> None:
     """Initialization does not infer missing coverage from the element biases."""
     legacy = tmp_path / "legacy.pt"
@@ -220,12 +259,13 @@ def test_new_type_requires_its_own_bias(tmp_path: Path) -> None:
         TrainingSource.load(finetune_model=str(source)),
     )
     assert params["info"]["observed_type"] == ["O", "Au"]
-    with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['Au'\]"):
+    with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['Au'\]") as err:
         _train(
             tmp_path / "missing",
             _config(gold, preset=_WATER_BIAS, observed=["H", "O"]),
             TrainingSource.load(finetune_model=str(source)),
         )
+    assert f"Rank 0, task 'Default', source 0 ({gold}), frame 0" in str(err.value)
 
 
 def test_finetune_head_coverage(tmp_path: Path) -> None:

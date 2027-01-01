@@ -10,10 +10,6 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-    label_frames,
-)
 from deepmd.train.loss.base import (
     Loss,
     ScheduledLoss,
@@ -22,6 +18,8 @@ from deepmd.train.loss.base import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
+    label_frames,
     mask_rows,
     observed_mean,
     supervised_sum,

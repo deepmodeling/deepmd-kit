@@ -389,3 +389,20 @@ def test_atomic_energy_supplement(sparse_sources: tuple[str, str]) -> None:
             sampler = make_stat_sampler(data, 1, labels=atomic)
             bias, _ = compute_output_stats(sampler, 2, "energy")
             np.testing.assert_array_equal(bias["energy"][:, 0], [2.0, -2.0])
+
+
+def test_supplement_skips_noncontributing_frames(tmp_path: Path) -> None:
+    columns = {
+        "coord": np.zeros((4, 3)),
+        "box": np.tile(np.eye(3).ravel() * 20, (4, 1)),
+        "energy": np.array([8.0, 9.0, 0.0, 7.0]),
+        "real_atom_types": np.array([[0], [0], [1], [1]], dtype=np.int32),
+    }
+    write_system(tmp_path, np.zeros(1, dtype=int), [columns], type_map=["O", "H"])
+    data = DeepmdDataSystem([str(tmp_path)], 1, type_map=["O", "H"])
+    labels = [DataRequirementItem("energy", 1)]
+    data.add_data_requirements(labels)
+    sample = make_stat_sampler(data, 1, labels=labels)
+    bias, _ = compute_output_stats(sample, 2, "energy", atom_exclude_types=[0])
+    np.testing.assert_array_equal(bias["energy"], [[0.0], [0.0]])
+    np.testing.assert_array_equal(sample()[0]["atype"], [[0]])

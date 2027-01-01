@@ -53,11 +53,9 @@ def _resolve_scales(
 
 
 def sampled_rows(atype: np.ndarray) -> Iterator[tuple[slice, slice | np.ndarray]]:
-    """Select real atoms in up to 64 evenly spaced nonempty frames per system."""
+    """Yield the physical sites of every nonempty calibration frame."""
     real = atype >= 0
-    frames = np.flatnonzero(real.any(axis=1))
-    indices = np.linspace(0, frames.size - 1, num=min(frames.size, 64), dtype=np.int64)
-    for index in frames[indices]:
+    for index in np.flatnonzero(real.any(axis=1)):
         keep = slice(None) if real[index].all() else real[index]
         yield slice(index, index + 1), keep
 

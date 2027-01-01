@@ -34,15 +34,13 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.metrics.errors import (
     comparable,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-)
 from deepmd.quantities import (
     ModelOutputs,
     ObservedValues,
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
 )
 
 

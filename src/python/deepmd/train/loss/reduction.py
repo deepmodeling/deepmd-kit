@@ -25,6 +25,9 @@ import math
 from collections.abc import (
     Mapping,
 )
+from dataclasses import (
+    dataclass,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -45,14 +48,85 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.metrics.reduction import (
     MetricTotal,
     Reduction,
-    as_mask,
-    has_labels,
+    _check_reduction,
 )
 
 if TYPE_CHECKING:
     from deepmd.data.batch import (
         FrameSelection,
     )
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """Sampling unit, optional labels and pooling rule for one loss diagnostic.
+
+    A frame contributes once to a frame mean. Normalization by the number
+    of sites requires a populated frame. Atomic and magnetic means use
+    independent site selections. A composite objective counts physical
+    atoms in frames with at least one observed term. A step diagnostic
+    reports a batch objective with no per-observation decomposition.
+    The convention distinguishes quantities sharing a display name, such
+    as ordinary and relative force errors. The reduction states whether
+    pooled validation averages values linearly (``"mean"``) or pools mean
+    squares before taking one square root at display (``"rms"``). A missing
+    physical unit means the diagnostic has no specified unit.
+    """
+
+    sample: Literal[
+        "frame",
+        "populated",
+        "atom",
+        "magnetic",
+        "step",
+        "objective",
+        "token",
+        "coordinate",
+        "distance",
+        "molecule",
+    ]
+    labels: tuple[str, ...] = ()
+    convention: float | bool | tuple | None = None
+    reduction: Reduction = "mean"
+    unit: str | tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        _check_reduction(self.reduction)
+
+
+def as_mask(value: Array | float) -> Array | bool:
+    """Preserve scalar flags and cast array masks on their original device."""
+    if isinstance(value, (int, float)) or (
+        array_api_compat.is_numpy_array(value) and value.ndim == 0
+    ):
+        return bool(value)
+    xp = array_api_compat.array_namespace(value)
+    return xp.astype(value, xp.bool, copy=False)
+
+
+def label_frames(labels: Mapping[str, Any], *keys: str) -> Array | bool:
+    """Intersect available labels and real frames for one loss term.
+
+    Homogeneous batches keep a scalar flag. A mixed field or a frame mask
+    produces a boolean array with shape (nf,). The intersection is taken
+    before reducing over frames, since dependent labels must occur together.
+    """
+    mask = labels.get("frame_mask")
+    if mask is not None:
+        mask = as_mask(mask)
+    for key in keys:
+        found = as_mask(labels.get("find_" + key, False))
+        if mask is False or found is False:
+            return False
+        mask = found if mask is None else mask & found
+    return True if mask is None else mask
+
+
+def has_labels(frames: Array | bool) -> Array | bool:
+    """Return a scalar availability flag on the original device."""
+    if getattr(frames, "ndim", 0) == 0:
+        return frames
+    return array_api_compat.array_namespace(frames).any(frames)
 
 
 class NonFiniteLoss(RuntimeError):

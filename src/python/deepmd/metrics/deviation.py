@@ -86,7 +86,7 @@ def _rows(
         )
     if name != "force":
         return np.divide(rows, counts[selected, None], dtype=np.float64)
-    return rows
+    return rows.astype(np.float64, copy=False)
 
 
 @dataclass
@@ -131,7 +131,7 @@ def _start(
         center = _rows(name, prediction[name], selected, counts, "member 1")
         return _Moments(
             selected,
-            center.astype(np.float64, copy=False),
+            center,
             np.zeros(len(center), dtype=np.float64),
         )
 

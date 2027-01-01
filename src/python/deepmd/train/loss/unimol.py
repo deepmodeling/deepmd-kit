@@ -35,15 +35,13 @@ from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_MASK_TOKEN,
     UNIMOL_SPECIAL_TOKENS,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-    label_frames,
-)
 from deepmd.train.loss.base import (
     Loss,
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
+    label_frames,
     mask_rows,
     observed_mean,
     smooth_l1_error,

@@ -25,11 +25,6 @@ from deepmd.dpmodel.output_def import (
     TENSOR_OUTPUT_KINDS,
     readout_names,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-    has_labels,
-    label_frames,
-)
 from deepmd.train.loss.base import (
     Loss,
     check_schedule,
@@ -37,8 +32,11 @@ from deepmd.train.loss.base import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
     frame_atom_counts,
+    has_labels,
     label_atoms,
+    label_frames,
     mask_rows,
     observed_mean,
     record_atoms,

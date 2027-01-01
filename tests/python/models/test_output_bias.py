@@ -89,9 +89,12 @@ class TestPresetOutBiasRows(unittest.TestCase):
             rows["dipole"], [self.stored[1, 0], [1.0, 2.0, 3.0], self.stored[1, 2]]
         )
 
-    def test_unassigned_output_is_not_fixed(self) -> None:
+    def test_empty_table_still_declares_an_output(self) -> None:
         self.preset["energy"] = [None, None, None]
-        self.assertEqual(list(self.rows(["H"], keep_unassigned=False)), ["dipole"])
+        with self.assertRaisesRegex(ValueError, r"energy.*\['H'\]"):
+            self.rows(["H"], keep_unassigned=False)
+        rows = self.rows([], keep_unassigned=False)
+        np.testing.assert_array_equal(rows["energy"], np.zeros((3, 1)))
 
     def test_observed_types_must_be_assigned(self) -> None:
         with self.assertRaisesRegex(ValueError, r"energy.*\['O'\]"):
@@ -108,7 +111,7 @@ class TestPresetOutBiasRows(unittest.TestCase):
             self.keys,
             self.sizes,
             keep_unassigned=False,
-            excluded_types=[2],
+            contributing_types={0, 1},
         )
         np.testing.assert_array_equal(rows["energy"], [[0.0], [-13.6], [0.0]])
         with self.assertRaisesRegex(ValueError, r"energy.*\['B'\]"):
@@ -161,6 +164,8 @@ class TestOverrideAssignedBias(unittest.TestCase):
         self.assertEqual(out.shape, bias.shape)
         # the input is left untouched
         self.assertEqual(bias[1, 0], 4.0)
+        with self.assertRaises(ValueError):
+            override_assigned_bias(bias, np.ones((3, 1)))
 
     def test_none(self) -> None:
         bias = np.ones((2, 3))

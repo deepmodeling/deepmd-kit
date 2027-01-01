@@ -12,11 +12,11 @@ electronic and magnetic reference state for each element explicitly.
 
 ## Decide which constraints apply
 
-| `model.preset_out_bias.energy`   | `model.fitting_net.vacuum_ref` | Result for the local fit                                                                                                                           |
-| -------------------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Absent or all entries unassigned | Either                         | The model estimates the bias from data and leaves the network output unchanged.                                                                    |
-| Assigned                         | `false`                        | The supplied value fixes the bias. The learned contribution at isolation can be nonzero.                                                           |
-| Assigned                         | `true`                         | The model subtracts its own isolated-atom prediction and adds the supplied bias. In the reference state, an isolated atom has the assigned energy. |
+| `model.preset_out_bias.energy` | `model.fitting_net.vacuum_ref` | Result for the local fit                                                                                                                           |
+| ------------------------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Absent                         | Either                         | The model estimates the bias from data and leaves the network output unchanged.                                                                    |
+| Assigned                       | `false`                        | The supplied value fixes the bias. The learned contribution at isolation can be nonzero.                                                           |
+| Assigned                       | `true`                         | The model subtracts its own isolated-atom prediction and adds the supplied bias. In the reference state, an isolated atom has the assigned energy. |
 
 The `v20261111` DPA4.5 and DPA4C presets enable `vacuum_ref`. To fix
 isolated energies, also assign `preset_out_bias.energy` and test each
@@ -47,8 +47,9 @@ Supply one of the following as the value of `model.preset_out_bias.energy`.
 - A bundled table name such as `"omol25"`. A bundled name takes
   precedence over a file with the same name.
 
-An assigned output requires values for every contributing element in
-training and validation. Include rare elements even if the statistics
+Omit `energy` to fit its bias. An empty `energy` table still requires
+values for every contributing element in training and validation.
+A zero is a valid value. Include rare elements even if the statistics
 sample misses them. Extra symbols outside the model type map are ignored.
 The model stores the resolved values.
 

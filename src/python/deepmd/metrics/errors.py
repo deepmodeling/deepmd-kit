@@ -10,7 +10,6 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import array_api_compat
@@ -20,19 +19,9 @@ from deepmd.metrics.reduction import (
     MetricTotal,
     Reduction,
     finalize_weighted,
-    has_labels,
-    label_frames,
-)
-from deepmd.virial import (
-    stress_from_virial,
-    symmetric_part,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Mapping,
-    )
-
     from deepmd.quantities import (
         Array,
         ModelOutputs,
@@ -134,6 +123,17 @@ class ErrorStat:
     def rmse(self) -> float:
         return self._value(self.squared, "rms")
 
+    def check_finite(self) -> None:
+        """Reject nonfinite host errors before reporting a named quantity.
+
+        Device sums propagate invalid observations to the reporting boundary
+        through their additive totals without synchronizing each batch.
+        """
+        if not array_api_compat.is_torch_array(self.squared) and not math.isfinite(
+            self.squared
+        ):
+            raise ValueError("Non-finite error on a selected observation.")
+
     def totals(self, mae_key: str, rmse_key: str) -> dict[str, MetricTotal]:
         """Return additive contributions for streaming and distributed reduction."""
         weight = self.weight
@@ -217,15 +217,7 @@ def compute_error_stat(
         count = xp.sum(xp.broadcast_to(active, shape), dtype=xp.int64)
     else:
         count = math.prod(shape)
-    absolute_sum = xp.sum(absolute)
-    squared_sum = xp.sum(squared)
-    if (
-        selected is not None
-        and isinstance(prediction, np.ndarray)
-        and not math.isfinite(squared_sum)
-    ):
-        raise ValueError("Non-finite error on a selected observation.")
-    return ErrorStat(absolute_sum, squared_sum, count)
+    return ErrorStat(xp.sum(absolute), xp.sum(squared), count)
 
 
 def output_errors(
@@ -261,6 +253,7 @@ def output_errors(
                 total.squared + stat.squared,
                 total.weight + stat.weight,
             )
+        total.check_finite()
         return total
 
     weight = None
@@ -279,190 +272,8 @@ def output_errors(
         if row:
             prediction = prediction.swapaxes(first, first + row)
             target = target.swapaxes(first, first + row)
-    return compute_error_stat(
+    stat = compute_error_stat(
         prediction, target, weight, selected=selected, divisor=divisor
     )
-
-
-def observed_frames(data: Mapping[str, Any], *labels: str) -> np.ndarray:
-    """Select valid frames carrying all requested optional observations."""
-    return np.broadcast_to(label_frames(data, *labels), (len(data["type"]),))
-
-
-def contributing_sites(
-    prediction: Mapping[str, np.ndarray], real: np.ndarray
-) -> np.ndarray:
-    """Select outputs at real centers included by the model."""
-    return real & (prediction["mask"].reshape(real.shape) != 0)
-
-
-def energy_outputs(
-    labels: Mapping[str, Any], *, has_pbc: bool, has_spin: bool
-) -> set[str]:
-    """Select the energy outputs with observed labels in this batch."""
-    fields = {
-        key for key in ("energy", "force") if has_labels(label_frames(labels, key))
-    }
-    if has_spin and has_labels(label_frames(labels, "force_mag")):
-        fields.update(("force_mag", "mask_mag"))
-    if has_pbc and has_labels(label_frames(labels, "virial")):
-        fields.add("virial")
-    return fields
-
-
-def compute_energy_type_metrics(
-    prediction: dict[str, np.ndarray],
-    test_data: dict[str, np.ndarray],
-    has_pbc: bool,
-    *,
-    metric_keys: Mapping[str, tuple[str, str]],
-    symm_virial: bool = False,
-    energy_counts: np.ndarray | None = None,
-) -> dict[str, MetricTotal]:
-    """Compare energy observations in a training validation batch."""
-    real = test_data["type"] >= 0
-    shape = real.shape
-    nframes, natoms = shape
-    counts = real.sum(axis=1)
-    errors: dict[str, MetricTotal] = {}
-
-    def record(
-        name: str,
-        pred: np.ndarray,
-        ref: np.ndarray,
-        selected: np.ndarray,
-        *,
-        valid: np.ndarray | None = None,
-        weight: np.ndarray | None = None,
-    ) -> None:
-        """Select valid frames and sites before subtracting any placeholders."""
-        if name not in metric_keys:
-            return
-        rows = selected
-        if valid is not None:
-            rows = valid & (selected if valid.ndim == 1 else selected[:, None])
-        if not rows.any():
-            return
-        if not rows.all():
-            pred, ref = pred[rows], ref[rows]
-            if weight is not None:
-                weight = weight[rows]
-        stat = compute_error_stat(pred, ref, weight)
-        if stat.weight > 0:
-            errors.update(stat.totals(*metric_keys[name]))
-
-    def extensive(
-        name: str,
-        pred: np.ndarray,
-        ref: np.ndarray,
-        selected: np.ndarray,
-        size: np.ndarray,
-    ) -> None:
-        """Normalize within each frame before pooling populated frames."""
-        record(name, pred, ref, selected)
-        divisor = np.where(size > 0, size, np.nan)[:, None]
-        record(
-            name + "_per_atom",
-            pred / divisor,
-            ref / divisor,
-            selected,
-            valid=size > 0,
-        )
-
-    selected = observed_frames(test_data, "energy")
-    if selected.any():
-        # Full validation can restrict the energy sum to a subset of
-        # atoms. Dataset tests and frame virials use all real atoms.
-        extensive(
-            "energy",
-            prediction["energy"].reshape(nframes, 1),
-            test_data["energy"].reshape(nframes, 1),
-            selected,
-            counts if energy_counts is None else energy_counts,
-        )
-
-    selected = observed_frames(test_data, "force")
-    if selected.any():
-        pred = prediction["force"].reshape(*shape, 3)
-        ref = test_data["force"].reshape(*shape, 3)
-        record("force", pred, ref, selected, valid=real)
-        if "force_weighted" in metric_keys and "atom_pref" in test_data:
-            record(
-                "force_weighted",
-                pred,
-                ref,
-                observed_frames(test_data, "force", "atom_pref"),
-                valid=real,
-                weight=test_data["atom_pref"].reshape(*shape, 3),
-            )
-
-    selected = observed_frames(test_data, "force_mag")
-    if "force_magnetic" in metric_keys and selected.any():
-        if (
-            prediction.get("force_mag") is None
-            or prediction.get("mask_mag") is None
-            or test_data.get("force_mag") is None
-        ):
-            raise RuntimeError(
-                "Spin magnetic force metrics require magnetic force arrays and mask."
-            )
-        magnetic = prediction["mask_mag"].reshape(shape).astype(bool, copy=False)
-        record(
-            "force_magnetic",
-            prediction["force_mag"].reshape(*shape, 3),
-            test_data["force_mag"].reshape(*shape, 3),
-            selected,
-            valid=real & magnetic,
-        )
-
-    selected = observed_frames(test_data, "virial") & has_pbc
-    if selected.any():
-        pred = np.asarray(prediction["virial"], dtype=np.float64).reshape(-1, 3, 3)
-        ref = np.asarray(test_data["virial"], dtype=np.float64).reshape(-1, 3, 3)
-        if symm_virial:
-            pred, ref = symmetric_part(pred), symmetric_part(ref)
-        pred, ref = pred.reshape(nframes, 9), ref.reshape(nframes, 9)
-        extensive("virial", pred, ref, selected, counts)
-        if has_pbc and "box" in test_data:
-            cell = np.asarray(test_data["box"], dtype=np.float64).reshape(-1, 3, 3)
-            volume = np.abs(np.linalg.det(cell))
-            # A zero volume has no defined stress.
-            volume = np.where(volume > 0, volume, np.nan)
-            record(
-                "stress",
-                stress_from_virial(pred, volume),
-                stress_from_virial(ref, volume),
-                selected,
-                valid=np.isfinite(volume),
-            )
-
-    if "atom_energy" in metric_keys and "atom_energy" in prediction:
-        selected = (
-            observed_frames(test_data, "atom_ener")
-            if "find_atom_ener" in test_data
-            else observed_frames(test_data)
-        )
-        record(
-            "atom_energy",
-            prediction["atom_energy"].reshape(shape),
-            test_data["atom_ener"].reshape(shape),
-            selected,
-            valid=contributing_sites(prediction, real),
-        )
-
-    selected = observed_frames(test_data, "hessian")
-    if "hessian" in metric_keys and selected.any() and "hessian" in prediction:
-        # The same real-site mask applies to both Cartesian axes.
-        pairs = None
-        if not real.all():
-            dof = np.repeat(real, 3, axis=1)
-            pairs = (dof[:, :, None] & dof[:, None, :]).reshape(nframes, -1)
-        record(
-            "hessian",
-            prediction["hessian"].reshape(nframes, -1),
-            test_data["hessian"].reshape(nframes, -1),
-            selected,
-            valid=pairs,
-        )
-
-    return errors
+    stat.check_finite()
+    return stat

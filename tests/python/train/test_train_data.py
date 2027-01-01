@@ -250,3 +250,42 @@ def test_mixed_set_statistics_and_force_gradient(
     assert value.item() == 4.0
     assert metrics["rmse_f"].item() == 2.0
     assert weight.grad.item() == -4.0
+
+
+@pytest.mark.parametrize("cache", ["stats", "stats.h5"])
+def test_statistics_cache_sample_identity(
+    tmp_path: Path, training_config: dict, cache: str
+) -> None:
+    """Cache lookup honors both the batch budget and row multiplicities."""
+    system = write_system(
+        tmp_path / "hydrogen",
+        np.array([1]),
+        [{"coord": np.zeros((2, 3)), "energy": np.array([2.0, 8.0])}],
+        type_map=["O", "H"],
+    )
+    (Path(system) / "nopbc").touch()
+    training_config["model"] = se_a_water_model()
+    training_config["loss"] = {"type": "ener", "start_pref_f": 0, "limit_pref_f": 0}
+    training = training_config["training"]
+    training.pop("validation_data", None)
+    training.update(
+        stat_file=cache, training_data={"systems": [system], "batch_size": 1}
+    )
+
+    def bias(budget: int, mode: str) -> float:
+        training_config["model"]["data_stat_nbatch"] = budget
+        training["stat_file_mode"] = mode
+        args = resolve_training(training_config)
+        with closing(Trainer(*args, compute_neighbor_stats=False)) as trainer:
+            model = trainer.tasks["Default"].model
+            return float(model.get_out_bias().flatten()[1])
+
+    assert bias(1, "update") == pytest.approx(2.0)
+    assert bias(1, "read") == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="sample"):
+        bias(2, "read")
+    assert bias(2, "update") == pytest.approx(5.0)
+    np.save(Path(system) / "set.000" / "numb_copy.npy", [0, 1])
+    with pytest.raises(ValueError, match="sample"):
+        bias(1, "read")
+    assert bias(1, "update") == pytest.approx(8.0)

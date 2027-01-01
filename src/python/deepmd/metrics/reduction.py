@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Label selection and streaming reduction of prediction errors."""
+"""Streaming reduction of prediction errors."""
 
 import math
 from collections.abc import (
@@ -15,7 +15,6 @@ from typing import (
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.quantities import (
     Array,
@@ -42,43 +41,6 @@ def _check_weight(weight: Any) -> float:
 
 
 @dataclass(frozen=True)
-class Diagnostic:
-    """Sampling unit, optional labels and pooling rule for one loss diagnostic.
-
-    A frame contributes once to a frame mean. Normalization by the number
-    of sites requires a populated frame. Atomic and magnetic means use
-    independent site selections. A composite objective counts physical
-    atoms in frames with at least one observed term. A step diagnostic
-    reports a batch objective with no per-observation decomposition.
-    The convention distinguishes quantities sharing a display name, such
-    as ordinary and relative force errors. The reduction states whether
-    pooled validation averages values linearly (``"mean"``) or pools mean
-    squares before taking one square root at display (``"rms"``). A missing
-    physical unit means the diagnostic has no specified unit.
-    """
-
-    sample: Literal[
-        "frame",
-        "populated",
-        "atom",
-        "magnetic",
-        "step",
-        "objective",
-        "token",
-        "coordinate",
-        "distance",
-        "molecule",
-    ]
-    labels: tuple[str, ...] = ()
-    convention: float | bool | tuple | None = None
-    reduction: Reduction = "mean"
-    unit: str | tuple[str, ...] | None = None
-
-    def __post_init__(self) -> None:
-        _check_reduction(self.reduction)
-
-
-@dataclass(frozen=True)
 class MetricTotal:
     """One additive error sum, its effective denominator and final reduction.
 
@@ -94,6 +56,8 @@ class MetricTotal:
 
     def __post_init__(self) -> None:
         _check_reduction(self.reduction)
+        if getattr(self.total, "ndim", 0) or getattr(self.weight, "ndim", 0):
+            raise ValueError("Metric total and weight must both be scalars.")
         if array_api_compat.is_torch_array(self.weight):
             return
         _check_weight(self.weight)
@@ -106,78 +70,6 @@ class MetricTotal:
             raise ValueError(
                 f"Squared error total must be nonnegative, got {self.total!r}."
             )
-
-
-def as_mask(value: Array | float) -> Array | bool:
-    """Preserve scalar flags and cast array masks on their original device."""
-    if isinstance(value, (int, float)) or (
-        array_api_compat.is_numpy_array(value) and value.ndim == 0
-    ):
-        return bool(value)
-    xp = array_api_compat.array_namespace(value)
-    return xp.astype(value, xp.bool, copy=False)
-
-
-def label_frames(labels: Mapping[str, Any], *keys: str) -> Array | bool:
-    """Intersect available labels and real frames for one loss term.
-
-    Homogeneous batches keep a scalar flag. A mixed field or a frame mask
-    produces a boolean array with shape (nf,). The intersection is taken
-    before reducing over frames, since dependent labels must occur together.
-    """
-    mask = labels.get("frame_mask")
-    if mask is not None:
-        mask = as_mask(mask)
-    for key in keys:
-        found = as_mask(labels.get("find_" + key, False))
-        if mask is False or found is False:
-            return False
-        mask = found if mask is None else mask & found
-    return True if mask is None else mask
-
-
-def has_labels(frames: Array | bool) -> Array | bool:
-    """Return a scalar availability flag on the original device."""
-    if getattr(frames, "ndim", 0) == 0:
-        return frames
-    return array_api_compat.array_namespace(frames).any(frames)
-
-
-def accumulate_weighted(
-    previous: tuple[Any, Any], value: Any, weight: Any
-) -> tuple[Any, Any]:
-    """Accumulate a weighted value into ``(total, total_weight)``.
-
-    Ignore absent labels without discarding NaNs from labeled samples.
-    """
-    total, total_weight = previous
-    if isinstance(weight, (int, float, np.generic, np.ndarray)):
-        _check_weight(weight)
-        if not weight:
-            return previous
-        contribution = value if weight == 1 else weight * value
-        return total + contribution, total_weight + weight
-    xp = array_api_compat.array_namespace(weight)
-    if xp.isdtype(weight.dtype, "bool"):
-        product = weight * value
-        return (
-            total + xp.where(weight, product, xp.zeros_like(product)),
-            total_weight + weight,
-        )
-    # Keep device accumulation sync-free; invalid weights poison total_weight with NaN.
-    numeric = (
-        weight
-        if xp.isdtype(weight.dtype, "real floating")
-        else xp.astype(weight, xp.float64, copy=False)
-    )
-    safe = xp.where(
-        xp.isfinite(numeric) & (numeric >= 0), numeric, xp.full_like(numeric, xp.nan)
-    )
-    product = safe * value
-    return (
-        total + xp.where(numeric != 0, product, xp.zeros_like(product)),
-        total_weight + safe,
-    )
 
 
 def finalize_weighted(
@@ -222,16 +114,16 @@ class WeightedMetrics:
                 )
             total, total_weight = self._entry(name, entry.reduction)
             value, weight = entry.total, entry.weight
-            if array_api_compat.is_torch_array(
-                value
-            ) or array_api_compat.is_torch_array(weight):
+            device_total = array_api_compat.is_torch_array(value)
+            device_weight = array_api_compat.is_torch_array(weight)
+            if device_total or device_weight:
                 # Check each device contribution before summing. A negative
                 # weight or square cannot be canceled by a later window.
-                xp = array_api_compat.array_namespace(value, weight)
-                if not array_api_compat.is_torch_array(weight):
-                    weight = xp.full_like(value, weight, dtype=xp.float64)
-                if not array_api_compat.is_torch_array(value):
-                    value = xp.full_like(weight, value, dtype=xp.float64)
+                xp = array_api_compat.array_namespace(value if device_total else weight)
+                if not device_weight:
+                    weight = xp.full_like(value, float(weight), dtype=xp.float64)
+                if not device_total:
+                    value = xp.full_like(weight, float(value), dtype=xp.float64)
                 value = xp.where(weight != 0, value.double(), 0.0)
                 # Keep observed NaNs distinct from corrupt denominators.
                 # The reporting boundary can then identify the failed metric.
@@ -281,10 +173,3 @@ def merge_weighted_errors(
     for batch in errors:
         metrics.merge(batch)
     return {name: pair for name, pair in metrics.result().items() if pair[1]}
-
-
-def weighted_average(
-    errors: Iterable[Mapping[str, MetricTotal]],
-) -> dict[str, float]:
-    """Return the final error values across systems, omitting empty selections."""
-    return {key: value for key, (value, _) in merge_weighted_errors(errors).items()}

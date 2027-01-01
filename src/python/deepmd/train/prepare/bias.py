@@ -112,7 +112,9 @@ def change_model_out_bias_by_task(tasks: Iterable[TrainingTask]) -> None:
     """Refit each task's output bias against its own training samples."""
     log.info("Changing output bias after training.")
     for task in tasks:
-        change_model_out_bias(task.model, task.sample)
+        change_model_out_bias(
+            task.model, task.sample, preset_out_bias=task.calibration_preset
+        )
 
 
 def _calibration_buffers(

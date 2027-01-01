@@ -234,6 +234,10 @@ class LmdbDataSystem:
         """Check all retained frames independently of the training cursor."""
         return self._reader.has_eligible_frame()
 
+    def stat_sampling_config(self) -> dict[str, Any]:
+        """Identify retained keys and effective label groups in this snapshot."""
+        return self._reader.sampling_config()
+
     def get_stat_nsystems(self) -> int:
         """Return the number of rectangular statistical populations."""
         return len(self._stat_groups)

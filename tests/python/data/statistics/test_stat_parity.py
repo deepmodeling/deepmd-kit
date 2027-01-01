@@ -82,6 +82,9 @@ def test_output_statistics(
             [row.std(axis=0) for row in rows], dtype=GLOBAL_NP_FLOAT_PRECISION
         )
 
+    expected[exclude_types] = 0
+    if labels != "global":
+        expected_std[exclude_types] = 0
     bias, std = compute_output_stats([sample], 2, ["energy"])
     np.testing.assert_array_equal(sample[counts_key], counts)
     np.testing.assert_allclose(bias["energy"], expected, rtol=1e-10, atol=1e-10)
@@ -108,9 +111,9 @@ def test_atomic_residuals_across_system_sizes() -> None:
     bias, std = compute_output_stats(
         samples, 4, "dos", model_forward=forward, intensive=True, atom_exclude_types=[2]
     )
-    np.testing.assert_allclose(bias["dos"], [[3, -3], [0, 0], [4, -4], [0, 0]])
+    np.testing.assert_allclose(bias["dos"], [[3, -3], [0, 0], [0, 0], [0, 0]])
     np.testing.assert_allclose(
-        std["dos"], np.repeat([[np.std([1, 3, 5])], [1], [2], [1]], 2, axis=1)
+        std["dos"], np.repeat([[np.std([1, 3, 5])], [1], [0], [1]], 2, axis=1)
     )
 
 
@@ -261,3 +264,26 @@ def test_output_statistics_count_labeled_frames_across_sources() -> None:
     bias, std = compute_output_stats([plain, plain | labeled, padded], 1, "energy")
     np.testing.assert_allclose(bias["energy"], [[5.0]])
     np.testing.assert_allclose(std["energy"], [[np.std([1.0, 5.0, 9.0])]])
+
+
+@pytest.mark.parametrize(
+    "first,second,expected",
+    [(False, False, 3.0), (True, False, 3.0), (False, True, 3.0), (True, True, 34.0)],
+)
+def test_atomic_coverage_of_frame_equations(
+    first: bool, second: bool, expected: float
+) -> None:
+    rows = []
+    for i, observed in enumerate((first, second)):
+        row = {
+            "atype": np.array([[0, 1]]),
+            "natoms": np.array([[2, 2, 1, 1]]),
+            "energy": np.array([[2.0 + i * 2]]),
+            "find_energy": True,
+        }
+        if observed:
+            row["atom_energy"] = np.array([[[10.0], [20.0]]]) + i * 4
+            row["find_atom_energy"] = True
+        rows.append(row)
+    bias, _ = compute_output_stats(rows, 2, "energy")
+    assert bias["energy"].sum() == pytest.approx(expected)

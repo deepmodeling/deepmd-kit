@@ -170,3 +170,13 @@ def test_device_counts_and_invalid_windows() -> None:
             )
         with pytest.raises(ValueError, match="weight"):
             pool.result()
+
+
+def test_device_and_host_scalars_share_a_metric() -> None:
+    """A host denominator and a device numerator form one additive pair."""
+    pool = WeightedMetrics()
+    pool.merge({"x": MetricTotal(torch.tensor(8.0), np.int64(2))})
+    pool.merge({"x": MetricTotal(np.float64(7.0), torch.tensor(3))})
+    assert pool.result() == {"x": (3.0, 5.0)}
+    with pytest.raises(ValueError, match="scalars"):
+        MetricTotal(torch.ones(2), 1)

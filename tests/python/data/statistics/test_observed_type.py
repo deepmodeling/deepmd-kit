@@ -17,6 +17,9 @@ from deepmd.dpmodel.atomic_model.linear_atomic_model import (
 from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
 )
+from deepmd.dpmodel.elements.output_bias import (
+    preset_type_check,
+)
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
 )
@@ -37,9 +40,11 @@ from deepmd.files.paths import (
 def test_only_physical_sources_contribute_to_coverage() -> None:
     samples = [
         {"atype": np.array([[0, -1, 2], [0, 5, 2]]), "n_sources": 2},
-        {"atype": np.array([[1, 1]])},
+        {"atype": np.array([[1, -2]])},
     ]
-    assert collect_observed_types(samples, ["O", "H", "Au"]) == ["H", "O"]
+    types = ["O", "H", "Au"]
+    check = preset_type_check({"energy": [2]}, types)
+    assert collect_observed_types(samples, types, check_preset=check) == ["H", "O"]
 
 
 def test_linear_model_propagates_observed_elements(tmp_path: Path) -> None:

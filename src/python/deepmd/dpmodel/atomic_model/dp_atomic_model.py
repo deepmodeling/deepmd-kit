@@ -237,8 +237,8 @@ class DPAtomicModel(BaseAtomicModel):
     ) -> None:
         super()._check_output_bias(preset, distinguish_types)
         fitting = self.fitting_net
-        if not fitting.allows_preset_bias and any(
-            preset_assigns(preset, key) for key in self.bias_keys
+        if not fitting.allows_preset_bias and set(self.bias_keys).intersection(
+            preset or {}
         ):
             raise ValueError(
                 f"{fitting.output_kind.capitalize()} models do not apply an output bias "

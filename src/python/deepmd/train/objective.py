@@ -25,9 +25,6 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
-from deepmd.metrics.reduction import (
-    label_frames,
-)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
@@ -40,6 +37,7 @@ from deepmd.train.loss.base import (
 from deepmd.train.loss.reduction import (
     BatchMetrics,
     NonFiniteLoss,
+    label_frames,
 )
 from deepmd.train.tasks import (
     failing_frame,

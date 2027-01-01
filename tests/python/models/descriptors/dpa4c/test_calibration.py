@@ -521,3 +521,18 @@ def test_half_precision_calibration_preserves_signal_and_rejects_overflow() -> N
     bad_std[0] = float(stddev[0])
     with pytest.raises(ValueError, match="scales"):
         d_f16.set_stat_mean_and_stddev(np.zeros_like(bad_std), bad_std)
+
+
+def test_magnetic_calibration_uses_every_selected_frame() -> None:
+    sample = periodic_sample(np.random.default_rng(7), [0], 65, 9.0)
+    sample["spin"] = np.zeros_like(sample["coord"])
+    sample["spin"][:, 0, 2] = 1.0
+    sample["spin"][63, 0, 2] = 3.0
+    parts = [
+        {k: v[rows] for k, v in sample.items()} for rows in (slice(64), slice(64, 65))
+    ]
+    for corpus in ([sample], parts):
+        descriptor = calibrated_descriptor(corpus)
+        np.testing.assert_allclose(
+            descriptor.spin.spin_reference[0], np.sqrt(73 / 65), rtol=1e-12
+        )

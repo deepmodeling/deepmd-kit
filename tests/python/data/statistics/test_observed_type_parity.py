@@ -83,11 +83,14 @@ def test_observed_types(
         with infer.open_session(trained, device="cpu") as live:
             before = live.predict(frames, outputs=("energy",))
 
-    assert np.load("stats/O H Au/observed_type").astype(str).tolist() == data_types
+    (scope,) = Path("stats").iterdir()
+    assert (
+        np.load(scope / "O H Au" / "observed_type").astype(str).tolist() == data_types
+    )
     cached = build(config["model"])
     cached.compute_or_load_stat(
         lambda: pytest.fail("Reading the statistics cache must not sample data"),
-        stat_file_path=DPPath("stats", mode="r"),
+        stat_file_path=DPPath(str(scope), mode="r"),
     )
     assert cached.atomic_model.observed_type == data_types
     with pytest.raises(ValueError, match=r"preset_out_bias.*elements .*Au"):

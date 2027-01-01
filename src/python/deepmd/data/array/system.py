@@ -378,6 +378,13 @@ class DeepmdDataSystem:
             if weight > 0
         )
 
+    def stat_sampling_config(self) -> list[dict[str, Any]]:
+        """Identify each pass without visiting its frame payload or cursor."""
+        return [
+            {"batch_size": int(size), **system._sampling_identity()}
+            for system, size in zip(self.data_systems, self.batch_size, strict=True)
+        ]
+
     def get_stat_nsystems(self) -> int:
         """Each system defines one statistical population, including all sets."""
         return self.nsystems

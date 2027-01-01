@@ -10,10 +10,15 @@ from typing import (
     Any,
 )
 
+import array_api_compat
+import numpy as np
+
 from deepmd.metrics.reduction import (
-    Diagnostic,
-    accumulate_weighted,
+    _check_weight,
     finalize_weighted,
+)
+from deepmd.train.loss.reduction import (
+    Diagnostic,
 )
 
 if TYPE_CHECKING:
@@ -174,6 +179,43 @@ def metric_values(
             )
         values[_display_name(name, symm_virial)] = value
     return values
+
+
+def accumulate_weighted(
+    previous: tuple[Any, Any], value: Any, weight: Any
+) -> tuple[Any, Any]:
+    """Accumulate a weighted value into ``(total, total_weight)``.
+
+    Ignore absent labels without discarding NaNs from labeled samples.
+    """
+    total, total_weight = previous
+    if isinstance(weight, (int, float, np.generic, np.ndarray)):
+        _check_weight(weight)
+        if not weight:
+            return previous
+        contribution = value if weight == 1 else weight * value
+        return total + contribution, total_weight + weight
+    xp = array_api_compat.array_namespace(weight)
+    if xp.isdtype(weight.dtype, "bool"):
+        product = weight * value
+        return (
+            total + xp.where(weight, product, xp.zeros_like(product)),
+            total_weight + weight,
+        )
+    # Keep device accumulation sync-free; invalid weights poison total_weight with NaN.
+    numeric = (
+        weight
+        if xp.isdtype(weight.dtype, "real floating")
+        else xp.astype(weight, xp.float64, copy=False)
+    )
+    safe = xp.where(
+        xp.isfinite(numeric) & (numeric >= 0), numeric, xp.full_like(numeric, xp.nan)
+    )
+    product = safe * value
+    return (
+        total + xp.where(numeric != 0, product, xp.zeros_like(product)),
+        total_weight + safe,
+    )
 
 
 class TrainingMetricAccumulator:

@@ -3,6 +3,7 @@ from dataclasses import (
     astuple,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     Self,
 )
@@ -34,15 +35,6 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
-from deepmd.metrics.reduction import (
-    Diagnostic,
-    Reduction,
-    has_labels,
-    label_frames,
-)
-from deepmd.metrics.validation import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-)
 from deepmd.quantities import (
     ENERGY,
     FORCE,
@@ -64,9 +56,12 @@ from deepmd.train.loss.hvp import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
     absolute_error,
     frame_atom_counts,
+    has_labels,
     label_atoms,
+    label_frames,
     mask_pairs,
     mask_rows,
     observed_mean,
@@ -78,6 +73,11 @@ from deepmd.train.loss.reduction import (
 from deepmd.virial import (
     symmetric_part,
 )
+
+if TYPE_CHECKING:
+    from deepmd.metrics.reduction import (
+        Reduction,
+    )
 
 
 def weighted_energy(
@@ -198,7 +198,6 @@ class EnergyLoss(ScheduledLoss):
     output_kind = "ener"
     force_metric = "f"
     loss_functions = ENERGY_LOSS_FUNCTIONS["ener"]
-    validation_profile = ENERGY_FULL_VALIDATION_PROFILE
 
     def __init__(
         self,

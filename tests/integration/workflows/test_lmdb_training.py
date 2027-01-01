@@ -408,8 +408,14 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
         config["training"].update(stat_file_mode="read", save_dir="incomplete")
         del config["model"]["preset_out_bias"]["energy"]["H"]
         trainer = self._trainer(*resolve_training(config))
-        with self.assertRaisesRegex(ValueError, r"preset_out_bias.*elements \['H'\]"):
+        with self.assertRaisesRegex(
+            ValueError, r"preset_out_bias.*elements \['H'\]"
+        ) as err:
             trainer.run()
+        self.assertIn(
+            f"Rank 0, task 'Default', source 0 ({os.path.abspath(path)}), frame 1",
+            str(err.exception),
+        )
 
     def test_numb_epoch_counts_mixed_nloc_batches(self) -> None:
         """One epoch of a ``mix:N`` dataset is one pass over its padded batches.

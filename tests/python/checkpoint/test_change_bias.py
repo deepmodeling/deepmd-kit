@@ -188,6 +188,23 @@ class TestChangeBias(unittest.TestCase):
             to_numpy_array(model.get_out_bias()).ravel(), [1.0, 0.6]
         )
 
+    def test_partial_atomic_reference_keeps_frame_equations(self) -> None:
+        root = Path(self.tmpdir) / "partial"
+        for i, energy in enumerate((2.0, 4.0)):
+            values = {
+                "coord": np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]]),
+                "box": np.eye(3).reshape(1, 9) * 8,
+                "energy": np.array([energy]),
+            }
+            if i == 0:
+                values["atom_ener"] = np.array([[10.0, 20.0]])
+            write_system(root / str(i), np.array([0, 1]), [values], type_map=["O", "H"])
+        output = Path(self.tmpdir) / "partial.pt"
+        args = ["change-bias", self.model_path, "-m", "set", "-n", "0"]
+        main([*args, "-s", str(root), "-o", str(output)])
+        bias = _load_model(str(output)).get_out_bias()
+        np.testing.assert_allclose(to_numpy_array(bias).ravel(), [1.5, 1.5])
+
     def test_set_bias_across_npy_and_lmdb(self) -> None:
         """O and OH observations determine the two offsets together."""
         root = Path(self.tmpdir) / "mixed"

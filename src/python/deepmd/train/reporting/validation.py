@@ -17,11 +17,17 @@ from typing import (
     Any,
 )
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from deepmd import (
     execution,
+)
+from deepmd.config.arguments.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
+    FullValidationMetricProfile,
 )
 from deepmd.config.training import (
     DEFAULT_FULL_VAL_START,
@@ -53,8 +59,7 @@ from deepmd.execution.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
 )
 from deepmd.metrics.errors import (
-    energy_outputs,
-    observed_frames,
+    compute_error_stat,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -62,6 +67,13 @@ from deepmd.structures import (
 from deepmd.train.loss.ener import (
     EnergyLoss,
     weighted_energy,
+)
+from deepmd.train.loss.ener_spin import (
+    EnergySpinLoss,
+)
+from deepmd.train.loss.reduction import (
+    has_labels,
+    label_frames,
 )
 from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
@@ -74,17 +86,24 @@ from deepmd.train.reporting.metrics import (
 from deepmd.train.reporting.selection import (
     FullValidator,
     ValidationStage,
+    validation_ranking_id,
+)
+from deepmd.train.reporting.validation_log import (
+    validation_report,
 )
 from deepmd.train.tasks import (
     failing_frame,
+)
+from deepmd.virial import (
+    stress_from_virial,
+    symmetric_part,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
+        Mapping,
     )
-
-    import numpy as np
 
     from deepmd.data.sources import (
         TestSystem,
@@ -104,6 +123,116 @@ if TYPE_CHECKING:
     from deepmd.train.update.ema import (
         ModelEMA,
     )
+
+
+def observed_frames(data: Mapping[str, Any], *labels: str) -> np.ndarray:
+    """Select valid frames carrying all requested optional observations."""
+    return np.broadcast_to(label_frames(data, *labels), (len(data["type"]),))
+
+
+def energy_outputs(
+    labels: Mapping[str, Any], *, has_pbc: bool, has_spin: bool
+) -> set[str]:
+    """Select the energy outputs with observed labels in this batch."""
+    fields = {
+        key for key in ("energy", "force") if has_labels(label_frames(labels, key))
+    }
+    if has_spin and has_labels(label_frames(labels, "force_mag")):
+        fields.update(("force_mag", "mask_mag"))
+    if has_pbc and has_labels(label_frames(labels, "virial")):
+        fields.add("virial")
+    return fields
+
+
+def compute_system_metrics(
+    profile: FullValidationMetricProfile,
+    prediction: Mapping[str, np.ndarray],
+    test_data: Mapping[str, Any],
+    has_pbc: bool,
+    *,
+    symm_virial: bool = False,
+) -> dict[str, MetricTotal]:
+    """Accumulate full validation errors with independent component counts.
+
+    Energies use the contributing sites of the configured energy sum.
+    Virials use all real atoms, as do the spatial force components.
+    Nonfinite sums retain their metric identity for frame diagnostics.
+    """
+    real = test_data["type"] >= 0
+    nframes, natoms = real.shape
+    counts = real.sum(axis=1)
+    errors: dict[str, MetricTotal] = {}
+    families = {family.observable: family for family in profile.families}
+
+    def record(
+        name: str,
+        pred: np.ndarray,
+        ref: np.ndarray,
+        selected: np.ndarray,
+        divisor: np.ndarray | None = None,
+    ) -> None:
+        stat = compute_error_stat(pred, ref, selected=selected, divisor=divisor)
+        if stat.weight:
+            family = families[name]
+            errors.update(stat.totals(family.mae_key, family.rmse_key))
+
+    selected = observed_frames(test_data, "energy")
+    if selected.any():
+        record(
+            "energy_per_atom",
+            prediction["energy"].reshape(nframes),
+            test_data["energy"].reshape(nframes),
+            selected,
+            prediction.get("energy_counts", counts),
+        )
+
+    selected = observed_frames(test_data, "force")
+    if selected.any():
+        record(
+            "force",
+            prediction["force"].reshape(nframes, natoms, 3),
+            test_data["force"].reshape(nframes, natoms, 3),
+            real & selected[:, None],
+        )
+
+    selected = observed_frames(test_data, "force_mag")
+    if profile.needs_spin and selected.any():
+        if (
+            prediction.get("force_mag") is None
+            or prediction.get("mask_mag") is None
+            or test_data.get("force_mag") is None
+        ):
+            raise RuntimeError(
+                "Spin magnetic force metrics require magnetic force arrays and mask."
+            )
+        magnetic = prediction["mask_mag"].reshape(real.shape).astype(bool, copy=False)
+        record(
+            "force_magnetic",
+            prediction["force_mag"].reshape(nframes, natoms, 3),
+            test_data["force_mag"].reshape(nframes, natoms, 3),
+            real & magnetic & selected[:, None],
+        )
+
+    selected = observed_frames(test_data, "virial")
+    if has_pbc and selected.any():
+        pred = np.asarray(prediction["virial"], dtype=np.float64).reshape(nframes, 3, 3)
+        ref = np.asarray(test_data["virial"], dtype=np.float64).reshape(nframes, 3, 3)
+        if symm_virial:
+            pred, ref = symmetric_part(pred), symmetric_part(ref)
+        record("virial_per_atom", pred, ref, selected, counts)
+        if "box" in test_data:
+            cell = np.asarray(test_data["box"], dtype=np.float64).reshape(nframes, 3, 3)
+            volume = np.abs(np.linalg.det(cell))
+            valid = selected & np.isfinite(volume) & (volume > 0)
+            volume = np.where(valid, volume, 1.0)
+            record(
+                "stress",
+                stress_from_virial(pred, volume),
+                stress_from_virial(ref, volume),
+                valid,
+            )
+
+    return errors
 
 
 class _DistributedStage(ValidationStage):
@@ -130,15 +259,18 @@ class _ValidationBatches:
     """Bind reference columns and prepare inputs once for every set of weights."""
 
     def __init__(
-        self, task: TrainingTask, matmul_precision: MatmulPrecisionPolicy
+        self,
+        task: TrainingTask,
+        matmul_precision: MatmulPrecisionPolicy,
+        profile: FullValidationMetricProfile,
     ) -> None:
         self.validation_data = task.validation_data
         self.auto_batch_size = AutoBatchSize(silent=True, device=env.DEVICE)
         self.model = task.model
-        self.check_preset = task.check_preset
+        self.validate_preset = task.validate_preset
         self.matmul_precision = matmul_precision
         self.conditions = [field for field in task.conditions if field.key != "grid"]
-        self.needs_spin = task.loss.validation_profile.needs_spin
+        self.needs_spin = profile.needs_spin
         self.enable_atom_ener_coeff = task.loss.enable_atom_ener_coeff
         # Full reports observe labels independently of their loss prefactors.
         self.requirements = [*self.conditions, *ENERGY_LABELS]
@@ -170,8 +302,7 @@ class _ValidationBatches:
         self, test_data: dict[str, Any], request: frozenset[str], has_pbc: bool
     ) -> _Window:
         nframes, natoms = test_data["type"].shape
-        if self.check_preset is not None:
-            self.check_preset(test_data["type"])
+        self.validate_preset(test_data, test_data["type"], training=False)
 
         # The reader groups frames by condition availability. A missing
         # optional condition selects the model default, including for spin.
@@ -203,6 +334,7 @@ class _ValidationModel:
     def __init__(
         self,
         task: TrainingTask,
+        profile: FullValidationMetricProfile,
         model_ema: ModelEMA | None,
         included_types: set[int] | None,
         auto_batch_size: AutoBatchSize,
@@ -214,7 +346,7 @@ class _ValidationModel:
         if model_ema is not None:
             self.model = model_ema.model_for_validation(task.model)
         self.auto_batch_size = auto_batch_size
-        self.profile = task.loss.validation_profile
+        self.profile = profile
         self.included_types = included_types
         self.symm_virial = task.loss.symm_virial
 
@@ -222,12 +354,12 @@ class _ValidationModel:
         prediction = self._predict_outputs(request=window.request, **window.inputs)
 
         def compare(reference: dict[str, Any]) -> dict[str, MetricTotal]:
-            return self.profile.compute_system_metrics(
+            return compute_system_metrics(
+                self.profile,
                 prediction,
                 reference,
                 window.has_pbc,
                 symm_virial=self.symm_virial,
-                energy_counts=prediction.get("energy_counts"),
             )
 
         reference = window.reference
@@ -373,12 +505,19 @@ def build_full_validators(
     distributed = dist.is_available() and dist.is_initialized()
     sources = tuple(system.source_name for system in task.validation_data.data_systems)
     included_types = task.model.atomic_model.contributing_types()
-    report = task.loss.validation_profile.report(
+    profile = (
+        SPIN_FULL_VALIDATION_PROFILE
+        if isinstance(task.loss, EnergySpinLoss)
+        else ENERGY_FULL_VALIDATION_PROFILE
+    )
+    report = validation_report(
+        profile,
         str(validating_params.get("validation_metric", "E:MAE")),
         symm_virial=task.loss.symm_virial,
     )
     save_best = bool(validating_params.get("save_best", True))
-    ranking_id = report.ranking_id(
+    ranking_id = validation_ranking_id(
+        report,
         sources,
         snapshot=task.validation_snapshot if save_best else None,
         energy_coefficients=task.loss.enable_atom_ener_coeff,
@@ -389,11 +528,12 @@ def build_full_validators(
     validation_freq = int(validating_params.get("validation_freq", 5000))
     max_best_ckpt = int(validating_params.get("max_best_ckpt", 1))
 
-    batches = _ValidationBatches(task, wrapper.matmul_precision)
+    batches = _ValidationBatches(task, wrapper.matmul_precision, profile)
 
     def make(log_file: Path, *, averaged: bool) -> FullValidator:
         model = _ValidationModel(
             task,
+            profile,
             model_ema if averaged and rank == 0 else None,
             included_types,
             batches.auto_batch_size,

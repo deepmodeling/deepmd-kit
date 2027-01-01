@@ -13,7 +13,6 @@ from deepmd.metrics.errors import (
     compute_error_stat,
 )
 from deepmd.metrics.reduction import (
-    Diagnostic,
     MetricTotal,
     WeightedMetrics,
     merge_weighted_errors,
@@ -30,6 +29,7 @@ from deepmd.train.loss import (
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
+    Diagnostic,
 )
 from deepmd.train.reporting.metrics import (
     TrainingMetricAccumulator,
@@ -491,10 +491,6 @@ def test_explicit_reduction_is_independent_of_display_names() -> None:
     for bad_weight in (-1.0, math.nan, math.inf):
         with pytest.raises(ValueError, match="Metric weight"):
             MetricTotal(1.0, bad_weight, "mean")
-        pool = WeightedMetrics()
-        with pytest.raises(ValueError, match="Metric weight"):
-            pool.merge({"score": MetricTotal(1.0, bad_weight)})
-        assert pool.result() == {}
 
     import torch
 
@@ -505,15 +501,16 @@ def test_explicit_reduction_is_independent_of_display_names() -> None:
         with pytest.raises(ValueError, match="Metric weight"):
             pool.result()
 
-    signed_pool = WeightedMetrics()
-    signed_pool.merge({"rmse_signed": MetricTotal(-6.0, 2.0)})
-    assert signed_pool.result() == {"rmse_signed": (-3.0, 2.0)}
-
+    pool = WeightedMetrics()
+    pool.merge({"score": MetricTotal(1.0, 1.0)})
     with pytest.raises(ValueError, match="Conflicting reductions"):
-        pool = WeightedMetrics()
-        pool.merge({"score": MetricTotal(1.0, 1.0, "mean")})
-        pool.merge({"score": MetricTotal(1.0, 1.0, "rms")})
+        pool.merge(
+            {"other": MetricTotal(2.0, 1.0), "score": MetricTotal(1.0, 1.0, "rms")}
+        )
+    assert pool.result() == {"score": (1.0, 1.0)}
 
+
+def test_display_averages_steps_independently_of_reduction() -> None:
     fields = {
         "total_obj": Diagnostic("objective", reduction="rms"),
         "energy_rms": Diagnostic("populated", ("energy",), reduction="rms"),

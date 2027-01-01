@@ -16,6 +16,7 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.elements.output_bias import (
+    PresetTypeCheck,
     make_preset_out_bias,
     override_assigned_bias,
 )
@@ -35,17 +36,26 @@ from deepmd.dpmodel.stats.output import (
     sampled_frame_equations,
 )
 from deepmd.dpmodel.stats.samples import (
+    StatBatch,
     StatSample,
     StatSampler,
 )
 from deepmd.files.paths import (
     DPPath,
 )
+from deepmd.structures import (
+    InvalidFrameError,
+)
 
 log = logging.getLogger(__name__)
 
 
-def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str]:
+def collect_observed_types(
+    sampled: list[dict],
+    type_map: list[str],
+    *,
+    check_preset: PresetTypeCheck | None = None,
+) -> list[str]:
     """Collect observed element types from sampled training data.
 
     Parameters
@@ -55,6 +65,8 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
         follow the physical atoms, ``n_sources`` gives the atom column count.
     type_map : list[str]
         Mapping from type index to element symbol.
+    check_preset
+        Check bias assignments before reducing the physical rows to a set.
 
     Returns
     -------
@@ -71,7 +83,22 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
         atype = system["atype"]
         if (n_sources := system.get("n_sources")) is not None:
             atype = atype[..., :n_sources]
-        observed_indices.update(np.unique(to_numpy_array(atype)).tolist())
+        types = to_numpy_array(atype)
+        if check_preset is not None:
+            # Keep frame boundaries while excluding virtual and unmapped sites.
+            physical = (types >= 0) & (types < len(type_map))
+            try:
+                check_preset(
+                    np.where(physical, types.astype(np.intp, copy=False), -1), None
+                )
+            except InvalidFrameError as error:
+                location = (
+                    system.describe_frame(error.frame)
+                    if isinstance(system, StatBatch)
+                    else f"sample frame {error.frame}"
+                )
+                raise ValueError(f"{location}. {error}") from error
+        observed_indices.update(np.unique(types).tolist())
     observed_types = [
         type_map[i] for i in sorted(observed_indices) if 0 <= i < len(type_map)
     ]
@@ -119,12 +146,22 @@ def _predict_samples(
 
 
 def _output_samples(
-    samples: list[dict], keys: list[str], labels: frozenset[str] | None
+    samples: list[dict],
+    keys: list[str],
+    labels: frozenset[str] | None,
+    retained: np.ndarray,
 ) -> tuple[list[dict], dict[str, list[int]], dict[str, list[int]]]:
     """Index labeled rows once, preserving the sample of every covered output."""
     rows = []
     atomic = defaultdict(list)
     reduced = defaultdict(list)
+
+    def eligible(row: dict) -> bool:
+        if "atype" in row:
+            types = to_numpy_array(row["atype"])
+            return bool(np.any((types >= 0) & retained[types]))
+        counts = to_numpy_array(row["natoms"])[:, 2:]
+        return bool(np.any(counts[:, retained]))
 
     def add(row: dict, fields: Iterable[str]) -> None:
         index = len(rows)
@@ -142,16 +179,26 @@ def _output_samples(
             rows.append(row)
 
     for row in samples:
-        add(row, keys)
+        if eligible(row):
+            add(row, keys)
     missing = frozenset(keys).difference(atomic, reduced)
     if missing and isinstance(samples, StatSample):
-        for row, fields in samples.supplement(missing):
+        for row, fields in samples.supplement(missing, eligible):
             add(row, fields)
     for key in keys:
         if key not in atomic and key not in reduced:
             raise RuntimeError(
-                f"No available labels for output {key!r} in the statistics sample"
+                f"No available labels for output {key!r} in the statistics sample "
+                "(missing labels or no retained frames)."
             )
+        # Availability is uniform within a rectangular sample. A missing
+        # atomic column in any contributing frame invalidates replacement
+        # of the frame equations for the entire output.
+        if key in atomic and key in reduced:
+            if set(reduced[key]).issubset(atomic[key]):
+                del reduced[key]
+            else:
+                del atomic[key]
     return rows, atomic, reduced
 
 
@@ -201,7 +248,7 @@ def compute_output_stats(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Estimate output offsets and scales from frame and atomic labels.
 
-    Atomic observations override frame estimates for the types they cover.
+    Atomic observations replace frame equations only with complete coverage.
     With ``model_forward``, fit residuals without reading or writing cached
     output statistics.
 
@@ -295,7 +342,7 @@ def compute_output_stats(
             for key in keys
             if any(key in row or "atom_" + key in row for row in sampled)
         ]
-    sampled, atomic_rows, frame_rows = _output_samples(sampled, keys, labels)
+    sampled, atomic_rows, frame_rows = _output_samples(sampled, keys, labels, retained)
     model_pred = (
         _predict_samples(sampled, keys, model_forward)
         if model_forward is not None
@@ -377,10 +424,9 @@ def _apply_atomic_stats(
     bias: dict[str, np.ndarray],
     std: dict[str, np.ndarray],
 ) -> None:
-    """Replace global fits only for types with atomic observations.
+    """Fit the outputs with complete atomic coverage.
 
-    A type absent from the atomic sample keeps its global fit or, without a
-    frame label, the model's neutral zero offset and unit scale. In a residual
+    A type absent from the sample keeps its neutral offset and scale. In a residual
     fit a zero offset leaves the stored bias unchanged.
     """
     ntypes = len(retained)
@@ -393,8 +439,9 @@ def _apply_atomic_stats(
             sample = sampled[idx]
             atype = to_numpy_array(sample["atype"])
             target = to_numpy_array(sample["atom_" + key])
-            check_finite_observations(sample, "atom_" + key, target, atype >= 0)
-            atype = atype.reshape(-1, 1)
+            valid = (atype >= 0) & retained[atype]
+            check_finite_observations(sample, "atom_" + key, target, valid)
+            atype = np.where(valid, atype, -1).reshape(-1, 1)
             target = target.reshape(len(atype), 1, -1)
             if model_pred is not None:
                 target = target - model_pred[idx][key].reshape(target.shape)
@@ -408,8 +455,7 @@ def _apply_atomic_stats(
             bias[key] = np.zeros(shape, dtype=means.dtype)
             std[key] = np.ones(shape, dtype=scales.dtype)
 
-        # Excluded types have no frame contribution. An explicit atomic
-        # observation still determines their per-type statistics.
+        # Padding and noncontributing centers never supply a bias equation.
         bias[key][~retained] = 0.0
         std[key][~retained] = 0.0
         observed = np.unique(atoms[atoms >= 0])

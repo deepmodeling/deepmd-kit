@@ -441,6 +441,7 @@ class Trainer:
             source,
             bindings.finetune_links,
             bindings.shared_links,
+            inherit_model=bindings.inherit_model,
         )
         self.start_step = self.wrapper.train_infos["step"]
 

@@ -17,9 +17,6 @@ from itertools import (
     chain,
     islice,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     Any,
 )
@@ -140,11 +137,13 @@ def _pack_stat_batches(batches: list[DataBatch]) -> Iterator[DataBatch]:
         yield DataBatch(columns, selection=selection)
 
 
-def _calibration_batch(row: DataBatch, paths: tuple[Path, ...]) -> dict:
+def _calibration_batch(
+    row: DataBatch, describe_frame: Callable[[FrameSelection, int], str]
+) -> dict:
     """Keep the original row lookup independent of the model's input columns."""
     if row.selection is None:
         return row
-    return StatBatch(row, partial(row.selection.describe, paths=paths))
+    return StatBatch(row, partial(describe_frame, row.selection))
 
 
 def make_stat_sampler(
@@ -153,6 +152,7 @@ def make_stat_sampler(
     *,
     filter_enabled: bool = False,
     labels: list[DataRequirementItem],
+    describe_frame: Callable[[FrameSelection, int], str] | None = None,
 ) -> StatSampler:
     """Bind the task's output columns before sampling or reading its cache."""
     keys = set()
@@ -170,6 +170,7 @@ def make_stat_sampler(
             nbatches,
             filter_enabled=filter_enabled,
             outputs=outputs,
+            describe_frame=describe_frame,
         )
 
     return StatSampler(sample, label_keys=frozenset(keys))
@@ -188,8 +189,8 @@ def _labeled_outputs(batch: dict, keys: set[str] | frozenset[str]) -> frozenset[
 def _supplemental_rows(
     draws: Iterator[DataBatch],
     pending: set[str],
-    paths: tuple[Path, ...],
-) -> Callable[[frozenset[str]], OutputRows]:
+    describe_frame: Callable[[FrameSelection, int], str],
+) -> Callable[[frozenset[str], Callable[[dict], bool]], OutputRows]:
     """Retain the first available batch of each missing output on demand.
 
     A fit can request a subset of the missing outputs. Retain every other
@@ -198,16 +199,21 @@ def _supplemental_rows(
     """
     rows: OutputRows = []
 
-    def supplement(keys: frozenset[str]) -> OutputRows:
+    def supplement(
+        keys: frozenset[str], eligible: Callable[[dict], bool]
+    ) -> OutputRows:
         if not keys.isdisjoint(pending):
             for batch in map(_stat_labels, draws):
                 found = _labeled_outputs(batch, pending)
                 if not found:
                     continue
+                # All availability groups in the same logical batch carry
+                # the same sampling weight, even when a label occurs twice.
                 for row in _stat_groups(batch):
-                    if fields := _labeled_outputs(row, found):
-                        rows.append((_calibration_batch(row, paths), fields))
-                pending.difference_update(found)
+                    fields = _labeled_outputs(row, found)
+                    if fields and eligible(row):
+                        rows.append((_calibration_batch(row, describe_frame), fields))
+                        pending.difference_update(fields)
                 if keys.isdisjoint(pending):
                     break
             else:
@@ -223,6 +229,7 @@ def make_stat_input(
     *,
     filter_enabled: bool = False,
     outputs: Iterable[str] = (),
+    describe_frame: Callable[[FrameSelection, int], str] | None = None,
 ) -> list[dict]:
     """Collect a bounded sample of each system in stored frame order.
 
@@ -245,9 +252,13 @@ def make_stat_input(
         Each declared output missing from the sample can use its first
         labeled batch in the unread tail without changing any other weight.
         Without a declaration, only the selected batches contribute.
+    describe_frame
+        Locate a failed sample row in its original task and source.
     """
-    dataset = getattr(data, "owned_dataset", None)
-    paths = dataset.paths if dataset is not None else ()
+    if describe_frame is None:
+        dataset = getattr(data, "owned_dataset", None)
+        paths = dataset.paths if dataset is not None else ()
+        describe_frame = partial(FrameSelection.describe, paths=paths)
     rows = []
     tails = []
     pending = set(outputs)
@@ -258,11 +269,7 @@ def make_stat_input(
             log.info("Skipping statistical system %d with no selected frames.", index)
             continue
         for row in map(_stat_labels, _pack_stat_batches(batches)):
-            rows.append(_calibration_batch(row, paths))
-            if pending:
-                pending.difference_update(_labeled_outputs(row, pending))
-                if not pending:
-                    tails.clear()
+            rows.append(_calibration_batch(row, describe_frame))
         if pending and len(batches) == nbatches:
             tails.append(stream)
 
@@ -272,5 +279,5 @@ def make_stat_input(
         return rows
 
     return StatSample(
-        rows, _supplemental_rows(chain.from_iterable(tails), pending, paths)
+        rows, _supplemental_rows(chain.from_iterable(tails), pending, describe_frame)
     )

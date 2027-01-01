@@ -16,6 +16,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.arguments.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+)
 from deepmd.data.lmdb.source import (
     LmdbIndex,
 )
@@ -33,9 +36,6 @@ from deepmd.metrics.reduction import (
     WeightedMetrics,
     merge_weighted_errors,
 )
-from deepmd.metrics.validation import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-)
 from deepmd.train.loss.ener import (
     EnergyLoss,
 )
@@ -50,6 +50,10 @@ from deepmd.train.reporting.selection import (
 )
 from deepmd.train.reporting.validation import (
     build_full_validators,
+    compute_system_metrics,
+)
+from deepmd.train.reporting.validation_log import (
+    validation_report,
 )
 from deepmd.train.tasks import (
     TrainingTask,
@@ -345,7 +349,7 @@ def test_full_validation_symmetric_metric_labels(
     assert profile.metric_key_map[selector] == key
     for enabled in (False, True):
         prefix = "SYMM_" if enabled and family in {"v", "s"} else ""
-        report = profile.report(selector, symm_virial=enabled)
+        report = validation_report(profile, selector, symm_virial=enabled)
         assert report.metric_name == selector
         assert report.metric_key == key
         assert report.selected.label == prefix + family.upper()
@@ -416,7 +420,7 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         batches: list[tuple[dict, dict]],
     ) -> list[dict[str, MetricTotal]]:
         return [
-            ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(pred, lab, True)
+            compute_system_metrics(ENERGY_FULL_VALIDATION_PROFILE, pred, lab, True)
             for pred, lab in batches
         ]
 
@@ -428,7 +432,7 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         save_best: bool = False,
     ) -> FullValidator:
         validation = FullValidator(
-            report=ENERGY_FULL_VALIDATION_PROFILE.report(metric),
+            report=validation_report(ENERGY_FULL_VALIDATION_PROFILE, metric),
             batches=run_full(batches),
             compare=lambda batch: batch,
             validation_freq=1,

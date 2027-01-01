@@ -47,8 +47,9 @@ from deepmd.dpmodel.elements.output_bias import (
     add_type_bias,
     canonical_bias,
     check_preset_out_bias,
-    preset_assigns,
+    missing_preset_types,
     preset_out_bias_rows,
+    preset_type_check,
     recover_nonfinite_preset_bias,
     remap_preset_out_bias,
 )
@@ -326,12 +327,28 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         ):
             return None
         observed = load_observed_types(stat_file_path)
-        if observed is None:
-            observed = collect_observed_types(sampled_func(), self.type_map)
-            save_observed_types(stat_file_path, observed)
+        if observed is not None:
+            # Cached metadata describes a previous sample. A later batch
+            # supplies its own elements and original frame identities.
+            if preset_observed_type is None:
+                self._observed_type = observed
+            return []
+        preset = self.preset_out_bias if compute_or_load_out_stat else None
+        observed = collect_observed_types(
+            sampled_func(),
+            self.type_map,
+            check_preset=preset_type_check(
+                self.missing_preset_types(preset), self.type_map
+            ),
+        )
+        save_observed_types(stat_file_path, observed)
         if preset_observed_type is None:
             self._observed_type = observed
         return observed
+
+    def missing_preset_types(self, preset: dict | None) -> dict[str, list[int]]:
+        """Return unresolved assignments in the component's element order."""
+        return missing_preset_types(preset, self.bias_keys, self.contributing_types())
 
     def init_out_stat(self, *, uses_output_statistics: bool = True) -> None:
         """Allocate padded tables in the order declared by the fitting head."""
@@ -352,8 +369,8 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
     ) -> None:
         """Validate both the output names and the calibration policy."""
         check_preset_out_bias(preset, self.bias_keys, distinguish_types)
-        if not self.uses_output_statistics and any(
-            preset_assigns(preset, key) for key in self.bias_keys
+        if not self.uses_output_statistics and set(self.bias_keys).intersection(
+            preset or {}
         ):
             raise ValueError(
                 f"Outputs {self.bias_keys} do not support preset_out_bias values."
@@ -1269,7 +1286,13 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
                 if callable(sampled) and not isinstance(sampled, StatSampler):
                     sampled = StatSampler(sampled)
                 rows = sampled() if callable(sampled) else sampled
-                observed_type = collect_observed_types(rows, self.type_map)
+                observed_type = collect_observed_types(
+                    rows,
+                    self.type_map,
+                    check_preset=preset_type_check(
+                        self.missing_preset_types(preset), self.type_map
+                    ),
+                )
             rows = preset_out_bias_rows(
                 preset,
                 self.type_map,
@@ -1278,7 +1301,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
                 self.bias_keys,
                 sizes,
                 keep_unassigned=change,
-                excluded_types=self.atom_exclude_types,
+                contributing_types=self.contributing_types(),
             )
             self._store_out_stat(rows)
             fitted_keys = [kk for kk in self.bias_keys if kk not in rows]

@@ -11,12 +11,6 @@ import pytest
 from deepmd import (
     infer,
 )
-from deepmd.metrics.reduction import (
-    merge_weighted_errors,
-)
-from deepmd.metrics.validation import (
-    SPIN_FULL_VALIDATION_PROFILE,
-)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -79,33 +73,3 @@ def test_spin_force_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
                 np.testing.assert_allclose(
                     rows[:, -3:], outputs[key].reshape(-1, 3), atol=1e-10
                 )
-
-
-def test_spin_fixed_types_without_magnetic_sites() -> None:
-    """Identical type rows omit magnetic errors on excluded sites."""
-    result = SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics(
-        {
-            "force": np.ones((2, 2, 3)),
-            "force_mag": np.ones((2, 2, 3)),
-            "mask_mag": np.array([[False, True], [False, True]]),
-        },
-        {
-            "type": np.array([[1, -1], [1, -1]]),
-            "force": np.zeros((2, 2, 3)),
-            "force_mag": np.zeros((2, 2, 3)),
-            "find_force": True,
-            "find_force_mag": True,
-        },
-        has_pbc=False,
-    )
-    assert merge_weighted_errors([result]) == {"mae_fr": (1, 6), "rmse_fr": (1, 6)}
-
-
-def test_spin_missing_magnetic_arrays_still_raises() -> None:
-    """A requested magnetic metric needs both arrays and the model mask."""
-    with pytest.raises(RuntimeError, match="magnetic force arrays and mask"):
-        SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics(
-            {"force": np.zeros((1, 6))},
-            {"type": np.array([[0, -1]]), "find_force_mag": 1.0},
-            has_pbc=False,
-        )
