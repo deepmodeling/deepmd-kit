@@ -15,7 +15,6 @@ from deepmd.data.distance import (
     assign_pair_margin,
 )
 from deepmd.data.fields import (
-    DataRequirementItem,
     batch_find_flag,
     frame_type_counts,
 )
@@ -35,29 +34,6 @@ from .layout import (
 from .storage import (
     _read_frame,
 )
-
-
-def _assign_pair_margin(
-    batch: dict[str, Any],
-    requirement: DataRequirementItem,
-    layout: BatchLayout,
-) -> None:
-    """Apply the LMDB cell convention before computing the batch margin."""
-    # The distance scan recognizes exact zero cells. Apply the reader's
-    # tolerance without changing the source cells exposed in the batch.
-    boxes = batch.get("box")
-    if boxes is not None:
-        periodic = _periodic_cells(boxes)
-        if not periodic.all():
-            boxes = np.where(periodic[:, None], boxes, 0.0) if periodic.any() else None
-    assign_pair_margin(
-        batch,
-        requirement,
-        coord=batch.get("coord"),
-        types=batch.get("atype"),
-        boxes=boxes,
-        n_node=layout.n_node if layout.ragged else None,
-    )
 
 
 def _allocate_lmdb_batch(
@@ -290,8 +266,16 @@ def decode_lmdb_batch(
     if layout.ragged:
         layout = layout.compact_nodes(batch)
         batch["n_node"] = layout.n_node
-    if config.pair_margin is not None and config.frame_transform is None:
-        _assign_pair_margin(batch, config.pair_margin, layout)
+    if config.frame_transform is None:
+        if config.pair_margin is not None:
+            assign_pair_margin(
+                batch,
+                config.pair_margin,
+                coord=batch.get("coord"),
+                types=batch.get("atype"),
+                boxes=boxes,
+                n_node=layout.n_node if layout.ragged else None,
+            )
         config.project_geometry(batch)
     _finalize_find_flags(batch)
     batch["sid"] = config.source_index

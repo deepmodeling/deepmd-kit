@@ -75,3 +75,32 @@ def test_query_vacancies() -> None:
     torch.testing.assert_close(
         restored(**inputs)["density"], density, rtol=0, atol=1e-11
     )
+
+    from deepmd import (
+        execution,
+    )
+    from deepmd.structures import (
+        AtomicFrames,
+    )
+
+    # The same two points belong to both frames, even when P equals F.
+    positions = inputs["coord"].clone()
+    positions[1, :, 0] += 2.0
+    request = execution.Request(outputs=("density",))
+    target = execution.Target(device)
+    direct = execution.bind(model, request, target)
+    for indices in ([0, 1], [1, 0, 1]):
+        points = grid[0, indices]
+        explicit = AtomicFrames(
+            positions, inputs["atype"], conditions={"grid": points.expand(2, -1, -1)}
+        )
+        shared = AtomicFrames(positions, inputs["atype"], conditions={"grid": points})
+        reference = direct(explicit)["density"]
+        assert reference.shape == (2, len(indices))
+        for method in (None, "dense", "auto"):
+            evaluate = execution.bind(model, request, target, graph_method=method)
+            result = evaluate(shared)
+            torch.testing.assert_close(result["density"], reference)
+            torch.testing.assert_close(
+                result.valid("density"), torch.ones_like(reference, dtype=torch.bool)
+            )

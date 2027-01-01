@@ -146,7 +146,7 @@ class LmdbDataReader:
             self._decode_config = self._source.decoder(self._type_map)
             self._txn = source.transaction
             self.snapshot_id = self._source.snapshot_id
-            orig_frame_nlocs = source.read_slot_counts()
+            self._storage = source
             self._resources = resources.pop_all()
         self._closed = False
 
@@ -162,25 +162,25 @@ class LmdbDataReader:
         # Dense dataset indices coincide with the original keys until filtering.
         self._retained_keys: np.ndarray | None = None
         if self.batch_rule.mode == "filter":
+            orig_frame_nlocs = source.read_slot_counts()
             limit = self.batch_rule.size
             keep = orig_frame_nlocs <= limit
             if not keep.all():
                 self._retained_keys = np.flatnonzero(keep)
-                orig_frame_nlocs = orig_frame_nlocs[keep]
                 if orig_frame_system_ids is not None:
                     orig_frame_system_ids = orig_frame_system_ids[keep]
                 log.info(
-                    f"LMDB filter:{limit} drops {self._source.nframes - len(orig_frame_nlocs)}/"
+                    f"LMDB filter:{limit} drops {self._source.nframes - len(self._retained_keys)}/"
                     f"{self._source.nframes} frames with nloc > {limit} "
                     f"({self.lmdb_path})."
                 )
 
-        self._frame_nlocs = orig_frame_nlocs
         self._frame_system_ids = orig_frame_system_ids
-        self.nframes = len(self._frame_nlocs)
-        self._nloc_groups = _group_positions_by_value(self._frame_nlocs)
-        for indices in self._nloc_groups.values():
-            indices.setflags(write=False)
+        self.nframes = (
+            self._source.nframes
+            if self._retained_keys is None
+            else len(self._retained_keys)
+        )
 
         # Keep original IDs in block specifications, but only allocate rows
         # for retained systems. Gaps can span the entire int32 domain.
@@ -193,16 +193,6 @@ class LmdbDataReader:
             )
             self.system_nframes = counts.tolist()
         self.sampling_nsystems = len(self.sampling_systems) if self.nframes else 0
-
-        # Nominal batch size, reported to callers that want a single number.
-        # The sampler never uses it: same-nloc modes go through
-        # get_batch_size_for_nloc, and ``mix:N`` sizes each batch by budget.
-        if self.mixed_nloc and self._frame_nlocs.size:
-            mean_nloc = max(1.0, float(self._frame_nlocs.mean()))
-            self.batch_size = max(1, int(self.batch_rule.size / mean_nloc))
-        else:
-            width = int(self._frame_nlocs[0]) if self.nframes else 0
-            self.batch_size = self.batch_rule.frames(width)
 
         self._data_requirements_frozen = False
         self._data_requirements_revision = 0
@@ -315,7 +305,7 @@ class LmdbDataReader:
         # carries int64 counts wherever it is built, including in the decode
         # workers a chunk of it is shipped to.
         return BatchLayout.over(
-            self._frame_nlocs[np.asarray(indices, dtype=np.int64)].astype(np.int64),
+            self.frame_nlocs[np.asarray(indices, dtype=np.int64)].astype(np.int64),
             self.per_atom_strides(indices[0]),
             ragged=self._ragged_batches if ragged is None else ragged,
             draw=draw,
@@ -365,7 +355,7 @@ class LmdbDataReader:
         """Classify newly observed optional fields using raw shapes alone."""
         config = self._decode_config
         record = self._raw_fields(index)
-        nloc = self._frame_nlocs[index]
+        nloc = self.frame_nlocs[index]
         unknown = record.keys() - self._inferred_strides.keys()
         unknown -= (
             _FRAME_LEVEL_KEYS
@@ -382,7 +372,7 @@ class LmdbDataReader:
         # A frame property's width can match one of the system sizes.
         # Check the other sizes once per new field. A missing value gives
         # no evidence about the field's axis.
-        for size, indices in self._nloc_groups.items():
+        for size, indices in self.nloc_groups.items():
             if not atomic:
                 break
             if size != nloc:
@@ -517,7 +507,7 @@ class LmdbDataReader:
         digest = hashlib.sha256(json.dumps(description).encode())
         for table in (
             self._retained_keys,
-            self._frame_nlocs,
+            self.frame_nlocs,
             self._frame_system_ids,
             None if labels is None else labels.frame_ids,
         ):
@@ -594,7 +584,7 @@ class LmdbDataReader:
 
     def print_summary(self, name: str) -> None:
         """Print basic dataset info."""
-        n_groups = len(self._nloc_groups)
+        n_groups = len(self.nloc_groups)
         rule = self.batch_rule
         bs_str = str(rule.size) if rule.mode == "fixed" else f"{rule.mode}:{rule.size}"
 
@@ -606,7 +596,7 @@ class LmdbDataReader:
         )
         # Print nloc groups in rows of ~10 for readability
         items = [
-            f"{nloc}({len(idxs)})" for nloc, idxs in sorted(self._nloc_groups.items())
+            f"{nloc}({len(idxs)})" for nloc, idxs in sorted(self.nloc_groups.items())
         ]
         per_row = 10
         for i in range(0, len(items), per_row):
@@ -634,11 +624,11 @@ class LmdbDataReader:
             LmdbSelection(
                 self._source,
                 self._decode_config.for_validation(),
-                self._nloc_groups.copy()
+                self.nloc_groups.copy()
                 if self._retained_keys is None
                 else {
                     nloc: self._retained_keys[indices]
-                    for nloc, indices in self._nloc_groups.items()
+                    for nloc, indices in self.nloc_groups.items()
                 },
             )
         )
@@ -677,15 +667,29 @@ class LmdbDataReader:
         """Model-side type map used when constructing the reader."""
         return self._type_map
 
-    @property
-    def nloc_groups(self) -> dict[int, np.ndarray]:
-        """Atom count → the ascending dataset indices holding it."""
-        return self._nloc_groups
-
-    @property
+    @cached_property
     def frame_nlocs(self) -> np.ndarray:
-        """Per-frame atom count, indexed by dataset index."""
-        return self._frame_nlocs
+        """Load missing widths only for operations that need the complete layout."""
+        counts = self._storage.read_slot_counts(self._retained_keys)
+        counts.setflags(write=False)
+        return counts
+
+    @cached_property
+    def nloc_groups(self) -> dict[int, np.ndarray]:
+        """Group retained indices in ascending order by slot count."""
+        groups = _group_positions_by_value(self.frame_nlocs)
+        for indices in groups.values():
+            indices.setflags(write=False)
+        return groups
+
+    @cached_property
+    def batch_size(self) -> int:
+        """Report a nominal size independently of the sampler's actual packing."""
+        if self.mixed_nloc and self.nframes:
+            mean_nloc = max(1.0, float(self.frame_nlocs.mean()))
+            return max(1, int(self.batch_rule.size / mean_nloc))
+        width = int(self.frame_nlocs[0]) if self.nframes else 0
+        return self.batch_rule.frames(width)
 
     @property
     def nsystems(self) -> int:
@@ -716,11 +720,16 @@ class LmdbDataReader:
             raw = self._source.read_frame(transaction, index)
             frame = decode_lmdb_geometry(raw, index, self._decode_config)
             self._source.check_slot_count(index, len(frame["atype"]))
+            self._storage.check_boundary(_is_periodic(frame.get("box")), index)
             if margin is not None:
                 assign_frame_margin(frame, margin)
                 if not pair_margin_frame_mask(frame, True).item():
                     continue
             yield index, frame
+
+    def check_batch_boundary(self, batch: dict[str, Any]) -> None:
+        """Record the consumed batch after joining any worker results."""
+        self._storage.check_boundary("box" in batch, int(batch["fid"][0]))
 
     def has_eligible_frame(self) -> bool:
         """Scan retained keys outside the current rank's shuffled subsample."""

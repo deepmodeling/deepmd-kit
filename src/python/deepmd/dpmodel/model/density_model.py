@@ -91,8 +91,6 @@ class DensityModelBase:
             if frames.point_offsets is not None:
                 raise ValueError("The selected neighborhood requires padded grids")
             xp = array_api_compat.array_namespace(grid)
-            if grid.ndim == 2:
-                grid = xp.broadcast_to(grid, (frames.nframes, *grid.shape))
             xp_check_all(xp.isfinite(grid), "Expected finite grid coordinates")
             xp_check_all(
                 frames.atom_types < query_type, "The grid type is reserved for queries"
@@ -127,7 +125,7 @@ class DensityModelBase:
             self.atomic_output_def(),
             index,
             *frames.atom_types.shape,
-            grid=grid[None] if grid.ndim == 2 else grid,
+            grid=grid,
         )
         values.outputs["density"] = restored["density"][..., 0]
         values.output_validity["density"] = restored["mask"] != 0

@@ -227,15 +227,17 @@ class LmdbDecodeConfig:
     def for_validation(
         self, requirements: list[DataRequirementItem] | None = None
     ) -> "LmdbDecodeConfig":
-        """Bind validation to its own model fields and replayable transform."""
-        transform = self.frame_transform
-        fields = self.data_requirements
+        """Replay sampled supervision only when retaining the sampled fields."""
         if requirements is not None:
-            fields = {item.key: item for item in requirements}
+            return replace(
+                self,
+                data_requirements={item.key: item for item in requirements},
+                select_fields=True,
+                frame_transform=None,
+            )
+        transform = self.frame_transform
         return replace(
             self,
-            data_requirements=fields,
-            select_fields=self.select_fields or requirements is not None,
             frame_transform=copy(transform)
             if isinstance(transform, SampledFrameTransform)
             else None,
@@ -424,13 +426,15 @@ def _normalize_coord(
     return coord.reshape(-1, 3).astype(dtype, copy=False)
 
 
-def normalize_box(box: np.ndarray, dataset: str, dtype: np.dtype) -> np.ndarray:
-    """Return a flat cell in the requested precision."""
+def normalize_box(box: np.ndarray, dataset: str) -> np.ndarray:
+    """Canonicalize absent cells before any model precision conversion."""
     if not isinstance(box, np.ndarray) or box.dtype.kind not in "iuf" or box.size != 9:
         raise ValueError(f"Expected nine numeric cell components in {dataset}")
-    cell = box.reshape(9).astype(dtype, copy=False)
+    cell = box.reshape(9).astype(np.float64, copy=False)
     if not np.isfinite(cell).all():
         raise ValueError(f"Non-finite LMDB cell in {dataset}")
+    if np.all(np.abs(cell) <= 1e-8):
+        return np.zeros(9, dtype=np.float64)
     return cell
 
 
@@ -577,8 +581,7 @@ def _decode_fields(
     if frame.get("coord") is not None:
         frame["coord"] = _normalize_coord(frame["coord"], original_key, config)
     if frame.get("box") is not None:
-        dtype = np.float64 if config.pair_margin is not None else config.box_dtype
-        frame["box"] = normalize_box(frame["box"], config.dataset, dtype)
+        frame["box"] = normalize_box(frame["box"], config.dataset)
     if frame.get("atype") is not None:
         frame["atype"] = _normalize_types(frame["atype"], original_key, config)
         coord = frame.get("coord")
@@ -733,8 +736,9 @@ def decode_lmdb_frame(
         natoms = frame_type_counts(types[None, :], config.ntypes, sizes, np.int64)[0]
         frame["natoms"] = natoms
         frame["real_natoms_vec"] = natoms
-    if derive and config.pair_margin is not None:
-        assign_frame_margin(frame, config.pair_margin)
+    if derive:
+        if config.pair_margin is not None:
+            assign_frame_margin(frame, config.pair_margin)
         config.project_geometry(frame)
 
     select_fields = config.select_fields and transform is not None
@@ -853,7 +857,7 @@ def _batch_hessian(
 
 def _periodic_cells(boxes: np.ndarray) -> np.ndarray:
     """Return one periodicity flag per flattened cell."""
-    return ~np.all(np.abs(boxes.reshape(-1, 9)) <= 1e-8, axis=1)
+    return boxes.reshape(-1, 9).any(axis=1)
 
 
 def _is_periodic(box: np.ndarray | None) -> bool:

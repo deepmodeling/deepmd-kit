@@ -14,6 +14,10 @@ from typing import (
     Any,
 )
 
+from deepmd.config.sources import (
+    DataConfig,
+    source_groups,
+)
 from deepmd.data.paths import (
     DatasetFormat,
     is_lmdb,
@@ -36,7 +40,6 @@ if TYPE_CHECKING:
         Dataset,
     )
 
-type DataConfig = Mapping[str, Any] | list[Mapping[str, Any]]
 type BatchSize = int | str | list[int]
 log = logging.getLogger(__name__)
 
@@ -107,13 +110,7 @@ def check_type_map_consistency(type_maps: Sequence[list[str] | None]) -> list[st
 
 def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
     """Validate groups and probabilities, returning a single mapping as a list."""
-    groups = [config] if isinstance(config, Mapping) else config
-    if not isinstance(groups, list) or not groups:
-        raise ValueError(
-            "Data configuration must be a dictionary or a nonempty list of dictionaries."
-        )
-    if any(not isinstance(group, Mapping) for group in groups):
-        raise ValueError("Every data group must be a dictionary.")
+    groups = source_groups(config)
     for index, group in enumerate(groups):
         batch_size = group.get("batch_size", "auto")
         if isinstance(batch_size, str):
@@ -257,8 +254,6 @@ def resolve_data_groups(
     result = []
     offset = 0
     for index, group in enumerate(data_group_configs(config)):
-        if "systems" not in group:
-            raise ValueError(f"Data group {index} is missing required field 'systems'.")
         roots = (
             [group["systems"]]
             if isinstance(group["systems"], str)

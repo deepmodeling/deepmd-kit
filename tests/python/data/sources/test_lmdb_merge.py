@@ -429,8 +429,9 @@ def test_merge_rejects_empty_or_unmatched_sources_without_damaging_destination(
 
     if mode == "wrong_format":
         missing = r"LMDB frame 0 \(key '0'\) not found in '.*bad_src'"
-        with pytest.raises(IndexError, match=missing):
-            LmdbDataReader(src, ["O", "H"])
+        with closing(LmdbDataReader(src, ["O", "H"])) as reader:
+            with pytest.raises(IndexError, match=missing):
+                reader.decode_batch([0])
         with pytest.raises(IndexError, match=missing):
             next(LmdbTestData(src, ["O", "H"]).iter_test(chunk_atoms=6))
 
@@ -505,7 +506,7 @@ class TestMergeDestination:
         assert dst.read_bytes() == b"keep"
 
     @pytest.mark.cpu_ci
-    @pytest.mark.parametrize("failure", ["map_full", "publish"])
+    @pytest.mark.parametrize("failure", ["map_full", "readback", "publish"])
     def test_merge_retry_after_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
     ) -> None:
@@ -520,6 +521,15 @@ class TestMergeDestination:
         if failure == "map_full":
             with pytest.raises(lmdb.MapFullError):
                 merge_lmdb([src], dst, map_size=32768)
+        elif failure == "readback":
+
+            def wrong_width(metadata: dict) -> bytes:
+                return msgpack.packb({**metadata, "frame_nlocs": [1]})
+
+            with monkeypatch.context() as patch:
+                patch.setattr("deepmd.data.lmdb.merge.pack_record", wrong_width)
+                with pytest.raises(ValueError, match="frame_nlocs gives 1 slots"):
+                    merge_lmdb([src], dst, map_size=8 << 20)
         else:
             rename = Path.rename
 

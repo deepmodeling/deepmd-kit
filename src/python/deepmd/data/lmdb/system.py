@@ -248,6 +248,7 @@ class LmdbDataSystem:
                 ragged=False,
             )
             _prepare_model_box(batch)
+            self._reader.check_batch_boundary(batch)
             yield batch
 
     def add_data_requirements(

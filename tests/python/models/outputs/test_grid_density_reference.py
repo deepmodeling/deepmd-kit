@@ -294,6 +294,9 @@ def test_density_inference(
     with open_session(path) as session:
         args = (session, xyz, atype[0], cells)
         check(predict(*args, grid), density)
+        shared = grid[0, :2]
+        explicit = np.broadcast_to(shared, (len(coord), *shared.shape))
+        check(predict(*args, shared), predict(*args, explicit))
         origin = np.zeros((1, 1, 3), dtype=np.int64)
         points = np.array([[0.125, 0.125, 0.125], [0.5, 0.6, 0.25]])
         expected = predict(

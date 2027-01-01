@@ -32,6 +32,9 @@ from deepmd.data.lmdb.fields import (
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
+from deepmd.data.lmdb.source import (
+    LmdbIndex,
+)
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
 )
@@ -97,6 +100,27 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
         np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("indexed", [True, False])
+def test_neighbor_survey_reads_only_sampled_keys(tmp_path: Path, indexed: bool) -> None:
+    """The slot index does not affect the permutation or require an extra pass."""
+    metadata = {"nframes": 9, "frame_idx_fmt": "012d", "type_map": ["O", "H"]}
+    if indexed:
+        metadata["frame_nlocs"] = [6] * 9
+    path = write_lmdb(
+        tmp_path / "survey.lmdb", metadata, (water_frame(seed=i) for i in range(9))
+    )
+    with mock.patch.object(
+        LmdbIndex, "read_frame", autospec=True, side_effect=LmdbIndex.read_frame
+    ) as reads:
+        data = DataSelection({"systems": path}).neighbor_data(["O", "H"])
+        with closing(data.sources[0]) as reader:
+            reads.assert_not_called()
+            (sample,) = reader.iter_neighbor_sets(max_frames=2)
+        expected = np.random.RandomState(42).permutation(9)[:2]
+        assert [call.args[-1] for call in reads.call_args_list] == expected.tolist()
+        assert len(sample[0]) == 2
+
+
 def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
     """Geometry sampling respects the model type map and the frame limit."""
     frames = []
@@ -139,7 +163,7 @@ def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
         reader.add_data_requirements([DataRequirementItem("energy", 2)])
 
 
-def test_probe_uses_batch_precision(tmp_path: Path) -> None:
+def test_probe_preserves_source_periodicity(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "precision"), nframes=1)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         frame = water_frame()
@@ -148,11 +172,11 @@ def test_probe_uses_batch_precision(tmp_path: Path) -> None:
     with mock.patch.object(fields, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
         data = LmdbTestData(path, ["O", "H"])
         data.get_test()
-        assert not data.pbc
+        assert data.pbc
     view = LmdbTestDataNlocView(data, 6)
     for dtype, periodic in [
         (np.float64, True),
-        (np.float32, False),
+        (np.float32, True),
         (np.float64, True),
     ]:
         req = [DataRequirementItem("box", 9, dtype=dtype)]
@@ -177,11 +201,13 @@ def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
                 msgpack.packb(frame, use_bin_type=True),
             )
         data = DataSelection({"systems": path}).neighbor_data(["O", "H"])
-        groups = list(data.iter_neighbor_sets())
-        periodic = [box is not None for _, _, box, _ in groups]
-        assert periodic == [missing != 0, missing != 1]
-        for coord, _, _, _ in groups:
-            assert len(coord) == 1
+        with closing(data.sources[0]):
+            with pytest.raises(ValueError, match="periodic and nonperiodic"):
+                list(data.iter_neighbor_sets())
+        with closing(LmdbDataSystem(path, ["O", "H"], 1, num_workers=0)) as training:
+            training.get_batch()
+            with pytest.raises(ValueError, match="periodic and nonperiodic"):
+                training.get_batch()
         data = LmdbTestData(path, ["O", "H"])
         with pytest.raises(ValueError, match="periodic and nonperiodic"):
             data.get_test()
@@ -190,6 +216,41 @@ def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
         for indices in ([1], [0, 1]):
             with pytest.raises(ValueError, match="periodic and nonperiodic"):
                 data.get_test_by_indices(indices)
+
+
+def test_full_validation_omits_sampled_projection(tmp_path: Path) -> None:
+    """Energy-only validation needs no Hessian and leaves probe draws unchanged."""
+    from deepmd.train.loss.hvp import (
+        HVPFrameTransform,
+    )
+
+    frames = [water_frame(2, i) for i in range(2)]
+    frames[1]["hessian"] = _array(np.eye(6))
+    path = write_lmdb(
+        tmp_path / "projection.lmdb",
+        {"nframes": 2, "frame_idx_fmt": "012d", "type_map": ["O", "H"]},
+        frames,
+    )
+    energy = DataRequirementItem("energy", 1, high_prec=True)
+    with closing(LmdbDataReader(path, ["O", "H"])) as reader:
+        reader.add_data_requirements(
+            [
+                energy,
+                DataRequirementItem("hvp", 6, atomic=True, must=True),
+                DataRequirementItem("hvp_probe", 6, atomic=True, must=True),
+            ],
+            select_fields=True,
+        )
+        reader.set_frame_transform(HVPFrameTransform(2, "validation", validation=True))
+        probe = reader[1]["hvp_probe"]
+        full = reader.test_data().for_evaluation([energy])
+        (batch,) = full.iter_test(chunk_atoms=4)
+        assert batch["energy"].shape == (2, 1)
+        assert "hessian" not in batch
+        assert "hvp_probe" not in batch
+        np.testing.assert_array_equal(reader[1]["hvp_probe"], probe)
+        with pytest.raises(ValueError, match="requires a Hessian in frame 0"):
+            reader[0]
 
 
 def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
@@ -520,8 +581,9 @@ def test_missing_first_key_preserves_pbc_probe_and_fails_when_selected(
 
     if not with_table:
         # Training requires the full slot count table before drawing a batch.
-        with pytest.raises(IndexError, match=missing_pattern):
-            LmdbDataReader(path, ["O", "H"])
+        with closing(LmdbDataReader(path, ["O", "H"])) as reader:
+            with pytest.raises(IndexError, match=missing_pattern):
+                reader.batch_layout([1, 2])
         return
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
         reader.add_data_requirements(

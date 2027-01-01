@@ -531,6 +531,16 @@ class AtomicFrames:
                         f"Expected grid for {self.nframes} frames, got {grid.shape}"
                     )
                 point_count = grid.shape[-2]
+                # Without boundaries each point belongs to every frame. Keep
+                # a view so graph construction and restoration see the same P.
+                if grid.ndim == 2 and self.point_offsets is None:
+                    shape = (self.nframes, point_count, 3)
+                    grid = (
+                        np.broadcast_to(grid, shape)
+                        if isinstance(grid, np.ndarray)
+                        else grid.expand(shape)
+                    )
+                    value = ObservedValues(grid, value.frame_present, value.row_present)
             if value.frame_present is not None and value.frame_present.shape != (
                 self.nframes,
             ):

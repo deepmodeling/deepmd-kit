@@ -302,14 +302,16 @@ class LmdbSource:
         box = frame.get("box")
         if box is not None:
             # The boundary convention is independent of model compute precision.
-            box = normalize_box(
-                box, f"LMDB frame {index} of {self.path}", np.dtype(np.float64)
-            )
+            box = normalize_box(box, f"LMDB frame {index} of {self.path}")
         periodic = _is_periodic(box)
+        self.check_boundary(periodic, index)
+        if not periodic:
+            frame.pop("box", None)
+
+    def check_boundary(self, periodic: bool, index: int) -> None:
+        """Check the boundary at the consumer of the shared source snapshot."""
         if self.pbc is not None and periodic != self.pbc:
             raise ValueError(
                 f"Inconsistent periodic and nonperiodic frames in {self.path} at frame {index}"
             )
         self.pbc = periodic
-        if not periodic:
-            frame.pop("box", None)

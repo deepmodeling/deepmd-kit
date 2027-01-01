@@ -82,5 +82,6 @@ def staged_lmdb(
     with staged_directory(destination) as staged:
         with lmdb.open(str(staged), map_size=map_size) as env:
             yield env
+        _validate_destination(staged, check_records=True)
         if destination.exists():
             _validate_destination(destination, check_records=True)

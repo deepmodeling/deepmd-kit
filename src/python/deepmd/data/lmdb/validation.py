@@ -81,6 +81,7 @@ class _ValidationFile:
 
     def __init__(self, source: LmdbIndex) -> None:
         self.source = source
+        self.pbc: bool | None = None
         self._resources = ExitStack()
         self.transaction = self._resources.enter_context(
             source.transaction(sequential=True)
@@ -120,7 +121,6 @@ class LmdbTestData:
 
         self.lmdb_path = source.path
         self._file = _ValidationFile(source)
-        self._pbc: bool | None = None
         self.mixed_type = True
 
     def _read_probe_box(self) -> Any:
@@ -150,12 +150,12 @@ class LmdbTestData:
     @property
     def pbc(self) -> bool:
         """Use the first streamed cell unless periodicity is requested earlier."""
-        if self._pbc is None:
+        if self._file.pbc is None:
             box = self._read_probe_box()
-            self._pbc = box is not None and _is_periodic(
-                normalize_box(box, self.lmdb_path, self._decode_config.box_dtype)
+            self._file.pbc = box is not None and _is_periodic(
+                normalize_box(box, self.lmdb_path)
             )
-        return self._pbc
+        return self._file.pbc
 
     def _iter_frames(self, frame_indices: Sequence[int]) -> Iterator[dict[str, Any]]:
         """Decode selected frames from the same read-only snapshot."""
@@ -174,7 +174,6 @@ class LmdbTestData:
         """Share selected keys and bind a private decoder."""
         data = copy(self)
         data._decode_config = self._decode_config.for_validation(requirements)
-        data._pbc = None
         return data
 
     @cached_property
@@ -204,8 +203,6 @@ class LmdbTestData:
     ) -> None:
         """Register the fields consumed by evaluation."""
         self._decode_config.add_data_requirements(data_requirement)
-        if "box" in self._decode_config.data_requirements:
-            self._pbc = None
 
     def _resolve_dtype(self, key: str) -> np.dtype:
         return _resolve_frame_dtype(self._decode_config, key)
@@ -385,9 +382,9 @@ class LmdbTestData:
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
         periodic = _periodic_cells(result["box"])
-        if self._pbc is None and periodic.size:
-            self._pbc = bool(periodic[0])
-        if np.any(periodic != self._pbc):
+        if self._file.pbc is None and periodic.size:
+            self._file.pbc = bool(periodic[0])
+        if np.any(periodic != self._file.pbc):
             raise ValueError(
                 "LMDB test frames mix periodic and nonperiodic boundary conditions. "
                 "Test periodic and nonperiodic systems separately."

@@ -304,7 +304,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
             self.assertEqual(float(loaded["find_pair_margin"]), 1.0)
             np.testing.assert_allclose(loaded["pair_margin"], 0.4 / 0.5)
         self.assertIsNone(data.get_type_map())
-        self.assertEqual(data.get_ntypes(), 2)
+        self.assertEqual(data.get_ntypes(), 3)
         np.testing.assert_array_equal(data.atom_type, [0, 1, 0, 1])
 
     def test_pair_margin_covers_model_types_of_mixed_data(self) -> None:
@@ -394,13 +394,16 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "must have type_map.raw"):
             DeepmdData(str(self.root), type_map=["O", "H"], optional_type_map=False)
 
-    def test_model_map_preserves_unnamed_type_counts(self) -> None:
-        """A model type map cannot truncate the numeric types stored on disk."""
+    def test_model_map_sizes_unnamed_type_counts(self) -> None:
+        """Unused model types retain their count columns in statistics and draws."""
         (self.root / "type_map.raw").unlink()
-        np.savetxt(self.root / "type.raw", [0, 2, 1, 2], fmt="%d")
-        data = DeepmdDataSystem([str(self.root)], batch_size=1, type_map=["Ni", "O"])
+        names = ["Ni", "O", "H"]
+        data = DeepmdDataSystem([str(self.root)], batch_size=1, type_map=names)
         self.assertEqual(data.get_ntypes(), 3)
-        np.testing.assert_array_equal(data.get_batch()["natoms_vec"], [4, 4, 1, 1, 2])
+        for batch in (data.get_batch(), next(data.iter_stat_batches(0))):
+            np.testing.assert_array_equal(batch["natoms_vec"], [4, 4, 2, 2, 0])
+        with self.assertRaisesRegex(ValueError, "Atom types must be in"):
+            DeepmdDataSystem([str(self.root)], batch_size=1, type_map=["Ni"])
 
 
 def test_data_system_imports_without_torch() -> None:

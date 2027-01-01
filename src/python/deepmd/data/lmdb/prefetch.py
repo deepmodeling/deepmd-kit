@@ -101,6 +101,7 @@ class LmdbBatchIterator:
         self._decoded = None
         if batch is None:
             batch = self._read()
+        self._reader.check_batch_boundary(batch)
         self._cursor.commit()
         if (
             self._num_workers > 1

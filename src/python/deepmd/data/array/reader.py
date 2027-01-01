@@ -121,9 +121,7 @@ class DeepmdData:
         self.type_map = (
             list(type_map or source_types) if source_types is not None else None
         )
-        self._target = (
-            tuple(type_map) if type_map and (source_types or self.mixed_type) else None
-        )
+        self._target = tuple(type_map) if type_map else None
         self.atom_type = (
             self._source.types
             if self.mixed_type
@@ -131,8 +129,7 @@ class DeepmdData:
         )
         self.natoms = self._source.slot_counts
         self.pbc = self._source.pbc
-        self._model_ntypes = len(type_map or ())
-        if self.mixed_type and self.type_map is None and not self._model_ntypes:
+        if self.mixed_type and self.type_map is None and self._target is None:
             raise RuntimeError("mixed_type format must have type_map!")
         self.sort_atoms = sort_atoms
         self.idx_map = None
@@ -475,12 +472,10 @@ class DeepmdData:
 
     def get_ntypes(self) -> int:
         """Number of atom types in the system."""
+        if self._target is not None:
+            return len(self._target)
         if self.type_map is not None:
             return len(self.type_map)
-        if self.mixed_type:
-            # With no dataset map, real frame types index the supplied model map;
-            # type.raw contains only placeholder indices.
-            return self._model_ntypes
         return max(self.atom_type) + 1
 
     def get_type_map(self) -> list[str] | None:
