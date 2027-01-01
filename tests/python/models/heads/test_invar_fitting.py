@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Type selection and batched export for invariant fitting."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -23,26 +24,89 @@ from ...export.export_helpers import (
 )
 
 
-@pytest.mark.parametrize(("mixed_types", "excluded"), [(True, 1), (False, 0)])
-def test_type_selection(mixed_types: bool, excluded: int) -> None:
+@pytest.mark.parametrize(
+    ("mixed", "width", "nfp", "nap", "excluded"),
+    [
+        (True, 1, 0, 0, []),
+        (True, 2, 0, 0, [1]),
+        (False, 2, 3, 0, [0]),
+        (True, 1, 0, 4, [0]),
+        (False, 1, 3, 4, [1]),
+        (True, 2, 3, 4, []),
+    ],
+)
+def test_type_selection(
+    mixed: bool, width: int, nfp: int, nap: int, excluded: list[int]
+) -> None:
     fitting = InvarFitting(
         "energy",
         2,
         DIM_DESCRPT,
-        2,
-        mixed_types=mixed_types,
-        exclude_types=[excluded],
+        width,
+        neuron=[6, 6],
+        mixed_types=mixed,
+        exclude_types=excluded,
+        numb_fparam=nfp,
+        numb_aparam=nap,
         seed=GLOBAL_SEED,
     ).to(DEVICE)
     restored = InvarFitting.deserialize(fitting.serialize()).to(DEVICE)
-    assert set(restored.get_sel_type()) == {0, 1} - {excluded}
+    assert set(restored.get_sel_type()) == {0, 1} - set(excluded)
     descriptor, atype = (torch.as_tensor(x, device=DEVICE) for x in fitting_inputs())
-    actual = restored(descriptor, atype)["energy"]
+    nf, nloc = atype.shape
+    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    params = {
+        "fparam": torch.randn(
+            nf, nfp, dtype=descriptor.dtype, generator=rng, device=DEVICE
+        )
+        if nfp
+        else None,
+        "aparam": torch.randn(
+            nf, nloc, nap, dtype=descriptor.dtype, generator=rng, device=DEVICE
+        )
+        if nap
+        else None,
+    }
+    actual = restored(descriptor, atype, **params)["energy"]
+    assert actual.shape == (*atype.shape, width)
     torch.testing.assert_close(
-        actual, fitting(descriptor, atype)["energy"], rtol=1e-7, atol=0
+        actual, fitting(descriptor, atype, **params)["energy"], rtol=1e-7, atol=0
     )
-    assert torch.count_nonzero(actual[atype == excluded]) == 0
-    assert torch.count_nonzero(actual[atype != excluded]) > 0
+    masked = torch.isin(atype, atype.new_tensor(excluded))
+    assert not actual[masked].count_nonzero()
+    assert actual[~masked].count_nonzero()
+
+
+def test_input_configuration() -> None:
+    for options, field in (
+        ({"neuron": [4, 0, 4]}, "neuron"),
+        ({"default_fparam": [1.0]}, "default_fparam"),
+        ({"numb_fparam": 1, "default_fparam": [[1.0]]}, "default_fparam"),
+        ({"numb_fparam": 2, "default_fparam": [1.0, np.bool_(False)]}, "real"),
+        ({"numb_fparam": 1, "default_fparam": [np.complex64(1j)]}, "real"),
+        ({"numb_fparam": 1, "default_fparam": [1e7]}, "finite in float16"),
+        ({"bias_atom": np.zeros((2, 2))}, "bias_atom_e"),
+    ):
+        with pytest.raises(ValueError, match=field):
+            InvarFitting("energy", 2, 5, 1, precision="float16", **options)
+    linear = InvarFitting("energy", 2, 5, 1, neuron=[], default_fparam=[])
+    assert linear.get_default_fparam() == []
+
+
+def test_input_dimensions() -> None:
+    fitting = InvarFitting(
+        "energy", 2, 5, 1, numb_fparam=3, numb_aparam=4, seed=GLOBAL_SEED
+    ).to(DEVICE)
+    atype = torch.tensor([[0, 1]], device=DEVICE)
+    descriptor = torch.ones((*atype.shape, 5), device=DEVICE, dtype=torch.float64)
+    fparam = descriptor.new_ones((1, 3))
+    aparam = descriptor.new_ones((*atype.shape, 4))
+    with pytest.raises(ValueError, match="Expected descriptor width 5, got 4"):
+        fitting(descriptor[..., :-1], atype, fparam=fparam, aparam=aparam)
+    with pytest.raises(ValueError, match="input fparam"):
+        fitting(descriptor, atype, fparam=fparam[..., :-1], aparam=aparam)
+    with pytest.raises(ValueError, match="input aparam"):
+        fitting(descriptor, atype, fparam=fparam, aparam=aparam[..., :-1])
 
 
 @pytest.mark.parametrize("mixed_types", [True, False])

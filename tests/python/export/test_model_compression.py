@@ -17,9 +17,6 @@ from deepmd.dpmodel.neighbor.default import (
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
 )
-from deepmd.dpmodel.serialization import (
-    deserialize_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -27,6 +24,7 @@ from deepmd.execution.bindings.models import (
     EnergyModel,
 )
 from deepmd.execution.bindings.records import (
+    deserialize_export_model,
     serialize_model,
 )
 from deepmd.execution.descriptors import (
@@ -95,22 +93,16 @@ class TestModelCompression:
         self.coord, self.atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
         self.cell = cell.flatten(1)
 
-    def _evaluate(self, model: EnergyModel) -> dict[str, np.ndarray]:
-        coord = self.coord.clone().requires_grad_(True)
-        result = model(coord, self.atype, self.cell)
-        return {k: v.detach().cpu().numpy() for k, v in result.items()}
-
     def test_eager_tables(self) -> None:
         """The tabulated descriptor preserves derivatives and its serialized weights."""
         model = _se_a_model()
-        model.min_nbor_dist = 0.5
-        expected = self._evaluate(model)
+        expected = model(self.coord, self.atype, self.cell)
+        record = {"model": model.serialize(), "@variables": {"min_nbor_dist": 0.5}}
+        model = deserialize_export_model(record).to(env.DEVICE).eval()
+        assert model.get_min_nbor_dist() == 0.5
         model.enable_compression(5, 0.01, 0.1, -1)
-        compressed = self._evaluate(model)
-        for key in ("energy", "force", "virial"):
-            np.testing.assert_allclose(
-                compressed[key], expected[key], atol=1e-7, err_msg=key
-            )
+        compressed = model(self.coord, self.atype, self.cell)
+        torch.testing.assert_close(compressed, expected, rtol=0, atol=1e-10)
 
         descriptor = model.atomic_model.descriptor
         restored = DescrptSeA.deserialize(descriptor.serialize()).to(env.DEVICE)
@@ -147,8 +139,9 @@ class TestModelCompression:
         assert "compress" in record["model"]["descriptor"]
         restored = EnergyModel.deserialize(record["model"]).to(env.DEVICE).eval()
         assert restored.atomic_model.descriptor.compress
-        reference = self._evaluate(_se_a_model())
-        tables = self._evaluate(restored)
+        reference = _se_a_model()(self.coord, self.atype, self.cell)
+        tables = restored(self.coord, self.atype, self.cell)
+        torch.testing.assert_close(tables, reference, rtol=1e-7, atol=1e-7)
         with DeepPot(output) as potential:
             result = potential.eval(
                 self.coord.cpu().numpy(),
@@ -156,10 +149,9 @@ class TestModelCompression:
                 self.atype[0].cpu().numpy(),
             )
         for key, prediction in zip(("energy", "force", "virial"), result, strict=True):
-            for actual in (tables[key], prediction):
-                np.testing.assert_allclose(
-                    actual, reference[key], atol=1e-7, err_msg=key
-                )
+            np.testing.assert_allclose(
+                prediction, reference[key].numpy(force=True), atol=1e-7, err_msg=key
+            )
 
 
 @pytest.mark.parametrize(
@@ -364,12 +356,10 @@ def test_compressed_dpa2_full_neighborhood() -> None:
     assert not record["bounded_neighbors"]
     actual = model(coord, atype)
     torch.testing.assert_close(actual, reference, rtol=1e-10, atol=1e-10)
-    restored = deserialize_model(record)(coord.cpu().numpy(), atype.cpu().numpy())
-    np.testing.assert_allclose(
-        restored["energy"],
-        reference["energy"].detach().cpu().numpy(),
-        rtol=1e-10,
-        atol=1e-10,
+    restored = deserialize_export_model(record).to(env.DEVICE).eval()
+    assert restored.get_descriptor().compress
+    torch.testing.assert_close(
+        restored(coord, atype), reference, rtol=1e-10, atol=1e-10
     )
     model.get_descriptor().compress_data[0].zero_()
     assert not torch.allclose(model(coord, atype)["energy"], actual["energy"])
@@ -377,7 +367,6 @@ def test_compressed_dpa2_full_neighborhood() -> None:
 
 def test_compressed_spin_snapshot(tmp_path: Path) -> None:
     """Check the stored spin tables and the network used by the bounded program."""
-    from deepmd.config.factory import get_model as get_model_dp
     from deepmd.execution.bindings.models import (
         SpinModel,
     )
@@ -386,9 +375,7 @@ def test_compressed_spin_snapshot(tmp_path: Path) -> None:
         SPIN_DATA,
     )
 
-    model = (
-        SpinModel.deserialize(get_model_dp(SPIN_DATA).serialize()).to(env.DEVICE).eval()
-    )
+    model = get_model(SPIN_DATA).to(env.DEVICE).eval()
     coord = torch.tensor(
         [[[0, 0, 0], [1.9, 0.2, 0], [0.6, 1.8, 0.3]]],
         dtype=torch.float64,

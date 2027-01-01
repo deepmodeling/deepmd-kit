@@ -12,6 +12,9 @@ from typing import (
 
 import torch
 
+from deepmd.device import (
+    parameter_device,
+)
 from deepmd.dpmodel.array_api import (
     xp_type_indices,
 )
@@ -68,9 +71,6 @@ from deepmd.execution.runtime.fx import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
-)
-from deepmd.execution.runtime.target import (
-    parameter_device,
 )
 from deepmd.execution.vacuum import (
     fused_atom_bias,

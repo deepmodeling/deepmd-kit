@@ -5,8 +5,9 @@ import math
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
+from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
 
@@ -32,27 +33,11 @@ def evaluate_conditioned(
     charge_spin: np.ndarray | None,
     coord: np.ndarray = COORD,
     atype: np.ndarray = ATYPE,
-) -> np.ndarray:
+) -> torch.Tensor:
     """Evaluate a charge-conditioned descriptor on the graph interface."""
     graph, atype_local = build_graph(descriptor, coord, atype)
-    return descriptor.call_graph(graph, atype_local, charge_spin=charge_spin).invariant
-
-
-def charge_route_heads(descriptor: DescrptDPA4C) -> tuple[np.ndarray, np.ndarray]:
-    """Split the condition output head into its two routes.
-
-    Returns
-    -------
-    type_route
-        Head restricted to the centre type-embedding columns.
-    pair_route
-        Head restricted to the ordered pair encoder columns.
-    """
-    weight = descriptor.charge_spin_embedding.network.layers[-1].w
-    type_route, pair_route = weight.copy(), weight.copy()
-    type_route[:, descriptor.channels :] = 0.0
-    pair_route[:, : descriptor.channels] = 0.0
-    return type_route, pair_route
+    condition = None if charge_spin is None else descriptor.mean.new_tensor(charge_spin)
+    return descriptor.call_graph(graph, atype_local, charge_spin=condition).invariant
 
 
 def test_an_untrained_condition_head_reproduces_the_plain_descriptor() -> None:
@@ -66,29 +51,34 @@ def test_an_untrained_condition_head_reproduces_the_plain_descriptor() -> None:
     conditioned = make_charge_descriptor(activate=False)
     reference = evaluate_conditioned(plain, None)
     for condition in (NEUTRAL_SINGLET, CATION_TRIPLET):
-        np.testing.assert_array_equal(
+        assert torch.equal(
             evaluate_conditioned(conditioned, condition),
             reference,
         )
 
 
+@torch.no_grad()
 def test_each_condition_route_reaches_the_descriptor() -> None:
     """The single-block type and pair routes change disjoint feature columns."""
     descriptor = make_charge_descriptor()
-    head = descriptor.charge_spin_embedding.network.layers[-1]
-    split = -descriptor.channels
-    for is_type, route in zip(
-        (True, False), charge_route_heads(descriptor), strict=True
+    weight = descriptor.charge_spin_embedding.network.layers[-1].w
+    original = weight.clone()
+    geometry, types = (
+        slice(None, -descriptor.channels),
+        slice(-descriptor.channels, None),
+    )
+    for changed, fixed, route in (
+        (types, geometry, slice(None, descriptor.channels)),
+        (geometry, types, slice(descriptor.channels, None)),
     ):
-        head.w = route
+        weight.zero_()
+        weight[:, route] = original[:, route]
         neutral = evaluate_conditioned(descriptor, NEUTRAL_SINGLET)
-        geometry, types = slice(None, split), slice(split, None)
-        changed, fixed = (types, geometry) if is_type else (geometry, types)
         # Perturb charge and multiplicity independently at fixed geometry.
         for condition in ([[2.0, 1.0]], [[0.0, 3.0]]):
             result = evaluate_conditioned(descriptor, np.array(condition))
-            assert not np.allclose(neutral[:, changed], result[:, changed])
-            np.testing.assert_array_equal(neutral[:, fixed], result[:, fixed])
+            assert not torch.allclose(neutral[:, changed], result[:, changed])
+            assert torch.equal(neutral[:, fixed], result[:, fixed])
 
 
 def test_frames_carry_independent_conditions() -> None:
@@ -107,16 +97,17 @@ def test_frames_carry_independent_conditions() -> None:
         np.concatenate([COORD, shifted], axis=0),
         np.concatenate([ATYPE, ATYPE], axis=0),
     )
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         batched,
-        np.concatenate(
+        torch.cat(
             [
                 evaluate_conditioned(descriptor, NEUTRAL_SINGLET, COORD),
                 evaluate_conditioned(descriptor, CATION_TRIPLET, shifted),
             ],
-            axis=0,
+            dim=0,
         ),
         atol=1e-12,
+        rtol=1e-12,
     )
 
 
@@ -132,16 +123,17 @@ def test_a_frame_condition_preserves_rotation_invariance() -> None:
             [0.0, 0.0, 1.0],
         ]
     )
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         evaluate_conditioned(descriptor, CATION_TRIPLET, COORD @ rotation.T),
         evaluate_conditioned(descriptor, CATION_TRIPLET),
         atol=1e-12,
+        rtol=1e-12,
     )
 
 
 def test_a_missing_condition_falls_back_to_the_configured_default() -> None:
     descriptor = make_charge_descriptor()
-    np.testing.assert_array_equal(
+    assert torch.equal(
         evaluate_conditioned(descriptor, None),
         evaluate_conditioned(descriptor, NEUTRAL_SINGLET),
     )
@@ -163,12 +155,13 @@ def test_the_dense_interface_conditions_on_the_frame_state() -> None:
         atype_ext,
         nlist,
         mapping=mapping,
-        charge_spin=CATION_TRIPLET,
+        charge_spin=descriptor.mean.new_tensor(CATION_TRIPLET),
     )[0]
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         dense.reshape(-1, descriptor.get_dim_out()),
         evaluate_conditioned(descriptor, CATION_TRIPLET),
         atol=1e-12,
+        rtol=1e-12,
     )
 
 
@@ -177,10 +170,11 @@ def test_serialization_preserves_the_conditioned_descriptor() -> None:
     data = descriptor.serialize()
     restored = DescrptDPA4C.deserialize(data)
     assert restored.get_default_chg_spin() == descriptor.get_default_chg_spin()
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         evaluate_conditioned(restored, CATION_TRIPLET),
         evaluate_conditioned(descriptor, CATION_TRIPLET),
         atol=1e-14,
+        rtol=1e-12,
     )
     with pytest.raises(ValueError, match=r"missing.*charge_spin_embedding"):
         DescrptDPA4C.deserialize({**data, "charge_spin_embedding": None})
@@ -191,44 +185,41 @@ def test_serialization_preserves_the_conditioned_descriptor() -> None:
 def test_the_frozen_pair_cache_reproduces_the_per_edge_route() -> None:
     """At fixed charge and spin, the pair cache reproduces per-edge conditioning."""
     descriptor = make_charge_descriptor()
-    type_embedding = descriptor.type_embedding.call()
-    _type_shift, pair_hidden_bias = descriptor.charge_spin_embedding.call(
-        CATION_TRIPLET
+    type_embedding = descriptor.type_embedding()
+    _type_shift, pair_hidden_bias = descriptor.charge_spin_embedding(
+        descriptor.mean.new_tensor(CATION_TRIPLET)
     )
-    folded = descriptor.pair_film.call(type_embedding, hidden_bias=pair_hidden_bias[0])
+    folded = descriptor.pair_film(type_embedding, hidden_bias=pair_hidden_bias[0])
     pre_activation, base_shift = descriptor.pair_film.pair_latent(type_embedding)
-    pair_index = np.arange(pre_activation.shape[0])
+    pair_index = torch.arange(pre_activation.shape[0], device=pre_activation.device)
     per_edge = descriptor.build_pair_conditioning(
         (pre_activation, base_shift),
         pair_index,
-        np.broadcast_to(
-            pair_hidden_bias, (pair_index.size, pair_hidden_bias.shape[-1])
-        ),
+        pair_hidden_bias.expand(len(pair_index), -1),
     )
     for cache, edge in zip(folded, per_edge, strict=True):
         if cache is None:
             assert edge is None
         else:
-            np.testing.assert_allclose(edge, cache, atol=1e-14)
+            torch.testing.assert_close(edge, cache, atol=1e-14, rtol=1e-12)
 
 
 def test_the_padding_type_keeps_its_zero_centre_features() -> None:
     """The condition shifts only the real rows of the centre type table.
 
     Compressed inference conditions a frozen table whose padding row stays
-    zero, so shifting that row on the portable path would break the parity
-    between the two.
+    zero. The per-edge route must preserve that row as well.
     """
     descriptor = make_charge_descriptor()
-    type_embedding = descriptor.type_embedding.call()
-    atype = np.array([0, 1, descriptor.ntypes], dtype=np.int64)
-    type_shift, _pair_hidden_bias = descriptor.charge_spin_embedding.call(
-        CATION_TRIPLET
+    type_embedding = descriptor.type_embedding()
+    atype = torch.tensor([0, 1, descriptor.ntypes], device=type_embedding.device)
+    type_shift, _pair_hidden_bias = descriptor.charge_spin_embedding(
+        descriptor.mean.new_tensor(CATION_TRIPLET)
     )
     features = descriptor.build_center_type_features(
         type_embedding,
         atype,
-        np.broadcast_to(type_shift, (atype.size, descriptor.channels)),
+        type_shift.expand(len(atype), -1),
     )
-    np.testing.assert_array_equal(features[2], np.zeros(descriptor.channels))
-    assert not np.allclose(features[0], type_embedding[0])
+    assert not torch.count_nonzero(features[2])
+    assert not torch.allclose(features[0], type_embedding[0])

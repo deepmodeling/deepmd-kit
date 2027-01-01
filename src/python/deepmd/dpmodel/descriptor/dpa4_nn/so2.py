@@ -38,8 +38,8 @@ from deepmd.dpmodel.binding import (
     set_buffer,
     set_parameter,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    Identity,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -2323,7 +2323,7 @@ class SO2Convolution(NativeOP):
                     )
                 )
             else:
-                inter_norms.append(layers(self).Identity())
+                inter_norms.append(Identity())
         self.so2_inter_norms = module_list(self, inter_norms)
 
         # === Step 4. Intermediate non-linearity (the last layer stays linear) ===
@@ -2332,7 +2332,7 @@ class SO2Convolution(NativeOP):
         non_linearities: list[NativeOP] = []
         for i in range(self.mixing_layers):
             if i >= self.mixing_layers - 1:
-                non_linearities.append(layers(self).Identity())
+                non_linearities.append(Identity())
             elif self.s2_activation:
                 non_linearities.append(
                     self._s2_grid_cls(

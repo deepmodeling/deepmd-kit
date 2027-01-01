@@ -13,6 +13,7 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -29,12 +30,11 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
-    get_activation_fn,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -56,6 +56,17 @@ if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
     )
+
+
+class _ScalarActivation(torch.nn.Module):
+    """Traceable scalar activation at a fixed position in the radial network."""
+
+    def __init__(self, activation_function: str) -> None:
+        super().__init__()
+        self.activation_function = activation_function
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return get_activation_fn(self.activation_function)(x)
 
 
 class RadialMLP(NativeOP):
@@ -91,7 +102,6 @@ class RadialMLP(NativeOP):
     """
 
     _norm_cls = RMSNorm
-    _activation = staticmethod(get_activation_fn)
 
     def __init__(
         self,
@@ -112,10 +122,9 @@ class RadialMLP(NativeOP):
         self.radial_norm = bool(radial_norm)
 
         modules: list[Any] = []
-        linear_cls = layers(self).NativeLayer
         n_layers = len(mlp_layers)
         for i in range(n_layers - 1):
-            linear = linear_cls(
+            linear = NativeLayer(
                 mlp_layers[i],
                 mlp_layers[i + 1],
                 bias=False,
@@ -135,7 +144,7 @@ class RadialMLP(NativeOP):
                         trainable=trainable,
                     )
                 )
-            modules.append(self._activation(self.activation_function))
+            modules.append(_ScalarActivation(self.activation_function))
 
         self.net = module_list(self, modules)
 

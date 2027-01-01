@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Query neighborhoods with vacant, type-dependent embedding slots."""
 
-import numpy as np
 import pytest
 
 
@@ -9,9 +8,6 @@ def test_query_vacancies() -> None:
     """A partial or empty query row must be independent of source atom order."""
     import torch
 
-    from deepmd.dpmodel.model.density_model import (
-        DensityModel,
-    )
     from deepmd.execution.bindings.factory import (
         get_model,
     )
@@ -75,8 +71,7 @@ def test_query_vacancies() -> None:
     with pytest.raises(ValueError, match="reserved grid type"):
         model.change_type_map(["X", "O", "H"])
     assert model.get_type_map() == ["O", "H", "X"]
-    reference = DensityModel.deserialize(model.serialize())
-    result = reference(**{key: value.cpu().numpy() for key, value in inputs.items()})
-    np.testing.assert_allclose(
-        result["density"], density.detach().cpu().numpy(), rtol=0, atol=1e-11
+    restored = type(model).deserialize(model.serialize()).to(device).eval()
+    torch.testing.assert_close(
+        restored(**inputs)["density"], density, rtol=0, atol=1e-11
     )

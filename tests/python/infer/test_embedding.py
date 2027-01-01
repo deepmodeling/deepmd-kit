@@ -23,7 +23,6 @@ import torch
 from deepmd.cli.main import (
     main,
 )
-from deepmd.dpmodel.model.base_model import BaseModel as DPBaseModel
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
@@ -284,10 +283,10 @@ def test_compressed_empty_frames(
     np.testing.assert_array_equal(structural_feature, 0.0)
 
 
-def test_dpa4_frozen_model_and_dpmodel(
+def test_dpa4_frozen_and_direct_graph_embeddings(
     dpa4_models: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A frozen model and the NumPy dpmodel give the embeddings of the checkpoint.
+    """A frozen model and the direct graph reproduce the checkpoint embeddings.
 
     The frozen model evaluates one frame per batch, so its frame and atomic
     parameters are split along with the frames.
@@ -308,25 +307,30 @@ def test_dpa4_frozen_model_and_dpmodel(
     assert evaluate.call_count == 2
     _assert_embeddings_close(frozen, expected, rtol=1e-12, atol=1e-12)
 
-    # The dpmodel atomic model takes the same graph in NumPy.
-    model = DPBaseModel.deserialize(copy.deepcopy(dpa4_models["data"]["model"]))
+    model = deserialize_export_model(dpa4_models["data"]).cpu().eval()
+    types = torch.from_numpy(_ATYPES)
     graph = build_neighbor_graph(
-        _COORDS, _ATYPES, _CELLS, model.get_rcut(), canonicalize=True
+        torch.from_numpy(_COORDS),
+        types,
+        torch.from_numpy(_CELLS),
+        model.get_rcut(),
+        canonicalize=True,
     )
-    ret = model.atomic_model.forward_common_embedding_graph(
-        graph,
-        _ATYPES.reshape(-1),
-        fparam=_FPARAM,
-        aparam=_APARAM.reshape(-1, 1),
-        charge_spin=_CHARGE_SPIN,
-    )
+    with torch.no_grad():
+        ret = model.atomic_model.forward_common_embedding_graph(
+            graph,
+            types.reshape(-1),
+            fparam=torch.from_numpy(_FPARAM),
+            aparam=torch.from_numpy(_APARAM).reshape(-1, 1),
+            charge_spin=torch.from_numpy(_CHARGE_SPIN),
+        )
     nframes, natoms = _ATYPES.shape
-    numpy_embeddings = (
+    direct = (
         ret["descriptor"].reshape(nframes, natoms, -1),
         ret["atomic_feature"].reshape(nframes, natoms, -1),
         ret["structural_feature"],
     )
-    _assert_embeddings_close(numpy_embeddings, expected, rtol=1e-10, atol=1e-12)
+    _assert_embeddings_close(direct, expected, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.usefixtures("isolated_logging")

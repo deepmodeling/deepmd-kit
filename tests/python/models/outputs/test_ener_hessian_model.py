@@ -13,9 +13,6 @@ import torch
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.descriptor import DescrptSeA as DPDescrptSeA
-from deepmd.dpmodel.fitting import InvarFitting as DPInvarFitting
-from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
 )
@@ -24,6 +21,12 @@ from deepmd.execution.bindings.factory import (
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
+)
+from deepmd.execution.descriptors import (
+    DescrptSeA,
+)
+from deepmd.execution.heads import (
+    InvarFitting,
 )
 from deepmd.execution.runtime import (
     env,
@@ -85,10 +88,9 @@ class TestHessianModel:
     sel: typing.ClassVar[list[int]] = [10, 10]
     nt = 2
 
-    def _build_models(self, nv: int) -> None:
-        """Build hessian-enabled and plain models with the given nv."""
+    def _build_model(self, nv: int) -> EnergyModel:
         type_map = ["foo", "bar"]
-        ds_dp = DPDescrptSeA(
+        descriptor = DescrptSeA(
             self.rcut,
             self.rcut_smth,
             self.sel,
@@ -96,27 +98,23 @@ class TestHessianModel:
             axis_neuron=2,
             seed=2,
         )
-        ft_dp = DPInvarFitting(
+        fitting = InvarFitting(
             "energy",
             self.nt,
-            ds_dp.get_dim_out(),
+            descriptor.get_dim_out(),
             nv,
-            mixed_types=ds_dp.mixed_types(),
+            mixed_types=descriptor.mixed_types(),
             numb_fparam=2,
             numb_aparam=3,
             neuron=[4, 4, 4],
             seed=3,
         )
-        md_dp = DPEnergyModel(ds_dp, ft_dp, type_map=type_map)
-        serialized = md_dp.serialize()
-        self.model_hess = EnergyModel.deserialize(serialized).to(env.DEVICE)
-        self.model_hess.enable_hessian()
-        self.model_valu = EnergyModel.deserialize(serialized).to(env.DEVICE)
+        return EnergyModel(descriptor, fitting, type_map=type_map).to(env.DEVICE)
 
     @pytest.mark.parametrize("nv", [1, 2])  # number of energy components
     def test_hessian(self, nv: int) -> None:
-        """Analytical hessian from forward() must match finite-difference hessian."""
-        self._build_models(nv)
+        """Compare the Cartesian Hessian with central differences of the same energy."""
+        model = self._build_model(nv)
         delta = 5e-4
         natoms = self.nloc
         nf = self.nf
@@ -151,14 +149,11 @@ class TestHessianModel:
         )
         # Coordinate gradients provide forces, virials and Hessians.
         coord = coord.requires_grad_(True)
-        ret_dict0 = self.model_hess.forward(
-            coord, atype, box=cell, fparam=fparam, aparam=aparam
-        )
-        ret_dict1 = self.model_valu.forward(
-            coord, atype, box=cell, fparam=fparam, aparam=aparam
-        )
-        torch.testing.assert_close(ret_dict0["energy"], ret_dict1["energy"])
-        actual = to_numpy_array(ret_dict0["hessian"])
+        plain = model(coord, atype, box=cell, fparam=fparam, aparam=aparam)
+        model.enable_hessian()
+        result = model(coord, atype, box=cell, fparam=fparam, aparam=aparam)
+        torch.testing.assert_close(result["energy"], plain["energy"])
+        actual = to_numpy_array(result["hessian"])
         width = natoms * 3
         shape = (nf, width, width) if nv == 1 else (nf, nv, width, width)
         assert actual.shape == shape
@@ -169,7 +164,7 @@ class TestHessianModel:
                 def expand(value: torch.Tensor) -> torch.Tensor:
                     return value[frame].expand(x.shape[0], *value.shape[1:])
 
-                result = self.model_valu(
+                result = model(
                     torch.as_tensor(x, device=atype.device),
                     expand(atype),
                     box=expand(cell),
@@ -183,12 +178,14 @@ class TestHessianModel:
         np.testing.assert_almost_equal(reference.reshape(shape), actual, decimal=6)
 
     def test_output_def(self) -> None:
-        """Output defs: r_hessian flag and DERV_R_DERV_R category."""
-        self._build_models(nv=1)
-        assert self.model_hess.atomic_output_def()["energy"].r_hessian
-        assert not self.model_valu.atomic_output_def()["energy"].r_hessian
-        assert self.model_hess.model_output_def()["energy"].r_hessian
+        """Enabling curvature leaves the fitting definition unchanged."""
+        model = self._build_model(nv=1)
+        plain = model.atomic_output_def()
+        model.enable_hessian()
+        assert model.atomic_output_def()["energy"].r_hessian
+        assert not plain["energy"].r_hessian
+        assert model.model_output_def()["energy"].r_hessian
         assert (
-            self.model_hess.model_output_def()["energy_derv_r_derv_r"].category
+            model.model_output_def()["energy_derv_r_derv_r"].category
             == OutputVariableCategory.DERV_R_DERV_R
         )

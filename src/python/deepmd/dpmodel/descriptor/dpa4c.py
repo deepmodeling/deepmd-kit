@@ -72,10 +72,8 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SUPPORT,
     drop_retired_descriptor_options,
 )
-from deepmd.dpmodel.nn import (
-    layers,
-)
 from deepmd.dpmodel.nn.network import (
+    NativeLayer,
     resolve_swiglu_hidden_width,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -305,7 +303,6 @@ class DescrptDPA4C(BaseDescriptor):
     _components = dpa4c_nn
     _type_tables = type_tables
     _radial = radial
-    _mlp_cls = SwiGLUMLP
     _contact_clamp_cls = ContactClamp
     _pair_exclusions_cls = PairExclusions
     _ENVELOPE_EXPONENT = 5
@@ -497,7 +494,7 @@ class DescrptDPA4C(BaseDescriptor):
             exponent=0,
             trainable=self.trainable,
         )
-        self.radial_embedding = self._mlp_cls(
+        self.radial_embedding = SwiGLUMLP(
             [self.n_radial, radial_hidden, self.channels],
             precision=self.precision,
             trainable=self.trainable,
@@ -506,7 +503,7 @@ class DescrptDPA4C(BaseDescriptor):
         # The mode profiles branch off the shared radial hidden state, so the
         # residual costs one linear head rather than a second trunk.
         self.radial_mode_head = (
-            layers(self).NativeLayer(
+            NativeLayer(
                 radial_hidden,
                 self.radial_modes,
                 bias=False,
@@ -2064,22 +2061,26 @@ class DescrptDPA4C(BaseDescriptor):
         geometry_dtype = get_xp_precision(xp, self.geometry_precision)
         # Construct relative edge vectors in float64 before casting to geometry
         # precision so global coordinate translations cancel cleanly.
-        coord = xp.asarray(frame["coord"], dtype=xp.float64, device=device)
-        atype = xp.asarray(frame["atype"], device=device)
+        coord = xp_asarray_nodetach(xp, frame["coord"], dtype=xp.float64, device=device)
+        atype = xp_asarray_nodetach(xp, frame["atype"], device=device)
         box = (
             None
             if frame["box"] is None
-            else xp.asarray(frame["box"], dtype=xp.float64, device=device)
+            else xp_asarray_nodetach(xp, frame["box"], dtype=xp.float64, device=device)
         )
         spin = (
             None
             if frame["spin"] is None
-            else xp.asarray(frame["spin"], dtype=geometry_dtype, device=device)
+            else xp_asarray_nodetach(
+                xp, frame["spin"], dtype=geometry_dtype, device=device
+            )
         )
         charge_spin = (
             None
             if frame["charge_spin"] is None
-            else xp.asarray(frame["charge_spin"], dtype=type_table.dtype, device=device)
+            else xp_asarray_nodetach(
+                xp, frame["charge_spin"], dtype=type_table.dtype, device=device
+            )
         )
         graph = build_neighbor_graph(
             coord, atype, box, self.get_rcut(), pair_excl=frame["pair_excl"]

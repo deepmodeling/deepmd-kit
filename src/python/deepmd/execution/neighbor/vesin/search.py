@@ -19,15 +19,15 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.device import (
+    host_tensor,
+    resolve_device,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
-    resolve_device,
 )
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
-)
-from deepmd.execution.runtime.tensor import (
-    host_tensor,
 )
 
 if TYPE_CHECKING:

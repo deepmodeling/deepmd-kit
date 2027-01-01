@@ -37,12 +37,14 @@ from typing import (
 
 import torch
 
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.execution.runtime.cxx_op import (
     has_op,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
-    resolve_device,
 )
 from deepmd.execution.runtime.policy import (
     BOOL_ENV_VALUES,

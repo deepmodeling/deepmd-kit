@@ -2,13 +2,20 @@
 """Independent slope and curvature checks for tabulated embeddings."""
 
 import unittest
+from copy import (
+    deepcopy,
+)
 
 import numpy as np
 import pytest
+import torch
 from numpy.polynomial import (
     Polynomial,
 )
 
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
+)
 from deepmd.dpmodel.compression.tables import (
     activation_derivatives,
     build_tables,
@@ -26,13 +33,21 @@ from deepmd.dpmodel.descriptor.se_t import (
 from deepmd.dpmodel.descriptor.se_t_tebd import (
     DescrptSeTTebd,
 )
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
+)
 from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
-    get_activation_fn,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
+
+
+def _evaluate_embedding(network: EmbeddingNet, points: np.ndarray) -> np.ndarray:
+    """Evaluate the uncompressed network at the query precision."""
+    inputs = torch.as_tensor(points, device=network[0].w.device)
+    return to_numpy_array(deepcopy(network).to(dtype=inputs.dtype)(inputs))
 
 
 @pytest.mark.parametrize(
@@ -48,7 +63,7 @@ def test_half_precision_spline_endpoint(
     descriptor.enable_compression(radius, 5, stride, 10 * stride)
     tables, info = descriptor.compress_data, descriptor.compress_info
     points = info[0][1:3, None].astype(PRECISION_DICT[precision])
-    expected = descriptor.embeddings[0](points.astype(np.float64))
+    expected = _evaluate_embedding(descriptor.embeddings[0], points.astype(np.float64))
     result = tabulate_points(tables, info, points)
     np.testing.assert_array_equal(result, expected.astype(points.dtype))
     assert result.dtype == points.dtype
@@ -99,13 +114,14 @@ def test_strict_tanh_chain_rule() -> None:
     points = np.array([[-1.0], [0.0], [1.0]])
     values, slope, curvature = embedding_derivatives(network, xp.asarray(points))
     first, second = network.layers
-    x = points @ first.w + first.b
+    w1, w2 = to_numpy_array(first.w), to_numpy_array(second.w)
+    x = points @ w1 + to_numpy_array(first.b)
     y = np.tanh(x)
-    dy = first.w / np.cosh(x) ** 2
-    d2y = -2 * y * first.w * dy
-    z = y @ second.w + second.b
-    dz = dy @ second.w
-    d2z = d2y @ second.w
+    dy = w1 / np.cosh(x) ** 2
+    d2y = -2 * y * w1 * dy
+    z = y @ w2 + to_numpy_array(second.b)
+    dz = dy @ w2
+    d2z = d2y @ w2
     np.testing.assert_allclose(values, y + np.tanh(z), atol=1e-10)
     np.testing.assert_allclose(slope, dy + dz / np.cosh(z) ** 2, atol=1e-10)
     np.testing.assert_allclose(
@@ -188,7 +204,9 @@ class TestInterpolationBoundaries(unittest.TestCase):
                         np.testing.assert_array_equal(bounds[:3], [-25, 25, 125])
                 points = np.array([[0.0], [1.0], [25.0]], dtype=std.dtype)
                 actual = tabulate_points(tables, info, points, angular=True)
-                np.testing.assert_allclose(actual, network.call(points), atol=1e-6)
+                np.testing.assert_allclose(
+                    actual, _evaluate_embedding(network, points), atol=1e-6
+                )
 
     def test_angular_grid_preserves_stored_interval_counts(self) -> None:
         """A double-precision query uses the rows of a single-precision table."""
@@ -198,7 +216,7 @@ class TestInterpolationBoundaries(unittest.TestCase):
         tables, info = build_tables(descriptor, 1.0, 2, 0.004, 0.04, -1, angular=True)
         points = info[0][:3].astype(np.float64)[:, None]
         actual = tabulate_points(tables, info, points, angular=True)
-        expected = descriptor.embeddings[(0, 0)].call(points)
+        expected = _evaluate_embedding(descriptor.embeddings[(0, 0)], points)
         self.assertEqual(actual.dtype, points.dtype)
         np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
 
@@ -230,7 +248,7 @@ class TestInterpolationBoundaries(unittest.TestCase):
                         [end],
                     ]
                 )
-                expected = descriptor.embeddings[(0, 0)].call(points)
+                expected = _evaluate_embedding(descriptor.embeddings[(0, 0)], points)
                 actual = tabulate_points(tables, info, points, angular=True)
                 np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-9)
 
@@ -272,7 +290,7 @@ class TestInterpolationBoundaries(unittest.TestCase):
             )
             np.testing.assert_allclose(
                 tabulate_points(tables, info, points),
-                descriptor.embeddings[0](points),
+                _evaluate_embedding(descriptor.embeddings[0], points),
                 rtol=0.0,
                 atol=atol,
             )
@@ -295,7 +313,7 @@ class TestInterpolationBoundaries(unittest.TestCase):
             [[np.nextafter(np.float64(hi), np.float64(lo))], [np.float64(hi)]]
         )
         actual = tabulate_points(tables, info, points)
-        expected = descriptor.embeddings[0](points)
+        expected = _evaluate_embedding(descriptor.embeddings[0], points)
         jump = float(np.max(np.abs(actual[1] - actual[0])))
         self.assertLess(jump, 1.5e-6)
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.5e-6)

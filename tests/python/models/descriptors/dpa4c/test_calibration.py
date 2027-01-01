@@ -3,12 +3,14 @@
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
     build_neighbor_graph,
+)
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
 )
 
 from .support import (
@@ -37,15 +39,15 @@ def test_roundtrip_preserves_calibrated_masses_and_output() -> None:
     # other invariant carries, so only these coordinates take a mean.
     geometry_end = descriptor.get_dim_out() - descriptor.channels
     mass = slice(geometry_end - 2, geometry_end)
-    assert np.all(descriptor.mean[mass] > 0.0)
-    np.testing.assert_array_equal(np.delete(descriptor.mean, mass), 0.0)
+    assert (descriptor.mean[mass] > 0.0).all()
+    assert torch.count_nonzero(descriptor.mean) == 2
 
     data = descriptor.serialize()
     restored = DescrptDPA4C.deserialize(data)
     result = evaluate(restored)
-    np.testing.assert_array_equal(result, reference)
-    np.testing.assert_array_equal(restored.mean, descriptor.mean)
-    np.testing.assert_array_equal(restored.stddev, descriptor.stddev)
+    assert torch.equal(result, reference)
+    assert torch.equal(restored.mean, descriptor.mean)
+    assert torch.equal(restored.stddev, descriptor.stddev)
 
 
 def periodic_sample(
@@ -57,6 +59,15 @@ def periodic_sample(
         "atype": np.tile(types, (frames, 1)),
         "box": np.tile(np.eye(3).reshape(1, 9) * cell, (frames, 1)),
     }
+
+
+def periodic_graph(
+    sample: dict[str, np.ndarray], cutoff: float
+) -> tuple[NeighborGraph, torch.Tensor]:
+    coord = torch.from_numpy(sample["coord"])
+    atype = torch.from_numpy(sample["atype"])
+    box = torch.from_numpy(sample["box"])
+    return build_neighbor_graph(coord, atype, box, cutoff), atype.flatten()
 
 
 def magnetic_sample() -> dict[str, np.ndarray]:
@@ -95,18 +106,16 @@ def test_calibration_of_magnetic_moments_and_spin_coordinates() -> None:
     # Every spin coordinate activates on a magnetic corpus, so none of them
     # falls back to the identity preconditioner, and none is driven to the
     # extreme gain of an unanchored spin table.
-    assert np.all(stddev > 0.0)
-    assert not np.any(stddev == 1.0)
+    assert (stddev > 0.0).all()
+    assert not (stddev == 1.0).any()
     assert float(stddev.max() / stddev.min()) < 1.0e4
 
     # Both input packings calibrate the same observed moments.
     renamed = sample.copy()
     renamed["model_spin"] = renamed.pop("spin")
     other = calibrated_descriptor([renamed])
-    np.testing.assert_array_equal(
-        other.spin.spin_reference, descriptor.spin.spin_reference
-    )
-    np.testing.assert_array_equal(other.stddev, descriptor.stddev)
+    assert torch.equal(other.spin.spin_reference, descriptor.spin.spin_reference)
+    assert torch.equal(other.stddev, descriptor.stddev)
 
 
 def test_calibration_rejects_a_corpus_without_moments() -> None:
@@ -118,6 +127,7 @@ def test_calibration_rejects_a_corpus_without_moments() -> None:
         calibrated_descriptor([sample])
 
 
+@torch.no_grad()
 def test_sparse_moments_keep_half_precision_spin_features_finite() -> None:
     """A single active moment gives a quartic response outside the FP16 range."""
     grid = np.indices((4, 2, 2)).reshape(3, -1).T * 1.15
@@ -136,37 +146,43 @@ def test_sparse_moments_keep_half_precision_spin_features_finite() -> None:
         seed=1,
     )
     descriptor.compute_input_stats([{"coord": coord, "atype": atype, "spin": spin}])
-    np.testing.assert_array_equal(descriptor.spin.spin_reference, [1 / 32, 1.0])
+    reference = descriptor.spin.spin_reference
+    assert torch.equal(reference, reference.new_tensor([1 / 32, 1.0]))
     block = descriptor.spin_output_slice()
-    np.testing.assert_array_equal(descriptor.stddev[block], 1.0)
-    graph = build_neighbor_graph(coord[:1], atype[:1], None, descriptor.get_rcut())
-    closed = descriptor.call_graph(graph, atype[0], spin=spin[0]).invariant
-    np.testing.assert_array_equal(closed[:, block], 0.0)
-    descriptor.spin.spin_gate[...] = 1 / 1024
-    opened = descriptor.call_graph(graph, atype[0], spin=spin[0]).invariant
-    assert np.isfinite(opened).all()
+    assert (descriptor.stddev[block] == 1.0).all()
+    types = torch.from_numpy(atype[:1])
+    moments = torch.from_numpy(spin[0])
+    graph = build_neighbor_graph(
+        torch.from_numpy(coord[:1]), types, None, descriptor.get_rcut()
+    )
+    closed = descriptor.call_graph(graph, types[0], spin=moments).invariant
+    assert not torch.count_nonzero(closed[:, block])
+    descriptor.spin.spin_gate.fill_(1 / 1024)
+    opened = descriptor.call_graph(graph, types[0], spin=moments).invariant
+    assert torch.isfinite(opened).all()
     # One nonzero neighbor makes the quadrupole self-contraction the
     # square of the first weighted sum of squared spin norms.
     width = descriptor.spin.vector_width
     gram = opened[:, block][:, width * (width + 1) // 2 + 1]
     magnitude = opened[:, block][:, -2 * descriptor.spin.spin_channels]
     assert gram.max() * 1024 > np.finfo(np.float16).max
-    np.testing.assert_allclose(gram, magnitude**2 * 1024, rtol=1e-6)
+    torch.testing.assert_close(gram, magnitude**2 * 1024, rtol=1e-6, atol=0)
 
 
 def test_narrow_types_select_the_same_pairs_in_calibration_and_inference() -> None:
-    types = ATYPE + 16
-    graph = build_neighbor_graph(COORD, types, None, CONFIG["rcut"])
+    types = torch.from_numpy(ATYPE + 16)
+    coord = torch.from_numpy(COORD)
+    graph = build_neighbor_graph(coord, types, None, CONFIG["rcut"])
     for excluded in ([], [(16, 17)]):
         descriptor = DescrptDPA4C(**{**CONFIG, "ntypes": 18}, exclude_types=excluded)
-        descriptor.compute_input_stats([{"coord": COORD, "atype": types}])
+        descriptor.compute_input_stats([{"coord": coord, "atype": types}])
         reference = descriptor.call_graph(graph, types[0]).invariant
-        expected_scale = descriptor.stddev.copy()
-        for dtype in (np.int8, np.uint8):
-            narrow = types.astype(dtype)
-            descriptor.compute_input_stats([{"coord": COORD, "atype": narrow}])
-            np.testing.assert_array_equal(descriptor.stddev, expected_scale)
-            np.testing.assert_array_equal(
+        expected_scale = descriptor.stddev.clone()
+        for dtype in (torch.int8, torch.uint8):
+            narrow = types.to(dtype)
+            descriptor.compute_input_stats([{"coord": coord, "atype": narrow}])
+            assert torch.equal(descriptor.stddev, expected_scale)
+            assert torch.equal(
                 descriptor.call_graph(graph, narrow[0]).invariant, reference
             )
 
@@ -180,11 +196,11 @@ def test_charge_calibration_broadcasts_single_pairs() -> None:
     for condition in (pair, pair[0]):
         broadcast = make_charge_descriptor()
         broadcast.compute_input_stats([{**sample, "charge_spin": condition}])
-        np.testing.assert_array_equal(broadcast.mean, explicit.mean)
-        np.testing.assert_array_equal(broadcast.stddev, explicit.stddev)
+        assert torch.equal(broadcast.mean, explicit.mean)
+        assert torch.equal(broadcast.stddev, explicit.stddev)
     default = make_charge_descriptor()
     default.compute_input_stats([sample])
-    assert not np.allclose(explicit.stddev, default.stddev)
+    assert not torch.allclose(explicit.stddev, default.stddev)
 
 
 def test_calibration_samples_each_frame_charge_state() -> None:
@@ -196,23 +212,19 @@ def test_calibration_samples_each_frame_charge_state() -> None:
 
     # Read the complete batch with explicit frame conditions. Calibration
     # draws single frames and must associate each one with the same state.
-    graph = build_neighbor_graph(
-        sample["coord"], sample["atype"], sample["box"], descriptor.get_rcut()
-    )
-    features = descriptor.call_graph(
-        graph, sample["atype"].reshape(-1), charge_spin=states
-    ).invariant
+    graph, types = periodic_graph(sample, descriptor.get_rcut())
+    conditions = torch.from_numpy(states)
+    features = descriptor.call_graph(graph, types, charge_spin=conditions).invariant
     with pytest.raises(ValueError, match="charge_spin"):
-        descriptor.call_graph(graph, sample["atype"].reshape(-1), charge_spin=states.T)
+        descriptor.call_graph(graph, types, charge_spin=conditions.T)
     with pytest.raises(ValueError, match="charge_spin"):
         descriptor.compute_input_stats([{**sample, "charge_spin": states.T}])
     geometry = features[:, : -descriptor.channels]
-    table = descriptor.type_embedding.call()[: descriptor.ntypes]
-    target = np.sqrt(np.mean(table**2))
-    np.testing.assert_allclose(
-        np.sqrt(np.mean(geometry**2, axis=0)), target, rtol=1e-12
-    )
-    np.testing.assert_allclose(geometry[:, -2:].mean(axis=0), 0.0, atol=1e-12)
+    table = descriptor.type_embedding()[: descriptor.ntypes]
+    target = table.square().mean().sqrt()
+    rms = geometry.square().mean(dim=0).sqrt()
+    torch.testing.assert_close(rms, target.expand_as(rms), rtol=1e-12, atol=0)
+    assert (geometry[:, -2:].mean(dim=0).abs() < 1e-12).all()
 
 
 def floor_descriptor(density_floor: float) -> DescrptDPA4C:
@@ -230,10 +242,10 @@ def test_calibration_resolves_small_changes_in_neighbor_mass() -> None:
     descriptor.compute_input_stats([{"coord": coord, "atype": types}])
     features = evaluate(descriptor, coord, types)
     masses = features[:, :, -descriptor.channels - 2 : -descriptor.channels]
-    table = descriptor.type_embedding.call()[: descriptor.ntypes]
-    target = np.sqrt(np.mean(table**2))
-    np.testing.assert_allclose(masses[0], target)
-    np.testing.assert_allclose(masses[1], -target)
+    table = descriptor.type_embedding()[: descriptor.ntypes]
+    target = table.square().mean().sqrt().expand_as(masses[0])
+    torch.testing.assert_close(masses[0], target, rtol=1e-7, atol=0)
+    torch.testing.assert_close(masses[1], -target, rtol=1e-7, atol=0)
     data = descriptor.serialize()
     data["@variables"]["stddev"][0] = np.inf
     with pytest.raises(ValueError, match="scales"):
@@ -276,7 +288,7 @@ def test_calibrated_floor_uses_mean_squared_envelope_mass() -> None:
         with pytest.raises(ValueError, match="envelope_mass"):
             DescrptDPA4C.deserialize(record)
     assert restored.density_floor == 8.0
-    np.testing.assert_array_equal(restored.envelope_mass, descriptor.envelope_mass)
+    assert torch.equal(restored.envelope_mass, descriptor.envelope_mass)
     assert restored._degree_floor() == pytest.approx(descriptor._degree_floor())
 
 
@@ -335,8 +347,8 @@ def test_calibration_ignores_condition_placeholders_and_padding() -> None:
             }
         ]
     )
-    np.testing.assert_array_equal(placeholder_desc.mean, default_desc.mean)
-    np.testing.assert_array_equal(placeholder_desc.stddev, default_desc.stddev)
+    assert torch.equal(placeholder_desc.mean, default_desc.mean)
+    assert torch.equal(placeholder_desc.stddev, default_desc.stddev)
 
     # A placeholder spin with find_spin=False is rejected instead of calibrating on it.
     mag = magnetic_sample()
@@ -355,8 +367,8 @@ def test_calibration_ignores_condition_placeholders_and_padding() -> None:
     padded_desc.compute_input_stats(
         [{"coord": padded_coord, "atype": padded_atype, "box": padded_box}]
     )
-    np.testing.assert_array_equal(padded_desc.mean, default_desc.mean)
-    np.testing.assert_array_equal(padded_desc.stddev, default_desc.stddev)
+    assert torch.equal(padded_desc.mean, default_desc.mean)
+    assert torch.equal(padded_desc.stddev, default_desc.stddev)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
@@ -416,7 +428,7 @@ def test_high_symmetry_and_constant_mass_calibration(precision: str) -> None:
     d_rotated = DescrptDPA4C(**spec)
     d_rotated.compute_input_stats([fcc_rotated])
     # Symmetry-cancelled degrees fall back to rotation- and translation-invariant scales.
-    np.testing.assert_allclose(d_aligned.stddev, d_rotated.stddev, rtol=1e-5, atol=0)
+    torch.testing.assert_close(d_aligned.stddev, d_rotated.stddev, rtol=1e-5, atol=0)
 
     # High-frequency Bessel basis in a single-shell crystal also cancels cleanly.
     bessel_spec = {**spec, "rcut": 3.0, "basis_type": "bessel/fix"}
@@ -424,48 +436,39 @@ def test_high_symmetry_and_constant_mass_calibration(precision: str) -> None:
     d_bessel_a.compute_input_stats([fcc_aligned])
     d_bessel_r = DescrptDPA4C(**bessel_spec)
     d_bessel_r.compute_input_stats([fcc_rotated])
-    np.testing.assert_allclose(d_bessel_a.stddev, d_bessel_r.stddev, rtol=1e-5, atol=0)
+    torch.testing.assert_close(d_bessel_a.stddev, d_bessel_r.stddev, rtol=1e-5, atol=0)
 
     # Displacing one atom by 1e-3 A keeps calibrated features O(1), not 1e13..1e47.
-    disp = fcc_rotated["coord"][:1].copy()
-    disp[0, 0, 0] += 1e-3
-    g_disp = build_neighbor_graph(
-        disp, fcc_rotated["atype"][:1], fcc_rotated["box"][:1], d_rotated.get_rcut()
-    )
-    out = d_rotated.call_graph(g_disp, fcc_rotated["atype"][0]).invariant
-    assert np.isfinite(out).all()
-    assert float(np.max(np.abs(out))) < 50.0
+    displaced = {key: value[:1].copy() for key, value in fcc_rotated.items()}
+    displaced["coord"][0, 0, 0] += 1e-3
+    g_disp, types = periodic_graph(displaced, d_rotated.get_rcut())
+    out = d_rotated.call_graph(g_disp, types).invariant
+    assert torch.isfinite(out).all()
+    assert out.abs().max() < 50.0
 
     # Single-frame crystal has constant neighborhood masses and calibrates cleanly.
     d_single = DescrptDPA4C(**spec)
     d_single.compute_input_stats([fcc_single])
-    assert np.isfinite(d_single.stddev).all() and np.all(d_single.stddev > 0.0)
+    assert torch.isfinite(d_single.stddev).all() and (d_single.stddev > 0.0).all()
 
     # Diamond Si cancels l=1,2 but keeps active l=3 at the exact target RMS.
     d_diamond = DescrptDPA4C(**spec)
     d_diamond.compute_input_stats([diamond_rot])
-    table = d_diamond.type_embedding.call()[:1]
-    target = float(np.sqrt(np.mean(table.astype(np.float64) ** 2)))
-    g_dia = build_neighbor_graph(
-        diamond_rot["coord"],
-        diamond_rot["atype"],
-        diamond_rot["box"],
-        d_diamond.get_rcut(),
-    )
-    dia_feat = d_diamond.call_graph(g_dia, diamond_rot["atype"].reshape(-1)).invariant
+    table = d_diamond.type_embedding()[:1]
+    target = table.double().square().mean().sqrt()
+    g_dia, types = periodic_graph(diamond_rot, d_diamond.get_rcut())
+    dia_feat = d_diamond.call_graph(g_dia, types).invariant
     l3_gram_start = d_diamond.channels + d_diamond.readout.gram_offsets[2]
     l3_gram_end = d_diamond.channels + d_diamond.readout.gram_offsets[3]
-    l3_rms = np.sqrt(
-        np.mean(dia_feat[:, l3_gram_start:l3_gram_end].astype(np.float64) ** 2, axis=0)
-    )
-    np.testing.assert_allclose(l3_rms, target, rtol=1e-5)
+    l3_rms = dia_feat[:, l3_gram_start:l3_gram_end].double().square().mean(dim=0).sqrt()
+    torch.testing.assert_close(l3_rms, target.expand_as(l3_rms), rtol=1e-5, atol=0)
 
     # Isolated atoms with an absolute floor calibrate to finite positive scales.
     d_iso = DescrptDPA4C(**{**spec, "density_floor": 0.0})
     d_iso.compute_input_stats(
         [{"coord": np.zeros((1, 1, 3)), "atype": np.zeros((1, 1), dtype=np.int64)}]
     )
-    assert np.isfinite(d_iso.stddev).all() and np.all(d_iso.stddev > 0.0)
+    assert torch.isfinite(d_iso.stddev).all() and (d_iso.stddev > 0.0).all()
 
 
 def test_half_precision_calibration_preserves_signal_and_rejects_overflow() -> None:
@@ -488,10 +491,13 @@ def test_half_precision_calibration_preserves_signal_and_rejects_overflow() -> N
     d_f32.compute_input_stats([sample])
     d_bf16 = DescrptDPA4C(**spec, precision="bfloat16")
     d_bf16.compute_input_stats([sample])
+    assert d_bf16.envelope_mass.dtype == torch.bfloat16
+    assert torch.isfinite(d_bf16.envelope_mass).all()
+    assert torch.isfinite(d_bf16.stddev).all() and (d_bf16.stddev > 0).all()
     # Geometry-precision evaluation preserves active mass and harmonic scales in bfloat16.
-    np.testing.assert_allclose(
-        d_bf16.stddev.astype(np.float64),
-        d_f32.stddev.astype(np.float64),
+    torch.testing.assert_close(
+        d_bf16.stddev.double(),
+        d_f32.stddev.double(),
         rtol=5e-2,
         atol=0,
     )

@@ -685,7 +685,7 @@ def test_compile_multitask_correctness(
     )
     model = config["model"]
     if shared == "both":
-        # Frozen weights are live buffers. The first task supplies the same
+        # Frozen weights are task inputs. The first task supplies the same
         # tensor twice, while the second needs two independent values.
         for seed in (1, 2, 3):
             model["shared_dict"][f"frozen_{seed}"] = {

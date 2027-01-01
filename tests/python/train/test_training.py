@@ -266,7 +266,6 @@ def test_property_constant_statistics_training(
     from deepmd.dpmodel.array_api import (
         to_numpy_array,
     )
-    from deepmd.dpmodel.model import BaseModel as DPBaseModel
 
     monkeypatch.chdir(tmp_path)
     coords_a = np.array(
@@ -395,11 +394,11 @@ def test_property_constant_statistics_training(
     # Reloading a saved record with zero out_std preserves its stored prediction.
     record = model.serialize()
     record["@variables"]["out_std"] = np.zeros((1, 3, 2))
-    legacy = DPBaseModel.deserialize(record)
-    np.testing.assert_array_equal(legacy.atomic_model.out_std, 0.0)
-    np.testing.assert_allclose(
-        legacy(coords_a[:1], np.array([[0, 1, 1]]))["gap"],
-        [[3.2, 1.0]],
+    legacy = type(model).deserialize(record).to(DEVICE).eval()
+    assert not legacy.atomic_model.out_std.any()
+    torch.testing.assert_close(
+        legacy(coord[:1], atype[:1])["gap"],
+        coord.new_tensor([[3.2, 1.0]]),
         rtol=1e-12,
         atol=1e-12,
     )

@@ -8,10 +8,13 @@ from copy import (
 import numpy as np
 import pytest
 
-from deepmd.config.factory import (
+from deepmd.device import (
+    to_torch_tensor,
+)
+from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.dpmodel.model.spin_model import (
+from deepmd.execution.bindings.models import (
     SpinModel,
 )
 
@@ -68,7 +71,7 @@ def test_change_out_bias(sample: dict[str, np.ndarray], source: str) -> None:
             [sample] if source == "list" else lambda: [sample],
             bias_adjust_mode="set-by-statistic",
         )
-    bias = model.get_out_bias()[0]
+    bias = model.get_out_bias()[0].cpu()
     np.testing.assert_allclose(bias[:2], [[2.0], [1.0]])
     np.testing.assert_array_equal(bias[2:], 0.0)
     assert sample.keys() == original.keys()
@@ -80,15 +83,16 @@ def test_fparam_injected(sample: dict[str, np.ndarray]) -> None:
     """Residual fitting without frame labels uses the explicit reference condition."""
     default = [0.5, 1.0]
     model = _make_spin_model(default)
-    sample["energy"] = model(
-        sample["coord"],
-        sample["atype"],
-        sample["spin"],
-        fparam=np.tile(default, (2, 1)),
-    )["energy"]
-    bias = model.get_out_bias().copy()
-    bias[0, :2, 0] = [1.0, -2.0]
+    reference = model(
+        to_torch_tensor(sample["coord"]),
+        to_torch_tensor(sample["atype"]),
+        to_torch_tensor(sample["spin"]),
+        fparam=to_torch_tensor(np.tile(default, (2, 1))),
+    )
+    sample["energy"] = reference["energy"].detach().cpu().numpy()
+    bias = model.get_out_bias().clone()
+    bias[0, :2, 0] = bias.new_tensor([1.0, -2.0])
     model.set_out_bias(bias)
     model.change_out_bias(lambda: [sample])
-    np.testing.assert_allclose(model.get_out_bias(), 0.0, atol=1e-12)
+    np.testing.assert_allclose(model.get_out_bias().cpu(), 0.0, atol=1e-12)
     assert "fparam" not in sample

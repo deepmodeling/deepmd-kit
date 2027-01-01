@@ -18,7 +18,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
     edge_cache_to_dtype,
     restrict_edge_cache,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
+from deepmd.execution.descriptors.dpa4_nn.radial import (
     RadialBasis,
 )
 
@@ -28,7 +28,7 @@ def test_bessel_curvature_at_contact(precision: str) -> None:
     """The Bessel limit sin(kr)/r has first derivative zero and curvature -k³/3."""
     import torch
 
-    basis = RadialBasis(6.0, n_radial=1, exponent=0, precision=precision)
+    basis = RadialBasis(6.0, n_radial=1, exponent=0, precision=precision).cpu()
     radius = torch.tensor(
         [[0.0], [1.0e-7]], dtype=getattr(torch, precision), requires_grad=True
     )

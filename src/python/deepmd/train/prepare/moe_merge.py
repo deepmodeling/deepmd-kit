@@ -55,7 +55,6 @@ def moe_merge(
     NotImplementedError
         If the model is not built from one top-level descriptor and fitting.
     """
-    from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
     from deepmd.dpmodel.model.expert_merge import (
         merge_experts,
         merged_model_params,
@@ -66,10 +65,6 @@ def moe_merge(
     )
     from deepmd.execution.bindings.factory import (
         restore_model_state,
-    )
-    from deepmd.execution.bindings.records import (
-        deserialize_export_model,
-        serialize_model,
     )
     from deepmd.execution.bindings.state import (
         ModelState,
@@ -92,7 +87,7 @@ def moe_merge(
             f"'{input_file}' is a single-task checkpoint."
         )
 
-    # === Step 2. Merge the experts on the array-API model ===
+    # === Step 2. Fold the selected task at fixed conditions ===
     elements = list(elements or [])
     if ALL_ELEMENTS in elements and len(elements) > 1:
         raise ValueError(
@@ -102,16 +97,12 @@ def moe_merge(
         charge_spin=charge_spin,
         elements=ALL_ELEMENTS if elements == [ALL_ELEMENTS] else tuple(elements),
     )
-    record = serialize_model(restore_model_state(selected.state), selected.params)
-    merged = BaseModelDP.deserialize(record["model"])
+    merged = restore_model_state(selected.state)
     merge_experts(merged, scenario)
 
-    # === Step 3. Build the merged model from its parameters ===
+    # === Step 3. Save the merged definition and state without training progress ===
     params = merged_model_params(selected.params, merged)
-    record["model"] = merged.serialize()
-    record["model_def_script"] = params
-    result = deserialize_export_model(record)
-    state = ModelState(result, model_params=params).state_dict()
+    state = ModelState(merged, model_params=params).state_dict()
     with staged_file_path(output) as staged:
         torch.save({"model": state}, staged)
     log.info(

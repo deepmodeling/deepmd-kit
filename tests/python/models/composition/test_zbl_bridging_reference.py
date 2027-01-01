@@ -1,24 +1,32 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Analytical bridging, energy calibration and portable model records."""
+"""Analytical bridging, energy calibration and model checkpoints."""
 
 import copy
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.config.factory import (
-    get_model,
+from deepmd.device import (
+    to_torch_tensor,
 )
-from deepmd.dpmodel.atomic_model.inner_potential import (
+from deepmd.execution.bindings.atomic_model import (
     InnerPotentialAtomicModel,
-)
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
-from deepmd.dpmodel.model import (
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.models import (
     BaseModel,
     EnergyModel,
     LinearEnergyModel,
+)
+from deepmd.infer import (
+    DeepPot,
 )
 
 from ....cases.models.bridging import (
@@ -30,6 +38,9 @@ from ....cases.models.bridging import (
 )
 from ....cases.reference.zbl import (
     ZBLReference,
+)
+from ....cases.training.checkpoints import (
+    _save_pt_checkpoint,
 )
 
 
@@ -49,20 +60,13 @@ def test_single_precision_bridge() -> None:
         config[component]["precision"] = "float32"
     model = get_model(config)
     inner = model.atomic_model.models[1]
-    assert inner.potential.pair_table.dtype == np.float32
+    assert inner.potential.pair_table.dtype == torch.float32
     restored = type(inner).deserialize(inner.serialize())
-    assert restored.potential.pair_table.dtype == np.float32
+    assert restored.potential.pair_table.dtype == torch.float32
 
 
-def test_bridged_energies_and_model_records() -> None:
+def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
     """Check the analytical energy against all open-boundary pairs and restored weights."""
-    from deepmd.dpmodel.serialization import (
-        serialize_model,
-    )
-    from deepmd.infer import (
-        DeepPot,
-    )
-
     coord, atype, box = _close_pair_inputs()
     model = get_model(ZBL_CONFIG)
     atomic = model.atomic_model
@@ -72,30 +76,34 @@ def test_bridged_energies_and_model_records() -> None:
     assert atomic.weights == "sum"
     assert learned.descriptor.contact_clamp.inner == CLAMP
     assert inner.potential.truncation == TRUNCATION
-    assert inner.potential.pair_table.dtype == np.float64
+    assert inner.potential.pair_table.dtype == torch.float64
     baseline = EnergyModel(atomic_model_=learned)
     pair_sum = ZBLReference(TYPE_MAP, TRUNCATION).total(coord[0], atype[0])
     assert pair_sum > 1e-3
-    np.testing.assert_allclose(
-        model(coord, atype)["energy"] - baseline(coord, atype)["energy"],
-        pair_sum,
+    coords, types, cells = map(to_torch_tensor, (coord, atype, box))
+    contribution = model(coords, types)["energy"] - baseline(coords, types)["energy"]
+    torch.testing.assert_close(
+        contribution,
+        torch.full_like(contribution, pair_sum),
         rtol=1e-10,
         atol=1e-10,
     )
-    x, types, cell, expected = periodic_zbl_dimer()
-    np.testing.assert_allclose(
-        model(x, types, box=cell)["energy"] - baseline(x, types, box=cell)["energy"],
-        expected,
+    x, elements, cell, expected = periodic_zbl_dimer()
+    dimer = tuple(map(to_torch_tensor, (x, elements, cell)))
+    contribution = model(*dimer)["energy"] - baseline(*dimer)["energy"]
+    torch.testing.assert_close(
+        contribution,
+        torch.full_like(contribution, expected),
         rtol=1e-10,
         atol=1e-10,
     )
-    periodic = model(coord, atype, box=box)
+    periodic = model(coords, types, box=cells)
     nlh = get_model({**ZBL_CONFIG, "bridging_method": "nlh"})
-    nlh_energy = nlh(coord, atype, box=box)["energy"]
+    nlh_energy = nlh(coords, types, box=cells)["energy"]
     assert abs((periodic["energy"] - nlh_energy).item()) > 1e-6
     for mode, source in (("ZBL", model), ("NLH", nlh)):
         energy = source.call_common(
-            coord, atype, box=box, neighbor_graph_method="dense"
+            coords, types, box=cells, neighbor_graph_method="dense"
         )["energy_redu"]
         data = source.serialize()
         assert data["type"] == "linear"
@@ -104,31 +112,37 @@ def test_bridged_energies_and_model_records() -> None:
         assert isinstance(restored, LinearEnergyModel)
         potential = restored.atomic_model.models[1].potential
         assert potential.mode == mode
-        assert potential.pair_table.dtype == np.float64
-        np.testing.assert_allclose(
+        assert potential.pair_table.dtype == torch.float64
+        torch.testing.assert_close(
             potential.pair_table,
             source.atomic_model.models[1].potential.pair_table,
             rtol=1e-12,
+            atol=0,
         )
-        public = restored(coord, atype, box=box)
-        np.testing.assert_allclose(public["energy"], energy, rtol=1e-12)
-        np.testing.assert_allclose(
-            public["atom_energy"].sum(axis=1), energy, rtol=1e-12
+        public = restored(coords, types, box=cells)
+        torch.testing.assert_close(public["energy"], energy, rtol=1e-12, atol=0)
+        torch.testing.assert_close(
+            public["atom_energy"].sum(dim=1), energy, rtol=1e-12, atol=0
         )
 
     with pytest.raises(ValueError, match="No pretrained weights"):
         model.change_type_map(["O", "Ni", "Cs"])
     assert model.get_type_map() == TYPE_MAP
-    np.testing.assert_array_equal(
-        model(coord, atype, box=box)["energy"], periodic["energy"]
+    torch.testing.assert_close(
+        model(coords, types, box=cells)["energy"], periodic["energy"], rtol=0, atol=0
     )
-
-    with DeepPot(serialize_model(model)) as potential:
+    path = tmp_path / "bridged.pt"
+    _save_pt_checkpoint(model, ZBL_CONFIG, path)
+    with DeepPot(str(path)) as potential:
         total, _, _, atomic_energy, _ = potential.eval(
             coord, box, atype[0], atomic=True
         )
-    np.testing.assert_allclose(total, periodic["energy"], rtol=1e-12)
-    np.testing.assert_allclose(atomic_energy, periodic["atom_energy"], rtol=1e-12)
+    np.testing.assert_allclose(
+        total, periodic["energy"].detach().cpu().numpy(), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        atomic_energy, periodic["atom_energy"].detach().cpu().numpy(), rtol=1e-12
+    )
 
 
 def test_bridged_preset_belongs_to_output_statistics() -> None:
@@ -138,9 +152,8 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
     am = model.atomic_model
     assert am.preset_out_bias == {"energy": [[2.0], [1.0]]}
     coord, atype, box = _close_pair_inputs()
-    before = model.call_common(coord, atype, box=box, neighbor_graph_method="dense")[
-        "energy_redu"
-    ]
+    inputs = tuple(map(to_torch_tensor, (coord, atype, box)))
+    before = model(*inputs)["energy"]
     sampled = [
         {
             "coord": coord,
@@ -152,14 +165,16 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
         }
     ]
     am.change_out_bias(sampled, bias_adjust_mode="set-by-statistic")
-    np.testing.assert_allclose(np.asarray(am.out_bias).reshape(-1), [2.0, 1.0])
-    after = model.call_common(coord, atype, box=box, neighbor_graph_method="dense")[
-        "energy_redu"
-    ]
-    np.testing.assert_allclose(after - before, 9.0, atol=1e-10)
+    torch.testing.assert_close(
+        am.out_bias.reshape(-1), am.out_bias.new_tensor([2.0, 1.0])
+    )
+    after = model(*inputs)["energy"]
+    torch.testing.assert_close(
+        after - before, torch.full_like(after, 9.0), atol=1e-10, rtol=0
+    )
     loaded = BaseModel.deserialize(model.serialize())
     assert loaded.atomic_model.preset_out_bias == am.preset_out_bias
-    np.testing.assert_allclose(loaded.atomic_model.out_bias, am.out_bias)
+    torch.testing.assert_close(loaded.atomic_model.out_bias, am.out_bias)
 
 
 def test_conditioning_and_exclusions() -> None:
@@ -180,8 +195,12 @@ def test_conditioning_and_exclusions() -> None:
     assert model.atomic_model.atom_exclude_types == [1]
     # An excluded O-O dimer has no atomic contribution, even at short range.
     coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.0, 0.0]]])
-    result = model(coord, np.array([[1, 1]]), charge_spin=np.array([[1.0, 2.0]]))
-    np.testing.assert_array_equal(result["atom_energy"], 0.0)
+    result = model(
+        to_torch_tensor(coord),
+        to_torch_tensor(np.array([[1, 1]])),
+        charge_spin=to_torch_tensor(np.array([[1.0, 2.0]])),
+    )
+    assert torch.count_nonzero(result["atom_energy"]) == 0
 
 
 def test_bridged_spin_consumer() -> None:
@@ -231,13 +250,13 @@ def test_set_by_statistic_fits_raw_labels() -> None:
         labels.append(label)
         counts_rows.append(counts)
     # A nonzero initial bias distinguishes replacement from an additive update.
-    model.atomic_model.out_bias = np.ones_like(model.atomic_model.out_bias)
+    model.atomic_model.out_bias.fill_(1.0)
     model.atomic_model.compute_or_load_out_stat(samples)
-    bias = np.asarray(model.atomic_model.out_bias).reshape(-1)[:2]
+    bias = model.atomic_model.out_bias.cpu().numpy().reshape(-1)[:2]
     raw_fit = np.linalg.solve(np.array(counts_rows, dtype=np.float64), np.array(labels))
     np.testing.assert_allclose(bias, raw_fit, atol=1.0e-8)
     # Idempotence: repeating the call from the fitted state must land on
     # the same raw-label fit again.
     model.atomic_model.compute_or_load_out_stat(samples)
-    repeated_bias = np.asarray(model.atomic_model.out_bias).reshape(-1)[:2]
+    repeated_bias = model.atomic_model.out_bias.cpu().numpy().reshape(-1)[:2]
     np.testing.assert_allclose(repeated_bias, raw_fit, atol=1.0e-8)

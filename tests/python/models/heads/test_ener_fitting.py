@@ -6,7 +6,6 @@ from unittest import (
 import pytest
 import torch
 
-from deepmd.dpmodel.fitting.ener_fitting import EnergyFittingNet as EnergyFittingNetDP
 from deepmd.execution.heads import (
     EnergyFittingNet,
     ener_fitting,
@@ -81,10 +80,10 @@ def test_shared_reference_survives_type_remapping() -> None:
 @pytest.mark.parametrize(
     "reference_mode", ["none", "vacuum", "folded"]
 )  # vacuum reference: none / passed per call / folded into the bias
-def test_fused_fitting_matches_portable(
+def test_fused_fitting_matches_tensor_layers(
     monkeypatch: pytest.MonkeyPatch, activation: str, reference_mode: str
 ) -> None:
-    """The fused readout and its gradient match the portable one across vacuum folding."""
+    """The fused readout and its gradient match the tensor layers across vacuum folding."""
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     fitting = (
         EnergyFittingNet(
@@ -118,18 +117,19 @@ def test_fused_fitting_matches_portable(
         vacuum = None
 
     kwargs = {"vacuum_descriptor": vacuum}
-    reference = EnergyFittingNetDP.call_graph(
-        fitting, descriptor, atype, return_middle_output=True, **kwargs
-    )
     with mock.patch.object(
         ener_fitting, "graph_fitting", wraps=ener_fitting.graph_fitting
     ) as fused:
         actual = fitting.call_graph(descriptor, atype, **kwargs)["energy"]
-        with_middle = fitting.call_graph(
+        fused.assert_called_once()
+        reference = fitting.call_graph(
             descriptor, atype, return_middle_output=True, **kwargs
         )
     fused.assert_called_once()
-    torch.testing.assert_close(with_middle, reference)
+    hidden = fitting.nets[0].call_until_last(descriptor)
+    torch.testing.assert_close(
+        reference["middle_output"], hidden.to(reference["middle_output"])
+    )
     torch.testing.assert_close(actual, reference["energy"], atol=2e-5, rtol=2e-5)
 
     cotangent = torch.linspace(-1.0, 1.0, 8, device=env.DEVICE)[:, None]

@@ -65,8 +65,9 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    EmbeddingNet,
+    NetworkCollection,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -100,9 +101,6 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.update_sel import (
         UpdateSel,
     )
-    from deepmd.dpmodel.nn.network import (
-        NetworkCollection,
-    )
     from deepmd.files.paths import (
         DPPath,
     )
@@ -127,15 +125,14 @@ class TypeEmbeddingBlock(DescriptorBlock):
             raise ValueError(
                 f"tebd_input_mode must be 'concat' or 'strip', got {mode!r}."
             )
-        network = layers(self)
 
         def embedding(width: int, index: int) -> NetworkCollection:
-            return network.NetworkCollection(
+            return NetworkCollection(
                 ndim=0,
                 ntypes=self.ntypes,
                 network_type="embedding_network",
                 networks=[
-                    network.EmbeddingNet(
+                    EmbeddingNet(
                         width,
                         self.neuron,
                         self.activation_function,
@@ -290,12 +287,11 @@ class TypeEmbeddingBlock(DescriptorBlock):
     ) -> None:
         """Restore statistics and networks in the declared type embedding mode."""
         self.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
-        collection = layers(self).NetworkCollection
-        self.embeddings = collection.deserialize(embeddings)
+        self.embeddings = NetworkCollection.deserialize(embeddings)
         if self.tebd_input_mode == "strip":
             if embeddings_strip is None:
                 raise ValueError("Missing type embedding network for strip mode.")
-            self.embeddings_strip = collection.deserialize(embeddings_strip)
+            self.embeddings_strip = NetworkCollection.deserialize(embeddings_strip)
 
 
 def vacant_neighbor_types(graph: NeighborGraph, atype: Array, owner: Array) -> Array:
@@ -392,12 +388,11 @@ class SpeciesSE(BaseDescriptor):
 
         # The seed enumerates the Cartesian product with the last species
         # varying fastest. NetworkCollection stores the first species fastest.
-        nn = layers(self)
-        embeddings = nn.NetworkCollection(
+        embeddings = NetworkCollection(
             ntypes=self.ntypes, ndim=ndim, network_type="embedding_network"
         )
         for index, key in enumerate(itertools.product(range(self.ntypes), repeat=ndim)):
-            embeddings[key] = nn.EmbeddingNet(
+            embeddings[key] = EmbeddingNet(
                 1,
                 neuron,
                 activation_function,
@@ -559,7 +554,7 @@ class SpeciesSE(BaseDescriptor):
         compress = data.pop("compress", None)
         obj = cls(**data)
         obj.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
-        obj.embeddings = layers(cls).NetworkCollection.deserialize(embeddings)
+        obj.embeddings = NetworkCollection.deserialize(embeddings)
         if compress is not None:
             load_splines(obj, compress["@variables"])
             obj.compress = True

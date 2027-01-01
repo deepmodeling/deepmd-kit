@@ -15,6 +15,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.device import (
+    host_tensor,
+)
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
@@ -32,9 +35,6 @@ from deepmd.execution.runtime.device import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
-)
-from deepmd.execution.runtime.tensor import (
-    host_tensor,
 )
 from deepmd.infer.frames import (
     frame_types,

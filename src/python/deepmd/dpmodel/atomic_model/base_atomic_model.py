@@ -24,6 +24,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
     to_numpy_array,
+    xp_asarray_nodetach,
     xp_take_first_n,
     xp_type_indices,
 )
@@ -1389,11 +1390,15 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             device = array_api_compat.device(self.out_bias)
 
             def as_array(value: np.ndarray | None) -> Array | None:
-                return None if value is None else xp.asarray(value, device=device)
+                return (
+                    None
+                    if value is None
+                    else xp_asarray_nodetach(xp, value, device=device)
+                )
 
             result = atomic_forward(
-                xp.asarray(coord, device=device),
-                xp.asarray(atype, device=device),
+                xp_asarray_nodetach(xp, coord, device=device),
+                xp_asarray_nodetach(xp, atype, device=device),
                 box=None if box is None or np.allclose(box, 0.0) else as_array(box),
                 fparam=as_array(fparam),
                 aparam=as_array(aparam),

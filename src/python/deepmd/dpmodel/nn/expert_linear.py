@@ -521,7 +521,7 @@ class ExpertContainer:
             member = getattr(self, name)
             if isinstance(member, ExpertContainer):
                 yield from member._map_positions(containers)
-            elif isinstance(member, NativeOP):
+            elif isinstance(member, ExpertWeights):
                 yield self, name, member
             else:
                 for index, layer in enumerate(member):

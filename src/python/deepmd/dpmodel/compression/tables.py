@@ -26,10 +26,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.activation import (
     GELU_CUBIC,
     GELU_SCALE,
-    EmbeddingNet,
     canonical_activation,
     get_activation_fn,
     silu_transition,
@@ -48,6 +47,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.descriptor.se_t_tebd import (
         DescrptBlockSeTTebd,
+    )
+    from deepmd.dpmodel.nn.network import (
+        EmbeddingNet,
     )
 
 

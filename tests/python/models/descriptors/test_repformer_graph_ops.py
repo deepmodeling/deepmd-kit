@@ -7,6 +7,7 @@ from typing import (
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.descriptor.message_passing import (
     _cal_hg,
@@ -14,12 +15,6 @@ from deepmd.dpmodel.descriptor.message_passing import (
     symmetrization_op,
 )
 from deepmd.dpmodel.descriptor.repformers import (
-    Atten2EquiVarApply,
-    Atten2Map,
-    Atten2MultiHeadApply,
-    DescrptBlockRepformers,
-    LocalAtten,
-    RepformerLayer,
     _cal_hg_graph,
     symmetrization_op_graph,
 )
@@ -29,11 +24,24 @@ from deepmd.dpmodel.descriptor.smooth_attention import (
 from deepmd.dpmodel.neighbor.graph import (
     center_edge_pairs,
 )
+from deepmd.execution.descriptors.dpa2 import (
+    Atten2EquiVarApply,
+    Atten2Map,
+    Atten2MultiHeadApply,
+    DescrptBlockRepformers,
+    LocalAtten,
+    RepformerLayer,
+)
+from deepmd.execution.runtime import (
+    env,
+)
 
 NF, NLOC, NNEI, NG = 2, 5, 7, 6
 
 
-def _mk(seed=0):
+def _mk(
+    seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
     rng = np.random.default_rng(seed)
     g = rng.normal(size=(NF, NLOC, NNEI, NG))
     h = rng.normal(size=(NF, NLOC, NNEI, 3))
@@ -45,8 +53,7 @@ def _mk(seed=0):
 
 
 def _torch_inputs(*arrays: np.ndarray) -> tuple[Any, ...]:
-    torch = pytest.importorskip("torch")
-    return tuple(torch.from_numpy(array) for array in arrays)
+    return tuple(torch.as_tensor(array, device=env.DEVICE) for array in arrays)
 
 
 @pytest.mark.parametrize(
@@ -67,11 +74,13 @@ def test_cal_hg_graph_parity(smooth: bool, use_sqrt_nnei: bool, tensor: bool) ->
     if tensor:
         inputs = _torch_inputs(*inputs)
     got = _cal_hg_graph(*inputs, n_total, NNEI, **options)
+    if tensor:
+        got = got.cpu().numpy()
     np.testing.assert_allclose(got, ref.reshape(n_total, 3, NG), rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("axis_neuron", [2, 4])
-def test_symmetrization_op_graph_parity(axis_neuron):
+def test_symmetrization_op_graph_parity(axis_neuron: int) -> None:
     g, h, mask, sw, n_total, dst = _mk(1)
     ref = symmetrization_op(g, h, mask, sw, axis_neuron)
     got = symmetrization_op_graph(
@@ -108,7 +117,17 @@ def _mk_layer(g1_out_conv: bool = True, seed: int = 0, **kwargs: Any) -> Repform
     return DescrptBlockRepformers(**cfg).layers[0]
 
 
-def _mk_g1_nlist(seed=3):
+def _mk_g1_nlist(
+    seed: int = 3,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+]:
     rng = np.random.default_rng(seed)
     n_total = NF * NLOC
     g1 = rng.normal(size=(n_total, 8))
@@ -121,7 +140,7 @@ def _mk_g1_nlist(seed=3):
     src = (nlist + np.arange(NF)[:, None, None] * NLOC).reshape(-1)
     src = np.where(mask.reshape(-1), src, 0).astype(np.int64)
     dst = np.repeat(np.arange(n_total, dtype=np.int64), NNEI)
-    return g1, nlist, mask, sw, src, dst, n_total
+    return (*_torch_inputs(g1, nlist, mask, sw, src, dst), n_total)
 
 
 @pytest.mark.parametrize("g1_out_conv", [True, False])
@@ -129,30 +148,32 @@ def test_update_g1_conv_graph_parity(g1_out_conv: bool) -> None:
     layer = _mk_layer(g1_out_conv)
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist()
     rng = np.random.default_rng(4)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
+    g2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, NG)), device=env.DEVICE)
     g1_ext = g1.reshape(NF, NLOC, 8)
-    gg1 = _make_nei_g1(g1_ext, np.where(mask, nlist, 0))
+    gg1 = _make_nei_g1(g1_ext, nlist.masked_fill(~mask, 0))
     ref = layer._update_g1_conv(gg1, g2, mask, sw)
     inputs = (g1[src], g2.reshape(-1, NG), mask.ravel(), sw.ravel(), dst)
     got = layer._update_g1_conv_graph(*inputs, n_total, NNEI)
-    np.testing.assert_allclose(got, ref.reshape(n_total, -1), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(got, ref.reshape(n_total, -1), rtol=1e-12, atol=1e-12)
 
 
-def test_update_g2_g1g1_graph_parity():
+def test_update_g2_g1g1_graph_parity() -> None:
     layer = _mk_layer(True)
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(5)
     g1_ext = g1.reshape(NF, NLOC, 8)
-    gg1 = _make_nei_g1(g1_ext, np.where(mask, nlist, 0))
+    gg1 = _make_nei_g1(g1_ext, nlist.masked_fill(~mask, 0))
     ref = layer._update_g2_g1g1(g1_ext, gg1, mask, sw)
     got = layer._update_g2_g1g1_graph(
         g1, g1[src], dst, mask.reshape(-1), sw.reshape(-1)
     )
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         got, ref.reshape(n_total * NNEI, -1), rtol=1e-12, atol=1e-12
     )
 
 
-def _pairs(mask, dst, n_total):
+def _pairs(
+    mask: torch.Tensor, dst: torch.Tensor, n_total: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     q_e, k_e, pm = center_edge_pairs(
         dst,
         mask.reshape(-1),
@@ -172,12 +193,13 @@ def test_attention_matrix_and_readouts(
     has_gate: bool, smooth: bool, heads: int
 ) -> None:
     g2, h2, mask, sw, n_total, dst = _mk(6)
+    g2, h2, mask, sw, dst = _torch_inputs(g2, h2, mask, sw, dst)
     mapping = Atten2Map(
         NG, 4, heads, has_gate=has_gate, smooth=smooth, precision="float64", seed=7
     )
-    dense = mapping.call(g2, h2, mask, sw)
+    dense = mapping(g2, h2, mask, sw)
     query, key, valid = _pairs(mask, dst, n_total)
-    n_edges = dst.size
+    n_edges = dst.numel()
     inputs = (g2.reshape(-1, NG), h2.reshape(-1, 3), query, key, valid)
     switch, centers = sw.ravel(), dst
     rows = None
@@ -189,28 +211,28 @@ def test_attention_matrix_and_readouts(
     reference = dense.reshape(n_total, NNEI, NNEI, heads)[
         dst[query], query % NNEI, key % NNEI
     ]
-    np.testing.assert_allclose(attention, reference, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(attention, reference, rtol=1e-12, atol=1e-12)
     # A padded query must not contribute to either readout.
-    np.testing.assert_array_equal(np.asarray(attention)[~mask.ravel()[query]], 0)
+    assert not torch.count_nonzero(attention[~mask.ravel()[query]])
     for cls, slots, edges, seed in (
         (Atten2MultiHeadApply, g2, inputs[0], 11),
         (Atten2EquiVarApply, h2, inputs[1], 14),
     ):
         readout = cls(NG, heads, precision="float64", seed=seed)
-        expected = readout.call(dense, slots)
+        expected = readout(dense, slots)
         actual = readout.call_graph(attention, edges, inputs[2], inputs[3], n_edges)
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             actual, expected.reshape(n_edges, -1), rtol=1e-12, atol=1e-12
         )
 
 
 @pytest.mark.parametrize("smooth", [True, False])
-def test_local_atten_parity(smooth):
+def test_local_atten_parity(smooth: bool) -> None:
     la = LocalAtten(8, 4, 2, smooth=smooth, precision="float64", seed=15)
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(20)
     g1_ext = g1.reshape(NF, NLOC, 8)
-    gg1 = _make_nei_g1(g1_ext, np.where(mask, nlist, 0))
-    ref = la.call(g1_ext, gg1, mask, sw)  # (nf, nloc, ng1)
+    gg1 = _make_nei_g1(g1_ext, nlist.masked_fill(~mask, 0))
+    ref = la(g1_ext, gg1, mask, sw)  # (nf, nloc, ng1)
     got = la.call_graph(
         g1,
         src,
@@ -218,18 +240,17 @@ def test_local_atten_parity(smooth):
         dst,
         SmoothAttention.full(sw.ravel(), dst, n_total, NNEI) if smooth else None,
     )
-    np.testing.assert_allclose(
-        np.asarray(got), ref.reshape(n_total, 8), rtol=1e-12, atol=1e-12
-    )
+    torch.testing.assert_close(got, ref.reshape(n_total, 8), rtol=1e-12, atol=1e-12)
 
 
+@torch.no_grad()
 def _constant_value_attention() -> LocalAtten:
     """Map unit inputs to a logit of -30 and a value of one."""
     layer = LocalAtten(1, 1, 1, smooth=True, precision="float64", seed=1)
-    layer.mapq.w = np.array([[1.0]])
-    layer.mapkv.w = np.array([[-30.0, 1.0]])
-    layer.head_map.w = np.array([[1.0]])
-    layer.head_map.b = np.array([0.0])
+    layer.mapq.w.fill_(1.0)
+    layer.mapkv.w.copy_(layer.mapkv.w.new_tensor([[-30.0, 1.0]]))
+    layer.head_map.w.fill_(1.0)
+    layer.head_map.b.zero_()
     return layer
 
 
@@ -237,12 +258,12 @@ def test_local_atten_below_phantom_dense_parity() -> None:
     """With all slots occupied, even logits below the vacant-slot logit sum to unit weight."""
     la = _constant_value_attention()
     nf, nloc, nnei = 1, 1, 2
-    g1 = np.ones((nf * nloc, 1))
-    gg1 = np.ones((nf, nloc, nnei, 1))
-    mask = np.ones((nf, nloc, nnei), dtype=bool)
-    sw = np.ones((nf, nloc, nnei))
-    ref = la.call(g1.reshape(nf, nloc, 1), gg1, mask, sw)  # == [[[1.0]]]
-    dst = np.zeros(nnei, dtype=np.int64)
+    g1 = torch.ones((nf * nloc, 1), dtype=torch.float64, device=env.DEVICE)
+    gg1 = torch.ones((nf, nloc, nnei, 1), dtype=torch.float64, device=env.DEVICE)
+    mask = torch.ones((nf, nloc, nnei), dtype=torch.bool, device=env.DEVICE)
+    sw = torch.ones((nf, nloc, nnei), dtype=torch.float64, device=env.DEVICE)
+    ref = la(g1.reshape(nf, nloc, 1), gg1, mask, sw)  # == [[[1.0]]]
+    dst = torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE)
     got = la.call_graph(
         g1,
         dst,
@@ -250,8 +271,8 @@ def test_local_atten_below_phantom_dense_parity() -> None:
         dst,
         SmoothAttention.full(sw.ravel(), dst, nf * nloc, nnei),
     )
-    np.testing.assert_allclose(np.asarray(got), ref.reshape(1, 1), rtol=1e-12, atol=0.0)
-    np.testing.assert_allclose(np.asarray(got), [[1.0]], rtol=1e-12)
+    torch.testing.assert_close(got, ref.reshape(1, 1), rtol=1e-12, atol=0.0)
+    torch.testing.assert_close(got, torch.ones_like(got), rtol=1e-12, atol=0)
 
 
 def test_local_atten_cutoff_crossing_below_phantom_continuous() -> None:
@@ -260,20 +281,20 @@ def test_local_atten_cutoff_crossing_below_phantom_continuous() -> None:
     sel = 1
     n_total = 1
 
-    def run(sw_edges: np.ndarray) -> float:
+    def run(sw_edges: torch.Tensor) -> float:
         nnei = sw_edges.shape[0]
-        g1 = np.ones((n_total, 1))
-        mask = np.ones(nnei, dtype=bool)
-        dst = np.zeros(nnei, dtype=np.int64)
+        g1 = torch.ones((n_total, 1), dtype=torch.float64, device=env.DEVICE)
+        mask = torch.ones(nnei, dtype=torch.bool, device=env.DEVICE)
+        dst = torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE)
         rows = SmoothAttention.full(sw_edges, dst, n_total, sel)
         out = la.call_graph(g1, dst, mask, dst, rows)
-        return float(np.asarray(out)[0, 0])
+        return out[0, 0].item()
 
-    outside = run(np.array([1.0]))
+    outside = run(torch.ones(1, dtype=torch.float64, device=env.DEVICE))
     np.testing.assert_allclose(outside, 1.0, rtol=1e-12)
     prev_gap = None
     for s in [1e-2, 1e-4, 1e-6, 1e-8, 1e-10, 1e-12]:
-        inside = run(np.array([1.0, s]))
+        inside = run(torch.tensor([1.0, s], dtype=torch.float64, device=env.DEVICE))
         assert np.isfinite(inside)
         gap = abs(inside - outside)
         if prev_gap is not None:
@@ -282,21 +303,24 @@ def test_local_atten_cutoff_crossing_below_phantom_continuous() -> None:
     assert prev_gap < 1e-7
 
 
-def test_atten2map_below_phantom_dense_parity():
+@torch.no_grad()
+def test_atten2map_below_phantom_dense_parity() -> None:
     """Same below-``-attnw_shift`` regime for the pair attention map: with
     all key slots real (phantom count 0) graph must equal dense exactly.
     """
     a2m = Atten2Map(1, 1, 1, has_gate=False, smooth=True, precision="float64", seed=2)
-    a2m.mapqk.w = np.array([[1.0, -30.0]])  # query 1, key -30 -> logits -30
+    a2m.mapqk.w.copy_(
+        a2m.mapqk.w.new_tensor([[1.0, -30.0]])
+    )  # query 1, key -30 -> logits -30
     nf, nloc, nnei = 1, 1, 2
-    g2 = np.ones((nf, nloc, nnei, 1))
-    h2 = np.zeros((nf, nloc, nnei, 3))
+    g2 = torch.ones((nf, nloc, nnei, 1), dtype=torch.float64, device=env.DEVICE)
+    h2 = torch.zeros((nf, nloc, nnei, 3), dtype=torch.float64, device=env.DEVICE)
     h2[..., 0] = 1.0
-    mask = np.ones((nf, nloc, nnei), dtype=bool)
-    sw = np.ones((nf, nloc, nnei))
-    ref = a2m.call(g2, h2, mask, sw)  # (nf, nloc, nnei, nnei, nh)
+    mask = torch.ones((nf, nloc, nnei), dtype=torch.bool, device=env.DEVICE)
+    sw = torch.ones((nf, nloc, nnei), dtype=torch.float64, device=env.DEVICE)
+    ref = a2m(g2, h2, mask, sw)  # (nf, nloc, nnei, nnei, nh)
     n_total = nf * nloc
-    dst = np.repeat(np.arange(n_total, dtype=np.int64), nnei)
+    dst = torch.arange(n_total, device=env.DEVICE).repeat_interleave(nnei)
     q_e, k_e, pm = center_edge_pairs(
         dst,
         mask.reshape(-1),
@@ -314,10 +338,12 @@ def test_atten2map_below_phantom_dense_parity():
         nf * nloc * nnei,
         SmoothAttention.full(sw.ravel(), dst, n_total, nnei).for_pairs(dst, q_e, k_e),
     )
-    ref_pairs = ref[0, 0, np.asarray(q_e) % nnei, np.asarray(k_e) % nnei, :]
-    np.testing.assert_allclose(np.asarray(got), ref_pairs, rtol=1e-12, atol=0.0)
+    ref_pairs = ref[0, 0, q_e % nnei, k_e % nnei, :]
+    torch.testing.assert_close(got, ref_pairs, rtol=1e-12, atol=0.0)
     # Each key has weight 0.5, multiplied by the angular factor 1 / sqrt(3).
-    np.testing.assert_allclose(np.asarray(got), 0.5 / np.sqrt(3.0), rtol=1e-12)
+    torch.testing.assert_close(
+        got, torch.full_like(got, 0.5 / np.sqrt(3.0)), rtol=1e-12, atol=0
+    )
 
 
 _LAYER_CASES = {
@@ -361,12 +387,12 @@ def test_repformer_layer_call_graph_parity(case_name: str) -> None:
     layer = _mk_layer(seed=21, **_LAYER_CASES[case_name])
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(23)
     rng = np.random.default_rng(24)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    h2 = rng.normal(size=(NF, NLOC, NNEI, 3))
+    g2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, NG)), device=env.DEVICE)
+    h2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, 3)), device=env.DEVICE)
     g1_ext = g1.reshape(NF, NLOC, 8)
-    nlist0 = np.where(nlist == -1, 0, nlist)
+    nlist0 = nlist.clamp_min(0)
 
-    ref_g1, ref_g2, ref_h2 = layer.call(g1_ext, g2, h2, nlist0, mask, sw)
+    ref_g1, ref_g2, ref_h2 = layer(g1_ext, g2, h2, nlist0, mask, sw)
 
     g2_flat = g2.reshape(-1, NG)
     h2_flat = h2.reshape(-1, 3)
@@ -383,33 +409,41 @@ def test_repformer_layer_call_graph_parity(case_name: str) -> None:
         *inputs, n_total, NNEI, pairs, node_attention=node, edge_attention=edge
     )
 
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         got_g1, ref_g1.reshape(n_total, -1), rtol=1e-12, atol=1e-12
     )
-    np.testing.assert_allclose(got_g2, ref_g2.reshape(-1, NG), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(got_h2, ref_h2.reshape(-1, 3), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(got_g2, ref_g2.reshape(-1, NG), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(got_h2, ref_h2.reshape(-1, 3), rtol=1e-12, atol=1e-12)
 
 
+@torch.no_grad()
 def test_local_atten_gradient_continuous_below_phantom() -> None:
     """Check both one-sided slopes where the first logit equals the vacant-slot logit."""
     la = LocalAtten(1, 1, 1, smooth=True, precision="float64", seed=1)
-    la.mapq.w = np.array([[1.0]])
+    la.mapq.w.fill_(1.0)
     # key = x (logit = q*k = x); value = 0.5*x + 11 -> v(-20)=1, v(-18)=2
-    la.mapkv.w = np.array([[1.0, 0.5]])
-    la.mapkv.b = np.array([0.0, 11.0])
-    la.head_map.w = np.array([[1.0]])
-    la.head_map.b = np.array([0.0])
+    la.mapkv.w.copy_(la.mapkv.w.new_tensor([[1.0, 0.5]]))
+    la.mapkv.set_weight("b", la.mapkv.w.new_tensor([0.0, 11.0]))
+    la.head_map.w.fill_(1.0)
+    la.head_map.b.zero_()
     n_total, sel = 3, 1
 
     def out(x1: float) -> float:
         o = la.call_graph(
-            np.array([[1.0], [x1], [-18.0]]),
-            np.array([1, 2]),
-            np.ones(2, dtype=bool),
-            np.zeros(2, dtype=np.int64),
-            SmoothAttention.full(np.ones(2), np.zeros(2, dtype=np.int64), n_total, sel),
+            torch.tensor(
+                [[1.0], [x1], [-18.0]], dtype=torch.float64, device=env.DEVICE
+            ),
+            torch.tensor([1, 2], device=env.DEVICE),
+            torch.ones(2, dtype=torch.bool, device=env.DEVICE),
+            torch.zeros(2, dtype=torch.int64, device=env.DEVICE),
+            SmoothAttention.full(
+                torch.ones(2, dtype=torch.float64, device=env.DEVICE),
+                torch.zeros(2, dtype=torch.int64, device=env.DEVICE),
+                n_total,
+                sel,
+            ),
         )
-        return float(np.asarray(o)[0, 0])
+        return o[0, 0].item()
 
     # For x >= -20 the denominator in units of exp(-20) is
     # exp(x + 20) + exp(2) - 1. The first value varies as x / 2 + 11.
@@ -422,7 +456,8 @@ def test_local_atten_gradient_continuous_below_phantom() -> None:
     np.testing.assert_allclose(left, right, rtol=5e-3)
 
 
-def test_atten2map_gradient_continuous_below_phantom():
+@torch.no_grad()
+def test_atten2map_gradient_continuous_below_phantom() -> None:
     """Same C1-at-the-surface guarantee through the pair attention map:
     sweep one edge feature so a single pair logit crosses -attnw_shift while
     the segment stays binding (sel=1 < 2 keys); the FD slope of the
@@ -433,25 +468,25 @@ def test_atten2map_gradient_continuous_below_phantom():
     # keeps every pair logit NEAR the -20 phantom level (a positive pairing
     # pins self-logits >= 0, drowning the crossing pair 20+ units below the
     # segment max where the softmax renders it invisible to FD)
-    a2m.mapqk.w = np.array([[1.0, -1.0]])
+    a2m.mapqk.w.copy_(a2m.mapqk.w.new_tensor([[1.0, -1.0]]))
     n_total, nnei = 1, 2
-    dst = np.repeat(np.arange(n_total, dtype=np.int64), nnei)
-    mask = np.ones(nnei, dtype=bool)
+    dst = torch.arange(n_total, device=env.DEVICE).repeat_interleave(nnei)
+    mask = torch.ones(nnei, dtype=torch.bool, device=env.DEVICE)
     q_e, k_e, pm = center_edge_pairs(
         dst, mask, n_total, include_self=True, ordered=True, static_nnei=nnei
     )
-    h2 = np.zeros((nnei, 3))
+    h2 = torch.zeros((nnei, 3), dtype=torch.float64, device=env.DEVICE)
     h2[:, 0] = 1.0
 
     def out(x: float) -> float:
         # pair logits: {-x*x, -5x, -5x, -25}; -5x crosses -20 at x = 4 with
         # the self pair at -16 in-design and the (1,1) pair statically below
-        g2 = np.array([[x], [5.0]])
-        rows = SmoothAttention.full(np.ones(nnei), dst, n_total, 1).for_pairs(
+        g2 = torch.tensor([[x], [5.0]], dtype=torch.float64, device=env.DEVICE)
+        rows = SmoothAttention.full(h2.new_ones(nnei), dst, n_total, 1).for_pairs(
             dst, q_e, k_e
         )
         att = a2m.call_graph(g2, h2, q_e, k_e, pm, n_total * nnei, rows)
-        return float(np.sum(np.asarray(att)))
+        return att.sum().item()
 
     d = 1e-6
     left = (out(4.0 - 3.0 * d) - out(4.0 - d)) / (-2.0 * d)
@@ -460,29 +495,26 @@ def test_atten2map_gradient_continuous_below_phantom():
     np.testing.assert_allclose(left, right, rtol=5e-3)
 
 
+@torch.no_grad()
 def _identity_attention(precision: str) -> LocalAtten:
     attention = LocalAtten(1, 1, 1, smooth=True, precision=precision, seed=1)
-    attention.mapq.w.fill(1.0)
-    attention.mapkv.w.fill(1.0)
-    attention.head_map.w.fill(1.0)
-    attention.head_map.b.fill(0.0)
+    attention.mapq.w.fill_(1.0)
+    attention.mapkv.w.fill_(1.0)
+    attention.head_map.w.fill_(1.0)
+    attention.head_map.b.fill_(0.0)
     return attention
 
 
 def test_local_atten_float32_high_logit_backward_finite() -> None:
     """Large positive logits must preserve finite gradients through the inactive tail."""
-    import torch
-
-    from deepmd.execution.descriptors.dpa2 import LocalAtten as TorchAttention
-
-    la = TorchAttention.deserialize(_identity_attention("float32").serialize()).cpu()
+    la = _identity_attention("float32").cpu()
     nodes = torch.tensor([[1.0], [68.0], [69.0]], requires_grad=True)
     src = torch.tensor([1, 2])
     dst = torch.zeros_like(src)
     mask = torch.ones(2, dtype=torch.bool)
     sw = torch.ones(2)
     graph = la.call_graph(nodes, src, mask, dst, SmoothAttention.full(sw, dst, 3, 2))
-    dense = la.call(
+    dense = la(
         nodes[:1].reshape(1, 1, 1),
         nodes[1:].reshape(1, 1, 2, 1),
         mask.reshape(1, 1, 2),
@@ -498,20 +530,23 @@ def test_local_atten_float32_high_logit_backward_finite() -> None:
 def test_local_atten_float32_log_spaced_sw_matches_float64() -> None:
     """Compare the active set for widely separated cutoff weights at fixed input rounding."""
     n_total, nnei, sel = 2, 4, 3
-    sw32 = np.array([1.0, 0.1, 0.01, 5e-7], dtype=np.float32)
+    sw32 = torch.tensor([1.0, 0.1, 0.01, 5e-7], dtype=torch.float32, device=env.DEVICE)
 
     def run(prec: str) -> float:
         la = _identity_attention(prec)
-        dt = np.dtype(prec)
+        dt = env.PRECISION_DICT[prec]
         o = la.call_graph(
-            np.array([[1.0], [-30.0]], dtype=dt),
-            np.ones(nnei, dtype=np.int64),
-            np.ones(nnei, dtype=bool),
-            np.zeros(nnei, dtype=np.int64),
+            torch.tensor([[1.0], [-30.0]], dtype=dt, device=env.DEVICE),
+            torch.ones(nnei, dtype=torch.int64, device=env.DEVICE),
+            torch.ones(nnei, dtype=torch.bool, device=env.DEVICE),
+            torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE),
             SmoothAttention.full(
-                sw32.astype(dt), np.zeros(nnei, dtype=np.int64), n_total, sel
+                sw32.to(dt),
+                torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE),
+                n_total,
+                sel,
             ),
         )
-        return float(np.asarray(o)[0, 0])
+        return o[0, 0].item()
 
     np.testing.assert_allclose(run("float32"), run("float64"), rtol=1e-3)

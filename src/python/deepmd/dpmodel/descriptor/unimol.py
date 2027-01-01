@@ -45,8 +45,8 @@ from deepmd.dpmodel.neighbor.graph import (
     expand_node_values,
     frame_id_from_n_node,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -235,9 +235,7 @@ class DescrptUniMol(BaseDescriptor):
         self._set_vocabulary(type_map, type_map_tokens)
 
         if layer_records is not None:
-            self.embed_tokens = layers(self).NativeLayer.deserialize(
-                layer_records["embed_tokens"]
-            )
+            self.embed_tokens = NativeLayer.deserialize(layer_records["embed_tokens"])
             self.gbf = self._gaussian_cls.deserialize(layer_records["gbf"])
             self.gbf_proj = self._projection_cls.deserialize(layer_records["gbf_proj"])
             self.encoder = self._encoder_cls.deserialize(
@@ -254,7 +252,7 @@ class DescrptUniMol(BaseDescriptor):
                 )
             return
 
-        self.embed_tokens = layers(self).NativeLayer(
+        self.embed_tokens = NativeLayer(
             self.ntokens,
             encoder_embed_dim,
             bias=False,

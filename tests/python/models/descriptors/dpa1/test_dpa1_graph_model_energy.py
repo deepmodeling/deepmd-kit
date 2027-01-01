@@ -7,24 +7,25 @@ the selection. A binding selection distinguishes their inference semantics.
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.dpmodel.fitting import (
-    EnergyFittingNet,
-)
-from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
-)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
-from deepmd.dpmodel.serialization import (
-    serialize_model,
+from deepmd.execution.bindings.models import (
+    EnergyModel,
 )
-from deepmd.infer import (
-    DeepPot,
+from deepmd.execution.descriptors.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.execution.heads import (
+    EnergyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+)
+from deepmd.execution.runtime import (
+    env,
 )
 
 from .....cases.data.graphs import (
@@ -54,16 +55,16 @@ def _make_model(sel: list[int]) -> EnergyModel:
 
 def _compare_energy(
     model: EnergyModel,
-    coord: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray | None,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
     method: str,
 ) -> dict:
     dense = atomic_energy_reference(model, coord, atype, box)
     graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
     for name in ("energy_redu", "energy"):
-        np.testing.assert_allclose(graph[name], dense[name], rtol=1e-12, atol=1e-12)
-    np.testing.assert_array_equal(graph["mask"], dense["mask"])
+        torch.testing.assert_close(graph[name], dense[name], rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(graph["mask"], dense["mask"])
     return graph
 
 
@@ -76,77 +77,81 @@ def test_energy_parity_non_binding_sel(
     if method == "ase":
         pytest.importorskip("ase")
     model = _make_model([200])
-    coord = np.random.default_rng(3).normal(size=(frames, 6, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0, 1]] * frames, dtype=np.int64)
+    coord = torch.as_tensor(
+        np.random.default_rng(3).normal(size=(frames, 6, 3)) * 1.5, device=env.DEVICE
+    )
+    atype = torch.tensor(
+        [[0, 1, 0, 1, 0, 1]] * frames, dtype=torch.int64, device=env.DEVICE
+    )
     box = None
     if periodic:
-        box = np.tile(np.eye(3).reshape(1, 9) * 12.0, (frames, 1))
-        coord[:, 0] = [0.3, 5.0, 5.0]
-        coord[:, 1] = [11.2, 5.0, 5.0]
+        box = (
+            torch.eye(3, device=env.DEVICE, dtype=torch.float64)
+            .reshape(1, 9)
+            .repeat(frames, 1)
+            * 12.0
+        )
+        coord[:, 0] = coord.new_tensor([0.3, 5.0, 5.0])
+        coord[:, 1] = coord.new_tensor([11.2, 5.0, 5.0])
     graph = _compare_energy(model, coord, atype, box, method)
     if periodic:
         opened = atomic_energy_reference(model, coord, atype, None)
-        assert np.all(graph["energy"][:, 0] != opened["energy"][:, 0])
+        assert torch.all(graph["energy"][:, 0] != opened["energy"][:, 0])
     if frames > 1:
-        assert not np.array_equal(graph["energy_redu"][0], graph["energy_redu"][1])
+        assert not torch.equal(graph["energy_redu"][0], graph["energy_redu"][1])
 
 
 def test_virtual_atom_masked() -> None:
     """Padding with type -1 contributes neither energy nor a valid mask."""
-    coord = np.random.default_rng(7).normal(size=(1, 6, 3)) * 1.5
-    atype = np.array([[0, 1, -1, 1, 0, 1]], dtype=np.int64)
+    coord = torch.as_tensor(
+        np.random.default_rng(7).normal(size=(1, 6, 3)) * 1.5, device=env.DEVICE
+    )
+    atype = torch.tensor([[0, 1, -1, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
     graph = _compare_energy(_make_model([200]), coord, atype, None, "dense")
-    np.testing.assert_array_equal(graph["energy"][0, 2], 0.0)
-    np.testing.assert_array_equal(graph["mask"], [[1, 1, 0, 1, 1, 1]])
+    assert not torch.count_nonzero(graph["energy"][0, 2])
+    torch.testing.assert_close(graph["mask"], (atype >= 0).to(graph["mask"].dtype))
 
 
 def test_binding_sel_preserves_neighbor_selection() -> None:
-    """The saved input kind and bounded_neighbors flag determine whether sel limits the neighborhood."""
+    """Restoring the ranked neighborhood keeps the four closest neighbors."""
     rng = np.random.default_rng(1)
     nloc = 14
     # a dense cluster: many atoms well within rcut=4.0 of each other
-    coord = rng.normal(size=(1, nloc, 3)) * 0.8
-    atype = np.array([[0, 1] * 7], dtype=np.int64)
+    coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 0.8, device=env.DEVICE)
+    atype = torch.tensor([[0, 1] * 7], dtype=torch.int64, device=env.DEVICE)
     box = None
     # Only four neighbors per atom fit into the selected slots.
     model = _make_model([4])
 
     bounded = atomic_energy_reference(model, coord, atype, box)
     full = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    assert not np.allclose(full["energy_redu"], bounded["energy_redu"])
-    np.testing.assert_allclose(model(coord, atype)["energy"], full["energy_redu"])
+    assert not torch.allclose(full["energy_redu"], bounded["energy_redu"])
+    torch.testing.assert_close(model(coord, atype)["energy"], full["energy_redu"])
     supplied = model.call_common(coord, atype, box, neighbor_list=DefaultNeighborList())
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         supplied["energy"], bounded["energy"], rtol=1e-12, atol=1e-12
     )
 
-    portable = serialize_model(model)
-    assert portable["bounded_neighbors"] is False
-    weights = {"model": portable["model"]}
-    for name, record, expected in (
-        ("unmarked", weights, bounded),
-        ("nlist", {**weights, "lower_input_kind": "nlist"}, bounded),
-        ("graph", {**weights, "lower_input_kind": "graph"}, full),
-        ("bounded", {**portable, "bounded_neighbors": True}, bounded),
-        ("full", portable, full),
-    ):
-        with DeepPot(record) as potential:
-            energy, _, _, atomic_energy, _ = potential.eval(
-                coord, box, atype[0], atomic=True
-            )
-        np.testing.assert_allclose(energy, expected["energy_redu"], err_msg=name)
-        np.testing.assert_allclose(atomic_energy, expected["energy"])
+    model.get_descriptor().select_ranked_neighbors()
+    restored = EnergyModel.deserialize(model.serialize())
+    ranked = restored(coord, atype)
+    torch.testing.assert_close(
+        ranked["energy"], bounded["energy_redu"], rtol=1e-12, atol=1e-12
+    )
+    torch.testing.assert_close(
+        ranked["atom_energy"], bounded["energy"], rtol=1e-12, atol=1e-12
+    )
 
 
 def test_neighbor_list_conflicts_with_graph_method() -> None:
     """An external provider and an explicit full search are mutually exclusive."""
     rng = np.random.default_rng(2)
     nloc = 6
-    coord = rng.normal(size=(1, nloc, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
+    coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 1.5, device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
     model = _make_model([200])
 
-    with pytest.raises(ValueError, match="cannot be combined"):
+    with pytest.raises(ValueError, match=r"neighbor_list.*graph search"):
         model.call_common(
             coord,
             atype,
@@ -164,30 +169,16 @@ def test_graph_lower_invariant_to_charge_spin() -> None:
 
     rng = np.random.default_rng(4)
     nloc = 6
-    coord = rng.normal(size=(1, nloc, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
-    box = np.eye(3).reshape(1, 9) * 20.0
+    coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 1.5, device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
+    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9) * 20.0
     model = _make_model([200])
     assert model.get_descriptor().get_dim_chg_spin() == 0  # dpa1: no chg/spin
 
     ng = build_neighbor_graph(coord, atype, box, model.get_rcut())
-    atype_flat = atype.reshape(-1)
-    base = model.call_lower_graph(
-        atype_flat, ng.n_node, ng.edge_index, ng.edge_vec, ng.edge_mask
+    inputs = GraphInputs(ng, atype.flatten())
+    base = model.forward_common_lower_graph(inputs)
+    with_cs = model.forward_common_lower_graph(
+        inputs._replace(charge_spin=coord.new_tensor([[1.0, 2.0]]))
     )
-    # arbitrary non-None charge/spin -> must NOT change the dpa1 graph output
-    cs = np.array([[1.0, 2.0]], dtype=coord.dtype)
-    with_cs = model.call_lower_graph(
-        atype_flat,
-        ng.n_node,
-        ng.edge_index,
-        ng.edge_vec,
-        ng.edge_mask,
-        charge_spin=cs,
-    )
-    assert set(base) == set(with_cs)
-    for k, v in base.items():
-        if v is None:
-            assert with_cs[k] is None
-        else:
-            np.testing.assert_array_equal(with_cs[k], v)
+    torch.testing.assert_close(with_cs, base, rtol=0, atol=0)

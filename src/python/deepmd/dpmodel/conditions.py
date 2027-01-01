@@ -168,10 +168,7 @@ def require_calibration_charge_spin(
         values = to_numpy_array(supplied)
         if folded is not None:
             check_folded_charge_spin(values, nframes, folded)
-        states = bind_charge_spin(values, nframes, width)
-        if states is not None and not states.flags.writeable:
-            states = states.copy()
-        return {**row, "charge_spin": states}
+        return {**row, "charge_spin": bind_charge_spin(values, nframes, width)}
 
     return map_stat_sampler(merged, check)
 

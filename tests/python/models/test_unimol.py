@@ -11,9 +11,6 @@ from copy import (
 import numpy as np
 import torch
 
-from deepmd.config.factory import get_model as reference_model
-from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
-from deepmd.dpmodel.model import BaseModel as ReferenceModel
 from deepmd.execution.bindings.atomic_model import (
     BaseAtomicModel,
 )
@@ -28,6 +25,9 @@ from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,
     descriptor_from_unimol_checkpoint,
     split_unimol_state_dict,
+)
+from deepmd.execution.descriptors.unimol import (
+    DescrptUniMol,
 )
 from deepmd.execution.programs.archive import (
     load_pte,
@@ -117,10 +117,10 @@ class TestUniMolTorch(unittest.TestCase):
         }
 
     @classmethod
-    def reference(cls, nloc: int, single_precision_basis: bool) -> ReferenceModel:
+    def reference(cls, nloc: int, single_precision_basis: bool) -> UniMolPretrainModel:
         """Load the upstream backbone and attach all three pretraining heads."""
         config = normalize(cls.config(nloc, single_precision_basis))["model"]
-        model = reference_model(config)
+        model = get_model(config).cpu().eval()
         apply_unimol_backbone(model.get_descriptor(), cls.backbone)
         fitting = model.get_fitting_net()
         load_heads(
@@ -235,8 +235,8 @@ class TestUniMolTorch(unittest.TestCase):
             self.assertAlmostEqual(float(terms["x_norm_loss"]), 1.25)
             self.assertAlmostEqual(float(terms["delta_pair_norm_loss"]), 2.5)
 
-    def test_matches_the_array_api_implementation(self) -> None:
-        """With a double-precision basis the two readers agree on each output."""
+    def test_atomic_outputs_with_padding(self) -> None:
+        """The molecular graph and complete token sequence retain the same rows."""
         coord, atype = self.inputs()
         # The distance head predicts the padding columns within a sequence.
         # Only columns beyond the input width plus BOS and EOS are zero-filled.
@@ -256,27 +256,15 @@ class TestUniMolTorch(unittest.TestCase):
         for key, value in prediction.items():
             torch.testing.assert_close(value, ret[key])
         descriptor, fitting = source.get_descriptor(), source.get_fitting_net()
-        reference = fitting(descriptor.forward_tokens(coord.numpy(), atype.numpy()))
-        real = (atype >= 0).numpy()
-
-        for key in ("token_logits", "coord_update", "pair_dist"):
+        reference = fitting(descriptor.forward_tokens(coord, atype))
+        real = atype >= 0
+        for key, values in reference.items():
             with self.subTest(output=key):
-                np.testing.assert_allclose(
-                    ret[key].detach().cpu().numpy(),
-                    np.where(real[..., None], reference[key], 0.0),
+                torch.testing.assert_close(
+                    ret[key],
+                    torch.where(real[..., None], values, 0.0),
                     rtol=1e-12,
                     atol=1e-12,
-                )
-        # The two regularisers are evaluated in fp32, because upstream
-        # evaluates them there, so the two backends round the last place
-        # differently.
-        for key in ("x_norm", "delta_pair_norm"):
-            with self.subTest(output=key):
-                np.testing.assert_allclose(
-                    ret[key].detach().cpu().numpy(),
-                    np.where(real[..., None], reference[key], 0.0),
-                    rtol=1e-6,
-                    atol=1e-8,
                 )
 
     def test_basis_precision_affects_token_logits(self) -> None:
@@ -548,7 +536,7 @@ class TestUniMolTorch(unittest.TestCase):
         """Lookups retain row order and linear projections transpose on import."""
         with self.assertRaisesRegex(ValueError, "unexpected"):
             split_unimol_state_dict(
-                {**self.weights, "something.unexpected": np.zeros(1)}
+                {**self.weights, "something.unexpected": torch.zeros(1)}
             )
         options = {
             "type_map": list(TYPE_MAP),
@@ -560,40 +548,42 @@ class TestUniMolTorch(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "weights.pt")
-            torch.save(
-                {"model": {k: torch.from_numpy(v) for k, v in self.weights.items()}},
-                path,
-            )
-            descriptor = descriptor_from_unimol_checkpoint(path, **options)
-        np.testing.assert_array_equal(
-            descriptor.embed_tokens.w, self.weights["embed_tokens.weight"]
-        )
-        np.testing.assert_array_equal(
-            descriptor.gbf.mul.w, self.weights["gbf.mul.weight"]
-        )
+            torch.save({"model": self.weights}, path)
+            descriptor = descriptor_from_unimol_checkpoint(path, **options).cpu()
+        self.assertFalse(descriptor.training)
         fc = descriptor.encoder.layers[0].fc1
-        np.testing.assert_array_equal(
-            fc.w, self.weights["encoder.layers.0.fc1.weight"].T
-        )
-        np.testing.assert_array_equal(fc.b, self.weights["encoder.layers.0.fc1.bias"])
+        for actual, expected in (
+            (descriptor.embed_tokens.w, self.weights["embed_tokens.weight"]),
+            (descriptor.gbf.mul.w, self.weights["gbf.mul.weight"]),
+            (fc.w, self.weights["encoder.layers.0.fc1.weight"].T),
+            (fc.b, self.weights["encoder.layers.0.fc1.bias"]),
+        ):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         incomplete = dict(self.backbone)
         del incomplete["gbf_proj.linear2.bias"]
         with self.assertRaisesRegex(ValueError, "gbf_proj.linear2.bias"):
             apply_unimol_backbone(descriptor, incomplete)
         for key, value in (
-            ("encoder.extra.weight", np.ones(1)),
-            ("embed_tokens_typo", np.ones(1)),
+            ("encoder.extra.weight", torch.ones(1)),
+            ("embed_tokens_typo", torch.ones(1)),
             (
                 "encoder.final_layer_norm.bias",
-                descriptor.encoder.final_layer_norm.b.astype(np.complex128),
+                descriptor.encoder.final_layer_norm.b.to_sparse(),
+            ),
+            (
+                "encoder.final_layer_norm.bias",
+                descriptor.encoder.final_layer_norm.b.to(torch.complex128),
             ),
         ):
             malformed = {**self.backbone, key: value}
             malformed["embed_tokens.weight"] = descriptor.embed_tokens.w + 1
             with self.assertRaisesRegex(ValueError, key):
                 apply_unimol_backbone(descriptor, malformed)
-            np.testing.assert_array_equal(
-                descriptor.embed_tokens.w, self.weights["embed_tokens.weight"]
+            torch.testing.assert_close(
+                descriptor.embed_tokens.w,
+                self.weights["embed_tokens.weight"],
+                rtol=0,
+                atol=0,
             )
         tokens = descriptor.vocabulary.copy()
         tokens[4], tokens[5] = tokens[5], tokens[4]
@@ -603,6 +593,6 @@ class TestUniMolTorch(unittest.TestCase):
             ({"encoder_layers": SMALL["layers"] + 1}, "encoder layers"),
             ({"encoder_embed_dim": SMALL["dim"] * 2}, "expects"),
         ):
-            wrong = DescrptUniMolDP(**{**options, **override})
+            wrong = DescrptUniMol(**{**options, **override})
             with self.assertRaisesRegex(ValueError, message):
                 apply_unimol_backbone(wrong, self.backbone)

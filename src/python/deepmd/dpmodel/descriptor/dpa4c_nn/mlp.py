@@ -6,26 +6,20 @@ from __future__ import (
 )
 
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-)
-from deepmd.dpmodel.nn import (
-    layers,
-)
 from deepmd.dpmodel.nn.network import (
+    NativeLayer,
     SwiGLU,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -37,13 +31,8 @@ from deepmd.dpmodel.precision import (
     precision_name,
 )
 
-if TYPE_CHECKING:
-    from deepmd.dpmodel.nn.network import (
-        NativeLayer,
-    )
 
-
-class SwiGLUMLP(NativeOP):
+class SwiGLUMLP(torch.nn.Module):
     """Apply bias-free SwiGLU hidden layers and a linear output projection.
 
     For hidden width ``H``, each hidden affine map produces ``2H`` channels.
@@ -64,8 +53,6 @@ class SwiGLUMLP(NativeOP):
         Random seed.
     """
 
-    _activation_cls = SwiGLU
-
     def __init__(
         self,
         mlp_layers: list[int],
@@ -75,6 +62,7 @@ class SwiGLUMLP(NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         if len(mlp_layers) < 2:
             raise ValueError("`mlp_layers` must contain input and output widths")
         if any(width <= 0 for width in mlp_layers):
@@ -84,13 +72,13 @@ class SwiGLUMLP(NativeOP):
         self.precision = str(precision)
         self.trainable = bool(trainable)
 
-        self.layers = module_list(self, [])
+        self.layers = torch.nn.ModuleList()
         for index, (width_in, width_out) in enumerate(
             zip(self.mlp_layers[:-1], self.mlp_layers[1:], strict=True)
         ):
             is_output = index == len(self.mlp_layers) - 2
             self.layers.append(
-                layers(self).NativeLayer(
+                NativeLayer(
                     width_in,
                     width_out if is_output else 2 * width_out,
                     bias=False,
@@ -99,9 +87,9 @@ class SwiGLUMLP(NativeOP):
                     trainable=self.trainable,
                 )
             )
-        self.activation = self._activation_cls()
+        self.activation = SwiGLU()
 
-    def call(self, inputs: Any) -> Any:
+    def forward(self, inputs: Any) -> Any:
         """Evaluate the SwiGLU MLP.
 
         Parameters

@@ -28,8 +28,8 @@ from ..expected import (
 
 
 def model_record(config: dict, *, jitter_seed: int | None = None) -> dict:
-    """Build NumPy weights while preserving the model definition for export."""
-    from deepmd.config.factory import (
+    """Serialize a model with its original definition for export."""
+    from deepmd.execution.bindings.factory import (
         get_model,
     )
 

@@ -7,11 +7,18 @@ use single precision. The isolated encoder uses double precision.
 """
 
 import unittest
+from collections.abc import (
+    Iterator,
+)
 
 import numpy as np
+import pytest
+import torch
 
+from deepmd.device import (
+    parameter_placement,
+)
 from deepmd.dpmodel.descriptor.unimol import (
-    DescrptUniMol,
     unimol_vocabulary,
 )
 from deepmd.dpmodel.fitting.unimol_pretrain import (
@@ -19,11 +26,9 @@ from deepmd.dpmodel.fitting.unimol_pretrain import (
 )
 from deepmd.dpmodel.nn.unimol import (
     DistanceHead,
-    GaussianLayer,
     MaskLMHead,
     NonLinearHead,
     SelfMultiheadAttention,
-    TransformerEncoderWithPair,
     coord_update,
 )
 from deepmd.dpmodel.precision import (
@@ -31,6 +36,9 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,
+)
+from deepmd.execution.descriptors.unimol import (
+    DescrptUniMol,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,
@@ -50,9 +58,14 @@ from ...cases.models.unimol import (
     load_reference,
     molecular_inputs,
     reference_weights,
-    set_layer_norm,
-    set_linear,
 )
+
+
+@pytest.fixture(autouse=True)
+def cpu_reference() -> Iterator[None]:
+    """Compare the archived CPU activations without recording gradients."""
+    with parameter_placement(torch.device("cpu")), torch.no_grad():
+        yield
 
 
 class UniMolGoldenMixin:
@@ -63,28 +76,6 @@ class UniMolGoldenMixin:
         cls.golden = load_reference(*cls.groups)
         cls.weights = reference_weights(cls.golden)
         cls.n_real = atom_counts(cls.golden)
-
-    def build_encoder(self) -> TransformerEncoderWithPair:
-        enc = TransformerEncoderWithPair(
-            encoder_layers=SMALL["layers"],
-            embed_dim=SMALL["dim"],
-            ffn_embed_dim=SMALL["ffn"],
-            attention_heads=SMALL["heads"],
-            activation_function="gelu_erf",
-        )
-        w = self.weights
-        set_layer_norm(enc.emb_layer_norm, w, "encoder.emb_layer_norm")
-        set_layer_norm(enc.final_layer_norm, w, "encoder.final_layer_norm")
-        set_layer_norm(enc.final_head_layer_norm, w, "encoder.final_head_layer_norm")
-        for i, layer in enumerate(enc.layers):
-            p = f"encoder.layers.{i}."
-            set_linear(layer.self_attn.in_proj, w, p + "self_attn.in_proj")
-            set_linear(layer.self_attn.out_proj, w, p + "self_attn.out_proj")
-            set_layer_norm(layer.self_attn_layer_norm, w, p + "self_attn_layer_norm")
-            set_linear(layer.fc1, w, p + "fc1")
-            set_linear(layer.fc2, w, p + "fc2")
-            set_layer_norm(layer.final_layer_norm, w, p + "final_layer_norm")
-        return enc
 
     def build_descriptor(self) -> DescrptUniMol:
         kwargs = {
@@ -97,15 +88,15 @@ class UniMolGoldenMixin:
             "activation_function": "gelu_erf",
             "virtual_token_position": "origin",
         }
-        desc = DescrptUniMol(**kwargs)
+        desc = DescrptUniMol(**kwargs).eval()
         apply_unimol_backbone(desc, self.weights)
         return desc
 
-    def deepmd_inputs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def deepmd_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         coord, atype = molecular_inputs(self.golden)
         # Molecular attention only reads the frame and local axes of the list.
-        nlist = np.full((*atype.shape, atype.shape[1] - 1), -1, dtype=np.int64)
-        return coord, atype, nlist
+        nlist = torch.full((*atype.shape, atype.shape[1] - 1), -1)
+        return torch.from_numpy(coord), torch.from_numpy(atype), nlist
 
 
 class TestUniMolTransform(unittest.TestCase):
@@ -214,14 +205,15 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
     groups = (
         "input/",
         "small_fp64/enc_",
+        "small_weights/embed_tokens.",
         "small_weights/encoder.",
         "small_weights/gbf",
     )
 
     def test_scaled_queries_round_trip(self) -> None:
         layer = SelfMultiheadAttention(4, 2, scaling_factor=4, seed=17)
-        query = np.arange(12.0).reshape(1, 3, 4) / 12
-        bias = np.zeros((2, 3, 3))
+        query = torch.arange(12, dtype=torch.float64).reshape(1, 3, 4) / 12
+        bias = torch.zeros((2, 3, 3), dtype=torch.float64)
         restored = SelfMultiheadAttention.deserialize(layer.serialize())
         for expected, actual in zip(
             layer(query, bias), restored(query, bias), strict=True
@@ -229,25 +221,25 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
 
     def test_normalization_layout(self) -> None:
-        enc = self.build_encoder()
+        enc = self.build_descriptor().encoder
         record = enc.serialize()
         record["final_head_layer_norm"] = None
         with self.assertRaisesRegex(ValueError, "no_final_head_layer_norm"):
-            TransformerEncoderWithPair.deserialize(record)
+            type(enc).deserialize(record)
         for name in ("emb_layer_norm", "final_layer_norm", "final_head_layer_norm"):
             record = enc.serialize()
             weights = record[name]["@variables"]
             for key in ("w", "b"):
                 weights[key] = weights[key][:1]
             with self.assertRaisesRegex(ValueError, "width"):
-                TransformerEncoderWithPair.deserialize(record)
+                type(enc).deserialize(record)
 
     def test_encoder_matches_upstream_in_fp64(self) -> None:
-        enc = self.build_encoder()
-        emb = self.golden["small_fp64/enc_in/emb"].astype(np.float64)
-        bias = self.golden["small_fp64/enc_in/attn_bias"].astype(np.float64)
-        pad = self.golden["small_fp64/enc_in/padding_mask"].astype(np.float64)
-        x, pair, delta, x_norm, delta_norm = enc(emb, bias.copy(), pad)
+        enc = self.build_descriptor().encoder
+        emb = torch.from_numpy(self.golden["small_fp64/enc_in/emb"]).double()
+        bias = torch.from_numpy(self.golden["small_fp64/enc_in/attn_bias"]).double()
+        pad = torch.from_numpy(self.golden["small_fp64/enc_in/padding_mask"]).double()
+        x, pair, delta, x_norm, delta_norm = enc(emb, bias, pad)
         # The encoder uses FP64 while both norm penalties use FP32.
         np.testing.assert_allclose(
             x, self.golden["small_fp64/enc_out/x"], rtol=1e-11, atol=1e-11
@@ -279,18 +271,12 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
         )
 
     def test_gaussian_basis_and_projection(self) -> None:
-        gbf = GaussianLayer(SMALL["k"], SMALL["vocab"] ** 2)
-        for key in ("means", "stds", "mul", "bias"):
-            getattr(gbf, key).w = self.weights[f"gbf.{key}.weight"].copy()
-        proj = NonLinearHead(SMALL["k"], SMALL["heads"], "gelu_erf", hidden=SMALL["k"])
-        set_linear(proj.linear1, self.weights, "gbf_proj.linear1")
-        set_linear(proj.linear2, self.weights, "gbf_proj.linear2")
-        dist = self.golden["input/src_distance"].astype(np.float64)
-        bias = proj(gbf(dist, self.golden["input/src_edge_type"]))
+        descriptor = self.build_descriptor()
+        dist = torch.from_numpy(self.golden["input/src_distance"]).double()
+        edges = torch.from_numpy(self.golden["input/src_edge_type"])
+        bias = descriptor.gbf_proj(descriptor.gbf(dist, edges))
         nt = dist.shape[1]
-        bias = np.ascontiguousarray(np.transpose(bias, (0, 3, 1, 2))).reshape(
-            -1, nt, nt
-        )
+        bias = bias.permute(0, 3, 1, 2).reshape(-1, nt, nt)
         # The reference evaluates the Gaussian basis in FP32.
         np.testing.assert_allclose(
             bias, self.golden["small_fp64/enc_in/attn_bias"], rtol=1e-6, atol=1e-6
@@ -347,15 +333,15 @@ class TestUniMolHeads(UniMolGoldenMixin, unittest.TestCase):
     )
 
     def test_heads_match_upstream(self) -> None:
-        w = self.golden
+        w = {name: torch.from_numpy(value) for name, value in self.golden.items()}
         lm = MaskLMHead(SMALL["dim"], SMALL["vocab"], "gelu_erf")
         dist_head = DistanceHead(SMALL["heads"], "gelu_erf")
         p2c = NonLinearHead(SMALL["heads"], 1, "gelu_erf", hidden=SMALL["heads"])
         load_heads(lm, dist_head, p2c, self.weights)
 
-        x = w["small_fp64/enc_out/x"].astype(np.float64)
-        pair = w["small_fp64/enc_out/pair_rep"].astype(np.float64)
-        pair = np.where(np.isneginf(pair), 0.0, pair)
+        x = w["small_fp64/enc_out/x"].double()
+        pair = w["small_fp64/enc_out/pair_rep"].double()
+        pair = torch.where(torch.isneginf(pair), 0.0, pair)
         np.testing.assert_allclose(
             lm(x, w["input/masked_tokens"]),
             w["small_fp64/model/logits"],
@@ -370,9 +356,9 @@ class TestUniMolHeads(UniMolGoldenMixin, unittest.TestCase):
         )
         np.testing.assert_allclose(
             coord_update(
-                w["input/src_coord"].astype(np.float64),
-                w["small_fp64/enc_out/delta_pair_rep"].astype(np.float64),
-                w["small_fp64/enc_in/padding_mask"].astype(np.float64),
+                w["input/src_coord"].double(),
+                w["small_fp64/enc_out/delta_pair_rep"].double(),
+                w["small_fp64/enc_in/padding_mask"].double(),
                 p2c,
             ),
             w["small_fp64/model/encoder_coord"],
@@ -392,15 +378,15 @@ def test_half_precision_centroid_translation() -> None:
         gaussian_kernels=8,
         precision="float16",
         seed=17,
-    )
+    ).eval()
     coord = np.indices((5, 5, 4)).reshape(3, -1).T.astype(np.float64)
-    coord = np.vstack([coord, np.zeros(3)])[None]
-    types = np.zeros((1, 101), dtype=np.int64)
+    coord = torch.from_numpy(np.vstack([coord, np.zeros(3)])[None])
+    types = torch.zeros((1, 101), dtype=torch.int64)
     types[0, -1] = -1
-    with np.errstate(over="raise", invalid="raise"):
-        expected = descriptor.forward_tokens(coord, types)["node_ebd"]
-        shifted = descriptor.forward_tokens(coord + 1000.0, types)["node_ebd"]
-    np.testing.assert_array_equal(shifted, expected)
+    expected = descriptor.forward_tokens(coord, types)["node_ebd"]
+    shifted = descriptor.forward_tokens(coord + 1000.0, types)["node_ebd"]
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(shifted, expected, rtol=0, atol=0)
 
 
 class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
@@ -420,9 +406,9 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
         # Move padding inside the shorter molecules without permuting real atoms.
         for frame, count in enumerate(self.n_real):
             if count < atype.shape[1]:
-                coord[frame, 1:] = np.roll(coord[frame, 1:], 1, axis=0)
-                atype[frame, 1:] = np.roll(atype[frame, 1:], 1)
-        self.assertTrue(np.any(atype[:, 1] < 0))
+                coord[frame, 1:] = coord[frame, 1:].roll(1, dims=0)
+                atype[frame, 1:] = atype[frame, 1:].roll(1)
+        self.assertTrue(torch.any(atype[:, 1] < 0))
         out = desc.forward_tokens(coord, atype, nlist)
         molecular = desc.forward_tokens(coord, atype)
         np.testing.assert_array_equal(molecular["tokens"], out["tokens"])
@@ -455,8 +441,8 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
         desc = self.build_descriptor()
         coord, atype, nlist = self.deepmd_inputs()
         with self.assertRaisesRegex(ValueError, "every atom to be local"):
-            desc.forward_tokens(np.concatenate([coord, coord], axis=1), atype, nlist)
-        lonely = np.full_like(nlist[:, :1, :], -1)
+            desc.forward_tokens(torch.cat([coord, coord], dim=1), atype, nlist)
+        lonely = torch.full_like(nlist[:, :1, :], -1)
         with self.assertRaisesRegex(ValueError, "two real atoms"):
             desc.forward_tokens(coord[:, :1], atype[:, :1], lonely)
 
@@ -471,16 +457,17 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
             seed=2,
         )
         coord = np.array([[[0, 0, 0], [1, 0, 0]]], dtype=GLOBAL_NP_FLOAT_PRECISION)
-        out = desc.forward_tokens(coord, np.array([[0, 1]]))
+        coord = torch.from_numpy(coord)
+        out = desc.forward_tokens(coord, torch.tensor([[0, 1]]))
         for key in ("node_ebd", "pair_rep", "delta_pair_rep"):
             self.assertEqual(out[key].dtype, coord.dtype)
-            self.assertTrue(np.isfinite(out[key]).all())
+            self.assertTrue(torch.isfinite(out[key]).all())
         for key in ("x_norm", "delta_pair_norm"):
-            self.assertEqual(out[key].dtype, np.float32)
+            self.assertEqual(out[key].dtype, torch.float32)
 
     def test_serialize_round_trip(self) -> None:
         desc = self.build_descriptor()
-        clone = DescrptUniMol.deserialize(desc.serialize())
+        clone = DescrptUniMol.deserialize(desc.serialize()).eval()
         coord, atype, nlist = self.deepmd_inputs()
         np.testing.assert_allclose(
             clone.forward_tokens(coord, atype, nlist)["node_ebd"],
@@ -542,7 +529,12 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
         coord, atype, nlist = self.deepmd_inputs()
         pred = fitting(desc.forward_tokens(coord, atype, nlist))
         labels = self._labels(coord.shape[1], fitting.max_atoms + 2)
-        total, more = UniMolLoss()(1.0, 0, pred, labels)
+        total, more = UniMolLoss()(
+            1.0,
+            0,
+            pred,
+            {key: torch.from_numpy(value) for key, value in labels.items()},
+        )
 
         for mine, ref in LOSS_TERMS.items():
             with self.subTest(term=mine):

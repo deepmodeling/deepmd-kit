@@ -29,12 +29,11 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.neighbor.graph import (
     segment_sum,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    softplus_t,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
-    softplus_t,
 )
 from deepmd.dpmodel.nn.parameters import (
     restore_parameters,
@@ -151,7 +150,6 @@ class BlockAttention(NativeOP):
     #: Floor of the null mass of the softmax.
     NULL_FLOOR = 1.0e-6
 
-    _mlp_cls = SwiGLUMLP
     parameter_names = ("adam_field_gain",)
     #: Serialized sub-modules in checkpoint registration order.
     _MODULES = (
@@ -187,7 +185,7 @@ class BlockAttention(NativeOP):
         seeds = itertools.count()
 
         def layer(n_in: int, n_out: int, zero: bool) -> NativeLayer:
-            built = layers(self).NativeLayer(
+            built = NativeLayer(
                 n_in,
                 n_out,
                 bias=False,
@@ -221,7 +219,7 @@ class BlockAttention(NativeOP):
             np.zeros((n_degree, heads), dtype=dtype),
             trainable=self.trainable,
         )
-        self.state_encoder = self._mlp_cls(
+        self.state_encoder = SwiGLUMLP(
             [self.descriptor_dim, self.STATE_WIDTH, channels],
             precision=self.precision,
             trainable=self.trainable,
@@ -242,7 +240,7 @@ class BlockAttention(NativeOP):
                 for degree in range(1, n_degree + 1)
             ],
         )
-        self.null_mass = layers(self).NativeLayer(
+        self.null_mass = NativeLayer(
             self.descriptor_dim,
             heads,
             bias=True,

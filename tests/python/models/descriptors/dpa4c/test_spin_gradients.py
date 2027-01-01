@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Native spin training, magnetic forces and model-level spin responses."""
 
-import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
@@ -30,9 +26,7 @@ from .....cases.models.dpa4 import (
 )
 from .support import (
     SPIN_CONFIG,
-)
-from .tensors import (
-    tensor_descriptor,
+    active_descriptor,
 )
 
 
@@ -48,8 +42,8 @@ from .tensors import (
 def test_native_spin_graph_without_edges(
     precision: str, channels: int, node_count: int, n_blocks: int
 ) -> None:
-    """The reference spin path supports zero nodes as well as isolated atoms."""
-    descriptor = tensor_descriptor(
+    """Isolated atoms retain only the on-site spin term and its gradient."""
+    descriptor = active_descriptor(
         precision=precision,
         channels=channels,
         n_blocks=n_blocks,
@@ -82,11 +76,14 @@ def test_native_spin_graph_without_edges(
     assert torch.isfinite(output).all()
     assert rot_mat is None
     onsite = output[:, descriptor.spin_output_slice()]
-    onsite[:, 0].sum().backward()
+    expected_onsite = torch.zeros_like(onsite)
     expected = torch.zeros_like(spin)
     if node_count:
         weight = descriptor.spin.adam_spin_vector_weight[0].detach()
         expected[0] = 2 * weight.square() * spin[0].detach()
+        expected_onsite[0, 0] = weight.square() * spin[0].detach().square().sum()
+    torch.testing.assert_close(onsite, expected_onsite, rtol=1e-6, atol=0)
+    onsite[:, 0].sum().backward()
     torch.testing.assert_close(spin.grad, expected)
 
 
@@ -306,47 +303,22 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
                 )
             )
         model.atomic_model.descriptor.spin.spin_gate.fill_(1.0)
-    portable = BaseModel.deserialize(model.serialize())
     descriptor = model.atomic_model.descriptor
-    portable_descriptor = portable.atomic_model.descriptor
-    torch_coord = torch.from_numpy(coord)
-    torch_atype = torch.from_numpy(atype)
-    graph = build_neighbor_graph(coord, atype, None, 4.0)
-    torch_graph = build_neighbor_graph(torch_coord, torch_atype, None, 4.0)
-    assert np.count_nonzero(graph.edge_mask) == 8
+    coord = torch.from_numpy(coord)
+    atype = torch.from_numpy(atype)
+    graph = build_neighbor_graph(coord, atype, None, descriptor.get_rcut())
+    assert torch.count_nonzero(graph.edge_mask) == 8
 
     outputs = []
     energies = []
-    for spin in (spin_a, spin_b):
-        output = portable_descriptor.call_graph(
-            graph,
-            atype.reshape(-1),
-            spin=spin.reshape(-1, 3),
-        ).invariant
-        torch_spin = torch.from_numpy(spin)
-        torch_output = descriptor.call_graph(
-            torch_graph,
-            torch_atype.reshape(-1),
-            spin=torch_spin.reshape(-1, 3),
-        ).invariant
-        np.testing.assert_allclose(
-            torch_output.detach().numpy(),
-            output,
-            atol=1e-12,
-            rtol=1e-12,
-            equal_nan=False,
+    for moments in (spin_a, spin_b):
+        spin = torch.from_numpy(moments)
+        outputs.append(
+            descriptor.call_graph(
+                graph, atype.reshape(-1), spin=spin.reshape(-1, 3)
+            ).invariant
         )
-        energy = portable.call(coord, atype, spin)["energy"]
-        torch_energy = model(torch_coord, torch_atype, spin=torch_spin)["energy"]
-        np.testing.assert_allclose(
-            torch_energy.detach().numpy(),
-            energy,
-            atol=1e-12,
-            rtol=1e-12,
-            equal_nan=False,
-        )
-        outputs.append(output)
-        energies.append(energy)
+        energies.append(model(coord, atype, spin=spin)["energy"])
 
     # The retained neighbour self-Gram follows the on-site/neighbour cross
     # Gram. Its equal radial weights give 4 rho^2 and 16 rho^2, respectively.
@@ -356,18 +328,15 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
         + 1
     )
     assert outputs[0][0, quadrupole_self] > 1e-8
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         outputs[1][0, quadrupole_self],
         4.0 * outputs[0][0, quadrupole_self],
         atol=1e-12,
         rtol=1e-12,
-        equal_nan=False,
     )
-    assert np.max(np.abs(outputs[0][0] - outputs[1][0])) > 1e-8
-    np.testing.assert_allclose(
-        outputs[0][1:], outputs[1][1:], atol=1e-12, rtol=0, equal_nan=False
-    )
-    assert np.max(np.abs(energies[0] - energies[1])) > 1e-8
+    assert (outputs[0][0] - outputs[1][0]).abs().max() > 1e-8
+    torch.testing.assert_close(outputs[0][1:], outputs[1][1:], atol=1e-12, rtol=0)
+    assert (energies[0] - energies[1]).abs().max() > 1e-8
 
 
 @pytest.mark.cpu_ci

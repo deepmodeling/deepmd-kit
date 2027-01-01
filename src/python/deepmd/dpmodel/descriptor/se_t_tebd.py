@@ -472,7 +472,6 @@ class DescrptSeTTebd(BaseDescriptor):
 
     _block_cls = DescrptBlockSeTTebd
     shared_levels = DESCRIPTOR_SHARING["se_e3_tebd"]
-    _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 
     def supports_ranked_neighbors(self) -> bool:
@@ -522,7 +521,7 @@ class DescrptSeTTebd(BaseDescriptor):
         )
         self.use_econf_tebd = use_econf_tebd
         self.type_map = type_map
-        self.type_embedding = self._type_embedding_cls(
+        self.type_embedding = TypeEmbedNet(
             ntypes=ntypes,
             neuron=[tebd_dim],
             padding=True,
@@ -746,7 +745,7 @@ class DescrptSeTTebd(BaseDescriptor):
         type_embedding = data.pop("type_embedding")
         compress = data.pop("compress", None)
         obj = cls(**data)
-        obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
+        obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
         obj.se_ttebd._restore_embeddings(*state)
         if compress is not None:
             tables = compress["@variables"]

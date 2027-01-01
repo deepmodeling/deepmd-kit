@@ -51,11 +51,12 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     subslots,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.network import (
-    get_activation_fn,
+    LayerNorm,
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -239,7 +240,7 @@ class Atten2Map(NativeOP):
         _validate_attention(hidden_dim, head_num)
         self.hidden_dim = hidden_dim
         self.head_num = head_num
-        self.mapqk = layers(self).NativeLayer(
+        self.mapqk = NativeLayer(
             input_dim,
             hidden_dim * 2 * head_num,
             bias=False,
@@ -386,7 +387,7 @@ class Atten2Map(NativeOP):
         data.pop("@class")
         mapqk = data.pop("mapqk")
         obj = cls(**data)
-        obj.mapqk = layers(cls).NativeLayer.deserialize(mapqk)
+        obj.mapqk = NativeLayer.deserialize(mapqk)
         return obj
 
 
@@ -415,7 +416,7 @@ class Atten2MultiHeadApply(NativeOP):
         super().__init__()
         self.input_dim = input_dim
         self.head_num = head_num
-        self.mapv = layers(self).NativeLayer(
+        self.mapv = NativeLayer(
             input_dim,
             input_dim * head_num,
             bias=False,
@@ -423,7 +424,7 @@ class Atten2MultiHeadApply(NativeOP):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.head_map = layers(self).NativeLayer(
+        self.head_map = NativeLayer(
             input_dim * head_num,
             input_dim,
             precision=precision,
@@ -506,8 +507,8 @@ class Atten2MultiHeadApply(NativeOP):
         mapv = data.pop("mapv")
         head_map = data.pop("head_map")
         obj = cls(**data)
-        obj.mapv = layers(cls).NativeLayer.deserialize(mapv)
-        obj.head_map = layers(cls).NativeLayer.deserialize(head_map)
+        obj.mapv = NativeLayer.deserialize(mapv)
+        obj.head_map = NativeLayer.deserialize(head_map)
         return obj
 
 
@@ -542,7 +543,7 @@ class Atten2EquiVarApply(NativeOP):
         super().__init__()
         self.input_dim = input_dim
         self.head_num = head_num
-        self.head_map = layers(self).NativeLayer(
+        self.head_map = NativeLayer(
             head_num,
             1,
             bias=False,
@@ -612,7 +613,7 @@ class Atten2EquiVarApply(NativeOP):
         data.pop("@class")
         head_map = data.pop("head_map")
         obj = cls(**data)
-        obj.head_map = layers(cls).NativeLayer.deserialize(head_map)
+        obj.head_map = NativeLayer.deserialize(head_map)
         return obj
 
 
@@ -649,7 +650,7 @@ class LocalAtten(NativeOP):
         _validate_attention(hidden_dim, head_num)
         self.hidden_dim = hidden_dim
         self.head_num = head_num
-        self.mapq = layers(self).NativeLayer(
+        self.mapq = NativeLayer(
             input_dim,
             hidden_dim * head_num,
             bias=False,
@@ -657,7 +658,7 @@ class LocalAtten(NativeOP):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.mapkv = layers(self).NativeLayer(
+        self.mapkv = NativeLayer(
             input_dim,
             (hidden_dim + input_dim) * head_num,
             bias=False,
@@ -665,7 +666,7 @@ class LocalAtten(NativeOP):
             seed=child_seed(seed, 1),
             trainable=trainable,
         )
-        self.head_map = layers(self).NativeLayer(
+        self.head_map = NativeLayer(
             input_dim * head_num,
             input_dim,
             precision=precision,
@@ -809,9 +810,9 @@ class LocalAtten(NativeOP):
         mapkv = data.pop("mapkv")
         head_map = data.pop("head_map")
         obj = cls(**data)
-        obj.mapq = layers(cls).NativeLayer.deserialize(mapq)
-        obj.mapkv = layers(cls).NativeLayer.deserialize(mapkv)
-        obj.head_map = layers(cls).NativeLayer.deserialize(head_map)
+        obj.mapq = NativeLayer.deserialize(mapq)
+        obj.mapkv = NativeLayer.deserialize(mapkv)
+        obj.head_map = NativeLayer.deserialize(head_map)
         return obj
 
 
@@ -909,11 +910,10 @@ class RepformerLayer(MessagePassingLayer):
         h2_residual = []
 
         g1_in_dim = self._node_input_width()
-        linear = layers(self).NativeLayer
         if g1_in_dim > 0:
             if self.update_style == "res_residual":
                 g1_residual.append(residual(g1_dim, seed=child_seed(seed, 0)))
-            self.linear1 = linear(
+            self.linear1 = NativeLayer(
                 g1_in_dim,
                 g1_dim,
                 precision=precision,
@@ -932,7 +932,7 @@ class RepformerLayer(MessagePassingLayer):
         self.loc_attn = None
 
         if self.update_pairs:
-            self.linear2 = linear(
+            self.linear2 = NativeLayer(
                 g2_dim,
                 g2_dim,
                 precision=precision,
@@ -942,7 +942,7 @@ class RepformerLayer(MessagePassingLayer):
             if self.update_style == "res_residual":
                 g2_residual.append(residual(g2_dim, seed=child_seed(seed, 3)))
         if self.g1_out_mlp:
-            self.g1_self_mlp = linear(
+            self.g1_self_mlp = NativeLayer(
                 g1_dim,
                 g1_dim,
                 precision=precision,
@@ -955,7 +955,7 @@ class RepformerLayer(MessagePassingLayer):
             self.g1_self_mlp = None
         if self.update_g1_has_conv:
             if not self.g1_out_conv:
-                self.proj_g1g2 = linear(
+                self.proj_g1g2 = NativeLayer(
                     g1_dim,
                     g2_dim,
                     bias=False,
@@ -964,7 +964,7 @@ class RepformerLayer(MessagePassingLayer):
                     trainable=trainable,
                 )
             else:
-                self.proj_g1g2 = linear(
+                self.proj_g1g2 = NativeLayer(
                     g2_dim,
                     g1_dim,
                     bias=False,
@@ -975,7 +975,7 @@ class RepformerLayer(MessagePassingLayer):
                 if self.update_style == "res_residual":
                     g1_residual.append(residual(g1_dim, seed=child_seed(seed, 17)))
         if self.update_g2_has_g1g1:
-            self.proj_g1g1g2 = linear(
+            self.proj_g1g1g2 = NativeLayer(
                 g1_dim,
                 g2_dim,
                 bias=False,
@@ -1004,7 +1004,7 @@ class RepformerLayer(MessagePassingLayer):
                     seed=child_seed(seed, 8),
                     trainable=trainable,
                 )
-                self.attn2_lm = layers(self).LayerNorm(
+                self.attn2_lm = LayerNorm(
                     g2_dim,
                     eps=block.ln_eps,
                     trainable=block.trainable_ln,
@@ -1474,7 +1474,7 @@ class DescrptBlockRepformers(DescriptorBlock):
             validate_axis_neuron(axis_neuron, g2_dim, "g2_dim")
         if update_g1_has_drrd:
             validate_axis_neuron(axis_neuron, g1_dim, "g1_dim")
-        self.g2_embd = layers(self).NativeLayer(
+        self.g2_embd = NativeLayer(
             1,
             self.g2_dim,
             precision=precision,

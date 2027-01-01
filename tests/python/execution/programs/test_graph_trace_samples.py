@@ -214,7 +214,7 @@ def test_ranked_site_sample(deploy: bool, exchange: bool) -> None:
         # A fixed task width matching the initial edge count must not
         # constrain the number of selected edges at run time.
         task = torch.empty(sample.inputs.graph.edge_vec.shape[0])
-        sample = build_graph_sample(model, task_buffers=(task,), **kwargs)
+        sample = build_graph_sample(model, task_state=(task,), **kwargs)
         assert sample.inputs.graph.edge_vec.shape[0] != task.shape[0]
     inputs = sample.inputs
     frames = inputs.graph.n_node.numel()

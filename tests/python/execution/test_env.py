@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import runpy
 import sys
+import warnings
 from concurrent.futures import (
     ThreadPoolExecutor,
 )
@@ -8,9 +9,14 @@ from threading import (
     Event,
 )
 
+import numpy as np
 import pytest
 import torch
 
+from deepmd.device import (
+    host_tensor,
+    resolve_device,
+)
 from deepmd.execution.runtime import (
     threads,
 )
@@ -19,7 +25,6 @@ from deepmd.execution.runtime.batch_size import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
-    resolve_device,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
@@ -48,6 +53,50 @@ def test_execution_device(monkeypatch: pytest.MonkeyPatch) -> None:
         resolve_device("cuda:256")
     with pytest.raises(ValueError, match="meta"):
         resolve_device("meta")
+
+
+def test_host_tensor_storage() -> None:
+    """Borrow Torch-compatible arrays and normalize unsupported host views."""
+    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+    staged = host_tensor(arr, device="cpu")
+    assert staged.dtype == torch.float32 and staged.data_ptr() == arr.ctypes.data
+    strided = arr[:, ::2]
+    view = host_tensor(strided, device="cpu")
+    assert view.data_ptr() == strided.ctypes.data
+    np.testing.assert_array_equal(view.numpy(), strided)
+    reversed_rows = arr[::-1]
+    np.testing.assert_array_equal(
+        host_tensor(reversed_rows, device="cpu").numpy(), reversed_rows
+    )
+    column = np.ndarray((6, 1), dtype=arr.dtype, buffer=arr, strides=(4, 1))
+    packed = host_tensor(column, device="cpu")
+    assert packed.data_ptr() == column.ctypes.data
+    np.testing.assert_array_equal(packed.numpy(), column)
+
+    ro, be = np.broadcast_to(arr[:1], (2, 3)), arr.astype(">f4")[::-1][1:2]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ro_t, be_t = host_tensor(ro, device="cpu"), host_tensor(be, device="cpu")
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]
+    assert ro_t.dtype == be_t.dtype == torch.float32
+    np.testing.assert_array_equal(ro_t.numpy(), ro)
+    np.testing.assert_array_equal(be_t.numpy(), be)
+
+
+def test_parameter_placement() -> None:
+    """Host tracing overrides live parameter placement only inside its scope."""
+    from deepmd.dpmodel.nn.network import (
+        NativeLayer,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    with kernel_target(torch.device("meta")):
+        assert NativeLayer(1, 1).w.is_meta
+        with kernel_target(torch.device("cuda"), trace_levels={}):
+            assert NativeLayer(1, 1).w.device.type == "cpu"
+        assert NativeLayer(1, 1).w.is_meta
 
 
 def test_nvidia_target(monkeypatch: pytest.MonkeyPatch) -> None:

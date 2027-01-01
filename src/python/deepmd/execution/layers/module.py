@@ -16,7 +16,6 @@ from typing import (
     Any,
 )
 
-import numpy as np
 import torch
 from torch.utils.weak import (
     WeakIdRef,
@@ -25,8 +24,9 @@ from torch.utils.weak import (
 from deepmd.dpmodel.array_api import (
     NativeOP,
 )
-from deepmd.dpmodel.nn.network import (
-    WeightedLayer,
+from deepmd.dpmodel.nn.parameters import (
+    parameter,
+    state_tensor,
 )
 
 
@@ -57,20 +57,6 @@ class BufferList(torch.nn.Module):
 
     def __iter__(self) -> Iterator[torch.Tensor]:
         return iter(self._buffers.values())
-
-
-def _state_device(obj: torch.nn.Module, name: str) -> torch.device:
-    """Keep replacements on the resident device after a module transfer."""
-    from deepmd.execution.runtime.target import (
-        parameter_device,
-    )
-
-    existing = obj._buffers.get(name)
-    if existing is None:
-        existing = obj._parameters.get(name)
-    if existing is None:
-        existing = next(chain(obj.parameters(), obj.buffers()), None)
-    return parameter_device() if existing is None else existing.device
 
 
 type TensorVersions = list[tuple[WeakIdRef, int, int]]
@@ -131,47 +117,29 @@ class Module(torch.nn.Module):
     forward = NativeOP.__call__
     _module_list = torch.nn.ModuleList
 
-    @staticmethod
-    def _network_layers() -> Any:
-        from deepmd.execution.layers import (
-            network,
-        )
-
-        return network
-
-    def _tensor(self, value: Any, name: str = "") -> torch.Tensor | None:
-        if value is None or isinstance(value, torch.Tensor):
-            return value
-        from deepmd.execution.runtime.tensor import (
-            to_torch_tensor,
-        )
-
-        return to_torch_tensor(np.asarray(value), device=_state_device(self, name))
-
     def _bind_buffer(self, name: str, value: Any, persistent: bool) -> None:
         if name in self.__dict__:
             delattr(self, name)
-        self.register_buffer(name, self._tensor(value, name), persistent=persistent)
-
-    def _weight(
-        self, value: Any, trainable: bool, name: str = ""
-    ) -> torch.nn.Parameter | None:
-        if value is None or isinstance(value, torch.nn.Parameter):
-            return value
-        return torch.nn.Parameter(self._tensor(value, name), requires_grad=trainable)
+        self.register_buffer(
+            name, state_tensor(self, value, name), persistent=persistent
+        )
 
     def _bind_parameter(self, name: str, value: Any, trainable: bool) -> None:
         if name in self.__dict__:
             delattr(self, name)
-        self.register_parameter(name, self._weight(value, trainable, name))
+        self.register_parameter(
+            name, parameter(self, value, trainable=trainable, name=name)
+        )
 
     def _buffer_list(self, items: Iterable) -> BufferList:
-        return BufferList(self._tensor(item) for item in items)
+        return BufferList(state_tensor(self, item) for item in items)
 
     def _parameter_list(
         self, items: Iterable, trainable: bool
     ) -> torch.nn.ParameterList:
-        return torch.nn.ParameterList([self._weight(item, trainable) for item in items])
+        return torch.nn.ParameterList(
+            [parameter(self, item, trainable=trainable) for item in items]
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         """A copy derives its own weights from its own tensors."""
@@ -207,21 +175,12 @@ class Module(torch.nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
-def _weights(module: torch.nn.Module) -> dict[str, torch.Tensor]:
-    """Include frozen linear and normalization weights stored as buffers."""
-    weights = dict(module.named_parameters(remove_duplicate=False))
-    for path, layer in module.named_modules(remove_duplicate=False):
-        if isinstance(layer, WeightedLayer) and not layer.trainable:
-            weights.update(layer.named_buffers(prefix=path, recurse=False))
-    return weights
-
-
 def matching_weights(
     target: torch.nn.Module, source: torch.nn.Module
 ) -> dict[str, torch.Tensor]:
     """Check the actual shared slots, including non-trainable weights."""
-    weights = _weights(source)
-    local = _weights(target)
+    weights = dict(source.named_parameters(remove_duplicate=False))
+    local = dict(target.named_parameters(remove_duplicate=False))
     if weights.keys() != local.keys():
         raise ValueError(
             "Shared modules require matching parameter names. "
@@ -256,7 +215,8 @@ def share_parameters(target: torch.nn.Module, source: torch.nn.Module) -> None:
 
 def unshare_parameters(target: torch.nn.Module) -> None:
     """Give a snapshot independent weights, retaining aliases within the snapshot."""
-    _bind_weights(target, deepcopy(_weights(target)))
+    weights = dict(target.named_parameters(remove_duplicate=False))
+    _bind_weights(target, deepcopy(weights))
 
 
 def _bind_weights(target: torch.nn.Module, weights: dict[str, torch.Tensor]) -> None:

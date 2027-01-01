@@ -13,7 +13,10 @@ from typing import (
 
 import numpy as np
 
-from deepmd.config.factory import (
+from deepmd.device import (
+    to_torch_tensor,
+)
+from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.infer import (
@@ -59,7 +62,7 @@ class TestDeepPot(unittest.TestCase):
             },
             **self.options,
         }
-        self.reference = get_model(copy.deepcopy(model_def_script))
+        self.reference = get_model(copy.deepcopy(model_def_script)).eval()
         self.data = {
             "model": self.reference.serialize(),
             "model_def_script": model_def_script,
@@ -68,7 +71,7 @@ class TestDeepPot(unittest.TestCase):
         }
 
     def test_deep_eval(self) -> None:
-        """Compare the checkpoint to the original Array API evaluation."""
+        """Compare a reopened checkpoint to direct predictions before saving."""
         import torch
 
         from deepmd.execution.bindings.records import (
@@ -108,7 +111,14 @@ class TestDeepPot(unittest.TestCase):
             for box in (self.box, None):
                 inputs = (self.coords, box, self.atype)
                 with self.subTest(periodic=box is not None):
-                    expected = reference(self.coords, self.atype, box=box, **params)
+                    expected = reference(
+                        to_torch_tensor(self.coords),
+                        to_torch_tensor(self.atype),
+                        box=to_torch_tensor(box),
+                        **{
+                            key: to_torch_tensor(value) for key, value in params.items()
+                        },
+                    )
                     actual = self._predictions(runtime, inputs, params)
                     if self.fitting["type"] == "ener":
                         self._check_derivatives(actual)
@@ -119,7 +129,10 @@ class TestDeepPot(unittest.TestCase):
                     for idx, key in fields:
                         self.assertTrue(np.isfinite(actual[idx]).all())
                         np.testing.assert_allclose(
-                            expected[key], actual[idx], rtol=1e-12, atol=1e-12
+                            expected[key].detach().cpu().numpy(),
+                            actual[idx],
+                            rtol=1e-12,
+                            atol=1e-12,
                         )
 
     def _predictions(self, model: DeepEval, inputs: tuple, params: dict) -> tuple:

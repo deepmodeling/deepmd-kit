@@ -8,12 +8,15 @@ after a serialization round trip. A first layer whose residual adds its input
 to the output keeps the case embedding.
 """
 
-import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.fitting import (
+from deepmd.execution.heads import (
     InvarFitting,
     SeZMEnergyFittingNet,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 NF, NLOC, NTYPES, NCASE = 2, 5, 2, 3
@@ -36,7 +39,7 @@ def _fitting(
         seed=3,
     )
     fitting.set_case_embd(1)
-    return fitting
+    return fitting.to(DEVICE)
 
 
 @pytest.mark.parametrize(
@@ -50,12 +53,16 @@ def _fitting(
 def test_the_folded_fitting_gives_the_outputs_of_the_original(
     dim_descrpt: int, mixed_types: bool, numb_fparam: int, numb_aparam: int
 ) -> None:
-    rng = np.random.default_rng(0)
+    rng = torch.Generator(device=DEVICE).manual_seed(0)
     fitting = _fitting(dim_descrpt, mixed_types, numb_fparam, numb_aparam)
-    descriptor = rng.normal(size=(NF, NLOC, dim_descrpt))
-    atype = rng.integers(0, NTYPES, size=(NF, NLOC))
-    fparam = rng.normal(size=(NF, numb_fparam)) if numb_fparam else None
-    aparam = rng.normal(size=(NF, NLOC, numb_aparam)) if numb_aparam else None
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, generator=rng, device=DEVICE, dtype=torch.float64)
+
+    descriptor = sample(NF, NLOC, dim_descrpt)
+    atype = torch.randint(NTYPES, (NF, NLOC), generator=rng, device=DEVICE)
+    fparam = sample(NF, numb_fparam) if numb_fparam else None
+    aparam = sample(NF, NLOC, numb_aparam) if numb_aparam else None
     expected = fitting(descriptor, atype, fparam=fparam, aparam=aparam)["energy"]
 
     fitting.fold_case_embedding()
@@ -63,9 +70,9 @@ def test_the_folded_fitting_gives_the_outputs_of_the_original(
     assert fitting.dim_case_embd == 0
     assert fitting.case_embd is None
     assert fitting.nets[0].in_dim == dim_descrpt + numb_fparam + numb_aparam
-    restored = InvarFitting.deserialize(fitting.serialize())
+    restored = InvarFitting.deserialize(fitting.serialize()).to(DEVICE)
     for folded in (fitting, restored):
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             folded(descriptor, atype, fparam=fparam, aparam=aparam)["energy"],
             expected,
             rtol=0.0,
@@ -106,13 +113,43 @@ def test_bias_free_linear_case_fold(gated: bool) -> None:
         else InvarFitting("energy", NTYPES, 4, 1, **options)
     )
     fitting.set_case_embd(1)
-    descriptor = np.zeros((1, 2, 4))
-    atype = np.array([[0, 1]])
+    fitting.to(DEVICE)
+    descriptor = torch.zeros((1, 2, 4), device=DEVICE, dtype=torch.float64)
+    atype = torch.tensor([[0, 1]], device=DEVICE)
     expected = fitting(descriptor, atype)["energy"]
     fitting.fold_case_embedding()
-    for model in (fitting, type(fitting).deserialize(fitting.serialize())):
+    for model in (fitting, type(fitting).deserialize(fitting.serialize()).to(DEVICE)):
         net = model.nets[0]
         assert net.bias_out
         layer = net.output_layer if gated else net[-1]
         assert layer.b.dtype == layer.w.dtype
-        np.testing.assert_array_equal(model(descriptor, atype)["energy"], expected)
+        torch.testing.assert_close(
+            model(descriptor, atype)["energy"], expected, rtol=0, atol=0
+        )
+
+
+def test_case_modulation_preserves_descriptor_gradients() -> None:
+    """Check the directional derivative with nonzero case modulation."""
+    fitting = SeZMEnergyFittingNet(
+        1, 3, [5], dim_case_embd=2, case_film_embd=True, precision="float64", seed=7
+    ).to(DEVICE)
+    fitting.set_case_embd(1)
+    rng = torch.Generator(device=DEVICE).manual_seed(12)
+    with torch.no_grad():
+        for weight in fitting.nets[0].case_film.projectors:
+            weight.normal_(generator=rng)
+    x = torch.randn(1, 2, 3, generator=rng, device=DEVICE, dtype=torch.float64)
+    types = torch.zeros((1, 2), dtype=torch.long, device=DEVICE)
+    x.requires_grad_()
+    energy = fitting(x, types)["energy"]
+    (gradient,) = torch.autograd.grad(energy.sum(), x)
+    direction = torch.randn(x.shape, generator=rng, device=DEVICE, dtype=x.dtype)
+    step = 1e-5
+    plus = fitting(x + step * direction, types)["energy"]
+    minus = fitting(x - step * direction, types)["energy"]
+    torch.testing.assert_close(
+        (gradient * direction).sum(),
+        (plus - minus).sum() / (2 * step),
+        rtol=1e-7,
+        atol=0,
+    )

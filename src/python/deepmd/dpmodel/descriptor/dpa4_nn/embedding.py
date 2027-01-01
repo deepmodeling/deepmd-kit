@@ -27,8 +27,8 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.binding import (
     set_buffer,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.parameters import (
     variables_with_prefix,
@@ -69,9 +69,6 @@ if TYPE_CHECKING:
 
     from deepmd.dpmodel.array_api import (
         Array,
-    )
-    from deepmd.dpmodel.nn.network import (
-        NativeLayer,
     )
 
     from .edge_cache import (
@@ -468,8 +465,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # === RBF projection: n_radial -> rbf_out_dim (two-layer MLP) ===
         self.rbf_out_dim = _radial_width(self.embed_dim, self.type_dim)
         seed_rbf_proj = child_seed(seed, 0)
-        linear_cls = layers(self).NativeLayer
-        self.rbf_proj_layer1 = linear_cls(
+        self.rbf_proj_layer1 = NativeLayer(
             self.n_radial,
             self.rbf_out_dim,
             bias=self.mlp_bias,
@@ -478,7 +474,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
             seed=child_seed(seed_rbf_proj, 0),
             trainable=self.trainable,
         )
-        self.rbf_proj_layer2 = linear_cls(
+        self.rbf_proj_layer2 = NativeLayer(
             self.rbf_out_dim,
             self.rbf_out_dim,
             bias=self.mlp_bias,
@@ -503,7 +499,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # === G network: (rbf_out_dim + 2*type_dim) -> hidden_dim -> embed_dim ===
         seed_g_net = child_seed(seed, 2)
         g_in_dim = self.rbf_out_dim + 2 * self.type_dim
-        self.g_layer1 = linear_cls(
+        self.g_layer1 = NativeLayer(
             g_in_dim,
             self.hidden_dim,
             bias=self.mlp_bias,
@@ -512,7 +508,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
             seed=child_seed(seed_g_net, 0),
             trainable=self.trainable,
         )
-        self.g_layer2 = linear_cls(
+        self.g_layer2 = NativeLayer(
             self.hidden_dim,
             self.embed_dim,
             bias=self.mlp_bias,
@@ -525,7 +521,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # === Output projection: embed_dim * axis_dim -> 2*channels ===
         # Zero init so FiLM logits start at zero; strengths control magnitude.
         seed_out = child_seed(seed, 3)
-        self.output_proj = linear_cls(
+        self.output_proj = NativeLayer(
             self.embed_dim * self.axis_dim,
             2 * self.channels,
             bias=False,
@@ -539,7 +535,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # === Native spin: masked densities and independent invariant readout ===
         if self.spin_flags is not None:
             spin_width = self.embed_dim * (1 + 2 * self.axis_dim)
-            self.spin_output_proj = linear_cls(
+            self.spin_output_proj = NativeLayer(
                 spin_width,
                 2 * self.channels,
                 bias=False,
@@ -801,7 +797,7 @@ class ChargeSpinEmbedding(NativeOP):
             trainable=self.trainable,
             seed=seed,
         )
-        self.mix_layer = layers(self).NativeLayer(
+        self.mix_layer = NativeLayer(
             2 * self.embed_dim,
             self.embed_dim,
             activation_function=self.activation_function,
@@ -965,8 +961,7 @@ class SpinEmbedding(_MagneticEmbedding):
 
         # === l=0 magnitude network: |s|^2 -> channels ===
         seed_scalar = child_seed(seed, 0)
-        linear_cls = layers(self).NativeLayer
-        self.mag_layer1 = linear_cls(
+        self.mag_layer1 = NativeLayer(
             1,
             self.channels,
             bias=False,
@@ -975,7 +970,7 @@ class SpinEmbedding(_MagneticEmbedding):
             seed=child_seed(seed_scalar, 0),
             trainable=self.trainable,
         )
-        self.mag_layer2 = linear_cls(
+        self.mag_layer2 = NativeLayer(
             self.channels,
             self.channels,
             bias=False,
@@ -986,7 +981,7 @@ class SpinEmbedding(_MagneticEmbedding):
         )
         zero_projection(self.mag_layer2)
 
-        self.pair_layer = linear_cls(
+        self.pair_layer = NativeLayer(
             3 if spin_mode == "exchange" else 6,
             self.n_radial,
             bias=False,

@@ -21,9 +21,6 @@ from deepmd.execution.descriptors.se import (
     TabulatedSE,
     angular_matrix,
 )
-from deepmd.execution.layers.network import (
-    TypeEmbedNet,
-)
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,
 )
@@ -41,7 +38,6 @@ class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
     """Three-body features with a trainable embedding of ordered type pairs."""
 
     _block_cls = DescrptBlockSeTTebd
-    _type_embedding_cls = TypeEmbedNet
 
     def validate_compression(self) -> None:
         """Check the tabulation prerequisites without binding weights."""

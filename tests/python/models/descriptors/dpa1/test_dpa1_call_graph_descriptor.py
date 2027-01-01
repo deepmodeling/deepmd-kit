@@ -3,10 +3,8 @@
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
-)
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
@@ -17,53 +15,61 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
+from deepmd.execution.descriptors.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.execution.runtime import (
+    env,
+)
 
 
 def _assert_ranked_features(
     dd: DescrptDPA1,
-    coord: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compare selected edges and vacant slots against the explicit neighbor list."""
     ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
         coord, atype, dd.get_rcut(), dd.get_sel(), mixed_types=True, box=box
     )
-    dense = dd.call(ext_coord, ext_atype, nlist, mapping)
+    dense = dd(ext_coord, ext_atype, nlist, mapping)
     invariant, rotation, g2, h2, sw = dense
     assert g2 is None and h2 is None
     if box is not None:
         assert ext_atype.shape[1] > atype.shape[1]
-        np.testing.assert_array_equal(ext_atype, np.take_along_axis(atype, mapping, 1))
-        without_mapping = dd.call(ext_coord, ext_atype, nlist)
+        torch.testing.assert_close(ext_atype, atype.gather(1, mapping))
+        without_mapping = dd(ext_coord, ext_atype, nlist)
         for index in (0, 1, 4):
-            np.testing.assert_array_equal(dense[index], without_mapping[index])
+            torch.testing.assert_close(
+                dense[index], without_mapping[index], atol=0, rtol=0
+            )
 
     # Only the explicit list exposes a switch for every slot.
     xyz = ext_coord.reshape(*ext_atype.shape, 3)
-    neighbors = xyz[np.arange(len(xyz))[:, None, None], nlist]
-    distance = np.linalg.norm(neighbors - xyz[:, : atype.shape[1], None], axis=-1)
+    neighbors = xyz[torch.arange(len(xyz), device=env.DEVICE)[:, None, None], nlist]
+    distance = torch.linalg.vector_norm(
+        neighbors - xyz[:, : atype.shape[1], None], axis=-1
+    )
     valid = (nlist >= 0) & dd.se_atten.emask(nlist, ext_atype)
     expected = compute_smooth_weight(distance, dd.get_rcut_smth(), dd.get_rcut())
-    np.testing.assert_allclose(sw[..., 0], expected * valid, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(sw[..., 0], expected * valid, rtol=1e-12, atol=1e-12)
 
     graph = build_bounded_graph(
         coord, atype, box, dd.get_rcut(), dd.get_nsel(), edge_dtype=coord.dtype
     )
     features = dd.call_graph(graph, atype.reshape(-1))
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         features.invariant,
-        invariant.reshape(atype.size, -1),
+        invariant.reshape(atype.numel(), -1),
         rtol=1e-12,
         atol=1e-12,
-        equal_nan=False,
     )
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         features.rot_mat,
-        rotation.reshape(atype.size, -1, 3),
+        rotation.reshape(atype.numel(), -1, 3),
         rtol=1e-12,
         atol=1e-12,
-        equal_nan=False,
     )
 
     return features.invariant, features.rot_mat
@@ -88,8 +94,10 @@ class TestDpa1DescriptorCallGraph:
 
     def setup_method(self) -> None:
         rng = np.random.default_rng(2)
-        self.coord = rng.normal(size=(1, 4, 3)) * 1.5
-        self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
+        self.coord = torch.as_tensor(
+            rng.normal(size=(1, 4, 3)) * 1.5, device=env.DEVICE
+        )
+        self.atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
 
     @pytest.mark.parametrize(
         "sel,exclude_types", [([30], []), ([1], []), ([30], [(0, 1)])]
@@ -104,14 +112,14 @@ class TestDpa1DescriptorCallGraph:
         if sel == [30] and not exclude_types:
             graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
             features = dd.call_graph(graph, self.atype.reshape(-1))
-            assert features.invariant.shape == (self.atype.size, dd.get_dim_out())
-            assert features.rot_mat.shape == (self.atype.size, dd.get_dim_emb(), 3)
+            assert features.invariant.shape == (self.atype.numel(), dd.get_dim_out())
+            assert features.rot_mat.shape == (self.atype.numel(), dd.get_dim_emb(), 3)
             for actual, expected in zip(features[:2], ranked, strict=True):
-                np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
-            table = dd.graph_type_embedding_table().copy()
+                torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+            table = dd.graph_type_embedding_table().clone()
             table[0] += 0.5
             changed = dd.call_graph(graph, self.atype.reshape(-1), type_embedding=table)
-            assert not np.allclose(changed.invariant, features.invariant)
+            assert not torch.allclose(changed.invariant, features.invariant)
 
     @pytest.mark.parametrize("lmax,sel", [(1, 30), (3, 3)])
     def test_periodic_mapping_and_slot_statistics(self, lmax: int, sel: int) -> None:
@@ -124,9 +132,10 @@ class TestDpa1DescriptorCallGraph:
         dd = self._make([sel], lmax=lmax)
         shape = (2, dd.get_nsel(), 4)
         dd.set_stat_mean_and_stddev(
-            rng.normal(size=shape), 0.1 + np.abs(rng.normal(size=shape))
+            self.coord.new_tensor(rng.normal(size=shape)),
+            self.coord.new_tensor(0.1 + np.abs(rng.normal(size=shape))),
         )
-        box = np.eye(3, dtype=np.float64)[None] * 6.0
+        box = torch.eye(3, dtype=torch.float64, device=env.DEVICE)[None] * 6.0
         _assert_ranked_features(dd, self.coord, self.atype, box)
 
 
@@ -135,8 +144,10 @@ class TestDpa1StripRouting:
 
     def setup_method(self) -> None:
         rng = np.random.default_rng(7)
-        self.coord = rng.normal(size=(1, 4, 3)) * 1.5
-        self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
+        self.coord = torch.as_tensor(
+            rng.normal(size=(1, 4, 3)) * 1.5, device=env.DEVICE
+        )
+        self.atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
 
     def _make(
         self,
@@ -173,8 +184,8 @@ class TestDpa1StripRouting:
         types = self.atype.reshape(-1)
         full = dd.call_graph(graph, types)
         ranked = _assert_ranked_features(dd, self.coord, self.atype)
-        with pytest.warns(UserWarning, match="only type embedding is compressed"):
-            dd.enable_compression(0.5)
+        dd.enable_compression(0.5)
+        assert dd.compress and not dd.geo_compress
         assert dd.uses_full_neighbors()
         compressed_full = dd.call_graph(graph, types)
         compressed_ranked = _assert_ranked_features(dd, self.coord, self.atype)
@@ -183,16 +194,16 @@ class TestDpa1StripRouting:
             (*full[:2], *ranked),
             strict=True,
         ):
-            np.testing.assert_allclose(
-                actual, expected, rtol=1e-12, atol=1e-12, equal_nan=False
-            )
+            torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
         if not excluded:
-            dd.type_embd_data.fill(0.0)
+            dd.type_embd_data.zero_()
             altered, _ = _assert_ranked_features(dd, self.coord, self.atype)
             width = dd.se_atten.get_dim_out()
-            assert not np.allclose(altered[:, :width], ranked[0][:, :width])
-            np.testing.assert_array_equal(altered[:, width:], ranked[0][:, width:])
+            assert not torch.allclose(altered[:, :width], ranked[0][:, :width])
+            torch.testing.assert_close(
+                altered[:, width:], ranked[0][:, width:], atol=0, rtol=0
+            )
 
     @pytest.mark.parametrize(
         "type_one_side,smooth,attn_layer",

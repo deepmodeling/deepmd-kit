@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.model import BaseModel as BaseModelDP
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     K_GRID,
@@ -178,7 +177,7 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
         assert "k_grid_bounds" in record["long_range"]
     if mode == "pme":
         assert record["long_range"]["pme_order"] == 6
-    reference = BaseModelDP.deserialize(record)
+    reference = type(model).deserialize(record).to(env.DEVICE).eval()
     assert reference.atomic_model.required_topologies() == topologies
     assert reference.atomic_model.long_range.k_grid_mode == mode
     args = (_tensor(coord), _tensor(atype, torch.int64))
@@ -196,12 +195,8 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
         got = restored(*args, box=cell)
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(got[key], expected[key], rtol=1e-12, atol=1e-12)
-    ret = reference.call_common(coord, atype, box, neighbor_graph_method="dense")
-    np.testing.assert_allclose(
-        ret["energy_redu"].reshape(-1),
-        expected["energy"].detach().cpu().numpy().reshape(-1),
-        rtol=1e-9,
-        atol=1e-9,
+    torch.testing.assert_close(
+        reference(*args, box=cell), expected, rtol=1e-9, atol=1e-9
     )
 
 

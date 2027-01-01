@@ -9,27 +9,27 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+)
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
 )
 from deepmd.execution.runtime import (
     env,
 )
 
+from .....cases.models.dpa4c import (
+    activate_blocks,
+)
 from .support import (
+    CLAMP,
     CONFIG,
     COORD,
+    active_descriptor,
     build_graph,
     edge_features,
     evaluate,
-    randomize_attentions,
-)
-from .tensors import (
-    CLAMP,
-    tensor_descriptor,
 )
 
 CONTACT_CONFIG = {
@@ -56,10 +56,9 @@ class TestContactClamp:
         descriptor = DescrptDPA4C(
             **{**CONTACT_CONFIG, **overrides}, contact_clamp=self.INNER
         )
-        edges = descriptor.contact_clamp.edges.copy()
+        edges = descriptor.contact_clamp.edges
         edges[:-1, :-1] = 0.2
         edges[0, 2] = edges[2, 0] = self.EDGE
-        descriptor.contact_clamp.edges = edges
         return descriptor
 
     @staticmethod
@@ -74,7 +73,7 @@ class TestContactClamp:
     @pytest.mark.parametrize("offset", [0.0, 0.3])
     def test_contacts_at_or_beyond_the_edge_read_unchanged(self, offset: float) -> None:
         coord, atype = self.cluster(self.EDGE + offset)
-        np.testing.assert_array_equal(
+        assert torch.equal(
             evaluate(self.build(), coord, atype),
             evaluate(DescrptDPA4C(**CONTACT_CONFIG), coord, atype),
         )
@@ -85,9 +84,11 @@ class TestContactClamp:
     ) -> None:
         """The radial features see the clamped length, the harmonics the true one."""
         clamped = self.build()
-        seen = clamped.contact_clamp.call(
-            np.array([distance]), np.array([0]), np.array([2])
-        )[0]
+        seen = clamped.contact_clamp(
+            torch.tensor([distance], dtype=torch.float64),
+            torch.tensor([0]),
+            torch.tensor([2]),
+        ).item()
         assert seen > distance
         features = {}
         for name, descriptor, length in (
@@ -97,39 +98,42 @@ class TestContactClamp:
             coord, atype = self.cluster(length)
             graph, atype_local = build_graph(descriptor, coord, atype)
             src, dst = graph.edge_index
-            (edge,) = np.flatnonzero((src == 1) & (dst == 0) & graph.edge_mask)
+            (edge,) = torch.where((src == 1) & (dst == 0) & graph.edge_mask)
+            assert edge.numel() == 1
+            edge = edge.item()
             np.testing.assert_allclose(graph.edge_vec[edge] / length, CONTACT_DIRECTION)
             features[name] = [
                 block[edge] for block in edge_features(descriptor, graph, atype_local)
             ]
         for clamped, plain in zip(features["clamped"], features["plain"], strict=True):
-            np.testing.assert_allclose(clamped, plain, rtol=1.0e-12, atol=1.0e-14)
+            torch.testing.assert_close(clamped, plain, rtol=1.0e-12, atol=1.0e-14)
 
     @pytest.mark.parametrize("n_blocks", [1, 2])
     def test_a_frozen_dimer_reads_one_separation(self, n_blocks: int) -> None:
         """Below the frozen radius a dimer descriptor no longer depends on r."""
-        descriptor = randomize_attentions(self.build(n_blocks=n_blocks))
-        plain = randomize_attentions(
-            DescrptDPA4C(**{**CONTACT_CONFIG, "n_blocks": n_blocks})
-        )
+        descriptor = self.build(n_blocks=n_blocks)
+        plain = DescrptDPA4C(**CONTACT_CONFIG, n_blocks=n_blocks)
+        for model in (descriptor, plain):
+            activate_blocks(model, seed=97)
         atype = np.array([[0, 2]], dtype=np.int64)
 
-        def dimer(model: DescrptDPA4C, distance: float) -> np.ndarray:
+        def dimer(model: DescrptDPA4C, distance: float) -> torch.Tensor:
             coord = np.stack([np.zeros(3), distance * CONTACT_DIRECTION])[None]
             return evaluate(model, coord, atype)
 
         frozen = self.INNER * self.EDGE
         reference = dimer(descriptor, frozen)
         for distance in (0.15, 0.3, 0.45):
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 dimer(descriptor, distance), reference, atol=1.0e-11, rtol=0.0
             )
         # Without the clamp the dimer reads the separation, so the contract is
         # not vacuous.
-        assert np.abs(dimer(plain, 0.3) - dimer(plain, frozen)).max() > 1.0e-6
+        assert (dimer(plain, 0.3) - dimer(plain, frozen)).abs().max() > 1.0e-6
 
     def test_clamp_keeps_the_multi_block_descriptor_smooth(self) -> None:
-        descriptor = randomize_attentions(self.build(n_blocks=2))
+        descriptor = self.build(n_blocks=2)
+        activate_blocks(descriptor, seed=97)
         # The moving atom changes other bonds as well. Compare the two
         # one-sided limits of each feature and its slope at both junctions.
         step = 1e-5
@@ -137,16 +141,16 @@ class TestContactClamp:
             distances = boundary + step * np.array([-2, -1, 0, 1, 2])
             graph, types = build_graph(descriptor, *self.cluster(distances))
             values = descriptor.call_graph(graph, types).invariant
-            left, near_left, center, near_right, right = np.split(values, 5)
-            np.testing.assert_allclose(
+            left, near_left, center, near_right, right = values.chunk(5)
+            torch.testing.assert_close(
                 2 * near_left - left, center, rtol=1e-6, atol=1e-7
             )
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 2 * near_right - right, center, rtol=1e-6, atol=1e-7
             )
             slope_left = (3 * center - 4 * near_left + left) / (2 * step)
             slope_right = (4 * near_right - 3 * center - right) / (2 * step)
-            np.testing.assert_allclose(slope_left, slope_right, rtol=1e-6, atol=1e-7)
+            torch.testing.assert_close(slope_left, slope_right, rtol=1e-6, atol=1e-7)
 
     def test_serialization_roundtrip_keeps_the_recorded_edges(self) -> None:
         coord, atype = self.cluster(0.7)
@@ -154,10 +158,8 @@ class TestContactClamp:
         data = clamped.serialize()
         assert data["@version"] == 5
         restored = DescrptDPA4C.deserialize(data)
-        np.testing.assert_array_equal(
-            restored.contact_clamp.edges, clamped.contact_clamp.edges
-        )
-        np.testing.assert_array_equal(
+        assert torch.equal(restored.contact_clamp.edges, clamped.contact_clamp.edges)
+        assert torch.equal(
             evaluate(restored, coord, atype),
             evaluate(clamped, coord, atype),
         )
@@ -176,7 +178,7 @@ class TestContactClamp:
         restored = DescrptDPA4C.deserialize(data)
         assert restored.contact_clamp is None
         coord, atype = self.cluster(0.3)
-        np.testing.assert_array_equal(
+        assert torch.equal(
             evaluate(restored, coord, atype),
             evaluate(plain, coord, atype),
         )
@@ -190,10 +192,12 @@ class TestContactClamp:
         plain = DescrptDPA4C(**CONTACT_CONFIG)
         clamped.share_params(plain, shared_level=0)
         coord, atype = self.cluster(0.3)
-        assert clamped.radial_embedding is plain.radial_embedding
+        assert (
+            clamped.radial_embedding.layers[0].w is plain.radial_embedding.layers[0].w
+        )
         assert clamped.contact_clamp is not None
         delta = evaluate(clamped, coord, atype) - evaluate(plain, coord, atype)
-        assert np.abs(delta).max() > 1e-3
+        assert delta.abs().max() > 1e-3
 
 
 def _dimer_probe(
@@ -267,12 +271,12 @@ def _dimer_derivatives(
 def test_cutoff_is_c3_continuous(n_blocks: int) -> None:
     """Isolate one edge or the second block at each radius before comparing."""
     if n_blocks == 1:
-        descriptor = reference = tensor_descriptor(channels=16, lmax=4).eval()
+        descriptor = reference = active_descriptor(channels=16, lmax=4).eval()
     else:
-        descriptor = tensor_descriptor(
+        descriptor = active_descriptor(
             channels=16, lmax=3, rcut=[3.0, 2.0], n_blocks=2
         ).eval()
-        reference = tensor_descriptor(channels=16, lmax=3).eval()
+        reference = active_descriptor(channels=16, lmax=3).eval()
     cutoff = descriptor.block_rcut[-1]
 
     def contribution(offset: float, order: int) -> list[torch.Tensor]:
@@ -298,12 +302,21 @@ def test_contact_clamp_is_c4_continuous(n_blocks: int) -> None:
     # The slope h(t) has a fourth-order zero at t = 0, as does 1 - h(t)
     # at t = 1. The separation therefore joins the constant at 0.5 Å and
     # the true distance at 0.8 Å with four continuous derivatives.
-    descriptor = tensor_descriptor(
+    descriptor = active_descriptor(
         channels=16, lmax=4, n_blocks=n_blocks, **CLAMP | {"contact_clamp": 0.625}
     )
     descriptor.contact_clamp.edges.fill_(0.8)
     descriptor.eval()
-    plain = tensor_descriptor(channels=16, lmax=4, n_blocks=n_blocks).eval()
+    plain = active_descriptor(channels=16, lmax=4, n_blocks=n_blocks).eval()
+    near = torch.tensor(0.2, dtype=torch.float64, device=env.DEVICE)
+    far = torch.tensor(0.5, dtype=torch.float64, device=env.DEVICE)
+    assert (_dimer_probe(plain, near) - _dimer_probe(plain, far)).abs() > 1e-3
+    torch.testing.assert_close(
+        _dimer_probe(descriptor, near),
+        _dimer_probe(descriptor, far),
+        atol=1e-12,
+        rtol=0.0,
+    )
     for offset in (-1e-11, 1e-11):
         inner = _dimer_derivatives(descriptor, 0.5 + offset, order=4)
         for order, value in enumerate(inner[1:], start=1):
@@ -322,28 +335,8 @@ def test_contact_clamp_is_c4_continuous(n_blocks: int) -> None:
             )
 
 
-def test_frozen_bond_reads_one_separation() -> None:
-    descriptor = tensor_descriptor(**CLAMP | {"contact_clamp": 0.625})
-    descriptor.contact_clamp.edges.fill_(0.8)
-    descriptor.eval()
-    plain = tensor_descriptor().eval()
-    near = torch.tensor(0.2, dtype=torch.float64, device=env.DEVICE)
-    far = torch.tensor(0.5, dtype=torch.float64, device=env.DEVICE)
-    # The plain descriptor must see the difference, or the comparison is
-    # vacuous.
-    assert (_dimer_probe(plain, near) - _dimer_probe(plain, far)).abs() > 1e-3
-    # The bond keeps its direction, which the regularization moves by
-    # 1e-14 between the two lengths.
-    torch.testing.assert_close(
-        _dimer_probe(descriptor, near),
-        _dimer_probe(descriptor, far),
-        atol=1e-12,
-        rtol=0.0,
-    )
-
-
 def test_coincident_edge_has_finite_third_derivative() -> None:
-    descriptor = tensor_descriptor(lmax=3).eval()
+    descriptor = active_descriptor(lmax=3).eval()
     derivatives = _dimer_derivatives(descriptor, 0.0)
     for derivative in derivatives:
         assert torch.isfinite(derivative)

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Mixture of experts (MoE) of the dpmodel DPA4 descriptor and of the fitting networks."""
+"""DPA4 expert routing, element-specific weights and their deployment merges."""
 
 import copy
-import json
 from collections.abc import (
     Callable,
 )
@@ -12,33 +11,32 @@ from typing import (
 
 import numpy as np
 import pytest
+import torch
 
 import deepmd.dpmodel.atomic_model.dp_atomic_model as atomic_module
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.config.presets import (
     expand_model_preset,
-)
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
-from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.expert_merge import (
     check_slot_elements,
     merge_experts,
 )
 from deepmd.dpmodel.nn.expert_route import (
     ALL_ELEMENTS,
+    ExpertComponent,
     ExpertScenario,
 )
-from deepmd.dpmodel.serialization import (
-    array_to_record,
-    record_to_array,
-    traverse_model_dict,
+from deepmd.execution.bindings.atomic_model import (
+    DPAtomicModel,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.models import (
+    BaseModel,
 )
 
 from .....cases.models.dpa4 import (
@@ -74,24 +72,32 @@ VARIANTS = {
 COORD, ATYPE, BOX = expert_geometry()
 
 
-def components(model):
+def components(model: BaseModel) -> tuple[ExpertComponent, ExpertComponent]:
     atomic_model = model.atomic_model
     return atomic_model.descriptor, atomic_model.fitting_net
 
 
-def set_expert_state(model, draw):
+def set_expert_state(
+    model: BaseModel, draw: Callable[[torch.Tensor], torch.Tensor | np.ndarray]
+) -> None:
     """Replace every expert array and task increment of the model by ``draw(array)``."""
     for component in components(model):
         set_component_state(component, draw)
 
 
-def randomize_experts(model, seed):
+def randomize_experts(model: BaseModel, seed: int) -> None:
     """Give every expert array and task increment a small random value."""
     rng = np.random.default_rng(seed)
     set_expert_state(model, lambda value: rng.normal(0.0, 0.05, value.shape))
 
 
-def build_model(variant=None, *, jitter=False, descriptor=None, **fitting):
+def build_model(
+    variant: str | None = None,
+    *,
+    jitter: bool = False,
+    descriptor: dict | None = None,
+    **fitting: Any,
+) -> BaseModel:
     descriptor_moe, fitting_moe = VARIANTS[variant] if variant else (None, None)
     model = expert_model_config(
         descriptor_moe, fitting_moe, vacuum_ref=fitting.get("vacuum_ref", False)
@@ -100,7 +106,7 @@ def build_model(variant=None, *, jitter=False, descriptor=None, **fitting):
     model["fitting_net"].update(fitting)
     data = normalize_model(model)
     data["type"] = "standard"
-    model = get_model(data)
+    model = get_model(data).cpu().eval()
     assert model.atomic_model.fitting_net.needs_vacuum_descriptor() == bool(
         fitting.get("vacuum_ref")
     )
@@ -110,25 +116,40 @@ def build_model(variant=None, *, jitter=False, descriptor=None, **fitting):
     # energy would not depend on the geometry at all. Jittering them makes the
     # messages, and with them the expert maps, reach the energy; the expert
     # weights keep the zero start of a fresh model.
-    model = BaseModelDP.deserialize(
-        jitter_zero_arrays(model.serialize(), np.random.default_rng(7))
+    model = (
+        BaseModel.deserialize(
+            jitter_zero_arrays(model.serialize(), np.random.default_rng(7))
+        )
+        .cpu()
+        .eval()
     )
-    set_expert_state(model, np.zeros_like)
+    set_expert_state(model, torch.zeros_like)
     return model
 
 
-def energy(model, coord=COORD, atype=ATYPE, box=BOX, key="energy_redu", **kwargs):
-    nf = coord.shape[0]
-    out = model.call_common(
-        coord.reshape(nf, -1), atype, box, neighbor_graph_method="dense", **kwargs
-    )
-    return out[key]
+@torch.no_grad()
+def energy(
+    model: BaseModel,
+    coord: np.ndarray = COORD,
+    atype: np.ndarray = ATYPE,
+    box: np.ndarray = BOX,
+    *,
+    key: str = "energy",
+    charge_spin: np.ndarray | None = None,
+) -> torch.Tensor:
+    return model(
+        torch.from_numpy(coord),
+        torch.from_numpy(atype),
+        torch.from_numpy(box),
+        charge_spin=None if charge_spin is None else torch.as_tensor(charge_spin),
+        request=frozenset({key}),
+    )[key]
 
 
-def merged_copy(model, **scenario):
+def merged_copy(model: BaseModel, **scenario: Any) -> BaseModel:
     merged = copy.deepcopy(model)
     merge_experts(merged, ExpertScenario(**scenario))
-    return merged
+    return merged.cpu().eval()
 
 
 class TestExpertModel:
@@ -137,7 +158,9 @@ class TestExpertModel:
         # The expert increments vanish at initialization. Its batched matrix
         # products can round differently from the plain dense products.
         np.testing.assert_array_max_ulp(
-            energy(build_model(variant)), energy(build_model()), maxulp=2
+            energy(build_model(variant)).numpy(),
+            energy(build_model()).numpy(),
+            maxulp=2,
         )
 
     @pytest.mark.parametrize("variant", ["full", "listed", "descriptor", "fitting"])
@@ -145,10 +168,10 @@ class TestExpertModel:
         model = build_model(variant, jitter=True)
         randomize_experts(model, 2)
         reference = energy(model)
-        assert np.abs(reference - energy(build_model(jitter=True))).max() > 1e-3
+        assert torch.abs(reference - energy(build_model(jitter=True))).max() > 1e-3
         # The symmetry checks below are only meaningful while the energy
         # responds to the geometry.
-        assert np.abs(energy(model, 1.3 * COORD) - reference).max() > 1e-6
+        assert torch.abs(energy(model, 1.3 * COORD) - reference).max() > 1e-6
         rotation, _ = np.linalg.qr(np.random.default_rng(4).normal(size=(3, 3)))
         rotated = energy(
             model,
@@ -156,25 +179,19 @@ class TestExpertModel:
             ATYPE,
             (BOX.reshape(2, 3, 3) @ rotation.T).reshape(2, 9),
         )
-        np.testing.assert_allclose(rotated, reference, rtol=1e-10, atol=1e-10)
-        np.testing.assert_allclose(
+        torch.testing.assert_close(rotated, reference, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(
             energy(model, -COORD), reference, rtol=1e-10, atol=1e-10
         )
         order = np.random.default_rng(5).permutation(6)
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             energy(model, COORD[:, order], ATYPE[:, order]),
             reference,
             rtol=1e-10,
             atol=1e-10,
         )
-        restored = BaseModelDP.deserialize(model.serialize())
-        np.testing.assert_array_equal(energy(restored), reference)
-        # The record survives the JSON form of an exported model.
-        record = json.loads(
-            json.dumps(traverse_model_dict(model.serialize(), array_to_record))
-        )
-        restored = BaseModelDP.deserialize(traverse_model_dict(record, record_to_array))
-        np.testing.assert_array_equal(energy(restored), reference)
+        restored = BaseModel.deserialize(model.serialize()).cpu().eval()
+        assert torch.equal(energy(restored), reference)
 
     def test_descriptor_requires_declared_increments(self) -> None:
         model = build_model("descriptor")
@@ -186,11 +203,11 @@ class TestExpertModel:
             record = model.serialize()
             assert record["descriptor"]["@variables"].pop(name).any()
             with pytest.raises(ValueError, match=name.split(".")[-1]):
-                BaseModelDP.deserialize(record)
+                BaseModel.deserialize(record)
         record = model.serialize()
         del record["descriptor"]["config"]["moe"]
         with pytest.raises(ValueError, match="Unexpected expert parameter"):
-            BaseModelDP.deserialize(record)
+            BaseModel.deserialize(record)
 
     @pytest.mark.parametrize("variant", ["listed", "element", "descriptor", "fitting"])
     def test_merge_keeping_the_elements_is_exact(self, variant: str) -> None:
@@ -199,12 +216,10 @@ class TestExpertModel:
         merged = merged_copy(model, elements=ALL_ELEMENTS)
         for component in components(merged):
             assert not component.has_expert_router()
-            assert all(
-                not np.any(value) for value in component.branch_local_parameters()
-            )
-        np.testing.assert_allclose(
-            energy(merged, key="energy"),
-            energy(model, key="energy"),
+            assert all(not value.any() for value in component.branch_local_parameters())
+        torch.testing.assert_close(
+            energy(merged, key="atom_energy"),
+            energy(model, key="atom_energy"),
             rtol=1e-12,
             atol=1e-12,
         )
@@ -225,10 +240,10 @@ class TestExpertModel:
             assert record[name].keys() == plain[name].keys()
             assert record[name]["@variables"].keys() == plain[name]["@variables"].keys()
         # Frames without element-specific weights have the merged atomic energies.
-        expected = mat_energy(model, key="energy")
-        for candidate in (merged, BaseModelDP.deserialize(record)):
-            np.testing.assert_allclose(
-                energy(candidate, key="energy"), expected, rtol=1e-12, atol=1e-12
+        expected = mat_energy(model, key="atom_energy")
+        for candidate in (merged, BaseModel.deserialize(record).cpu().eval()):
+            torch.testing.assert_close(
+                energy(candidate, key="atom_energy"), expected, rtol=1e-12, atol=1e-12
             )
 
     @pytest.mark.parametrize("variant", ["full", "listed", "task", "element"])
@@ -243,26 +258,30 @@ class TestExpertModel:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         state = np.asarray(model.atomic_model.vacuum_conditions()["charge_spin"])
 
-        def isolated(model: BaseModelDP, evaluate: Callable = energy) -> np.ndarray:
+        def isolated(model: BaseModel, evaluate: Callable = energy) -> torch.Tensor:
             return evaluate(model, coord, atype, box, charge_spin=state)
 
         expected = isolated(model)
         randomize_experts(model, 10)
         merged = merged_copy(model, elements=() if variant == "task" else ALL_ELEMENTS)
         for actual in (isolated(model), isolated(model, mat_energy), isolated(merged)):
-            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
+            torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
         graph, types, _ = build_batch_graph(
-            model.atomic_model, coord, atype, box, bounded_neighbors=False
+            model.atomic_model,
+            torch.from_numpy(coord),
+            torch.from_numpy(atype),
+            torch.from_numpy(box),
+            bounded_neighbors=False,
         )
         masked = model.atomic_model.forward_common_atomic_graph(
-            graph, types, node_mask=np.zeros_like(types, dtype=bool)
+            graph, types, node_mask=torch.zeros_like(types, dtype=torch.bool)
         )
-        np.testing.assert_array_equal(masked["energy"], 0.0)
+        assert not masked["energy"].any()
         # Without the reference the MoE weights move these energies.
         plain = build_model(variant, jitter=True)
         unreferenced = isolated(plain)
         randomize_experts(plain, 10)
-        assert np.abs(isolated(plain) - unreferenced).min() > 1e-6
+        assert torch.abs(isolated(plain) - unreferenced).min() > 1e-6
 
     def test_charge_indices_checked_before_conversion(self) -> None:
         """An invalid condition cannot alias a valid row of either embedding."""
@@ -280,7 +299,7 @@ class TestExpertModel:
         state = np.array([[1.0, 2.0]] * 2)
         reference = mat_energy(model, charge_spin=state)
         for kwargs in ({}, {"charge_spin": state}):
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 energy(merged, **kwargs), reference, rtol=1e-12, atol=1e-12
             )
 
@@ -300,23 +319,23 @@ class TestExpertModel:
 
 
 def mat_energy(
-    model: BaseModelDP,
+    model: BaseModel,
     coord: np.ndarray = COORD,
     atype: np.ndarray = ATYPE,
     box: np.ndarray = BOX,
     *,
     draws: list[float] | None = None,
     **kwargs: Any,
-) -> np.ndarray:
+) -> torch.Tensor:
     """Run merge-aware training with one fixed draw per frame."""
     samples = np.zeros(len(coord)) if draws is None else np.asarray(draws)
     assert samples.shape == (len(coord),)
     calls = []
 
-    def draw(reference: np.ndarray, nframes: int) -> np.ndarray:
+    def draw(reference: torch.Tensor, nframes: int) -> torch.Tensor:
         calls.append(nframes)
         assert nframes == len(coord)
-        return samples.astype(reference.dtype)
+        return reference.new_tensor(samples)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(atomic_module, "xp_uniform", draw)
@@ -330,34 +349,42 @@ def mat_energy(
 
 
 class TestConditions:
+    @torch.no_grad()
     def test_charge_spin_and_task_move_the_router(self) -> None:
         model = build_model("full", jitter=True)
         randomize_experts(model, 3)
         descriptor = model.atomic_model.descriptor
         router = descriptor.expert_router
-        slots = np.arange(1 + descriptor.n_elements)
-        states = descriptor.charge_spin_embedding(np.array([[0.0, 1.0], [1.0, 2.0]]))
+        slots = torch.arange(1 + descriptor.n_elements)
+        states = descriptor.charge_spin_embedding(
+            torch.tensor([[0.0, 1.0], [1.0, 2.0]], dtype=torch.float64)
+        )
 
-        def coefficients(frame):
+        def coefficients(frame: int) -> torch.Tensor:
             return router(
                 descriptor.adam_task_embedding,
-                np.full_like(slots, frame),
+                torch.full_like(slots, frame),
                 slots,
                 states,
             )
 
         reference = coefficients(0)
-        np.testing.assert_allclose(reference.sum(axis=-1), 1.0, rtol=1e-12, atol=1e-12)
-        # The coefficients follow the state of the frame, the element and the task.
-        assert np.abs(coefficients(1) - reference).max() > 1e-6
-        assert np.abs(reference[1:] - reference[:1]).max() > 1e-6
-        descriptor.adam_task_embedding = np.random.default_rng(3).normal(
-            0.0, 1.0, descriptor.adam_task_embedding.shape
+        torch.testing.assert_close(
+            reference.sum(dim=-1),
+            torch.ones_like(reference[..., 0]),
+            rtol=1e-12,
+            atol=1e-12,
         )
-        assert np.abs(coefficients(0) - reference).max() > 1e-6
+        # The coefficients follow the state of the frame, the element and the task.
+        assert torch.abs(coefficients(1) - reference).max() > 1e-6
+        assert torch.abs(reference[1:] - reference[:1]).max() > 1e-6
+        descriptor.adam_task_embedding.normal_(
+            generator=torch.Generator().manual_seed(3)
+        )
+        assert torch.abs(coefficients(0) - reference).max() > 1e-6
 
     @pytest.mark.parametrize("variant", ["full", "element"])
-    def test_frames_of_a_batch_take_their_own_conditions(self, variant) -> None:
+    def test_frames_of_a_batch_take_their_own_conditions(self, variant: str) -> None:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         randomize_experts(model, 12)
         state = np.array([[0.0, 1.0], [1.0, 2.0]])
@@ -372,13 +399,13 @@ class TestConditions:
                 draws=draws[frame : frame + 1],
                 charge_spin=state[frame : frame + 1],
             )
-            np.testing.assert_allclose(batch[frame], single[0], rtol=1e-12, atol=1e-12)
+            torch.testing.assert_close(batch[frame], single[0], rtol=1e-12, atol=1e-12)
         # The first frame runs without its element weights, the second with them.
         dropped = mat_energy(model, charge_spin=state)
         kept = energy(model, charge_spin=state)
-        np.testing.assert_allclose(batch[0], dropped[0], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(batch[1], kept[1], rtol=1e-12, atol=1e-12)
-        assert np.abs(dropped - kept).min() > 1e-6
+        torch.testing.assert_close(batch[0], dropped[0], rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(batch[1], kept[1], rtol=1e-12, atol=1e-12)
+        assert torch.abs(dropped - kept).min() > 1e-6
 
     def test_kept_elements_compute_the_model_on_their_atoms(self) -> None:
         model = build_model("full", jitter=True)
@@ -388,15 +415,15 @@ class TestConditions:
             assert component.moe["element"] == ["H", "O"]
             assert component.moe["n_experts"] == 0
         atype = np.array([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]])
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             energy(merged, atype=atype),
             energy(model, atype=atype),
             rtol=1e-12,
             atol=1e-12,
         )
         # Carbon uses the weights shared by the elements.
-        assert np.abs(energy(merged) - energy(model)).max() > 1e-6
-        np.testing.assert_allclose(
+        assert torch.abs(energy(merged) - energy(model)).max() > 1e-6
+        torch.testing.assert_close(
             energy(merged_copy(merged)),
             energy(merged_copy(model)),
             rtol=1e-12,
@@ -409,17 +436,19 @@ class TestConditions:
         merged = merged_copy(model, elements=("H", "O"))
         atype = np.array([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]])
         reference = energy(merged, atype=atype)
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             reference, energy(model, atype=atype), rtol=1e-12, atol=1e-12
         )
         # Without a router the reference of an atom depends on its type alone.
         merged.atomic_model.fold_vacuum_reference()
         assert not merged.atomic_model.fitting_net.needs_vacuum_descriptor()
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             energy(merged, atype=atype), reference, rtol=1e-12, atol=1e-12
         )
 
-    def test_merge_refuses_what_it_cannot_keep_or_drop(self, caplog) -> None:
+    def test_merge_refuses_what_it_cannot_keep_or_drop(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         # The descriptor of this model has weights for H and O, the fitting for C.
         model = build_model("listed", jitter=True)
         randomize_experts(model, 2)
@@ -434,7 +463,7 @@ class TestConditions:
         for refused in (model, task_only):
             assert all(component.has_experts() for component in components(refused))
         assert model.atomic_model.has_expert_router()
-        np.testing.assert_array_equal(energy(model), reference)
+        assert torch.equal(energy(model), reference)
 
         untrained = build_model(descriptor={"moe": {"n_experts": 0, "mat_prob": 0.0}})
         with pytest.raises(ValueError, match="mat_prob"):
@@ -495,7 +524,7 @@ class TestConditions:
         with pytest.raises(
             ValueError, match="ExpertCondition with node_frame and charge_spin"
         ):
-            descriptor._expert_route(np.zeros(4, dtype=np.int64), None)
+            descriptor._expert_route(torch.zeros(4, dtype=torch.int64), None)
 
     def test_type_map_change_keeps_the_element_weights(self) -> None:
         model = build_model("fitting", jitter=True)
@@ -506,10 +535,10 @@ class TestConditions:
         assert changed.moe["element"] == TYPE_MAP
         assert changed.element_slot == [3, 0, 1, 2]
         rng = np.random.default_rng(1)
-        descriptor = rng.normal(size=(1, 3, fitting.dim_descrpt))
-        np.testing.assert_allclose(
-            changed.call(descriptor, np.array([[2, 3, 0]]))["energy"],
-            fitting.call(descriptor, np.array([[0, 1, 2]]))["energy"],
+        descriptor = torch.from_numpy(rng.normal(size=(1, 3, fitting.dim_descrpt)))
+        torch.testing.assert_close(
+            changed(descriptor, torch.tensor([[2, 3, 0]]))["energy"],
+            fitting(descriptor, torch.tensor([[0, 1, 2]]))["energy"],
             rtol=1e-12,
             atol=1e-12,
         )
@@ -535,24 +564,28 @@ def test_native_spin_merge_keeps_the_moment_input() -> None:
     config["fitting_net"]["moe"] = {"n_experts": 2}
     # A fresh model starts spin-free; jittering its zero arrays (spin maps and
     # MoE weights among them) makes the moments and the experts matter.
-    model = BaseModelDP.deserialize(
-        jitter_zero_arrays(get_model(config).serialize(), np.random.default_rng(9))
+    model = (
+        BaseModel.deserialize(
+            jitter_zero_arrays(get_model(config).serialize(), np.random.default_rng(9))
+        )
+        .cpu()
+        .eval()
     )
     merged = merged_copy(model, charge_spin=[0.0, 3.0], elements=ALL_ELEMENTS)
     assert merged.has_spin() and merged.get_type_map() == ["Ni", "O"]
     rng = np.random.default_rng(5)
-    coord = rng.uniform(0.5, 5.5, size=(1, 6, 3))
-    atype = np.array([[0, 0, 1, 0, 1, 1]])
-    box = 8.0 * np.eye(3)[None]
-    spin = rng.normal(size=(1, 6, 3))
-    state = np.array([[0.0, 3.0]])
-    expected = model.call(coord, atype, spin, box=box, charge_spin=state)
-    actual = merged.call(coord, atype, spin, box=box)
-    np.testing.assert_allclose(
+    coord = torch.from_numpy(rng.uniform(0.5, 5.5, size=(1, 6, 3)))
+    atype = torch.tensor([[0, 0, 1, 0, 1, 1]])
+    box = 8.0 * torch.eye(3, dtype=torch.float64)[None]
+    spin = torch.from_numpy(rng.normal(size=(1, 6, 3)))
+    state = coord.new_tensor([[0.0, 3.0]])
+    expected = model(coord, atype, spin, box=box, charge_spin=state)
+    actual = merged(coord, atype, spin, box=box)
+    torch.testing.assert_close(
         actual["atom_energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
     )
-    flipped = merged.call(coord, atype, 2.0 * spin, box=box)
-    assert np.abs(flipped["energy"] - actual["energy"]).max() > 1e-8
+    flipped = merged(coord, atype, 2.0 * spin, box=box)
+    assert torch.abs(flipped["energy"] - actual["energy"]).max() > 1e-8
 
 
 def test_sharing_keeps_the_task_and_merges_the_envelope_mass() -> None:
@@ -566,14 +599,22 @@ def test_sharing_keeps_the_task_and_merges_the_envelope_mass() -> None:
     replica.envelope_count = 50.0
     replica.share_params(base, 0, model_prob=2.0)
     # (100 * 2 + 2 * 50 * 5) / (100 + 2 * 50)
-    np.testing.assert_allclose(replica.envelope_mass, 3.5)
+    assert (replica.envelope_mass == 3.5).all()
     assert replica.envelope_mass is base.envelope_mass
     null_mass = base.blocks[0].so2_conv.adamw_attn_z_bias_raw
     assert null_mass is not None
-    np.testing.assert_allclose(np.log1p(np.exp(null_mass)), 0.5 * 3.5, rtol=1e-6)
+    torch.testing.assert_close(
+        torch.nn.functional.softplus(null_mass),
+        torch.full_like(null_mass, 0.5 * 3.5),
+        rtol=1e-6,
+        atol=0.0,
+    )
     # The networks and the router are shared; the task is the replica's own.
-    assert replica.blocks is base.blocks
-    assert replica.expert_router is base.expert_router
+    for name in ("blocks", "expert_router"):
+        source = dict(getattr(base, name).named_parameters())
+        target = dict(getattr(replica, name).named_parameters())
+        assert source and source.keys() == target.keys()
+        assert all(target[key] is value for key, value in source.items())
     assert replica.task_weight[0] is not base.task_weight[0]
     assert replica.adam_task_embedding is not base.adam_task_embedding
     # On restart, reuse the base mass without counting the replica twice.
@@ -584,5 +625,5 @@ def test_sharing_keeps_the_task_and_merges_the_envelope_mass() -> None:
     resumed.envelope_count = 50.0
     resumed.share_params(base, 0, model_prob=2.0, resume=True)
     assert resumed.envelope_mass is base.envelope_mass
-    np.testing.assert_allclose(base.envelope_mass, 3.5)
+    assert (base.envelope_mass == 3.5).all()
     assert base.envelope_count == 200.0

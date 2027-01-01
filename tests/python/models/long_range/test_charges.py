@@ -11,7 +11,6 @@ import torch
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
 )
-from deepmd.dpmodel.model import BaseModel as BaseModelDP
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     PME_MESH,
@@ -465,21 +464,8 @@ def test_serialization_round_trip() -> None:
     rebuilt = _model("sog")
     rebuilt.load_state_dict(model.state_dict())
     for candidate in (restored, rebuilt):
-        torch.testing.assert_close(candidate(coord, atype), expected)
-
-    reference = BaseModelDP.deserialize(record)
-    ret = reference.call_common(
-        coord.cpu().numpy(), atype.cpu().numpy(), neighbor_graph_method="dense"
-    )
-    for key, name, shape in (
-        ("energy_redu", "energy", (len(atype),)),
-        ("energy", "atom_energy", atype.shape),
-    ):
-        np.testing.assert_allclose(
-            ret[key].reshape(shape),
-            expected[name].detach().cpu().numpy().reshape(shape),
-            rtol=1e-12,
-            atol=1e-12,
+        torch.testing.assert_close(
+            candidate(coord, atype), expected, rtol=1e-12, atol=1e-12
         )
 
 

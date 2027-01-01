@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Ownership, fitting reductions and derivatives on a flat node axis."""
 
-import numpy as np
 import torch
 
-from deepmd.dpmodel.model.edge_transform_output import (
-    fit_output_to_model_output_graph as reference_output,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -96,40 +92,37 @@ def test_masked_frame_reductions() -> None:
         ]
     )
     # The final three frames are fully masked, entirely halo, and empty.
-    counts = np.array([4, 1, 1, 1, 0])
-    owned = np.array([3, 1, 1, 0, 0])
-    mask = np.array([1, 1, 0, 1, 1, 0, 1, 1], dtype=np.int32)
-    rows = np.array([1, 2, 9, 9, 6, 9, 9, np.nan], dtype=np.float32)[:, None]
+    counts = torch.tensor([4, 1, 1, 1, 0], device="cpu")
+    owned = torch.tensor([3, 1, 1, 0, 0], device="cpu")
+    mask = torch.tensor([1, 1, 0, 1, 1, 0, 1, 1], dtype=torch.int32, device="cpu")
+    rows = torch.tensor(
+        [1, 2, 9, 9, 6, 9, 9, float("nan")], dtype=torch.float32, device="cpu"
+    )[:, None]
     graph = NeighborGraph(
         n_node=counts,
-        edge_index=np.empty((2, 0), dtype=np.int64),
-        edge_vec=np.empty((0, 3), dtype=np.float32),
-        edge_mask=np.empty(0, dtype=bool),
-    )
-    reference = reference_output(
-        {"energy": rows, "property": rows}, fields, graph, mask=mask, n_local=owned
-    )
-    np.testing.assert_array_equal(reference["energy_redu"][:, 0], [3, 6, 0, 0, 0])
-    np.testing.assert_array_equal(reference["property_redu"][:, 0], [1.5, 6, 0, 0, 0])
-
-    graph = NeighborGraph(
-        n_node=torch.tensor(counts, device="cpu"),
-        n_local=torch.tensor(owned, device="cpu"),
+        n_local=owned,
         edge_index=torch.empty((2, 0), dtype=torch.int64, device="cpu"),
         edge_vec=torch.empty((0, 3), dtype=torch.float32, device="cpu"),
         edge_mask=torch.empty((0,), dtype=torch.bool, device="cpu"),
     )
-    energy = torch.tensor(rows, device="cpu", requires_grad=True)
-    value = torch.tensor(rows, device="cpu", requires_grad=True)
+    energy = rows.clone().requires_grad_()
+    value = rows.clone().requires_grad_()
     result = fit_output_to_model_output_graph(
         {"energy": energy, "property": value},
         fields,
         graph,
-        mask=torch.tensor(mask, device="cpu"),
+        mask=mask,
     )
-    for key in ("energy_redu", "property_redu"):
-        assert result[key].dtype == torch.float64
-        torch.testing.assert_close(result[key], torch.from_numpy(reference[key]))
+    for key, expected in (
+        ("energy_redu", [3, 6, 0, 0, 0]),
+        ("property_redu", [1.5, 6, 0, 0, 0]),
+    ):
+        torch.testing.assert_close(
+            result[key],
+            torch.tensor(expected, dtype=torch.float64, device="cpu")[:, None],
+            rtol=0,
+            atol=0,
+        )
     de, dv = torch.autograd.grad(
         result["energy_redu"].sum() + result["property_redu"].sum(), (energy, value)
     )

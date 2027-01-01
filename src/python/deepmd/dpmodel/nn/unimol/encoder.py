@@ -41,8 +41,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.binding import (
     module_list,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    LayerNorm,
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -97,9 +98,8 @@ class _LayerGroup(NativeOP):
 
     def _restore_layers(self, records: dict[str, dict], **layer_types: type) -> None:
         """Load affine projections and any explicitly named non-affine layers."""
-        projection = layers(self).NativeLayer
         for name in self._layer_names:
-            layer = layer_types.get(name, projection)
+            layer = layer_types.get(name, NativeLayer)
             setattr(self, name, layer.deserialize(records[name]))
 
     @classmethod
@@ -134,14 +134,14 @@ class NonLinearHead(_LayerGroup):
         if _layer_records is not None:
             self._restore_layers(_layer_records)
             return
-        self.linear1 = layers(self).NativeLayer(
+        self.linear1 = NativeLayer(
             input_dim,
             hidden,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.linear2 = layers(self).NativeLayer(
+        self.linear2 = NativeLayer(
             hidden,
             out_dim,
             activation_function=None,
@@ -190,16 +190,16 @@ class GaussianLayer(_LayerGroup):
             self._restore_layers(_layer_records)
             return
         # Independent seeds keep tables with the same shape distinct.
-        self.means = layers(self).NativeLayer(
+        self.means = NativeLayer(
             1, k, bias=False, precision=precision, seed=child_seed(seed, 0)
         )
-        self.stds = layers(self).NativeLayer(
+        self.stds = NativeLayer(
             1, k, bias=False, precision=precision, seed=child_seed(seed, 1)
         )
-        self.mul = layers(self).NativeLayer(
+        self.mul = NativeLayer(
             edge_types, 1, bias=False, precision=precision, seed=child_seed(seed, 2)
         )
-        self.bias = layers(self).NativeLayer(
+        self.bias = NativeLayer(
             edge_types, 1, bias=False, precision=precision, seed=child_seed(seed, 3)
         )
 
@@ -276,14 +276,14 @@ class SelfMultiheadAttention(_LayerGroup):
         if _layer_records is not None:
             self._restore_layers(_layer_records)
             return
-        self.in_proj = layers(self).NativeLayer(
+        self.in_proj = NativeLayer(
             embed_dim,
             embed_dim * 3,
             bias=bias,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.out_proj = layers(self).NativeLayer(
+        self.out_proj = NativeLayer(
             embed_dim,
             embed_dim,
             bias=bias,
@@ -390,8 +390,8 @@ class TransformerEncoderLayer(_LayerGroup):
             self._restore_layers(
                 _layer_records,
                 self_attn=self._attention_cls,
-                self_attn_layer_norm=layers(self).LayerNorm,
-                final_layer_norm=layers(self).LayerNorm,
+                self_attn_layer_norm=LayerNorm,
+                final_layer_norm=LayerNorm,
             )
             if (
                 self.self_attn.embed_dim != embed_dim
@@ -411,24 +411,24 @@ class TransformerEncoderLayer(_LayerGroup):
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.self_attn_layer_norm = layers(self).LayerNorm(
+        self.self_attn_layer_norm = LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 1)
         )
-        self.fc1 = layers(self).NativeLayer(
+        self.fc1 = NativeLayer(
             embed_dim,
             ffn_embed_dim,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 2),
         )
-        self.fc2 = layers(self).NativeLayer(
+        self.fc2 = NativeLayer(
             ffn_embed_dim,
             embed_dim,
             activation_function=None,
             precision=precision,
             seed=child_seed(seed, 3),
         )
-        self.final_layer_norm = layers(self).LayerNorm(
+        self.final_layer_norm = LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 4)
         )
 
@@ -506,12 +506,15 @@ class TransformerEncoderWithPair(NativeOP):
         self.no_final_head_layer_norm = no_final_head_layer_norm
         self.precision = precision
         if _layer_records is not None:
-            norm = layers(self).LayerNorm
-            self.emb_layer_norm = norm.deserialize(_layer_records["emb_layer_norm"])
-            self.final_layer_norm = norm.deserialize(_layer_records["final_layer_norm"])
+            self.emb_layer_norm = LayerNorm.deserialize(
+                _layer_records["emb_layer_norm"]
+            )
+            self.final_layer_norm = LayerNorm.deserialize(
+                _layer_records["final_layer_norm"]
+            )
             head_norm = _layer_records["final_head_layer_norm"]
             self.final_head_layer_norm = (
-                None if head_norm is None else norm.deserialize(head_norm)
+                None if head_norm is None else LayerNorm.deserialize(head_norm)
             )
             if (
                 self.emb_layer_norm.dim_in() != embed_dim
@@ -549,16 +552,16 @@ class TransformerEncoderWithPair(NativeOP):
                         f"{attention_heads} attention heads."
                     )
             return
-        self.emb_layer_norm = layers(self).LayerNorm(
+        self.emb_layer_norm = LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 0)
         )
-        self.final_layer_norm = layers(self).LayerNorm(
+        self.final_layer_norm = LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 1)
         )
         self.final_head_layer_norm = (
             None
             if no_final_head_layer_norm
-            else layers(self).LayerNorm(
+            else LayerNorm(
                 attention_heads, precision=precision, seed=child_seed(seed, 2)
             )
         )

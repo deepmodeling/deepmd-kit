@@ -4,21 +4,21 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
-    GatedActivation,
-)
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     build_m_major_l_index,
     expand_degree_axis,
     map_degree_idx,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
+from deepmd.execution.descriptors.dpa4_nn.activation import (
+    GatedActivation,
+)
+from deepmd.execution.descriptors.dpa4_nn.norm import (
     ReducedEquivariantRMSNorm,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.execution.descriptors.dpa4_nn.so2 import (
     DynamicRadialDegreeMixer,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
+from deepmd.execution.descriptors.dpa4_nn.so3 import (
     SO3Linear,
 )
 
@@ -57,36 +57,31 @@ def test_degree_expansion_matches_index_map(
 
 
 @pytest.mark.parametrize(
-    "layer,key",
+    "layer,options,key",
     [
-        (GatedActivation(lmax=2, mmax=1, channels=2), "expand_index"),
+        (GatedActivation, {"mmax": 1, "channels": 2}, "expand_index"),
         (
-            ReducedEquivariantRMSNorm(
-                lmax=2, mmax=1, channels=2, degree_index_m=build_m_major_l_index(2, 1)
-            ),
+            ReducedEquivariantRMSNorm,
+            {"mmax": 1, "channels": 2, "degree_index_m": build_m_major_l_index(2, 1)},
             "degree_index_m",
         ),
         (
-            SO3Linear(lmax=2, in_channels=2, out_channels=2, seed=3, trainable=True),
+            SO3Linear,
+            {"in_channels": 2, "out_channels": 2, "seed": 3, "trainable": True},
             "expand_index",
         ),
         (
-            DynamicRadialDegreeMixer(
-                lmax=2, mmax=1, channels=2, mode="degree", seed=3, trainable=True
-            ),
+            DynamicRadialDegreeMixer,
+            {"mmax": 1, "channels": 2, "mode": "degree", "seed": 3, "trainable": True},
             "kernel_dense_index",
         ),
     ],
 )
 def test_rejects_inconsistent_serialized_layout(
-    layer: GatedActivation
-    | SO3Linear
-    | DynamicRadialDegreeMixer
-    | ReducedEquivariantRMSNorm,
-    key: str,
+    layer: type, options: dict, key: str
 ) -> None:
     """Stored structural indices must describe the configured coefficient order."""
-    data = layer.serialize()
-    data["@variables"][key] = data["@variables"][key][::-1]
+    data = layer(lmax=2, **options).serialize()
+    data["@variables"][key] = data["@variables"][key][::-1].copy()
     with pytest.raises(ValueError, match=rf"{key}.*degree layout"):
-        type(layer).deserialize(data)
+        layer.deserialize(data)

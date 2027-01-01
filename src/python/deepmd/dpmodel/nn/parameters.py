@@ -1,31 +1,68 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Serialization of named trainable arrays on native modules."""
+"""Parameter registration and named state of learned components."""
 
 from __future__ import (
     annotations,
 )
 
+from itertools import (
+    chain,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
+import array_api_compat
 import numpy as np
 
+from deepmd.device import (
+    parameter_device,
+    to_torch_tensor,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
-)
-from deepmd.dpmodel.binding import (
-    set_parameter,
-)
-from deepmd.dpmodel.precision import (
-    PRECISION_DICT,
+    xp_asarray_nodetach,
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from deepmd.dpmodel.array_api import (
         NativeOP,
     )
+
+
+def state_tensor(
+    owner: torch.nn.Module, value: Any, name: str = ""
+) -> torch.Tensor | None:
+    """Keep live tensors and place newly loaded arrays with the resident state."""
+    import torch
+
+    if value is None or isinstance(value, torch.Tensor):
+        return value
+    existing = owner._buffers.get(name)
+    if existing is None:
+        existing = owner._parameters.get(name)
+    if existing is None:
+        existing = next(chain(owner.parameters(), owner.buffers()), None)
+    device = parameter_device() if existing is None else existing.device
+    return to_torch_tensor(np.asarray(value), device=device)
+
+
+def parameter(
+    owner: torch.nn.Module,
+    value: Any,
+    *,
+    trainable: bool = True,
+    name: str = "",
+) -> torch.nn.Parameter | None:
+    """Register an initial value or reuse a parameter shared by identity."""
+    import torch
+
+    if value is None or isinstance(value, torch.nn.Parameter):
+        return value
+    return torch.nn.Parameter(state_tensor(owner, value, name), requires_grad=trainable)
 
 
 def variables_with_prefix(
@@ -39,7 +76,7 @@ def variables_with_prefix(
     }
 
 
-def serialize_parameters(module: NativeOP) -> dict[str, np.ndarray]:
+def serialize_parameters(module: NativeOP | torch.nn.Module) -> dict[str, np.ndarray]:
     """Collect the active learned arrays using their optimizer names."""
     return {
         name: to_numpy_array(value)
@@ -48,8 +85,12 @@ def serialize_parameters(module: NativeOP) -> dict[str, np.ndarray]:
     }
 
 
-def restore_parameters(module: NativeOP, values: dict[str, Any]) -> None:
+def restore_parameters(
+    module: NativeOP | torch.nn.Module, values: dict[str, Any]
+) -> None:
     """Require a complete set of learned arrays with the declared shapes."""
+    import torch
+
     names = {k for k in module.parameter_names if getattr(module, k) is not None}
     owner = type(module).__name__
     if set(values) != names:
@@ -63,9 +104,11 @@ def restore_parameters(module: NativeOP, values: dict[str, Any]) -> None:
             raise ValueError(
                 f"Invalid shape for {owner}.{name}: expected {shape}, got {np.shape(value)}."
             )
-        set_parameter(
-            module,
-            name,
-            np.array(value, dtype=PRECISION_DICT[module.precision], copy=True),
-            trainable=module.trainable,
-        )
+        target = getattr(module, name)
+        with torch.no_grad():
+            target[...] = xp_asarray_nodetach(
+                array_api_compat.array_namespace(target),
+                value,
+                dtype=target.dtype,
+                device=array_api_compat.device(target),
+            )

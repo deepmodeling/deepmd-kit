@@ -8,6 +8,9 @@ from unittest.mock import (
 
 import torch
 
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -19,9 +22,6 @@ from deepmd.execution.descriptors import (
 )
 from deepmd.execution.heads import (
     InvarFitting,
-)
-from deepmd.execution.layers.network import (
-    NativeLayer,
 )
 from deepmd.execution.programs.executor import (
     compile_tasks,

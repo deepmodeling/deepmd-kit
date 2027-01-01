@@ -11,11 +11,12 @@ from unittest.mock import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.config.factory import (
+from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.dpmodel.descriptor.dpa4 import (
+from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
 
@@ -28,6 +29,9 @@ from .....cases.models.dpa4 import (
 )
 from .....cases.training.config import (
     normalize_model,
+)
+from ....support.dpa4_parity import (
+    message_sensitive_descriptor,
 )
 
 
@@ -49,16 +53,14 @@ def make_descriptor(**overrides: object) -> DescrptDPA4:
         "seed": 42,
     }
     kwargs.update(overrides)
-    return DescrptDPA4(**kwargs)
+    return DescrptDPA4(**kwargs).cpu().eval()
 
 
 def run_forward(
     descriptor: DescrptDPA4, inputs: tuple[np.ndarray, np.ndarray, np.ndarray]
-) -> np.ndarray:
+) -> torch.Tensor:
     """Return the descriptor output of one forward pass."""
-    coord, atype, nlist = inputs
-    nf = atype.shape[0]
-    return descriptor.call(coord.reshape(nf, -1), atype, nlist, mapping=None)[0]
+    return descriptor(*(torch.from_numpy(value) for value in inputs))[0]
 
 
 def test_identical_list_reproduces_integer_path() -> None:
@@ -73,17 +75,18 @@ def test_identical_list_reproduces_integer_path() -> None:
         as_list.serialize()["@variables"], as_integer.serialize()["@variables"]
     )
     as_integer, as_list = (
-        DescrptDPA4.deserialize(
-            jitter_zero_arrays(model.serialize(), np.random.default_rng(22))
-        )
-        for model in (as_integer, as_list)
+        message_sensitive_descriptor(model, seed=22) for model in (as_integer, as_list)
     )
     inputs = make_inputs(ntypes=2, nf=1, nnei=12)
-    assert np.array_equal(run_forward(as_list, inputs), run_forward(as_integer, inputs))
+    assert torch.equal(run_forward(as_list, inputs), run_forward(as_integer, inputs))
     as_list.share_params(as_integer, shared_level=0)
-    assert as_list.blocks[1].ffns[1] is as_integer.blocks[1].ffns[1]
+    source = as_integer.blocks[1].ffns[1]
+    target = as_list.blocks[1].ffns[1]
+    assert source.so3_linear_1.weight is target.so3_linear_1.weight
+    assert source.so3_linear_2.weight is target.so3_linear_2.weight
 
 
+@torch.no_grad()
 def test_moe_routes_follow_the_per_block_schedule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -102,21 +105,25 @@ def test_moe_routes_follow_the_per_block_schedule(
         *descriptor.readout_pre_layers,
         descriptor.output_ffn,
     ]
-    probability = np.arange(1, len(units) + 1) / (len(units) + 1)
+    probability = torch.arange(1, len(units) + 1, dtype=torch.float64) / (
+        len(units) + 1
+    )
     router = descriptor.expert_router
-    router.adamw_head.fill(0.0)
-    router.head_bias[...] = np.log(
-        np.stack([probability, 1 - probability], axis=1)
-    ).ravel()
+    router.adamw_head.zero_()
+    router.head_bias.copy_(
+        torch.stack([probability, 1 - probability], dim=1).log().ravel()
+    )
     for unit in units:
-        unit.so3_linear_1.expert_weight[0].fill(1.0)
+        unit.so3_linear_1.expert_weight[0].fill_(1.0)
         monkeypatch.setattr(unit, "_forward", Mock(wraps=unit._forward))
     result = run_forward(descriptor, make_inputs(ntypes=2, nf=1, nnei=12))
-    assert np.isfinite(result).all()
+    assert torch.isfinite(result).all()
     for unit, expected in zip(units, probability, strict=True):
         route = unit._forward.call_args.args[1]
         delta = route.map(0).weight - unit.so3_linear_1.weight
-        np.testing.assert_allclose(delta, expected, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(
+            delta, expected.expand_as(delta), rtol=1e-12, atol=1e-12
+        )
 
 
 def test_ffn_neurons_sets_the_hidden_width_independently() -> None:
@@ -179,8 +186,10 @@ def test_model_roundtrip_keeps_the_schedule() -> None:
     model = type(model).deserialize(
         jitter_zero_arrays(model.serialize(), np.random.default_rng(29))
     )
-    descriptor = model.atomic_model.descriptor
-    rebuilt = type(model).deserialize(model.serialize()).atomic_model.descriptor
+    descriptor = model.atomic_model.descriptor.cpu().eval()
+    rebuilt = (
+        type(model).deserialize(model.serialize()).cpu().eval().atomic_model.descriptor
+    )
     for candidate in (descriptor, rebuilt):
         assert candidate.ffn_blocks == schedule
         assert candidate.ffn_block_schedule == schedule
@@ -189,7 +198,7 @@ def test_model_roundtrip_keeps_the_schedule() -> None:
     inputs = make_inputs(ntypes=2, nf=1, nnei=12)
     expected = run_forward(descriptor, inputs)
     assert expected.shape == (*inputs[1].shape, descriptor.get_dim_out())
-    assert np.isfinite(expected).all()
+    assert torch.isfinite(expected).all()
     isolated = run_forward(descriptor, (*inputs[:2], np.full_like(inputs[2], -1)))
-    assert not np.allclose(expected, isolated)
-    np.testing.assert_array_equal(run_forward(rebuilt, inputs), expected)
+    assert not torch.allclose(expected, isolated)
+    assert torch.equal(run_forward(rebuilt, inputs), expected)

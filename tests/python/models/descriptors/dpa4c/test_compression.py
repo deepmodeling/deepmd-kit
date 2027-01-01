@@ -34,13 +34,11 @@ from deepmd.execution.runtime import (
 from .support import (
     CONFIG,
     SPIN_CONFIG,
+    active_descriptor,
     build_graph,
     dense_inputs,
     evaluate,
-)
-from .tensors import (
     tensor_cluster,
-    tensor_descriptor,
 )
 
 
@@ -82,7 +80,7 @@ def test_extension_can_decline_compression() -> None:
             raise NotImplementedError("This combination requires the original moments.")
 
     custom = CustomReadout(**{**CONFIG, "precision": "float32"})
-    sibling = tensor_descriptor(precision="float32")
+    sibling = active_descriptor(precision="float32")
     hybrid = DescrptHybrid(list=[sibling, custom])
     assert "original moments" in custom.auto_compression_ineligibility_reason()
     for descriptor in (custom, hybrid, CustomHybrid(list=[sibling])):
@@ -94,7 +92,7 @@ def test_extension_can_decline_compression() -> None:
 def test_compression_rejects_conflicting_states_before_binding() -> None:
     """Distinct defaults still allow a shared explicit state before compression."""
     children = [
-        tensor_descriptor(
+        active_descriptor(
             precision="float32", add_chg_spin_ebd=True, default_chg_spin=state
         )
         for state in ([0, 1], [2, 3])
@@ -107,19 +105,19 @@ def test_compression_rejects_conflicting_states_before_binding() -> None:
 
 def test_compression_rejects_excluded_pairs() -> None:
     """The fused path lacks a type-exclusion branch."""
-    excluded = tensor_descriptor(precision="float32", exclude_types=[[0, 1]])
+    excluded = active_descriptor(precision="float32", exclude_types=[[0, 1]])
     with pytest.raises(ValueError, match="exclude_types"):
         excluded.enable_compression(0.5)
     # The exclusion is the only thing standing in the way.
-    included = tensor_descriptor(precision="float32")
+    included = active_descriptor(precision="float32")
     included.enable_compression(0.5)
     assert included.compress
 
 
 def test_compression_round_trip_preserves_frozen_descriptor() -> None:
     """A frozen descriptor retains its tables without acquiring trainable weights."""
-    frozen = tensor_descriptor(precision="float32", trainable=False)
-    assert not tuple(frozen.radial_embedding.parameters())
+    frozen = active_descriptor(precision="float32", trainable=False)
+    assert not any(p.requires_grad for p in frozen.radial_embedding.parameters())
 
     frozen.enable_compression(0.5, table_stride_1=0.2)
     record = frozen.serialize()
@@ -139,12 +137,12 @@ def test_compression_round_trip_preserves_frozen_descriptor() -> None:
 
     assert restored.trainable is False
     assert restored.compress
-    assert not tuple(restored.radial_embedding.parameters())
+    assert tuple(restored.radial_embedding.parameters())
     assert not any(parameter.requires_grad for parameter in restored.parameters())
 
 
 def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
-    descriptor = tensor_descriptor(
+    descriptor = active_descriptor(
         precision="float32",
         n_blocks=2,
         add_chg_spin_ebd=True,
@@ -203,7 +201,7 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
 
 def test_explicit_embedding_overrides_frozen_tables() -> None:
     descriptor = (
-        tensor_descriptor(
+        active_descriptor(
             channels=8,
             precision="float32",
             add_chg_spin_ebd=True,
@@ -236,7 +234,7 @@ def test_compression_packs_further_blocks() -> None:
     ).to(env.DEVICE)
     assert supports_compression_profile(descriptor)
     assert compression_ineligibility_reason(descriptor) is None
-    training = tensor_descriptor(
+    training = active_descriptor(
         precision="float32", rcut=[3.0, 2.5], n_blocks=2, channels=8
     )
     descriptor.share_params(training, 0)
@@ -262,9 +260,9 @@ def test_compressed_readouts_are_independent_of_shared_training_state() -> None:
         "add_chg_spin_ebd": True,
         "default_chg_spin": [0.0, 1.0],
     }
-    source = tensor_descriptor(**config)
+    source = active_descriptor(**config)
     source.spin.spin_gate.fill_(1)
-    snapshot = tensor_descriptor(**config)
+    snapshot = active_descriptor(**config)
     snapshot.share_params(source, 0)
     snapshot.enable_compression(0.5)
     graph, types = build_graph(snapshot, *tensor_cluster())

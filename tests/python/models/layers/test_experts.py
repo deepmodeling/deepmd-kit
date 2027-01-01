@@ -7,13 +7,10 @@ from collections.abc import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
-    ChannelLinear,
-    FocusLinear,
-    SO3Linear,
-)
 from deepmd.dpmodel.nn.expert_linear import (
+    MAP_EXPERT_ATTRS,
     ExpertWeights,
     linear_with_experts,
 )
@@ -26,10 +23,10 @@ from deepmd.dpmodel.nn.expert_route import (
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-
-from ...support.expert_weights import (
-    EXPERT_ARRAYS,
-    set_expert_arrays,
+from deepmd.execution.descriptors.dpa4_nn.so3 import (
+    ChannelLinear,
+    FocusLinear,
+    SO3Linear,
 )
 
 
@@ -84,10 +81,10 @@ def test_frame_states_index_the_distinct_states(n_frames: int) -> None:
 
 def slot_route(
     layer: ExpertWeights,
-    task: tuple[np.ndarray, np.ndarray | None],
-    slot: np.ndarray,
+    task: tuple[torch.Tensor, torch.Tensor | None],
+    slot: torch.Tensor,
     n_slots: int,
-    coeff: np.ndarray | None = None,
+    coeff: torch.Tensor | None = None,
 ) -> UnitRoute:
     """Route of one map for rows by their element slot, with the coefficients of every slot."""
     layout, chunk_slot, _ = layout_rows(slot, n_slots)
@@ -100,7 +97,7 @@ def slot_route(
     )
 
 
-def apply(layer: ExpertWeights, route: UnitRoute, x: np.ndarray) -> np.ndarray:
+def apply(layer: ExpertWeights, route: UnitRoute, x: torch.Tensor) -> torch.Tensor:
     """The map on rows ``x`` with the weights of a route."""
     return route.leave(layer(route.enter(x), route.map(0)))
 
@@ -164,24 +161,30 @@ class TestExpertMaps:
     def randomized(
         cls, rng: np.random.Generator
     ) -> Iterator[
-        tuple[ExpertWeights, tuple[int, ...], tuple[np.ndarray, np.ndarray | None]]
+        tuple[ExpertWeights, tuple[int, ...], tuple[torch.Tensor, torch.Tensor | None]]
     ]:
         """Every map with random MoE weights and a random task increment."""
         for layer, shape in cls.maps():
-            set_expert_arrays(layer, lambda value: rng.normal(0.0, 0.3, value.shape))
+            device = layer._plain_weight().device
+            with torch.no_grad():
+                for name in MAP_EXPERT_ATTRS:
+                    value = getattr(layer, name)
+                    if value is not None:
+                        value.copy_(torch.from_numpy(rng.normal(0.0, 0.3, value.shape)))
             weight_shape, bias_shape = layer.task_shapes()
             task = (
-                rng.normal(0.0, 0.3, weight_shape),
-                None if bias_shape is None else rng.normal(0.0, 0.3, bias_shape),
+                torch.as_tensor(rng.normal(0.0, 0.3, weight_shape), device=device),
+                None
+                if bias_shape is None
+                else torch.as_tensor(rng.normal(0.0, 0.3, bias_shape), device=device),
             )
             yield layer, shape, task
 
     @staticmethod
-    def zero_task(layer: ExpertWeights) -> tuple[np.ndarray, np.ndarray | None]:
-        weight_shape, bias_shape = layer.task_shapes()
+    def zero_task(layer: ExpertWeights) -> tuple[torch.Tensor, torch.Tensor | None]:
         return (
-            np.zeros(weight_shape),
-            None if bias_shape is None else np.zeros(bias_shape),
+            torch.zeros_like(layer._plain_weight()),
+            torch.zeros_like(layer._plain_bias()) if layer.has_bias() else None,
         )
 
     def test_expert_record_shape(self) -> None:
@@ -210,25 +213,28 @@ class TestExpertMaps:
         rng = np.random.default_rng(0)
         n_slots = 1 + self.N_ELEMENTS
         for layer, shape in self.maps():
-            x = rng.normal(size=(11, *shape))
+            device = layer._plain_weight().device
+            x = torch.as_tensor(rng.normal(size=(11, *shape)), device=device)
             route = slot_route(
                 layer,
                 self.zero_task(layer),
-                rng.integers(0, n_slots, size=11),
+                torch.as_tensor(rng.integers(0, n_slots, size=11), device=device),
                 n_slots,
-                rng.dirichlet(np.ones(self.N_EXPERTS), size=n_slots),
+                torch.as_tensor(
+                    rng.dirichlet(np.ones(self.N_EXPERTS), size=n_slots), device=device
+                ),
             )
             plain = layer.PLAIN.deserialize(layer.PLAIN.serialize(layer))
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 apply(layer, route, x), plain(x), rtol=1e-12, atol=1e-12
             )
             # Rows that share one set of weights need no layout.
             single = UnitRoute.build(
                 [layer],
                 [self.zero_task(layer)],
-                chunk_coeff=np.ones((1, self.N_EXPERTS)),
+                chunk_coeff=x.new_ones((1, self.N_EXPERTS)),
             )
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 apply(layer, single, x), plain(x), rtol=1e-12, atol=1e-12
             )
 
@@ -237,9 +243,12 @@ class TestExpertMaps:
         n_rows = 150
         n_slots = 1 + self.N_ELEMENTS
         for layer, shape, task in self.randomized(rng):
-            x = rng.normal(size=(n_rows, *shape))
-            coeff = rng.dirichlet(np.ones(self.N_EXPERTS), size=n_slots)
-            slot = rng.permutation(n_rows) % n_slots
+            device = layer._plain_weight().device
+            x = torch.as_tensor(rng.normal(size=(n_rows, *shape)), device=device)
+            coeff = torch.as_tensor(
+                rng.dirichlet(np.ones(self.N_EXPERTS), size=n_slots), device=device
+            )
+            slot = torch.as_tensor(rng.permutation(n_rows) % n_slots, device=device)
             out = apply(layer, slot_route(layer, task, slot, n_slots, coeff), x)
             for index in range(n_slots):
                 plain = layer.PLAIN.deserialize(layer.PLAIN.serialize(layer))
@@ -254,18 +263,19 @@ class TestExpertMaps:
                     value = getattr(plain, name) + increment
                     if index:
                         value += getattr(layer, "element_" + kind)[index - 1]
-                    value += np.tensordot(
-                        coeff[index], getattr(layer, "expert_" + kind), axes=1
+                    value += torch.tensordot(
+                        coeff[index], getattr(layer, "expert_" + kind), dims=1
                     )
-                    setattr(plain, name, value)
+                    with torch.no_grad():
+                        getattr(plain, name).copy_(value)
                 rows = slot == index
-                np.testing.assert_allclose(
+                torch.testing.assert_close(
                     out[rows], plain(x[rows]), rtol=1e-12, atol=1e-12
                 )
                 if index == 0:
-                    merged = layer.merge(task, coeff, [])
+                    merged = layer.merge(task, coeff.cpu().numpy(), [])
                     assert type(merged) is layer.PLAIN
-                    np.testing.assert_allclose(
+                    torch.testing.assert_close(
                         merged(x[rows]), plain(x[rows]), rtol=1e-12, atol=1e-12
                     )
 
@@ -273,7 +283,9 @@ class TestExpertMaps:
         rng = np.random.default_rng(2)
         for layer, _, _ in self.randomized(rng):
             restored = type(layer).deserialize(layer.serialize())
-            for name in EXPERT_ARRAYS:
+            for name in MAP_EXPERT_ATTRS:
                 value = getattr(layer, name)
                 if value is not None:
-                    np.testing.assert_array_equal(getattr(restored, name), value)
+                    torch.testing.assert_close(
+                        getattr(restored, name), value, rtol=0, atol=0
+                    )

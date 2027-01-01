@@ -16,11 +16,11 @@ from ase import (
 from deepmd.cli.main import (
     main,
 )
-from deepmd.dpmodel.serialization import (
-    deserialize_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
+)
+from deepmd.execution.bindings.records import (
+    deserialize_export_model,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -133,7 +133,10 @@ def test_freeze_preserves_dpa1_neighborhood(
         # embedding network. Evaluating the network would preserve the energy.
         tables = record["model"]["descriptor"]["compress"]["@variables"]
         tables["compress_data"][0][:, ::6] += 0.25
-        expected = deserialize_model(record)(coord, atype)["energy"]
+        altered = deserialize_export_model(record).cpu().eval()
+        expected = altered(torch.from_numpy(coord), torch.from_numpy(atype))[
+            "energy"
+        ].numpy(force=True)
         assert np.max(np.abs(expected - results[0])) > 1e-6
         changed = str(tmp_path / "perturbed.pte")
         serialization.export_model_record(changed, record)

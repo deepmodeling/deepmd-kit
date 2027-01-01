@@ -40,6 +40,25 @@ from ...cases.training.checkpoints import (
 )
 
 
+def test_pt_expt_network_aliases(tmp_path: Path) -> None:
+    """A copied alias may agree with its layer but never override it."""
+    state = torch.load(
+        REFERENCE / "pt_expt" / "hybrid.pt", map_location="cpu", weights_only=True
+    )["model"]
+    key = next(name for name in state if "._module_networks." in name)
+    alias = key.replace("._module_networks.", "._networks.")
+    state[alias] = state[alias].clone()
+    path = tmp_path / "source.pt"
+    torch.save(state, path)
+    source = TrainingSource.from_path(str(path), mode="finetune")
+    assert alias not in source.model_state
+    torch.testing.assert_close(source.model_state[key], state[key])
+    state[alias].add_(1)
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="Conflicting checkpoint weights"):
+        TrainingSource.from_path(str(path), mode="finetune")
+
+
 def test_hybrid_requires_saved_slot_cutoff(tmp_path: Path) -> None:
     """A missing component definition in a current archive is not a v3 default."""
     original = torch.load(

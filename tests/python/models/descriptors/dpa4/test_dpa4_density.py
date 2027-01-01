@@ -17,7 +17,6 @@ import torch
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescriptor
 from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
 )
@@ -36,7 +35,9 @@ from deepmd.dpmodel.stats.envelope import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
+from deepmd.execution.descriptors.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -94,18 +95,22 @@ def config(rcut: float | list[float], density_floor: float | None = 2.0) -> dict
 
 def test_half_precision_preserves_sparse_mass() -> None:
     """Distant neighbors have a positive mass below the smallest FP16 value."""
-    descriptor = ExportDescriptor(**{**config(6.0), "precision": "float16"})
+    descriptor = DescrptDPA4(**{**config(6.0), "precision": "float16"})
     coord = np.array([[0.0, 0.0, 0.0, 5.9, 0.0, 0.0]])
     atype = np.array([[0, 1]])
     descriptor.compute_input_stats([{"coord": coord, "atype": atype, "box": None}])
     mass = to_numpy_array(descriptor.envelope_mass)
     assert np.all((mass > 0.0) & (mass < np.finfo(np.float16).smallest_subnormal))
-    restored = DPDescriptor.deserialize(descriptor.serialize())
-    np.testing.assert_array_equal(restored.envelope_mass, mass)
+    restored = DescrptDPA4.deserialize(descriptor.serialize()).cpu()
+    torch.testing.assert_close(
+        restored.envelope_mass, torch.from_numpy(mass), rtol=0.0, atol=0.0
+    )
     for separation in (5.9, 6.1):
         coord[0, 3] = separation
-        features = restored(coord, atype, np.array([[[1], [0]]]))[0]
-        assert np.isfinite(features).all()
+        features = restored(
+            torch.from_numpy(coord), torch.from_numpy(atype), torch.tensor([[[1], [0]]])
+        )[0]
+        assert torch.isfinite(features).all()
 
 
 @pytest.mark.parametrize("heads", [0, 1])
@@ -173,20 +178,15 @@ def test_envelope_mass_matches_periodic_sum() -> None:
     np.testing.assert_allclose(measured, expected / (nframes * natoms), rtol=1e-12)
 
 
-@pytest.mark.parametrize(
-    "backend", [DPDescriptor, ExportDescriptor], ids=["dpmodel", "torch"]
-)
 @pytest.mark.parametrize("rcut", [4.0, [3.0, 4.0]])
-def test_statistics_set_floor_in_every_backend(
-    backend: type, rcut: float | list[float]
-) -> None:
-    """Each backend measures the same masses and starts the null mass there."""
+def test_statistics_set_floor(rcut: float | list[float]) -> None:
+    """The null attention mass starts at the measured density floor."""
     data = sample()
     radii = rcut if isinstance(rcut, list) else [rcut, rcut]
     expected, _ = mean_envelope_mass(
         data, radii, exponent=5, ntypes=2, exclude_types=[]
     )
-    descriptor = backend(**config(rcut))
+    descriptor = DescrptDPA4(**config(rcut))
     descriptor.compute_input_stats(data)
     np.testing.assert_allclose(
         to_numpy_array(descriptor.envelope_mass), expected, rtol=1e-12
@@ -195,7 +195,7 @@ def test_statistics_set_floor_in_every_backend(
         raw = to_numpy_array(block.so2_conv.adamw_attn_z_bias_raw)
         null_mass = np.logaddexp(0.0, raw)
         np.testing.assert_allclose(null_mass, np.full_like(null_mass, 2.0 * mass))
-    restored = backend.deserialize(descriptor.serialize())
+    restored = DescrptDPA4.deserialize(descriptor.serialize())
     np.testing.assert_array_equal(
         to_numpy_array(restored.envelope_mass),
         to_numpy_array(descriptor.envelope_mass),
@@ -238,11 +238,10 @@ def test_statistics_file_records_measurement(tmp_path: Path) -> None:
 
 def test_unset_floor_keeps_the_state() -> None:
     """Without ``density_floor`` the descriptor has no measured state."""
-    descriptor = ExportDescriptor(**config(4.0, density_floor=None))
+    descriptor = DescrptDPA4(**config(4.0, density_floor=None))
     descriptor.compute_input_stats(sample())
     assert "envelope_mass" not in descriptor.state_dict()
-    portable = DPDescriptor(**config(4.0, density_floor=None))
-    assert "envelope_mass" not in portable.serialize()["@variables"]
+    assert "envelope_mass" not in descriptor.serialize()["@variables"]
 
 
 def test_envelope_mass_is_the_training_degree() -> None:
@@ -266,7 +265,7 @@ def test_envelope_mass_is_the_training_degree() -> None:
         [system], [4.0], exponent=5, ntypes=3, exclude_types=[(0, 1)]
     )
     options = {**config(4.0), "ntypes": 3, "sel": 4, "exclude_types": [(0, 1), (1, 2)]}
-    descriptor = ExportDescriptor(**options).to(env.DEVICE).eval()
+    descriptor = DescrptDPA4(**options).to(env.DEVICE).eval()
     numpy_graph = build_neighbor_graph(coord, atype, box, 4.0)
     graph = NeighborGraph(
         **{

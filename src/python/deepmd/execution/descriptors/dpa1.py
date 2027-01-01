@@ -32,9 +32,6 @@ from deepmd.execution.descriptors.se import (
 from deepmd.execution.layers.module import (
     Module,
 )
-from deepmd.execution.layers.network import (
-    TypeEmbedNet,
-)
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,
 )
@@ -72,7 +69,6 @@ class DescrptBlockSeAtten(DescriptorModule, attention.DescrptBlockSeAtten):
 class AttentionDescriptor(NeighborSelectionState, TabulatedSE):
     """Bind the type table and optional radial splines of a stripped embedding."""
 
-    _type_embedding_cls = TypeEmbedNet
     _check_compression_exclusions = False
 
     def validate_compression(self) -> None:

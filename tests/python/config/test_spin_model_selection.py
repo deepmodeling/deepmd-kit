@@ -3,11 +3,15 @@
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.config.factory import (
+from deepmd.device import (
+    to_torch_tensor,
+)
+from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.dpmodel.model.spin_model import (
+from deepmd.execution.bindings.models import (
     SpinModel,
 )
 from deepmd.train.input import (
@@ -58,6 +62,7 @@ def test_spin_hybrid_protection() -> None:
     assert get_model(model).get_descriptor().get_env_protection() == 1e-6
 
 
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_spin_neighbors_are_selected_before_exclusions() -> None:
     """An excluded site occupies a slot even when a farther site lies in range."""
     model = get_model(_spin_dpa1_config())
@@ -70,15 +75,17 @@ def test_spin_neighbors_are_selected_before_exclusions() -> None:
     # Moving Fe inside 0.4 in the third frame makes its contribution visible.
     coord[:, 1, 0] = 0.4
     coord[:, 2, 0] = [1.2, 1.4, 0.35]
-    inputs = (coord, np.tile(atype, (3, 1)), np.tile(spin, (3, 1, 1)))
+    inputs = (
+        to_torch_tensor(coord),
+        to_torch_tensor(np.tile(atype, (3, 1))),
+        to_torch_tensor(np.tile(spin, (3, 1, 1))),
+    )
     original = model(*inputs)
     energies = original["atom_energy"][:, 0]
-    np.testing.assert_array_equal(energies[0], energies[1])
-    assert not np.allclose(energies[0], energies[2])
+    assert torch.equal(energies[0], energies[1])
+    assert not torch.allclose(energies[0], energies[2])
     restored = SpinModel.deserialize(model.serialize())
-    np.testing.assert_array_equal(
-        restored(*inputs)["atom_energy"], original["atom_energy"]
-    )
+    assert torch.equal(restored(*inputs)["atom_energy"], original["atom_energy"])
 
 
 def test_periodic_spin_statistics_follow_physical_images() -> None:
@@ -103,21 +110,24 @@ def test_periodic_spin_statistics_follow_physical_images() -> None:
     }
     # Fe at x=0.5 has its own partner at 0.25. The H image at -0.5 and
     # the second Fe partner at 1.5 compete for its remaining slot.
-    reference = model(**sample)
+    reference = model(**{name: to_torch_tensor(v) for name, v in sample.items()})
     center = reference["atom_energy"][:, 0]
-    np.testing.assert_array_equal(center[0], center[1])
-    assert not np.allclose(center[0], center[2])
+    assert torch.equal(center[0], center[1])
+    assert not torch.allclose(center[0], center[2])
     sample["natoms"] = np.tile([[3, 3, 2, 1]], (3, 1))
-    model.change_out_bias(
-        [{**sample, "energy": reference["energy"] + 0.75, "find_energy": True}]
-    )
+    energy = reference["energy"].detach().cpu().numpy()
+    model.change_out_bias([{**sample, "energy": energy + 0.75, "find_energy": True}])
     # The minimum-norm solution of 2 b_Fe + b_H = 0.75 uses real atoms only.
-    np.testing.assert_allclose(model.get_out_bias().ravel(), [0.3, 0.15, 0.0, 0.0])
+    np.testing.assert_allclose(
+        model.get_out_bias().cpu().ravel(), [0.3, 0.15, 0.0, 0.0]
+    )
 
     sample["atom_energy"] = np.tile([[1.0, 2.0, 1.0]], (3, 1))
     sample["find_atom_energy"] = True
     model.compute_or_load_stat(lambda: [sample])
-    np.testing.assert_array_equal(model.get_out_bias().ravel(), [1.0, 2.0, 0.0, 0.0])
+    np.testing.assert_array_equal(
+        model.get_out_bias().cpu().ravel(), [1.0, 2.0, 0.0, 0.0]
+    )
     # The other Fe sees only excluded H sites. All contributing distances
     # lie below the switching radius, so each radial value is 1 / (r + eps).
     radial = model.get_descriptor().se_atten.get_stats()["r_0"]

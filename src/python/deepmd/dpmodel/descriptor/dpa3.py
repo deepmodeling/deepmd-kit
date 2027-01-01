@@ -32,11 +32,11 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     frame_id_from_n_node,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.network import (
-    get_activation_fn,
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -252,7 +252,6 @@ class DescrptDPA3(BaseDescriptor):
 
     _repflows_cls = DescrptBlockRepflows
     shared_levels = DESCRIPTOR_SHARING["dpa3"]
-    _type_embedding_cls = TypeEmbedNet
 
     def supports_ranked_neighbors(self) -> bool:
         """Evaluate a distance-ranked mixed neighborhood."""
@@ -303,7 +302,7 @@ class DescrptDPA3(BaseDescriptor):
         self.use_loc_mapping = use_loc_mapping
         self.type_map = type_map
         self.tebd_dim = self.repflows.n_dim
-        self.type_embedding = self._type_embedding_cls(
+        self.type_embedding = TypeEmbedNet(
             ntypes=ntypes,
             neuron=[self.tebd_dim],
             padding=True,
@@ -320,7 +319,7 @@ class DescrptDPA3(BaseDescriptor):
 
         if self.add_chg_spin_ebd:
             self.cs_activation_fn = get_activation_fn(activation_function)
-            self.chg_embedding = self._type_embedding_cls(
+            self.chg_embedding = TypeEmbedNet(
                 ntypes=CHARGE_TABLE_ROWS,
                 neuron=[self.tebd_dim],
                 padding=True,
@@ -329,7 +328,7 @@ class DescrptDPA3(BaseDescriptor):
                 seed=child_seed(seed, 3),
                 trainable=trainable,
             )
-            self.spin_embedding = self._type_embedding_cls(
+            self.spin_embedding = TypeEmbedNet(
                 ntypes=MULTIPLICITY_TABLE_ROWS,
                 neuron=[self.tebd_dim],
                 padding=True,
@@ -338,7 +337,7 @@ class DescrptDPA3(BaseDescriptor):
                 seed=child_seed(seed, 4),
                 trainable=trainable,
             )
-            self.mix_cs_mlp = layers(self).NativeLayer(
+            self.mix_cs_mlp = NativeLayer(
                 2 * self.tebd_dim,
                 self.tebd_dim,
                 precision=precision,
@@ -686,15 +685,11 @@ class DescrptDPA3(BaseDescriptor):
                 raise ValueError(f"Missing DPA3 charge and spin weights: {missing}.")
         data["repflow"] = data.pop("repflow_args")
         obj = cls(**data)
-        obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
+        obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
 
         if obj.add_chg_spin_ebd:
-            obj.chg_embedding = cls._type_embedding_cls.deserialize(
-                condition["chg_embedding"]
-            )
-            obj.spin_embedding = cls._type_embedding_cls.deserialize(
-                condition["spin_embedding"]
-            )
+            obj.chg_embedding = TypeEmbedNet.deserialize(condition["chg_embedding"])
+            obj.spin_embedding = TypeEmbedNet.deserialize(condition["spin_embedding"])
             obj.mix_cs_mlp = restore_projection(
                 obj.mix_cs_mlp, condition["mix_cs_mlp"], "mix_cs_mlp"
             )

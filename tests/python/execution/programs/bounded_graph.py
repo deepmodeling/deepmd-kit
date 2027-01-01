@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import dataclasses
-
-import numpy as np
 import torch
 
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
@@ -23,7 +19,6 @@ from deepmd.execution.bindings.models import (
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,
-    build_batch_graph,
 )
 from deepmd.execution.heads import (
     InvarFitting,
@@ -67,69 +62,31 @@ def _energy_model(
     return model
 
 
-def _energy_derivatives(
+def _slot_inputs(
     model: EnergyModel,
-    batch: BatchGraph,
-    shape: torch.Size,
-    charge_spin: torch.Tensor | None,
-) -> dict[str, torch.Tensor]:
-    """Differentiate atomic energies with one Cartesian point per source image."""
-    graph = batch.graph
-    assert graph.selection is not None
-    centers = graph.selection.centers
-    src, dst = graph.edge_index
-    points = torch.cat((centers, centers[dst] + graph.edge_vec))
-    delta = torch.zeros_like(points, requires_grad=True)
-    count = len(centers)
-    owners = torch.cat((torch.arange(count, device=src.device), src))
-    geometry = dataclasses.replace(
-        graph, edge_vec=graph.edge_vec + delta[count:] - delta[dst]
-    )
-    inputs = GraphInputs.from_graph(
-        geometry, batch.atype, n_local=None, charge_spin=charge_spin
-    )
-    # Exact derivatives use the differentiable spline on the stored
-    # coefficients independently of native point interpolation.
-    with hvp_scope("exact"):
-        atomic = inputs.evaluate(model, {}, request=frozenset({"atom_energy"}))[
-            "atom_energy"
-        ]
-    return _image_derivatives(
-        atomic,
-        centers,
-        points,
-        delta,
-        owners,
-        shape,
-        differentiate_moment=not model.atomic_model.uses_multihop_geometry(),
-    )
-
-
-def _slot_inputs[Array: (np.ndarray, torch.Tensor)](
-    reference: DPEnergyModel | EnergyModel,
-    positions: Array,
-    types: Array,
-    cell: Array | None = None,
-) -> tuple[Array, Array, Array, Array]:
+    positions: torch.Tensor,
+    types: torch.Tensor,
+    cell: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build explicit periodic images and apply the mixed cap before species quotas."""
     image, species, neighbors, mapping = DefaultNeighborList().build(
         positions,
         types,
         cell,
-        reference.get_rcut(),
-        reference.get_sel(),
-        pair_excl=reference.atomic_model.pair_excl,
+        model.get_rcut(),
+        model.get_sel(),
+        pair_excl=model.atomic_model.pair_excl,
     )
     image = image.reshape(len(types), -1, 3)
     neighbors = format_nlist(
         image,
         neighbors,
-        sum(reference.get_sel()),
-        reference.get_rcut(),
-        extra_nlist_sort=reference.need_sorted_nlist_for_lower(),
+        sum(model.get_sel()),
+        model.get_rcut(),
+        extra_nlist_sort=model.need_sorted_nlist_for_lower(),
     )
-    if not reference.mixed_types():
-        neighbors = nlist_distinguish_types(neighbors, species, reference.get_sel())
+    if not model.mixed_types():
+        neighbors = nlist_distinguish_types(neighbors, species, model.get_sel())
     return image, species.clip(min=0), neighbors, mapping
 
 
@@ -138,22 +95,29 @@ def _slot_prediction(
     coord: torch.Tensor,
     atype: torch.Tensor,
     box: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor]:
+    charge_spin: torch.Tensor | None = None,
+) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]]:
     """Differentiate the descriptor and fitting on explicit image slots."""
     image, species, neighbors, owners = _slot_inputs(model, coord, atype, box)
     nf, nloc = atype.shape
     points = image.reshape(-1, 3)
     delta = torch.zeros_like(points, requires_grad=True)
-    invariant, rotation, *_ = model.get_descriptor()(
-        (points + delta).reshape_as(image), species, neighbors, owners
-    )
+    # Differentiate the stored spline independently of native interpolation.
+    with hvp_scope("exact"):
+        invariant, rotation, *_ = model.get_descriptor()(
+            (points + delta).reshape_as(image),
+            species,
+            neighbors,
+            owners,
+            charge_spin=charge_spin,
+        )
     types = species[:, :nloc]
     values = model.get_fitting_net()(invariant, types, gr=rotation)
     energy = values["energy"] + model.atomic_model.get_out_bias()[0, types]
     atomic = energy * (atype[..., None] >= 0)
     centers = image[:, :nloc].reshape(-1, 3)
     owners = owners + torch.arange(nf, device=owners.device)[:, None] * nloc
-    return _image_derivatives(
+    prediction = _image_derivatives(
         atomic.reshape(-1, 1),
         centers,
         points,
@@ -162,6 +126,7 @@ def _slot_prediction(
         atype.shape,
         differentiate_moment=not model.atomic_model.uses_multihop_geometry(),
     )
+    return prediction, (invariant, rotation)
 
 
 def _image_derivatives(
@@ -255,15 +220,12 @@ def _assert_bounded_physics(
     *,
     prepared_batch: BatchGraph | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Check selected features and energies against NumPy and derivatives by image."""
+    """Compare graph features and image derivatives with explicit neighbor slots."""
     assert model_uses_bounded_neighbors(model)
     tol = {"rtol": 1e-12, "atol": 1e-12}
-    positions, types = coord.cpu().numpy(), atype.cpu().numpy()
-    cell = None if box is None else box.cpu().numpy()
-    conditions = None if charge_spin is None else charge_spin.cpu().numpy()
-    reference = DPEnergyModel.deserialize(model.serialize())
-    slots = _slot_inputs(reference, positions, types, cell)
-    expected_features = reference.get_descriptor()(*slots, charge_spin=conditions)[:2]
+    expected, expected_features = _slot_prediction(
+        model, coord, atype, box, charge_spin
+    )
     prediction, features = _prediction_with_features(
         model, coord, atype, box, charge_spin, prepared_batch=prepared_batch
     )
@@ -271,13 +233,11 @@ def _assert_bounded_physics(
         if values is None:
             assert actual is None
             continue
-        expected = torch.as_tensor(values, device=coord.device)[atype >= 0]
-        torch.testing.assert_close(actual, expected, **tol)
-    result = reference(positions, types, box=cell, charge_spin=conditions)
-    for key, values in result.items():
-        expected = torch.as_tensor(values, device=coord.device)
-        torch.testing.assert_close(prediction[key], expected, **tol)
-    _assert_derivatives(model, prediction, coord, atype, box, charge_spin)
+        torch.testing.assert_close(actual, values[atype >= 0], **tol)
+    torch.testing.assert_close(prediction["mask"], (atype >= 0).to(prediction["mask"]))
+    for key, target in expected.items():
+        torch.testing.assert_close(prediction[key], target, **tol)
+    _assert_parameter_gradients(model, prediction, expected)
     return prediction
 
 
@@ -289,20 +249,13 @@ def _weighted_virial(atom_virial: torch.Tensor) -> torch.Tensor:
     return (atom_virial * weights).mean()
 
 
-def _assert_derivatives(
+def _assert_parameter_gradients(
     model: EnergyModel,
     prediction: dict[str, torch.Tensor],
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    box: torch.Tensor | None = None,
-    charge_spin: torch.Tensor | None = None,
+    reference: dict[str, torch.Tensor],
 ) -> None:
-    """Check image forces, virials and their parameter gradients."""
+    """Check parameter gradients of forces and site virials."""
     tol = {"rtol": 1e-12, "atol": 1e-12}
-    batch = build_batch_graph(model, "dense", coord, atype, box, None)
-    reference = _energy_derivatives(model, batch, atype.shape, charge_spin)
-    for key, value in reference.items():
-        torch.testing.assert_close(prediction[key], value, **tol)
     parameters = tuple(p for p in model.parameters() if p.requires_grad)
 
     def gradients(
@@ -334,9 +287,6 @@ def _assert_compressed_physics(
     descriptor = model.get_descriptor()
     assert descriptor.compress
     prediction = _assert_bounded_physics(model, coord, atype)
-    batch = build_batch_graph(model, "dense", coord, atype, None, None)
-    for key, target in _slot_prediction(model, coord, atype).items():
-        torch.testing.assert_close(prediction[key], target, **tol)
     tables = [t for t in getattr(descriptor, "compress_data", ()) if t.numel()]
     if getattr(descriptor, "type_embd_data", None) is not None:
         tables.append(descriptor.type_embd_data)
@@ -346,7 +296,7 @@ def _assert_compressed_physics(
         try:
             table.add_(0.25)
             changed = model(coord, atype, do_atomic_virial=True)
-            reference = _energy_derivatives(model, batch, atype.shape, None)
+            reference, _ = _slot_prediction(model, coord, atype)
             for key, value in reference.items():
                 torch.testing.assert_close(changed[key], value, **tol)
             assert not torch.allclose(changed["energy"], prediction["energy"], **tol)

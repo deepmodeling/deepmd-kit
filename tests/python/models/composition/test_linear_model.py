@@ -8,10 +8,6 @@ from unittest.mock import (
 
 import torch
 
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    LinearEnergyAtomicModel,
-)
-from deepmd.dpmodel.model import LinearEnergyModel as DPLinearEnergyModel
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -48,6 +44,12 @@ from ....cases.models.dpa4 import (
     dpa4_model_config,
 )
 from ....cases.models.dpa4c import _config as dpa4c_config
+from ....cases.models.periodic_water import (
+    attention_energy_config,
+)
+from ....cases.reference.model_predictions import (
+    assert_predictions,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
@@ -56,9 +58,6 @@ from ....cases.training.config import (
 )
 from ...export.export_helpers import (
     check_graph_export,
-)
-from ...support.model_parity import (
-    attention_energy_config,
 )
 from .terms import (
     learned_term,
@@ -70,15 +69,12 @@ class TestLinearModel(unittest.TestCase):
         self.device = env.DEVICE
         self.type_map = ["foo", "bar"]
 
-    def _make_dp_linear_model(
-        self, weights: str | list[float] = "mean"
-    ) -> LinearEnergyAtomicModel:
-        """Build a dpmodel LinearEnergyAtomicModel with two sub-models."""
+    def _make_model(self, weights: str | list[float] = "mean") -> LinearEnergyModel:
         model1 = learned_term(self.type_map, seed=GLOBAL_SEED)
         model1.reinit_pair_exclude([(0, 1)])
-        model1.out_bias[0, :, 0] = [0.75, -1.0]
+        model1.out_bias[0, :, 0] = model1.out_bias.new_tensor([0.75, -1.0])
         model2 = learned_term(self.type_map, seed=GLOBAL_SEED + 1)
-        return LinearEnergyAtomicModel(
+        return LinearEnergyModel(
             models=[model1, model2],
             type_map=self.type_map,
             weights=weights,
@@ -91,22 +87,19 @@ class TestLinearModel(unittest.TestCase):
         as ``ZeroRedundancyOptimizer`` requires, while the state-dict keys of
         the mappings stay those of a list attribute.
         """
-        md_pt = LinearEnergyModel.deserialize(
-            self._make_dp_linear_model().serialize()
-        ).to(self.device)
-        self.assertTrue(all(p.is_floating_point() for p in md_pt.parameters()))
-        mapping_list = md_pt.atomic_model.mapping_list
+        model = self._make_model().to(self.device)
+        self.assertTrue(all(p.is_floating_point() for p in model.parameters()))
+        mapping_list = model.atomic_model.mapping_list
         self.assertEqual(len(mapping_list), 2)
         self.assertTrue(all(m.dtype == torch.int64 for m in mapping_list))
-        state = md_pt.state_dict()
+        state = model.state_dict()
         self.assertIn("atomic_model.mapping_list.0", state)
         self.assertIn("atomic_model.mapping_list.1", state)
 
     def test_linear_model_serialize(self) -> None:
         """A round trip preserves outputs and isolates exported mutable records."""
         weights = [0.3, 0.7]
-        atomic = self._make_dp_linear_model(weights=weights)
-        model = LinearEnergyModel.deserialize(atomic.serialize()).to(self.device).eval()
+        model = self._make_model(weights=weights).to(self.device).eval()
         coord, atype, box = periodic_geometry([0, 0, 0, 1, 1], self.device)
         box = box.reshape(1, 9)
         expected = model(coord, atype, box)
@@ -131,10 +124,11 @@ class TestLinearModel(unittest.TestCase):
             )
 
     def test_graph_export(self) -> None:
-        atomic = self._make_dp_linear_model()
-        atomic.models[0].descriptor.select_ranked_neighbors()
-        model = LinearEnergyModel.deserialize(atomic.serialize()).to(self.device).eval()
-        coord, atype, box = periodic_geometry([0, 0, 0, 1, 1], self.device)
+        model = self._make_model().to(self.device).eval()
+        model.atomic_model.models[0].descriptor.select_ranked_neighbors()
+        # The recorded reference uses the CPU generator's fractional coordinates.
+        frame = periodic_geometry([0, 0, 0, 1, 1], torch.device("cpu"))
+        coord, atype, box = (tensor.to(self.device) for tensor in frame)
         box = box.reshape(1, 9)
         program, inputs = check_graph_export(
             model,
@@ -144,15 +138,8 @@ class TestLinearModel(unittest.TestCase):
             do_atomic_virial=True,
             output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
         )
-        reference = DPLinearEnergyModel(atomic_model_=atomic)
-        expected = reference(
-            coord.cpu().numpy(), atype.cpu().numpy(), box.cpu().numpy()
-        )
-        torch.testing.assert_close(
-            program(*inputs.args)["atom_energy"].cpu(),
-            torch.from_numpy(expected["atom_energy"][0]),
-            rtol=1e-10,
-            atol=1e-10,
+        assert_predictions(
+            "linear-ranked", {"atom_energy": program(*inputs.args)["atom_energy"]}
         )
 
 

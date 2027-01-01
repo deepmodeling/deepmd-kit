@@ -4,15 +4,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DPDescrptDPA1
-from deepmd.dpmodel.descriptor.hybrid import DescrptHybrid as DPDescrptHybrid
-from deepmd.dpmodel.descriptor.se_e2_a import DescrptSeA as DPDescrptSeA
-from deepmd.dpmodel.descriptor.se_r import DescrptSeR as DPDescrptSeR
-from deepmd.dpmodel.descriptor.se_t_tebd import DescrptSeTTebd as DPDescrptSeTTebd
-from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
-from deepmd.dpmodel.neighbor.exclusions import (
-    PairExclusions,
-)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
@@ -25,12 +16,16 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.descriptors import (
     DescrptSeA,
     DescrptSeR,
+    DescrptSeTTebd,
 )
 from deepmd.execution.descriptors.dpa1 import (
     DescrptDPA1,
 )
 from deepmd.execution.descriptors.hybrid import (
     DescrptHybrid,
+)
+from deepmd.execution.neighbor.exclusions import (
+    PairExclusions,
 )
 from deepmd.execution.programs.graph import (
     forward_graph,
@@ -42,6 +37,9 @@ from deepmd.execution.runtime.env import (
     PRECISION_DICT,
 )
 
+from ....cases.data.graphs import (
+    atomic_energy_reference,
+)
 from ....cases.models.bounded_descriptors import (
     se_e2_a_child,
 )
@@ -128,16 +126,14 @@ def test_hybrid_ranked_graph() -> None:
 
     # Atom 1 is excluded after the five-neighbor cap. SE-A still sees
     # atom 5 beyond its mixed prefix, and DPA1 sees atoms 2 and 3.
-    reference = DPDescrptHybrid.deserialize(hybrid.serialize())
-    invariant, rotation, *_ = reference.call(
-        coord.cpu().numpy(), atype.cpu().numpy(), np.array([[[2, 3, 4, 5, -1]]])
-    )
+    slots = atype.new_tensor([[[2, 3, 4, 5, -1]]])
+    invariant, rotation, *_ = hybrid(coord, atype, slots)
     assert features.rot_mat.shape[1] == hybrid.get_rotation_dim() == 16
-    np.testing.assert_allclose(
-        features.invariant[0].detach().cpu().numpy(), invariant[0, 0], atol=1e-6
+    torch.testing.assert_close(
+        features.invariant[0], invariant[0, 0], atol=1e-6, rtol=1e-7
     )
-    np.testing.assert_allclose(
-        features.rot_mat[0].detach().cpu().numpy(), rotation[0, 0], atol=1e-6
+    torch.testing.assert_close(
+        features.rot_mat[0], rotation[0, 0], atol=1e-6, rtol=1e-7
     )
 
 
@@ -211,12 +207,16 @@ def test_hybrid_molecular_graph(child: str, exclude: bool) -> None:
         mean, _ = model.get_descriptor().descrpt_list[1].get_stat_mean_and_stddev()
         mean[..., 0].fill_(0.25)
     result = forward_graph(model, coord, atype, do_atomic_virial=True)
-    reference = DPEnergyModel.deserialize(model.serialize())
-    expected = reference(coord.cpu().numpy(), atype.cpu().numpy())
-    torch.testing.assert_close(
-        result["atom_energy"],
-        torch.as_tensor(expected["atom_energy"], device=env.DEVICE),
-    )
+    # Molecular frames contain real atoms in source order. The first real
+    # type supplies vacant mixed slots even when the rectangular input starts
+    # with padding.
+    expected = torch.zeros_like(result["atom_energy"])
+    for i, valid in enumerate(atype >= 0):
+        reference = atomic_energy_reference(
+            model, coord[i, valid][None], atype[i, valid][None], None
+        )
+        expected[i, valid] = reference["energy"][0]
+    torch.testing.assert_close(result["atom_energy"], expected)
     torch.testing.assert_close(result["atom_virial"].sum(1), result["virial"])
 
     # The nitrogen has no local neighbors when C-N pairs are excluded.
@@ -240,7 +240,7 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
     mode: str, smooth: bool, layers: int
 ) -> None:
     """Neighbors beyond a shorter child cutoff become vacant padding slots."""
-    child = DPDescrptDPA1(
+    child = DescrptDPA1(
         3.0,
         1.0,
         2,
@@ -258,18 +258,20 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
     mean, stddev = child.get_stat_mean_and_stddev()
     mean[..., 0] = 0.25
     child.set_stat_mean_and_stddev(mean, stddev)
-    hybrid = DPDescrptHybrid(
+    hybrid = DescrptHybrid(
         list=[
             child,
-            DPDescrptSeR(5.0, 2.0, [1, 1], neuron=[4, 8], precision="float64", seed=68),
+            DescrptSeR(5.0, 2.0, [1, 1], neuron=[4, 8], precision="float64", seed=68),
         ]
     )
 
-    def evaluate(
-        descriptor: DPDescrptDPA1 | DPDescrptHybrid, dist: float
-    ) -> np.ndarray:
-        coord = np.array([[[0.0, 0.0, 0.0], [dist, 0.0, 0.0]]])
-        atype = np.array([[0, 1]], dtype=np.int64)
+    def evaluate(descriptor: DescrptDPA1 | DescrptHybrid, dist: float) -> torch.Tensor:
+        coord = torch.tensor(
+            [[[0.0, 0.0, 0.0], [dist, 0.0, 0.0]]],
+            dtype=torch.float64,
+            device=env.DEVICE,
+        )
+        atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
         graph = build_bounded_graph(
             coord,
             atype,
@@ -282,41 +284,34 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
             0, : child.get_dim_out()
         ]
         nlist = (
-            np.array([[[1, -1], [0, -1]]])
+            torch.tensor([[[1, -1], [0, -1]]], device=env.DEVICE)
             if dist <= descriptor.get_rcut()
-            else np.full((1, 2, 2), -1)
+            else torch.full((1, 2, 2), -1, device=env.DEVICE)
         )
-        explicit_out = descriptor.call(coord, atype, nlist)[0][
-            0, 0, : child.get_dim_out()
-        ]
-        np.testing.assert_allclose(
-            graph_out, explicit_out, atol=2e-14, rtol=0, equal_nan=False
-        )
+        explicit_out = descriptor(coord, atype, nlist)[0][0, 0, : child.get_dim_out()]
+        torch.testing.assert_close(graph_out, explicit_out, atol=2e-14, rtol=0)
         return graph_out
 
     for dist in (2.0, 4.0, 3.0 - 1e-6, 3.0 + 1e-6):
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             evaluate(hybrid, dist),
             evaluate(child, dist),
             atol=2e-14,
             rtol=0,
-            equal_nan=False,
         )
     # Crossing the wider sibling's cutoff cannot affect the shorter child.
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         evaluate(hybrid, 5.0 - 1e-6),
         evaluate(hybrid, 5.0 + 1e-6),
         atol=2e-14,
         rtol=0,
-        equal_nan=False,
     )
     if mode == "strip" and smooth:
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             evaluate(hybrid, 3.0 - 1e-6),
             evaluate(hybrid, 3.0 + 1e-6),
             atol=1e-12,
             rtol=0,
-            equal_nan=False,
         )
 
 
@@ -370,7 +365,7 @@ def test_hybrid_slot_policy_round_trip() -> None:
 def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     """Child cutoffs apply uniformly across SE-A, SE-T-Tebd and holes."""
     # Species-specific SE-A with exclusions treats beyond-cutoff atoms as vacant.
-    sea = DPDescrptSeA(
+    sea = DescrptSeA(
         3.0,
         1.0,
         [2, 2],
@@ -383,7 +378,7 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     mean, stddev = sea.get_stat_mean_and_stddev()
     mean[..., 0] = 0.3
     sea.set_stat_mean_and_stddev(mean, stddev)
-    three_body = DPDescrptSeTTebd(
+    three_body = DescrptSeTTebd(
         3.0,
         1.0,
         3,
@@ -396,16 +391,18 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     t_mean, t_std = three_body.get_stat_mean_and_stddev()
     t_mean[..., 1:] = 0.25
     three_body.set_stat_mean_and_stddev(t_mean, t_std)
-    wider = DPDescrptSeR(5.0, 2.0, [3, 2], neuron=[4, 8], precision="float64", seed=16)
-    hybrid = DPDescrptHybrid(list=[sea, three_body, wider])
+    wider = DescrptSeR(5.0, 2.0, [3, 2], neuron=[4, 8], precision="float64", seed=16)
+    hybrid = DescrptHybrid(list=[sea, three_body, wider])
 
-    coord = np.array(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]]
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
     )
     # The first atom supplies the vacant-slot type and is excluded from
     # the two type-zero endpoints separated by more than the child cutoff.
     coord = coord[:, [1, 0, 2, 3]]
-    atype = np.array([[1, 0, 0, 0]], dtype=np.int64)
+    atype = torch.tensor([[1, 0, 0, 0]], dtype=torch.int64, device=env.DEVICE)
     excl = PairExclusions(2, [(0, 1)])
     graph_h = build_bounded_graph(
         coord,
@@ -427,10 +424,8 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
         pair_excl=excl,
     )
     inv_graph = hybrid.call_graph(graph_h, atype.ravel()).invariant
-    inv_explicit = hybrid.call(coord, atype, nlist_h)[0][0]
-    np.testing.assert_allclose(
-        inv_graph, inv_explicit, atol=2e-14, rtol=0, equal_nan=False
-    )
+    inv_explicit = hybrid(coord, atype, nlist_h)[0][0]
+    torch.testing.assert_close(inv_graph, inv_explicit, atol=2e-14, rtol=0)
 
     offset = 0
     for child in (sea, three_body):
@@ -446,12 +441,11 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
             preserve_holes=True,
         )
         expected = child.call_graph(graph_c, atype.ravel()).invariant
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             inv_graph[:, offset : offset + width],
             expected,
             atol=2e-14,
             rtol=0,
-            equal_nan=False,
         )
         offset += width
 
@@ -477,12 +471,12 @@ def test_hybrid_input_stats_uses_parent_budget_and_cache_key(tmp_path) -> None:
     sample = {"coord": coord, "atype": atype}
 
     cache = DPPath(str(tmp_path), "a")
-    standalone = DPDescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1)
+    standalone = DescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1)
     standalone.compute_input_stats([sample], cache)
 
-    first = DPDescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1)
-    second = DPDescrptSeA(rcut, rcut_smth, [2, 1], precision="float64", seed=2)
-    hybrid = DPDescrptHybrid(list=[first, second])
+    first = DescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1)
+    second = DescrptSeA(rcut, rcut_smth, [2, 1], precision="float64", seed=2)
+    hybrid = DescrptHybrid(list=[first, second])
     hybrid.compute_input_stats([sample], cache)
 
     # Atom 0 sees A at 1.0, A at 1.5, B at 2.0. Standalone [1, 1] truncates to
@@ -504,21 +498,23 @@ def test_hybrid_input_stats_uses_parent_budget_and_cache_key(tmp_path) -> None:
         rtol=1e-14,
         atol=1e-14,
     )
-    assert not np.allclose(
+    assert not torch.allclose(
         first.get_stat_mean_and_stddev()[0][0, :, 0],
         standalone.get_stat_mean_and_stddev()[0][0, :, 0],
     )
 
-    reloaded = DPDescrptHybrid(
+    reloaded = DescrptHybrid(
         list=[
-            DPDescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1),
-            DPDescrptSeA(rcut, rcut_smth, [2, 1], precision="float64", seed=2),
+            DescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1),
+            DescrptSeA(rcut, rcut_smth, [2, 1], precision="float64", seed=2),
         ]
     )
     reloaded.compute_input_stats([], DPPath(str(tmp_path), "r"))
-    np.testing.assert_array_equal(
+    torch.testing.assert_close(
         reloaded.descrpt_list[0].get_stat_mean_and_stddev()[0],
         first.get_stat_mean_and_stddev()[0],
+        rtol=0,
+        atol=0,
     )
 
     # The root inherits the sample's exclusions. An additional exclusion in

@@ -17,7 +17,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.execution.runtime.tensor import (
+from deepmd.device import (
     host_tensor,
 )
 from deepmd.quantities import (

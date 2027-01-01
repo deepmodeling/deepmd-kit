@@ -4,15 +4,6 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.dpmodel.fitting import (
-    InvarFitting,
-)
-from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
@@ -131,67 +122,6 @@ def test_compact_nodes_refuses_to_drop_a_node_that_carries_an_edge() -> None:
     )
     with pytest.raises(ValueError, match="still carries an edge"):
         compact_nodes(graph, np.array([1, 0, 1], dtype=bool))
-
-
-def _ener_model_ragged(sel: list[int]) -> EnergyModel:
-    ds = DescrptDPA1(rcut=4.0, rcut_smth=0.5, sel=sel, ntypes=2, attn_layer=0, seed=1)
-    ft = InvarFitting("energy", 2, ds.get_dim_out(), 1, mixed_types=True, seed=2)
-    return EnergyModel(ds, ft, type_map=["a", "b"])
-
-
-def test_ragged_energy_reduction() -> None:
-    """The isolated third atom belongs to the first frame."""
-    out = _ener_model_ragged([30]).call_lower_graph(
-        atype=np.array([0, 1, 0, 1, 0]),
-        n_node=np.array([3, 2]),
-        edge_index=np.array([[1, 0, 4], [0, 1, 3]]),
-        edge_vec=np.array([[1.0, 0, 0], [-1.0, 0, 0], [0.5, 0, 0]]),
-        edge_mask=np.ones(3, dtype=bool),
-    )
-    assert out["energy"].shape == (5, 1)
-    assert out["energy_redu"].shape == (2, 1)
-    np.testing.assert_array_equal(out["mask"], [1] * 5)
-    assert np.isfinite(out["energy"]).all()
-    expected = [out["energy"][:3].sum(), out["energy"][3:].sum()]
-    np.testing.assert_allclose(
-        out["energy_redu"][:, 0], expected, rtol=1e-12, atol=1e-12
-    )
-
-
-def test_ragged_frames_independent() -> None:
-    """Each frame has the same energy alone and in a ragged batch."""
-    model = _ener_model_ragged([200])
-    types = [np.array([0, 1, 0]), np.array([1, 0])]
-    edges = [np.array([[0, 1, 1, 2], [1, 0, 2, 1]]), np.array([[0, 1], [1, 0]])]
-    vectors = [
-        np.array([[1.0, 0, 0], [-1.0, 0, 0], [1.5, 0, 0], [-1.5, 0, 0]]),
-        np.array([[0.5, 0, 0], [-0.5, 0, 0]]),
-    ]
-
-    def energies(
-        atype: np.ndarray, counts: list[int], index: np.ndarray, vec: np.ndarray
-    ) -> np.ndarray:
-        return model.call_lower_graph(
-            atype=atype,
-            n_node=np.array(counts),
-            edge_index=index,
-            edge_vec=vec,
-            edge_mask=np.ones(len(vec), dtype=bool),
-        )["energy_redu"]
-
-    expected = np.concatenate(
-        [
-            energies(atype, [len(atype)], index, vec)
-            for atype, index, vec in zip(types, edges, vectors, strict=True)
-        ]
-    )
-    batch = energies(
-        np.concatenate(types),
-        [3, 2],
-        np.concatenate([edges[0], edges[1] + 3], axis=1),
-        np.concatenate(vectors),
-    )
-    np.testing.assert_allclose(batch, expected, rtol=1e-12, atol=1e-12)
 
 
 def test_ragged_force_and_source_virial() -> None:

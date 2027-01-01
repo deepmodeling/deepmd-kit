@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Shared inputs and active descriptor configurations for DPA4C."""
 
-import numpy as np
+from typing import (
+    Any,
+)
 
-from deepmd.dpmodel.array_api import (
-    Array,
-)
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
+import numpy as np
+import torch
+
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     graph_from_dense_quartet,
@@ -16,9 +15,15 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.execution.runtime import (
+    env,
+)
 
 from .....cases.models.dpa4c import (
-    attention_weights,
+    activate_blocks,
 )
 
 CONFIG = {
@@ -53,16 +58,37 @@ COORD = np.array(
 )
 ATYPE = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
 
+# With this edge in Å, the five-atom cluster has four frozen bonds, four
+# bonds in the transition zone and two beyond the contact edge.
+CLAMP_EDGE = 1.8
+CLAMP = {"contact_clamp": 0.75, "type_map": ["O", "H"]}
+
+
+def tensor_cluster() -> tuple[torch.Tensor, torch.Tensor]:
+    """Copy the coordinates and types to the selected device."""
+    return torch.tensor(COORD, device=env.DEVICE), torch.tensor(
+        ATYPE, device=env.DEVICE
+    )
+
+
+def active_descriptor(**structure: Any) -> DescrptDPA4C:
+    """Set the contact distances and open all message-passing paths."""
+    descriptor = DescrptDPA4C(**{**CONFIG, "channels": 16, **structure}).to(env.DEVICE)
+    if descriptor.contact_clamp is not None:
+        descriptor.contact_clamp.edges.fill_(CLAMP_EDGE)
+    activate_blocks(descriptor)
+    return descriptor
+
 
 def dense_inputs(
     descriptor: DescrptDPA4C,
-    coord: Array = COORD,
-    atype: Array = ATYPE,
-) -> tuple[Array, Array, Array, Array]:
+    coord: torch.Tensor | np.ndarray = COORD,
+    atype: torch.Tensor | np.ndarray = ATYPE,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build a complete bounded neighbor list for a small test system."""
     return extend_input_and_build_neighbor_list(
-        coord,
-        atype,
+        torch.as_tensor(coord, device=descriptor.mean.device),
+        torch.as_tensor(atype, device=descriptor.mean.device),
         descriptor.get_rcut(),
         [8],
         mixed_types=True,
@@ -72,9 +98,9 @@ def dense_inputs(
 
 def evaluate(
     descriptor: DescrptDPA4C,
-    coord: Array = COORD,
-    atype: Array = ATYPE,
-) -> Array:
+    coord: torch.Tensor | np.ndarray = COORD,
+    atype: torch.Tensor | np.ndarray = ATYPE,
+) -> torch.Tensor:
     """Evaluate a small cluster through the dense descriptor interface."""
     coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor, coord, atype)
     return descriptor(coord_ext, atype_ext, nlist, mapping=mapping)[0]
@@ -82,9 +108,9 @@ def evaluate(
 
 def build_graph(
     descriptor: DescrptDPA4C,
-    coord: Array = COORD,
-    atype: Array = ATYPE,
-) -> tuple[NeighborGraph, Array]:
+    coord: torch.Tensor | np.ndarray = COORD,
+    atype: torch.Tensor | np.ndarray = ATYPE,
+) -> tuple[NeighborGraph, torch.Tensor]:
     """Build the flat neighbor graph consumed by the graph-native equations."""
     coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor, coord, atype)
     return graph_from_dense_quartet(coord_ext, atype_ext, nlist, mapping)
@@ -93,27 +119,14 @@ def build_graph(
 def edge_features(
     descriptor: DescrptDPA4C,
     graph: NeighborGraph,
-    atype_local: Array,
-) -> tuple[Array, Array, Array]:
+    atype_local: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return the masked edge amplitudes, harmonics, and cutoff envelope."""
     return descriptor.build_edge_features(
         graph,
         atype_local,
-        descriptor.pair_film.pair_latent(descriptor.type_embedding.call()),
+        descriptor.pair_film.pair_latent(descriptor.type_embedding()),
     )[:3]
-
-
-def randomize_attentions(descriptor: DescrptDPA4C) -> DescrptDPA4C:
-    """Draw every zero-initialized map of every further block.
-
-    The output maps start at zero, which makes every block the identity, so a
-    contract tested at initialization would not reach the blocks.
-    """
-    rng = np.random.default_rng(97)
-    for block in descriptor.attentions:
-        for weight in attention_weights(block):
-            weight[...] = rng.normal(size=weight.shape)
-    return descriptor
 
 
 def orthogonal_matrix(rng: np.random.Generator, determinant: float) -> np.ndarray:
@@ -126,14 +139,16 @@ def orthogonal_matrix(rng: np.random.Generator, determinant: float) -> np.ndarra
     return rotation
 
 
+@torch.no_grad()
 def make_spin_descriptor(**overrides: object) -> DescrptDPA4C:
     """Open the spin gate so the magnetic terms contribute to the output."""
     descriptor = DescrptDPA4C(**{**SPIN_CONFIG, **overrides})
     if descriptor.spin is not None:
-        descriptor.spin.spin_gate[...] = 1.0
+        descriptor.spin.spin_gate.fill_(1.0)
     return descriptor
 
 
+@torch.no_grad()
 def make_charge_descriptor(
     *,
     activate: bool = True,
@@ -146,5 +161,6 @@ def make_charge_descriptor(
     )
     if activate:
         head = descriptor.charge_spin_embedding.network.layers[-1]
-        head.w = np.random.default_rng(17).normal(0.0, 0.5, size=head.w.shape)
+        values = np.random.default_rng(17).normal(0.0, 0.5, size=head.w.shape)
+        head.w.copy_(head.w.new_tensor(values))
     return descriptor

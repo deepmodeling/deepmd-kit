@@ -184,22 +184,6 @@ def serialize_model(model: "BaseModel", model_def_script: dict | None = None) ->
     return record
 
 
-def deserialize_model(record: dict) -> "BaseModel":
-    """Restore an Array API model with the neighborhood recorded for prediction."""
-    from deepmd.dpmodel.model.base_model import (
-        BaseModel,
-    )
-
-    bounded = bounded_neighbors(record)
-    model = BaseModel.deserialize(execution_model(record))
-    model.restore_neighborhood(bounded)
-    model.model_def_script = json.dumps(record.get("model_def_script") or {})
-    minimum = read_saved_min_nbor_dist(model, record)
-    if minimum is not None:
-        model.min_nbor_dist = minimum
-    return model
-
-
 def array_to_record(value: Any) -> Any:
     """Encode an array variable of a model dict as a text-serializable record.
 

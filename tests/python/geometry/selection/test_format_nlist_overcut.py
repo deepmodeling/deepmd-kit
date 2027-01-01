@@ -7,12 +7,13 @@ match the evaluation with the list built at ``rcut``.
 """
 
 import numpy as np
+import torch
 
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
 )
 
 from ....cases.data.graphs import (
@@ -26,7 +27,7 @@ from .neighbor_models import (
 def test_overcut_matches_canonical() -> None:
     config = model_config("se_r")
     config["descriptor"]["sel"] = [46, 92, 4]
-    model = get_model(config)
+    model = get_model(config).cpu().eval()
     coord = 5.5 * np.random.default_rng(20240131).random((1, 6, 3))
     atype = np.array([[0, 0, 1, 1, 2, 2]])
     cell = 6.0 * np.eye(3)[None]
@@ -38,7 +39,8 @@ def test_overcut_matches_canonical() -> None:
         )
         return FixedNeighbors(positions, types, rows, owners)
 
-    reference = model(coord, atype, cell, neighbor_list=candidates(rcut))
+    inputs = tuple(map(torch.from_numpy, (coord, atype, cell)))
+    reference = model(*inputs, neighbor_list=candidates(rcut))
     extended = candidates(rcut + 2.0)
     center, slot = np.nonzero(extended.slots[0] >= 0)
     image = extended.slots[0, center, slot]
@@ -48,8 +50,8 @@ def test_overcut_matches_canonical() -> None:
         provider = FixedNeighbors(
             extended.positions, extended.types, rows, extended.owners, selected=False
         )
-        actual = model(coord, atype, cell, neighbor_list=provider)
+        actual = model(*inputs, neighbor_list=provider)
         for key in ("energy", "atom_energy"):
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 actual[key], reference[key], rtol=1e-10, atol=1e-10
             )

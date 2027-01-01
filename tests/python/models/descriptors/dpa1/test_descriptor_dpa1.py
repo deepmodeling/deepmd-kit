@@ -2,24 +2,22 @@
 import unittest
 
 import numpy as np
+import torch
 
-from deepmd.dpmodel.descriptor import (
+from deepmd.execution.descriptors import (
     DescrptDPA1,
     DescrptSeAttenV2,
 )
 
-from .....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
-)
 from .....cases.seed import (
     GLOBAL_SEED,
 )
+from ..descriptor_cases import (
+    DescriptorFrame,
+)
 
 
-class TestDescrptDPA1(unittest.TestCase, TestCaseSingleFrameWithNlist):
-    def setUp(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-
+class TestDescrptDPA1(DescriptorFrame, unittest.TestCase):
     def test_roundtrip_with_statistics(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
         shape = (self.nt, self.nlist.shape[-1], 4)
@@ -32,17 +30,22 @@ class TestDescrptDPA1(unittest.TestCase, TestCaseSingleFrameWithNlist):
             seed=GLOBAL_SEED,
         )
         descriptor.set_stat_mean_and_stddev(
-            rng.normal(size=shape), 0.1 + np.abs(rng.normal(size=shape))
+            self.coord_ext.new_tensor(rng.normal(size=shape)),
+            self.coord_ext.new_tensor(0.1 + np.abs(rng.normal(size=shape))),
         )
         restored = DescrptDPA1.deserialize(descriptor.serialize())
         self.assertEqual(restored.get_numb_attn_layer(), 2)
         inputs = self.coord_ext, self.atype_ext, self.nlist
-        expected = descriptor.call(*inputs)
-        actual = restored.call(*inputs)
-        single = restored.call(*(value[:1] for value in inputs))
+        expected = descriptor(*inputs)
+        actual = restored(*inputs)
+        single = restored(*(value[:1] for value in inputs))
         for index in (0, 1, 4):
-            np.testing.assert_allclose(actual[index], expected[index])
-            np.testing.assert_allclose(actual[index][:1], single[index])
+            torch.testing.assert_close(
+                actual[index], expected[index], rtol=1e-7, atol=0
+            )
+            torch.testing.assert_close(
+                actual[index][:1], single[index], rtol=1e-7, atol=0
+            )
 
     def test_graph_lower_roundtrip(self) -> None:
         """Explicit neighbor-list execution survives a descriptor round trip."""
@@ -77,10 +80,12 @@ class TestDescrptDPA1(unittest.TestCase, TestCaseSingleFrameWithNlist):
         self.assertEqual(descriptor.se_atten.serialize()["@version"], 2)
         restored = DescrptDPA1.deserialize(serialized)
 
-        actual = descriptor.call(self.coord_ext, self.atype_ext, self.nlist)
-        expected = restored.call(self.coord_ext, self.atype_ext, self.nlist)
+        actual = descriptor(self.coord_ext, self.atype_ext, self.nlist)
+        expected = restored(self.coord_ext, self.atype_ext, self.nlist)
 
         self.assertEqual(restored.se_atten.lmax, 2)
         self.assertEqual(restored.get_numb_attn_layer(), 0)
         for index in (0, 1, 4):
-            np.testing.assert_allclose(actual[index], expected[index])
+            torch.testing.assert_close(
+                actual[index], expected[index], rtol=1e-7, atol=0
+            )

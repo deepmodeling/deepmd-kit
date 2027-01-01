@@ -7,7 +7,6 @@ import torch
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -133,7 +132,7 @@ class TestDpa1GraphLower:
 
         assert not model_uses_bounded_neighbors(model)
         actual = model(self.coord, self.atype, box=box, do_atomic_virial=True)
-        expected = _slot_prediction(model, self.coord, self.atype, box)
+        expected, _ = _slot_prediction(model, self.coord, self.atype, box)
         tol = 1e-12 if self.device.type == "cpu" else 1e-10
         for key, target in expected.items():
             torch.testing.assert_close(actual[key], target, rtol=tol, atol=tol)
@@ -146,7 +145,7 @@ class TestDpa1GraphLower:
         """The descriptor accepts double-precision geometry at single precision."""
         model = self._make_model(attn_layer=attn_layer, precision="float32").eval()
         actual = model(self.coord, self.atype, box=self.cell)
-        expected = _slot_prediction(model, self.coord, self.atype, self.cell)
+        expected, _ = _slot_prediction(model, self.coord, self.atype, self.cell)
         assert actual["energy"].dtype == expected["energy"].dtype
         for key in ("atom_energy", "energy", "force", "virial"):
             torch.testing.assert_close(
@@ -298,14 +297,13 @@ class TestDpa1GraphLower:
 
         # At center 3, replacing both vacancies with atoms at the cutoff
         # preserves their normalized rows but creates two real attention keys.
-        reference = DPEnergyModel.deserialize(model.serialize())
         extra = coord[:, 3:4] + coord.new_tensor([[4, 0, 0], [-4, 0, 0]])
-        filled = torch.cat((coord, extra), dim=1).cpu().numpy()
-        types = torch.cat((self.atype, self.atype[:, :2]), dim=1).cpu().numpy()
-        occupied = reference(filled, types)["atom_energy"][:, 3]
+        filled = torch.cat((coord, extra), dim=1)
+        types = torch.cat((self.atype, self.atype[:, :2]), dim=1)
+        occupied, _ = _slot_prediction(model, filled, types)
         assert not torch.allclose(
-            actual["atom_energy"][:, 3].cpu(),
-            torch.from_numpy(occupied),
+            actual["atom_energy"][:, 3],
+            occupied["atom_energy"][:, 3],
             rtol=1e-12,
             atol=1e-12,
         )

@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import numpy as np
-import pytest
+"""Precision of graph geometry, atomic predictions and frame reductions."""
 
-from deepmd.dpmodel.atomic_model.geometry import (
-    build_batch_graph,
+import pytest
+import torch
+
+from deepmd.device import (
+    to_torch_tensor,
 )
-from deepmd.dpmodel.descriptor import (
+from deepmd.execution.bindings.models import (
+    EnergyModel,
+)
+from deepmd.execution.descriptors import (
     DescrptSeA,
 )
-from deepmd.dpmodel.fitting import (
-    InvarFitting,
+from deepmd.execution.geometry.batch import (
+    build_batch_graph,
 )
-from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
+from deepmd.execution.heads import (
+    EnergyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 
 from ...cases.data.graphs import (
@@ -30,110 +38,84 @@ from ...cases.seed import (
 @pytest.mark.parametrize(
     ("external", "precision"),
     [(False, "float64"), (True, "float64"), (False, "float32")],
+    ids=["periodic", "external-images", "single-precision-edges"],
 )
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
-    """Reduced energies retain double precision on either input interface."""
-    case = (
-        TestCaseSingleFrameWithNlist()
-        if external
-        else TestCaseSingleFrameWithoutNlist()
-    )
-    case.setUp()
-    ds = DescrptSeA(
+    """Frame energy and virial retain double precision on either input interface."""
+    if external:
+        case = TestCaseSingleFrameWithNlist()
+        case.setUp()
+        positions = case.coord_ext.reshape(case.nf, case.nall, 3)
+        provider = FixedNeighbors(positions, case.atype_ext, case.nlist, case.mapping)
+        coord = to_torch_tensor(positions[:, : case.nloc])
+        types = to_torch_tensor(case.atype_ext[:, : case.nloc])
+        box = None
+    else:
+        case = TestCaseSingleFrameWithoutNlist()
+        case.setUp()
+        coord = to_torch_tensor(case.coord.reshape(case.nf, case.nloc, 3))
+        types = to_torch_tensor(case.atype)
+        box = to_torch_tensor(case.cell)
+        provider = None
+    descriptor = DescrptSeA(
         case.rcut, case.rcut_smth, case.sel, precision=precision, seed=GLOBAL_SEED
     )
-    ft = InvarFitting(
-        "energy",
+    fitting = EnergyFittingNet(
         case.nt,
-        ds.get_dim_out(),
-        1,
-        mixed_types=ds.mixed_types(),
+        descriptor.get_dim_out(),
+        mixed_types=descriptor.mixed_types(),
         numb_fparam=2,
         numb_aparam=3,
         precision="float64",
         seed=GLOBAL_SEED,
     )
-    model = EnergyModel(ds, ft, type_map=["foo", "bar"])
-    rng = np.random.default_rng(GLOBAL_SEED)
-    fparam = rng.normal(size=(case.nf, 2))
-    aparam = rng.normal(size=(case.nf, case.nloc, 3))
+    model = EnergyModel(descriptor, fitting, type_map=["O", "H"]).eval()
 
-    def evaluate(model: EnergyModel, dtype: type) -> dict:
-        if external:
-            positions = case.coord_ext.reshape(case.nf, case.nall, 3).astype(dtype)
-            provider = FixedNeighbors(
-                positions, case.atype_ext, case.nlist, case.mapping
-            )
-            return model(
-                positions[:, : case.nloc],
-                case.atype_ext[:, : case.nloc],
-                neighbor_list=provider,
-                fparam=fparam,
-                aparam=aparam,
-            )
-        return model.call(
-            case.coord.astype(dtype),
-            case.atype,
-            case.cell.astype(dtype),
-            fparam=fparam,
-            aparam=aparam,
+    # Binary fractions separate output rounding from rounding of the inputs.
+    frame = (
+        torch.arange(case.nf * 2, device=coord.device, dtype=coord.dtype).reshape(
+            case.nf, 2
         )
-
-    double = evaluate(model, np.float64)
-    single = evaluate(model, np.float32)
-    restored = evaluate(EnergyModel.deserialize(model.serialize()), np.float64)
-    assert {"atom_energy", "energy"} <= double.keys()
-    assert double.keys() == single.keys() == restored.keys()
+        / 8
+    )
+    site = (
+        torch.arange(coord.numel(), device=coord.device, dtype=coord.dtype).reshape_as(
+            coord
+        )
+        / 8
+    )
+    params = {"fparam": frame, "aparam": site}
+    double = model(coord, types, box, neighbor_list=provider, **params)
+    single = model(coord.float(), types, box, neighbor_list=provider, **params)
+    restored = EnergyModel.deserialize(model.serialize()).eval()
+    recovered = restored(coord, types, box, neighbor_list=provider, **params)
+    torch.testing.assert_close(recovered, double, rtol=1e-7, atol=0)
+    assert (
+        set(double)
+        == set(single)
+        == {"mask", "energy", "atom_energy", "force", "virial"}
+    )
     for key, value in double.items():
-        if value is None:
-            assert single[key] is None and restored[key] is None
-            continue
-        assert value.dtype == (np.int32 if key == "mask" else np.float64)
-        if key == "mask":
-            assert single[key].dtype == np.int32
-        else:
-            expected_dtype = np.float64 if key in {"energy", "virial"} else np.float32
-            assert single[key].dtype == expected_dtype
-        np.testing.assert_allclose(single[key], value)
-        np.testing.assert_allclose(restored[key], value)
+        assert value.dtype == (torch.int32 if key == "mask" else torch.float64)
+        expected = value.float() if key in {"atom_energy", "force"} else value
+        torch.testing.assert_close(single[key], expected, rtol=1e-7, atol=0)
 
-    if not external:
-        # Gathering frame zero alone would silently drop the second row.
-        with pytest.raises(ValueError, match="fparam"):
-            model(
-                case.coord,
-                case.atype,
-                case.cell,
-                fparam=np.vstack((fparam, -fparam)),
-                aparam=aparam,
-            )
-        # Geometry and output precision follow the positions even when the
-        # descriptor computes each displacement in lower precision.
-        graph, types, _ = build_batch_graph(
-            model.atomic_model, case.coord, case.atype, case.cell
+    if external:
+        return
+    with pytest.raises(ValueError, match="fparam"):
+        model(coord, types, box, fparam=torch.vstack((frame, -frame)), aparam=site)
+
+    batch = build_batch_graph(model, None, coord, types, box, None)
+    assert batch.graph.edge_vec.dtype == getattr(torch, precision)
+    graph = GraphInputs(
+        batch.graph, batch.atype, fparam=frame, aparam=site.flatten(0, 1)
+    )
+    prepared = graph.evaluate(model, {}, input_precision=coord.dtype)
+    flat = model(coord, types, box, fparam=frame, aparam=site.flatten(1))
+    for key in ("atom_energy", "energy"):
+        expected = double[key]
+        torch.testing.assert_close(
+            prepared[key].reshape_as(expected), expected, rtol=0, atol=0
         )
-        assert graph.edge_vec.dtype == np.dtype(precision)
-        prepared = model.call_lower_graph(
-            types,
-            graph.n_node,
-            graph.edge_index,
-            graph.edge_vec,
-            graph.edge_mask,
-            selection=graph.selection,
-            fparam=fparam,
-            aparam=aparam.reshape(-1, 3),
-        )
-        flat = model.call_common(
-            case.coord,
-            case.atype,
-            case.cell,
-            fparam=fparam,
-            aparam=aparam.reshape(case.nf, -1),
-        )
-        for key, name in (("energy", "atom_energy"), ("energy_redu", "energy")):
-            expected = double[name]
-            assert prepared[key].dtype == flat[key].dtype == expected.dtype
-            np.testing.assert_array_equal(
-                prepared[key].reshape(expected.shape), expected
-            )
-            np.testing.assert_array_equal(flat[key], expected)
+        torch.testing.assert_close(flat[key], expected, rtol=0, atol=0)

@@ -49,14 +49,9 @@ class DescriptorModule(Module):
 class EnvironmentDescriptor(DescriptorModule):
     """Share SE and attention weights with pooled environment statistics."""
 
-    _type_embedding_cls: type | None = None
-
     def element_tables(self) -> Iterator[torch.Tensor]:
         """Yield state with one row per atom type in the descriptor's order."""
-        if (
-            self._type_embedding_cls is not None
-            and not self.type_embedding.use_econf_tebd
-        ):
+        if 1 in self.shared_levels and not self.type_embedding.use_econf_tebd:
             yield self.type_embedding.embedding_net[0].w
         for block in self._environment_blocks():
             yield from block.get_stat_mean_and_stddev()
@@ -69,7 +64,7 @@ class EnvironmentDescriptor(DescriptorModule):
             raise TypeError("Only descriptors of the same type can share parameters.")
         if level == 0:
             return self, source
-        if level == 1 and self._type_embedding_cls is not None:
+        if level == 1 and 1 in self.shared_levels:
             return self.type_embedding, source.type_embedding
         raise NotImplementedError(
             f"{type(self).__name__} does not support shared_level={level}."

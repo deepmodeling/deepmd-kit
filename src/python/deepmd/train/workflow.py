@@ -42,9 +42,6 @@ from deepmd.train.input import (
     check_model_overrides,
     normalize,
 )
-from deepmd.train.progress.checkpoint import (
-    TrainingSource,
-)
 from deepmd.train.reporting.summary import (
     log_training_summary,
 )
@@ -63,6 +60,9 @@ if TYPE_CHECKING:
 
     from deepmd.train.progress import (
         TrainingResult,
+    )
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
     )
 
 log = logging.getLogger(__name__)
@@ -249,6 +249,10 @@ def run(
         Cumulative progress, the last online checkpoint published by this
         call and the ordered target tasks.
     """
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
+    )
+
     _check_transfer_options(
         model_branch,
         use_pretrain_script,

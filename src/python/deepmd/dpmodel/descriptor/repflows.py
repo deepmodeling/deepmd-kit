@@ -51,12 +51,11 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     mixed_slots,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
-    get_activation_fn,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -357,8 +356,7 @@ class RepFlowLayer(MessagePassingLayer):
         self.edge_info_dim = self.n_dim * 2 + self.e_dim
 
         # node self mlp
-        linear = layers(self).NativeLayer
-        self.node_self_mlp = linear(
+        self.node_self_mlp = NativeLayer(
             n_dim,
             n_dim,
             precision=precision,
@@ -370,7 +368,7 @@ class RepFlowLayer(MessagePassingLayer):
 
         # node sym (grrg + drrd)
         self.n_sym_dim = n_dim * self.axis_neuron + e_dim * self.axis_neuron
-        self.node_sym_linear = linear(
+        self.node_sym_linear = NativeLayer(
             self.n_sym_dim,
             n_dim,
             precision=precision,
@@ -381,7 +379,7 @@ class RepFlowLayer(MessagePassingLayer):
             n_residual.append(residual(n_dim, seed=child_seed(seed, 3)))
 
         # node edge message
-        self.node_edge_linear = linear(
+        self.node_edge_linear = NativeLayer(
             self.edge_info_dim,
             self.n_multi_edge_message * n_dim,
             precision=precision,
@@ -395,7 +393,7 @@ class RepFlowLayer(MessagePassingLayer):
                 )
 
         # edge self message
-        self.edge_self_linear = linear(
+        self.edge_self_linear = NativeLayer(
             self.edge_info_dim,
             e_dim,
             precision=precision,
@@ -409,7 +407,7 @@ class RepFlowLayer(MessagePassingLayer):
         self.a_compress_e_linear = None
         if self.update_angle:
             if self.a_compress_rate and not self.a_compress_use_split:
-                self.a_compress_n_linear = linear(
+                self.a_compress_n_linear = NativeLayer(
                     n_dim,
                     self.n_a_compress_dim,
                     precision=precision,
@@ -417,7 +415,7 @@ class RepFlowLayer(MessagePassingLayer):
                     seed=child_seed(seed, 8),
                     trainable=trainable,
                 )
-                self.a_compress_e_linear = linear(
+                self.a_compress_e_linear = NativeLayer(
                     e_dim,
                     self.e_a_compress_dim,
                     precision=precision,
@@ -430,14 +428,14 @@ class RepFlowLayer(MessagePassingLayer):
             )
 
             # edge angle message
-            self.edge_angle_linear1 = linear(
+            self.edge_angle_linear1 = NativeLayer(
                 self.angle_dim,
                 self.e_dim,
                 precision=precision,
                 seed=child_seed(seed, 10),
                 trainable=trainable,
             )
-            self.edge_angle_linear2 = linear(
+            self.edge_angle_linear2 = NativeLayer(
                 self.e_dim,
                 self.e_dim,
                 precision=precision,
@@ -448,7 +446,7 @@ class RepFlowLayer(MessagePassingLayer):
                 e_residual.append(residual(self.e_dim, seed=child_seed(seed, 12)))
 
             # angle self message
-            self.angle_self_linear = linear(
+            self.angle_self_linear = NativeLayer(
                 self.angle_dim,
                 self.a_dim,
                 precision=precision,
@@ -1078,14 +1076,14 @@ class DescrptBlockRepflows(DescriptorBlock):
         self.edge_norm = _effective_capacity(
             self.nnei, use_dynamic_sel, sel_reduce_factor
         )
-        self.edge_embd = layers(self).NativeLayer(
+        self.edge_embd = NativeLayer(
             1,
             self.e_dim,
             precision=precision,
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.angle_embd = layers(self).NativeLayer(
+        self.angle_embd = NativeLayer(
             1,
             self.a_dim,
             precision=precision,

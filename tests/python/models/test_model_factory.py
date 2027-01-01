@@ -6,14 +6,15 @@ from unittest.mock import (
     patch,
 )
 
-import numpy as np
 import pytest
+import torch
 
-from deepmd.config.factory import (
+from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.dpmodel.model.base_model import (
+from deepmd.execution.bindings.models import (
     BaseModel,
+    EnergyModel,
 )
 
 from ...cases.seed import (
@@ -26,7 +27,7 @@ def test_registry_fallback() -> None:
     with patch.dict(BaseModel._plugins):
 
         @BaseModel.register("custom")
-        class CustomModel:
+        class CustomModel(EnergyModel):
             @classmethod
             def get_model(cls, data: dict) -> tuple[str, dict]:
                 return "registered", data
@@ -75,12 +76,15 @@ def test_tensor_construction(tensor_config: dict, kind: str) -> None:
     assert fitting.embedding_width == 8
     assert model.atomic_model.atom_exclude_types == [1]
     assert model.atomic_model.pair_exclude_types == [[0, 1]]
-    coord = np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.3], [0.2, 0.3, 0.0]]])
-    output = model(coord, np.array([[0, 0, 1]]))
-    np.testing.assert_array_equal(output["mask"], [[1, 1, 0]])
-    assert np.any(output[kind][0, :2] != 0)
-    np.testing.assert_array_equal(output[kind][0, 2], 0)
-    np.testing.assert_allclose(output[f"global_{kind}"], output[kind].sum(axis=1))
+    coord = model.get_out_bias().new_tensor(
+        [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.3], [0.2, 0.3, 0.0]]]
+    )
+    types = torch.tensor([[0, 0, 1]], device=coord.device)
+    output = model(coord, types)
+    torch.testing.assert_close(output["mask"], (types == 0).to(output["mask"]))
+    assert output[kind][0, :2].count_nonzero()
+    assert not output[kind][0, 2].count_nonzero()
+    torch.testing.assert_close(output[f"global_{kind}"], output[kind].sum(dim=1))
 
 
 @pytest.mark.parametrize(
@@ -108,17 +112,17 @@ def test_uncalibrated_outputs_reject_assigned_bias(
     fitting["type"] = kind
     if kind == "polar":
         fitting["shift_diag"] = False
-        preset = {"polarizability": {"O": np.eye(3).tolist()}}
+        preset = {"polarizability": {"O": torch.eye(3).tolist()}}
     else:
         preset = {"dipole": {"O": [1.0, 2.0, 3.0]}}
     with pytest.raises(ValueError, match="do not apply an output bias"):
         get_model({**tensor_config, "preset_out_bias": preset})
     model = get_model(tensor_config)
-    before = model.get_out_bias().copy()
+    before = model.get_out_bias().clone()
     with pytest.raises(ValueError, match="do not apply an output bias"):
         model.change_out_bias([], preset_out_bias=preset)
-    np.testing.assert_array_equal(model.get_out_bias(), before)
+    torch.testing.assert_close(model.get_out_bias(), before, rtol=0, atol=0)
     record = model.serialize()
     del record["@variables"]
     restored = BaseModel.deserialize(record)
-    np.testing.assert_array_equal(restored.get_out_bias(), before)
+    torch.testing.assert_close(restored.get_out_bias(), before, rtol=0, atol=0)

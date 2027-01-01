@@ -2,6 +2,7 @@
 """Uni-Mol v1 CPU reference batch and weights from upstream commit 90f52c4."""
 
 import numpy as np
+import torch
 
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_ELEMENTS,
@@ -42,9 +43,9 @@ def load_reference(*prefixes: str) -> dict[str, np.ndarray]:
         }
 
 
-def reference_weights(golden: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+def reference_weights(golden: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
     return {
-        key.removeprefix("small_weights/"): value
+        key.removeprefix("small_weights/"): torch.from_numpy(value)
         for key, value in golden.items()
         if key.startswith("small_weights/")
     }
@@ -88,29 +89,28 @@ def molecular_inputs(golden: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndar
     return coord, atype
 
 
-def set_linear(layer: NativeLayer, state: dict[str, np.ndarray], prefix: str) -> None:
-    layer.set_weight("w", state[f"{prefix}.weight"].T.copy())
-    if layer.b is not None:
-        layer.set_weight("b", state[f"{prefix}.bias"].copy())
-
-
-def set_layer_norm(layer: LayerNorm, state: dict[str, np.ndarray], prefix: str) -> None:
-    layer.set_weight("w", state[f"{prefix}.weight"].copy())
-    layer.set_weight("b", state[f"{prefix}.bias"].copy())
-
-
+@torch.no_grad()
 def load_heads(
     lm: MaskLMHead,
     distance: DistanceHead,
     coord: NonLinearHead,
-    state: dict[str, np.ndarray],
+    state: dict[str, torch.Tensor],
 ) -> None:
     """Load the three heads, including the top-level language projection."""
-    set_linear(lm.dense, state, "lm_head.dense")
-    set_layer_norm(lm.layer_norm, state, "lm_head.layer_norm")
-    set_linear(lm.out_proj, state, "lm_head")
-    set_linear(distance.dense, state, "dist_head.dense")
-    set_layer_norm(distance.layer_norm, state, "dist_head.layer_norm")
-    set_linear(distance.out_proj, state, "dist_head.out_proj")
-    set_linear(coord.linear1, state, "pair2coord_proj.linear1")
-    set_linear(coord.linear2, state, "pair2coord_proj.linear2")
+
+    def linear(layer: NativeLayer, name: str) -> None:
+        layer.w.copy_(state[f"{name}.weight"].T)
+        layer.b.copy_(state[f"{name}.bias"])
+
+    def norm(layer: LayerNorm, name: str) -> None:
+        layer.w.copy_(state[f"{name}.weight"])
+        layer.b.copy_(state[f"{name}.bias"])
+
+    linear(lm.dense, "lm_head.dense")
+    norm(lm.layer_norm, "lm_head.layer_norm")
+    linear(lm.out_proj, "lm_head")
+    linear(distance.dense, "dist_head.dense")
+    norm(distance.layer_norm, "dist_head.layer_norm")
+    linear(distance.out_proj, "dist_head.out_proj")
+    linear(coord.linear1, "pair2coord_proj.linear1")
+    linear(coord.linear2, "pair2coord_proj.linear2")

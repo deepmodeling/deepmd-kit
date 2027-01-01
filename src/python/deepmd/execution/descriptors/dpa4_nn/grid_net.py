@@ -25,9 +25,6 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.layers.module import (
     Module,
 )
-from deepmd.execution.layers.network import (
-    SwiGLU,
-)
 from deepmd.execution.runtime.precision import (
     supports_block_kernels,
 )
@@ -191,7 +188,6 @@ class FrameContract(Module, grid_net.FrameContract):
 class _GridNet(Module):
     """Projector-dependent training and inference kernels."""
 
-    _scalar_activation_cls = SwiGLU
     _focus_linear_cls = FocusLinear
     _grid_mlp_cls = GridMLP
     _grid_branch_cls = GridBranch

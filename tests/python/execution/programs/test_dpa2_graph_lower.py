@@ -161,7 +161,7 @@ class TestDpa2GraphLower:
         graph = model(self.coord, padded, box=self.cell, do_atomic_virial=True)
         # Each prefix contains every real image in this system.
         coord = self.coord.clone().requires_grad_(hessian)
-        expected = _slot_prediction(model, coord, padded, self.cell)
+        expected, _ = _slot_prediction(model, coord, padded, self.cell)
         unpadded = model(self.coord[:, :real], self.atype[:, :real], box=self.cell)
         tol = {"rtol": 1e-10, "atol": 1e-10}
         for key in ("atom_energy", "energy", "force", "virial"):

@@ -14,9 +14,6 @@ from deepmd.execution.descriptors.base_descriptor import (
 from deepmd.execution.layers.module import (
     Module,
 )
-from deepmd.execution.layers.network import (
-    TypeEmbedNet,
-)
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,
 )
@@ -56,7 +53,6 @@ class DescrptBlockRepflows(DescriptorModule, repflows.DescrptBlockRepflows):
 
 class DescrptDPA3(EnvironmentDescriptor, DescrptDPA3DP):
     _repflows_cls = DescrptBlockRepflows
-    _type_embedding_cls = TypeEmbedNet
 
     @torch.autocast("cuda", enabled=False)
     def _charge_spin_embedding(self, charge_spin: torch.Tensor) -> torch.Tensor:

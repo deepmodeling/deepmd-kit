@@ -44,13 +44,13 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_add_at,
     xp_asarray_nodetach,
@@ -84,6 +84,7 @@ from deepmd.dpmodel.nn.experts import (
     normalize_moe,
 )
 from deepmd.dpmodel.nn.parameters import (
+    parameter,
     restore_parameters,
     serialize_parameters,
 )
@@ -96,6 +97,7 @@ from deepmd.dpmodel.precision import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterator,
         Sequence,
     )
 
@@ -589,7 +591,7 @@ class UnitRoute:
         return x if self.layout is None else self.layout.from_chunks(x)
 
 
-class ConditionRouter(NativeOP):
+class ConditionRouter(torch.nn.Module):
     r"""
     Router of the expert coefficients.
 
@@ -651,6 +653,7 @@ class ConditionRouter(NativeOP):
         seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.n_units = int(n_units)
         self.n_experts = int(n_experts)
         self.dim = int(dim)
@@ -663,7 +666,9 @@ class ConditionRouter(NativeOP):
         rng = np.random.default_rng(seed)
 
         def weight(name: str, value: np.ndarray | None) -> None:
-            set_parameter(self, name, value, trainable=self.trainable)
+            self.register_parameter(
+                name, parameter(self, value, trainable=self.trainable, name=name)
+            )
 
         # Unit-variance embeddings make ``u`` of order one.
         weight(
@@ -700,7 +705,20 @@ class ConditionRouter(NativeOP):
         )
         weight("head_bias", np.zeros((n_out,), dtype=prec))
 
-    def call(
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        for weight in (
+            self.adamw_chg_spin,
+            self.adamw_element,
+            self.adamw_hidden,
+            self.adamw_head,
+        ):
+            if weight is not None:
+                yield weight, "adamw"
+        if self.hidden_bias is not None:
+            yield self.hidden_bias, "adam"
+        yield self.head_bias, "adam"
+
+    def forward(
         self,
         task_embedding: Array,
         frame: Array | None = None,
@@ -732,23 +750,17 @@ class ConditionRouter(NativeOP):
             when the router reads neither.
         """
         xp = array_api_compat.array_namespace(task_embedding)
-        device = array_api_compat.device(task_embedding)
         dtype = get_xp_precision(xp, self.precision)
-
-        def parameter(value: Any) -> Array:
-            return xp_asarray_nodetach(xp, value[...], device=device)
 
         # === Step 1. Condition embedding ===
         u = xp.astype(task_embedding, dtype)[None, :]
         if self.adamw_chg_spin is not None:
-            state = xp_matmul(
-                xp.astype(chg_spin_embedding, dtype), parameter(self.adamw_chg_spin)
-            )
+            state = xp_matmul(xp.astype(chg_spin_embedding, dtype), self.adamw_chg_spin)
             u = u + xp.take(state, frame, axis=0)
         if self.adamw_element is not None:
             # Slot 0 carries no element, so its embedding is zero.
             element = xp.take(
-                parameter(self.adamw_element),
+                self.adamw_element,
                 xp.maximum(slot - 1, xp.zeros_like(slot)),
                 axis=0,
             )
@@ -756,14 +768,12 @@ class ConditionRouter(NativeOP):
         # === Step 2. Hidden layers and heads ===
         hidden = u * xp_sigmoid(u)
         if self.adamw_hidden is not None:
-            weights = parameter(self.adamw_hidden)
-            biases = parameter(self.hidden_bias)
+            weights = self.adamw_hidden
+            biases = self.hidden_bias
             for i in range(weights.shape[0]):
                 z = xp_matmul(hidden, weights[i, ...]) + biases[i, ...]
                 hidden = z * xp_sigmoid(z)
-        logits = xp_matmul(hidden, parameter(self.adamw_head)) + parameter(
-            self.head_bias
-        )
+        logits = xp_matmul(hidden, self.adamw_head) + self.head_bias
         return xp_softmax(
             xp.reshape(logits, (logits.shape[0], self.n_units, self.n_experts))
         )
@@ -820,7 +830,6 @@ class ExpertComponent:
     :meth:`router_reads_state` and :meth:`_state_embedding`.
     """
 
-    router_cls = ConditionRouter
     moe: dict[str, Any] | None
     ntypes: int
     type_map: list[str] | None
@@ -947,7 +956,7 @@ class ExpertComponent:
         if self.moe is None or not self.moe["n_experts"]:
             return
         dim = self.moe["router"]["dim"]
-        self.expert_router = self.router_cls(
+        self.expert_router = ConditionRouter(
             n_units=len(self._expert_units()),
             n_experts=self.moe["n_experts"],
             dim=dim,
@@ -1127,6 +1136,7 @@ class ExpertComponent:
 
     # === Merge ===
 
+    @torch.no_grad()
     def merge_experts(self, scenario: ExpertScenario) -> Any:
         """
         Component that this component computes in one scenario.
@@ -1168,14 +1178,22 @@ class ExpertComponent:
         coeff = None
         if self.expert_router is not None:
             n_slots = 1 + self.n_elements
+            # Evaluate the same learned condition and router as the live model.
+            # The fixed coefficients are consumed by the host-side weight fold.
+            head = self.expert_router.adamw_head
+            state = None
+            if self.router_reads_state():
+                state = self._state_embedding(
+                    torch.tensor(
+                        [scenario.charge_spin], device=head.device, dtype=torch.float64
+                    )
+                )
             coeff = to_numpy_array(
                 self.expert_router(
-                    to_numpy_array(self.adam_task_embedding),
-                    np.zeros((n_slots,), dtype=np.int64),
-                    np.arange(n_slots, dtype=np.int64),
-                    self._state_embedding(np.asarray([scenario.charge_spin]))
-                    if self.router_reads_state()
-                    else None,
+                    torch.as_tensor(self.adam_task_embedding, device=head.device),
+                    torch.zeros(n_slots, device=head.device, dtype=torch.int64),
+                    torch.arange(n_slots, device=head.device, dtype=torch.int64),
+                    state,
                 )
             )  # (n_slots, n_units, n_experts)
 
@@ -1278,3 +1296,20 @@ class ExpertComponent:
             if is_expert_parameter(name):
                 raise ValueError(f"Unexpected expert parameter {key}.")
         return remaining
+
+
+def expert_parameter_roles(
+    owner: ExpertComponent,
+) -> Iterator[tuple[torch.Tensor, str]]:
+    """Route task weights by row coverage and keep task offsets free of decay.
+
+    A task may cover only a subset of the rows of a shared map. Adaptive
+    updates leave inactive rows untouched except for decay toward the
+    shared weight.
+    """
+    for weight in owner.task_weight:
+        yield weight, "sparse"
+    for bias in owner.task_bias:
+        yield bias, "adam"
+    if owner.adam_task_embedding is not None:
+        yield owner.adam_task_embedding, "adam"

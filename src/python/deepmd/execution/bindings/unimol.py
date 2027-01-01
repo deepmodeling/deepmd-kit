@@ -16,10 +16,10 @@ from typing import (
     Any,
 )
 
-import numpy as np
+import torch
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.descriptor.unimol import (
+    from deepmd.execution.descriptors.unimol import (
         DescrptUniMol,
     )
 
@@ -48,35 +48,20 @@ _BACKBONE_PREFIXES = ("embed_tokens.", "gbf.", "gbf_proj.", "encoder.")
 _HEAD_PREFIXES = ("lm_head.", "pair2coord_proj.", "dist_head.")
 
 
-def load_unimol_state_dict(path: str) -> dict[str, np.ndarray]:
-    """Read a released checkpoint into NumPy arrays.
-
-    Parameters
-    ----------
-    path : str
-        Path to a local Uni-Mol v1 checkpoint (``.pt``).
-
-    Returns
-    -------
-    dict[str, np.ndarray]
-        The model weights as NumPy arrays.
-    """
-    try:
-        from deepmd.execution.runtime import (
-            torch,
-        )
-    except ModuleNotFoundError as error:
-        if error.name != "torch":
-            raise
-        raise ImportError("Reading a Uni-Mol checkpoint requires PyTorch.") from error
-    obj = torch.load(path, map_location="cpu", weights_only=True)
-    state = obj["model"] if "model" in obj else obj
-    return {k: v.numpy() for k, v in state.items()}
+def load_unimol_state_dict(path: str) -> dict[str, torch.Tensor]:
+    """Read a Uni-Mol v1 checkpoint as CPU tensors."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"Expected a Uni-Mol checkpoint mapping in {path!r}.")
+    state = checkpoint.get("model", checkpoint)
+    if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
+        raise ValueError(f"Expected named Uni-Mol parameters in {path!r}.")
+    return state
 
 
 def split_unimol_state_dict(
-    state_dict: dict[str, np.ndarray],
-) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    state_dict: dict[str, torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """Split a checkpoint into backbone and pretraining-head parameters.
 
     Returns
@@ -93,8 +78,9 @@ def split_unimol_state_dict(
     return backbone, heads
 
 
+@torch.no_grad()
 def apply_unimol_backbone(
-    descriptor: "DescrptUniMol", state_dict: dict[str, np.ndarray]
+    descriptor: "DescrptUniMol", state_dict: dict[str, torch.Tensor]
 ) -> None:
     """Validate the released vocabulary and every tensor before loading weights."""
     from deepmd.dpmodel.descriptor.unimol import (
@@ -151,19 +137,22 @@ def apply_unimol_backbone(
         value = backbone.get(key)
         if value is None:
             raise ValueError(f"Missing Uni-Mol checkpoint parameter {key}.")
+        if (
+            not isinstance(value, torch.Tensor)
+            or not value.is_floating_point()
+            or value.layout != torch.strided
+            or value.is_meta
+        ):
+            raise ValueError(
+                f"Checkpoint parameter {key} requires a dense floating-point tensor with data."
+            )
         if value.shape != target.shape:
             raise ValueError(
                 f"Checkpoint parameter {key} has shape {value.shape}, "
                 f"but the descriptor expects {target.shape}."
             )
-        if not np.issubdtype(value.dtype, np.floating) or not np.can_cast(
-            value.dtype, target.dtype, casting="same_kind"
-        ):
-            raise ValueError(
-                f"Checkpoint parameter {key} requires a floating-point array, got {value.dtype}."
-            )
     for key, target in targets.items():
-        np.copyto(target, backbone[key])
+        target.copy_(backbone[key])
 
 
 def descriptor_from_unimol_checkpoint(
@@ -192,6 +181,8 @@ def descriptor_from_unimol_checkpoint(
     """
     from deepmd.dpmodel.descriptor.unimol import (
         UNIMOL_ELEMENTS,
+    )
+    from deepmd.execution.descriptors.unimol import (
         DescrptUniMol,
     )
 
@@ -203,4 +194,4 @@ def descriptor_from_unimol_checkpoint(
         **arch,
     )
     apply_unimol_backbone(descriptor, state_dict)
-    return descriptor
+    return descriptor.eval()

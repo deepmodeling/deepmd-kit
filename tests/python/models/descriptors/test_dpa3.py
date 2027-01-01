@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DPDescrptDPA3
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
@@ -178,18 +177,20 @@ def test_image_owners_are_frame_local() -> None:
         smooth_edge_update=True,
         use_dynamic_sel=True,
     )
-    descriptor = DPDescrptDPA3(1, flow, seed=5, add_chg_spin_ebd=True)
-    coord = np.array([[[0.0, 0, 0], [1.5, 0, 0]]] * 2)
-    types = np.zeros((2, 2), dtype=np.int64)
-    slots = np.ones((2, 1, 1), dtype=np.int64)
-    charge_spin = np.array([[1, 1], [0, 1]])
-    mapping = np.array([[0, 0], [0, -1]])
-    actual = descriptor.call(coord, types, slots, mapping, charge_spin=charge_spin)
-    expected = descriptor.call(
+    descriptor = DescrptDPA3(1, flow, seed=5, add_chg_spin_ebd=True)
+    coord = torch.tensor(
+        [[[0.0, 0, 0], [1.5, 0, 0]]] * 2, dtype=torch.float64, device=env.DEVICE
+    )
+    types = torch.zeros((2, 2), dtype=torch.int64, device=env.DEVICE)
+    slots = torch.ones((2, 1, 1), dtype=torch.int64, device=env.DEVICE)
+    charge_spin = torch.tensor([[1, 1], [0, 1]], device=env.DEVICE)
+    mapping = torch.tensor([[0, 0], [0, -1]], device=env.DEVICE)
+    actual = descriptor(coord, types, slots, mapping, charge_spin=charge_spin)
+    expected = descriptor(
         coord[1:], types[1:], -slots[1:], mapping[:1], charge_spin=charge_spin[1:]
     )
     for index in (0, 1):
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             actual[index][1:], expected[index], atol=1e-14, rtol=0
         )
     assert actual[-1].shape == (1,)
@@ -281,7 +282,7 @@ def test_frozen_electronic_projections() -> None:
 
 def test_projection_width_follows_the_block() -> None:
     """A one-column weight must never broadcast across the configured channels."""
-    descriptor = DPDescrptDPA3(
+    descriptor = DescrptDPA3(
         1, RepFlowArgs(nlayers=1, n_dim=8, e_dim=4, a_dim=4), add_chg_spin_ebd=True
     )
     for path, expected in (
@@ -300,21 +301,21 @@ def test_projection_width_follows_the_block() -> None:
         values["w"] = values["w"][:, :1]
         values["b"] = values["b"][:1]
         with pytest.raises(ValueError, match=expected):
-            DPDescrptDPA3.deserialize(record)
+            DescrptDPA3.deserialize(record)
     record = descriptor.serialize()
     stats = record["repflow_variable"]["@variables"]
     stats["davg"] = stats["davg"][:, :1]
     with pytest.raises(ValueError, match="davg"):
-        DPDescrptDPA3.deserialize(record)
+        DescrptDPA3.deserialize(record)
 
 
 def test_fixed_scale_and_switch_precision() -> None:
     """Check the stored scale and the active smoothing interval."""
     with pytest.raises(ValueError, match="fix_stat_std"):
-        DPDescrptDPA3(1, {"fix_stat_std": 1e-50}, precision="float32")
+        DescrptDPA3(1, {"fix_stat_std": 1e-50}, precision="float32")
     for exponential in (False, True):
         with pytest.raises(ValueError, match="finite"):
-            DPDescrptDPA3(1, {"use_exp_switch": exponential, "e_rcut_smth": np.nan})
+            DescrptDPA3(1, {"use_exp_switch": exponential, "e_rcut_smth": np.nan})
 
 
 def test_exp_switch_input_stats_and_archive_preservation(tmp_path: Path) -> None:
@@ -341,23 +342,25 @@ def test_exp_switch_input_stats_and_archive_preservation(tmp_path: Path) -> None
             use_exp_switch=use_exp,
             fix_stat_std=0.0,
         )
-        descriptor = DPDescrptDPA3(1, flow, env_protection=0.1, seed=GLOBAL_SEED)
+        descriptor = DescrptDPA3(1, flow, env_protection=0.1, seed=GLOBAL_SEED)
         block = descriptor.repflows
         hashes[use_exp] = EnvMatStat(block).get_hash()
         descriptor.compute_input_stats([{"coord": coord, "atype": atype}], cache)
         raw = block.env_mat_edge.call(coord, atype, nlist)[0]
+        fitted[use_exp] = block.stddev.cpu().numpy().copy()
         np.testing.assert_allclose(
-            block.stddev[0, :, 0], raw[..., 0].std(), rtol=1e-14, atol=1e-14
+            fitted[use_exp][0, :, 0], raw[..., 0].std(), rtol=1e-14, atol=1e-14
         )
         np.testing.assert_allclose(
-            block.stddev[0, :, 1:], raw[..., 1:].std(), rtol=1e-14, atol=1e-14
+            fitted[use_exp][0, :, 1:], raw[..., 1:].std(), rtol=1e-14, atol=1e-14
         )
-        fitted[use_exp] = block.stddev.copy()
 
         # Reloading from the shared cache retrieves the matching switch statistics.
-        cached = DPDescrptDPA3(1, flow, env_protection=0.1, seed=GLOBAL_SEED)
+        cached = DescrptDPA3(1, flow, env_protection=0.1, seed=GLOBAL_SEED)
         cached.compute_input_stats([], cache)
-        np.testing.assert_array_equal(cached.repflows.stddev, fitted[use_exp])
+        np.testing.assert_array_equal(
+            cached.repflows.stddev.cpu().numpy(), fitted[use_exp]
+        )
 
         record = descriptor.serialize()
         assert record["repflow_variable"]["env_mat"]["use_exp_switch"] is use_exp

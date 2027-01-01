@@ -75,7 +75,7 @@ class GraphSample:
 
 def forbidden_dims_from_model(
     model: torch.nn.Module,
-    task_buf_vals: tuple[torch.Tensor, ...] = (),
+    task_state: tuple[torch.Tensor, ...] = (),
 ) -> set[int]:
     """Collect fixed parameter, buffer and condition widths before tracing.
 
@@ -84,7 +84,7 @@ def forbidden_dims_from_model(
     """
     forbidden = {
         int(dim)
-        for tensor in chain(model.parameters(), model.buffers(), task_buf_vals)
+        for tensor in chain(model.parameters(), model.buffers(), task_state)
         for dim in tensor.shape
         if dim > 1
     }
@@ -250,7 +250,7 @@ def build_graph_sample(
     want_charge_spin: bool = True,
     want_spin: bool = False,
     topology_names: tuple[str, ...] = (),
-    task_buffers: tuple[torch.Tensor, ...] = (),
+    task_state: tuple[torch.Tensor, ...] = (),
     num_probes: int = 0,
     mesh_regime: str | None = None,
 ) -> GraphSample:
@@ -279,7 +279,7 @@ def build_graph_sample(
         Include nonzero physical moments and build any displaced sites.
     topology_names
         Ordered topologies read directly by the lower.
-    task_buffers, num_probes
+    task_state, num_probes
         Additional fixed dimensions of a compiled training call.
     mesh_regime
         Mesh evaluation selected by the physical batch.
@@ -292,7 +292,7 @@ def build_graph_sample(
     """
     # FX assigns equal sample dimensions the same symbol. The CSR offsets
     # depend on the node count and need a free length of their own.
-    taken = forbidden_dims_from_model(model, task_buffers)
+    taken = forbidden_dims_from_model(model, task_state)
     charge_width = model.get_dim_chg_spin()
     taken.update((1, 2, 3, 9, charge_width, num_probes))
     bounded = model_uses_bounded_neighbors(model)

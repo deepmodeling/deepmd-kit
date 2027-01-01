@@ -3,13 +3,13 @@
 
 import numpy as np
 
-from deepmd.dpmodel.atomic_model import (
+from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.descriptor import (
+from deepmd.execution.descriptors import (
     DescrptDPA1,
 )
-from deepmd.dpmodel.fitting import (
+from deepmd.execution.heads import (
     InvarFitting,
 )
 

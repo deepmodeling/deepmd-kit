@@ -185,7 +185,6 @@ class DescrptDPA1(SelectableDescriptor):
 
     _block_cls = DescrptBlockSeAtten
     shared_levels = DESCRIPTOR_SHARING["se_atten"]
-    _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
@@ -265,7 +264,7 @@ class DescrptDPA1(SelectableDescriptor):
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
         self.type_map = type_map
-        self.type_embedding = self._type_embedding_cls(
+        self.type_embedding = TypeEmbedNet(
             ntypes=ntypes,
             neuron=[tebd_dim],
             padding=True,
@@ -578,7 +577,7 @@ class DescrptDPA1(SelectableDescriptor):
         if bounded:
             obj.select_ranked_neighbors()
         obj.se_atten.restore_state(*state)
-        obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
+        obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
         if compress is not None:
             load_attention_tables(obj, compress)
         return obj

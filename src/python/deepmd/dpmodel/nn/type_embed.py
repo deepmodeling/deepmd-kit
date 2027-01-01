@@ -3,18 +3,15 @@
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     xp_asarray_nodetach,
     xp_take_rows,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.elements.configuration import (
     ECONF_DIM,
@@ -24,10 +21,12 @@ from deepmd.dpmodel.elements.type_map import (
     remap_type_rows,
     transfer_rows_and_has_new_types,
 )
+from deepmd.dpmodel.nn.activation import (
+    canonical_activation,
+)
 from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     NativeLayer,
-    canonical_activation,
     residual_copies,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -174,7 +173,7 @@ def _remap_one_hot(
     layer.set_weight("w", weights + delta)
 
 
-class TypeEmbedNet(NativeOP):
+class TypeEmbedNet(torch.nn.Module):
     r"""Type embedding network.
 
     Each atom type :math:`t` is represented by a one-hot vector
@@ -214,8 +213,6 @@ class TypeEmbedNet(NativeOP):
         Element names in atom type order.
     """
 
-    embedding_cls = EmbeddingNet
-
     def __init__(
         self,
         *,
@@ -232,6 +229,7 @@ class TypeEmbedNet(NativeOP):
         type_map: list[str] | None = None,
         _embedding: EmbeddingNet | None = None,
     ) -> None:
+        super().__init__()
         self.ntypes = ntypes
         self.neuron = neuron
         self.seed = seed
@@ -243,27 +241,36 @@ class TypeEmbedNet(NativeOP):
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
         self.type_map = type_map
-        embed_input_dim = ntypes
-        if self.use_econf_tebd:
-            econf, embed_input_dim = get_econf_tebd(
-                self.type_map, precision=self.precision
+        if _embedding is None:
+            _embedding = EmbeddingNet(
+                ECONF_DIM if use_econf_tebd else ntypes,
+                self.neuron,
+                self.activation_function,
+                self.resnet_dt,
+                self.precision,
+                seed=self.seed,
+                bias=self.use_tebd_bias,
+                trainable=trainable,
             )
-            set_buffer(self, "econf_tebd", econf)
-        if _embedding is not None:
-            self.embedding_net = _embedding
-            return
-        self.embedding_net = self.embedding_cls(
-            embed_input_dim,
-            self.neuron,
-            self.activation_function,
-            self.resnet_dt,
-            self.precision,
-            seed=self.seed,
-            bias=self.use_tebd_bias,
-            trainable=trainable,
+        self.embedding_net = _embedding
+        if use_econf_tebd:
+            self.register_buffer("econf_tebd", self._electronic_inputs(type_map))
+
+    def _electronic_inputs(self, type_map: list[str] | None) -> torch.Tensor:
+        """Use the declared input precision before matching the resident weights."""
+        if type_map is None:
+            raise ValueError("Electronic configuration embeddings require type_map.")
+        validate_econf_types(type_map)
+        table = normalized_electronic_configuration_embedding
+        values = np.array(
+            [table[t] for t in type_map], dtype=PRECISION_DICT[self.precision]
+        )
+        weight = self.embedding_net[0].w
+        return xp_asarray_nodetach(
+            torch, values, device=weight.device, dtype=weight.dtype
         )
 
-    def call(self) -> Array:
+    def forward(self) -> Array:
         r"""Return all type embeddings :math:`\mathbf T_t=\mathcal N(\mathbf e_t)`."""
         sample_array = self.embedding_net[0].w
         xp = array_api_compat.array_namespace(sample_array)
@@ -276,13 +283,7 @@ class TypeEmbedNet(NativeOP):
                 )
             )
         else:
-            backend_econf_tebd = xp_asarray_nodetach(
-                xp,
-                self.econf_tebd,
-                dtype=sample_array.dtype,
-                device=array_api_compat.device(sample_array),
-            )
-            embed = self.embedding_net(backend_econf_tebd)
+            embed = self.embedding_net(self.econf_tebd)
         if self.padding:
             embed_pad = xp.zeros(
                 (1, embed.shape[-1]),
@@ -301,7 +302,7 @@ class TypeEmbedNet(NativeOP):
         if data_cls != "TypeEmbedNet":
             raise ValueError(f"Expected a TypeEmbedNet record, got {data_cls}.")
 
-        embedding_net = cls.embedding_cls.deserialize(data.pop("embedding"))
+        embedding_net = EmbeddingNet.deserialize(data.pop("embedding"))
         # Version 1 always includes bias vectors.
         data.setdefault("use_tebd_bias", True)
         return cls(_embedding=embedding_net, **data)
@@ -336,8 +337,7 @@ class TypeEmbedNet(NativeOP):
             raise ValueError("Remapping types requires the source type_map.")
         indices, has_new_type = transfer_rows_and_has_new_types(self.type_map, type_map)
         if self.use_econf_tebd:
-            econf, _ = get_econf_tebd(type_map, precision=self.precision)
-            set_buffer(self, "econf_tebd", econf)
+            self.econf_tebd = self._electronic_inputs(type_map)
         else:
             first = self.embedding_net[0]
             # Reserve the child stream after the last initialized layer.
@@ -357,15 +357,3 @@ def validate_econf_types(type_map: list[str]) -> None:
     ]
     if missing:
         raise ValueError(f"Unknown elements in type_map: {missing}.")
-
-
-def get_econf_tebd(
-    type_map: list[str] | None, precision: str = "default"
-) -> tuple[Array, int]:
-    """Read the normalized spin occupations in model type order."""
-    if type_map is None:
-        raise ValueError("Electronic configuration embeddings require type_map.")
-    validate_econf_types(type_map)
-    table = normalized_electronic_configuration_embedding
-    embeddings = np.array([table[t] for t in type_map], dtype=PRECISION_DICT[precision])
-    return embeddings, ECONF_DIM

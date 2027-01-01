@@ -89,7 +89,6 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     _components = dpa4c_nn
     _type_tables = type_tables
     _radial = radial
-    _mlp_cls = dpa4c_nn.SwiGLUMLP
     _contact_clamp_cls = ContactClamp
     _pair_exclusions_cls = PairExclusions
 

@@ -43,8 +43,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    Identity,
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -378,7 +379,6 @@ class DescrptDPA2(SelectableDescriptor):
     _repinit_three_body_cls = DescrptBlockSeTTebd
     _repformers_cls = DescrptBlockRepformers
     shared_levels = DESCRIPTOR_SHARING["dpa2"]
-    _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
@@ -431,7 +431,7 @@ class DescrptDPA2(SelectableDescriptor):
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
         self.type_map = type_map
-        self.type_embedding = self._type_embedding_cls(
+        self.type_embedding = TypeEmbedNet(
             ntypes=ntypes,
             neuron=[self.repinit_args.tebd_dim],
             padding=True,
@@ -457,9 +457,9 @@ class DescrptDPA2(SelectableDescriptor):
             self.repinit_out_dim += self.repinit_three_body.dim_out
 
         if self.repinit_out_dim == self.repformers.dim_in:
-            self.g1_shape_tranform = layers(self).Identity()
+            self.g1_shape_tranform = Identity()
         else:
-            self.g1_shape_tranform = layers(self).NativeLayer(
+            self.g1_shape_tranform = NativeLayer(
                 self.repinit_out_dim,
                 self.repformers.dim_in,
                 bias=False,
@@ -469,7 +469,7 @@ class DescrptDPA2(SelectableDescriptor):
             )
         self.tebd_transform = None
         if self.add_tebd_to_repinit_out:
-            self.tebd_transform = layers(self).NativeLayer(
+            self.tebd_transform = NativeLayer(
                 self.repinit_args.tebd_dim,
                 self.repformers.dim_in,
                 bias=False,
@@ -889,7 +889,7 @@ class DescrptDPA2(SelectableDescriptor):
         data.setdefault("use_tebd_bias", True)
         compress = repinit_variable.get("compress")
         obj = cls(**data)
-        obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
+        obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
         if obj.add_tebd_to_repinit_out:
             if tebd_transform is None:
                 raise ValueError("Missing DPA2 tebd_transform weights.")

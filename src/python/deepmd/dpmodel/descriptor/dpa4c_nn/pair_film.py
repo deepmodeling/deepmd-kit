@@ -143,8 +143,6 @@ class OrderedPairFiLM(NativeOP):
         "adam_spin_shift_anchor",
     )
 
-    _mlp_cls = SwiGLUMLP
-
     def __init__(
         self,
         channels: int,
@@ -208,7 +206,7 @@ class OrderedPairFiLM(NativeOP):
             if self.decoupled_spin_head
             else geo_output_dim + 2 * self.spin_channels
         )
-        self.network = self._mlp_cls(
+        self.network = SwiGLUMLP(
             [input_dim, *([self.hidden_dim] * self.n_layers), output_dim],
             output_scale=self._OUTPUT_SCALE,
             precision=self.precision,

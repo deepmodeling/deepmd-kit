@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check learning-rate schedules against hand-computed phase boundaries."""
 
+import array_api_strict
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
@@ -12,11 +14,6 @@ from deepmd.train.update.learning_rate import (
     LearningRateExp,
     LearningRateWSD,
     make_learning_rate_schedule,
-)
-
-from ..support.serialization import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_TORCH,
 )
 
 
@@ -64,18 +61,7 @@ def test_learning_rate(options: dict, decay: dict[int, float]) -> None:
     np.testing.assert_allclose(
         [schedule.value(int(i)) for i in steps], reference, rtol=1e-10
     )
-    inputs = [steps]
-    if INSTALLED_TORCH:
-        from deepmd.execution.runtime.tensor import (
-            to_torch_tensor,
-        )
-
-        inputs.append(to_torch_tensor(steps))
-    if INSTALLED_ARRAY_API_STRICT:
-        import array_api_strict
-
-        inputs.append(array_api_strict.asarray(steps))
-    for batch in inputs:
+    for batch in (steps, torch.from_numpy(steps), array_api_strict.asarray(steps)):
         rates = to_numpy_array(schedule.value(batch))
         assert rates.shape == steps.shape
         np.testing.assert_allclose(rates, reference, rtol=1e-10)

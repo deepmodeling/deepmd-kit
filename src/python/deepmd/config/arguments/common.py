@@ -5,7 +5,7 @@ from collections.abc import (
     Iterable,
 )
 
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.activation import (
     ACTIVATION_PARAMETERS,
     VALID_ACTIVATION,
 )

@@ -6,10 +6,9 @@ import unittest
 import numpy as np
 import torch
 
-from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
+from deepmd.execution.bindings.atomic_model import (
     PairTabAtomicModel,
 )
-from deepmd.dpmodel.model.dp_zbl_model import DPZBLModel as DPDPZBLModel
 from deepmd.execution.bindings.models import (
     DPZBLModel,
     EnergyModel,
@@ -27,6 +26,9 @@ from ....cases.data.periodic import (
 from ....cases.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
 )
+from ....cases.reference.model_predictions import (
+    assert_predictions,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
@@ -43,7 +45,7 @@ class TestDPZBLModel(unittest.TestCase):
         self.device = env.DEVICE
         self.type_map = ["O", "H", "B"]
 
-    def _make_dp_model(self) -> DPDPZBLModel:
+    def _make_model(self, **switch: float) -> DPZBLModel:
         dp_model = learned_term(self.type_map, GLOBAL_SEED)
         zbl_model = PairTabAtomicModel(
             tab_file=SYNTHETIC_THREE_TYPE_TABLE,
@@ -51,21 +53,21 @@ class TestDPZBLModel(unittest.TestCase):
             sel=20,
             type_map=self.type_map,
         )
-        return DPDPZBLModel(
-            dp_model,
-            zbl_model,
-            sw_rmin=0.2,
-            sw_rmax=4.0,
-            type_map=self.type_map,
+        return (
+            DPZBLModel(
+                dp_model,
+                zbl_model,
+                type_map=self.type_map,
+                **({"sw_rmin": 0.2, "sw_rmax": 4.0} | switch),
+            )
+            .to(self.device)
+            .eval()
         )
 
     def test_switch_force_with_one_neighbor(self) -> None:
         """A single neighbor fixes the soft minimum even for a small decay scale."""
-        dp_model = self._make_dp_model()
-        assert dp_model.get_dp_atomic_model() is None
-        data = dp_model.serialize()
-        data.update(sw_rmin=0.625, sw_rmax=1.625, smin_alpha=0.001)
-        model = DPZBLModel.deserialize(data).to(self.device).eval()
+        model = self._make_model(sw_rmin=0.625, sw_rmax=1.625, smin_alpha=0.001)
+        assert model.get_dp_atomic_model() is None
         learned, table = model.atomic_model.models
         # At equal widths the table determines the switch. The learned term
         # has no neighbors and the third atom is isolated in both terms.
@@ -109,8 +111,7 @@ class TestDPZBLModel(unittest.TestCase):
             DeepPot,
         )
 
-        model = self._make_dp_model()
-        eager = DPZBLModel.deserialize(model.serialize()).to(self.device).eval()
+        model = self._make_model()
         # Only the first two atoms acquire an image neighbor within 4 Å.
         coord = np.array([[[0.5, 1, 1], [11.5, 1, 1], [5, 6, 6], [6, 6, 6], [7, 7, 6]]])
         atype = np.array([[0, 0, 1, 1, 2]], dtype=np.int64)
@@ -126,8 +127,13 @@ class TestDPZBLModel(unittest.TestCase):
             for cell in (None, periodic):
                 with self.subTest(periodic=cell is not None):
                     box = cell.cpu().numpy() if cell is not None else None
-                    reference = model(coord, atype, box)
-                    expected = eager(xyz, types, cell, do_atomic_virial=True)
+                    expected = model(xyz, types, cell, do_atomic_virial=True)
+                    assert_predictions(
+                        "zbl-open" if cell is None else "zbl-periodic",
+                        {key: expected[key] for key in ("energy", "atom_energy")},
+                        rtol=1e-7,
+                        atol=1e-8,
+                    )
                     result = frozen.eval(coord, box, atype[0], atomic=True)
                     for key, value in zip(keys, result, strict=True):
                         np.testing.assert_allclose(
@@ -137,22 +143,16 @@ class TestDPZBLModel(unittest.TestCase):
                             atol=1e-8,
                             err_msg=key,
                         )
-                        if key in ("atom_energy", "energy"):
-                            np.testing.assert_allclose(
-                                value, reference[key], rtol=1e-7, atol=1e-8, err_msg=key
-                            )
                     energies.append(result[0])
             self.assertFalse(np.allclose(*energies))
 
     def test_graph_export(self) -> None:
-        md_dp = self._make_dp_model()
-        md_pt = DPZBLModel.deserialize(md_dp.serialize()).to(self.device)
-        md_pt.eval()
+        model = self._make_model()
 
         coord, atype, box = periodic_geometry([0, 0, 1, 1, 2], self.device)
         box = box.reshape(1, 9)
         check_graph_export(
-            md_pt,
+            model,
             coord,
             atype,
             box,

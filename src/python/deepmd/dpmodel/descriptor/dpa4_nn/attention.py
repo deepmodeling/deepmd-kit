@@ -22,7 +22,7 @@ from deepmd.dpmodel.array_api import (
     xp_maximum_at,
     xp_stop_gradient,
 )
-from deepmd.dpmodel.nn.network import (
+from deepmd.dpmodel.nn.activation import (
     softplus_t,
 )
 from deepmd.dpmodel.precision import (

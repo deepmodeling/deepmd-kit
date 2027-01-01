@@ -8,9 +8,14 @@ from unittest.mock import (
 )
 
 import array_api_compat
+import array_api_strict as xp
 import numpy as np
 import pytest
+import torch
 
+from deepmd.device import (
+    default_device,
+)
 from deepmd.dpmodel.array_api import (
     _xp_einsum_fallback,
     to_numpy_array,
@@ -26,37 +31,21 @@ from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
 
-from ...support.serialization import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_TORCH,
-)
 
-if INSTALLED_TORCH:
-    import torch
-
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
-
-if INSTALLED_ARRAY_API_STRICT:
-    import array_api_strict as xp
-
-
-@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
 class TestArrayConversion(unittest.TestCase):
     def test_torch_parameter_requires_grad(self) -> None:
         param = torch.nn.Parameter(
-            torch.tensor([1.0, 2.0], dtype=torch.float64, device=DEVICE)
+            torch.tensor([1.0, 2.0], dtype=torch.float64, device=default_device())
         )
         self.assertTrue(param.requires_grad)
         np.testing.assert_allclose(
             to_numpy_array(param), np.array([1.0, 2.0], dtype=np.float64)
         )
         self.assertTrue(param.requires_grad)
-        self.assertEqual(param.device, DEVICE)
+        self.assertEqual(param.device, default_device())
 
     def test_foreign_tensor_is_converted_to_numpy_namespace(self) -> None:
-        tensor = torch.tensor([1.0, 2.0], dtype=torch.float64, device=DEVICE)
+        tensor = torch.tensor([1.0, 2.0], dtype=torch.float64, device=default_device())
         numpy_namespace = array_api_compat.array_namespace(np.empty(0))
 
         # A CUDA tensor rejects the direct NumPy protocol. Simulate that
@@ -75,7 +64,7 @@ class TestArrayConversion(unittest.TestCase):
     def test_native_tensor_keeps_its_autograd_graph(self) -> None:
         """Native conversions preserve the source parameter's gradient path."""
         tensor = torch.nn.Parameter(
-            torch.tensor([1.0, 2.0], dtype=torch.float64, device=DEVICE)
+            torch.tensor([1.0, 2.0], dtype=torch.float64, device=default_device())
         )
         namespace = array_api_compat.array_namespace(tensor)
         assert xp_asarray_nodetach(namespace, tensor) is tensor
@@ -95,14 +84,9 @@ class TestArrayConversion(unittest.TestCase):
         torch.testing.assert_close(grad, 2 * tensor)
 
 
-_ARRAYS = [pytest.param(np.asarray, id="numpy")]
-if INSTALLED_TORCH:
-    _ARRAYS.append(pytest.param(torch.from_numpy, id="torch"))
-if INSTALLED_ARRAY_API_STRICT:
-    _ARRAYS.append(pytest.param(xp.asarray, id="strict"))
-
-
-@pytest.fixture(params=_ARRAYS)
+@pytest.fixture(
+    params=[np.asarray, torch.from_numpy, xp.asarray], ids=["numpy", "torch", "strict"]
+)
 def asarray(request: pytest.FixtureRequest) -> Callable:
     """Convert NumPy test inputs to the array namespace under test."""
     return request.param
@@ -160,9 +144,8 @@ def test_half_precision_sigmoid_tail() -> None:
 class TestXpUniform(unittest.TestCase):
     """Each backend draws with its own generator, on the reference device."""
 
-    @unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
     def test_torch_seed_replay(self) -> None:
-        like = torch.zeros(7, dtype=torch.float64, device=DEVICE)
+        like = torch.zeros(7, dtype=torch.float64, device=default_device())
         with torch.random.fork_rng():
             torch.manual_seed(4321)
             a = xp_uniform(like, 512, 0.0, 2.0 * np.pi)

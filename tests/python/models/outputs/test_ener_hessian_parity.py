@@ -1,53 +1,44 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check derivatives on a periodic water frame with atoms across a boundary."""
 
-import numpy as np
-import pytest
+import torch
 
 from deepmd.config.arguments.model import (
     model_args,
 )
-from deepmd.config.factory import (
+from deepmd.device import (
+    to_torch_tensor,
+)
+from deepmd.execution.bindings.factory import (
     get_model,
 )
 
 from ....cases.data.water import (
     water_inputs,
 )
-from ...support.model_parity import (
+from ....cases.models.periodic_water import (
     standard_model_config,
 )
 
 
 def test_periodic_energy_derivatives() -> None:
     """Differentiate the scalar energy in local coordinates and homogeneous strain."""
-    torch = pytest.importorskip("torch")
-    from deepmd.execution.bindings.models import (
-        EnergyModel,
-    )
-    from deepmd.execution.runtime.tensor import (
-        to_torch_tensor,
-    )
-
     data = model_args().normalize_value(
         standard_model_config(
             {"neuron": [5, 5]},
             {"rcut_smth": 0.5, "neuron": [3, 6], "axis_neuron": 2},
         )
     )
-    reference = get_model(data)
+    model = get_model(data)
     coords, types, box = water_inputs()
-    expected = reference(coords, types, box=box)
-    model = EnergyModel.deserialize(reference.serialize())
     model.enable_hessian()
     coord = to_torch_tensor(coords).requires_grad_(True)
     atype = to_torch_tensor(types)
     cell = to_torch_tensor(box).reshape(1, 3, 3)
     output = model(coord, atype, box=cell)
-    for key in ("energy", "atom_energy"):
-        np.testing.assert_allclose(
-            output[key].detach().cpu().numpy(), expected[key], rtol=1e-10, atol=1e-10
-        )
+    torch.testing.assert_close(
+        output["energy"], output["atom_energy"].sum(dim=1), rtol=1e-10, atol=1e-10
+    )
 
     # The scalar graph differentiates through the periodic images of each local
     # coordinate. The model's Hessian instead folds the two extended axes.

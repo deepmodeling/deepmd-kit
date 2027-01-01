@@ -8,8 +8,6 @@ reference file includes a six-atom periodic cell and isolated cluster for
 C++ and a larger cell for LAMMPS.
 """
 
-import copy
-
 import numpy as np
 
 from ...data import (
@@ -40,26 +38,31 @@ _JITTER_SEED = 20260725
 
 def gas_phase_energy(record: dict) -> float:
     """Compare the gas-phase energy increment with an independent pair sum."""
-    from deepmd.dpmodel.model.base_model import (
-        BaseModel,
-    )
-    from deepmd.dpmodel.model.ener_model import (
+    import torch
+
+    from deepmd.execution.bindings.models import (
         EnergyModel,
-    )
-    from deepmd.dpmodel.model.native_spin_model import (
         NativeSpinEnergyModel,
     )
+    from deepmd.execution.bindings.records import (
+        deserialize_export_model,
+    )
 
-    model = BaseModel.deserialize(copy.deepcopy(record["model"]))
+    model = deserialize_export_model(record).cpu().eval()
     learned = model.atomic_model.models[0]
-    inputs = (nio.ZBL_COORDS, nio.ATYPES[None])
+    inputs = (
+        torch.from_numpy(nio.ZBL_COORDS),
+        torch.from_numpy(nio.ATYPES[None]).long(),
+    )
     if model.has_spin():
         learned_only = NativeSpinEnergyModel(atomic_model_=learned, spin=model.spin)
-        inputs = (*inputs, nio.SPINS)
+        inputs = (*inputs, torch.from_numpy(nio.SPINS))
     else:
         learned_only = EnergyModel(atomic_model_=learned)
-    e_bridged = float(model.call(*inputs)["energy"].item())
-    e_learned = float(learned_only.call(*inputs)["energy"].item())
+    learned_only.cpu().eval()
+    request = frozenset({"energy"})
+    e_bridged = model(*inputs, request=request)["energy"].item()
+    e_learned = learned_only(*inputs, request=request)["energy"].item()
     delta = e_bridged - e_learned
     reference = ZBLReference(record["model_def_script"]["type_map"], truncation=1.1)
     zbl_energy = reference.total(nio.ZBL_COORDS[0], nio.ATYPES)

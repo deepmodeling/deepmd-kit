@@ -13,22 +13,20 @@ from deepmd.dpmodel.fitting.general_fitting import (
     resolve_default_fparam,
 )
 from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as InvarFittingDP
+from deepmd.dpmodel.nn.expert_route import (
+    expert_parameter_roles,
+)
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
+    layer_operations,
+)
 from deepmd.dpmodel.stats.parameters import (
     merge_parameter_moments,
-)
-from deepmd.execution.layers.expert_route import (
-    ConditionRouter,
-    expert_parameter_roles,
 )
 from deepmd.execution.layers.module import (
     Module,
     matching_weights,
     share_parameters,
-)
-from deepmd.execution.layers.network import (
-    NativeLayer,
-    NetworkCollection,
-    layer_operations,
 )
 from deepmd.execution.neighbor.exclusions import (
     AtomExclusions,
@@ -45,9 +43,7 @@ class FittingModule(Module):
         "aparam_inv_std",
     )
     finetune_constants = ("default_fparam_tensor",)
-    _network_collection = NetworkCollection
     _atom_exclusions_cls = AtomExclusions
-    router_cls = ConditionRouter
     parameter_roles = expert_parameter_roles
 
     def _element_rows(self, atype: torch.Tensor, width: int) -> ElementRows:

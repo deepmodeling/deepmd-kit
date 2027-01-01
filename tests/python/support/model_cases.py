@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from types import (
-    ModuleType,
-)
 from typing import (
     Any,
     ClassVar,
@@ -14,6 +11,10 @@ from deepmd.dpmodel.model.spin_graph import (
 )
 from deepmd.dpmodel.spin import (
     Spin,
+)
+from deepmd.execution import descriptors as descriptor
+from deepmd.execution.programs.graph import (
+    GraphInputs,
 )
 
 from ...cases.data.graphs import (
@@ -36,7 +37,7 @@ from .model_checks import (
 )
 
 
-def energy_cases(descriptor: ModuleType) -> tuple:
+def energy_cases() -> tuple:
     """Cover typed pairs, angular triples, attention and message passing."""
     return (
         (
@@ -68,11 +69,12 @@ def energy_cases(descriptor: ModuleType) -> tuple:
     )
 
 
-def spin_cases(descriptor: ModuleType) -> tuple:
+def spin_cases() -> tuple:
     """Fold virtual atoms for typed, mixed and multi-cutoff neighborhoods."""
     return (
         (descriptor.DescrptSeA, se_pair, {}, {"numb_param": 2}),
         (descriptor.DescrptDPA2, dpa2, {}, {}),
+        (descriptor.DescrptDPA3, dpa3, {}, {}),
         (descriptor.DescrptHybrid, hybrid_triplet, {}, {}),
     )
 
@@ -188,18 +190,10 @@ class SpinEnerModelTest(ModelTest):
             )
         if "fparam" in inputs:
             conditions["fparam"] = array(inputs["fparam"])
-        if isinstance(types, np.ndarray):
-            raw = model.forward_common_atomic_graph(graph, types, **conditions)
-            output = model._translate_eager_call(raw, inputs["atype"].ravel())
-        else:
-            from deepmd.execution.programs.graph import (
-                GraphInputs,
-            )
-
-            prepared = GraphInputs.from_graph(
-                graph, types, n_local=graph.n_local, **conditions
-            )
-            output = prepared.evaluate(model, {})
+        prepared = GraphInputs.from_graph(
+            graph, types, n_local=graph.n_local, **conditions
+        )
+        output = prepared.evaluate(model, {})
 
         result = {}
         for name, value in output.items():

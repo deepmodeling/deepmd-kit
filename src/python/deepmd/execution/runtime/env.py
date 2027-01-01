@@ -3,14 +3,14 @@
 
 import torch
 
+from deepmd.device import (
+    default_device,
+)
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
     precision_maps,
-)
-from deepmd.execution.runtime.device import (
-    resolve_device,
 )
 from deepmd.execution.runtime.threads import (
     configure_threads,
@@ -26,7 +26,7 @@ def __getattr__(name: str) -> torch.device:
     if name != "DEVICE":
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     global DEVICE
-    DEVICE = resolve_device()
+    DEVICE = default_device()
     return DEVICE
 
 

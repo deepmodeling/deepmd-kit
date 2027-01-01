@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Conditioned fitting outputs and their gradients under symbolic tracing."""
+"""Element, condition and rotation dependence of fitting outputs and gradients."""
 
 import pytest
 import torch
@@ -21,6 +21,9 @@ from deepmd.execution.runtime.env import (
 
 from ....cases.seed import (
     GLOBAL_SEED,
+)
+from ...support.fitting_cases import (
+    make_fitting,
 )
 
 
@@ -115,3 +118,102 @@ def test_fitting_roundtrip_and_gradient(
         torch.testing.assert_close(
             traced(*changed), conditioned, rtol=1e-10, atol=1e-10
         )
+
+
+@pytest.mark.parametrize(
+    ("head", "key"),
+    [
+        (EnergyFittingNet, "energy"),
+        (DOSFittingNet, "dos"),
+        (DipoleFitting, "dipole"),
+        (PolarFitting, "polarizability"),
+        (PropertyFittingNet, "band_prop"),
+    ],
+)
+@pytest.mark.parametrize("mixed", [True, False], ids=["shared", "per-element"])
+def test_element_order_and_exclusions(head: type, key: str, mixed: bool) -> None:
+    """Reordering sites or element rows preserves biases and exclusions."""
+    fitting = make_fitting(head, ["O", "H"], 5, mixed, 4).to(DEVICE)
+    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    fitting.bias_atom_e.uniform_(generator=rng)
+    types = torch.tensor([0, 0, 1], device=DEVICE)
+    order = torch.tensor([2, 0, 1], device=DEVICE)
+    types = torch.stack((types, types[order]))
+
+    def features(*shape: int) -> torch.Tensor:
+        data = torch.randn(3, *shape, generator=rng, dtype=torch.float64, device=DEVICE)
+        return torch.stack((data, data[order]))
+
+    descriptor, basis = features(5), features(4, 3)
+    expected = fitting(descriptor, types, gr=basis)[key]
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(expected[1], expected[0, order], rtol=1e-7, atol=0)
+    restored = head.deserialize(fitting.serialize()).to(DEVICE)
+    torch.testing.assert_close(
+        restored(descriptor, types, gr=basis)[key], expected, rtol=1e-7, atol=0
+    )
+    for excluded in (0, 1):
+        masked = expected.clone()
+        masked[types == excluded] = 0
+        restored.reinit_exclude([excluded])
+        torch.testing.assert_close(
+            restored(descriptor, types, gr=basis)[key], masked, rtol=1e-7, atol=0
+        )
+        if not mixed:
+            continue
+        for elements in (["H", "O"], ["C", "O", "H"], ["O", "H"]):
+            restored.change_type_map(elements)
+            indices = types.new_tensor([elements.index("O"), elements.index("H")])
+            actual = restored(descriptor, indices[types], gr=basis)[key]
+            torch.testing.assert_close(actual, masked, rtol=1e-7, atol=0)
+    restored.reinit_exclude([])
+    torch.testing.assert_close(
+        restored(descriptor, types, gr=basis)[key], expected, rtol=1e-7, atol=0
+    )
+
+
+def test_polar_scale_and_shift() -> None:
+    """Apply each element scale to both the projected tensor and the isotropic shift."""
+    fitting = PolarFitting(
+        2,
+        2,
+        embedding_width=2,
+        neuron=[],
+        precision="float64",
+        mixed_types=True,
+        fit_diag=True,
+        scale=[1.5, 0.25],
+        shift_diag=True,
+        seed=20260717,
+    ).to(DEVICE)
+    features = torch.tensor(
+        [[[2.0, 3.0], [5.0, 7.0]]], dtype=torch.float64, device=DEVICE
+    )
+    types = torch.tensor([[0, 1]], device=DEVICE)
+    basis = features.new_tensor([[[[1, 1, 0], [0, 1, 0]], [[0, 1, 0], [0, 0, 1]]]])
+    with torch.no_grad():
+        fitting.constant_matrix.copy_(features.new_tensor([0.75, -0.5]))
+        layer = fitting.nets[0][0]
+        layer.w.copy_(torch.eye(2, dtype=features.dtype, device=DEVICE))
+        layer.b.zero_()
+    actual = fitting(features, types, gr=basis)["polarizability"]
+    # With an identity projection each feature multiplies one basis outer product.
+    expected = features.new_tensor(
+        [
+            [
+                [[2.75, 2, 0], [2, 5.75, 0], [0, 0, 0.75]],
+                [[-0.5, 0, 0], [0, 4.5, 0], [0, 0, 6.5]],
+            ]
+        ]
+    )
+    scale = features.new_tensor([1.5, 0.25])[:, None, None]
+    torch.testing.assert_close(actual, expected * scale, rtol=0, atol=0)
+
+    value = torch.zeros_like(actual, dtype=torch.float32)
+    bias = (
+        torch.eye(3, dtype=value.dtype, device=DEVICE).repeat(2, 1, 1).requires_grad_()
+    )
+    calibrated = fitting.calibrate_output(value, types, bias, bias)
+    torch.testing.assert_close(calibrated, bias[None] * scale.float())
+    (gradient,) = torch.autograd.grad(calibrated.sum(), bias)
+    torch.testing.assert_close(gradient, bias * scale.float())

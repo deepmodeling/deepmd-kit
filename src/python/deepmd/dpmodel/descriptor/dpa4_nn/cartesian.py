@@ -68,8 +68,8 @@ from deepmd.dpmodel.binding import (
     module_list,
     set_buffer,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    Identity,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -313,7 +313,7 @@ class _CartesianTensorProduct(NativeOP):
                     )
                 )
             else:
-                activations.append(layers(self).Identity())
+                activations.append(Identity())
         self.activations = module_list(self, activations)
 
     def _run_layers(

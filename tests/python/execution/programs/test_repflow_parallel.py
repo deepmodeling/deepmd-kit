@@ -8,7 +8,6 @@ from dataclasses import (
 import pytest
 import torch
 
-from deepmd.config.factory import get_model as get_model_dp
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -20,8 +19,8 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
 )
-from deepmd.execution.bindings.models import (
-    SpinModel,
+from deepmd.execution.bindings.factory import (
+    get_model,
 )
 from deepmd.execution.descriptors.dpa2 import (
     DescrptDPA2,
@@ -163,8 +162,7 @@ def test_halo_exchange(name: str, exchange: str) -> None:
 
 def test_spin_dpa3_eager_parity() -> None:
     """A physical halo carries both sites as the spin changes at fixed geometry."""
-    model = SpinModel.deserialize(get_model_dp(SPIN_DPA3_DATA).serialize())
-    model.cpu().eval()
+    model = get_model(SPIN_DPA3_DATA).cpu().eval()
     box = torch.eye(3, dtype=torch.float64) * 12.32
     coord = box.new_tensor([[1.0, 1.3, 1.3], [2.06, 1.5, 1.4], [9.2, 1.3, 1.3]])
     atype = torch.tensor([0, 1, 0])

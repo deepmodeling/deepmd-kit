@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-import copy
 import os
 from unittest import (
     mock,
 )
 
-import numpy as np
 import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescrptDPA4
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -27,11 +24,9 @@ from deepmd.execution.runtime.precision import (
     precision_scope,
 )
 
-from .....cases.models.dpa4 import (
-    jitter_zero_arrays,
-)
 from ....support.dpa4_parity import (
     DPA4Frame,
+    message_sensitive_descriptor,
 )
 
 
@@ -65,8 +60,9 @@ def active_descriptor(
     A fresh descriptor reads out the type embedding alone, so outputs that
     depend on the geometry and the options need populated projections.
     """
-    data = make_descriptor(nt, sel, rcut, **overrides).serialize()
-    return DescrptDPA4.deserialize(jitter_zero_arrays(data, np.random.default_rng(29)))
+    return message_sensitive_descriptor(
+        make_descriptor(nt, sel, rcut, **overrides), seed=29
+    )
 
 
 # Descriptor options of DPA4.5, alone and combined with the configurations
@@ -120,29 +116,16 @@ class TestDescrptDPA4(DPA4Frame):
         """Empty graph edges and fully masked neighbors give the same descriptors."""
         descriptor = make_descriptor(2, 2, 3.0, channels=4, **options).to(self.device)
         descriptor.train(training)
-        graph_data = {
-            "n_node": np.array([2], dtype=np.int64),
-            "edge_index": np.empty((2, 0), dtype=np.int64),
-            "edge_vec": np.empty((0, 3), dtype=np.float64),
-            "edge_mask": np.empty((0,), dtype=bool),
-        }
         graph = NeighborGraph(
-            **{
-                key: torch.as_tensor(value, device=self.device)
-                for key, value in graph_data.items()
-            }
+            n_node=torch.tensor([2], dtype=torch.int64, device=self.device),
+            edge_index=torch.empty((2, 0), dtype=torch.int64, device=self.device),
+            edge_vec=torch.empty(
+                (0, 3), dtype=torch.float64, device=self.device, requires_grad=True
+            ),
+            edge_mask=torch.empty(0, dtype=torch.bool, device=self.device),
         )
-        graph.edge_vec.requires_grad_(True)
         atype = torch.tensor([0, 1], dtype=torch.int64, device=self.device)
         actual = descriptor.call_graph(graph, atype).invariant
-        reference = (
-            DPDescrptDPA4.deserialize(descriptor.serialize())
-            .call_graph(NeighborGraph(**graph_data), atype.cpu().numpy())
-            .invariant
-        )
-        np.testing.assert_allclose(
-            actual.detach().cpu().numpy(), reference, rtol=1e-10, atol=1e-12
-        )
         coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=self.device)
         nlist = torch.full((1, 2, 2), -1, dtype=torch.int64, device=self.device)
         padded = descriptor(coord, atype[None, :], nlist)[0]
@@ -162,20 +145,20 @@ class TestDescrptDPA4(DPA4Frame):
     @pytest.mark.parametrize(
         ("use_env_seed", "use_mapping"), [(True, True), (False, False)]
     )
-    def test_consistency(self, use_env_seed: bool, use_mapping: bool) -> None:
+    def test_roundtrip(self, use_env_seed: bool, use_mapping: bool) -> None:
         dd0 = active_descriptor(
             self.nt,
             self.sel_mix,
             self.rcut,
             use_env_seed=use_env_seed,
         ).to(self.device)
-        self._assert_consistent(
+        self._assert_roundtrip(
             dd0, use_mapping, f"use_env_seed={use_env_seed} use_mapping={use_mapping}"
         )
 
     @pytest.mark.parametrize("options", DPA45_OPTIONS)
-    def test_consistency_with_options(self, options: dict) -> None:
-        """Each configuration survives serialization and agrees with dpmodel."""
+    def test_option_roundtrip(self, options: dict) -> None:
+        """The saved block schedule reproduces the geometry-dependent features."""
         options = {"rcut": self.rcut, **options}
         dd0 = active_descriptor(self.nt, self.sel_mix, **options).to(self.device)
         config = dd0.serialize()["config"]
@@ -191,7 +174,7 @@ class TestDescrptDPA4(DPA4Frame):
             assert (dd0.env_seed_embedding is not None) is options["use_env_seed"]
         if "readout_norm" in options:
             assert (dd0.readout_norm is not None) is options["readout_norm"]
-        self._assert_consistent(dd0, True, str(options))
+        self._assert_roundtrip(dd0, True, str(options))
 
     @pytest.mark.parametrize(
         ("precision", "options"),
@@ -224,22 +207,14 @@ class TestDescrptDPA4(DPA4Frame):
             -1, 1, output.numel(), device=self.device, dtype=output.dtype
         ).view_as(output)
         (gradient,) = torch.autograd.grad(output, coord, probe)
-        (expected_gradient,) = torch.autograd.grad(
-            lifted(coord, *neighbors)[0], coord, probe
-        )
+        expected = lifted(coord, *neighbors)[0]
+        (expected_gradient,) = torch.autograd.grad(expected, coord, probe)
         peak = expected_gradient.abs().max()
         assert peak > 1e-3
         epsilon = torch.finfo(getattr(torch, precision)).eps
         assert (gradient - expected_gradient).abs().max() < 4 * epsilon * peak
-        reference = DPDescrptDPA4.deserialize(descriptor.serialize())
-        expected = reference(self.coord_ext, self.atype_ext, self.nlist, self.mapping)[
-            0
-        ]
-        np.testing.assert_allclose(
-            output.detach().float().cpu().numpy(),
-            expected.astype(np.float32),
-            rtol=0.05,
-            atol=0.05,
+        torch.testing.assert_close(
+            output.float(), expected.float(), rtol=0.05, atol=0.05
         )
 
     def test_environment_seed_width_is_independent_of_node_width(self) -> None:
@@ -250,10 +225,12 @@ class TestDescrptDPA4(DPA4Frame):
         seed = descriptor.env_seed_embedding
         assert (seed.embed_dim, seed.type_dim, seed.hidden_dim) == (32, 8, 64)
         assert seed.output_proj.w.shape[-1] == 96
-        self._assert_consistent(descriptor, True, "independent environment seed width")
+        self._assert_roundtrip(descriptor, True, "independent environment seed width")
 
     @pytest.mark.parametrize("readout_kmax", [None, 1])  # follow kmax or set it
-    def test_readout_kmax_sets_the_readout_frames(self, readout_kmax) -> None:
+    def test_readout_kmax_sets_the_readout_frames(
+        self, readout_kmax: int | None
+    ) -> None:
         """Blocks keep ``kmax`` while the read-out takes its own frame order."""
         dd0 = make_descriptor(
             self.nt,
@@ -276,13 +253,12 @@ class TestDescrptDPA4(DPA4Frame):
         )
         record = dd0.serialize()
         record["config"].pop("parity")
-        for cls in (DescrptDPA4, DPDescrptDPA4):
-            assert cls.deserialize(copy.deepcopy(record)).parity == native
+        assert DescrptDPA4.deserialize(record).parity == native
 
-    def _assert_consistent(
+    def _assert_roundtrip(
         self, dd0: DescrptDPA4, use_mapping: bool, err_msg: str
     ) -> None:
-        """Compare a descriptor with its round-trip copy and the dpmodel one."""
+        """Check that the saved descriptor reproduces the same features."""
         inputs = self.inputs()
         if not use_mapping:
             # A local-only list needs no extension or owner indices.
@@ -292,30 +268,10 @@ class TestDescrptDPA4(DPA4Frame):
                 atype[:, : self.nloc],
                 nlist.masked_fill(nlist >= self.nloc, -1),
             )
-        rd0 = dd0(*inputs)[0]
-        record = dd0.serialize()
-        dd1 = DescrptDPA4.deserialize(record)
-        rd1 = dd1(*inputs)[0]
-        np.testing.assert_allclose(
-            rd0.detach().cpu().numpy(),
-            rd1.detach().cpu().numpy(),
-            rtol=1e-12,
-            atol=1e-14,
-            err_msg=err_msg,
-        )
-        dd2 = DPDescrptDPA4.deserialize(record)
-        rd2 = dd2.call(*(value.cpu().numpy() for value in inputs))[0]
-        # Parallel GPU reductions can accumulate in a different order.
-        if self.device.type == "cpu":
-            rtol, atol = 1e-12, 1e-14
-        else:
-            rtol, atol = 1e-10, 1e-12
-        np.testing.assert_allclose(
-            rd0.detach().cpu().numpy(),
-            rd2,
-            rtol=rtol,
-            atol=atol,
-            err_msg=err_msg,
+        expected = dd0(*inputs)[0]
+        restored = DescrptDPA4.deserialize(dd0.serialize()).to(self.device)
+        torch.testing.assert_close(
+            restored(*inputs)[0], expected, rtol=1e-12, atol=1e-14, msg=err_msg
         )
 
     def test_default_charge_spin_uses_model_namespace(self) -> None:
@@ -384,6 +340,7 @@ class TestDescrptDPA4(DPA4Frame):
             for handle in handles:
                 handle.remove()
 
+    @pytest.mark.usefixtures("deterministic_reductions")
     def test_random_gamma_draw_obeys_torch_rng_state(self) -> None:
         """The train-mode roll must be drawn by torch, on the edge device.
 
@@ -392,7 +349,7 @@ class TestDescrptDPA4(DPA4Frame):
         """
         import deepmd.dpmodel.descriptor.dpa4_nn.edge_cache as ec_mod
 
-        dd0 = make_descriptor(self.nt, self.sel_mix, self.rcut, random_gamma=True).to(
+        dd0 = active_descriptor(self.nt, self.sel_mix, self.rcut, random_gamma=True).to(
             self.device
         )
         dd0.train()
@@ -430,8 +387,6 @@ class TestDescrptDPA4(DPA4Frame):
             dd0.eval()
             first = dd0(*inputs)[0]
             assert torch.equal(first, dd0(*inputs)[0])
-            reference = DPDescrptDPA4.deserialize(dd0.serialize())
-            reference.call(self.coord_ext, self.atype_ext, self.nlist, self.mapping)
             assert not roll.called
 
     def test_exported_features_and_traced_gradients(self) -> None:
@@ -550,7 +505,9 @@ class TestDescrptDPA4(DPA4Frame):
     @pytest.mark.parametrize(
         "via_deserialize", [False, True]
     )  # constructor vs round-trip
-    def test_trainable_false_freezes_all_parameters(self, via_deserialize) -> None:
+    def test_trainable_false_freezes_all_parameters(
+        self, via_deserialize: bool
+    ) -> None:
         """Freezing includes the per-order SO(2) weight lists on load and creation."""
         dd0 = make_descriptor(
             self.nt, self.sel_mix, self.rcut, use_env_seed=True, trainable=False

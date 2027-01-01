@@ -15,6 +15,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.device import (
+    host_tensor,
+)
 from deepmd.dpmodel.atomic_model.geometry import (
     BoundedGeometry,
 )
@@ -54,9 +57,6 @@ from deepmd.execution.neighbor.vesin.search import (
 from deepmd.execution.runtime import (
     env,
     torch,
-)
-from deepmd.execution.runtime.tensor import (
-    host_tensor,
 )
 from deepmd.infer.frames import (
     frame_types,

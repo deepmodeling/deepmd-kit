@@ -6,11 +6,9 @@ from typing import (
     Any,
 )
 
-import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DPDescrptDPA4C
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
@@ -25,15 +23,13 @@ from deepmd.train.update.hybrid_muon import (
 )
 
 from .support import (
+    CLAMP,
     CONFIG,
+    active_descriptor,
     build_graph,
     dense_inputs,
     evaluate,
-)
-from .tensors import (
-    CLAMP,
     tensor_cluster,
-    tensor_descriptor,
 )
 
 BASIS_CONFIG = {
@@ -48,10 +44,12 @@ BASIS_CONFIG = {
 # blocks exercise repeated transport with a uniform cutoff.
 RADIAL = {"channels": 16, "lmax": 3, "radial_modes": 3}
 STRUCTURES = [
-    {"channels": 16, "lmax": 2, "radial_modes": 0},
-    {"channels": 32, "lmax": 4, "radial_modes": 0},
-    {**RADIAL, **CLAMP, "rcut": [3.0, 2.5], "n_blocks": 2},
-    {**RADIAL, "n_blocks": 3},
+    pytest.param({"channels": 16, "lmax": 2, "radial_modes": 0}, id="l2"),
+    pytest.param({"channels": 32, "lmax": 4, "radial_modes": 0}, id="l4"),
+    pytest.param(
+        {**RADIAL, **CLAMP, "rcut": [3.0, 2.5], "n_blocks": 2}, id="duo-clamped"
+    ),
+    pytest.param({**RADIAL, "n_blocks": 3}, id="three-blocks"),
 ]
 
 
@@ -82,7 +80,7 @@ def test_first_radial_layer_uses_adamw() -> None:
 
 def test_float16_padding_preserves_edge_geometry_and_gradients() -> None:
     """Guard edges and zero-displacement slots leave physical bonds unchanged."""
-    descriptor = tensor_descriptor(precision="float16", channels=8)
+    descriptor = active_descriptor(precision="float16", channels=8)
     coord, atype = tensor_cluster()
     coord = coord[:, :2].requires_grad_()
     atype = atype[:, :2]
@@ -96,27 +94,6 @@ def test_float16_padding_preserves_edge_geometry_and_gradients() -> None:
     (expected,) = torch.autograd.grad(reference.sum(), coord)
     assert torch.count_nonzero(expected)
     torch.testing.assert_close(force, expected)
-
-
-def test_bfloat16_density_floor_calibration() -> None:
-    """Storing measured envelope mass works when the descriptor uses bfloat16."""
-    descriptor = DescrptDPA4C(
-        rcut=4.0,
-        ntypes=2,
-        channels=8,
-        lmax=2,
-        basis_type="gaussian/fix",
-        density_floor=8.0,
-        precision="bfloat16",
-        seed=7,
-    ).cpu()
-    coord, atype = tensor_cluster()
-    descriptor.compute_input_stats(
-        [{"coord": coord.cpu().numpy(), "atype": atype.cpu().numpy()}]
-    )
-    assert descriptor.envelope_mass.dtype == torch.bfloat16
-    assert torch.isfinite(descriptor.envelope_mass).all()
-    assert torch.isfinite(descriptor.stddev).all() and (descriptor.stddev > 0).all()
 
 
 def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
@@ -149,29 +126,18 @@ def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
         )
 
 
-@pytest.mark.parametrize("structure", [*STRUCTURES, {**RADIAL, **CLAMP}])
-def test_numpy_pytorch_parity_and_parameter_gradients(
+@pytest.mark.parametrize(
+    "structure", [*STRUCTURES, pytest.param({**RADIAL, **CLAMP}, id="single-clamped")]
+)
+def test_feature_and_force_losses_reach_the_parameters(
     structure: dict[str, Any],
 ) -> None:
-    """The NumPy features and both training derivatives use the same geometry."""
-    descriptor = tensor_descriptor(**structure).eval()
+    """The same graph supports feature training and differentiation through forces."""
+    descriptor = active_descriptor(**structure).eval()
     coord, atype = tensor_cluster()
     coord.requires_grad_(True)
     coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor, coord, atype)
     result = descriptor(coord_ext, atype_ext, nlist, mapping=mapping)[0]
-    reference = DPDescrptDPA4C.deserialize(descriptor.serialize())(
-        coord_ext.detach().cpu().numpy(),
-        atype_ext.cpu().numpy(),
-        nlist.cpu().numpy(),
-        mapping=mapping.cpu().numpy(),
-    )[0]
-    np.testing.assert_allclose(
-        result.detach().cpu().numpy(),
-        reference,
-        atol=3e-12,
-        rtol=3e-12,
-    )
-
     # A feature loss reaches every parameter directly. A force loss reaches
     # those same parameters through a coordinate derivative.
     parameters = dict(descriptor.named_parameters())
@@ -221,7 +187,7 @@ def test_numpy_pytorch_parity_and_parameter_gradients(
 
 @pytest.mark.parametrize("structure", STRUCTURES)
 def test_torch_export_matches_eager(structure: dict[str, Any]) -> None:
-    descriptor = tensor_descriptor(**structure).eval()
+    descriptor = active_descriptor(**structure).eval()
     coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor, *tensor_cluster())
     exported = torch.export.export(
         descriptor,
@@ -236,7 +202,7 @@ def test_torch_export_matches_eager(structure: dict[str, Any]) -> None:
 
 
 def test_coordinate_gradient_matches_finite_difference() -> None:
-    descriptor = tensor_descriptor()
+    descriptor = active_descriptor()
     coord, atype = tensor_cluster()
     coord.requires_grad_(True)
     output = evaluate(descriptor, coord, atype)
@@ -291,7 +257,7 @@ def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
     """
     with monkeypatch.context() as context:
         context.setenv("DP_AMP_INFER", "1" if amp_infer else "0")
-        descriptor = tensor_descriptor(
+        descriptor = active_descriptor(
             channels=32,
             radial_modes=4,
             precision="float32",
@@ -320,7 +286,7 @@ def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
             features = descriptor.build_edge_features(
                 graph,
                 atype_local,
-                descriptor.pair_film.pair_latent(descriptor.type_embedding.call()),
+                descriptor.pair_film.pair_latent(descriptor.type_embedding()),
                 conditioned_spin=spin,
             )
     finally:

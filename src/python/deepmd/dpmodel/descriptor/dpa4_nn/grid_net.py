@@ -667,7 +667,6 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     _record_name: ClassVar[str]
     _quadrature_fields: ClassVar[tuple[str, ...]]
-    _scalar_activation_cls = SwiGLU
     _focus_linear_cls = FocusLinear
     _grid_mlp_cls = GridMLP
     _grid_branch_cls = GridBranch
@@ -758,7 +757,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         )
 
         self._set_grid_projection()
-        self.scalar_act = self._scalar_activation_cls()
+        self.scalar_act = SwiGLU()
         self.scalar_gate = linear_with_experts(
             self._focus_linear_cls,
             self.experts,

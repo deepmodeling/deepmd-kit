@@ -62,8 +62,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     vacant_rows,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    LayerNorm,
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -401,12 +402,11 @@ class GatedAttentionLayer(NativeOP):
             else temperature
         )
         self.normalize = normalize
-        projection = layers(self).NativeLayer
         if _projections is not None:
-            self.in_proj = projection.deserialize(_projections[0])
-            self.out_proj = projection.deserialize(_projections[1])
+            self.in_proj = NativeLayer.deserialize(_projections[0])
+            self.out_proj = NativeLayer.deserialize(_projections[1])
             return
-        self.in_proj = projection(
+        self.in_proj = NativeLayer(
             embed_dim,
             hidden_dim * 3,
             bias=bias,
@@ -415,7 +415,7 @@ class GatedAttentionLayer(NativeOP):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.out_proj = projection(
+        self.out_proj = NativeLayer(
             hidden_dim,
             embed_dim,
             bias=bias,
@@ -574,7 +574,7 @@ class NeighborGatedAttentionLayer(NativeOP):
         _validate_mask(do_mask)
         if _layers is not None:
             self.attention_layer = self._attention_cls.deserialize(_layers[0])
-            self.attn_layer_norm = layers(self).LayerNorm.deserialize(_layers[1])
+            self.attn_layer_norm = LayerNorm.deserialize(_layers[1])
             return
         self.attention_layer = self._attention_cls(
             nnei,
@@ -589,7 +589,7 @@ class NeighborGatedAttentionLayer(NativeOP):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.attn_layer_norm = layers(self).LayerNorm(
+        self.attn_layer_norm = LayerNorm(
             embed_dim,
             eps=ln_eps,
             trainable=trainable_ln,

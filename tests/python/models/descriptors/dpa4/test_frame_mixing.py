@@ -3,17 +3,24 @@
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
+    GridNetMode,
+    _project_frames,
+)
+from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     FrameContract,
     FrameExpand,
     GridBranch,
     GridMLP,
-    GridNetMode,
-    _project_frames,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
+from deepmd.execution.descriptors.dpa4_nn.so3 import (
     ChannelLinear,
+)
+
+from ....support.dpa4_parity import (
+    perturb_parameters,
 )
 
 
@@ -37,7 +44,7 @@ def test_degree_index(layout: str, mmax: int, degrees: list[int]) -> None:
         trainable=True,
         seed=5,
     )
-    np.testing.assert_array_equal(mixer.degree_index, degrees)
+    assert mixer.degree_index.tolist() == degrees
 
 
 @pytest.mark.parametrize(
@@ -47,8 +54,6 @@ def test_frame_map(
     cls: type[FrameContract] | type[FrameExpand], width_in: int, width_out: int
 ) -> None:
     """The same weight acts on every order and focus belonging to a degree."""
-    import torch
-
     rng = np.random.default_rng(505)
     mixer = cls(
         lmax=2,
@@ -60,48 +65,40 @@ def test_frame_map(
         trainable=True,
         seed=5,
     )
-    mixer.weight += 0.1 * rng.normal(size=mixer.weight.shape)
+    perturb_parameters(mixer.cpu(), seed=505)
     data = mixer.serialize()
     assert data["@version"] == 1
     assert data["config"]["n_frames"] == 3
     assert set(data["@variables"]) == {"weight"}
-    restored = cls.deserialize(data)
-    np.testing.assert_array_equal(restored.weight, mixer.weight)
+    restored = cls.deserialize(data).cpu()
+    assert torch.equal(restored.weight, mixer.weight)
 
     coeff = rng.normal(size=(5, 9, 2, width_in))
-    empty = coeff[:0]
-    assert restored.call(empty).shape == (0, 9, 2, width_out)
-    assert restored.call(torch.from_numpy(empty)).shape == (0, 9, 2, width_out)
+    x = torch.from_numpy(coeff).requires_grad_()
+    assert restored(x[:0]).shape == (0, 9, 2, width_out)
 
     # Each degree shares a matrix across its 2*l+1 orders. The weight
     # derivative sums contributions from those rows, all nodes and both foci.
     degree = np.repeat(np.arange(3), [1, 3, 5])
-    matrices = mixer.weight[degree]
+    matrices = mixer.weight.detach().numpy()[degree]
     expected = np.einsum("ndfi,dio->ndfo", coeff, matrices)
     probe = rng.normal(size=expected.shape)
     grad_coeff = np.einsum("ndfo,dio->ndfi", probe, matrices)
-    grad_weight = np.zeros_like(mixer.weight)
+    grad_weight = np.zeros(mixer.weight.shape)
     np.add.at(grad_weight, degree, np.einsum("ndfi,ndfo->dio", coeff, probe))
-    np.testing.assert_allclose(mixer.call(coeff), expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(restored.call(coeff), expected, rtol=1e-12, atol=1e-12)
-
-    x = torch.from_numpy(coeff).requires_grad_()
-    weight = torch.from_numpy(restored.weight).requires_grad_()
-    restored.weight = weight
-    output = restored.call(x)
-    dx, dw = torch.autograd.grad(output, (x, weight), torch.from_numpy(probe))
-    np.testing.assert_allclose(
-        output.detach().numpy(), expected, rtol=1e-12, atol=1e-12
+    output = restored(x)
+    dx, dw = torch.autograd.grad(output, (x, restored.weight), torch.from_numpy(probe))
+    torch.testing.assert_close(
+        (output, dx, dw),
+        tuple(torch.from_numpy(value) for value in (expected, grad_coeff, grad_weight)),
+        rtol=1e-12,
+        atol=1e-12,
     )
-    np.testing.assert_allclose(dx.numpy(), grad_coeff, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(dw.numpy(), grad_weight, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("n_frames", [1, 2, 3])
 def test_project_frames(n_frames: int) -> None:
     """The channel map acts independently on the final axis of each frame."""
-    import torch
-
     projection = ChannelLinear(
         in_channels=4,
         out_channels=6,
@@ -109,15 +106,17 @@ def test_project_frames(n_frames: int) -> None:
         bias=False,
         trainable=True,
         seed=11,
-    )
+    ).cpu()
     rng = np.random.default_rng(2026)
     frames = rng.normal(size=(5, 9, 2, n_frames, 4))
     coeff = frames.reshape(5, 9, 2, n_frames * 4)
-    expected = (frames @ projection.weight).reshape(5, 9, 2, n_frames * 6)
-    actual = _project_frames(coeff, projection, n_frames)
-    tensor = _project_frames(torch.from_numpy(coeff), projection, n_frames)
-    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(tensor.numpy(), expected, rtol=1e-12, atol=1e-12)
+    expected = (frames @ projection.weight.detach().numpy()).reshape(
+        5, 9, 2, n_frames * 6
+    )
+    actual = _project_frames(torch.from_numpy(coeff), projection, n_frames)
+    torch.testing.assert_close(
+        actual, torch.from_numpy(expected), rtol=1e-12, atol=1e-12
+    )
 
 
 @pytest.mark.parametrize(
@@ -126,8 +125,6 @@ def test_project_frames(n_frames: int) -> None:
 )
 def test_grid_product(n_frames: int, mode: GridNetMode | None, branches: int) -> None:
     """Channel mixing commutes with frame projection before the grid product."""
-    import torch
-
     rng = np.random.default_rng(404)
     to_mat = rng.normal(size=(7, 9, n_frames))
     from_mat = rng.normal(size=(9, n_frames, 7))
@@ -144,12 +141,10 @@ def test_grid_product(n_frames: int, mode: GridNetMode | None, branches: int) ->
     if mode is None:
         mixer = GridBranch(n_branches=branches, **config)
         scalar_pair = rng.normal(size=(3, 2, 8))
-        mixer.router.weight += 0.1 * rng.normal(size=mixer.router.weight.shape)
     else:
         mixer = GridMLP(mode=mode, **config)
         scalar_pair = None
-    for proj in (mixer.left_proj, mixer.right_proj, mixer.out_proj):
-        proj.weight += 0.1 * rng.normal(size=proj.weight.shape)
+    perturb_parameters(mixer.cpu(), seed=404)
 
     # The reference mixes channels on the grid. The module applies the
     # same maps to the coefficients of each frame independently.
@@ -158,52 +153,48 @@ def test_grid_product(n_frames: int, mode: GridNetMode | None, branches: int) ->
     )
     if mode == "self":
         a = b = np.concatenate([a, b], axis=-1)
-    product = (a @ mixer.left_proj.weight) * (b @ mixer.right_proj.weight)
+    product = (a @ mixer.left_proj.weight.detach().numpy()) * (
+        b @ mixer.right_proj.weight.detach().numpy()
+    )
     if mode is None:
-        logits = scalar_pair @ mixer.router.weight
+        logits = scalar_pair @ mixer.router.weight.detach().numpy()
         weights = np.exp(logits - logits.max(axis=-1, keepdims=True))
         weights /= weights.sum(axis=-1, keepdims=True)
         product = np.einsum(
             "ngfbc,nfb->ngfc", product.reshape(3, 7, 2, branches, 4), weights
         )
     expected = np.einsum(
-        "dkg,ngfc->ndfkc", from_mat, product @ mixer.out_proj.weight
+        "dkg,ngfc->ndfkc", from_mat, product @ mixer.out_proj.weight.detach().numpy()
     ).reshape(shape)
 
     data = mixer.serialize()
     assert data["@version"] == 1
     assert data["config"]["n_frames"] == n_frames
-    restored = type(mixer).deserialize(data)
+    restored = type(mixer).deserialize(data).cpu()
 
-    def to_grid(coeff: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
-        xp = torch if torch.is_tensor(coeff) else np
+    def to_grid(coeff: torch.Tensor) -> torch.Tensor:
         frames = coeff.reshape(3, 9, 2, n_frames, -1)
-        return xp.einsum("gdk,ndfkc->ngfc", xp.asarray(to_mat), frames)
-
-    def from_grid(grid: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
-        xp = torch if torch.is_tensor(grid) else np
-        frames = xp.einsum("dkg,ngfc->ndfkc", xp.asarray(from_mat), grid)
-        return frames.reshape(3, 9, 2, -1)
+        return torch.einsum("gdk,ndfkc->ngfc", torch.from_numpy(to_mat), frames)
 
     def grid_product(
-        a: np.ndarray | torch.Tensor,
-        b: np.ndarray | torch.Tensor,
-        weights: np.ndarray | torch.Tensor | None = None,
-    ) -> np.ndarray | torch.Tensor:
+        a: torch.Tensor,
+        b: torch.Tensor,
+        weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         value = to_grid(a) * to_grid(b)
         if weights is not None:
-            xp = torch if torch.is_tensor(value) else np
-            value = xp.einsum(
+            value = torch.einsum(
                 "ngfbc,nfb->ngfc", value.reshape(3, 7, 2, branches, 4), weights
             )
-        return from_grid(value)
+        frames = torch.einsum("dkg,ngfc->ndfkc", torch.from_numpy(from_mat), value)
+        return frames.reshape(3, 9, 2, -1)
 
-    actual = mixer.call(left, right, scalar_pair, product=grid_product)
-    tensor = restored.call(
+    actual = restored(
         torch.from_numpy(left),
         torch.from_numpy(right),
         None if scalar_pair is None else torch.from_numpy(scalar_pair),
         product=grid_product,
     )
-    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(tensor.numpy(), expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(
+        actual, torch.from_numpy(expected), rtol=1e-12, atol=1e-12
+    )

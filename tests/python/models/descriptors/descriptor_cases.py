@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Physical inputs and cross-backend checks for local descriptors."""
+"""Physical inputs and checks for local descriptors."""
+
+import dataclasses
 
 import numpy as np
 import torch
@@ -7,12 +9,13 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.descriptor.base_descriptor import BaseDescriptor as DPDescriptor
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    NeighborSelection,
     build_bounded_graph,
     build_neighbor_graph,
     edge_force_virial,
+    graph_from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
@@ -31,6 +34,9 @@ from deepmd.export.inputs import (
     graph_inputs,
 )
 
+from ....cases.data.neighbor_lists import (
+    TestCaseSingleFrameWithNlist,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
@@ -69,15 +75,52 @@ _COORD = np.stack([_XYZ, _XYZ[_PERM]])
 _ATYPE = np.stack([_TYPES, _TYPES[_PERM]])
 
 
-def set_statistics(descriptor: torch.nn.Module) -> None:
-    """Use nonzero, slot-dependent statistics in each descriptor block."""
-    rng = np.random.default_rng(GLOBAL_SEED)
-    means, stds = descriptor.get_stat_mean_and_stddev()
-    if isinstance(means, torch.Tensor):
-        means, stds = [means], [stds]
-    for mean, std in zip(means, stds, strict=True):
+class DescriptorFrame(TestCaseSingleFrameWithNlist):
+    """Two permutations of a frame with hand-assigned neighbor slots."""
+
+    def setUp(self, permutation: tuple[int, ...] = (2, 0, 1, 3)) -> None:
+        super().setUp(permutation)
+        self.coord_ext = torch.as_tensor(self.coord_ext, device=env.DEVICE)
+        self.atype_ext = torch.as_tensor(self.atype_ext, device=env.DEVICE)
+        self.nlist = torch.as_tensor(self.nlist, device=env.DEVICE)
+        self.mapping = torch.as_tensor(self.mapping, device=env.DEVICE)
+
+
+def set_statistics(
+    descriptor: torch.nn.Module,
+    rng: np.random.Generator | None = None,
+) -> None:
+    """Give each type and slot a distinct row, including nested hybrid blocks."""
+    if rng is None:
+        rng = np.random.default_rng(GLOBAL_SEED)
+
+    def populate(mean: torch.Tensor | list, std: torch.Tensor | list) -> None:
+        if isinstance(mean, list):
+            for child_mean, child_std in zip(mean, std, strict=True):
+                populate(child_mean, child_std)
+            return
         mean.copy_(mean.new_tensor(rng.normal(size=mean.shape)))
         std.copy_(std.new_tensor(0.1 + np.abs(rng.normal(size=std.shape))))
+
+    populate(*descriptor.get_stat_mean_and_stddev())
+
+
+def ranked_graph_from_slots(
+    ext_coord: torch.Tensor,
+    ext_atype: torch.Tensor,
+    nlist: torch.Tensor,
+    mapping: torch.Tensor | None,
+) -> tuple[NeighborGraph, torch.Tensor]:
+    """Preserve holes in supplied slots and the original center coordinates."""
+    graph, types = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
+    nf, nloc, nnei = nlist.shape
+    centers = ext_coord.reshape(nf, -1, 3)[:, :nloc, :].reshape(nf * nloc, 3)
+    ranked = dataclasses.replace(
+        graph,
+        selection=NeighborSelection(nnei, centers, None, preserve_holes=True),
+        destination_sorted=True,
+    )
+    return ranked, types
 
 
 def sample_graph(
@@ -111,7 +154,7 @@ def check_consistency(
     atol: float | None = None,
     charge_spin: torch.Tensor | None = None,
 ) -> None:
-    """Check ranked node features against the independent NumPy slot calculation."""
+    """Compare ranked graph features with explicitly selected slots and permuted frames."""
     set_statistics(descriptor)
     graph, types = sample_graph(descriptor, precision)
     kwargs = {} if charge_spin is None else {"charge_spin": charge_spin}
@@ -125,14 +168,13 @@ def check_consistency(
         result, restored.call_graph(graph, types, **kwargs), rtol=rtol, atol=atol
     )
 
-    reference = DPDescriptor.deserialize(data)
     nlist = build_neighbor_list(
         _COORD,
         _ATYPE,
         _ATYPE.shape[1],
-        reference.get_rcut(),
-        reference.get_sel(),
-        distinguish_types=not reference.mixed_types(),
+        descriptor.get_rcut(),
+        descriptor.get_sel(),
+        distinguish_types=not descriptor.mixed_types(),
     )
     mapping = np.broadcast_to(np.arange(_ATYPE.shape[1]), _ATYPE.shape)
     slots = descriptor(
@@ -144,19 +186,13 @@ def check_consistency(
         torch.tensor(mapping, device=types.device),
         **kwargs,
     )
-    if charge_spin is not None:
-        kwargs = {"charge_spin": charge_spin.cpu().numpy()}
-    expected = reference.call(_COORD, _ATYPE, nlist, mapping, **kwargs)
-    for actual, direct, target in zip(result[:2], slots[:2], expected[:2], strict=True):
-        if target is None:
-            assert actual is direct is None
+    for actual, expected in zip(result[:2], slots[:2], strict=True):
+        if expected is None:
+            assert actual is None
             continue
-        values = actual.detach().cpu().numpy().reshape(*_ATYPE.shape, *actual.shape[1:])
-        np.testing.assert_allclose(values, target, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(
-            direct.detach().cpu().numpy(), target, rtol=rtol, atol=atol
-        )
-        np.testing.assert_allclose(values[0, _PERM], values[1], rtol=rtol, atol=atol)
+        values = actual.reshape(*_ATYPE.shape, *actual.shape[1:])
+        torch.testing.assert_close(values, expected, rtol=rtol, atol=atol)
+        torch.testing.assert_close(values[0, _PERM], values[1], rtol=rtol, atol=atol)
 
 
 def check_compression(

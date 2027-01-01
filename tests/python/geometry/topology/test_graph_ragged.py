@@ -106,6 +106,42 @@ class TestGraphRagged:
             expected = torch.cat([frame[key] for frame in frames])
             torch.testing.assert_close(ret[key], expected, rtol=1e-12, atol=1e-12)
 
+    def test_reduction_with_isolated_nodes(self) -> None:
+        """An isolated atom stays in its frame even when the last edge is one-way."""
+        counts = self.graph.n_node
+        edges = self.atype.new_tensor([[1, 0, 4], [0, 1, 3]])
+        vectors = self.coord[edges[0]] - self.coord[edges[1]]
+
+        def predict(
+            types: torch.Tensor,
+            sizes: torch.Tensor,
+            index: torch.Tensor,
+            vec: torch.Tensor,
+        ) -> dict[str, torch.Tensor]:
+            graph = NeighborGraph(
+                sizes,
+                index,
+                vec,
+                torch.ones_like(index[0], dtype=torch.bool),
+                n_local=sizes,
+            )
+            return GraphInputs(graph, types).evaluate(self.model, {}, internal=True)
+
+        batch = predict(self.atype, counts, edges, vectors)
+        energies = batch["energy"]
+        assert energies.shape == (5, 1)
+        assert batch["mask"].all() and torch.isfinite(energies).all()
+        by_frame = torch.stack([energies[:3].sum(0), energies[3:].sum(0)])
+        torch.testing.assert_close(
+            batch["energy_redu"], by_frame, rtol=1e-12, atol=1e-12
+        )
+        first = predict(self.atype[:3], counts[:1], edges[:, :2], vectors[:2])
+        second = predict(self.atype[3:], counts[1:], edges[:, 2:] - 3, vectors[2:])
+        expected = torch.cat([first["energy_redu"], second["energy_redu"]])
+        torch.testing.assert_close(
+            batch["energy_redu"], expected, rtol=1e-12, atol=1e-12
+        )
+
     def test_narrow_types_and_packed_frame_counts(self) -> None:
         """Padding a shorter frame needs a signed sentinel even for unsigned types."""
         expected = self.model.forward_ragged(self.coord, self.atype, self.graph.n_node)

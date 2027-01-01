@@ -3,15 +3,19 @@
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
-)
 from deepmd.dpmodel.neighbor.graph import (
     from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
+)
+from deepmd.execution.descriptors.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.execution.runtime import (
+    env,
 )
 
 
@@ -57,8 +61,10 @@ def test_block_graph_matches_dense(
         lmax=lmax,
         seed=17,
     )
-    coord = np.random.default_rng(1).normal(size=(1, 4, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
+    coord = torch.as_tensor(
+        np.random.default_rng(1).normal(size=(1, 4, 3)) * 1.5, device=env.DEVICE
+    )
+    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
     ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
         coord,
         atype,
@@ -67,8 +73,8 @@ def test_block_graph_matches_dense(
         mixed_types=dd.mixed_types(),
         box=None,
     )
-    tebd = dd.type_embedding.call()
-    dense, *_ = dd.se_atten.call(
+    tebd = dd.type_embedding()
+    dense, *_ = dd.se_atten(
         nlist,
         ext_coord,
         ext_atype,
@@ -81,9 +87,9 @@ def test_block_graph_matches_dense(
         ext_coord, nlist, mapping, compact=not exclude and layers == 0
     )
     actual, _ = dd.se_atten.call_graph(graph, atype.ravel(), type_embedding=tebd)
-    assert actual.shape[0] == atype.size
-    assert np.isfinite(actual).all()
-    np.testing.assert_allclose(
+    assert actual.shape[0] == atype.numel()
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(
         actual.reshape(dense.shape), dense, rtol=1e-12, atol=1e-12
     )
 
@@ -108,29 +114,31 @@ def test_virtual_center_uses_real_type_for_graph_statistics(lmax: int) -> None:
     dd.se_atten.stddev[1, :, 0] = 2.0
     dd.se_atten.mean[0, :, :] = 0.25
     dd.se_atten.mean[1, :, :] = -0.5
-    coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
-    nlist = np.array([[[1, -1], [0, -1]]], dtype=np.int64)
-    mapping = np.array([[0, 1]], dtype=np.int64)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+    )
+    nlist = torch.tensor([[[1, -1], [0, -1]]], dtype=torch.int64, device=env.DEVICE)
+    mapping = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
     graph = from_dense_quartet(coord, nlist, mapping, compact=False)
-    type_embedding = dd.type_embedding.call()
+    type_embedding = dd.type_embedding()
 
     actual, _ = dd.se_atten.call_graph(
         graph,
-        np.array([-1, 1], dtype=np.int64),
+        torch.tensor([-1, 1], dtype=torch.int64, device=env.DEVICE),
         type_embedding=type_embedding,
     )
     expected, _ = dd.se_atten.call_graph(
         graph,
-        np.array([0, 1], dtype=np.int64),
+        torch.tensor([0, 1], dtype=torch.int64, device=env.DEVICE),
         type_embedding=type_embedding,
     )
 
     self_value = actual[0]
-    assert np.isfinite(self_value).all()
-    np.testing.assert_allclose(self_value, expected[0])
+    assert torch.isfinite(self_value).all()
+    torch.testing.assert_close(self_value, expected[0], atol=0, rtol=1e-7)
 
     # A negative sentinel outside the valid Python index range exposes any
     # direct gather from real-only statistics, even for an empty central row.
-    empty = np.full((1, 2, dd.get_nsel()), -1, dtype=np.int64)
-    dense = dd.call(coord, np.array([[-3, 1]], dtype=np.int64), empty)
-    np.testing.assert_array_equal(dense[0][0, 0], 0.0)
+    empty = torch.full((1, 2, dd.get_nsel()), -1, dtype=torch.int64, device=env.DEVICE)
+    dense = dd(coord, nlist.new_tensor([[-3, 1]]), empty)
+    assert not torch.count_nonzero(dense[0][0, 0])

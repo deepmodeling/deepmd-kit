@@ -1,124 +1,92 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Isolated-atom reference at the model level on the dpmodel routes.
+"""Isolated-atom subtraction with ranked and full neighborhoods."""
 
-With ``vacuum_ref`` in the fitting, an isolated atom contributes exactly the
-bias of its type, and the energy of a cluster equals the energy of the same
-model without the reference minus, for every atom, the network output of an
-isolated atom of its type. The graph contains one reference node per type
-for both bounded and full neighborhoods.
-"""
-
-import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
+from deepmd.execution.bindings.factory import (
+    get_model,
 )
-from deepmd.dpmodel.descriptor.se_e2_a import (
-    DescrptSeA,
-)
-from deepmd.dpmodel.fitting import (
-    InvarFitting,
-)
-from deepmd.dpmodel.model.ener_model import (
+from deepmd.execution.bindings.models import (
     EnergyModel,
 )
 
 from ...cases.models.vacuum_reference import (
     BIAS,
+    PRESET,
     TYPE_MAP,
 )
 
 
-def make_model(kind: str, vacuum_ref: bool, preset: bool = True) -> EnergyModel:
-    if kind == "se_e2_a":
-        ds = DescrptSeA(
-            rcut=4.0, rcut_smth=0.5, sel=[10, 10], neuron=[4, 8], axis_neuron=2, seed=1
-        )
-    else:
-        ds = DescrptDPA1(
-            rcut=4.0,
-            rcut_smth=0.5,
-            sel=[20],
-            ntypes=2,
-            attn_layer=0,
-            axis_neuron=2,
-            neuron=[6, 12],
-            seed=1,
-        )
-    ft = InvarFitting(
-        "energy",
-        2,
-        ds.get_dim_out(),
-        1,
-        neuron=[8, 8],
-        mixed_types=ds.mixed_types(),
-        vacuum_ref=vacuum_ref,
-        seed=1,
-    )
-    ft["bias_atom_e"] = BIAS.copy()
-    preset_out_bias = {"energy": BIAS.tolist()} if preset else None
-    return EnergyModel(ds, ft, type_map=TYPE_MAP, preset_out_bias=preset_out_bias)
-
-
-def atom_energies(
-    model: EnergyModel, coord: np.ndarray, atype: np.ndarray, method: str | None
-) -> np.ndarray:
-    ret = model.call_common(coord, atype, None, neighbor_graph_method=method)
-    return ret["energy"][..., 0]
-
-
-@pytest.mark.parametrize(("kind", "method"), [("se_e2_a", None), ("dpa1", "dense")])
-def test_isolated_atoms_and_reference_subtraction(
-    kind: str, method: str | None
-) -> None:
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        {"type": "se_e2_a", "sel": [10, 10], "neuron": [4, 8]},
+        {"type": "dpa1", "sel": [20], "neuron": [6, 12], "attn_layer": 0},
+    ],
+    ids=["se-e2-a", "dpa1"],
+)
+def test_isolated_atoms_and_reference_subtraction(descriptor: dict) -> None:
     """Reference subtraction and bias folding agree for isolated atoms and clusters."""
-    rng = np.random.default_rng(0)
-    coord = rng.normal(size=(2, 6, 3)) * 1.2
-    atype = np.array([[0, 1, 1, 0, 1, 0], [1, 1, 0, 0, 1, 0]])
-    iso_coord = np.zeros((2, 1, 3))
-    iso_atype = np.array([[0], [1]])
-    vac = make_model(kind, True)
-    plain = make_model(kind, False)
-    direct = atom_energies(plain, coord, atype, method)
-    isolated = atom_energies(plain, iso_coord, iso_atype, method)
-    expected = direct - (isolated[:, 0] - BIAS[:, 0])[atype]
-    energy = atom_energies(vac, coord, atype, method)
-    np.testing.assert_allclose(energy, expected, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(
-        atom_energies(vac, iso_coord, iso_atype, method), BIAS, rtol=1e-10, atol=1e-10
-    )
 
-    if kind == "dpa1":
-        for model, reference in ((plain, direct), (vac, energy)):
-            actual = model.call_common(
-                coord,
-                atype,
-                None,
-                spin=np.ones_like(coord),
-                neighbor_graph_method=method,
-            )
-            np.testing.assert_array_equal(actual["energy"][..., 0], reference)
+    def model(vacuum_ref: bool, preset: bool = True) -> EnergyModel:
+        potential = get_model(
+            {
+                "type_map": TYPE_MAP,
+                "descriptor": {
+                    **descriptor,
+                    "rcut": 4.0,
+                    "rcut_smth": 0.5,
+                    "axis_neuron": 2,
+                    "seed": 1,
+                },
+                "fitting_net": {
+                    "type": "ener",
+                    "neuron": [8, 8],
+                    "vacuum_ref": vacuum_ref,
+                    "seed": 1,
+                },
+                "preset_out_bias": PRESET if preset else None,
+            }
+        )
+        bias = potential.get_fitting_net().bias_atom_e
+        bias.copy_(torch.as_tensor(BIAS, device=bias.device))
+        return potential.eval()
 
-    vac.fold_vacuum_reference()
-    assert not vac.atomic_model.fitting_net.vacuum_ref
-    assert vac.serialize()["fitting"]["vacuum_ref"] is False
-    np.testing.assert_allclose(
-        atom_energies(vac, coord, atype, method), energy, rtol=1e-10, atol=1e-10
-    )
-    np.testing.assert_allclose(
-        atom_energies(vac, iso_coord, iso_atype, method), BIAS, rtol=1e-10, atol=1e-10
-    )
+    vacuum = model(True)
+    plain = model(False)
+    bias = torch.as_tensor(BIAS, device=vacuum.get_out_bias().device)
+    coord = bias.new_tensor([[[0, 0, 0], [0, 1, 0], [0.8, 0.6, 0]]])
+    types = torch.tensor([[0, 1, 1]], device=coord.device)
+    isolated = (coord.new_zeros((2, 1, 3)), types[:, :2].T)
+    request = frozenset({"atom_energy"})
+    direct = plain(coord, types, request=request)["atom_energy"]
+    reference = plain(*isolated, request=request)["atom_energy"][:, 0] - bias
+    assert reference.abs().max() > 1e-8
+    expected = direct - reference[types]
+    # A nonmagnetic descriptor ignores spin in the statistics graph.
+    for potential, target in ((plain, direct), (vacuum, expected)):
+        result = potential.call_common(
+            coord, types, spin=torch.ones_like(coord), request=request
+        )
+        torch.testing.assert_close(result["energy"], target, rtol=1e-10, atol=1e-10)
+    for folded in (False, True):
+        if folded:
+            vacuum.fold_vacuum_reference()
+            assert not vacuum.get_fitting_net().vacuum_ref
+        actual = vacuum(coord, types, request=request)["atom_energy"]
+        single = vacuum(*isolated, request=request)["atom_energy"][:, 0]
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(single, bias, rtol=1e-10, atol=1e-10)
 
-    # A fitted bias alone supplies no reference for an isolated atom.
-    unreferenced = make_model(kind, True, preset=False)
-    fitting = unreferenced.atomic_model.fitting_net
-    assert not fitting.vacuum_ref and not fitting.needs_vacuum_descriptor()
-    np.testing.assert_allclose(
-        atom_energies(unreferenced, coord, atype, method),
+    # The same fitted bias without a preset supplies no isolated reference.
+    unreferenced = model(True, preset=False)
+    assert not unreferenced.get_fitting_net().needs_vacuum_descriptor()
+    unreferenced.fold_vacuum_reference()
+    torch.testing.assert_close(unreferenced.get_fitting_net().bias_atom_e, bias)
+    torch.testing.assert_close(
+        unreferenced(coord, types, request=request)["atom_energy"],
         direct,
         rtol=1e-12,
         atol=1e-12,
     )
-    unreferenced.fold_vacuum_reference()
-    np.testing.assert_array_equal(fitting["bias_atom_e"], BIAS)

@@ -4,38 +4,27 @@ import unittest
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.dpmodel.descriptor.dpa3 import (
-    DescrptDPA3,
-)
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
-from deepmd.dpmodel.descriptor.hybrid import (
-    DescrptHybrid,
-)
-from deepmd.dpmodel.descriptor.se_e2_a import (
-    DescrptSeA,
-)
-from deepmd.dpmodel.descriptor.se_r import (
-    DescrptSeR,
-)
-from deepmd.dpmodel.descriptor.se_t import (
-    DescrptSeT,
-)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
 )
-
-from ....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
+from deepmd.execution.descriptors import (
+    DescrptDPA1,
+    DescrptDPA3,
+    DescrptDPA4C,
+    DescrptHybrid,
+    DescrptSeA,
+    DescrptSeR,
+    DescrptSeT,
 )
+from deepmd.execution.runtime import (
+    env,
+)
+
 from ....cases.models.bounded_descriptors import (
     DPA2_CONFIG,
     descriptor_dpa3,
@@ -50,12 +39,12 @@ from ....cases.seed import (
 from ...support.descriptor_cases import (
     dpa3,
 )
+from .descriptor_cases import (
+    DescriptorFrame,
+)
 
 
-class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
-    def setUp(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-
+class TestDescrptHybrid(DescriptorFrame, unittest.TestCase):
     def test_hybrid_statistics_and_cutoffs(self) -> None:
         sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel, seed=GLOBAL_SEED)
         attention = DescrptDPA1(
@@ -72,22 +61,27 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
 
         rng = np.random.default_rng(GLOBAL_SEED)
         mean, std = hybrid.get_stat_mean_and_stddev()
-        offsets = [rng.normal(size=value.shape) for value in mean]
-        scales = [0.1 + np.abs(rng.normal(size=value.shape)) for value in std]
+        offsets = [value.new_tensor(rng.normal(size=value.shape)) for value in mean]
+        scales = [
+            value.new_tensor(0.1 + np.abs(rng.normal(size=value.shape)))
+            for value in std
+        ]
         hybrid.set_stat_mean_and_stddev(offsets, scales)
-        expected = hybrid.call(self.coord_ext, self.atype_ext, self.nlist)
+        expected = hybrid(self.coord_ext, self.atype_ext, self.nlist)
         self.assertEqual(hybrid.get_rotation_dim(), expected[1].shape[-2])
         restored = DescrptHybrid.deserialize(hybrid.serialize())
         for model in (hybrid, restored):
             for child, offset, scale in zip(
                 model.descrpt_list, offsets, scales, strict=True
             ):
-                np.testing.assert_array_equal(
-                    child.get_stat_mean_and_stddev(), (offset, scale)
+                torch.testing.assert_close(
+                    child.get_stat_mean_and_stddev(), (offset, scale), rtol=0, atol=0
                 )
-        actual = restored.call(self.coord_ext, self.atype_ext, self.nlist)
+        actual = restored(self.coord_ext, self.atype_ext, self.nlist)
         for index in (0, 1):
-            np.testing.assert_allclose(actual[index], expected[index])
+            torch.testing.assert_close(
+                actual[index], expected[index], rtol=1e-7, atol=0
+            )
 
     def test_serialization_preserves_vacant_slots(self) -> None:
         """Excluding a real neighbor leaves the networks for vacant slots intact."""
@@ -101,20 +95,20 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
             ]
         )
         inputs = (self.coord_ext, self.atype_ext, self.nlist)
-        baseline = hybrid.call(*inputs)[0]
+        baseline = hybrid(*inputs)[0]
         mean, std = hybrid.get_stat_mean_and_stddev()
-        hybrid.set_stat_mean_and_stddev([np.full_like(m, 0.3) for m in mean], std)
-        expected = hybrid.call(*inputs)[0]
+        hybrid.set_stat_mean_and_stddev([torch.full_like(m, 0.3) for m in mean], std)
+        expected = hybrid(*inputs)[0]
         # All real neighbors of center 2 in frame 0 are excluded.
         offset = 0
         for child in hybrid.descrpt_list:
             stop = offset + child.get_dim_out()
-            assert not np.allclose(
+            assert not torch.allclose(
                 baseline[0, 2, offset:stop], expected[0, 2, offset:stop]
             )
             offset = stop
         restored = DescrptHybrid.deserialize(copy.deepcopy(hybrid.serialize()))
-        np.testing.assert_allclose(restored.call(*inputs)[0], expected)
+        torch.testing.assert_close(restored(*inputs)[0], expected, rtol=1e-7, atol=0)
 
     def test_zero_neighbor_capacity(self) -> None:
         """A zero-width species contributes no rows to either type of sum."""
@@ -127,16 +121,18 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
             ]
         )
         nlist = self.nlist[..., :width]
-        result, rotation, *_ = hybrid.call(self.coord_ext, self.atype_ext, nlist)
+        result, rotation, *_ = hybrid(self.coord_ext, self.atype_ext, nlist)
         # All surviving slots use the first species network. With default
         # statistics the center's type has no effect on its input.
         expected = [
-            cls(self.rcut, self.rcut_smth, [width], seed=GLOBAL_SEED).call(
-                self.coord_ext, np.zeros_like(self.atype_ext), nlist
+            cls(self.rcut, self.rcut_smth, [width], seed=GLOBAL_SEED)(
+                self.coord_ext, torch.zeros_like(self.atype_ext), nlist
             )[0]
             for cls in children
         ]
-        np.testing.assert_allclose(result, np.concatenate(expected, axis=-1))
+        torch.testing.assert_close(
+            result, torch.cat(expected, dim=-1), rtol=1e-7, atol=0
+        )
         self.assertIsNone(rotation)
         self.assertEqual(hybrid.get_rotation_dim(), 0)
 
@@ -152,14 +148,11 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
             DescrptHybrid(list=[attention, DescrptSeA(*args, type_map=order[::-1])])
         hybrid = DescrptHybrid(list=[attention, angular])
         inputs = (self.coord_ext, self.atype_ext, self.nlist)
-        expected = hybrid.call(*inputs)[0]
+        expected = hybrid(*inputs)[0]
         with pytest.raises(NotImplementedError, match="type map"):
             hybrid.change_type_map(["O"])
-        with pytest.raises(NotImplementedError, match="compression"):
-            hybrid.enable_compression(0.5)
-        assert not attention.compress
         assert hybrid.get_type_map() == order
-        np.testing.assert_array_equal(hybrid.call(*inputs)[0], expected)
+        torch.testing.assert_close(hybrid(*inputs)[0], expected, rtol=0, atol=0)
 
     def test_compression_prepares_each_leaf_before_binding(self) -> None:
         """An invalid grid leaves all shared and type-only tables unbound."""
@@ -172,20 +165,29 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
             seed=GLOBAL_SEED,
         )
         radial = DescrptSeR(*args, seed=GLOBAL_SEED)
-        hybrid = DescrptHybrid(list=[attention, radial, radial])
+        flow = DescrptDPA3(**dpa3(*args, ["O", "H"]))
+        with pytest.raises(NotImplementedError, match="compression"):
+            DescrptHybrid(list=[attention, flow]).enable_compression(0.5)
+        assert not attention.compress
+
+        hybrid = DescrptHybrid(list=[attention, radial, attention])
         inputs = (self.coord_ext, self.atype_ext, self.nlist)
-        expected = hybrid.call(*inputs)[0]
-        with (
-            pytest.warns(UserWarning, match="type embedding"),
-            pytest.raises(ValueError, match="strides"),
-        ):
+        scalar, basis = attention(*inputs)[:2]
+        expected = torch.cat((scalar, radial(*inputs)[0], scalar), dim=-1)
+        rotation = torch.cat((basis, basis), dim=-2)
+        torch.testing.assert_close(
+            hybrid(*inputs)[:2], (expected, rotation), rtol=1e-7, atol=0
+        )
+        with pytest.raises(ValueError, match="strides"):
             hybrid.enable_compression(0.5, table_stride_1=0)
         assert not attention.compress and not radial.compress
         assert attention.type_embd_data is None
-        with pytest.warns(UserWarning, match="type embedding"):
-            hybrid.enable_compression(0.5)
+        hybrid.enable_compression(0.5)
+        assert not attention.geo_compress
         assert attention.compress and radial.compress
-        np.testing.assert_allclose(hybrid.call(*inputs)[0], expected)
+        torch.testing.assert_close(
+            hybrid(*inputs)[:2], (expected, rotation), rtol=1e-7, atol=0
+        )
 
     def test_inconsistent_protection(self) -> None:
         sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
@@ -235,8 +237,10 @@ def test_hybrid_conflicting_default_charge_spin_requires_explicit_state() -> Non
             )
         )
 
-    coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
-    atype = np.array([[0, 1]], dtype=np.int64)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+    )
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
 
     divergent = DescrptHybrid(
         list=[_make_dpa3([0.0, 1.0], 1), _make_dpa3([1.0, 2.0], 2)]
@@ -252,36 +256,40 @@ def test_hybrid_conflicting_default_charge_spin_requires_explicit_state() -> Non
     nlist = build_neighbor_list(
         coord, atype, 2, divergent.get_rcut(), divergent.get_sel(), False
     )
-    mapping = np.array([[0, 1]], dtype=np.int64)
+    mapping = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
     with pytest.raises(ValueError, match="charge_spin"):
         divergent.call_graph(graph, atype.ravel())
     with pytest.raises(ValueError, match="charge_spin"):
-        divergent.call(coord, atype, nlist, mapping)
+        divergent(coord, atype, nlist, mapping)
 
-    explicit = np.array([[2.0, 3.0]])
+    explicit = torch.tensor([[2.0, 3.0]], dtype=torch.float64, device=env.DEVICE)
     actual = divergent.call_graph(graph, atype.ravel(), charge_spin=explicit).invariant
-    expected = np.concatenate(
+    expected = torch.cat(
         [
             child.call_graph(graph, atype.ravel(), charge_spin=explicit).invariant
             for child in divergent.descrpt_list
         ],
-        axis=-1,
+        dim=-1,
     )
-    np.testing.assert_allclose(actual, expected)
+    torch.testing.assert_close(actual, expected, rtol=1e-7, atol=0)
 
     # Agreeing defaults apply consistently to both graph and slot evaluation.
     agreed = DescrptHybrid(list=[_make_dpa3([1.0, 2.0], 1), _make_dpa3([1.0, 2.0], 2)])
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         agreed.call_graph(graph, atype.ravel()).invariant,
         agreed.call_graph(
-            graph, atype.ravel(), charge_spin=np.array([[1.0, 2.0]])
+            graph, atype.ravel(), charge_spin=coord.new_tensor([[1.0, 2.0]])
         ).invariant,
+        rtol=1e-7,
+        atol=0,
     )
-    np.testing.assert_allclose(
-        agreed.call(coord, atype, nlist, mapping)[0],
-        agreed.call(coord, atype, nlist, mapping, charge_spin=np.array([[1.0, 2.0]]))[
-            0
-        ],
+    torch.testing.assert_close(
+        agreed(coord, atype, nlist, mapping)[0],
+        agreed(
+            coord, atype, nlist, mapping, charge_spin=coord.new_tensor([[1.0, 2.0]])
+        )[0],
+        rtol=1e-7,
+        atol=0,
     )
 
 
@@ -303,7 +311,7 @@ def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() 
             seed=seed,
         )
 
-    coord = np.array(
+    coord = torch.tensor(
         [
             [
                 [0.0, 0.0, 0.0],
@@ -313,26 +321,33 @@ def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() 
                 [-0.7, -0.3, -0.8],
             ]
         ],
-        dtype=np.float64,
+        dtype=torch.float64,
+        device=env.DEVICE,
     )
-    atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
+    atype = torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int64, device=env.DEVICE)
     sample = {"coord": coord, "atype": atype}
 
     first = _make_dpa4c([0.0, 1.0], 1)
     second = _make_dpa4c([1.0, 2.0], 2)
-    initial_std = first.stddev.copy()
+    initial_std = first.stddev.clone()
     hybrid = DescrptHybrid(list=[first, second])
 
     for bad in (
         sample,
-        {**sample, "charge_spin": np.zeros((1, 2)), "find_charge_spin": False},
+        {
+            **sample,
+            "charge_spin": torch.zeros((1, 2), dtype=torch.float64, device=env.DEVICE),
+            "find_charge_spin": False,
+        },
     ):
         with pytest.raises(ValueError, match="default_chg_spin"):
             hybrid.compute_input_stats([bad])
-        np.testing.assert_array_equal(first.stddev, initial_std)
+        torch.testing.assert_close(first.stddev, initial_std, rtol=0, atol=0)
 
-    hybrid.compute_input_stats([{**sample, "charge_spin": np.array([[0.0, 1.0]])}])
-    assert not np.array_equal(first.stddev, initial_std)
+    hybrid.compute_input_stats(
+        [{**sample, "charge_spin": coord.new_tensor([[0.0, 1.0]])}]
+    )
+    assert not torch.equal(first.stddev, initial_std)
 
     # Folded/compressed charge state participates in the common default check.
     first.compress = True
@@ -364,7 +379,9 @@ def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() 
 )
 def test_message_passing(child: str, messages: bool, exchange: bool) -> None:
     """Only children that read remote features require a halo exchange."""
-    from deepmd.config.factory import get_model as get_array_model
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
 
     if child.startswith("dpa3"):
         config = descriptor_dpa3 | {"use_loc_mapping": child == "dpa3_local"}
@@ -374,7 +391,7 @@ def test_message_passing(child: str, messages: bool, exchange: bool) -> None:
         config = SMALL_DPA1_CONFIG["descriptor"] | {"attn_layer": 1}
     else:
         config = se_e2_a_child()
-    model = get_array_model(
+    model = get_model(
         {
             "type_map": ["O", "H"],
             "descriptor": {"type": "hybrid", "list": [se_e2_a_child(), config]},

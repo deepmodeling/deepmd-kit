@@ -24,6 +24,9 @@ from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampDP
 from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
 )
+from deepmd.dpmodel.nn.network import (
+    layer_operations,
+)
 from deepmd.dpmodel.output_def import (
     OutputRequest,
 )
@@ -31,9 +34,6 @@ from deepmd.execution.contract import (
     ModelParts,
     has_portable_components,
     has_portable_long_range,
-)
-from deepmd.execution.layers.network import (
-    layer_operations,
 )
 from deepmd.execution.programs.compiler import (
     StateSlot,
@@ -61,7 +61,7 @@ class GraphArguments:
     """Pack a compiled call and record the positions of its FX placeholders.
 
     The graph keeps its optional slots. Counts and directions occupy a slot
-    only when requested. Live buffers follow all batch-dependent inputs.
+    only when requested. Live task state follows all batch-dependent inputs.
     """
 
     def __init__(
@@ -150,11 +150,12 @@ def _descriptor_key(descriptor: torch.nn.Module) -> tuple:
 def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     """Identify energy branches that can share the same compiled lower.
 
-    FX captures parameter objects, the spin masks and cutoff schedule,
-    the reference convention, and analytical terms. Contact edges, vacuum
-    conditions and biases enter as live inputs. A composition that is
-    not a plain sum of one learned model and an analytical potential keeps
-    its own graph, since its weights and type mappings affect the trace.
+    FX captures shared trainable weights, the spin masks and cutoff schedule,
+    the reference convention, and analytical terms. Branch-specific frozen
+    weights, contact edges, vacuum conditions and biases enter as live inputs.
+    Only the plain sum of one learned model and an analytical potential can
+    share a composition trace. Other combinations capture their own weights
+    and type mappings.
     """
     atomic = getattr(model, "atomic_model", None)
     if atomic is None or model_output_kind(model) != "ener":
@@ -202,6 +203,7 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     parameters = tuple(
         (path, id(value))
         for path, value in model.named_parameters(remove_duplicate=False)
+        if value.requires_grad
     )
     return (
         model.has_spin(),
@@ -234,11 +236,14 @@ _TASK_BUFFER_NAMES = frozenset(
 )
 
 
-def branch_buffer_paths(models: tuple[torch.nn.Module, ...]) -> frozenset[str]:
-    """Find buffers that are not aliases across the candidate branches."""
+def branch_state_paths(models: tuple[torch.nn.Module, ...]) -> frozenset[str]:
+    """Find the parameter and buffer slots that differ across compatible branches."""
     if len(models) < 2:
         return frozenset()
-    bindings = [dict(model.named_buffers(remove_duplicate=False)) for model in models]
+    bindings = [
+        {slot.path: slot.storage[slot.name] for slot in module_slots(model)[0]}
+        for model in models
+    ]
     return frozenset(
         name
         for name in set().union(*bindings)
@@ -252,20 +257,22 @@ def task_slots(
     joint: bool,
     branch_paths: frozenset[str] = frozenset(),
 ) -> tuple[StateSlot, ...]:
-    """Bind task-local buffers and all inputs of a joint derivative trace."""
+    """Pass task-local state or every tensor for a joint derivative trace."""
+    slots, _ = module_slots(model)
     if joint:
-        return module_slots(model)[0]
-    result = []
-    for path, module in model.named_modules():
-        for name, _ in module.named_buffers(recurse=False, remove_duplicate=False):
-            qualified = f"{path}.{name}" if path else name
-            if (
-                name in _TASK_BUFFER_NAMES
-                or qualified in branch_paths
-                or (isinstance(module, ContactClampDP) and name in ("edges", "start"))
-            ):
-                result.append(StateSlot(qualified, module._buffers, name))
-    return tuple(result)
+        return slots
+    return tuple(
+        slot
+        for slot in slots
+        if slot.path in branch_paths
+        or slot.name in _TASK_BUFFER_NAMES
+        or (
+            slot.name in ("edges", "start")
+            and isinstance(
+                model.get_submodule(slot.path.rpartition(".")[0]), ContactClampDP
+            )
+        )
+    )
 
 
 task_values = slot_values
@@ -356,7 +363,7 @@ def model_program(
         want_charge_spin=inputs.charge_spin is not None,
         want_spin=inputs.spin is not None,
         topology_names=topology_names,
-        task_buffers=state,
+        task_state=state,
         num_probes=probe_count,
         mesh_regime=mesh_regime,
     )

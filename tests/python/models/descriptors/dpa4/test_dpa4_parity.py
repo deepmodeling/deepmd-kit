@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as DPSO2Linear
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -71,9 +70,9 @@ def test_so2_local_mirror(parity: bool, mmax: int) -> None:
         torch.testing.assert_close(reflected, expected, atol=1e-13, rtol=1e-13)
     else:
         assert (reflected - expected).abs().max() > 1e-5
-    portable = DPSO2Linear.deserialize(layer.serialize())
-    np.testing.assert_allclose(
-        portable.call(x * sign), reflected.detach().numpy(), atol=1e-13, rtol=1e-13
+    restored = SO2Linear.deserialize(layer.serialize()).cpu()
+    torch.testing.assert_close(
+        restored(torch.from_numpy(x * sign)), reflected, atol=1e-13, rtol=1e-13
     )
 
 
@@ -339,7 +338,7 @@ def test_parity_scalar_on_nonclosed_sphere_grid(op_type: str, mode: str) -> None
 @pytest.mark.parametrize("lmax,n_layers", [(1, 0), (2, 2)])
 def test_cartesian_edge_preserves_inversion(lmax: int, n_layers: int) -> None:
     """The parity edge Cartesian tensor product commutes with spatial inversion."""
-    from deepmd.dpmodel.descriptor.dpa4_nn.cartesian import (
+    from deepmd.execution.descriptors.dpa4_nn.so2 import (
         EdgeCartesianTensorProduct,
     )
 
@@ -356,23 +355,22 @@ def test_cartesian_edge_preserves_inversion(lmax: int, n_layers: int) -> None:
         parity=True,
         precision="float64",
     )
-    rng = np.random.default_rng(19)
-    x = rng.normal(size=(4, (lmax + 1) ** 2, 2))
-    direction = rng.normal(size=(4, 3))
-    radial = rng.normal(size=(4, lmax + 1, 2))
-    signs = np.concatenate(
-        [np.full(2 * degree + 1, (-1.0) ** degree) for degree in range(lmax + 1)]
-    )
-    reference = np.asarray(edge.call(x, direction, radial))
-    reflected = np.asarray(edge.call(x * signs[None, :, None], -direction, radial))
-    np.testing.assert_allclose(
-        reflected, reference * signs[None, :, None], atol=1e-12, rtol=1e-12
-    )
+    rng = torch.Generator().manual_seed(19)
+    x = torch.randn(4, (lmax + 1) ** 2, 2, dtype=torch.float64, generator=rng)
+    direction = torch.randn(4, 3, dtype=x.dtype, generator=rng)
+    radial = torch.randn(4, lmax + 1, 2, dtype=x.dtype, generator=rng)
+    signs = torch.cat(
+        [x.new_full((2 * degree + 1,), (-1.0) ** degree) for degree in range(lmax + 1)]
+    )[None, :, None]
+    edge.cpu()
+    reference = edge(x, direction, radial)
+    reflected = edge(x * signs, -direction, radial)
+    torch.testing.assert_close(reflected, reference * signs, atol=1e-12, rtol=1e-12)
 
 
 def test_e3nn_grid_requires_even_polar_resolution() -> None:
     """An e3nn sphere grid rejects an odd polar resolution and accepts an even one."""
-    from deepmd.dpmodel.descriptor.dpa4_nn.projection import (
+    from deepmd.execution.descriptors.dpa4_nn.grid_net import (
         S2GridProjector,
     )
 

@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Reading hidden activations preserves the prediction and the output contract."""
 
-import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.fitting import (
+from deepmd.execution.heads import (
     DipoleFitting,
     InvarFitting,
     PolarFitting,
     PropertyFittingNet,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 from ....cases.seed import (
@@ -29,9 +32,13 @@ def test_middle_output(
     cls: type, key: str, shape: tuple[int, ...], mixed: bool
 ) -> None:
     """Each atom reads the last hidden layer of its own network."""
-    rng = np.random.default_rng(GLOBAL_SEED)
-    descriptor = rng.normal(size=(2, 3, 5))
-    atype = np.array([[0, 0, 1], [1, 0, 0]])
+    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, generator=rng, device=DEVICE, dtype=torch.float64)
+
+    descriptor = sample(2, 3, 5)
+    atype = torch.tensor([[0, 0, 1], [1, 0, 0]], device=DEVICE)
     options = {"ntypes": 2, "dim_descrpt": 5, "neuron": [7, 6], "seed": GLOBAL_SEED}
     if cls is InvarFitting:
         fitting = cls(
@@ -42,29 +49,32 @@ def test_middle_output(
             numb_aparam=3,
             **options,
         )
-        fparam = rng.normal(size=(2, 2))
-        aparam = rng.normal(size=(2, 3, 3))
+        fparam = sample(2, 2)
+        aparam = sample(2, 3, 3)
         inputs = {"fparam": fparam, "aparam": aparam}
-        columns = np.concatenate(
-            [descriptor, np.repeat(fparam[:, None], 3, axis=1), aparam], axis=-1
+        columns = torch.cat(
+            [descriptor, fparam[:, None].expand(-1, 3, -1), aparam], dim=-1
         )
     else:
         fitting = cls(mixed_types=mixed, embedding_width=4, **options)
-        inputs = {"gr": rng.normal(size=(2, 3, 4, 3))}
+        inputs = {"gr": sample(2, 3, 4, 3)}
         columns = descriptor
 
+    fitting.to(DEVICE)
     plain = fitting(descriptor, atype, **inputs)
     assert "middle_output" not in plain
     assert "middle_output" not in fitting.output_def().keys()
     result = fitting(descriptor, atype, return_middle_output=True, **inputs)
     assert result[key].shape == (*atype.shape, *shape)
-    np.testing.assert_array_equal(result[key], plain[key])
+    torch.testing.assert_close(result[key], plain[key], rtol=0, atol=0)
     hidden = result["middle_output"]
     assert hidden.shape == (*atype.shape, 6)
     for species in (0, 1):
-        net = fitting.nets[() if mixed else (species,)]
+        net = fitting.nets[0 if mixed else species]
         mask = atype == species
-        np.testing.assert_allclose(hidden[mask], net.call_until_last(columns)[mask])
+        torch.testing.assert_close(
+            hidden[mask], net.call_until_last(columns)[mask], rtol=1e-7, atol=0
+        )
 
     assert "middle_output" not in fitting(descriptor, atype, **inputs)
     assert "middle_output" not in fitting.output_def().keys()
@@ -72,16 +82,16 @@ def test_middle_output(
 
 def test_linear_features_and_property_name() -> None:
     """A physical property may use the feature name in a prediction alone."""
-    descriptor = np.arange(8.0).reshape(1, 2, 4)
-    types = np.array([[0, 1]])
-    fitting = PropertyFittingNet(2, 4, neuron=[], seed=GLOBAL_SEED)
+    descriptor = torch.arange(8, device=DEVICE, dtype=torch.float64).reshape(1, 2, 4)
+    types = torch.tensor([[0, 1]], device=DEVICE)
+    fitting = PropertyFittingNet(2, 4, neuron=[], seed=GLOBAL_SEED).to(DEVICE)
     result = fitting(descriptor, types, return_middle_output=True)
-    np.testing.assert_array_equal(result["middle_output"], descriptor)
+    torch.testing.assert_close(result["middle_output"], descriptor, rtol=0, atol=0)
     named = PropertyFittingNet.deserialize(
         {**fitting.serialize(), "var_name": "middle_output"}
-    )
-    np.testing.assert_array_equal(
-        named(descriptor, types)["middle_output"], result["property"]
+    ).to(DEVICE)
+    torch.testing.assert_close(
+        named(descriptor, types)["middle_output"], result["property"], rtol=0, atol=0
     )
     with pytest.raises(ValueError, match="middle_output"):
         named(descriptor, types, return_middle_output=True)

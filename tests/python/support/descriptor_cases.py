@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Descriptor inputs shared by component, atomic and full-model checks."""
 
-from types import (
-    ModuleType,
-)
 from typing import (
     Any,
 )
@@ -265,19 +262,3 @@ def hybrid_triplet(
         rcut / 2, rcut_smth / 2, min(sum(sel) // 2, 10), type_map, **options
     )
     return {"list": [{"type": "dpa1", **attention}, {"type": "se_e3_tebd", **triplet}]}
-
-
-def descriptor_cases(descriptor: ModuleType) -> tuple:
-    """Pair each descriptor with the inputs exercising its neighborhood."""
-    return (
-        (se_pair, descriptor.DescrptSeA),
-        (se_pair, descriptor.DescrptSeR),
-        (se_slots, descriptor.DescrptSeT),
-        (se_triplet_tebd, descriptor.DescrptSeTTebd),
-        (dpa1, descriptor.DescrptDPA1),
-        (dpa2, descriptor.DescrptDPA2),
-        (dpa3, descriptor.DescrptDPA3),
-        (hybrid, descriptor.DescrptHybrid),
-        (hybrid_attention, descriptor.DescrptHybrid),
-        (hybrid_triplet, descriptor.DescrptHybrid),
-    )

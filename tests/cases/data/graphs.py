@@ -13,15 +13,13 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
-)
-from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -32,6 +30,9 @@ from deepmd.dpmodel.neighbor.neighbor_list import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
+)
+from deepmd.execution.bindings.models import (
+    EnergyModel,
 )
 
 
@@ -77,13 +78,13 @@ class FixedNeighbors(NeighborList):
 
 def atomic_energy_reference(
     model: EnergyModel,
-    coord: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray | None,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
     *,
-    fparam: np.ndarray | None = None,
-) -> dict[str, np.ndarray]:
-    """Evaluate the NumPy atomic equations on explicit slots and sum by frame."""
+    fparam: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Evaluate the atomic equations on explicit slots and sum by frame."""
     atomic = model.atomic_model
     positions, types, mapping, slots = extend_input_and_build_neighbor_list(
         coord,
@@ -97,4 +98,4 @@ def atomic_energy_reference(
     result = atomic.forward_common_atomic(
         positions, types, slots, mapping=mapping, fparam=fparam
     )
-    return {**result, "energy_redu": result["energy"].sum(axis=1)}
+    return {**result, "energy_redu": result["energy"].sum(dim=1)}

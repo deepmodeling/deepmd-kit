@@ -21,8 +21,8 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.binding import (
     set_buffer,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
@@ -32,7 +32,7 @@ from deepmd.dpmodel.nn.experts import (
     expert_counts,
 )
 from deepmd.dpmodel.nn.network import (
-    get_activation_fn,
+    Identity,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -161,7 +161,7 @@ class GatedActivation(ExpertContainer, NativeOP):
             )
         else:
             expand_index = np.zeros(0, dtype=np.int64)
-            self.gate_linear = layers(self).Identity()
+            self.gate_linear = Identity()
         set_buffer(self, "expand_index", expand_index)
 
         self.trainable = bool(trainable)

@@ -4,6 +4,9 @@
 import numpy as np
 import torch
 
+from deepmd.device import (
+    host_tensor,
+)
 from deepmd.dpmodel.neighbor.neighbor_stat import NeighborStat as NeighborStatDP
 from deepmd.dpmodel.neighbor.update_sel import UpdateSel as UpdateSelDP
 from deepmd.execution.runtime import (
@@ -11,9 +14,6 @@ from deepmd.execution.runtime import (
 )
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
-)
-from deepmd.execution.runtime.tensor import (
-    host_tensor,
 )
 
 

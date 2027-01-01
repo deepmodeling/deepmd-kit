@@ -20,6 +20,9 @@ from typing import (
 
 import torch
 
+from deepmd.device import (
+    parameter_placement,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
@@ -80,14 +83,6 @@ def tuning_device(device: torch.device | None = None) -> int | None:
     return torch.cuda.current_device()
 
 
-def parameter_device() -> torch.device:
-    """Load a tracing snapshot on the host and live parameters on their target."""
-    active = _target.get()
-    if active is not None and active.trace_levels is not None:
-        return torch.device("cpu")
-    return backend_device()
-
-
 def cuda_device(device: torch.device | None) -> AbstractContextManager[None]:
     """Bind an indexed GPU only when the calling thread needs to switch."""
     if device is not None and device.type == "cuda" and device.index is not None:
@@ -116,9 +111,10 @@ def kernel_target(
         and device.index is not None
         and 0 <= device.index < torch.cuda.device_count()
     )
+    placement = device if trace_levels is None else torch.device("cpu")
     token = _target.set(_Target(device, trace_levels))
     try:
-        with cuda_device(device) if bind_cuda else nullcontext():
+        with cuda_device(device if bind_cuda else None), parameter_placement(placement):
             yield
     finally:
         _target.reset(token)

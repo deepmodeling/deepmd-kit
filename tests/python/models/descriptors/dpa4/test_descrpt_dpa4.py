@@ -3,23 +3,24 @@
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4 import (
-    DescrptDPA4,
-)
 from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
     EdgeCache,
+)
+from deepmd.execution.descriptors.dpa4 import (
+    DescrptDPA4,
 )
 
 from .....cases.data.cluster import (
     make_inputs,
 )
-from .....cases.models.dpa4 import (
-    jitter_zero_arrays,
+from ....support.dpa4_parity import (
+    message_sensitive_descriptor,
 )
 
 
-def make_descriptor(**overrides) -> DescrptDPA4:
+def make_descriptor(**overrides: object) -> DescrptDPA4:
     kwargs = {
         "ntypes": 3,
         "sel": 8,
@@ -37,37 +38,10 @@ def make_descriptor(**overrides) -> DescrptDPA4:
         "seed": 42,
     }
     kwargs.update(overrides)
-    return DescrptDPA4(**kwargs)
+    return DescrptDPA4(**kwargs).cpu().eval()
 
 
 class TestDescrptDPA4:
-    def test_shapes_and_interface(self) -> None:
-        dd = make_descriptor()
-        coord, atype, nlist = make_inputs()
-        nf, nloc = atype.shape
-        out = dd.call(coord.reshape(nf, -1), atype, nlist, mapping=None)
-        assert out[0].shape == (nf, nloc, dd.get_dim_out())
-        # rot_mat, g2, h2 and sw
-        assert out[1:] == (None, None, None, None)
-        assert np.isfinite(np.asarray(out[0])).all()
-        data = dd.serialize()
-        assert data["type"] == "SeZM"
-        restored = DescrptDPA4.deserialize(data)
-        actual = restored.call(coord.reshape(nf, -1), atype, nlist)[0]
-        np.testing.assert_array_equal(out[0], actual)
-
-    def test_random_gamma_inference_deterministic(self) -> None:
-        """Evaluation uses a fixed local rotation even with training augmentation enabled."""
-        data = make_descriptor(random_gamma=True).serialize()
-        dd = DescrptDPA4.deserialize(
-            jitter_zero_arrays(data, np.random.default_rng(99))
-        )
-        coord, atype, nlist = make_inputs()
-        nf = atype.shape[0]
-        out1 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        out2 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        np.testing.assert_array_equal(out1, out2)
-
     @pytest.mark.parametrize("so3_grid", [False, True])
     def test_geometric_symmetries_and_padding(self, so3_grid: bool) -> None:
         """Check invariance on a descriptor with nonzero message projections."""
@@ -76,34 +50,34 @@ class TestDescrptDPA4:
             ffn_so3_grid=so3_grid,
             n_focus=2 if so3_grid else 1,
         )
-        data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(99))
-        dd = DescrptDPA4.deserialize(data)
-        coord, atype, nlist = make_inputs()
+        dd = message_sensitive_descriptor(descriptor)
+        coord, atype, nlist = (torch.from_numpy(value) for value in make_inputs())
         nf, nloc = atype.shape
-        flat = coord.reshape(nf, -1)
-        expected = dd.call(flat, atype, nlist)[0]
-        isolated = dd.call(flat, atype, np.full_like(nlist, -1))[0]
-        assert np.max(np.abs(expected - isolated)) > 1e-6
+        output = dd(coord, atype, nlist)
+        assert output[1:] == (None, None, None, None)
+        expected = output[0]
+        assert expected.shape == (nf, nloc, dd.get_dim_out())
+        isolated = dd(coord, atype, torch.full_like(nlist, -1))[0]
+        assert (expected - isolated).abs().max() > 1e-6
 
-        perm = np.random.default_rng(11).permutation(nloc)
-        inverse = np.argsort(perm)
+        perm = torch.randperm(nloc, generator=torch.Generator().manual_seed(11))
         neighbors = nlist[:, perm]
-        remapped = np.where(neighbors >= 0, inverse[neighbors], -1)
-        permuted = dd.call(coord[:, perm].reshape(nf, -1), atype[:, perm], remapped)[0]
-        np.testing.assert_allclose(permuted, expected[:, perm], rtol=1e-10, atol=1e-12)
+        remapped = torch.where(neighbors >= 0, perm.argsort()[neighbors], -1)
+        permuted = dd(coord[:, perm], atype[:, perm], remapped)[0]
+        torch.testing.assert_close(permuted, expected[:, perm], rtol=1e-10, atol=1e-12)
 
         rotation, _ = np.linalg.qr(np.random.default_rng(13).normal(size=(3, 3)))
         if np.linalg.det(rotation) < 0:
             rotation[:, 0] *= -1
-        rotated = dd.call((coord @ rotation.T).reshape(nf, -1), atype, nlist)[0]
-        np.testing.assert_allclose(rotated, expected, rtol=1e-10, atol=1e-12)
+        rotated = dd(coord @ torch.from_numpy(rotation.T), atype, nlist)[0]
+        torch.testing.assert_close(rotated, expected, rtol=1e-10, atol=1e-12)
 
         order = np.random.default_rng(7).permutation(nlist.shape[-1])
-        shuffled = dd.call(flat, atype, nlist[:, :, order])[0]
-        np.testing.assert_allclose(shuffled, expected, rtol=1e-10, atol=1e-12)
-        padded = np.pad(nlist, ((0, 0), (0, 0), (0, 1)), constant_values=-1)
-        np.testing.assert_allclose(
-            dd.call(flat, atype, padded)[0], expected, rtol=1e-12, atol=1e-14
+        shuffled = dd(coord, atype, nlist[:, :, order])[0]
+        torch.testing.assert_close(shuffled, expected, rtol=1e-10, atol=1e-12)
+        padded = torch.nn.functional.pad(nlist, (0, 1), value=-1)
+        torch.testing.assert_close(
+            dd(coord, atype, padded)[0], expected, rtol=1e-12, atol=1e-14
         )
 
     @pytest.mark.parametrize(
@@ -130,8 +104,9 @@ class TestDescrptDPA4:
         ],
     )
     def test_supported_feature_roundtrip(self, overrides: dict) -> None:
-        descriptor = make_descriptor(**overrides)
+        descriptor = message_sensitive_descriptor(make_descriptor(**overrides))
         data = descriptor.serialize()
+        assert data["type"] == "SeZM"
         attributes = {
             "so2_attn_res": "so2_attn_res_mode",
             "full_attn_res": "full_attn_res_mode",
@@ -142,24 +117,16 @@ class TestDescrptDPA4:
                 getattr(descriptor, attributes.get(name, name)), value
             )
             np.testing.assert_equal(data["config"][name], value)
-        dd = DescrptDPA4.deserialize(
-            jitter_zero_arrays(data, np.random.default_rng(99))
-        )
-        coord, atype, nlist = make_inputs()
-        nf, nloc = atype.shape
-        out1 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        assert out1.shape == (nf, nloc, dd.get_dim_out())
-        assert np.isfinite(out1).all()
-        dd2 = DescrptDPA4.deserialize(dd.serialize())
-        out2 = np.asarray(dd2.call(coord.reshape(nf, -1), atype, nlist)[0])
-        np.testing.assert_array_equal(out1, out2)
+        inputs = tuple(torch.from_numpy(value) for value in make_inputs())
+        expected = descriptor(*inputs)[0]
+        assert torch.isfinite(expected).all()
+        restored = DescrptDPA4.deserialize(data).cpu().eval()
+        assert torch.equal(restored(*inputs)[0], expected)
 
     @pytest.mark.parametrize("version", [1.2, 1.3])  # @version of the record
     def test_records_with_the_retired_window_options_load(self, version: float) -> None:
         """Removing null window fields preserves the geometry-dependent readout."""
-        descriptor = DescrptDPA4.deserialize(
-            jitter_zero_arrays(make_descriptor().serialize(), np.random.default_rng(88))
-        )
+        descriptor = message_sensitive_descriptor(make_descriptor(), seed=88)
         plain = descriptor.serialize()
         plain["@version"] = version
         plain["config"].update(
@@ -167,33 +134,29 @@ class TestDescrptDPA4:
             if version >= 1.3
             else {"inner_clamp_r_inner": None, "inner_clamp_r_outer": None}
         )
-        restored = DescrptDPA4.deserialize(plain)
+        restored = DescrptDPA4.deserialize(plain).cpu().eval()
         assert restored.serialize()["@version"] == DescrptDPA4.LATEST_VERSION
-        coord, atype, nlist = make_inputs()
-        nf = atype.shape[0]
-        expected = descriptor.call(coord.reshape(nf, -1), atype, nlist)[0]
-        isolated = descriptor.call(
-            coord.reshape(nf, -1), atype, np.full_like(nlist, -1)
-        )[0]
-        assert not np.allclose(expected, isolated)
-        actual = restored.call(coord.reshape(nf, -1), atype, nlist)[0]
-        np.testing.assert_array_equal(actual, expected)
+        coord, atype, nlist = (torch.from_numpy(value) for value in make_inputs())
+        expected = descriptor(coord, atype, nlist)[0]
+        isolated = descriptor(coord, atype, torch.full_like(nlist, -1))[0]
+        assert not torch.allclose(expected, isolated)
+        assert torch.equal(restored(coord, atype, nlist)[0], expected)
 
     def test_pre_spin_record_preserves_the_radial_convention(self) -> None:
         """A fractional edge envelope distinguishes versions 1.0 and 1.1."""
         data = make_descriptor().serialize()
-        distance = np.array([[2.0]])
+        distance = torch.tensor([[2.0]], dtype=torch.float64)
         for version, floor in ((1.0, 1.0e-7), (1.1, 0.25)):
             data["@version"] = version
-            descriptor = DescrptDPA4.deserialize(data)
+            descriptor = DescrptDPA4.deserialize(data).cpu().eval()
             assert (descriptor.serialize()["@version"] < 1.1) == (version < 1.1)
             assert descriptor._density_floor(descriptor.rcut) == floor
             envelope = descriptor.edge_envelope(distance)
             assert 0.0 < envelope.item() < 1.0
             edge = EdgeCache(
-                src=np.array([1]),
-                dst=np.array([0]),
-                edge_vec=np.array([[2.0, 0.0, 0.0]]),
+                src=torch.tensor([1]),
+                dst=torch.tensor([0]),
+                edge_vec=distance.new_tensor([[2.0, 0.0, 0.0]]),
                 edge_len=distance,
                 edge_rbf=descriptor.radial_basis(distance),
                 edge_env=envelope,
@@ -201,12 +164,12 @@ class TestDescrptDPA4:
                 deg=None,
                 inv_sqrt_deg=None,
             )
-            features = descriptor._cutoff_features(edge, np.array([0, 1]), None)
+            features = descriptor._cutoff_features(edge, torch.tensor([0, 1]), None)
             _, radial = features[descriptor.rcut]
             expected = descriptor.radial_embedding(edge.edge_rbf)
             if version == 1.1:
                 expected = expected * envelope
-            np.testing.assert_array_equal(radial.reshape(expected.shape), expected)
+            assert torch.equal(radial.reshape_as(expected), expected)
 
     @pytest.mark.parametrize(
         ("options", "field"),
@@ -253,28 +216,3 @@ class TestDescrptDPA4:
         data[key] = value
         with pytest.raises(ValueError, match=reason):
             DescrptDPA4.deserialize(data)
-
-    def test_dpa4_nn_does_not_import_torch(self) -> None:
-        """Importing the dpmodel DPA4 modules never pulls in PyTorch."""
-        import json
-        import subprocess
-        import sys
-
-        code = """
-import importlib
-import json
-import pkgutil
-import sys
-
-sys.path[:] = json.loads(sys.argv[1])
-from deepmd.dpmodel.descriptor import dpa4_nn
-for module in pkgutil.iter_modules(dpa4_nn.__path__, dpa4_nn.__name__ + "."):
-    importlib.import_module(module.name)
-import deepmd.dpmodel.descriptor.dpa4
-import deepmd.dpmodel.fitting.dpa4_ener
-assert "torch" not in sys.modules
-"""
-        subprocess.run(
-            [sys.executable, "-I", "-S", "-B", "-c", code, json.dumps(sys.path)],
-            check=True,
-        )

@@ -35,8 +35,8 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.math.cartesian_harmonics import (
     packed_l2_to_stf,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -128,7 +128,7 @@ class InvariantReadout(NativeOP):
         for degree in self._aligned_degrees:
             width = self.degree_channels[degree]
             self.channel_alignment.append(
-                layers(self).NativeLayer(
+                NativeLayer(
                     width,
                     width,
                     bias=False,
@@ -179,7 +179,7 @@ class InvariantReadout(NativeOP):
                 self.probe_projections.append(None)
                 continue
             degree_seed = child_seed(probe_seed, degree)
-            projection = layers(self).NativeLayer(
+            projection = NativeLayer(
                 width,
                 rank,
                 bias=False,

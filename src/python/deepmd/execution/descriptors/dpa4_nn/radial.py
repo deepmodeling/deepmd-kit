@@ -9,8 +9,6 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import torch
-
 from deepmd.dpmodel.descriptor.dpa4_nn import (
     radial,
 )
@@ -19,9 +17,6 @@ from deepmd.dpmodel.neighbor import (
 )
 from deepmd.execution.layers.module import (
     Module,
-)
-from deepmd.execution.layers.network import (
-    _torch_activation,
 )
 
 from .norm import (
@@ -33,23 +28,13 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-
-class _ScalarActivation(torch.nn.Module):
-    """Traceable scalar activation at a fixed position in the radial network."""
-
-    def __init__(self, activation_function: str) -> None:
-        super().__init__()
-        self.activation_function = activation_function
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _torch_activation(x, self.activation_function)
+    import torch
 
 
 class RadialMLP(Module, radial.RadialMLP):
     """Radial embedding with a registered sequence of linear and nonlinear layers."""
 
     _norm_cls = RMSNorm
-    _activation = _ScalarActivation
 
 
 class C3CutoffEnvelope(Module, cutoff.C3CutoffEnvelope):

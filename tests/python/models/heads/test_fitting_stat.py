@@ -12,7 +12,6 @@ import torch
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.fitting import EnergyFittingNet as ArrayFitting
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -45,7 +44,7 @@ def _samples(seed: int) -> list[dict]:
 
 
 def _check_statistics(
-    fitting: ArrayFitting,
+    fitting: EnergyFittingNet,
     name: str,
     arrays: list[np.ndarray],
     probabilities: list[float],
@@ -63,12 +62,9 @@ def _check_statistics(
     )
 
 
-@pytest.mark.parametrize(
-    "cls", [ArrayFitting, EnergyFittingNet], ids=["numpy", "torch"]
-)
-def test_common_input_sample(cls: type, tmp_path: Path) -> None:
+def test_common_input_sample(tmp_path: Path) -> None:
     """Both normalizations consume one draw and update existing buffers in place."""
-    fitting = cls(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
+    fitting = EnergyFittingNet(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
     data = _samples(1)
     # Single-precision inputs retain unit differences at this scale.
     data[1]["fparam"] = data[1]["fparam"].astype(np.float32)
@@ -102,7 +98,7 @@ def test_common_input_sample(cls: type, tmp_path: Path) -> None:
     frames = [system["fparam"].reshape(-1, 3) for system in data]
     _check_statistics(fitting, "fparam", frames, [1.0, 1.0])
     _check_statistics(fitting, "aparam", real_atoms, [1.0, 1.0])
-    restored = cls(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
+    restored = EnergyFittingNet(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
     restored.compute_input_stats(sample, stat_file_path=DPPath(str(tmp_path), "r"))
     assert calls == 1
     for name, buffer in buffers.items():
@@ -117,7 +113,7 @@ def test_common_input_sample(cls: type, tmp_path: Path) -> None:
 )
 def test_unusable_parameter_statistics(tmp_path: Path, invalid: np.ndarray) -> None:
     """An invalid cache is rejected in read mode and recomputed in update mode."""
-    fitting = ArrayFitting(1, 4, neuron=[4], numb_fparam=1, seed=1)
+    fitting = EnergyFittingNet(1, 4, neuron=[4], numb_fparam=1, seed=1)
     path = DPPath(str(tmp_path), "a")
     moments = path / "fparam_centered_moments"
     moments.save_numpy(invalid)

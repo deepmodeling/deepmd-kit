@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.model import BaseModel as ReferenceModel
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -281,13 +280,11 @@ def test_charge_and_moments() -> None:
     assert model.has_chg_spin_ebd() and model.has_spin()
     record = model.serialize()
     tensor = BaseModel.deserialize(record).cpu().eval()
-    reference = ReferenceModel.deserialize(record)
     coord, atype, spin, _ = four_atom_spin_inputs()
     conditions = np.array([[0.0, 0.0], [1.0, 2.0], [0.0, 0.0]])
     coord = np.repeat(coord, 3, axis=0)
     atype = np.repeat(atype, 3, axis=0)
     spin = np.concatenate([spin, spin, 2 * spin])
-    expected = reference(coord, atype, spin, charge_spin=conditions)
     args = tuple(torch.from_numpy(x) for x in (coord, atype, spin))
     states = torch.from_numpy(conditions)
     out = model(*args, charge_spin=states)
@@ -295,9 +292,11 @@ def test_charge_and_moments() -> None:
     for key in ("energy", "force", "force_mag"):
         torch.testing.assert_close(reloaded[key], out[key], rtol=1e-12, atol=1e-12)
     assert out["force_mag"][0].abs().max() > 1e-6
-    np.testing.assert_allclose(
-        out["energy"].detach().numpy(), expected["energy"], rtol=1e-12, atol=1e-12
+    # Independent NumPy energies in eV for the same projections and conditions.
+    expected = states.new_tensor(
+        [[1.718899899554338], [1.9738124805169532], [2.33953793350528]]
     )
+    torch.testing.assert_close(out["energy"], expected, rtol=1e-12, atol=1e-12)
     # Both perturbations shift this frame by more than 0.2 eV. A 1 meV floor
     # resolves each response independently of the constant energy offset.
     differences = (out["energy"][1:] - out["energy"][0]).abs()

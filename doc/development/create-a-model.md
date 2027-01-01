@@ -41,12 +41,12 @@ section are relative to `src/python/deepmd/`.
    columns. A rotation matrix for the fitting network and Cartesian vector
    features have different consumers. Supply each only when the descriptor
    defines it. Call the component through its module interface so hooks run.
-1. Express shared array operations using the input array namespace and
-   device. Keep the NumPy calculation independent of PyTorch. Use
-   `layers(self)` from `deepmd.dpmodel.nn` to select the component's network
-   constructors. In `dpmodel/binding.py`, `set_parameter` declares a weight
-   and `set_buffer` stores state such as DPA4C's feature means and standard
-   deviations.
+1. Express array operations using the input array namespace and device.
+   Use NumPy to check individual equations. Construct learned layers such
+   as `NativeLayer` directly from `dpmodel/nn/network.py`. Each PyTorch
+   module owns its parameters, including weights with gradients disabled.
+   Use `set_buffer` from `dpmodel/binding.py` for descriptor state such as
+   DPA4C's feature means and standard deviations.
 1. Bind the definition to its PyTorch class in `BaseDescriptor._implementations`
    in `execution/descriptors/__init__.py`. The PyTorch class in
    `execution/descriptors/dpa4c.py` inherits the shared equations and
@@ -235,8 +235,9 @@ for directory in ("features", "compressed"):
 ## Verify the implementation
 
 From the checkout root, run the DPA4C and plugin tests in a scratch
-directory. The DPA4C test compares NumPy and PyTorch features and checks
-that the loss reaches each trainable parameter. Check
+directory. The DPA4C test checks that both a feature loss and a force loss
+reach every trainable parameter. It also compares the force loss gradient
+of an attention weight with a centered finite difference. Check
 `train.schema.json` for the built-in arguments. External components load
 when selected, so generating the schema alone does not exercise discovery.
 
@@ -247,7 +248,7 @@ cd "$work" &&
 dp doc-train-input --out-type json_schema > train.schema.json &&
 suite="$root/tests/python/models/descriptors/dpa4c/test_training.py" &&
 python -m pytest -q -rs \
-    "${suite}::test_numpy_pytorch_parity_and_parameter_gradients" \
+    "${suite}::test_feature_and_force_losses_reach_the_parameters" \
     "$root/tests/python/models/test_plugin.py"
 ```
 

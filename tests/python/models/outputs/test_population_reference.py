@@ -19,6 +19,9 @@ from deepmd.data.array.reader import (
 from deepmd.evaluation.compare import (
     evaluate_dataset,
 )
+from deepmd.export.checkpoint import (
+    export_checkpoint,
+)
 from deepmd.infer import (
     DeepEval,
     DeepPopulation,
@@ -39,6 +42,9 @@ from ....cases.paths import (
 from ....cases.reference.weights import (
     reference_model,
     reference_parameters,
+)
+from ....cases.training.checkpoints import (
+    _save_pt_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -165,27 +171,16 @@ def test_zero_labels_in_unequal_frames() -> None:
     )
 
 
-@pytest.mark.parametrize("extension", ["pt", "pte", "pt2"])
+@pytest.mark.parametrize("extension", ["pt", "pt2"])
 def test_population_inference(model: DPModel, tmp_path: Path, extension: str) -> None:
     """Compare population predictions and detail files in atom order."""
-    from deepmd.execution.bindings.records import (
-        serialize_model,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
-
     expected = RECORD["expected"]
-    path = str(tmp_path / f"model.{extension}")
-    if extension == "pt":
-        from ....cases.training.checkpoints import (
-            _save_pt_checkpoint,
-        )
-
-        _save_pt_checkpoint(model, RECORD["model"], path)
-    else:
-        export_model_record(path, serialize_model(model.eval(), RECORD["model"]))
-    with DeepEval(path, auto_batch_size=False) as dp:
+    source = tmp_path / "model.pt"
+    _save_pt_checkpoint(model.eval(), RECORD["model"], source)
+    path = tmp_path / f"model.{extension}"
+    if extension == "pt2":
+        export_checkpoint(source, str(path))
+    with DeepEval(str(path), auto_batch_size=False) as dp:
         assert isinstance(dp, DeepPopulation)
         data = _data(model)
         errors = evaluate_dataset(dp, data, detail_file=tmp_path / "detail").metrics

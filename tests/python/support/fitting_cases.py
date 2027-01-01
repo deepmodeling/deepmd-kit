@@ -4,22 +4,12 @@
 from collections.abc import (
     Callable,
 )
-from types import (
-    ModuleType,
-)
 from typing import (
     Any,
 )
 
-import numpy as np
+from deepmd.execution import heads as fitting
 
-from deepmd.dpmodel import (
-    fitting,
-)
-
-from ...cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
-)
 from ...cases.seed import (
     GLOBAL_SEED,
 )
@@ -78,66 +68,3 @@ def make_components(
         numb_param=numb_param,
     )
     return ds, ft
-
-
-def fitting_cases(heads: ModuleType) -> tuple[type[fitting.BaseFitting], ...]:
-    return (
-        heads.EnergyFittingNet,
-        heads.DOSFittingNet,
-        heads.DipoleFitting,
-        heads.PolarFitting,
-        heads.PropertyFittingNet,
-    )
-
-
-class FittingTest(TestCaseSingleFrameWithNlist):
-    def setUp(self) -> None:
-        super().setUp()
-        head, self.mixed_types = self.param
-        dim_descrpt, dim_embed = 100, 20
-        self.module = make_fitting(
-            head, ["O", "H"], dim_descrpt, self.mixed_types, dim_embed
-        )
-        rng = np.random.default_rng(GLOBAL_SEED)
-        descriptor = rng.normal(size=(self.nloc, dim_descrpt))
-        gr = rng.normal(size=(self.nloc, dim_embed, 3))
-        perm = self.perm[: self.nloc]
-        self.mock_descriptor = np.stack((descriptor, descriptor[perm]))
-        self.mock_gr = np.stack((gr, gr[perm]))
-
-    def test_mask_and_type_order(self) -> None:
-        """Bias rows follow the element while excluded atoms contribute exactly zero."""
-        record = self.module.serialize()
-        bias = record["@variables"]["bias_atom_e"]
-        record["@variables"]["bias_atom_e"] = np.random.default_rng(GLOBAL_SEED).random(
-            bias.shape
-        )
-        self.module = self.module.deserialize(record)
-        types = self.atype_ext[:, : self.nloc]
-        key = (
-            "polarizability"
-            if self.module.var_name == "polar"
-            else self.module.var_name
-        )
-        expected = self.assert_round_trip(self.mock_descriptor, types, gr=self.mock_gr)[
-            key
-        ]
-        np.testing.assert_allclose(expected[1], expected[0, self.perm[: self.nloc]])
-        predict = self.forward_wrapper(self.module)
-        for excluded in (0, 1):
-            masked = expected.copy()
-            masked[types == excluded] = 0
-            self.module.reinit_exclude([excluded])
-            actual = predict(self.mock_descriptor, types, gr=self.mock_gr)[key]
-            np.testing.assert_allclose(actual, masked)
-            if self.mixed_types:
-                for elements in (["H", "O"], ["C", "O", "H"], ["O", "H"]):
-                    self.module.change_type_map(elements)
-                    indices = np.array([elements.index("O"), elements.index("H")])
-                    actual = predict(
-                        self.mock_descriptor, indices[types], gr=self.mock_gr
-                    )[key]
-                    np.testing.assert_allclose(actual, masked)
-        self.module.reinit_exclude([])
-        actual = predict(self.mock_descriptor, types, gr=self.mock_gr)[key]
-        np.testing.assert_allclose(actual, expected)

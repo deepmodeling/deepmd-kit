@@ -6,35 +6,33 @@ from pathlib import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.config.factory import (
-    get_model,
-)
-from deepmd.dpmodel.atomic_model import (
-    DPAtomicModel,
-)
-from deepmd.dpmodel.atomic_model.inner_potential import (
-    InnerPotentialAtomicModel,
-)
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    DPZBLLinearEnergyAtomicModel,
-    LinearEnergyAtomicModel,
-)
-from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
-    PairTabAtomicModel,
-)
-from deepmd.dpmodel.descriptor import (
-    DescrptDPA1,
-)
-from deepmd.dpmodel.fitting.invar_fitting import (
-    InvarFitting,
-)
-from deepmd.dpmodel.model import (
-    LinearEnergyModel,
+from deepmd.device import (
+    to_torch_tensor,
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
+)
+from deepmd.execution.bindings.atomic_model import (
+    DPAtomicModel,
+    DPZBLLinearEnergyAtomicModel,
+    InnerPotentialAtomicModel,
+    LinearEnergyAtomicModel,
+    PairTabAtomicModel,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.models import (
+    LinearEnergyModel,
+)
+from deepmd.execution.descriptors import (
+    DescrptDPA1,
+)
+from deepmd.execution.heads import (
+    InvarFitting,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -117,17 +115,19 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
     atype = np.zeros(coord.shape[:2], dtype=np.int64)
     nlist = np.full((distances.size, 2, model.get_nsel()), -1, dtype=np.int64)
     nlist[:, 0, 0] = 1
+    coord, atype, nlist = map(to_torch_tensor, (coord, atype, nlist))
     inputs = coord, atype, nlist
     dp = learned.forward_atomic(*inputs)["energy"]
     tab = pair.forward_atomic(coord, atype, nlist[..., : pair.get_nsel()])["energy"]
     x = np.clip((distances - 0.1) / 0.15, 0.0, 1.0)
     fraction = x**3 * (10 - 15 * x + 6 * x**2)
     transition = (distances > 0.1) & (distances < 0.25)
-    assert np.all(dp[transition, 0] != 0) and np.all(tab[transition, 0] != 0)
-    expected = dp.copy()
+    assert torch.all(dp[transition, 0] != 0) and torch.all(tab[transition, 0] != 0)
+    fraction = to_torch_tensor(fraction)
+    expected = dp.clone()
     expected[:, 0, 0] = fraction * dp[:, 0, 0] + (1 - fraction) * tab[:, 0, 0]
     for candidate in (model, restored):
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             candidate.forward_atomic(*inputs)["energy"],
             expected,
             rtol=1e-12,
@@ -148,15 +148,18 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
             pair_excl=model.pair_excl,
         )
         result = model.forward_common_atomic_graph(graph, atype.ravel())["energy"]
-        np.testing.assert_allclose(
-            result[:, 0], np.repeat(expected[:, index, 0], 2), rtol=1e-12, atol=1e-12
+        torch.testing.assert_close(
+            result[:, 0],
+            expected[:, index, 0].repeat_interleave(2),
+            rtol=1e-12,
+            atol=1e-12,
         )
 
     with pytest.raises(ValueError, match="Pair table"):
         restored.change_type_map(["H", "O", "C"])
     assert restored.get_type_map() == type_map
     restored.change_type_map(["H", "O"])
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         restored.forward_atomic(coord, 1 - atype, nlist)["energy"],
         expected,
         rtol=1e-12,
@@ -172,10 +175,14 @@ def test_select_case_with_a_fixed_table(tmp_path: Path) -> None:
     learned = _energy_model(types, dim_case_embd=2)
     model = LinearEnergyAtomicModel([learned, pair], type_map=types, weights="sum")
     model.set_case_embd(1)
-    np.testing.assert_array_equal(learned.fitting_net.case_embd, [0, 1])
+    torch.testing.assert_close(
+        learned.fitting_net.case_embd, learned.fitting_net.case_embd.new_tensor([0, 1])
+    )
     with pytest.raises(ValueError, match="case index"):
         model.set_case_embd(2)
-    np.testing.assert_array_equal(learned.fitting_net.case_embd, [0, 1])
+    torch.testing.assert_close(
+        learned.fitting_net.case_embd, learned.fitting_net.case_embd.new_tensor([0, 1])
+    )
 
 
 class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
@@ -184,7 +191,9 @@ class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
 
     def test_linear_weights(self) -> None:
         type_map = ["foo", "bar"]
-        inputs = self.coord_ext, self.atype_ext, self.nlist
+        inputs = tuple(
+            map(to_torch_tensor, (self.coord_ext, self.atype_ext, self.nlist))
+        )
         models = []
         for seed in (1, 2):
             ds = DescrptDPA1(
@@ -213,18 +222,20 @@ class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
             atomic = LinearEnergyAtomicModel(
                 models=models, type_map=type_map, weights=weights
             )
-            np.testing.assert_allclose(
+            torch.testing.assert_close(
                 atomic.forward_atomic(*inputs)["energy"], expected
             )
             if weights == "sum":
-                provider = FixedNeighbors(*inputs, self.mapping)
+                provider = FixedNeighbors(
+                    self.coord_ext, self.atype_ext, self.nlist, self.mapping
+                )
                 lower = LinearEnergyModel(atomic_model_=atomic)(
-                    self.coord_ext.reshape(self.nf, self.nall, 3)[:, : self.nloc],
-                    self.atype_ext[:, : self.nloc],
+                    inputs[0].reshape(self.nf, self.nall, 3)[:, : self.nloc],
+                    inputs[1][:, : self.nloc],
                     neighbor_list=provider,
                 )
-                np.testing.assert_allclose(lower["atom_energy"], expected)
-                np.testing.assert_allclose(lower["energy"], expected.sum(axis=1))
+                torch.testing.assert_close(lower["atom_energy"], expected)
+                torch.testing.assert_close(lower["energy"], expected.sum(axis=1))
 
 
 def test_compression_checks_all_terms_before_building_tables() -> None:
@@ -248,15 +259,16 @@ def test_nested_embeddings_follow_the_first_learned_term() -> None:
     )
     coord = np.array([[[0.0, 0, 0], [1.0, 0, 0], [2.5, 0, 0]]])
     atype = np.array([[0, 1, 0]])
+    coord, atype = map(to_torch_tensor, (coord, atype))
     graph = build_neighbor_graph(coord, atype, None, outer.get_rcut())
     expected = first.forward_common_embedding_graph(graph, 1 - atype.ravel())
     for model in (outer, LinearEnergyAtomicModel.deserialize(outer.serialize())):
-        width, _ = model.get_embedding_spec(np, coord.dtype)
+        width, _ = model.get_embedding_spec(torch, coord.dtype)
         assert width == expected["descriptor"].shape[1]
         actual = model.forward_common_embedding_graph(graph, atype.ravel())
         for key in ("descriptor", "atomic_feature"):
-            np.testing.assert_allclose(actual[key], expected[key])
-        np.testing.assert_allclose(
+            torch.testing.assert_close(actual[key], expected[key])
+        torch.testing.assert_close(
             actual["structural_feature"],
             expected["atomic_feature"][[0, 2]].sum(0, keepdims=True),
         )
@@ -273,12 +285,13 @@ def test_full_graph_child_cutoffs() -> None:
     total = LinearEnergyAtomicModel([short, long], type_map=type_map, weights="sum")
     coord = np.array([[[0.0, 0, 0], [1.0, 0, 0], [2.5, 0, 0]]])
     atype = np.array([[0, 1, 0]])
+    coord, atype = map(to_torch_tensor, (coord, atype))
 
-    def energy(model: DPAtomicModel | LinearEnergyAtomicModel) -> np.ndarray:
+    def energy(model: DPAtomicModel | LinearEnergyAtomicModel) -> torch.Tensor:
         graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
         return model.forward_common_atomic_graph(graph, atype.ravel())["energy"]
 
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         energy(total), energy(short) + energy(long), rtol=1e-12, atol=1e-12
     )
 
@@ -306,8 +319,10 @@ def test_child_statistics(tmp_path: Path) -> None:
     def sample() -> list[dict]:
         return [
             {
-                "coord": np.array([[[0.0, 0, 0], [1.2, 0, 0], [0.0, 1.4, 0]]]),
-                "atype": np.array([[0, 1, 1]]),
+                "coord": to_torch_tensor(
+                    np.array([[[0.0, 0, 0], [1.2, 0, 0], [0.0, 1.4, 0]]])
+                ),
+                "atype": to_torch_tensor(np.array([[0, 1, 1]])),
             }
         ]
 
@@ -326,7 +341,7 @@ def test_child_statistics(tmp_path: Path) -> None:
             compute_or_load_out_stat=False,
             preset_observed_type=type_map,
         )
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             child.descriptor.get_stat_mean_and_stddev(),
             ref.descriptor.get_stat_mean_and_stddev(),
         )
@@ -407,11 +422,12 @@ class TestChangeTypeMap(unittest.TestCase):
         )
         x = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         atype = np.array([[0, 0]])
+        x, atype = map(to_torch_tensor, (x, atype))
         before = model(x, atype)["energy"]
         with self.assertRaisesRegex(ValueError, "cutoff"):
             model.change_type_map(["O", "Ni", "Cs"])
         self.assertEqual(model.get_type_map(), types)
-        np.testing.assert_array_equal(model(x, atype)["energy"], before)
+        torch.testing.assert_close(model(x, atype)["energy"], before, rtol=0, atol=0)
 
     def test_rejected_transfer_preserves_predictions(self) -> None:
         types = ["O", "H"]
@@ -423,6 +439,7 @@ class TestChangeTypeMap(unittest.TestCase):
         )
         coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
         atype = np.array([[0, 1, 1]])
+        coord, atype = map(to_torch_tensor, (coord, atype))
         for mixed, message in ((True, "statistics"), (False, "per-element")):
             parts = [_energy_model(types), _energy_model(types, mixed_types=mixed)]
             model = LinearEnergyModel(models=parts, type_map=types, weights="sum")
@@ -432,7 +449,9 @@ class TestChangeTypeMap(unittest.TestCase):
             for child in parts:
                 self.assertEqual(child.descriptor.get_type_map(), types)
                 self.assertEqual(child.fitting_net.get_type_map(), types)
-            np.testing.assert_array_equal(model(coord, atype)["energy"], before)
+            torch.testing.assert_close(
+                model(coord, atype)["energy"], before, rtol=0, atol=0
+            )
 
     def test_rebuilds_submodel_type_mappings(self) -> None:
         """Runtime type IDs must follow the submodels after a map change."""
@@ -453,13 +472,14 @@ class TestChangeTypeMap(unittest.TestCase):
         atype = np.array([[0, 1, 2]], dtype=np.int64)
         nlist = np.full((1, 3, model.get_nsel()), -1, dtype=np.int64)
         nlist[0, :, 0] = [1, 0, 1]
+        coord, atype, nlist = map(to_torch_tensor, (coord, atype, nlist))
 
         actual = model.forward_atomic(coord, atype, nlist)["energy"]
         expected = sum(
             child.forward_common_atomic(coord, atype, nlist)["energy"]
             for child in submodels
         )
-        np.testing.assert_allclose(actual, expected)
+        torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":

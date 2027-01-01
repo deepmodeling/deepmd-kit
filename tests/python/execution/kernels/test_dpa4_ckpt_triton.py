@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescrptDPA4
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
@@ -103,8 +102,10 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
     def test_triton_eager_fallback_parity(
         self, monkeypatch: pytest.MonkeyPatch, mmax: int
     ) -> None:
-        """On CPU the Triton wrappers use eager evaluation and match the NumPy reference."""
+        """CPU fallback preserves eager predictions and their coordinate derivatives."""
         data = self._weights(mmax)
+        monkeypatch.setenv("DP_TRITON_INFER", "0")
+        eager = DescrptDPA4.deserialize(data).cpu().eval()
         monkeypatch.setenv("DP_TRITON_INFER", "1")
         model = DescrptDPA4.deserialize(data).cpu().eval()
         so2 = next(x for x in model.modules() if isinstance(x, SO2Convolution))
@@ -115,6 +116,8 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
         assert mixers and all(x.triton_infer_level >= 1 for x in mixers)
 
         inputs = self.inputs()
+        positions = inputs[0].requires_grad_()
+        reference = eager(*inputs)[0]
         if mmax == 2:
             # A copied dense rotation must read the copy's coefficient indices.
             copied = deepcopy(model)
@@ -125,11 +128,8 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
         else:
             out = model(*inputs)[0]
 
-        dd = DPDescrptDPA4.deserialize(data)
-        ref = dd.call(self.coord_ext, self.atype_ext, self.nlist, self.mapping)[0]
-        np.testing.assert_allclose(
-            out.detach().numpy(),
-            np.asarray(ref),
-            rtol=1e-12,
-            atol=1e-14,
-        )
+        torch.testing.assert_close(out, reference, rtol=1e-12, atol=1e-14)
+        (gradient,) = torch.autograd.grad(out.sum(), positions)
+        (expected,) = torch.autograd.grad(reference.sum(), positions)
+        assert expected.abs().max() > 1e-10
+        torch.testing.assert_close(gradient, expected, rtol=1e-12, atol=1e-14)

@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Energy readout with task, element and router contributions."""
 
-import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.fitting.ener_fitting import (
-    EnergyFittingNet,
-)
 from deepmd.dpmodel.nn.expert_route import (
     ALL_ELEMENTS,
     ExpertScenario,
+)
+from deepmd.execution.heads import (
+    EnergyFittingNet,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 from ...support.expert_weights import (
@@ -31,42 +34,47 @@ def test_merge_experts_preserves_selected_elements(resnet_dt: bool) -> None:
         "type_map": TYPE_MAP,
         "seed": 1,
     }
-    rng = np.random.default_rng(2)
-    descriptor = rng.normal(size=(2, 7, 8))
-    atype = rng.integers(0, len(TYPE_MAP), size=(2, 7))
+    rng = torch.Generator(device=DEVICE).manual_seed(2)
+    descriptor = torch.randn(2, 7, 8, generator=rng, device=DEVICE, dtype=torch.float64)
+    atype = torch.tensor([[0, 1, 2, 0, 2, 1, 1], [1, 2, 0, 1, 2, 0, 2]], device=DEVICE)
 
-    def output(fitting: EnergyFittingNet) -> np.ndarray:
-        return fitting.call(descriptor, atype)["energy"]
+    def output(fitting: EnergyFittingNet) -> torch.Tensor:
+        return fitting(descriptor, atype)["energy"]
 
-    plain = EnergyFittingNet(**options)
-    fitting = EnergyFittingNet(**options, moe={"n_experts": 2})
+    plain = EnergyFittingNet(**options).to(DEVICE)
+    fitting = EnergyFittingNet(**options, moe={"n_experts": 2}).to(DEVICE)
     empty = fitting.call_graph(
         descriptor[0, :0], atype[0, :0], return_middle_output=True
     )
     assert empty["energy"].shape == (0, 1)
     assert empty["middle_output"].shape == (0, options["neuron"][-1])
     # The batched products of the chunks round as the plain product does not.
-    np.testing.assert_allclose(output(fitting), output(plain), atol=1e-13)
-    set_component_state(fitting, lambda value: rng.normal(0.0, 0.05, value.shape))
+    torch.testing.assert_close(output(fitting), output(plain), atol=1e-13, rtol=1e-12)
+    set_component_state(
+        fitting, lambda value: torch.empty_like(value).normal_(0.0, 0.05, generator=rng)
+    )
     reference = output(fitting)
-    assert np.abs(reference - output(plain)).max() > 1e-6
-    np.testing.assert_array_equal(
-        output(EnergyFittingNet.deserialize(fitting.serialize())), reference
+    assert torch.abs(reference - output(plain)).max() > 1e-6
+    torch.testing.assert_close(
+        output(EnergyFittingNet.deserialize(fitting.serialize()).to(DEVICE)),
+        reference,
+        rtol=0,
+        atol=0,
     )
 
     # Every element kept: the same output without router and task increments.
-    merged = fitting.merge_experts(ExpertScenario(elements=ALL_ELEMENTS))
+    merged = fitting.merge_experts(ExpertScenario(elements=ALL_ELEMENTS)).to(DEVICE)
     assert merged.has_experts() and not merged.has_expert_router()
-    np.testing.assert_allclose(output(merged), reference, atol=1e-12)
+    torch.testing.assert_close(output(merged), reference, rtol=1e-12, atol=1e-12)
     # In a mixed batch only hydrogen retains its expert contribution.
-    hydrogen = fitting.merge_experts(ExpertScenario(elements=("H",)))
-    dropped = fitting.merge_experts(ExpertScenario())
+    hydrogen = fitting.merge_experts(ExpertScenario(elements=("H",))).to(DEVICE)
+    dropped = fitting.merge_experts(ExpertScenario()).to(DEVICE)
     assert not dropped.has_experts()
     record, expected = dropped.serialize(), plain.serialize()
     assert record["nets"]["network_type"] == expected["nets"]["network_type"]
     assert set(record["@variables"]) == set(expected["@variables"])
-    selected = np.where(atype[..., None] == 0, reference, output(dropped))
-    np.testing.assert_allclose(output(hydrogen), selected, rtol=1e-12, atol=1e-12)
+    selected = torch.where(atype[..., None] == 0, reference, output(dropped))
+    torch.testing.assert_close(output(hydrogen), selected, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize(

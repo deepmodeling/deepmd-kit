@@ -27,11 +27,11 @@ from deepmd.dpmodel.binding import (
     module_list,
     parameter_list,
 )
-from deepmd.dpmodel.nn import (
-    layers,
-)
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.network import (
+    Identity,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -305,7 +305,7 @@ class SeZMInteractionBlock(NativeOP):
 
     def _residual_norm(self, enabled: bool, lmax: int, eps: float = 1e-5) -> NativeOP:
         if not enabled:
-            return layers(self).Identity()
+            return Identity()
         return self._equivariant_norm_cls(
             lmax,
             self.channels,

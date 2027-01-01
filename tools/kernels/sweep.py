@@ -13,12 +13,14 @@ from typing import (
 
 import torch
 
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.execution.kernels.launch.autotune import (
     device_table_key,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
-    resolve_device,
 )
 
 if TYPE_CHECKING:

@@ -23,6 +23,9 @@ from deepmd.dpmodel.stats.cache import (
 from deepmd.evaluation.compare import (
     evaluate_dataset,
 )
+from deepmd.export.checkpoint import (
+    export_checkpoint,
+)
 from deepmd.infer import (
     DeepDensity,
     DeepEval,
@@ -43,6 +46,9 @@ from ....cases.paths import (
 from ....cases.reference.weights import (
     reference_model,
     reference_parameters,
+)
+from ....cases.training.checkpoints import (
+    _save_pt_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -209,20 +215,14 @@ def test_excluded_grid(sample: GridSample, tmp_path: Path) -> None:
         assert not list(tmp_path.glob("detail.density.out.*"))
 
 
-@pytest.mark.parametrize("extension", ["pt", "pte", "pt2"])
+@pytest.mark.parametrize("extension", ["pt", "pt2"])
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_density_inference(
     sample: GridSample,
     tmp_path: Path,
     extension: str,
 ) -> None:
-    """Read checkpoint and frozen weights and vary only the query geometry."""
-    from deepmd.execution.bindings.records import (
-        serialize_model,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
-
+    """Read source and frozen weights and vary only the query geometry."""
     model, inputs, labels = sample
     coord, box, grid, atype = (
         inputs[k].cpu().numpy() for k in ("coord", "box", "grid", "atype")
@@ -236,16 +236,12 @@ def test_density_inference(
     def check(value: np.ndarray, expected: list | np.ndarray) -> None:
         np.testing.assert_allclose(value, expected, atol=1e-11, rtol=0)
 
-    path = str(tmp_path / f"model.{extension}")
-    if extension == "pt":
-        from ....cases.training.checkpoints import (
-            _save_pt_checkpoint,
-        )
-
-        _save_pt_checkpoint(model, RECORD["model"], path)
-    else:
-        export_model_record(path, serialize_model(model.eval(), RECORD["model"]))
-    with DeepEval(path) as dp:
+    source = tmp_path / "model.pt"
+    _save_pt_checkpoint(model.eval(), RECORD["model"], source)
+    path = tmp_path / f"model.{extension}"
+    if extension == "pt2":
+        export_checkpoint(source, str(path))
+    with DeepEval(str(path)) as dp:
         assert isinstance(dp, DeepDensity)
         args = (coord, box, atype[0])
         check(dp.eval(*args, grid), density)

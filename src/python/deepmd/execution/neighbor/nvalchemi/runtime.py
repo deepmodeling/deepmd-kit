@@ -18,9 +18,11 @@ from typing import (
 
 import torch
 
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
-    resolve_device,
 )
 
 log = logging.getLogger(__name__)

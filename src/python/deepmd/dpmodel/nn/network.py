@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Array API neural network layers and portable model records."""
+"""Neural networks with registered weights and Array API equations."""
 
 import itertools
-import math
 from collections.abc import (
     Callable,
+    Iterator,
     Sequence,
 )
 from typing import (
@@ -14,22 +14,20 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
-    xp_asarray_nodetach,
-    xp_erf,
     xp_sigmoid,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_buffer,
-    set_parameter,
+from deepmd.dpmodel.nn.activation import (
+    VALID_ACTIVATION,
+    canonical_activation,
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
@@ -37,6 +35,9 @@ from deepmd.dpmodel.nn.expert_linear import (
 )
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.parameters import (
+    parameter,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -47,39 +48,6 @@ from deepmd.dpmodel.precision import (
     is_half_precision,
     precision_name,
 )
-
-VALID_ACTIVATION = (
-    "gelu",
-    "gelu_erf",
-    "gelu_tf",
-    "linear",
-    "none",
-    "relu",
-    "relu6",
-    "sigmoid",
-    "silu",
-    "silut",
-    "softplus",
-    "tanh",
-)
-ACTIVATION_PARAMETERS = (
-    'Use "silut:<threshold>" to set the SiLU-to-tanh transition (default 3.0).'
-)
-GELU_SCALE = math.sqrt(2 / math.pi)
-GELU_CUBIC = 0.044715
-
-
-def canonical_activation(name: str) -> str:
-    """Resolve the operation name while leaving SiLU parameters in the input."""
-    name = name.lower()
-    if name == "gelu_tf":
-        return "gelu"
-    if name == "none":
-        return "linear"
-    # Existing records also use custom_silu with an optional threshold.
-    if name.partition(":")[0] in ("silut", "custom_silu"):
-        return "silut"
-    return name
 
 
 def resolve_swiglu_hidden_width(width: int, multiple: int = 8) -> int:
@@ -114,15 +82,6 @@ def residual_copies(width_in: int, width_out: int) -> int:
     return 2 if width_out == 2 * width_in else 0
 
 
-def softplus_t(x: Array) -> Array:
-    """Numerically stable softplus."""
-    xp = array_api_compat.array_namespace(x)
-    positive = x > 0
-    exp_neg_abs = xp.exp(xp.where(positive, -x, x))
-    tail = xp.log1p(exp_neg_abs)
-    return xp.where(positive, x + tail, tail)
-
-
 def split_pair(pair: Any) -> tuple[Any, Any]:
     """Split equal channel groups with a single backward concatenation."""
     xp = array_api_compat.array_namespace(pair)
@@ -131,22 +90,19 @@ def split_pair(pair: Any) -> tuple[Any, Any]:
     return left, right
 
 
-class SwiGLU(NativeOP):
+class SwiGLU(torch.nn.Module):
     """Point-wise SwiGLU on the last feature axis."""
 
-    def call(self, inputs: Any) -> Any:
+    def forward(self, inputs: Any) -> Any:
         # Split the 2H channels into equal gate and value groups.
         gate, value = split_pair(inputs)
         return gate * xp_sigmoid(gate) * value
 
 
-class Identity(NativeOP):
+class Identity(torch.nn.Module):
     r"""Identity map :math:`y=x`."""
 
-    def __init__(self) -> None:
-        super().__init__()
-
-    def call(self, x: Array) -> Array:
+    def forward(self, x: Array) -> Array:
         """Return the input unchanged."""
         return x
 
@@ -171,19 +127,24 @@ def _weight_shape(variables: dict[str, Any], rank: int) -> tuple[int, ...]:
     return tuple(weight.shape)
 
 
-class WeightedLayer(NativeOP):
-    """Bind trainable weights as parameters and frozen weights as buffers."""
+class WeightedLayer(torch.nn.Module):
+    """Keep learned weights registered independently of their update policy."""
 
     def __init__(self, trainable: bool, precision: str) -> None:
+        super().__init__()
         self.trainable = trainable
         self.precision = precision
 
     def set_weight(self, name: str, value: Array | None) -> None:
         """Replace a weight with the layer's training and checkpoint policy."""
-        if self.trainable:
-            set_parameter(self, name, value)
-        else:
-            set_buffer(self, name, value)
+        self.register_parameter(
+            name, parameter(self, value, trainable=self.trainable, name=name)
+        )
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        """Exclude trainable affine shifts from weight decay."""
+        if self.trainable and self.b is not None:
+            yield self.b, "adam"
 
     def dim_in(self) -> int:
         return self.w.shape[0]
@@ -226,6 +187,9 @@ class NativeLayer(WeightedLayer):
     """
 
     expert_cls: ClassVar[type["ExpertLayer"]]
+    # Some mixed-precision stacks retain the autocast output. Other layers
+    # restore the input precision before the activation.
+    autocast_output: bool = False
 
     def __init__(
         self,
@@ -245,13 +209,6 @@ class NativeLayer(WeightedLayer):
         self.activation_function = (
             activation_function if activation_function is not None else "none"
         )
-        activation = canonical_activation(self.activation_function)
-        if activation == "silut":
-            silu_transition(self.activation_function)
-        if activation not in VALID_ACTIVATION:
-            raise ValueError(
-                f"Unsupported activation function {self.activation_function!r}."
-            )
         self.resnet = resnet
         prec = PRECISION_DICT[precision.lower()]
         if _variables is not None:
@@ -276,6 +233,18 @@ class NativeLayer(WeightedLayer):
         self.set_weight("b", offset)
         self.set_weight("idt", timestep)
         self.check_shape_consistency()
+
+    @property
+    def activation_function(self) -> str:
+        return self._activation_function
+
+    @activation_function.setter
+    def activation_function(self, name: str) -> None:
+        """Bind the scalar operation together with its recorded name."""
+        if canonical_activation(name) not in VALID_ACTIVATION:
+            raise ValueError(f"Unsupported activation function {name!r}.")
+        self._activation: Callable[[Array], Array] = get_activation_fn(name)
+        self._activation_function = name
 
     def serialize(self) -> dict:
         """Record the concrete precision and optional affine vectors."""
@@ -331,7 +300,7 @@ class NativeLayer(WeightedLayer):
     def dim_out(self) -> int:
         return self.w.shape[1]
 
-    def call(self, x: Array) -> Array:
+    def forward(self, x: Array) -> Array:
         r"""Evaluate the affine, activation, timestep, and residual operations.
 
         In compact form, this returns
@@ -340,29 +309,29 @@ class NativeLayer(WeightedLayer):
         :math:`\mathbf r` is the configured identity/duplicated residual and
         :math:`\mathbf d=\mathbf 1` when no timestep is used.
         """
-        if self.w is None or self.activation_function is None:
-            raise ValueError(
-                "The layer requires a weight matrix and an activation function."
-            )
-        xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
-        w = xp_asarray_nodetach(xp, self.w[...], device=device)
-        y = xp.matmul(x, w)
+        if x.ndim == 2 and x.shape[1] == 1:
+            # For (N, 1) with strides (1, 1), mm backward tests N == 1 to
+            # choose a column-major gradient. N can count selected edges or
+            # angles and is unknown during tracing. Give the column strides
+            # (1, N) explicitly, including after an autocast dtype conversion.
+            x = x.squeeze(-1).contiguous().unsqueeze(0).mT
+        # Products of low-precision geometric inputs may require a wider
+        # activation range than the stored weights.
+        weight = self.w
+        if weight.dtype in (torch.float16, torch.bfloat16) and x.dtype == torch.float32:
+            weight = weight.float()
+        y = x @ weight
         if self.b is not None:
-            y = y + xp_asarray_nodetach(xp, self.b[...], device=device)
+            y = y + self.b
         return self._activate(x, y)
 
     def _activate(self, x: Array, y: Array, timestep: Array | None = None) -> Array:
         """Apply the activation, timestep, and residual to the affine output."""
-        branch = self._activated_branch(x, y)
+        if not self.autocast_output and y.dtype != x.dtype:
+            y = array_api_compat.array_namespace(y).astype(y, x.dtype)
+        branch = self._activation(y)
         if self.idt is not None:
-            if timestep is None:
-                timestep = xp_asarray_nodetach(
-                    array_api_compat.array_namespace(x),
-                    self.idt,
-                    device=array_api_compat.device(x),
-                )
-            branch = branch * timestep
+            branch = branch * (self.idt if timestep is None else timestep)
         return self.add_residual(x, branch)
 
     def add_residual(self, x: Array, y: Array) -> Array:
@@ -376,115 +345,6 @@ class NativeLayer(WeightedLayer):
             xp = array_api_compat.array_namespace(x)
             return y + xp.concat([x, x], axis=-1)
         return y
-
-    def _activated_branch(self, x: Array, y: Array) -> Array:
-        xp = array_api_compat.array_namespace(x)
-        if y.dtype != x.dtype:
-            # NumPy matrix multiplication can promote bfloat16 inputs.
-            y = xp.astype(y, x.dtype)
-        return get_activation_fn(self.activation_function)(y)
-
-
-def silu_transition(name: str) -> tuple[float, float, float]:
-    """Return the threshold, slope and value for a smooth SiLU-to-tanh join."""
-    _, separator, value = name.partition(":")
-    try:
-        threshold = float(value) if separator else 3.0
-    except ValueError as exc:
-        raise ValueError(f"Expected a numeric SiLU threshold in {name!r}.") from exc
-    if not math.isfinite(threshold):
-        raise ValueError(f"Expected a finite SiLU threshold in {name!r}.")
-    tail = math.exp(-abs(threshold))
-    sigmoid = (1.0 if threshold >= 0 else tail) / (1.0 + tail)
-    value = threshold * sigmoid
-    return threshold, sigmoid + value * (1.0 - sigmoid), value
-
-
-def _activation_precision(fn: Callable[[Array], Array]) -> Callable[[Array], Array]:
-    """Evaluate transcendental functions in at least FP32 and restore the input dtype."""
-
-    def apply(x: Array) -> Array:
-        if not is_half_precision(x.dtype):
-            return fn(x)
-        xp = array_api_compat.array_namespace(x)
-        return xp.astype(fn(xp.astype(x, xp.float32)), x.dtype)
-
-    return apply
-
-
-def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
-    """Resolve an activation function for Array API inputs."""
-    name = canonical_activation(activation_function)
-    if name == "tanh":
-
-        def fn(x: Array) -> Array:
-            xp = array_api_compat.array_namespace(x)
-            return xp.tanh(x)
-
-        return fn
-    elif name == "relu":
-
-        def fn(x: Array) -> Array:
-            xp = array_api_compat.array_namespace(x)
-            # https://stackoverflow.com/a/47936476/9567349
-            return x * xp.astype(x > 0, x.dtype)
-
-        return fn
-    elif name == "gelu":
-
-        def fn(x: Array) -> Array:
-            xp = array_api_compat.array_namespace(x)
-            return 0.5 * x * (1 + xp.tanh(GELU_SCALE * (x + GELU_CUBIC * x**3)))
-
-        return _activation_precision(fn)
-    elif name == "gelu_erf":
-
-        def fn(x: Array) -> Array:
-            xp = array_api_compat.array_namespace(x)
-            # Exact GELU, x * Phi(x). deepmd's "gelu"/"gelu_tf" are the tanh
-            # approximation, which differs from this by up to 4.7e-4 per element.
-            return 0.5 * x * (1 + xp_erf(x / xp.sqrt(xp.asarray(2.0, dtype=x.dtype))))
-
-        return _activation_precision(fn)
-    elif name == "relu6":
-
-        def fn(x: Array) -> Array:
-            xp = array_api_compat.array_namespace(x)
-            return xp.where(
-                x < 0, xp.full_like(x, 0), xp.where(x > 6, xp.full_like(x, 6), x)
-            )
-
-        return fn
-    elif name == "softplus":
-        return softplus_t
-    elif name == "sigmoid":
-        return xp_sigmoid
-    elif name == "silu":
-
-        def fn(x: Array) -> Array:
-            return x * xp_sigmoid(x)
-
-        return fn
-    elif name == "silut":
-        threshold, slope, const = silu_transition(activation_function)
-
-        def fn(x: Array) -> Array:
-            xp = array_api_compat.array_namespace(x)
-            return xp.where(
-                x < threshold,
-                x * xp_sigmoid(x),
-                xp.tanh(slope * (x - threshold)) + const,
-            )
-
-        return _activation_precision(fn)
-    elif name == "linear":
-
-        def fn(x: Array) -> Array:
-            return x
-
-        return fn
-    else:
-        raise NotImplementedError(activation_function)
 
 
 class LayerNorm(WeightedLayer):
@@ -591,7 +451,7 @@ class LayerNorm(WeightedLayer):
     def dim_out(self) -> int:
         return self.w.shape[0]
 
-    def call(self, x: Array) -> Array:
+    def forward(self, x: Array) -> Array:
         """Normalize half-precision features in FP32 and round after the affine map."""
         xp = array_api_compat.array_namespace(x)
         dtype = x.dtype
@@ -610,19 +470,30 @@ class LayerNorm(WeightedLayer):
         return xp.astype(result, dtype) if promote else result
 
 
-class NativeNet(NativeOP):
+def layer_operations(network: torch.nn.Module) -> tuple:
+    """Read activations and residual connections from the instantiated layers."""
+    return tuple(
+        (
+            name,
+            layer.activation_function,
+            getattr(layer, "resnet", None),
+            getattr(layer, "autocast_output", False),
+        )
+        for name, layer in network.named_modules()
+        if hasattr(layer, "activation_function")
+    )
+
+
+class NativeNet(torch.nn.Module):
     """Ordered layers initialized from modules or portable layer records."""
 
     layer_cls = NativeLayer
 
     def __init__(self, layers: Sequence[NativeLayer | dict] | None = None) -> None:
         super().__init__()
-        self.layers = module_list(
-            self,
-            [
-                self.layer_cls.deserialize(layer) if isinstance(layer, dict) else layer
-                for layer in layers or ()
-            ],
+        self.layers = torch.nn.ModuleList(
+            self.layer_cls.deserialize(layer) if isinstance(layer, dict) else layer
+            for layer in layers or ()
         )
         self.check_shape_consistency()
 
@@ -660,7 +531,7 @@ class NativeNet(NativeOP):
                     f"{ii + 1} input ({expected})."
                 )
 
-    def call(self, x: Array) -> Array:
+    def forward(self, x: Array) -> Array:
         """Apply all layers in order. An empty network returns its input."""
         for layer in self.layers:
             x = layer(x)
@@ -676,14 +547,13 @@ class NativeNet(NativeOP):
         """Apply the output layer to the hidden representation."""
         return self.layers[-1](x)
 
+    @torch.no_grad()
     def clear(self) -> None:
         """Clear the network parameters to zero."""
         for layer in self.layers:
-            xp = array_api_compat.array_namespace(layer.w)
-            for name in ("w", "b", "idt"):
-                value = getattr(layer, name)
+            for value in (layer.w, layer.b, layer.idt):
                 if value is not None:
-                    layer.set_weight(name, xp.zeros_like(value))
+                    value.zero_()
 
 
 class EmbeddingNet(NativeNet):
@@ -908,6 +778,13 @@ class ExpertLayer(ExpertWeights, NativeLayer):
 
     PLAIN = NativeLayer
 
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield from super().parameter_roles()
+        if self.trainable and self.element_bias is not None:
+            yield self.element_bias, "adam"
+        if self.trainable and self.expert_bias is not None:
+            yield self.expert_bias, "adam"
+
     def _set_expert_weight(self, name: str, value: Array | None) -> None:
         self.set_weight(name, value)
 
@@ -917,7 +794,7 @@ class ExpertLayer(ExpertWeights, NativeLayer):
     def _plain_bias(self) -> Any:
         return self.b
 
-    def call(self, x: Any, weights: Any) -> Any:
+    def forward(self, x: Any, weights: Any) -> Any:
         """
         Evaluate the layer with the weight of every row.
 
@@ -982,7 +859,7 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
     def _expert_members(self) -> list[str]:
         return ["layers"]
 
-    def call(self, x: Array, route: Any) -> Array:
+    def forward(self, x: Array, route: Any) -> Array:
         """
         Forward pass with the weights of a route.
 
@@ -1051,7 +928,7 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
         return data
 
 
-class NetworkCollection:
+class NetworkCollection(torch.nn.Module):
     """A collection of networks for multiple elements.
 
     The number of dimensions for types might be 0, 1, or 2.
@@ -1083,17 +960,21 @@ class NetworkCollection:
         network_type: str = "network",
         networks: Sequence[NativeNet | dict | None] = (),
     ) -> None:
+        super().__init__()
         self.ndim = ndim
         self.ntypes = ntypes
         self.network_type = self.NETWORK_TYPE_MAP[network_type]
-        self._bind_networks(module_list(self, [None] * (ntypes**ndim)))
+        self._module_networks = torch.nn.ModuleList([None] * (ntypes**ndim))
         for ii, network in enumerate(networks):
             self[ii] = network
         if len(networks) and all(net is not None for net in networks):
             self.check_completeness()
 
-    def _bind_networks(self, networks: list[NativeNet | None]) -> None:
-        self._networks = networks
+    def __len__(self) -> int:
+        return len(self._module_networks)
+
+    def __iter__(self) -> Iterator[torch.nn.Module | None]:
+        return iter(self._module_networks)
 
     def check_completeness(self) -> None:
         """Check whether the collection is complete.
@@ -1131,14 +1012,14 @@ class NetworkCollection:
         return sum(index * self.ntypes**axis for axis, index in enumerate(key))
 
     def __getitem__(self, key: int | tuple[int, ...] | str) -> Any:
-        return self._networks[self.slot_index(key)]
+        return self._module_networks[self.slot_index(key)]
 
     def __setitem__(self, key: int | tuple[int, ...] | str, value: Any) -> None:
         if isinstance(value, dict):
             value = self.network_type.deserialize(value)
         elif value is not None and not isinstance(value, self.network_type):
             raise TypeError(value)
-        self._networks[self.slot_index(key)] = value
+        self._module_networks[self.slot_index(key)] = value
 
     def serialize(self) -> dict:
         """Preserve empty slots and the registered network type."""
@@ -1150,9 +1031,7 @@ class NetworkCollection:
             "ndim": self.ndim,
             "ntypes": self.ntypes,
             "network_type": network_type_name,
-            "networks": [
-                nn.serialize() if nn is not None else None for nn in self._networks
-            ],
+            "networks": [nn.serialize() if nn is not None else None for nn in self],
         }
 
     @classmethod

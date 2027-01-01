@@ -1,26 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Isolated-atom reference of a DPA4 model on the graph route.
+"""Electronic and magnetic reference states in DPA4 atomic energies."""
 
-Each reference atom uses the charge and multiplicity specified in the preset
-or the model defaults. Unless the preset supplies a spin moment, the neutral
-ground-state atom contributes one Bohr magneton per unpaired electron.
-An isolated atom under these conditions contributes exactly its bias. A cluster
-differs from the unreferenced model by the sum of isolated-atom predictions.
-"""
-
-from pathlib import (
-    Path,
-)
-
-import numpy as np
 import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
-)
-from deepmd.dpmodel.elements.vacuum_reference import (
-    reference_spin,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -35,78 +20,85 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.target import (
+    kernel_target,
+)
 from deepmd.execution.vacuum import (
     fused_atom_bias,
 )
-from deepmd.infer import (
-    DeepPot,
-)
 
+from ...cases.models.dpa4 import (
+    dpa4_model_config,
+)
 from ...cases.models.vacuum_reference import (
     BIAS,
     CONFIG,
     PRESET,
-    TYPE_MAP,
+)
+from ..export.export_helpers import (
+    check_graph_export,
 )
 from ..support.dpa4_parity import (
     message_sensitive_descriptor,
 )
 
 
-def make_model(vacuum_ref: bool, preset: bool | dict = True) -> EnergyModel:
-    config = {
-        **CONFIG,
-        "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": vacuum_ref},
-    }
-    if preset:
-        config["preset_out_bias"] = PRESET if preset is True else preset
-    return _initialized_model(config)
-
-
-def _initialized_model(config: dict) -> EnergyModel:
-    model = get_model(config)
-    model.atomic_model.descriptor = message_sensitive_descriptor(
-        model.atomic_model.descriptor, seed=3
+def make_model(vacuum_ref: bool = True, **options: dict | None) -> EnergyModel:
+    model = get_model(
+        {
+            **CONFIG,
+            "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": vacuum_ref},
+            "preset_out_bias": PRESET,
+            **options,
+        }
     )
-    fitting = model.atomic_model.fitting_net
-    with torch.no_grad():
-        fitting.bias_atom_e.copy_(
-            torch.as_tensor(BIAS, dtype=fitting.bias_atom_e.dtype)
+    model.atomic_model.descriptor = message_sensitive_descriptor(
+        model.get_descriptor(), seed=3
+    )
+    bias = model.get_fitting_net().bias_atom_e
+    bias.copy_(torch.as_tensor(BIAS, device=bias.device))
+    return model.eval()
+
+
+def cluster() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pair distinct frame conditions with permutations of the same elements."""
+    generator = torch.Generator(device=env.DEVICE).manual_seed(4)
+    coord = (
+        torch.randn(
+            2, 6, 3, generator=generator, device=env.DEVICE, dtype=torch.float64
         )
-    return model.to(env.DEVICE).eval()
-
-
-def tensor(array: np.ndarray, dtype: torch.dtype = torch.float64) -> torch.Tensor:
-    return torch.as_tensor(array, dtype=dtype, device=env.DEVICE)
+        * 1.2
+    )
+    types = torch.tensor([[0, 1, 1, 0, 1, 0], [1, 1, 0, 0, 1, 0]], device=coord.device)
+    state = coord.new_tensor([[0, 1], [1, 2]])
+    spin = torch.randn(
+        coord.shape, generator=generator, device=coord.device, dtype=coord.dtype
+    )
+    return coord, types, state, spin * (types == 0)[..., None]
 
 
 def atom_energies(
     model: EnergyModel,
-    coord: np.ndarray,
-    atype: np.ndarray,
-    charge_spin: np.ndarray,
-    spin: np.ndarray,
-) -> np.ndarray:
-    ret = model.call_common(
-        tensor(coord),
-        tensor(atype, torch.long),
-        None,
-        charge_spin=tensor(charge_spin),
-        spin=tensor(spin),
-    )
-    return ret["energy"][..., 0].detach().cpu().numpy()
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    charge_spin: torch.Tensor,
+    spin: torch.Tensor,
+) -> torch.Tensor:
+    return model.call_common(
+        coord,
+        atype,
+        charge_spin=charge_spin,
+        spin=spin,
+        request=frozenset({"atom_energy"}),
+    )["energy"][..., 0]
 
 
-@pytest.mark.parametrize("vacuum_ref", [False, True])  # isolated-atom reference
+@pytest.mark.parametrize("vacuum_ref", [False, True])
 def test_non_spin_atomic_model_ignores_unused_spin(vacuum_ref: bool) -> None:
     """The statistics graph ignores spin inputs unused by its descriptor."""
-    config = {
-        **CONFIG,
-        "descriptor": {**CONFIG["descriptor"], "use_spin": None},
-        "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": vacuum_ref},
-        "preset_out_bias": PRESET,
-    }
-    model = _initialized_model(config)
+    model = make_model(
+        vacuum_ref=vacuum_ref, descriptor={**CONFIG["descriptor"], "use_spin": None}
+    )
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
     )
@@ -114,8 +106,8 @@ def test_non_spin_atomic_model_ignores_unused_spin(vacuum_ref: bool) -> None:
     graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
     graph.edge_vec.requires_grad_(True)
     atype = atype.reshape(-1)
-    expected = model.atomic_model.forward_common_atomic_graph(graph, atype)
-    actual = model.atomic_model.forward_common_atomic_graph(
+    expected = model.atomic_model(graph, atype)
+    actual = model.atomic_model(
         graph, atype, spin=torch.ones_like(coord).reshape(-1, 3)
     )
     torch.testing.assert_close(actual["energy"], expected["energy"], rtol=0, atol=0)
@@ -126,62 +118,36 @@ def test_non_spin_atomic_model_ignores_unused_spin(vacuum_ref: bool) -> None:
 
 
 def test_isolated_atoms_and_reference_subtraction() -> None:
-    rng = np.random.default_rng(0)
-    coord = rng.normal(size=(2, 6, 3)) * 1.2
-    atype = np.array([[0, 1, 1, 0, 1, 0], [1, 1, 0, 0, 1, 0]])
-    charge_spin = np.array([[0.0, 1.0], [1.0, 2.0]])
-    spin = rng.normal(size=(2, 6, 3)) * (atype == 0)[..., None]
-    iso_coord = np.zeros((2, 1, 3))
-    iso_atype = np.array([[0], [1]])
-    vac = make_model(True)
-    ref = make_model(False)
-    # the preset names no condition, so the reference is the default one
-    iso_charge_spin = vac.atomic_model.vacuum_charge_spin.cpu().numpy()
-    iso_spin = reference_spin(TYPE_MAP)[:, None, :]
+    """Every site loses the isolated prediction at the model's default state."""
+    coord, types, state, spin = cluster()
+    isolated = coord.new_zeros(2, 1, 3)
+    species = types.new_tensor([[0], [1]])
+    default = coord.new_tensor([[0, 1], [0, 1]])
+    # Neutral oxygen and hydrogen carry two and one unpaired electrons.
+    ground = coord.new_tensor([[[0, 0, 2]], [[0, 0, 1]]])
+    bias = torch.as_tensor(BIAS, device=coord.device)
+    plain = make_model(False)
+    direct = atom_energies(plain, coord, types, state, spin)
+    reference = atom_energies(plain, isolated, species, default, ground)
+    expected = direct - (reference - bias)[:, 0][types]
+    assert (reference - bias).abs().max() > 1e-8
 
-    np.testing.assert_array_equal(iso_charge_spin, [[0.0, 1.0], [0.0, 1.0]])
-    isolated = atom_energies(vac, iso_coord, iso_atype, iso_charge_spin, iso_spin)
-    np.testing.assert_allclose(isolated, BIAS, rtol=1e-10, atol=1e-10)
-    # the reference removes the isolated-atom network output of every atom,
-    # whatever the charge, spin and geometry of the cluster
-    e_vac = atom_energies(vac, coord, atype, charge_spin, spin)
-    e_ref = atom_energies(ref, coord, atype, charge_spin, spin)
-    iso_ref = atom_energies(ref, iso_coord, iso_atype, iso_charge_spin, iso_spin)[:, 0]
-    expected = e_ref - (iso_ref - BIAS[:, 0])[atype]
-    np.testing.assert_allclose(e_vac, expected, rtol=1e-10, atol=1e-10)
-    # the conditioning is essential: a differently conditioned isolated atom
-    # carries a learned deviation from the bias
-    other = atom_energies(
-        vac,
-        iso_coord,
-        iso_atype,
-        np.array([[0.0, 1.0], [0.0, 1.0]]),
-        np.zeros((2, 1, 3)),
-    )
-    assert np.abs(other[0, 0] - BIAS[0, 0]) > 1e-8
+    model = make_model()
+    for folded in (False, True):
+        if folded:
+            model.fold_vacuum_reference()
+            assert not model.get_fitting_net().vacuum_ref
+        actual = atom_energies(model, coord, types, state, spin)
+        single = atom_energies(model, isolated, species, default, ground)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(single, bias, rtol=1e-10, atol=1e-10)
 
-    vac.fold_vacuum_reference()
-    assert not vac.atomic_model.fitting_net.vacuum_ref
-    np.testing.assert_allclose(
-        atom_energies(vac, coord, atype, charge_spin, spin),
-        e_vac,
-        rtol=1e-10,
-        atol=1e-10,
-    )
-    np.testing.assert_allclose(
-        atom_energies(vac, iso_coord, iso_atype, iso_charge_spin, iso_spin),
-        isolated,
-        rtol=1e-10,
-        atol=1e-10,
-    )
-
-    # A fitted bias carries no reference even when the feature is requested.
-    unreferenced = make_model(True, preset=False)
-    fitting = unreferenced.atomic_model.fitting_net
-    assert not fitting.vacuum_ref and not fitting.needs_vacuum_descriptor()
-    np.testing.assert_allclose(
-        atom_energies(unreferenced, coord, atype, charge_spin, spin),
-        e_ref,
+    # The fitted bias alone carries no reference, even if subtraction is requested.
+    unreferenced = make_model(preset_out_bias=None)
+    assert not unreferenced.get_fitting_net().needs_vacuum_descriptor()
+    torch.testing.assert_close(
+        atom_energies(unreferenced, coord, types, state, spin),
+        direct,
         rtol=1e-12,
         atol=1e-12,
     )
@@ -191,7 +157,7 @@ def test_additive_bias_matches_folded_reference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fused evaluation subtracts independent site and on-site terms exactly once."""
-    atomic = make_model(True).atomic_model
+    atomic = make_model().atomic_model
     descriptor = atomic.descriptor
     original = fused_atom_bias(atomic, atomic)
     call_graph = descriptor.call_graph
@@ -217,70 +183,36 @@ def test_additive_bias_matches_folded_reference(
     torch.testing.assert_close(fused_atom_bias(atomic, atomic), expected)
 
 
-def test_reference_atom_takes_the_spin_moment_of_the_preset() -> None:
-    """An isolated atom carries its preset energy at the moment named with it."""
-    moment = 1.25
-    preset = {"energy": {"O": {"value": float(BIAS[0, 0]), "spin": moment}, "H": 0.5}}
-    model = make_model(True, preset)
-    iso_coord = np.zeros((2, 1, 3))
-    iso_atype = np.array([[0], [1]])
-    iso_charge_spin = model.atomic_model.vacuum_charge_spin.cpu().numpy()
-    # the direction of the moment is immaterial for an isolated atom
-    named = np.array([[[moment, 0.0, 0.0]], [[0.0, 0.0, 0.0]]])
-    ground = reference_spin(TYPE_MAP)[:, None, :]
-
-    def energies(spin: np.ndarray) -> np.ndarray:
-        return atom_energies(model, iso_coord, iso_atype, iso_charge_spin, spin)[:, 0]
-
-    np.testing.assert_allclose(energies(named), BIAS[:, 0], rtol=1e-10, atol=1e-10)
-    # the unpaired-electron count is another moment, with a learned deviation
-    assert abs(energies(ground)[0] - BIAS[0, 0]) > 1e-8
-    # the record keeps the moment, and the fold evaluates the reference at it
-    restored = EnergyModel.deserialize(model.serialize()).to(env.DEVICE).eval()
-    np.testing.assert_array_equal(
-        restored.atomic_model.vacuum_spin.cpu().numpy()[:, 2], [moment, 1.0]
-    )
-    model.fold_vacuum_reference()
-    np.testing.assert_allclose(energies(named), BIAS[:, 0], rtol=1e-10, atol=1e-10)
-
-
-def test_reference_condition_named_by_the_preset() -> None:
-    """A table that names the state of its isolated atoms sets the reference."""
+def test_preset_conditions_survive_roundtrip_and_folding() -> None:
+    """An isolated atom recovers its bias only at the specified state and moment."""
     preset = {
         "energy": {
-            "O": {"value": float(BIAS[0, 0]), "charge": 0, "multiplicity": 3},
-            "H": {"value": float(BIAS[1, 0]), "charge": 0, "multiplicity": 2},
+            "O": {"value": -3.0, "charge": 0, "multiplicity": 3, "spin": 1.25},
+            "H": {"value": 0.5, "charge": 0, "multiplicity": 2},
         }
     }
-    model = make_model(True, preset)
-    np.testing.assert_array_equal(
-        model.atomic_model.vacuum_charge_spin.cpu().numpy(),
-        [[0.0, 3.0], [0.0, 2.0]],
+    model = make_model(preset_out_bias=preset)
+    restored = EnergyModel.deserialize(model.serialize()).eval()
+    bias = torch.as_tensor(BIAS, device=env.DEVICE)
+    coord = bias.new_zeros(2, 1, 3)
+    types = torch.tensor([[0], [1]], device=bias.device)
+    state = bias.new_tensor([[0, 3], [0, 2]])
+    # Isolated energy is independent of the direction of the reference moment.
+    spin = bias.new_tensor([[[1.25, 0, 0]], [[0, 0, 1]]])
+    torch.testing.assert_close(restored.atomic_model.vacuum_charge_spin, state)
+    torch.testing.assert_close(
+        restored.atomic_model.vacuum_spin[:, 2], spin.new_tensor([1.25, 1])
     )
-    iso_coord = np.zeros((2, 1, 3))
-    iso_atype = np.array([[0], [1]])
-    iso_spin = reference_spin(TYPE_MAP)[:, None, :]
-    # an isolated atom in the named state has exactly its preset energy
-    np.testing.assert_allclose(
-        atom_energies(
-            model, iso_coord, iso_atype, np.array([[0.0, 3.0], [0.0, 2.0]]), iso_spin
-        ),
-        BIAS[:, 0][:, None],
-        rtol=1e-10,
-        atol=1e-10,
-    )
-    # the named state, not the frame condition, is the reference: a frame in
-    # the default condition is a learned deviation from it
-    other = atom_energies(
-        model, iso_coord, iso_atype, np.array([[0.0, 1.0]] * 2), iso_spin
-    )
-    assert np.all(np.abs(other[:, 0] - BIAS[:, 0]) > 1e-8)
-    # the record keeps the condition, so a rebuild references the same atoms
-    restored = EnergyModel.deserialize(model.serialize()).to(env.DEVICE).eval()
-    np.testing.assert_array_equal(
-        restored.atomic_model.vacuum_charge_spin.cpu().numpy(),
-        [[0.0, 3.0], [0.0, 2.0]],
-    )
+    other = atom_energies(restored, coord, types, state.new_tensor([[0, 1]] * 2), spin)
+    assert torch.all((other - bias).abs() > 1e-8)
+    ground = spin.clone()
+    ground[0, 0, 0] = 2.0
+    other = atom_energies(restored, coord, types, state, ground)
+    assert (other[0, 0] - bias[0, 0]).abs() > 1e-8
+    restored.fold_vacuum_reference()
+    for potential in (model, restored):
+        energy = atom_energies(potential, coord, types, state, spin)
+        torch.testing.assert_close(energy, bias, rtol=1e-10, atol=1e-10)
 
 
 def test_default_reference_for_non_element_types() -> None:
@@ -298,13 +230,10 @@ def test_default_reference_for_non_element_types() -> None:
         "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": True},
     }
     model = get_model(config)
-    np.testing.assert_array_equal(
-        model.atomic_model.vacuum_charge_spin.cpu().numpy(),
-        [[0.0, 1.0], [0.0, 1.0]],
-    )
-    np.testing.assert_array_equal(
-        model.atomic_model.vacuum_spin[1].cpu().numpy(), [0.0, 0.0, 4.0]
-    )
+    state = model.atomic_model.vacuum_charge_spin
+    spin = model.atomic_model.vacuum_spin
+    torch.testing.assert_close(state, state.new_tensor([[0, 1], [0, 1]]))
+    torch.testing.assert_close(spin[1], spin.new_tensor([0, 0, 4]))
 
 
 def test_fold_after_removing_the_only_preset_element() -> None:
@@ -320,173 +249,86 @@ def test_fold_after_removing_the_only_preset_element() -> None:
     model.change_type_map(["H"])
     restored = EnergyModel.deserialize(model.serialize()).to(env.DEVICE).eval()
     restored.fold_vacuum_reference()
+    coord = torch.zeros((1, 1, 3), device=env.DEVICE, dtype=torch.float64)
     energy = atom_energies(
         restored,
-        np.zeros((1, 1, 3)),
-        np.array([[0]]),
-        np.array([[0.0, 1.0]]),
-        np.zeros((1, 1, 3)),
+        coord,
+        torch.zeros((1, 1), device=coord.device, dtype=torch.long),
+        coord.new_tensor([[0, 1]]),
+        torch.zeros_like(coord),
     )
-    np.testing.assert_allclose(energy, 0.0, atol=1e-6)
+    torch.testing.assert_close(energy, torch.zeros_like(energy), rtol=0, atol=1e-6)
 
 
-def test_fold_vacuum_reference_keeps_cpu_residency(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Folding on CPU must leave every parameter and buffer on CPU.
-
-    Export moves the model to the CPU tracing device before folding. The fold
-    replaces ``bias_atom_e`` (and may set ``vacuum_table``) through numpy
-    assignment; those buffers must not jump back to ``env.DEVICE``.
-    """
-    model = make_model(True).to("cpu")
-    monkeypatch.setattr(env, "DEVICE", torch.device("meta"))
-    model.fold_vacuum_reference()
-    assert not model.atomic_model.fitting_net.vacuum_ref
-    for name, tensor in model.named_parameters():
-        assert tensor.device.type == "cpu", name
-    for name, tensor in model.named_buffers():
-        if tensor is None:
-            continue
+def test_fold_vacuum_reference_keeps_cpu_residency() -> None:
+    """The fold keeps the tracing model on CPU even under a different target."""
+    model = make_model().cpu()
+    with kernel_target(torch.device("meta")):
+        model.fold_vacuum_reference()
+    assert not model.get_fitting_net().vacuum_ref
+    for name, tensor in (*model.named_parameters(), *model.named_buffers()):
         assert tensor.device.type == "cpu", name
 
 
 def test_appended_and_isolated_frames_share_the_vacuum_descriptor() -> None:
     """The reference rows appended to a graph equal the single-atom-frame descriptor."""
-    model = make_model(vacuum_ref=True)
-    am = model.atomic_model
-    rng = np.random.default_rng(5)
-    coord = torch.as_tensor(
-        rng.normal(size=(1, 4, 3)) * 1.2, dtype=torch.float64, device=env.DEVICE
+    atomic = make_model().atomic_model
+    coord, types, state, spin = cluster()
+    graph = build_neighbor_graph(coord, types, None, atomic.get_rcut(), with_csr=True)
+    graph, all_types, state, moments = atomic.append_vacuum_frames(
+        graph, types.flatten(), state, spin.flatten(0, 1)
     )
-    atype = torch.as_tensor([[0, 1, 1, 0]], dtype=torch.long, device=env.DEVICE)
-    graph = build_neighbor_graph(
-        coord, atype, None, CONFIG["descriptor"]["rcut"], with_csr=True
-    )
-    charge_spin = torch.as_tensor([[0.0, 1.0]], dtype=torch.float64, device=env.DEVICE)
-    spin = torch.as_tensor(
-        rng.normal(size=(4, 3)), dtype=torch.float64, device=env.DEVICE
-    )
-    graph, atype_all, charge_spin, spin = am.append_vacuum_frames(
-        graph, atype.reshape(-1), charge_spin, spin
-    )
-    gg = am.descriptor.call_graph(
+    features = atomic.descriptor.call_graph(
         graph,
-        atype_all,
-        type_embedding=am.descriptor.graph_type_embedding_table(),
-        spin=spin,
-        charge_spin=charge_spin,
+        all_types,
+        type_embedding=atomic.descriptor.graph_type_embedding_table(),
+        spin=moments,
+        charge_spin=state,
     ).invariant
-    np.testing.assert_allclose(
-        gg[4:].detach().cpu().numpy(),
-        am.vacuum_descriptor().detach().cpu().numpy(),
-        rtol=1e-12,
-        atol=1e-12,
+    torch.testing.assert_close(
+        features[types.numel() :], atomic.vacuum_descriptor(), rtol=1e-12, atol=1e-12
     )
 
 
-def freeze_model(tmp_path: Path, numb_fparam: int) -> tuple[EnergyModel, Path]:
-    """Freeze a vacuum-referenced model without charge/spin conditioning."""
-    import copy
-
-    from deepmd.execution.bindings.state import (
-        ModelState,
+@pytest.mark.parametrize("numb_fparam", [0, 1], ids=["static", "frame-conditioned"])
+def test_export_vacuum_reference(numb_fparam: int) -> None:
+    """Export folds the static part of the reference and leaves the source intact."""
+    config = dpa4_model_config()
+    config["fitting_net"].update(vacuum_ref=True, numb_fparam=numb_fparam)
+    model = make_model(
+        descriptor=config["descriptor"], fitting_net=config["fitting_net"]
     )
-    from deepmd.export.checkpoint import (
-        export_checkpoint,
+    bias = torch.as_tensor(BIAS, device=env.DEVICE)
+    # The first O-H pair interacts. The last two atoms lie outside every cutoff.
+    coord = bias.new_tensor(
+        [[[0, 0, 0], [1.2, 0.3, 0], [10, 0, 0], [20, 0, 0]]]
+    ).repeat(2, 1, 1)
+    types = torch.tensor([[0, 1, 0, 1]] * 2, device=coord.device)
+    frame = coord.new_tensor([[0.3], [-1.1]]) if numb_fparam else None
+    expected = model(coord, types, fparam=frame, request=frozenset({"atom_energy"}))
+    program, inputs = check_graph_export(
+        model, coord, types, fparam=frame, output_keys=("energy", "atom_energy")
     )
-
-    config = copy.deepcopy(CONFIG)
-    for key in ("use_spin", "add_chg_spin_ebd", "default_chg_spin"):
-        config["descriptor"].pop(key)
-    config["fitting_net"].update({"vacuum_ref": True, "numb_fparam": numb_fparam})
-    config["preset_out_bias"] = PRESET
-    model = _initialized_model(config)
-    wrapper = ModelState(model, model_params=copy.deepcopy(config))
-    ckpt = tmp_path / "vacuum.pt"
-    torch.save({"model": wrapper.state_dict()}, ckpt)
-    frozen = tmp_path / "vacuum.pte"
-    export_checkpoint(model=str(ckpt), output=str(frozen))
-    return model, frozen
-
-
-def eager_energies(
-    model: EnergyModel,
-    coord: np.ndarray,
-    atype: np.ndarray,
-    fparam: np.ndarray | None = None,
-) -> np.ndarray:
-    kwargs = {}
-    if fparam is not None:
-        kwargs["fparam"] = tensor(fparam)
-    ret = model.call_common(
-        tensor(coord),
-        tensor(atype[None], torch.long),
-        None,
-        **kwargs,
+    actual = program(*inputs.args)["atom_energy"].reshape(2, 4, 1)
+    torch.testing.assert_close(actual, expected["atom_energy"], rtol=1e-8, atol=1e-8)
+    torch.testing.assert_close(
+        actual[:, 2:], bias.expand(2, -1, -1), rtol=1e-8, atol=1e-8
     )
-    return ret["energy"][..., 0].detach().cpu().numpy().reshape(-1)
-
-
-@pytest.mark.parametrize("numb_fparam", [0, 1])
-def test_freeze_vacuum_reference(tmp_path: Path, numb_fparam: int) -> None:
-    """The graph uses a static bias or a frame-conditioned reference table."""
-    from deepmd.execution.bindings.models import (
-        BaseModel,
-    )
-    from deepmd.export.serialization import (
-        serialize_from_file,
-    )
-
-    model, frozen = freeze_model(tmp_path, numb_fparam)
-    # The portable record must retain the original bias for subsequent exports.
-    data = serialize_from_file(str(frozen))
-    restored = BaseModel.deserialize(data["model"])
-    fitting = restored.atomic_model.fitting_net
+    if numb_fparam:
+        assert not torch.allclose(actual[0, :2], actual[1, :2])
+    fitting = model.get_fitting_net()
     assert fitting.needs_vacuum_descriptor()
-    np.testing.assert_allclose(fitting.bias_atom_e.detach().cpu().numpy(), BIAS)
-
-    coord = np.random.default_rng(2).normal(size=(1, 6, 3)) * 1.2
-    atype = np.array([0, 1, 1, 0, 1, 0])
-    conditions = (np.array([[0.3]]), np.array([[-1.1]])) if numb_fparam else (None,)
-    with DeepPot(str(frozen)) as dp:
-        assert dp.session.get_ntypes() == 2
-        for fparam in conditions:
-            for itype in range(2):
-                _, _, _, atom_energy, _ = dp.eval(
-                    np.zeros((1, 1, 3)),
-                    None,
-                    np.array([itype]),
-                    atomic=True,
-                    fparam=fparam,
-                )
-                np.testing.assert_allclose(
-                    atom_energy.reshape(-1), BIAS[itype], rtol=1e-8, atol=1e-8
-                )
-            _, _, _, atom_energy, _ = dp.eval(
-                coord, None, atype, atomic=True, fparam=fparam
-            )
-            np.testing.assert_allclose(
-                atom_energy.reshape(-1),
-                eager_energies(model, coord, atype, fparam),
-                rtol=1e-8,
-                atol=1e-8,
-            )
+    torch.testing.assert_close(fitting.bias_atom_e, bias, rtol=0, atol=0)
 
 
 def test_reference_rows_follow_a_padded_node_axis() -> None:
     """Padding nodes after the real frames leave the reference conditioning intact."""
-    rng = np.random.default_rng(4)
-    coord = tensor(rng.normal(size=(2, 6, 3)) * 1.2)
-    atype = tensor(np.array([[0, 1, 1, 0, 1, 0], [1, 1, 0, 0, 1, 0]]), torch.long)
-    charge_spin = tensor(np.array([[0.0, 1.0], [1.0, 2.0]]))
-    spin = tensor(rng.normal(size=(2, 6, 3)) * (atype.cpu().numpy() == 0)[..., None])
-    model = make_model(True)
-    atomic_model = model.atomic_model
-    graph = build_neighbor_graph(coord, atype, None, CONFIG["descriptor"]["rcut"])
+    coord, atype, charge_spin, spin = cluster()
+    atomic_model = make_model().atomic_model
+    graph = build_neighbor_graph(coord, atype, None, atomic_model.get_rcut())
     atype_flat = atype.reshape(-1)
     spin_flat = spin.reshape(-1, 3).requires_grad_()
-    reference = atomic_model.forward_common_atomic_graph(
+    reference = atomic_model(
         graph, atype_flat, charge_spin=charge_spin, spin=spin_flat
     )["energy"]
 
@@ -495,7 +337,7 @@ def test_reference_rows_follow_a_padded_node_axis() -> None:
         torch.int8
     )
     spin_padded = torch.cat([spin_flat, spin_flat.new_full((3, 3), torch.nan)])
-    padded = atomic_model.forward_common_atomic_graph(
+    padded = atomic_model(
         graph, atype_padded, charge_spin=charge_spin, spin=spin_padded
     )["energy"]
     count = atype_flat.numel()

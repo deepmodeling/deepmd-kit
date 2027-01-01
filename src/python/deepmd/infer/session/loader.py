@@ -20,6 +20,9 @@ from typing import (
     Any,
 )
 
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.execution.bindings.records import (
     restore_feature_model,
 )
@@ -45,9 +48,6 @@ from deepmd.execution.programs.metadata import (
 )
 from deepmd.execution.runtime import (
     torch,
-)
-from deepmd.execution.runtime.device import (
-    resolve_device,
 )
 from deepmd.execution.runtime.policy import (
     infer_activation_checkpointing,

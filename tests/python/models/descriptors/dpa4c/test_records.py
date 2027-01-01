@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPA4C input validation and portable records."""
+"""DPA4C input validation and versioned records."""
 
 from typing import (
     Any,
@@ -7,19 +7,22 @@ from typing import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
+from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn import (
+from deepmd.execution.descriptors.dpa4c_nn import (
     OrderedPairFiLM,
 )
 
+from .....cases.models.dpa4c import (
+    activate_blocks,
+)
 from .support import (
     BLOCK_CONFIG,
     CONFIG,
     evaluate,
-    randomize_attentions,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -44,6 +47,11 @@ pytestmark = pytest.mark.cpu_ci
         ({"radial_modes": True}, ValueError, "radial_modes"),
         ({"radial_modes": -1}, ValueError, "radial_modes"),
         ({"spin": {}}, NotImplementedError, "use_spin"),
+        (
+            {"channels": 8, "degree_channels": [8, 2, 4], "use_spin": [True]},
+            NotImplementedError,
+            "standard DPA4C degree profile",
+        ),
         ({"contact_clamp": 0.75}, ValueError, "type_map"),
         ({"contact_clamp": 1.0, "type_map": ["H"]}, ValueError, "clamp"),
         ({"contact_clamp": 0.0, "type_map": ["H"]}, ValueError, "clamp"),
@@ -68,7 +76,7 @@ def test_record_preserves_radial_and_angular_widths() -> None:
         assert restored.swiglu_width_multiple == 16
         assert restored.degree_channels == descriptor.degree_channels
         assert restored.get_dim_out() == width
-        np.testing.assert_array_equal(evaluate(restored), evaluate(descriptor))
+        assert torch.equal(evaluate(restored), evaluate(descriptor))
 
     with pytest.raises(ValueError, match="must not exceed"):
         DescrptDPA4C(
@@ -92,16 +100,15 @@ def test_invalid_block_schedule() -> None:
 
 
 def test_multi_block_record_restores_each_cutoff() -> None:
-    descriptor = randomize_attentions(
-        DescrptDPA4C(rcut=[3.0, 2.5, 2.0], n_blocks=3, **BLOCK_CONFIG)
-    )
+    descriptor = DescrptDPA4C(rcut=[3.0, 2.5, 2.0], n_blocks=3, **BLOCK_CONFIG)
+    activate_blocks(descriptor, seed=97)
     data = descriptor.serialize()
     assert data["rcut"] == [3.0, 2.5, 2.0]
     assert data["n_blocks"] == 3
     restored = DescrptDPA4C.deserialize(data)
     assert restored.block_rcut == [3.0, 2.5, 2.0]
     assert restored.get_rcut() == 3.0
-    np.testing.assert_array_equal(evaluate(restored), evaluate(descriptor))
+    assert torch.equal(evaluate(restored), evaluate(descriptor))
     # A record whose blocks disagree with its block count is rejected.
     mismatched = data.copy()
     mismatched["n_blocks"] = 2
@@ -163,9 +170,7 @@ def test_record_preserves_radial_maps_and_contact_order() -> None:
     symbols.reverse()
     data = descriptor.serialize()
     assert data["type_map"] == ["H", "C"]
-    np.testing.assert_array_equal(
-        evaluate(DescrptDPA4C.deserialize(data)), evaluate(descriptor)
-    )
+    assert torch.equal(evaluate(DescrptDPA4C.deserialize(data)), evaluate(descriptor))
     for field, value in (("exponent", 5), ("basis_type", "gaussian"), ("rcut", 2.5)):
         data = descriptor.serialize()
         data["radial_basis"]["config"][field] = value
@@ -199,4 +204,4 @@ def test_sharing_checks_the_recorded_pair_projections_before_binding() -> None:
         assert replica.type_embedding.adam_type_embedding is original
         restored = DescrptDPA4C.deserialize(replica.serialize())
         restored.share_params(replica, 0)
-        np.testing.assert_array_equal(evaluate(restored), reference)
+        assert torch.equal(evaluate(restored), reference)

@@ -15,9 +15,6 @@ from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
-)
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
@@ -29,6 +26,9 @@ from deepmd.execution.contract import (
 )
 from deepmd.execution.layers.module import (
     cached_inference_weights,
+)
+from deepmd.execution.runtime.target import (
+    kernel_target,
 )
 
 _LOW_PRECISIONS = frozenset((np.float16, ml_dtypes.bfloat16, np.float32))
@@ -44,7 +44,7 @@ def _is_low_precision(module: Any) -> bool:
 
 
 def can_fold_vacuum_in_fp64(atomic: Any) -> bool:
-    """Whether a uniform vacuum reference should be evaluated in portable FP64."""
+    """Whether a uniform vacuum reference should be evaluated in FP64."""
     fitting = atomic.fitting_net
     return (
         not torch.compiler.is_compiling()
@@ -84,26 +84,30 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
     """Return the folded fitting bias on its original device, with shape (ntypes, dim_out).
 
     A rounding error in the isolated-site energy repeats at every site of
-    the same type. Evaluate the portable model in FP64 on the CPU, free of
-    accelerator bindings and tabulation, and let the atomic model fold all
-    additive site energies with the same masks and reference conditions.
+    the same type. Use the model's own descriptor and readout on an isolated
+    CPU snapshot without accelerator bindings or tabulation.
     """
-    reference = DPAtomicModel(
-        descriptor=DPAtomicModel.base_descriptor_cls.deserialize(
-            network_record(atomic.descriptor.serialize(), transform=_vacuum_precision)
-        ),
-        fitting=DPAtomicModel.base_fitting_cls.deserialize(
-            network_record(atomic.fitting_net.serialize(), transform=_vacuum_precision)
-        ),
-        type_map=atomic.type_map,
-        preset_out_bias=atomic.preset_out_bias,
-        recorded_vacuum_ref=atomic.fitting_net.vacuum_ref,
-        atom_exclude_types=atomic.atom_exclude_types,
-    )
-    if not atomic.uses_full_neighbors() and reference.uses_full_neighbors():
-        reference.descriptor.select_ranked_neighbors()
-    reference.fold_vacuum_reference()
-    return atomic.fitting_net.bias_atom_e.new_tensor(reference.fitting_net.bias_atom_e)
+    with kernel_target(torch.device("cpu")):
+        reference = type(atomic)(
+            descriptor=atomic.base_descriptor_cls.deserialize(
+                network_record(
+                    atomic.descriptor.serialize(), transform=_vacuum_precision
+                )
+            ),
+            fitting=atomic.base_fitting_cls.deserialize(
+                network_record(
+                    atomic.fitting_net.serialize(), transform=_vacuum_precision
+                )
+            ),
+            type_map=atomic.type_map,
+            preset_out_bias=atomic.preset_out_bias,
+            recorded_vacuum_ref=atomic.fitting_net.vacuum_ref,
+            atom_exclude_types=atomic.atom_exclude_types,
+        ).eval()
+        if not atomic.uses_full_neighbors() and reference.uses_full_neighbors():
+            reference.descriptor.select_ranked_neighbors()
+        reference.fold_vacuum_reference()
+        return reference.fitting_net.bias_atom_e.to(atomic.fitting_net.bias_atom_e)
 
 
 def cached_vacuum_bias(atomic: Any) -> torch.Tensor:

@@ -16,6 +16,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.device import (
+    host_tensor,
+)
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     NeighborGraph,
@@ -44,9 +47,6 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.communication import (
     BorderPlan,
     Domain,
-)
-from deepmd.execution.runtime.tensor import (
-    host_tensor,
 )
 
 if TYPE_CHECKING:

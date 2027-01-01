@@ -1,102 +1,109 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import itertools
-import unittest
+"""Type counts, exclusions and real-site masks of a learned atomic model."""
 
 import numpy as np
+import pytest
+import torch
 
-from deepmd.dpmodel.atomic_model import (
+from deepmd.device import (
+    to_torch_tensor,
+)
+from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.descriptor import (
+from deepmd.execution.bindings.models import (
+    EnergyModel,
+)
+from deepmd.execution.descriptors import (
     DescrptSeA,
 )
-from deepmd.dpmodel.fitting import (
-    InvarFitting,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    apply_pair_exclusion_nlist,
+from deepmd.execution.heads import (
+    EnergyFittingNet,
 )
 
+from ...cases.data.graphs import (
+    FixedNeighbors,
+)
 from ...cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
     TestCaseSingleFrameWithNlistWithVirtual,
 )
 
 
-class TestDPAtomicModel(unittest.TestCase, TestCaseSingleFrameWithNlist):
-    def setUp(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
+@pytest.fixture
+def atomic() -> DPAtomicModel:
+    descriptor = DescrptSeA(2.2, 0.4, [5, 2], seed=1)
+    fitting = EnergyFittingNet(
+        2, descriptor.get_dim_out(), mixed_types=descriptor.mixed_types(), seed=2
+    )
+    return DPAtomicModel(descriptor, fitting, type_map=["O", "H"])
 
-        descriptor = DescrptSeA(self.rcut, self.rcut_smth, self.sel, seed=1)
-        fitting = InvarFitting(
-            "energy",
-            self.nt,
-            descriptor.get_dim_out(),
-            1,
-            mixed_types=descriptor.mixed_types(),
-            seed=2,
+
+def test_output_and_capabilities(atomic: DPAtomicModel) -> None:
+    outputs = atomic.atomic_output_def()
+    assert list(outputs) == ["energy", "mask"]
+    mask = outputs["mask"]
+    assert mask.shape == [1]
+    assert not mask.reducible
+    assert not mask.r_differentiable
+    assert not mask.c_differentiable
+    assert not atomic.supports_native_spin()
+    assert not atomic.supports_charge_spin
+
+
+def test_unnamed_descriptor_type_count(atomic: DPAtomicModel) -> None:
+    for sel in ([4], [4, 4, 4]):
+        descriptor = DescrptSeA(2.2, 0.4, sel, seed=1)
+        with pytest.raises(ValueError, match="descriptor types"):
+            DPAtomicModel(descriptor, atomic.fitting_net, ["O", "H"])
+
+
+def test_exclusions_survive_roundtrip(atomic: DPAtomicModel) -> None:
+    """Excluding O-H edges and H centers leaves just the isolated O pair."""
+    model = EnergyModel(atomic_model_=atomic)
+    coord = atomic.out_bias.new_tensor([[[0, 0, 0], [0, 1, 0], [0, 0, 1]]])
+    types = torch.tensor([[0, 0, 1]], device=coord.device)
+    pair = model(coord[:, :2], types[:, :2])["atom_energy"]
+    full = model(coord, types)["atom_energy"]
+    assert not torch.allclose(full[:, :2], pair)
+
+    atomic.reinit_atom_exclude([1])
+    atomic.reinit_pair_exclude([(0, 1)])
+    restored = DPAtomicModel.deserialize(atomic.serialize())
+    for component in (atomic, restored):
+        result = EnergyModel(atomic_model_=component)(coord, types)
+        torch.testing.assert_close(result["mask"], (types == 0).to(result["mask"]))
+        torch.testing.assert_close(result["atom_energy"][:, :2], pair)
+        assert not result["atom_energy"][:, 2].count_nonzero()
+
+
+def test_padding_preserves_real_sites_and_image_owners(atomic: DPAtomicModel) -> None:
+    """Padding interrupts the real sites at different positions in each frame."""
+    model = EnergyModel(atomic_model_=atomic)
+    case = TestCaseSingleFrameWithNlist()
+    case.setUp()
+    padded = TestCaseSingleFrameWithNlistWithVirtual()
+    padded.setUp()
+
+    def evaluate(
+        frames: TestCaseSingleFrameWithNlist | TestCaseSingleFrameWithNlistWithVirtual,
+        owners: np.ndarray,
+    ) -> dict[str, torch.Tensor]:
+        positions = frames.coord_ext.reshape(*frames.atype_ext.shape, 3)
+        neighbors = FixedNeighbors(positions, frames.atype_ext, frames.nlist, owners)
+        width = frames.nlist.shape[1]
+        return model(
+            to_torch_tensor(positions[:, :width]),
+            to_torch_tensor(frames.atype_ext[:, :width]),
+            neighbor_list=neighbors,
         )
-        self.model = DPAtomicModel(descriptor, fitting, type_map=["foo", "bar"])
 
-    def test_output_and_capabilities(self) -> None:
-        outputs = self.model.atomic_output_def()
-        self.assertEqual(list(outputs), ["energy", "mask"])
-        mask = outputs["mask"]
-        self.assertEqual(mask.shape, [1])
-        self.assertFalse(mask.reducible)
-        self.assertFalse(mask.r_differentiable)
-        self.assertFalse(mask.c_differentiable)
-        self.assertFalse(self.model.supports_native_spin())
-        self.assertFalse(self.model.supports_charge_spin)
-
-    def test_unnamed_descriptor_type_count(self) -> None:
-        for sel in ([4], [4, 4, 4]):
-            descriptor = DescrptSeA(self.rcut, self.rcut_smth, sel, seed=1)
-            with self.assertRaisesRegex(ValueError, "descriptor types"):
-                DPAtomicModel(descriptor, self.model.fitting_net, ["foo", "bar"])
-
-    def test_exclusions_and_serialization(self) -> None:
-        # Model-level pair exclusions apply when building the neighbor list.
-        # A descriptor with the same exclusions consumes the original list.
-        reference = DPAtomicModel.deserialize(self.model.serialize())
-        for atom_excl, pair_excl in itertools.product([[], [1]], [[], [[0, 1]]]):
-            reference.descriptor.reinit_exclude(pair_excl)
-            reference.fitting_net.reinit_exclude(atom_excl)
-            expected = reference.forward_common_atomic(
-                self.coord_ext, self.atype_ext, self.nlist
-            )
-            self.model.reinit_atom_exclude(atom_excl)
-            self.model.reinit_pair_exclude(pair_excl)
-            restored = DPAtomicModel.deserialize(self.model.serialize())
-            mask = ~np.isin(self.atype_ext[:, : self.nloc], atom_excl)
-            for model in (self.model, restored):
-                nlist = apply_pair_exclusion_nlist(
-                    self.nlist, self.atype_ext, model.pair_excl
-                )
-                actual = model.forward_common_atomic(
-                    self.coord_ext, self.atype_ext, nlist
-                )
-                np.testing.assert_allclose(actual["energy"], expected["energy"])
-                np.testing.assert_array_equal(actual["mask"], mask)
-
-    def test_virtual_consistency(self) -> None:
-        virtual = TestCaseSingleFrameWithNlistWithVirtual()
-        virtual.setUp()
-        ret0 = self.model.forward_common_atomic(
-            self.coord_ext, self.atype_ext, self.nlist
-        )
-        ret1 = self.model.forward_common_atomic(
-            virtual.coord_ext, virtual.atype_ext, virtual.nlist
-        )
-        for dd in range(self.nf):
-            np.testing.assert_allclose(
-                ret0["energy"][dd],
-                ret1["energy"][dd, virtual.get_real_mapping[dd], :],
-            )
-        expected_mask = np.array(
-            [
-                [1, 0, 1, 1],
-                [1, 1, 0, 1],
-            ]
-        )
-        np.testing.assert_equal(ret1["mask"], expected_mask)
+    reference = evaluate(case, case.mapping)
+    # The last image belongs to the first oxygen in each permutation.
+    owners = np.array([[0, 1, 2, 3, 0], [0, 1, 2, 3, 1]])
+    result = evaluate(padded, owners)
+    real = to_torch_tensor(padded.atype_ext[:, :-1]) >= 0
+    torch.testing.assert_close(result["mask"], real.to(result["mask"]))
+    for key in ("atom_energy", "force"):
+        torch.testing.assert_close(result[key][real], reference[key].flatten(0, 1))
+        assert not result[key][~real].count_nonzero()

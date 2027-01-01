@@ -44,7 +44,7 @@ from deepmd.execution.programs.graph import (
 )
 from deepmd.execution.programs.tracing import (
     GraphArguments,
-    branch_buffer_paths,
+    branch_state_paths,
     model_program,
     model_structure_key,
     needs_joint_trace,
@@ -96,8 +96,8 @@ class ModelExecutor:
     """Compile task-local calls without registering parameters or model state.
 
     The original module determines the training mode. Compatible tasks share
-    one dictionary of traces whose parameter objects are identical and whose
-    branch-specific buffers are explicit inputs.
+    one dictionary of traces. The trainable weights are shared by identity,
+    and task-specific frozen parameters and buffers are explicit inputs.
     """
 
     def __init__(
@@ -358,7 +358,7 @@ def compile_tasks(
     if not scopes:
         return {}
     # Task-local regions receive parameters explicitly. Only whole-model
-    # traces capture the descriptor, so only they require complete sharing.
+    # traces capture the trainable weights of the descriptor.
     groups: dict[tuple[Any, ...], list[str]] = {}
     for task_key, scope in scopes.items():
         model = models[task_key]
@@ -370,7 +370,7 @@ def compile_tasks(
 
     executors = {}
     for tasks in groups.values():
-        paths = branch_buffer_paths(tuple(models[key] for key in tasks))
+        paths = branch_state_paths(tuple(models[key] for key in tasks))
         caches: dict[tuple, BoundedCache[_TraceKey, Callable]] = {}
         for task_key in tasks:
             executor = ModelExecutor(

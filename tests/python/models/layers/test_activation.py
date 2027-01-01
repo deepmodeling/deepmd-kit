@@ -3,6 +3,7 @@
 
 import math
 
+import array_api_strict
 import numpy as np
 import pytest
 import torch
@@ -16,22 +17,17 @@ from deepmd.config.arguments.common import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
+)
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
-    get_activation_fn,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
-from deepmd.execution.layers.network import (
-    _torch_activation,
-)
 from deepmd.execution.runtime.env import (
     DEVICE,
-)
-
-from ...support.serialization import (
-    INSTALLED_ARRAY_API_STRICT,
 )
 
 
@@ -52,14 +48,11 @@ def test_activation(name: str) -> None:
         np.testing.assert_allclose(
             activated.astype(np.float64), expected, rtol=0.01, atol=0.01
         )
-    if INSTALLED_ARRAY_API_STRICT:
-        import array_api_strict as xp
-
-        result = reference(xp.asarray(probe))
-        np.testing.assert_allclose(expected, to_numpy_array(result), atol=1e-10)
+    result = reference(array_api_strict.asarray(probe))
+    np.testing.assert_allclose(expected, to_numpy_array(result), atol=1e-10)
 
     x = torch.tensor(probe, device=DEVICE, requires_grad=True)
-    output = _torch_activation(x, name)
+    output = get_activation_fn(name)(x)
     np.testing.assert_allclose(expected, to_numpy_array(output), atol=1e-10)
     (gradient,) = torch.autograd.grad(output.sum(), x)
     eps = 1e-6
@@ -86,7 +79,7 @@ def test_silut_transition(name: str, threshold: float) -> None:
         x * torch.sigmoid(x),
         torch.tanh(slope * (x - threshold)) + value,
     )
-    y = _torch_activation(x, name)
+    y = get_activation_fn(name)(x)
     torch.testing.assert_close(y, expected, rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(
         get_activation_fn(name)(x.detach().numpy()),
@@ -118,7 +111,7 @@ def test_silut_tracing() -> None:
 
     class Silut(torch.nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return _torch_activation(x, "silut:10.0")
+            return get_activation_fn("silut:10.0")(x)
 
     model = Silut()
     x = torch.tensor([-1.0, 10.0, 15.0], dtype=torch.float64)

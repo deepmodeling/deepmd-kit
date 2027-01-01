@@ -473,31 +473,8 @@ def test_reversed_host_views_and_split_tail(
         )
 
 
-def test_host_staging_zero_copy_and_empty_parameters() -> None:
-    """Normal host arrays avoid copies; dim-0 models reject empty parameters."""
-    import torch
-
-    from deepmd.execution.runtime.tensor import (
-        host_tensor,
-    )
-
-    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
-    staged = host_tensor(arr, device="cpu")
-    assert staged.dtype == torch.float32 and staged.data_ptr() == arr.ctypes.data
-    column = np.ndarray((6, 1), dtype=arr.dtype, buffer=arr, strides=(4, 1))
-    packed = host_tensor(column, device="cpu")
-    assert packed.data_ptr() == column.ctypes.data
-    np.testing.assert_array_equal(packed.numpy(), column)
-
-    ro, be = np.broadcast_to(arr[:1], (2, 3)), arr.astype(">f4")[::-1][1:2]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        ro_t, be_t = host_tensor(ro, device="cpu"), host_tensor(be, device="cpu")
-    assert not [w for w in caught if issubclass(w.category, UserWarning)]
-    assert ro_t.dtype == be_t.dtype == torch.float32
-    np.testing.assert_array_equal(ro_t.numpy(), ro)
-    np.testing.assert_array_equal(be_t.numpy(), be)
-
+def test_empty_parameters() -> None:
+    """Reject empty inputs to models with no conditioning columns."""
     nframes, natoms, _ = _COORDS.shape
     with _backend("se_e2_a", dim_fparam=0, dim_aparam=0) as evaluator:
         with pytest.raises(ValueError, match="does not accept frame parameters"):

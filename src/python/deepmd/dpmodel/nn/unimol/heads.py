@@ -23,8 +23,9 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.network import (
+    LayerNorm,
+    NativeLayer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -54,19 +55,19 @@ class _ProjectionHead(_LayerGroup):
         self.activation_function = activation_function
         self.precision = precision
         if layer_records is not None:
-            self._restore_layers(layer_records, layer_norm=layers(self).LayerNorm)
+            self._restore_layers(layer_records, layer_norm=LayerNorm)
             return
-        self.dense = layers(self).NativeLayer(
+        self.dense = NativeLayer(
             width,
             width,
             activation_function=activation_function,
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.layer_norm = layers(self).LayerNorm(
+        self.layer_norm = LayerNorm(
             width, precision=precision, seed=child_seed(seed, 1)
         )
-        self.out_proj = layers(self).NativeLayer(
+        self.out_proj = NativeLayer(
             width, output_dim, bias=True, precision=precision, seed=child_seed(seed, 2)
         )
 

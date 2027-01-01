@@ -95,19 +95,24 @@ def tf32_disabled() -> Iterator[None]:
 
 
 @pytest.fixture
-def nvidia_target(monkeypatch: pytest.MonkeyPatch) -> torch.device:
-    """Select the NVIDIA export policy without launching any device kernels."""
+def nvidia_target(monkeypatch: pytest.MonkeyPatch) -> Iterator[torch.device]:
+    """Trace host tensors under the NVIDIA export policy without launching kernels."""
     import torch
 
+    from deepmd.device import (
+        parameter_placement,
+    )
     from deepmd.execution.runtime import (
         env,
     )
 
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+    host = torch.device("cpu")
+    monkeypatch.setattr(env, "DEVICE", host)
     monkeypatch.setattr(torch.version, "cuda", "12.0")
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    return torch.device("cuda")
+    with parameter_placement(host):
+        yield torch.device("cuda")
 
 
 @pytest.fixture

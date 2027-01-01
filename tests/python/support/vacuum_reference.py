@@ -9,8 +9,8 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.execution.runtime.target import (
+    kernel_target,
 )
 
 from ...cases.models.vacuum_reference import (
@@ -28,9 +28,7 @@ def reference_model(
     numb_aparam: int = 0,
     vacuum_ref: bool = True,
 ) -> torch.nn.Module:
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     disable_kernel_levels(monkeypatch)
-    monkeypatch.setenv("DP_AMP_INFER", "0")
     config = copy.deepcopy(CONFIG)
     config["descriptor"].update(precision="float32")
     config["fitting_net"].update(
@@ -40,4 +38,5 @@ def reference_model(
         numb_aparam=numb_aparam,
     )
     config["preset_out_bias"] = PRESET
-    return get_model(config).eval()
+    with kernel_target(torch.device("cpu")):
+        return get_model(config).eval()

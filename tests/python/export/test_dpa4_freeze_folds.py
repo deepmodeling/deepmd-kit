@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.ffn import EquivariantFFN as EquivariantFFNDP
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
@@ -52,7 +51,7 @@ FFN_LAYOUTS = [
 
 def _ffn_data(layout: tuple, seed: int) -> dict:
     so3_grid, kmax, branches, bias, parity, lmax = layout
-    ffn = EquivariantFFNDP(
+    ffn = EquivariantFFN(
         lmax=lmax,
         parity=parity,
         channels=8,
@@ -74,20 +73,15 @@ def _ffn_data(layout: tuple, seed: int) -> dict:
     return data
 
 
-def _numpy(tensor: torch.Tensor) -> np.ndarray:
-    return tensor.detach().cpu().numpy()
-
-
 def _features(seed: int, shape: tuple[int, ...]) -> torch.Tensor:
     values = np.random.default_rng(seed).normal(size=shape)
     return torch.tensor(values, device=env.DEVICE, requires_grad=True)
 
 
 def _outputs(
-    ffn: torch.nn.Module, x: torch.Tensor, method: str
+    out: torch.Tensor, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Output, input gradient and Hessian-vector product of the same objective."""
-    out = getattr(ffn, method)(x)
     gradient = torch.autograd.grad((out**2).sum(), x, create_graph=True)[0]
     direction = torch.linspace(-1, 1, x.numel(), dtype=x.dtype, device=x.device)
     second = torch.autograd.grad(gradient, x, grad_outputs=direction.reshape_as(x))[0]
@@ -98,30 +92,24 @@ def _outputs(
 def test_projected_branch_fold(layout: tuple) -> None:
     """Use common weights for full and scalar readouts and their first two derivatives."""
     data = _ffn_data(layout, seed=sum(layout) + 7)
-    array = EquivariantFFNDP.deserialize(data)
     reference = EquivariantFFN.deserialize(data).eval()
     folded = EquivariantFFN.deserialize(data).eval()
     hidden = folded.hidden_channels
     # Non-identity projections and an active gate distinguish reading a scalar
     # pair before the projection from reading the projected operands.
-    left = _numpy(folded.act.grid_op.left_proj.weight)[:, :hidden]
-    assert np.abs(left - np.eye(hidden)).max() > 0.1
-    assert np.abs(_numpy(folded.act.scalar_gate.weight)).max() > 0.1
+    left = folded.act.grid_op.left_proj.weight[:, :hidden]
+    identity = torch.eye(hidden, dtype=left.dtype, device=left.device)
+    assert (left - identity).abs().max() > 0.1
+    assert folded.act.scalar_gate.weight.abs().max() > 0.1
 
     x = _features(3, (5, (layout[-1] + 1) ** 2, 1, 8))
-    expected = {
-        "call": array.call(_numpy(x)),
-        "call_scalar": array.call_scalar(_numpy(x)),
-    }
-    array.prepare_inference_weights()
     folded.prepare_inference_weights()
     assert folded._folded_weight is not None
-    for method, values in expected.items():
-        actual = getattr(array, method)(_numpy(x))
-        np.testing.assert_allclose(actual, values, rtol=1e-11, atol=1e-12)
-        eager = _outputs(reference, x, method)
-        np.testing.assert_allclose(_numpy(eager[0]), values, rtol=1e-11, atol=1e-12)
-        for got, want in zip(_outputs(folded, x, method), eager, strict=True):
+    full = reference(x)
+    scalar = reference.call_scalar(x)
+    torch.testing.assert_close(scalar, full[:, :1], rtol=1e-11, atol=1e-12)
+    for actual, expected in ((folded(x), full), (folded.call_scalar(x), scalar)):
+        for got, want in zip(_outputs(actual, x), _outputs(expected, x), strict=True):
             assert want.abs().max() > 1e-3
             torch.testing.assert_close(got, want, rtol=1e-11, atol=1e-12)
 
@@ -154,7 +142,7 @@ def test_fold_is_evaluation_only() -> None:
     assert ffn.act.grid_op.left_proj.weight.grad.abs().max() > 0
     assert ffn.act.grid_op.right_proj.weight.grad.abs().max() > 0
 
-    # Both portable records and training checkpoints replace the live maps.
+    # Both serialized parameters and training checkpoints replace the live maps.
     ffn.eval().prepare_inference_weights()
     ffn._load_variables(serialized_before["@variables"])
     assert ffn._folded_weight is None
@@ -184,7 +172,7 @@ def _branch_ffns(descriptor: DescrptDPA4) -> list:
     return [
         module
         for module in descriptor.modules()
-        if isinstance(module, EquivariantFFNDP) and module.use_grid_branch
+        if isinstance(module, EquivariantFFN) and module.use_grid_branch
     ]
 
 

@@ -8,58 +8,58 @@ from collections.abc import (
 import array_api_strict
 import numpy as np
 import pytest
+import torch
 
+from deepmd.device import (
+    to_torch_tensor,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.descriptor.dpa1 import (
-    DescrptDPA1,
-)
 from deepmd.dpmodel.descriptor.dpa2 import (
-    DescrptDPA2,
     RepformerArgs,
     RepinitArgs,
 )
 from deepmd.dpmodel.descriptor.dpa3 import (
-    DescrptDPA3,
     RepFlowArgs,
-)
-from deepmd.dpmodel.descriptor.se_t_tebd import (
-    DescrptSeTTebd,
-)
-from deepmd.dpmodel.descriptor.type_tables import (
-    SeZMTypeEmbedding,
 )
 from deepmd.dpmodel.nn.type_embed import (
     take_type_embedding,
 )
-
-from ...support.strict_arrays import (
-    convert_array_api_strict_value,
-    strict_array_api,
+from deepmd.execution.descriptors import (
+    DescrptDPA1,
+    DescrptDPA2,
+    DescrptDPA3,
+    DescrptSeTTebd,
+)
+from deepmd.execution.descriptors.type_tables import (
+    SeZMTypeEmbedding,
 )
 
 
-@pytest.mark.parametrize("namespace_name", ["numpy", "torch", "strict"])
-def test_padded_type_embedding_maps_virtual_type(namespace_name: str) -> None:
-    """A negative type always selects padding, even when -2 would wrap to a real row."""
+@pytest.mark.parametrize(
+    "asarray",
+    [np.asarray, torch.from_numpy, array_api_strict.asarray],
+    ids=["numpy", "torch", "strict"],
+)
+def test_padded_type_embedding_maps_virtual_type(asarray: Callable) -> None:
+    """Negative types always gather padding, including values below -1."""
     table = np.array([[1.0, 2.0], [3.0, 4.0], [0.0, 0.0]])
-    atype = np.array([0, -1, 1, -2], dtype=np.int64)
-    expected = [[1.0, 2.0], [0.0, 0.0], [3.0, 4.0], [0.0, 0.0]]
-    embedding = SeZMTypeEmbedding(ntypes=2, embed_dim=2, padding=True, seed=1)
-    embedding.adam_type_embedding = table
-    if namespace_name == "torch":
-        torch = pytest.importorskip("torch")
-        table = torch.from_numpy(table)
-        atype = torch.from_numpy(atype)
-    elif namespace_name == "strict":
-        table = array_api_strict.asarray(table)
-        atype = array_api_strict.asarray(atype.reshape(2, 2))
-        expected = np.reshape(expected, (2, 2, 2))
-        embedding = convert_array_api_strict_value(embedding)
-    actual = take_type_embedding(table, atype)
+    indices = np.array([[0, -1], [1, -2]], dtype=np.int64)
+    expected = table[[[0, 2], [1, 2]]]
+    with array_api_strict.ArrayAPIStrictFlags(api_version="2024.12"):
+        actual = take_type_embedding(asarray(table), asarray(indices))
     np.testing.assert_array_equal(to_numpy_array(actual), expected)
-    np.testing.assert_array_equal(to_numpy_array(embedding(atype)), expected)
+
+
+def test_embedding_gradient_uses_padding_for_virtual_types() -> None:
+    embedding = SeZMTypeEmbedding(ntypes=2, embed_dim=2, padding=True, seed=1)
+    table = embedding.adam_type_embedding
+    indices = torch.tensor([0, -1, 1, -2], device=table.device)
+    output = embedding(indices)
+    torch.testing.assert_close(output, table[[0, 2, 1, 2]])
+    (grad,) = torch.autograd.grad(output.sum(), table)
+    torch.testing.assert_close(grad, table.new_tensor([[1, 1], [1, 1], [2, 2]]))
 
 
 def _neighbors(width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -72,26 +72,26 @@ def _neighbors(width: int) -> tuple[np.ndarray, np.ndarray]:
 def _check_padding(
     descriptor: DescrptDPA1 | DescrptSeTTebd | DescrptDPA2,
     width: int,
-    asarray: Callable = np.asarray,
     mapping: np.ndarray | None = None,
 ) -> None:
     positions, slots = _neighbors(width)
-    coord, neighbors = asarray(positions), asarray(slots)
-    virtual = asarray(np.array([[0, 1, -2]], dtype=np.int64))
-    padding = asarray(np.array([[0, 1, 2]], dtype=np.int64))
+    coord, neighbors = to_torch_tensor(positions), to_torch_tensor(slots)
+    mapping = to_torch_tensor(mapping)
+    virtual = to_torch_tensor(np.array([[0, 1, -2]], dtype=np.int64))
+    padding = to_torch_tensor(np.array([[0, 1, 2]], dtype=np.int64))
     actual = descriptor(coord, virtual, neighbors, mapping=mapping)
     expected = descriptor(coord, padding, neighbors, mapping=mapping)
     for value, reference in zip(actual, expected, strict=True):
         assert (value is None) == (reference is None)
         if reference is not None:
-            np.testing.assert_allclose(to_numpy_array(value), to_numpy_array(reference))
+            torch.testing.assert_close(value, reference)
 
 
 @pytest.mark.parametrize(
     ("tebd_input_mode", "type_one_side"),
     [("concat", True), ("strip", True), ("strip", False)],
 )
-def test_dpa1_strict_virtual_type_matches_explicit_padding(
+def test_dpa1_virtual_type_matches_explicit_padding(
     tebd_input_mode: str, type_one_side: bool
 ) -> None:
     """Direct descriptor calls remap virtual types before all gather modes."""
@@ -105,14 +105,12 @@ def test_dpa1_strict_virtual_type_matches_explicit_padding(
         neuron=[6, 12],
         tebd_input_mode=tebd_input_mode,
         type_one_side=type_one_side,
+        seed=13,
     )
-    with strict_array_api():
-        _check_padding(
-            convert_array_api_strict_value(descriptor), 4, array_api_strict.asarray
-        )
+    _check_padding(descriptor, width=4)
 
 
-def test_se_t_tebd_strip_strict_virtual_type_matches_explicit_padding() -> None:
+def test_se_t_tebd_strip_virtual_type_matches_explicit_padding() -> None:
     """Strip-mode pair indices remap virtual neighbors to the padding type."""
     descriptor = DescrptSeTTebd(
         rcut=4.0,
@@ -125,10 +123,7 @@ def test_se_t_tebd_strip_strict_virtual_type_matches_explicit_padding() -> None:
         concat_output_tebd=False,
         seed=7,
     )
-    with strict_array_api():
-        _check_padding(
-            convert_array_api_strict_value(descriptor), 2, array_api_strict.asarray
-        )
+    _check_padding(descriptor, width=2)
 
 
 def test_dpa2_virtual_neighbor_matches_explicit_padding() -> None:
@@ -166,42 +161,30 @@ def test_dpa2_virtual_neighbor_matches_explicit_padding() -> None:
 def test_dpa3_mapped_images_use_their_local_owner() -> None:
     """Looking up an image by its owner or by its element yields the same features."""
     positions, slots = _neighbors(4)
-    with strict_array_api():
-        inputs = [
-            array_api_strict.asarray(value)
-            for value in (
-                positions,
-                np.array([[0, 1, 0]]),
-                slots,
-                np.array([[0, 1, 0]]),
-            )
-        ]
-        outputs = []
-        for local in (False, True):
-            descriptor = DescrptDPA3(
-                ntypes=2,
-                repflow=RepFlowArgs(
-                    n_dim=8,
-                    e_dim=4,
-                    a_dim=4,
-                    nlayers=1,
-                    e_rcut=4.0,
-                    e_rcut_smth=0.5,
-                    e_sel=4,
-                    a_rcut=4.0,
-                    a_rcut_smth=0.5,
-                    a_sel=3,
-                    axis_neuron=2,
-                    update_angle=False,
-                ),
-                use_loc_mapping=local,
-                seed=17,
-            )
-            outputs.append(convert_array_api_strict_value(descriptor)(*inputs))
-        for direct, mapped in zip(*outputs, strict=True):
-            if direct is None:
-                assert mapped is None
-            else:
-                np.testing.assert_allclose(
-                    to_numpy_array(direct), to_numpy_array(mapped)
-                )
+    inputs = [
+        to_torch_tensor(value)
+        for value in (positions, np.array([[0, 1, 0]]), slots, np.array([[0, 1, 0]]))
+    ]
+    outputs = []
+    for local in (False, True):
+        descriptor = DescrptDPA3(
+            ntypes=2,
+            repflow=RepFlowArgs(
+                n_dim=8,
+                e_dim=4,
+                a_dim=4,
+                nlayers=1,
+                e_rcut=4.0,
+                e_rcut_smth=0.5,
+                e_sel=4,
+                a_rcut=4.0,
+                a_rcut_smth=0.5,
+                a_sel=3,
+                axis_neuron=2,
+                update_angle=False,
+            ),
+            use_loc_mapping=local,
+            seed=17,
+        )
+        outputs.append(descriptor(*inputs))
+    torch.testing.assert_close(*outputs)

@@ -23,6 +23,9 @@ from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.nn.expert_route import (
+    expert_parameter_roles,
+)
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
@@ -34,10 +37,6 @@ from deepmd.execution.descriptors.base_descriptor import (
 )
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
-)
-from deepmd.execution.layers.expert_route import (
-    ConditionRouter,
-    expert_parameter_roles,
 )
 from deepmd.execution.layers.module import (
     share_parameters,
@@ -86,7 +85,6 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     """DPA4 descriptor with trainable modules and device-specific kernels."""
 
     manages_amp: ClassVar[bool] = True
-    router_cls = ConditionRouter
     _embedding = embedding
     _type_tables = type_tables
     _norm = norm

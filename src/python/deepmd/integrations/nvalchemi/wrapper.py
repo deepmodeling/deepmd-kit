@@ -40,6 +40,9 @@ from torch import (
     nn,
 )
 
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
     validate_charge_states,
@@ -53,9 +56,6 @@ from deepmd.dpmodel.neighbor.region import (
 )
 from deepmd.execution.runtime.communication import (
     Domain,
-)
-from deepmd.execution.runtime.device import (
-    resolve_device,
 )
 from deepmd.integrations import (
     check_type_index,

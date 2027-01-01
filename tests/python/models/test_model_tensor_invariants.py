@@ -8,6 +8,7 @@ from typing import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.execution import descriptors as descriptor
 from deepmd.execution.bindings.atomic_model import (
@@ -65,6 +66,7 @@ from ..support.torch_module import (
 class TorchModelTest(ModelTest, TorchModuleTest):
     model_class = DPModel
 
+    @pytest.mark.cuda_ci
     @unittest.skipIf(env.DEVICE.type == "cpu", "Requires a second device.")
     def test_device_consistency(self) -> None:
         """Compare predictions at identical weights on CPU and accelerator."""
@@ -74,7 +76,7 @@ class TorchModelTest(ModelTest, TorchModuleTest):
         self._assert_predictions(reference(**inputs), actual(**inputs), atol=1e-10)
 
 
-@parameterized_cases(*energy_cases(descriptor))
+@parameterized_cases(*energy_cases())
 class TestEnergyModelTorch(TorchModelTest, AutodiffTest, unittest.TestCase):
     model_class = EnergyModel
     fitting_class = EnergyFittingNet
@@ -155,7 +157,7 @@ class TestZBLModelTorch(TorchModelTest, AutodiffTest, unittest.TestCase):
         )
 
 
-@parameterized_cases(*spin_cases(descriptor))
+@parameterized_cases(*spin_cases())
 class TestSpinEnergyModelTorch(
     SpinEnerModelTest, TorchModelTest, AutodiffTest, unittest.TestCase
 ):

@@ -109,6 +109,9 @@ def read_checkpoint(
     from deepmd.checkpoint.definition import (
         decode_definitions,
     )
+    from deepmd.checkpoint.v3 import (
+        merge_network_aliases,
+    )
     from deepmd.execution.runtime import (
         torch,
     )
@@ -125,6 +128,7 @@ def read_checkpoint(
 
     extra = state.get("_extra_state")
     params = extra.get("model_params") if isinstance(extra, dict) else None
+    version = extra.get("model_version", 3) if isinstance(extra, dict) else None
     if isinstance(params, dict):
         branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
         if not isinstance(branches, dict) or not all(
@@ -133,9 +137,12 @@ def read_checkpoint(
             raise ValueError(
                 f"Expected a dictionary of model branches in '{filename}'."
             )
-        decode_definitions(params, extra.get("model_version", 3))
+        decode_definitions(params, version)
 
-    return project_checkpoint_state(state, _checkpoint_model_key), run
+    weights = project_checkpoint_state(state, _checkpoint_model_key)
+    if version == 3:
+        merge_network_aliases(weights)
+    return weights, run
 
 
 def load_model_state(filename: str | BinaryIO) -> dict[str, Any]:

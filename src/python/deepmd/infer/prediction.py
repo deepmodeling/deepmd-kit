@@ -42,14 +42,14 @@ from deepmd.batch_size import (
 from deepmd.cache import (
     BoundedCache,
 )
+from deepmd.device import (
+    resolve_device,
+)
 from deepmd.execution.runtime import (
     torch,
 )
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
-)
-from deepmd.execution.runtime.device import (
-    resolve_device,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,

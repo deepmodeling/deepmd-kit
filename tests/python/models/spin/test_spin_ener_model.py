@@ -4,11 +4,9 @@ from unittest.mock import (
     Mock,
 )
 
-import numpy as np
 import pytest
 import torch
 
-from deepmd.config.factory import get_model as get_model_dp
 from deepmd.dpmodel.neighbor.spin import (
     site_indices,
 )
@@ -54,10 +52,7 @@ dtype = torch.float64
 
 
 def _make_model() -> SpinModel:
-    dp_model = get_model_dp(SPIN_DATA)
-    model = SpinModel.deserialize(dp_model.serialize()).to(env.DEVICE)
-    model.eval()
-    return model
+    return get_model(SPIN_DATA).to(env.DEVICE).eval()
 
 
 def _periodic_frame() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -145,7 +140,7 @@ def test_signed_spin_image_derivatives() -> None:
     """Both sites of an image contribute to its owner's force and virial."""
     config = copy.deepcopy(SPIN_DATA)
     config["spin"]["virtual_scale"] = [-0.314]
-    model = SpinModel.deserialize(get_model_dp(config).serialize()).cpu()
+    model = get_model(config).cpu()
     coord = torch.tensor([[[1.0, 2.0, 3.0], [7.0, 2.0, 3.0]]], dtype=dtype)
     atype = torch.tensor([[0, 1]])
     spin = coord.new_tensor([[[1.0, 0.5, -0.3], [0.0, 0.0, 0.0]]]).requires_grad_()
@@ -196,7 +191,7 @@ def test_executor_virtual_neighbors(slots: int, eager_backend: Mock) -> None:
     config["type_map"] = ["O"]
     config["spin"]["use_spin"] = [True]
     config["descriptor"]["sel"] = [slots]
-    model = SpinModel.deserialize(get_model_dp(config).serialize())
+    model = get_model(config)
     model = model.to(env.DEVICE).train()
     # The opposing site crosses the cutoff in frame one. The farthest
     # owner carries a closer site in frame two. In frame three two real
@@ -225,14 +220,19 @@ def test_executor_virtual_neighbors(slots: int, eager_backend: Mock) -> None:
         assert not torch.allclose(
             expected["atom_energy"][0, 0], control["atom_energy"][0, 0]
         )
-    reference = get_model_dp(config)(
-        coord.cpu().numpy(), atype.cpu().numpy(), spin.cpu().numpy()
+    # Independent NumPy site energies in eV fix the selected neighbors.
+    reference = coord.new_tensor(
+        [
+            [-0.7680491961712128, -0.7560961924218306, -0.7560961924218306],
+            # At the central tie, the lower owner ID selects its own virtual
+            # site and atom 1. Removing atom 2 gives the same NumPy reference.
+            [-0.9657839338669808, -0.9657839338669808, -0.9657839338669808],
+        ]
+        if slots == 1
+        else [[-1.014981860220109, -1.0151081932471733, -1.0151081932471733]]
     )
-    np.testing.assert_allclose(
-        expected["atom_energy"].detach().cpu().numpy(),
-        reference["atom_energy"],
-        rtol=1e-10,
-        atol=1e-10,
+    torch.testing.assert_close(
+        expected["atom_energy"][..., 0], reference, rtol=1e-10, atol=1e-10
     )
     for key in ("energy", "force", "force_mag", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-10, atol=1e-10)
@@ -243,7 +243,7 @@ def test_mapped_site_ties() -> None:
     config = copy.deepcopy(SPIN_DPA3_DATA)
     config["descriptor"]["repflow"].update(e_sel=2, a_sel=2)
     config["spin"]["virtual_scale"] = [-0.25]
-    model = SpinModel.deserialize(get_model_dp(config).serialize()).cpu().eval()
+    model = get_model(config).cpu().eval()
     coord = torch.zeros((4, 3), dtype=dtype)
     coord[:, 0] = torch.arange(4, dtype=coord.dtype)
     atype = torch.zeros(4, dtype=torch.long)
@@ -295,7 +295,7 @@ def test_periodic_site_derivatives() -> None:
     """A virtual center wraps independently of its physical energy center."""
     config = copy.deepcopy(SPIN_DPA3_DATA)
     config["spin"]["virtual_scale"] = [-0.314]
-    model = SpinModel.deserialize(get_model_dp(config).serialize())
+    model = get_model(config)
     model.cpu().train()
     coord = torch.tensor(
         [

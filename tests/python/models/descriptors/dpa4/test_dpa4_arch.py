@@ -13,18 +13,10 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
-    EnvironmentInitialEmbedding,
-)
-from deepmd.dpmodel.descriptor.type_tables import (
-    ElementPrior,
-    SeZMTypeEmbedding,
-)
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
 )
 from deepmd.dpmodel.elements.prior import (
-    ELEMENT_PRIOR_FEATURES,
     element_prior,
 )
 from deepmd.execution.bindings.factory import (
@@ -32,6 +24,13 @@ from deepmd.execution.bindings.factory import (
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
+)
+from deepmd.execution.descriptors.dpa4_nn.embedding import (
+    EnvironmentInitialEmbedding,
+)
+from deepmd.execution.descriptors.type_tables import (
+    ElementPrior,
+    SeZMTypeEmbedding,
 )
 from deepmd.infer import (
     DeepPot,
@@ -66,7 +65,7 @@ def _embedding(embed_dim: int, prior: ElementPrior | None) -> SeZMTypeEmbedding:
         precision="float32",
         seed=3,
         element_prior=prior,
-    )
+    ).cpu()
 
 
 def _prior(embed_dim: int) -> ElementPrior:
@@ -75,17 +74,16 @@ def _prior(embed_dim: int) -> ElementPrior:
         ntypes=len(_PERIODIC_TYPE_MAP),
         embed_dim=embed_dim,
         precision="float32",
-    )
+    ).cpu()
 
 
 def _trained_prior(embed_dim: int, seed: int) -> ElementPrior:
     """A prior whose projection is far from zero, so the fold is observable."""
     prior = _prior(embed_dim)
-    prior.adamw_element_prior = (
-        np.random.default_rng(seed)
-        .normal(scale=0.4, size=(len(ELEMENT_PRIOR_FEATURES), embed_dim))
-        .astype(np.float32)
-    )
+    with torch.no_grad():
+        prior.adamw_element_prior.normal_(
+            std=0.4, generator=torch.Generator().manual_seed(seed)
+        )
     return prior
 
 
@@ -93,22 +91,25 @@ def test_zero_init_embedding_is_bitwise_identical() -> None:
     """A zero projection leaves the plain embedding untouched, bit for bit."""
     plain = _embedding(8, None)
     armed = _embedding(8, _prior(8))
-    armed.adam_type_embedding = plain.adam_type_embedding.copy()
-    index = np.array([0, 5, 26, len(_PERIODIC_TYPE_MAP) - 1, len(_PERIODIC_TYPE_MAP)])
-    assert not np.any(armed.element_prior())
-    np.testing.assert_array_equal(armed(index), plain(index))
-    np.testing.assert_array_equal(armed(None), plain(None))
+    index = torch.tensor(
+        [0, 5, 26, len(_PERIODIC_TYPE_MAP) - 1, len(_PERIODIC_TYPE_MAP)]
+    )
+    assert not armed.element_prior().any()
+    assert torch.equal(armed(index), plain(index))
+    assert torch.equal(armed(None), plain(None))
 
 
 def test_fold_matches_the_unfolded_gather() -> None:
     """The folded table reproduces every gathered row exactly."""
-    armed = _embedding(8, _trained_prior(8, seed=7))
-    index = np.array([0, 5, 26, len(_PERIODIC_TYPE_MAP) - 1, len(_PERIODIC_TYPE_MAP)])
-    expected = armed(index).copy()
-    expected_table = armed(None).copy()
+    armed = _embedding(8, _trained_prior(8, seed=7)).eval()
+    index = torch.tensor(
+        [0, 5, 26, len(_PERIODIC_TYPE_MAP) - 1, len(_PERIODIC_TYPE_MAP)]
+    )
+    expected = armed(index).clone()
+    expected_table = armed(None).clone()
     armed.fold_element_prior()
-    np.testing.assert_array_equal(armed(index), expected)
-    np.testing.assert_array_equal(armed(None), expected_table)
+    assert torch.equal(armed(index), expected)
+    assert torch.equal(armed(None), expected_table)
     assert armed._folded_table is not None
 
 
@@ -126,11 +127,11 @@ def test_environment_embedding_carries_the_prior() -> None:
     }
     embedding = EnvironmentInitialEmbedding(
         **options, element_prior=_trained_prior(4, seed=13)
-    )
+    ).cpu()
     data = embedding.serialize()
     assert data["config"]["element_prior"] is not None
-    restored = EnvironmentInitialEmbedding.deserialize(data)
-    np.testing.assert_array_equal(
+    restored = EnvironmentInitialEmbedding.deserialize(data).cpu()
+    assert torch.equal(
         restored.env_type_embed.element_prior.adamw_element_prior,
         embedding.env_type_embed.element_prior.adamw_element_prior,
     )
@@ -163,7 +164,7 @@ def prior_options() -> dict:
 
 def _output_and_gradient(
     descriptor: DescrptDPA4, inputs: tuple[np.ndarray, ...]
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiate the squared output norm with respect to coordinates and weights."""
     coord, atype, nlist = inputs
     coord = torch.tensor(coord, dtype=torch.float64, requires_grad=True)
@@ -171,7 +172,7 @@ def _output_and_gradient(
     nlist = torch.tensor(nlist, dtype=torch.int64)
     output = descriptor(coord, atype, nlist)[0]
     output.square().sum().backward()
-    return output.detach().numpy(), coord.grad.numpy()
+    return output.detach(), coord.grad
 
 
 @pytest.mark.parametrize(
@@ -318,9 +319,9 @@ def test_descriptor_zero_init_is_bitwise_identical(prior_options: dict) -> None:
         assert torch.count_nonzero(embedding.element_prior()) == 0
     output, gradient = _output_and_gradient(armed, inputs)
     expected_output, expected_gradient = _output_and_gradient(plain, inputs)
-    assert np.abs(expected_gradient).max() > 1e-9
-    np.testing.assert_array_equal(output, expected_output)
-    np.testing.assert_array_equal(gradient, expected_gradient)
+    assert expected_gradient.abs().max() > 1e-9
+    assert torch.equal(output, expected_output)
+    assert torch.equal(gradient, expected_gradient)
 
 
 def test_fold_matches_the_unfolded_descriptor(prior_options: dict) -> None:
@@ -330,14 +331,14 @@ def test_fold_matches_the_unfolded_descriptor(prior_options: dict) -> None:
     folded = DescrptDPA4.deserialize(data).to("cpu").eval()
     inputs = descriptor_cluster(47, 10, 12, 4.0)
     expected_output, expected_gradient = _output_and_gradient(reference, inputs)
-    assert np.abs(expected_gradient).max() > 1e-9
+    assert expected_gradient.abs().max() > 1e-9
     for embedding in _embeddings(folded):
         assert torch.count_nonzero(embedding.element_prior()) > 0
         embedding.fold_element_prior()
         assert embedding._folded_table is not None
     output, gradient = _output_and_gradient(folded, inputs)
-    np.testing.assert_array_equal(output, expected_output)
-    np.testing.assert_array_equal(gradient, expected_gradient)
+    assert torch.equal(output, expected_output)
+    assert torch.equal(gradient, expected_gradient)
 
     # The live table is E + F @ W for real elements. Padding has no features.
     projections = {}

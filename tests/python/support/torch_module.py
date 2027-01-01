@@ -9,14 +9,14 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.device import (
+    to_torch_tensor,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.execution.runtime.tensor import (
-    to_torch_tensor,
 )
 
 from .module import (

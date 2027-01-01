@@ -7,8 +7,9 @@ import torch
 from deepmd.config.presets import (
     expand_model_preset,
 )
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    NeighborSelection,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -38,20 +39,21 @@ from ...export.export_helpers import (
 @pytest.mark.parametrize(
     ("fitting", "keys"),
     [
-        ({"type": "dos", "numb_dos": 5}, ("dos", "atom_dos", "dos")),
-        ({"type": "dipole"}, ("dipole", "dipole", "global_dipole")),
-        ({"type": "polar"}, ("polarizability", "polar", "global_polar")),
+        ({"type": "dos", "numb_dos": 5}, ("atom_dos", "dos")),
+        ({"type": "dipole"}, ("dipole", "global_dipole")),
+        ({"type": "polar"}, ("polar", "global_polar")),
         (
             {"type": "property", "task_dim": 3},
-            ("property", "atom_property", "property"),
+            ("atom_property", "property"),
         ),
     ],
+    ids=["dos", "dipole", "polar", "property"],
 )
 class TestNonEnergyModel:
     @pytest.mark.usefixtures("deterministic_reductions")
-    def test_graph_predictions(self, fitting: dict, keys: tuple[str, str, str]) -> None:
+    def test_graph_predictions(self, fitting: dict, keys: tuple[str, str]) -> None:
         """Each head retains its neighborhood, derivatives and public axes."""
-        key, atom, frame = keys
+        atom, frame = keys
         if frame == "property":
             fitting = {**fitting, "intensive": True}
         model = get_model(
@@ -82,25 +84,41 @@ class TestNonEnergyModel:
         )
         atype = torch.tensor([[0, 1, 0, 1, 0], [1, 0, -1, -1, -1]], device=DEVICE)
         result = model(coord, atype, do_atomic_virial=True)
-        # The property head sees all four neighbors in the first frame.
-        # The tensor and DOS heads retain the two nearest neighbors.
-        reference = BaseModel.deserialize(model.serialize())
-        expected = reference.call_common(
-            coord.cpu().numpy(),
-            atype.cpu().numpy(),
-            neighbor_graph_method="dense",
+        # All pairs are within the cutoff. Supply the four neighbors for the
+        # property, or the two nearest for tensor and DOS predictions, directly.
+        count = 4 if frame == "property" else 2
+        distances = torch.cdist(coord[0], coord[0])
+        nearest = distances.argsort(dim=1)[:, 1 : count + 1]
+        src = torch.cat((nearest.flatten(), atype.new_tensor([6, 5])))
+        dst = torch.cat(
+            (
+                torch.arange(5, device=DEVICE).repeat_interleave(count),
+                atype.new_tensor([5, 6]),
+            )
         )
+        valid = atype >= 0
+        xyz = coord[valid]
+        graph = NeighborGraph(
+            n_node=atype.new_tensor([5, 2]),
+            edge_index=torch.stack((src, dst)),
+            edge_vec=xyz[src] - xyz[dst],
+            edge_mask=torch.ones_like(src, dtype=torch.bool),
+            selection=None if count == 4 else NeighborSelection(count, xyz, None),
+        )
+        inputs = GraphInputs.from_graph(graph, atype[valid], n_local=graph.n_node)
+        restored = type(model).deserialize(model.serialize()).to(DEVICE)
+        expected = inputs.evaluate(restored, {}, request=frozenset({atom, frame}))
         tol = 1e-11 if DEVICE.type == "cpu" else 1e-9
         # The property descriptor evaluates its embedding in single precision.
         ref_tol = 32 * torch.finfo(torch.float32).eps if frame == "property" else tol
-        for target, source in ((atom, key), (frame, f"{key}_redu")):
-            torch.testing.assert_close(
-                result[target].cpu(),
-                torch.from_numpy(expected[source]),
-                rtol=ref_tol,
-                atol=ref_tol,
-            )
-        torch.testing.assert_close(result["mask"], (atype >= 0).int())
+        torch.testing.assert_close(
+            result[atom][valid], expected[atom], rtol=ref_tol, atol=ref_tol
+        )
+        torch.testing.assert_close(
+            result[frame], expected[frame], rtol=ref_tol, atol=ref_tol
+        )
+        assert not result[atom][~valid].count_nonzero()
+        torch.testing.assert_close(result["mask"], valid.int())
         reduced = result[atom].double().sum(dim=1)
         if fitting.get("intensive"):
             reduced = reduced / result["mask"].sum(dim=1, keepdim=True)
@@ -137,8 +155,8 @@ class TestNonEnergyModel:
         assert single[atom].shape[:2] == (2, 1)
         torch.testing.assert_close(single[atom][:, 0].double(), single[frame].double())
 
-    def test_graph_export(self, fitting: dict, keys: tuple[str, str, str]) -> None:
-        _, atom, frame = keys
+    def test_graph_export(self, fitting: dict, keys: tuple[str, str]) -> None:
+        atom, frame = keys
         model = (
             get_model(
                 {

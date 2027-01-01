@@ -114,7 +114,6 @@ class ChargeStateEmbedding(NativeOP):
     """
 
     _type_embedding_cls = SeZMTypeEmbedding
-    _mlp_cls = SwiGLUMLP
 
     def __init__(
         self,
@@ -149,7 +148,7 @@ class ChargeStateEmbedding(NativeOP):
             self.channels, multiple=self.swiglu_width_multiple
         )
         output_width = self.channels + self.pair_hidden_width
-        self.network = self._mlp_cls(
+        self.network = SwiGLUMLP(
             [2 * self.channels, hidden_width, output_width],
             precision=self.precision,
             trainable=self.trainable,

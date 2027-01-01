@@ -22,7 +22,7 @@ from ..descriptor_cases import (
 )
 
 
-def test_concat_embedding_survives_a_portable_record() -> None:
+def test_concat_embedding_round_trip() -> None:
     descriptor = DescrptSeAttenV2(
         RCUT,
         RCUT_SMTH,

@@ -1,22 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
+import torch
 
-from deepmd.dpmodel.atomic_model import (
+from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.descriptor.dpa1 import (
+from deepmd.execution.descriptors import (
     DescrptDPA1,
-)
-from deepmd.dpmodel.descriptor.dpa2 import (
     DescrptDPA2,
-)
-from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
-)
-from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.dpmodel.fitting import (
+from deepmd.execution.heads import (
     InvarFitting,
 )
 
@@ -95,7 +90,8 @@ def make_model(
             jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(7))
         )
         if kind == "dpa4c" and spin:
-            descriptor.spin.spin_gate[...] = 1.0
+            with torch.no_grad():
+                descriptor.spin.spin_gate.fill_(1.0)
     else:
         raise ValueError(f"Unknown vacuum descriptor {kind!r}")
     fitting = InvarFitting(

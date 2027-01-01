@@ -411,24 +411,6 @@ def test_builder_empty_system(periodic: bool) -> None:
     assert mp.shape == (1, 0)
 
 
-@pytest.mark.parametrize(
-    ("name", "periodic"),
-    [("se_e2_a", True), ("dpa1_smooth", False), ("dpa2", True), ("hybrid", False)],
-)
-@requires_vesin
-def test_dpmodel_equivalence(name: str, periodic: bool) -> None:
-    """The two bounded searches preserve both total and atomic energies."""
-    coord_np, atype_np, box_np = _system()
-    box_np = box_np if periodic else None
-    md = get_model_dp(model_config(name))
-    r0 = md.call(coord_np, atype_np, box=box_np, neighbor_list=DefaultNeighborList())
-    r1 = md.call(coord_np, atype_np, box=box_np, neighbor_list=VesinNeighborList())
-    for k in ("energy", "atom_energy"):
-        np.testing.assert_allclose(
-            r0[k], r1[k], err_msg=f"{name} {k}", rtol=1e-9, atol=1e-9
-        )
-
-
 _PERIODIC_MODELS = [pytest.param((name, True, False), id=name) for name in DESCRIPTORS]
 
 
@@ -474,11 +456,13 @@ def test_default_dispatch(predictions: tuple) -> None:
         *_PERIODIC_MODELS,
         pytest.param(("se_e2_a", True, True), id="se_e2_a-periodic-batch"),
         pytest.param(("dpa1", False, True), id="dpa1-open-batch"),
+        pytest.param(("dpa1_smooth", False, False), id="dpa1-smooth-open"),
+        pytest.param(("hybrid", False, False), id="hybrid-open"),
     ],
     indirect=True,
 )
 @requires_device_vesin
-def test_torch_equivalence(predictions: tuple) -> None:
+def test_vesin_predictions(predictions: tuple) -> None:
     name, evaluate, bounded = predictions
     vesin = evaluate(neighbor_list=VesinNeighborList())
     for key in ("energy", "atom_energy", "force", "virial", "atom_virial"):

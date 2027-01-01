@@ -156,7 +156,7 @@ def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | st
         return "the network subtracts its value at the zero descriptor"
     if fit.has_experts():
         return "the network uses expert weights"
-    if not fit.mixed_types or len(fit.nets._networks) != 1:
+    if not fit.mixed_types or len(fit.nets) != 1:
         return "all atom types must share one network"
 
     net = fit.nets[0]

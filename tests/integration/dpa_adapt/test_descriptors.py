@@ -10,10 +10,8 @@ from shutil import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
-)
 from deepmd.infer import (
     DeepEval,
 )
@@ -43,17 +41,18 @@ def test_descriptor_pooling_and_predictor(
     with pytest.raises(ValueError, match="Select a task"):
         read_checkpoint_type_map(pretrained)
     assert read_checkpoint_type_map(pretrained, "source") == ["H", "O"]
-    with DeepEval(pretrained, head="selected") as model:
-        reference = BaseModel.deserialize(model.serialize())
-    coords = np.zeros((3, 2, 3))
-    coords[:, 1, 0] = [1.5, 1.7, 1.8]
-    types = np.tile([0, 1], (3, 1))
     # There is exactly one neighbor per atom within the cutoff.
-    nlist = np.full((3, 2, 10), -1, dtype=np.int64)
-    nlist[:, :, 0] = [1, 0]
-    atoms = reference.atomic_model.descriptor(
-        coords.reshape(3, 6), types, nlist, mapping=np.tile([0, 1], (3, 1))
-    )[0]
+    with DeepEval(pretrained, head="selected", device="cpu") as model, torch.no_grad():
+        descriptor = model.get_model().get_descriptor()
+        coords = torch.zeros((3, 2, 3), dtype=torch.float64)
+        coords[:, 1, 0] = coords.new_tensor([1.5, 1.7, 1.8])
+        types = torch.tensor([[0, 1]]).repeat(3, 1)
+        owners = torch.arange(2).repeat(3, 1)
+        nlist = owners.new_full((3, 2, 10), -1)
+        nlist[:, :, 0] = owners.flip(1)
+        atoms = descriptor(coords.reshape(3, 6), types, nlist, mapping=owners)[
+            0
+        ].numpy()
     assert atoms.shape == (3, 2, 16)
     assert np.isfinite(atoms).all()
     expected = np.concatenate(

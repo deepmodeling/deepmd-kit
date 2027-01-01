@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.factory import get_model as reference_model
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
@@ -70,7 +69,7 @@ def _canonical_config() -> dict:
 
 
 def test_shorthand_matches_explicit_composition() -> None:
-    """Both factories preserve all weights and the explicit short-range options."""
+    """Shorthand preserves all weights and the explicit short-range options."""
     config = _canonical_config()
     config["shared_dict"] = {}
     model = get_model(ZBL_CONFIG)
@@ -81,13 +80,13 @@ def test_shorthand_matches_explicit_composition() -> None:
     np.testing.assert_equal(get_model(config).serialize(), model.serialize())
 
     config["models"][0]["type"] = "standard"
-    shorthand = reference_model(_dpa4_standard_config())
-    explicit = reference_model(config)
+    shorthand = get_model(_dpa4_standard_config()).cpu().eval()
+    explicit = get_model(config).cpu().eval()
     np.testing.assert_equal(explicit.serialize(), shorthand.serialize())
-    coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]])
-    atype = np.array([[0, 1]])
-    np.testing.assert_array_equal(
-        explicit(coord, atype)["energy"], shorthand(coord, atype)["energy"]
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=torch.float64)
+    atype = torch.tensor([[0, 1]])
+    torch.testing.assert_close(
+        explicit(coord, atype), shorthand(coord, atype), rtol=0, atol=0
     )
 
 
@@ -275,16 +274,15 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
     }
     # 0.4 and 1.2 A lie below the Ni-Ni freeze radius (0.7 * 2.2 A) while 1.2 A
     # exceeds the O-O freeze radius (0.7 * 1.26 A) and 2.5 A exceeds both edges.
-    coord = np.array(
+    coord = torch.tensor(
         [
             [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0]],
             [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]],
             [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
         ],
-        dtype=np.float64,
+        dtype=torch.float64,
     )
-    atype = np.array([[0, 0], [0, 0], [0, 0]], dtype=np.int64)
-    coord_t, atype_t = torch.from_numpy(coord), torch.from_numpy(atype)
+    atype = torch.zeros((3, 2), dtype=torch.int64)
 
     with patch.dict(DPBaseFitting._plugins, {"custom_bandgap": DPPropertyFittingNet}):
         custom_cfg = {**copy.deepcopy(base), "fitting_net": copy.deepcopy(head)}
@@ -293,35 +291,25 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
             "fitting_net": {**head, "type": "property"},
         }
 
-        dp_custom = reference_model(copy.deepcopy(custom_cfg))
-        pt_custom = get_model(copy.deepcopy(custom_cfg)).cpu().eval()
+        custom = get_model(copy.deepcopy(custom_cfg)).cpu().eval()
         np.testing.assert_equal(
-            dp_custom.serialize(),
-            reference_model(copy.deepcopy(builtin_cfg)).serialize(),
-        )
-        np.testing.assert_equal(
-            pt_custom.serialize(),
+            custom.serialize(),
             get_model(copy.deepcopy(builtin_cfg)).cpu().eval().serialize(),
         )
 
         # Activate zero-initialized residuals so separation changes affect the readout.
-        record = jitter_zero_arrays(dp_custom.serialize(), np.random.default_rng(13))
-        dp_model = type(dp_custom).deserialize(record)
-        pt_model = type(pt_custom).deserialize(record).cpu().eval()
-        dp_out = dp_model(coord, atype)
-        assert "energy" not in dp_out
-        gap_dp = dp_out["gap"]
-        gap_pt = pt_model(coord_t, atype_t)["gap"]
-        np.testing.assert_allclose(gap_dp[0], gap_dp[1], rtol=1e-12, atol=1e-12)
-        assert abs(float(gap_dp[1, 0] - gap_dp[2, 0])) > 1e-3
-        np.testing.assert_allclose(
-            gap_pt.detach().numpy(), gap_dp, rtol=1e-12, atol=1e-12
-        )
+        record = jitter_zero_arrays(custom.serialize(), np.random.default_rng(13))
+        model = type(custom).deserialize(record).cpu().eval()
+        output = model(coord, atype)
+        assert "energy" not in output
+        gap = output["gap"]
+        torch.testing.assert_close(gap[0], gap[1], rtol=1e-12, atol=1e-12)
+        assert (gap[1, 0] - gap[2, 0]).abs() > 1e-3
 
         # Element-row validation and fine-tuning preserve the bridged property layout.
         ckpt_path = tmp_path / f"{family}_gap.pt"
         torch.save(
-            {"model": ModelState(pt_model, copy.deepcopy(custom_cfg)).state_dict()},
+            {"model": ModelState(model, copy.deepcopy(custom_cfg)).state_dict()},
             ckpt_path,
         )
         init_source = TrainingSource.load(init_model=str(ckpt_path))
@@ -346,9 +334,9 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
         prepare_finetune_layout(ft_source, tuned, rules["Default"])
         transfer_finetune_weights(ft_source, tuned, updated, rules["Default"])
         torch.testing.assert_close(
-            tuned(coord_t, 1 - atype_t)["gap"], gap_pt, rtol=1e-12, atol=1e-12
+            tuned(coord, 1 - atype)["gap"], gap, rtol=1e-12, atol=1e-12
         )
-        assert not torch.allclose(tuned(coord_t, atype_t)["gap"], gap_pt)
+        assert not torch.allclose(tuned(coord, atype)["gap"], gap)
 
 
 def test_linear_child_vacuum_reference() -> None:
@@ -366,20 +354,24 @@ def test_linear_child_vacuum_reference() -> None:
             {**child, "descriptor": dpa4c_config()["descriptor"]},
         ],
     }
-    terms = reference_model(config).atomic_model.models
+    terms = get_model(config).atomic_model.models
     assert [term.fitting_net.vacuum_ref for term in terms] == [True, False, False]
 
     # Dropping the only assigned element leaves the subtraction active.
-    model = reference_model(child)
-    x = np.zeros((1, 1, 3))
+    model = get_model(child).cpu().eval()
+    x = torch.zeros((1, 1, 3), dtype=torch.float64)
     oxygen = model.get_type_map().index("O")
-    reference = model(x, np.array([[oxygen]]))["energy"]
+    reference = model(x, torch.tensor([[oxygen]]))["energy"]
     bias = model.get_out_bias()[0, oxygen, 0]
-    np.testing.assert_allclose(reference, bias, atol=1e-12)
+    torch.testing.assert_close(reference.squeeze(), bias, rtol=1e-12, atol=1e-12)
     model.change_type_map(["O"])
-    for candidate in (model, type(model).deserialize(model.serialize())):
-        np.testing.assert_allclose(
-            candidate(x, np.array([[0]]))["energy"], reference, atol=1e-12
+    restored = type(model).deserialize(model.serialize()).cpu().eval()
+    for candidate in (model, restored):
+        torch.testing.assert_close(
+            candidate(x, torch.tensor([[0]]))["energy"],
+            reference,
+            rtol=1e-12,
+            atol=1e-12,
         )
 
 
@@ -400,41 +392,25 @@ def test_standard_dpa4_default_ener_in_compositions() -> None:
         "models": [copy.deepcopy(explicit["models"][0])],
     }
 
-    shorthand_models = []
-    for factory in (reference_model, get_model):
+    assert get_model(standalone).serialize()["fitting"]["type"] == "ener"
+    shorthand_model = get_model(copy.deepcopy(shorthand)).cpu().eval()
+    explicit_model = get_model(copy.deepcopy(explicit)).cpu().eval()
+    assert shorthand_model.serialize()["models"][0]["fitting"]["type"] == "ener"
+    assert get_model(linear_only).serialize()["models"][0]["fitting"]["type"] == "ener"
+    np.testing.assert_equal(explicit_model.serialize(), shorthand_model.serialize())
+    for cfg in (shorthand, explicit):
+        normalized = model_args().normalize_value(copy.deepcopy(cfg), trim_pattern="_*")
         assert (
-            factory(copy.deepcopy(standalone)).serialize()["fitting"]["type"] == "ener"
+            get_model(normalized).serialize()["models"][0]["fitting"]["type"] == "ener"
         )
-        shorthand_model = factory(copy.deepcopy(shorthand))
-        explicit_model = factory(copy.deepcopy(explicit))
-        assert shorthand_model.serialize()["models"][0]["fitting"]["type"] == "ener"
-        assert (
-            factory(copy.deepcopy(linear_only)).serialize()["models"][0]["fitting"][
-                "type"
-            ]
-            == "ener"
-        )
-        np.testing.assert_equal(explicit_model.serialize(), shorthand_model.serialize())
-        for cfg in (shorthand, explicit):
-            normalized = model_args().normalize_value(
-                copy.deepcopy(cfg), trim_pattern="_*"
-            )
-            assert (
-                factory(normalized).serialize()["models"][0]["fitting"]["type"]
-                == "ener"
-            )
-        shorthand_models.append(shorthand_model)
 
-    coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=np.float64)
-    atype = np.array([[0, 1]], dtype=np.int64)
-    dp_energy = shorthand_models[0](coord, atype)["energy"]
-    pt_energy = (
-        shorthand_models[1]
-        .cpu()
-        .eval()(torch.from_numpy(coord), torch.from_numpy(atype))["energy"]
-    )
-    np.testing.assert_allclose(
-        pt_energy.detach().numpy(), dp_energy, rtol=1e-12, atol=1e-12
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=torch.float64)
+    atype = torch.tensor([[0, 1]])
+    torch.testing.assert_close(
+        shorthand_model(coord, atype),
+        explicit_model(coord, atype),
+        rtol=1e-12,
+        atol=1e-12,
     )
 
     # Explicit type='dpa4' still defaults to dpa4_ener and rejects ener in compositions.

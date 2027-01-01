@@ -7,10 +7,8 @@ from collections import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
 from deepmd.dpmodel.descriptor.dpa4c_nn import (
     build_bispectrum_layout,
     enumerate_degree_triples,
@@ -21,6 +19,9 @@ from deepmd.dpmodel.math.cartesian_harmonics import (
 )
 from deepmd.dpmodel.math.lebedev import (
     load_lebedev_rule,
+)
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
 )
 
 from .support import (
@@ -52,7 +53,7 @@ def moment_blocks(
             )
         )
     for degree, projection in enumerate(readout.channel_alignment, start=1):
-        blocks[degree] = projection.call(blocks[degree])
+        blocks[degree] = blocks[degree] + blocks[degree] @ projection.w.numpy()
     return blocks
 
 
@@ -63,7 +64,7 @@ def projected_blocks(
     """Build effective low-rank blocks from aligned moments."""
     blocks = moment_blocks(descriptor, moments)
     return [
-        block if projection is None else projection.call(block)
+        block if projection is None else block @ projection.w.numpy()
         for projection, block in zip(
             descriptor.readout.probe_projections,
             blocks[1:],
@@ -72,8 +73,14 @@ def projected_blocks(
     ]
 
 
-def test_moments_match_explicit_reference() -> None:
-    descriptor = DescrptDPA4C(**{**CONFIG, "channels": 32}, radial_modes=2)
+@pytest.mark.parametrize(
+    "widths", [[32, 8, 4], [8, 2, 4]], ids=["standard", "wider-l2"]
+)
+@torch.no_grad()
+def test_moments_match_explicit_reference(widths: list[int]) -> None:
+    descriptor = DescrptDPA4C(
+        **{**CONFIG, "channels": widths[0]}, degree_channels=widths, radial_modes=2
+    )
     graph, atype_local = build_graph(descriptor)
     amplitude, basis, envelope = edge_features(descriptor, graph, atype_local)
     dst = graph.edge_index[1]
@@ -87,6 +94,11 @@ def test_moments_match_explicit_reference() -> None:
         dst,
         n_total,
     )
+    assert descriptor.degree_offsets[3] - descriptor.degree_offsets[2] == 5 * widths[2]
+    amplitude = amplitude.numpy()
+    basis = basis.numpy()
+    envelope = envelope.numpy()
+    dst = dst.numpy()
     # Scalar edges carry one envelope factor. Higher degrees carry two.
     # Their normalization uses the squared mass of each envelope.
     masses = np.zeros((n_total, 2), dtype=amplitude.dtype)
@@ -98,7 +110,7 @@ def test_moments_match_explicit_reference() -> None:
     np.add.at(scalar, dst, amplitude)
     expected = [scalar / expected_divisors[:, :1]]
     for degree in (1, 2):
-        width = descriptor.degree_channels[degree]
+        width = widths[degree]
         edge_value = (
             amplitude[:, None, :width]
             * basis[:, degree**2 : (degree + 1) ** 2, None]
@@ -109,6 +121,37 @@ def test_moments_match_explicit_reference() -> None:
         expected.append(reduced.reshape(n_total, -1) / expected_divisors[:, 1:])
     np.testing.assert_allclose(
         moments, np.concatenate(expected, axis=1), atol=2e-13, rtol=2e-13
+    )
+
+
+@torch.no_grad()
+def test_ordered_pair_modulation_follows_the_center_and_neighbor() -> None:
+    descriptor = DescrptDPA4C(**CONFIG, radial_modes=2)
+    graph, types = build_graph(descriptor, COORD[:, :2], ATYPE[:, :2])
+    amplitude, _, envelope = edge_features(descriptor, graph, types)
+    # Form the two ordered input pairs explicitly, without the padded pair table.
+    embedding = descriptor.type_embedding()[:2]
+    pairs = torch.cat((embedding, embedding.flip(0)), dim=1)
+    logits = descriptor.pair_film.network(pairs).tanh()
+    width = descriptor.channels
+    scale, shift, mixing = logits.split((width, width, 2 * width), dim=1)
+    radius = torch.from_numpy(COORD[0, 1] - COORD[0, 0]).norm().reshape(1, 1)
+    hidden = descriptor.radial_embedding.call_hidden(descriptor.radial_basis(radius))
+    radial = descriptor.radial_embedding.call_output(hidden)
+    modes = descriptor.radial_mode_head(hidden)
+    expected = (
+        radial * (1 + scale)
+        + embedding.sum(dim=0)
+        + shift
+        + torch.einsum("ecr,r->ec", mixing.reshape(2, width, 2), modes[0])
+    )
+    assert not torch.allclose(expected[0], expected[1])
+    centers = graph.edge_index[1, graph.edge_mask]
+    torch.testing.assert_close(
+        amplitude[graph.edge_mask],
+        expected[centers] * envelope[graph.edge_mask, None],
+        atol=2e-13,
+        rtol=2e-13,
     )
 
 
@@ -145,10 +188,10 @@ def test_lmax4_o3_translation_and_permutation_invariance(
         ATYPE[:, permutation],
     )
 
-    np.testing.assert_allclose(rotated, reference, atol=2e-12, rtol=2e-12)
-    np.testing.assert_allclose(reflected, reference, atol=2e-12, rtol=2e-12)
-    np.testing.assert_allclose(translated, reference, atol=2e-12, rtol=2e-12)
-    np.testing.assert_allclose(
+    torch.testing.assert_close(rotated, reference, atol=2e-12, rtol=2e-12)
+    torch.testing.assert_close(reflected, reference, atol=2e-12, rtol=2e-12)
+    torch.testing.assert_close(translated, reference, atol=2e-12, rtol=2e-12)
+    torch.testing.assert_close(
         permuted,
         reference[:, permutation],
         atol=2e-12,
@@ -156,6 +199,7 @@ def test_lmax4_o3_translation_and_permutation_invariance(
     )
 
 
+@torch.no_grad()
 def test_aligned_grams_match_explicit_contractions() -> None:
     descriptor = DescrptDPA4C(
         rcut=3.0,
@@ -167,7 +211,7 @@ def test_aligned_grams_match_explicit_contractions() -> None:
     )
     rng = np.random.default_rng(31)
     moments = rng.normal(size=(5, descriptor.readout.degree_offsets[-1]))
-    output = descriptor.readout.call(moments)
+    output = descriptor.readout(torch.from_numpy(moments)).numpy()
     blocks = moment_blocks(descriptor, moments)
 
     cursor = descriptor.channels
@@ -192,9 +236,10 @@ def test_aligned_grams_match_explicit_contractions() -> None:
             rtol=1e-12,
         )
         cursor += row.size
-    assert cursor == descriptor.channels + descriptor.readout.gram_index.size
+    assert cursor == descriptor.channels + descriptor.readout.gram_index.numel()
 
 
+@torch.no_grad()
 def test_bispectrum_and_quartic_match_explicit_references() -> None:
     descriptor = DescrptDPA4C(
         rcut=3.0,
@@ -206,7 +251,7 @@ def test_bispectrum_and_quartic_match_explicit_references() -> None:
     )
     rng = np.random.default_rng(37)
     moments = rng.normal(size=(3, descriptor.readout.degree_offsets[-1]))
-    output = descriptor.readout.call(moments)
+    output = descriptor.readout(torch.from_numpy(moments)).numpy()
     projected = projected_blocks(descriptor, moments)
 
     expected_parts = []
@@ -214,9 +259,11 @@ def test_bispectrum_and_quartic_match_explicit_references() -> None:
         coupling_start, coupling_end = descriptor.readout.coupling_offsets[
             triple_index : triple_index + 2
         ]
-        coupling = descriptor.readout.bispectrum_coupling[
-            coupling_start:coupling_end
-        ].reshape(*(2 * degree + 1 for degree in degrees))
+        coupling = (
+            descriptor.readout.bispectrum_coupling[coupling_start:coupling_end]
+            .numpy()
+            .reshape(*(2 * degree + 1 for degree in degrees))
+        )
         full = np.einsum(
             "ijk,nia,njb,nkc->nabc",
             coupling,
@@ -250,7 +297,7 @@ def test_bispectrum_and_quartic_match_explicit_references() -> None:
         )
         expected_parts.append(reduced)
     expected_bispectrum = np.concatenate(expected_parts, axis=1)
-    bispectrum_start = descriptor.channels + descriptor.readout.gram_index.size
+    bispectrum_start = descriptor.channels + descriptor.readout.gram_index.numel()
     bispectrum_end = bispectrum_start + expected_bispectrum.shape[1]
     np.testing.assert_allclose(
         output[:, bispectrum_start:bispectrum_end],

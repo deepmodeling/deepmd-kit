@@ -7,11 +7,11 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel import descriptor as dp
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
 from deepmd.execution.descriptors import (
+    DescrptDPA1,
     DescrptSeA,
     DescrptSeR,
     DescrptSeT,
@@ -60,7 +60,7 @@ def _descriptor(cls: type, precision: str, **options: object) -> torch.nn.Module
 def test_consistency(
     cls: type, precision: str, resnet_dt: bool, exclude: list[tuple[int, int]]
 ) -> None:
-    """Compare the same slot statistics, vacant slots and pair masks with NumPy."""
+    """Verify slot statistics, vacant slots and pair masks on a ranked graph."""
     descriptor = _descriptor(cls, precision, resnet_dt=resnet_dt, exclude_types=exclude)
     check_consistency(descriptor, precision)
 
@@ -114,48 +114,51 @@ def test_gradient_export(cls: type, compressed: bool) -> None:
 
 @pytest.mark.parametrize(
     "cls",
-    [dp.DescrptSeA, dp.DescrptSeR, dp.DescrptSeT, dp.DescrptSeTTebd, dp.DescrptDPA1],
+    [DescrptSeA, DescrptSeR, DescrptSeT, DescrptSeTTebd, DescrptDPA1],
 )
 def test_excluded_overlap(cls: type) -> None:
     """A coincident excluded pair still occupies both selected slots."""
     model = cls(4.0, 2.0, [1, 1], ntypes=2, exclude_types=[[0, 1]], seed=8)
-    types = np.array([[0, 1]])
-    slots = np.array([[[-1, 1], [0, -1]]])
-    coord = np.zeros((1, 2, 3))
-    with np.errstate(divide="raise", invalid="raise"):
-        overlap = model.call(coord, types, slots)[0]
-        graph = build_neighbor_graph(coord, types, None, 4.0)
-        features = model.call_graph(graph, types[0]).invariant
-    assert np.isfinite(features).all()
+    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    slots = torch.tensor([[[-1, 1], [0, -1]]], device=env.DEVICE)
+    coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=env.DEVICE)
+    overlap = model(coord, types, slots)[0]
+    graph = build_neighbor_graph(coord, types, None, 4.0)
+    features = model.call_graph(graph, types[0]).invariant
+    assert torch.isfinite(features).all()
     coord[0, 1, 0] = 1.0
-    np.testing.assert_allclose(
-        overlap, model.call(coord, types, slots)[0], equal_nan=False
+    torch.testing.assert_close(
+        overlap, model(coord, types, slots)[0], rtol=1e-7, atol=0
     )
 
 
-@pytest.mark.parametrize("cls", [dp.DescrptSeT, dp.DescrptSeTTebd])
+@pytest.mark.parametrize("cls", [DescrptSeT, DescrptSeTTebd])
 def test_angular_half_precision_normalization(cls: type) -> None:
     """Sixty-four finite pair terms overflow float16 before averaging."""
     corners = list(itertools.product((-1.0, 1.0), repeat=3))
-    coord = np.array([[(0.0, 0.0, 0.0), *corners]]) * (2.5 / np.sqrt(3))
-    types = np.zeros((1, 9), dtype=np.int64)
-    slots = np.arange(1, 9).reshape(1, 1, 8)
+    coord = torch.tensor(
+        [[(0.0, 0.0, 0.0), *corners]], device=env.DEVICE, dtype=torch.float64
+    ) * (2.5 / np.sqrt(3))
+    types = torch.zeros((1, 9), dtype=torch.int64, device=env.DEVICE)
+    slots = torch.arange(1, 9, device=env.DEVICE).reshape(1, 1, 8)
     graph = build_neighbor_graph(coord, types, None, 6.0)
     options = {}
-    if cls is dp.DescrptSeTTebd:
+    if cls is DescrptSeTTebd:
         options.update(ntypes=1, tebd_input_mode="strip", concat_output_tebd=False)
     for precision in ("float64", "float16"):
         model = cls(6.0, 3.0, [8], neuron=[1], seed=42, precision=precision, **options)
         _, scales = model.get_stat_mean_and_stddev()
         scales[..., 1:] = 0.04
-        direct = model.call(coord, types, slots)[0][0, 0]
+        direct = model(coord, types, slots)[0][0, 0]
         if precision == "float64":
             expected = direct
             assert expected.item() * 64 > float(np.finfo(np.float16).max)
         else:
             compact = model.call_graph(graph, types.ravel()).invariant[0]
             for result in (direct, compact):
-                np.testing.assert_allclose(result, expected, rtol=1e-3, equal_nan=False)
+                torch.testing.assert_close(
+                    result.double(), expected.double(), rtol=1e-3, atol=0
+                )
 
 
 @pytest.mark.parametrize(

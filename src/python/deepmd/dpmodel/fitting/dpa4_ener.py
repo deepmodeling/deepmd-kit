@@ -3,6 +3,7 @@
 
 import math
 from collections.abc import (
+    Iterator,
     Sequence,
 )
 from typing import (
@@ -12,25 +13,22 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_matmul,
 )
 from deepmd.dpmodel.binding import (
-    module_list,
-    parameter_list,
     set_buffer,
-    set_parameter,
 )
-from deepmd.dpmodel.nn import (
-    layers,
+from deepmd.dpmodel.nn.activation import (
+    get_activation_fn,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     MAP_EXPERT_ATTRS,
@@ -43,9 +41,12 @@ from deepmd.dpmodel.nn.experts import (
     expert_counts,
 )
 from deepmd.dpmodel.nn.network import (
+    NativeLayer,
     NetworkCollection,
-    get_activation_fn,
     resolve_swiglu_hidden_width,
+)
+from deepmd.dpmodel.nn.parameters import (
+    parameter,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -68,7 +69,7 @@ from .invar_fitting import (
 )
 
 
-class CaseFiLMConditioner(NativeOP):
+class CaseFiLMConditioner(torch.nn.Module):
     """Generate per-case scales and shifts for the fitting features."""
 
     adam_case_film_scale_strength_log: Array
@@ -86,6 +87,7 @@ class CaseFiLMConditioner(NativeOP):
         trainable: bool,
         variables: dict[str, Array] | None = None,
     ) -> None:
+        super().__init__()
         self.dim_case_embd = dim_case_embd
         self.dim_descrpt = dim_descrpt
         self.target_dims = list(target_dims)
@@ -94,7 +96,7 @@ class CaseFiLMConditioner(NativeOP):
         self.trainable = trainable
         self.code_dim = 4 * dim_descrpt
         hidden_dim = 32 * math.ceil(4 * dim_case_embd / 32)
-        self.case_layer1 = layers(self).NativeLayer(
+        self.case_layer1 = NativeLayer(
             dim_case_embd,
             hidden_dim,
             bias=False,
@@ -110,7 +112,7 @@ class CaseFiLMConditioner(NativeOP):
                 else None
             ),
         )
-        self.case_layer2 = layers(self).NativeLayer(
+        self.case_layer2 = NativeLayer(
             hidden_dim,
             self.code_dim,
             bias=False,
@@ -146,21 +148,47 @@ class CaseFiLMConditioner(NativeOP):
     def _set_modulation(
         self, projectors: list[Array], scale_log: Array, shift_log: Array
     ) -> None:
-        self.projectors = parameter_list(self, projectors, trainable=self.trainable)
-        set_parameter(
-            self,
-            "adam_case_film_scale_strength_log",
-            scale_log,
-            trainable=self.trainable,
+        self.projectors = torch.nn.ParameterList(
+            parameter(self, value, trainable=self.trainable) for value in projectors
         )
-        set_parameter(
-            self,
-            "adam_case_film_shift_strength_log",
-            shift_log,
-            trainable=self.trainable,
+        self.adam_case_film_scale_strength_log = parameter(
+            self, scale_log, trainable=self.trainable
+        )
+        self.adam_case_film_shift_strength_log = parameter(
+            self, shift_log, trainable=self.trainable
         )
 
-    def call(self, case_embd: Array) -> Array:
+    def expanded_input_weights(
+        self, source: "CaseFiLMConditioner", block: slice
+    ) -> dict[torch.Tensor, torch.Tensor]:
+        """Preserve case modulation when the descriptor gains a block of features."""
+        # The latent code has no physical ordering. Keep its existing prefix
+        # and let the additional units learn through initially zero projections.
+        code = self.case_layer2.w.detach().clone()
+        code[:, : source.code_dim] = source.case_layer2.w
+        weights = {self.case_layer2.w: code}
+        for index, (old, new) in enumerate(
+            zip(source.projectors, self.projectors, strict=True)
+        ):
+            value = torch.zeros_like(new)
+            active = value[: source.code_dim]
+            if index == 0:
+                # The input gain and shift each follow the descriptor layout.
+                # Hidden layers retain both their sizes and feature order.
+                before = old.view(source.code_dim, 2, -1)
+                after = active.view(source.code_dim, 2, -1)
+                after[..., : block.start] = before[..., : block.start]
+                after[..., block.stop :] = before[..., block.start :]
+            else:
+                active.copy_(old)
+            weights[new] = value
+        return weights
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adam_case_film_scale_strength_log, "adam"
+        yield self.adam_case_film_shift_strength_log, "adam"
+
+    def forward(self, case_embd: Array) -> Array:
         """Encode one case vector with shape (K,) into shape (1, 4*dim_descrpt)."""
         xp = array_api_compat.array_namespace(case_embd)
         code = xp.reshape(case_embd, (1, self.dim_case_embd))
@@ -203,7 +231,7 @@ class CaseFiLMConditioner(NativeOP):
         }
 
 
-class GLUFittingNet(ExpertContainer, NativeOP):
+class GLUFittingNet(ExpertContainer, torch.nn.Module):
     r"""
     GLU-based fitting network for SeZM.
 
@@ -258,8 +286,6 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         caller enters the route and passes the rows of the layout.
     """
 
-    _case_film_cls = CaseFiLMConditioner
-
     def __init__(
         self,
         in_dim: int,
@@ -278,6 +304,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         *,
         _variables: dict[str, Array] | None = None,
     ) -> None:
+        super().__init__()
         if neuron is None:
             neuron = []
         if isinstance(trainable, list):
@@ -298,7 +325,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
 
         def projection(
             prefix: str, index: int, dim_in: int, dim_out: int, bias: bool
-        ) -> NativeOP:
+        ) -> NativeLayer:
             weights = None
             if _variables is not None:
                 weights = {"w": _variables[f"{prefix}.matrix"]}
@@ -312,7 +339,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
                         raise ValueError(f"Unexpected expert parameter {key}.")
                     weights[name] = _variables[key]
             return linear_with_experts(
-                layers(self).NativeLayer,
+                NativeLayer,
                 self.experts,
                 dim_in,
                 dim_out,
@@ -333,11 +360,11 @@ class GLUFittingNet(ExpertContainer, NativeOP):
                 )
             )
             dim_in = width
-        self.hidden_layers = module_list(self, hidden_layers)
+        self.hidden_layers = torch.nn.ModuleList(hidden_layers)
 
         # === Step 2. Build optional case FiLM conditioner ===
         self.case_film = (
-            self._case_film_cls(
+            CaseFiLMConditioner(
                 dim_case_embd=self.dim_case_embd,
                 dim_descrpt=self.descriptor_dim,
                 target_dims=[self.descriptor_dim, *self.neuron],
@@ -434,7 +461,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         """Project the activations of :meth:`call_until_last` to the output."""
         return self.output_layer(xx, *map_args(route, -1))
 
-    def call(
+    def forward(
         self, xx: Array, case_embd: Array | None = None, route: Any = None
     ) -> Array:
         """Forward pass for the GLU fitting net."""
@@ -531,9 +558,6 @@ class SeZMNetworkCollection(NetworkCollection):
         ):
             raise RuntimeError("SeZMNetworkCollection is incomplete.")
         super().__init__(ndim, ntypes, network_type, networks)
-
-    def _bind_networks(self, networks: list[GLUFittingNet | None]) -> None:
-        self.networks = self._networks = networks
 
     def slot_index(self, key: int | tuple[int, ...] | str) -> int:
         idx = super().slot_index(key)
@@ -720,12 +744,12 @@ class SeZMEnergyFittingNet(InvarFitting):
     @property
     def bias_out(self) -> bool:
         """Whether every output projection includes a bias."""
-        return all(net.bias_out for net in self.nets.networks)
+        return all(net.bias_out for net in self.nets)
 
     def _element_readout(self, rows: ElementRows, x: Array) -> tuple[Array, Array]:
         """Evaluate each element's GLU maps and optional case modulation."""
         xp = array_api_compat.array_namespace(x)
-        nets = self.nets.networks
+        nets = self.nets
         codes = []
         if self.case_film_embd:
             case = xp_asarray_nodetach(

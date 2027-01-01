@@ -1,22 +1,20 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Layer registration and numerical parity of the trainable networks."""
+"""Layer registration, derivatives and numerical behavior of networks."""
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.nn.network import EmbeddingNet as DPEmbeddingNet
-from deepmd.dpmodel.nn.network import FittingNet as DPFittingNet
-from deepmd.dpmodel.nn.network import LayerNorm as DPLayerNorm
-from deepmd.dpmodel.precision import (
-    PRECISION_DICT,
-)
-from deepmd.execution.layers.network import (
+from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     FittingNet,
     LayerNorm,
     NativeLayer,
+    NativeNet,
     NetworkCollection,
+)
+from deepmd.dpmodel.precision import (
+    PRECISION_DICT,
 )
 from deepmd.execution.runtime import (
     env,
@@ -33,9 +31,9 @@ from ....cases.seed import (
 )
 def test_native_layer_storage(trainable: bool, precision: str) -> None:
     layer = NativeLayer(2, 3, trainable=trainable, precision=precision)
-    weights = layer.named_parameters if trainable else layer.named_buffers
     assert layer.w is not None
-    assert dict(weights())["w"] is layer.w
+    assert dict(layer.named_parameters())["w"] is layer.w
+    assert layer.w.requires_grad is trainable
     # Each instance owns its restored weights, even on the same CPU.
     record = layer.serialize()
     other = NativeLayer.deserialize(record)
@@ -44,14 +42,13 @@ def test_native_layer_storage(trainable: bool, precision: str) -> None:
     assert other.w.data_ptr() != layer.w.data_ptr()
     layer.w = None
     assert layer.w is None
-    assert "w" not in dict(weights())
+    assert "w" not in dict(layer.named_parameters())
 
 
 @pytest.mark.parametrize("precision", ["float16", "bfloat16"])
 def test_layer_norm_half_precision(precision: str) -> None:
     """Large finite inputs retain the normalized signal and its derivatives."""
     layer = LayerNorm(3, precision=precision).to(env.DEVICE)
-    reference = DPLayerNorm.deserialize(layer.serialize())
     values = np.array(
         [[-1000, 1000, 0], [-2, 1, 3], [3, 3, 3]], dtype=PRECISION_DICT[precision]
     )
@@ -72,11 +69,6 @@ def test_layer_norm_half_precision(precision: str) -> None:
     (grad,) = torch.autograd.grad(actual[:, 0].sum(), x)
     (target,) = torch.autograd.grad(expected[:, 0].sum(), x)
     torch.testing.assert_close(grad, target)
-    result = reference(values)
-    assert result.dtype == values.dtype
-    np.testing.assert_array_equal(
-        result.astype(np.float32), expected.detach().float().cpu().numpy()
-    )
 
 
 @pytest.mark.filterwarnings("error:var.*degrees of freedom")
@@ -91,14 +83,14 @@ def test_layer_norm_empty_rows() -> None:
 
 
 @pytest.mark.parametrize(
-    ("network", "reference", "dimensions", "width"),
+    ("network", "dimensions", "width"),
     [
-        (EmbeddingNet, DPEmbeddingNet, {"neuron": [8, 16, 32]}, 32),
-        (FittingNet, DPFittingNet, {"neuron": [8, 16], "out_dim": 1}, 1),
+        (EmbeddingNet, {"neuron": [8, 16, 32]}, 32),
+        (FittingNet, {"neuron": [8, 16], "out_dim": 1}, 1),
     ],
 )
 def test_network_construction_and_round_trip(
-    network: type, reference: type, dimensions: dict, width: int
+    network: type, dimensions: dict, width: int
 ) -> None:
     """Construction and portable records preserve the registered network."""
     config = {
@@ -110,10 +102,8 @@ def test_network_construction_and_round_trip(
         "seed": GLOBAL_SEED,
     }
     model = network(**config)
-    dp_model = reference(**config)
-    converted = network.deserialize(dp_model.serialize())
     restored = network.deserialize(model.serialize())
-    for net in (model, converted, restored):
+    for net in (model, restored):
         assert isinstance(net, network)
         assert isinstance(net.layers, torch.nn.ModuleList)
         assert all(isinstance(layer, NativeLayer) for layer in net.layers)
@@ -130,10 +120,6 @@ def test_network_construction_and_round_trip(
     assert all(torch.isfinite(grad).all() for grad in gradients)
     assert result.shape == (5, width)
     assert result.dtype == torch.float64
-    np.testing.assert_allclose(
-        dp_model.call(values), result.detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-    )
-    torch.testing.assert_close(converted(x), result, rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(restored(x), result, rtol=1e-7, atol=0)
 
 
@@ -155,7 +141,7 @@ def test_embedding_net_trainable_parameters(trainable: bool) -> None:
 
 
 def test_network_collection_checkpoint_paths() -> None:
-    """Type order determines optimizer slots and both stored aliases."""
+    """Each optimizer slot has one checkpoint key in element order."""
     collection = NetworkCollection(1, 2, network_type="embedding_network")
     for index in (1, 0):
         collection[index] = EmbeddingNet(2, [4], bias=False, seed=index)
@@ -164,12 +150,85 @@ def test_network_collection_checkpoint_paths() -> None:
     assert list(dict(collection.named_parameters())) == [
         f"_module_networks.{name}" for name in names
     ]
+    assert list(state) == list(dict(collection.named_parameters()))
     for index, name in enumerate(names):
         assert state[f"_module_networks.{name}"] is collection[index][0].w
-        assert state[f"_networks.{name}"] is collection[index][0].w
     restored = NetworkCollection(1, 2, network_type="embedding_network")
     for index in range(2):
         restored[index] = EmbeddingNet(2, [4], bias=False, seed=index + 2)
     restored.load_state_dict(state, strict=True)
     for index in range(2):
         torch.testing.assert_close(restored[index][0].w, collection[index][0].w)
+
+
+@pytest.mark.parametrize(
+    ("shape", "width", "bias", "timestep", "residual"),
+    [
+        ((5,), 5, True, True, True),
+        ((4, 5), 10, False, True, True),
+        ((3, 2, 5), 5, False, False, False),
+        ((4, 5), 9, True, True, True),
+    ],
+)
+def test_affine_residual(
+    shape: tuple[int, ...], width: int, bias: bool, timestep: bool, residual: bool
+) -> None:
+    """An incompatible residual width suppresses both the skip and its timestep."""
+    layer = NativeLayer(
+        shape[-1],
+        width,
+        bias=bias,
+        use_timestep=timestep,
+        resnet=residual,
+        activation_function="tanh",
+        precision="float64",
+        seed=GLOBAL_SEED,
+    )
+    x = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
+    weights = layer.serialize()["@variables"]
+    expected = x @ weights["w"]
+    if bias:
+        expected += weights["b"]
+    expected = np.tanh(expected)
+    if residual and width in (shape[-1], 2 * shape[-1]):
+        if timestep:
+            expected *= weights["idt"]
+        expected += x if width == shape[-1] else np.concatenate([x, x], axis=-1)
+    actual = layer(torch.from_numpy(x).to(layer.w.device))
+    np.testing.assert_allclose(actual.detach().cpu().numpy(), expected)
+
+
+def test_network_dimensions() -> None:
+    """Stored vectors and adjacent layers must agree with the declared widths."""
+    for key in ("b", "idt"):
+        record = NativeLayer(2, 3).serialize()
+        record["@variables"][key] = np.zeros(2)
+        with pytest.raises(ValueError, match=f"shape of {key}"):
+            NativeLayer.deserialize(record)
+        record = NativeLayer(2, 2, use_timestep=True).serialize()
+        del record["@variables"][key]
+        with pytest.raises(ValueError, match=f"stored {key}"):
+            NativeLayer.deserialize(record)
+    with pytest.raises(ValueError, match="does not match the dim of layer"):
+        NativeNet([NativeLayer(2, 3), NativeLayer(2, 3)])
+    record = FittingNet(3, 2, neuron=[3, 3]).serialize()
+    del record["layers"][1]
+    with pytest.raises(ValueError, match="Expected 3 layers"):
+        FittingNet.deserialize(record)
+
+
+def test_empty_embedding_is_identity() -> None:
+    net = EmbeddingNet(4, neuron=[], resnet_dt=True, precision="float64")
+    x = torch.arange(20, dtype=torch.float64).reshape(5, 4)
+    assert net(x) is x
+
+
+def test_pair_network_order() -> None:
+    """The first type index varies fastest in a complete pair collection."""
+    networks = NetworkCollection(ndim=2, ntypes=2)
+    for index, key in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
+        with pytest.raises(RuntimeError, match="not found"):
+            networks.check_completeness()
+        networks[key] = NativeNet([NativeLayer(2, 3, seed=index)])
+        assert networks[index] is networks[key]
+    networks.check_completeness()

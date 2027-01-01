@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPA4 spin construction contracts for the exportable backend."""
+"""DPA4 spin construction and element mapping."""
 
 import copy
 
@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.spin import (
     Spin,
 )
@@ -145,19 +144,18 @@ def test_virtual_spin_rejects_native_backbones(layout: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("backend", "descriptor", "scheme", "expected"),
+    ("descriptor", "scheme", "expected"),
     [
-        ("dpmodel", "dpa4", "native:orbit", "orbit"),
-        ("dpmodel", "dpa4c", "native:exchange", "exchange"),
-        ("torch", "dpa4", "native:nonsoc", "exchange"),
-        ("torch", "dpa4c", "native:soc", "orbit"),
+        ("dpa4", "native:orbit", "orbit"),
+        ("dpa4c", "native:exchange", "exchange"),
+        ("dpa4", "native:nonsoc", "exchange"),
+        ("dpa4c", "native:soc", "orbit"),
     ],
 )
 def test_native_scheme_builds_and_serializes_mode(
-    backend: str, descriptor: str, scheme: str, expected: str
+    descriptor: str, scheme: str, expected: str
 ) -> None:
     """Spin mode and magnetic species survive a reordered subset and reload."""
-    factory = get_model if backend == "torch" else get_reference_model
     config = {
         "type": "standard",
         "type_map": ["Fe", "C", "O"],
@@ -179,27 +177,18 @@ def test_native_scheme_builds_and_serializes_mode(
     if descriptor == "dpa4":
         config["descriptor"].update(sel=8, n_blocks=1, mmax=1, random_gamma=False)
     config["fitting_net"]["seed"] = 3
-    model = factory(config)
+    model = get_model(config)
     record = jitter_zero_arrays(model.serialize(), np.random.default_rng(11))
-    model = type(model).deserialize(record)
-    coord, atype, spin, _ = four_atom_spin_inputs()
-    if backend == "torch":
-        model.to(env.DEVICE).eval()
-        coord, atype, spin = (
-            torch.as_tensor(value, device=env.DEVICE) for value in (coord, atype, spin)
-        )
+    model = type(model).deserialize(record).to(env.DEVICE).eval()
+    coord, atype, spin, _ = (
+        torch.as_tensor(value, device=env.DEVICE) for value in four_atom_spin_inputs()
+    )
     before = model(coord, atype, spin)
     unpolarized = model(coord, atype, 0 * spin)
     assert abs((before["energy"] - unpolarized["energy"]).item()) > 1e-10
-    if backend == "dpmodel":
-        forces = model(coord, atype, spin, request=frozenset({"force", "force_mag"}))
-        assert forces["force"] is forces["force_mag"] is None
-        assert "mask_mag" not in forces
     assert model.atomic_model.descriptor.spin_mode == expected
     model.change_type_map(["C", "Fe"])
-    restored = type(model).deserialize(model.serialize())
-    if backend == "torch":
-        restored.to(env.DEVICE).eval()
+    restored = type(model).deserialize(model.serialize()).to(env.DEVICE).eval()
     assert restored.atomic_model.descriptor.spin_mode == expected
     with pytest.raises(ValueError, match="Cs"):
         model.change_type_map(["Fe", "C", "Cs"])
@@ -209,5 +198,4 @@ def test_native_scheme_builds_and_serializes_mode(
         output = current(coord, 1 - atype, spin)
         assert output["mask_mag"].tolist() == (atype == 0)[..., None].tolist()
         torch.testing.assert_close(output["energy"], before["energy"])
-        if backend == "torch":
-            torch.testing.assert_close(output["force_mag"], before["force_mag"])
+        torch.testing.assert_close(output["force_mag"], before["force_mag"])

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Per-block cutoff semantics of the DPA4 descriptor in PyTorch and dpmodel."""
+"""Per-block cutoff semantics of the DPA4 descriptor."""
 
 from __future__ import (
     annotations,
@@ -15,11 +15,12 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescriptor
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
+from deepmd.execution.descriptors.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
@@ -93,19 +94,19 @@ def sensitive_data(config: dict, jitter_seed: int = 31) -> dict:
     The residual output projections of a fresh descriptor start at zero, which
     hides every interaction path from the output.
     """
-    descriptor = ExportDescriptor(**config)
+    descriptor = DescrptDPA4(**config)
     return jitter_zero_arrays(
         descriptor.serialize(), np.random.default_rng(jitter_seed)
     )
 
 
-def sensitive_descriptor(rcut: float | list[float]) -> ExportDescriptor:
+def sensitive_descriptor(rcut: float | list[float]) -> DescrptDPA4:
     """Return an evaluation-mode PyTorch descriptor with jittered weights."""
     data = sensitive_data(descriptor_config(rcut))
-    return ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
+    return DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
 
 
-def capture_block_caches(model: ExportDescriptor, *inputs: torch.Tensor) -> list:
+def capture_block_caches(model: DescrptDPA4, *inputs: torch.Tensor) -> list:
     """Run ``model`` and return the edge cache handed to each interaction block."""
     seen = []
 
@@ -121,18 +122,17 @@ def capture_block_caches(model: ExportDescriptor, *inputs: torch.Tensor) -> list
     return seen
 
 
+@torch.no_grad()
 def finite_difference_gradient(
-    function: Callable[[np.ndarray], float], point: np.ndarray, step: float = 1e-5
-) -> np.ndarray:
-    """Return the central-difference gradient of a scalar ``function`` at ``point``."""
-    gradient = np.zeros_like(point)
-    for index in np.ndindex(point.shape):
-        shift = np.zeros_like(point)
-        shift[index] = step
-        upper = function(point + shift)
-        lower = function(point - shift)
-        gradient[index] = (upper - lower) / (2.0 * step)
-    return gradient
+    function: Callable[[torch.Tensor], torch.Tensor],
+    point: torch.Tensor,
+    step: float = 1e-5,
+) -> torch.Tensor:
+    """Evaluate both displacements along each axis of a single frame in one batch."""
+    shifts = torch.eye(point.numel(), dtype=point.dtype, device=point.device)
+    shifts = step * shifts.view(-1, *point.shape[1:])
+    upper, lower = function(torch.cat((point + shifts, point - shifts))).chunk(2)
+    return ((upper - lower) / (2 * step)).view_as(point)
 
 
 def test_constant_cutoffs_preserve_scalar() -> None:
@@ -140,8 +140,8 @@ def test_constant_cutoffs_preserve_scalar() -> None:
     data = sensitive_data(descriptor_config(4.0))
     constant_data = copy.deepcopy(data)
     constant_data["config"]["rcut"] = [4.0, 4.0]
-    model = ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
-    constant = ExportDescriptor.deserialize(constant_data).to(env.DEVICE).eval()
+    model = DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
+    constant = DescrptDPA4.deserialize(constant_data).to(env.DEVICE).eval()
     assert model.state_dict().keys() == constant.state_dict().keys()
     for name, value in model.state_dict().items():
         assert torch.equal(value, constant.state_dict()[name])
@@ -157,77 +157,60 @@ def test_constant_cutoffs_preserve_scalar() -> None:
 
 
 @pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
-def test_cutoff_backend_parity(rcut: list[float]) -> None:
-    """Compact cutoff schedules agree in PyTorch and dpmodel, values and forces."""
-    data = sensitive_data(descriptor_config(rcut))
-    model = ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
+def test_cutoff_gradient(rcut: list[float]) -> None:
+    """Both rising and falling cutoff schedules differentiate the active edges."""
+    model = sensitive_descriptor(rcut)
     assert model.serialize()["config"]["rcut"] == rcut
     assert model.get_rcut() == max(rcut)
-    portable = DPDescriptor.deserialize(data)
-    assert portable.get_rcut() == max(rcut)
     coord, atype, nlist = system()
-    coord.requires_grad_(True)
-    actual = model(coord, atype, nlist)[0]
-    actual_grad = torch.autograd.grad(actual.square().sum(), coord)[0]
-    coord_np, atype_np, nlist_np = (
-        value.detach().cpu().numpy() for value in (coord, atype, nlist)
-    )
-    expected = portable(coord_np, atype_np, nlist_np)[0]
-    np.testing.assert_allclose(
-        actual.detach().cpu().numpy(), expected, rtol=1e-10, atol=1e-11
-    )
 
-    def squared_norm(position: np.ndarray) -> float:
-        return np.sum(portable(position, atype_np, nlist_np)[0] ** 2)
+    def squared_norm(position: torch.Tensor) -> torch.Tensor:
+        batch = len(position)
+        output = model(position, atype.expand(batch, -1), nlist.expand(batch, -1, -1))[
+            0
+        ]
+        return output.square().sum(dim=(1, 2))
 
+    (actual,) = torch.autograd.grad(squared_norm(coord.requires_grad_()).sum(), coord)
     # Richardson extrapolation cancels the leading quadratic truncation error.
-    fine = finite_difference_gradient(squared_norm, coord_np, step=1e-3)
-    coarse = finite_difference_gradient(squared_norm, coord_np, step=2e-3)
-    expected_grad = (4 * fine - coarse) / 3
-    np.testing.assert_allclose(
-        actual_grad.cpu().numpy(), expected_grad, rtol=1e-9, atol=1e-10
-    )
-    assert actual_grad.abs().max() > 1e-7
+    fine = finite_difference_gradient(squared_norm, coord, step=1e-3)
+    coarse = finite_difference_gradient(squared_norm, coord, step=2e-3)
+    torch.testing.assert_close(actual, (4 * fine - coarse) / 3, rtol=1e-9, atol=1e-10)
+    assert actual.abs().max() > 1e-7
 
 
 @pytest.mark.parametrize(
     ("spin_mode", "rcut"), [("exchange", [1.6, 4.0]), ("orbit", [4.0, 1.6])]
 )
-def test_spin_cutoff_backend_parity(spin_mode: str, rcut: list[float]) -> None:
+def test_spin_cutoff_gradients(spin_mode: str, rcut: list[float]) -> None:
     """Cutoff-local spin conditioning preserves coordinate and moment gradients."""
     config = descriptor_config(rcut)
     config.update(type_map=["O", "H"], use_spin=[True, False], spin_mode=spin_mode)
     data = sensitive_data(config, jitter_seed=51)
-    coord_np, atype_np, spin_np, nlist_np = four_atom_spin_inputs()
-    coord = torch.tensor(coord_np, device=env.DEVICE, requires_grad=True)
-    spin = torch.tensor(spin_np, device=env.DEVICE, requires_grad=True)
-    atype = torch.tensor(atype_np, device=env.DEVICE)
-    nlist = torch.tensor(nlist_np, device=env.DEVICE)
-    exported = ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
-    actual = exported(coord, atype, nlist, spin=spin)[0]
-    actual_grad = torch.autograd.grad(actual.square().sum(), (coord, spin))
-    portable = DPDescriptor.deserialize(data)
-    expected = portable(coord_np, atype_np, nlist_np, spin=spin_np)[0]
-    np.testing.assert_allclose(
-        actual.detach().cpu().numpy(), expected, rtol=1e-10, atol=1e-11
+    coord, atype, spin, nlist = (
+        torch.as_tensor(value, device=env.DEVICE) for value in four_atom_spin_inputs()
     )
-    expected_grad = (
-        finite_difference_gradient(
-            lambda position: np.sum(
-                portable(position, atype_np, nlist_np, spin=spin_np)[0] ** 2
-            ),
-            coord_np,
-        ),
-        finite_difference_gradient(
-            lambda moment: np.sum(
-                portable(coord_np, atype_np, nlist_np, spin=moment)[0] ** 2
-            ),
-            spin_np,
-        ),
+    model = DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
+
+    def squared_norm(position: torch.Tensor, moment: torch.Tensor) -> torch.Tensor:
+        position, moment = torch.broadcast_tensors(position, moment)
+        batch = len(position)
+        output = model(
+            position,
+            atype.expand(batch, -1),
+            nlist.expand(batch, -1, -1),
+            spin=moment,
+        )[0]
+        return output.square().sum(dim=(1, 2))
+
+    value = squared_norm(coord.requires_grad_(), spin.requires_grad_())
+    actual = torch.autograd.grad(value.sum(), (coord, spin))
+    expected = (
+        finite_difference_gradient(lambda x: squared_norm(x, spin), coord),
+        finite_difference_gradient(lambda m: squared_norm(coord, m), spin),
     )
-    for observed, target in zip(actual_grad, expected_grad, strict=True):
-        np.testing.assert_allclose(observed.cpu().numpy(), target, rtol=1e-6, atol=2e-9)
-    assert actual_grad[1].abs().max() > 1e-8
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=2e-9)
+    assert actual[1].abs().max() > 1e-8
 
 
 def test_blocks_receive_compact_edges() -> None:
@@ -256,9 +239,7 @@ def test_blocks_receive_compact_edges() -> None:
 @pytest.mark.parametrize("n_nodes", [0, 1])
 def test_empty_graph_cutoffs(rcut: list[float], n_nodes: int) -> None:
     """Zero-node and isolated-node graphs stay in bounds across cutoff schedules."""
-    data = sensitive_data(descriptor_config(rcut))
-    model = ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
-    portable = DPDescriptor.deserialize(data)
+    model = sensitive_descriptor(rcut)
     counts = torch.tensor([n_nodes], dtype=torch.int64, device=env.DEVICE)
     empty = counts.new_empty(0)
     edge_vec = torch.empty(
@@ -278,20 +259,8 @@ def test_empty_graph_cutoffs(rcut: list[float], n_nodes: int) -> None:
     grad = torch.autograd.grad(out.invariant.sum(), edge_vec)[0]
     assert grad.shape == (0, 3)
 
-    np_graph = NeighborGraph(
-        n_node=np.array([n_nodes], dtype=np.int64),
-        n_local=np.array([n_nodes], dtype=np.int64),
-        edge_index=np.empty((2, 0), dtype=np.int64),
-        edge_vec=np.empty((0, 3), dtype=np.float64),
-        edge_mask=np.empty((0,), dtype=bool),
-    )
-    ref = portable.call_graph(np_graph, atype.cpu().numpy(), return_l1=True)
-    np.testing.assert_allclose(
-        out.invariant.detach().cpu().numpy(), ref.invariant, rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(
-        out.l1.detach().cpu().numpy(), ref.l1, rtol=1e-12, atol=1e-12
-    )
+    assert torch.isfinite(out.invariant).all()
+    assert torch.isfinite(out.l1).all()
 
 
 @pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
@@ -321,32 +290,43 @@ def test_empty_compact_neighborhood(rcut: list[float]) -> None:
 )
 def test_invalid_block_cutoffs(rcut: list[float]) -> None:
     """Cutoff sequences must match the block count and contain positive radii."""
-    for backend in (DPDescriptor, ExportDescriptor):
-        with pytest.raises(ValueError, match="rcut"):
-            backend(**descriptor_config(rcut))
+    with pytest.raises(ValueError, match="rcut"):
+        DescrptDPA4(**descriptor_config(rcut))
 
 
 def test_repeated_cutoffs_share_cache() -> None:
     """Repeated radii share one compact edge cache across separated blocks."""
     config = descriptor_config([2.5, 4.0, 2.5])
     config.update(l_schedule=[1, 2, 1], n_blocks=3)
-    model = ExportDescriptor(**config).to(env.DEVICE).eval()
+    model = DescrptDPA4(**config).to(env.DEVICE).eval()
     seen = capture_block_caches(model, *system())
     assert seen[0] is seen[2]
     assert seen[0] is not seen[1]
 
 
-@pytest.mark.parametrize(
-    "backend", [DPDescriptor, ExportDescriptor], ids=["dpmodel", "torch"]
-)
-def test_zero_block_cutoff_contract(backend: type) -> None:
-    """An interaction-free descriptor keeps a scalar radius for its seeds."""
+def test_zero_block_cutoff_contract() -> None:
+    """With zero blocks only the environment seed can sense the neighborhood."""
     config = descriptor_config(4.0)
     config.update(n_blocks=0, l_schedule=[])
-    assert backend(**config).get_rcut() == 4.0
+    coord, atype, nlist = system()
+    coord.requires_grad_()
+    for use_seed in (False, True):
+        data = sensitive_data({**config, "use_env_seed": use_seed})
+        model = DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
+        assert model.get_rcut() == 4.0
+        features = model(coord, atype, nlist)[0]
+        isolated = model(coord, atype, torch.full_like(nlist, -1))[0]
+        (gradient,) = torch.autograd.grad(features.square().sum(), coord)
+        if use_seed:
+            assert (features - isolated).abs().max() > 1e-8
+            assert gradient.abs().max() > 1e-8
+        else:
+            assert torch.equal(features, isolated)
+            assert not gradient.any()
+
     config["rcut"] = [4.0]
     with pytest.raises(ValueError, match="zero-block"):
-        backend(**config)
+        DescrptDPA4(**config)
 
 
 def test_smaller_cutoff_force_continuity() -> None:
@@ -375,15 +355,12 @@ def test_smaller_cutoff_force_continuity() -> None:
     assert torch.isfinite(center)
 
 
-@pytest.mark.parametrize(
-    "backend", [DPDescriptor, ExportDescriptor], ids=["dpmodel", "torch"]
-)
-def test_contact_edge_inside_every_cutoff(backend: type) -> None:
+def test_contact_edge_inside_every_cutoff() -> None:
     """A contact clamp cannot read separations beyond a smaller block cutoff."""
     config = descriptor_config([1.2, 4.0])
     config.update(type_map=["O", "H"], contact_clamp=0.75)
     with pytest.raises(ValueError, match="contact edge"):
-        backend(**config)
+        DescrptDPA4(**config)
 
 
 def test_analytical_end_inside_every_cutoff() -> None:
@@ -587,13 +564,13 @@ def test_compact_fused_paths(
     config = descriptor_config(rcut)
     config.update(precision="float32", channels=32, focus_dim=32)
     data = sensitive_data(config, jitter_seed=41)
-    reference = ExportDescriptor.deserialize(data).to(env.DEVICE).train(training)
+    reference = DescrptDPA4.deserialize(data).to(env.DEVICE).train(training)
     suffix = "TRAIN" if training else "INFER"
     if "cuda" in path:
         monkeypatch.setenv(f"DP_CUDA_{suffix}", "1" if training else "2")
     if "triton" in path:
         monkeypatch.setenv(f"DP_TRITON_{suffix}", "1")
-    fused = ExportDescriptor.deserialize(data).to(env.DEVICE).train(training)
+    fused = DescrptDPA4.deserialize(data).to(env.DEVICE).train(training)
     calls = trace_so2(monkeypatch, fused)
     outputs, forces, gradients = [], [], []
     for descriptor in (reference, fused):

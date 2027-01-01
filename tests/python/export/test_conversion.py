@@ -13,11 +13,11 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
+)
+from deepmd.execution.bindings.models import (
+    EnergyModel,
 )
 from deepmd.execution.programs.archive import (
     read_archive,
@@ -128,24 +128,31 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
         dtype=np.float64,
     )[order]
     atype = np.array([0, 1, 0, 1], dtype=np.int32)[order]
-    reference = EnergyModel.deserialize(data["model"])
-    expected_energy = atomic_energy_reference(reference, coord, atype, None)[
+    reference = EnergyModel.deserialize(data["model"]).cpu().eval()
+    positions = torch.from_numpy(coord)
+    types = torch.from_numpy(atype).long()
+    expected_energy = atomic_energy_reference(reference, positions, types, None)[
         "energy_redu"
-    ]
+    ].numpy(force=True)
     assert abs(expected_energy[0, 0] - expected_energy[1, 0]) > 1e-6
     # Dropping vacant slots changes the energy well beyond the parity tolerance.
-    full_energy = reference.call_common(coord, atype, neighbor_graph_method="dense")[
-        "energy_redu"
-    ]
+    full_energy = reference(positions, types)["energy"].numpy(force=True)
     assert np.max(np.abs(expected_energy - full_energy)) > 1e-6
 
     step = 5e-5
     shifts = np.eye(coord[0].size).reshape(-1, *coord.shape[1:])
     delta = np.concatenate([shifts, -shifts]) * step
     displaced = (coord[:, None] + delta).reshape(-1, *coord.shape[1:])
-    displaced_energy = atomic_energy_reference(
-        reference, displaced, np.repeat(atype, len(delta), axis=0), None
-    )["energy_redu"].reshape(len(coord), 2, -1)
+    displaced_energy = (
+        atomic_energy_reference(
+            reference,
+            torch.from_numpy(displaced),
+            types.repeat_interleave(len(delta), dim=0),
+            None,
+        )["energy_redu"]
+        .numpy(force=True)
+        .reshape(len(coord), 2, -1)
+    )
     expected_force = (
         (displaced_energy[:, 1] - displaced_energy[:, 0]) / (2.0 * step)
     ).reshape(coord.shape)

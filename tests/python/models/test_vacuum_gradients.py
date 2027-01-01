@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Isolated atom references for full-neighborhood DPA1 and DPA2."""
 
+from copy import (
+    deepcopy,
+)
+
 import pytest
 import torch
 
@@ -19,10 +23,9 @@ from ...cases.models.vacuum import (
 @pytest.mark.parametrize("kind", ["dpa1", "dpa2"])
 def test_graph_vacuum_reference_preserves_parameter_gradients(kind: str) -> None:
     """Subtract a bounded isolated atom of each type from the full pair energy."""
-    source = make_model_with_nonzero_mean(kind)
-    model = EnergyModel.deserialize(source.serialize()).to(env.DEVICE)
-    source.fitting_net.vacuum_ref = False
-    raw = EnergyModel.deserialize(source.serialize()).to(env.DEVICE)
+    model = EnergyModel(atomic_model_=make_model_with_nonzero_mean(kind)).to(env.DEVICE)
+    raw = deepcopy(model)
+    raw.atomic_model.fitting_net.vacuum_ref = False
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]],
         dtype=torch.float64,

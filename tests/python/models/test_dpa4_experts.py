@@ -28,7 +28,6 @@ from deepmd.config.presets import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
-from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
     element_banks,
@@ -94,6 +93,9 @@ from ...cases.models.dpa4 import (
     expert_geometry,
     expert_model_config,
     jitter_zero_arrays,
+)
+from ...cases.reference.model_predictions import (
+    assert_predictions,
 )
 from ...cases.training.config import (
     minimal_input,
@@ -224,7 +226,7 @@ def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     )
 
 
-def test_parity_with_dpmodel_and_forces() -> None:
+def test_expert_parameters_energy_and_forces() -> None:
     batch = _inputs()
     model = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     parameters = expert_parameters(model)
@@ -244,17 +246,7 @@ def test_parity_with_dpmodel_and_forces() -> None:
     assert not any(is_expert_parameter(name) for name, _ in model.named_buffers())
     trained_like(model)
     out = model(*batch)
-    reference = BaseModelDP.deserialize(model.serialize()).call_common(
-        COORD,
-        ATYPE,
-        BOX,
-        neighbor_graph_method="dense",
-    )
-    np.testing.assert_allclose(
-        out["energy"].detach().cpu().numpy().ravel(),
-        reference["energy_redu"].ravel(),
-        atol=1e-10,
-    )
+    assert_predictions("experts", {"energy": out["energy"]})
     step = 1e-5
     coord, atype, box = batch
     shifted = [coord.clone(), coord.clone()]
@@ -328,9 +320,8 @@ def test_merge_aware_training_acts_in_training_only(
     model = trained_like(get_model(model_params(moe, moe)).to(DEVICE)).eval()
     full = model(*batch)["energy"].detach()
 
-    merged = BaseModelDP.deserialize(model.serialize())
-    merge_experts(merged, ExpertScenario())
-    dropped = BaseModel.deserialize(merged.serialize()).to(DEVICE).eval()
+    dropped = copy.deepcopy(model)
+    merge_experts(dropped, ExpertScenario())
     plain = dropped(*batch)["energy"].detach()
     assert torch.all((plain - full).abs() > 1e-8)
 
@@ -432,7 +423,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     assert_same_output(
         merged(coord, atype, box), model(coord, atype, box, charge_spin=state_cs)
     )
-    _check_merged_freeze(tmp_path / "ho.pt", merged, suffix=".pt2")
+    _check_merged_freeze(tmp_path / "ho.pt", merged)
 
     # Dropping every element increment yields a model with no expert parameters.
     main(["moe-merge", str(checkpoint), "-o", str(tmp_path / "plain.pt")])
@@ -454,14 +445,12 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     }
 
 
-def _check_merged_freeze(
-    merged_file: Path, merged: BaseModel, *, suffix: str = ".pte"
-) -> None:
+def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
     """Deployment retains a vacuum reference with or without element experts."""
     batch = _inputs()
     assert merged.atomic_model.fitting_net.needs_vacuum_descriptor()
     expected = merged(*batch)
-    frozen_file = merged_file.with_suffix(suffix)
+    frozen_file = merged_file.with_suffix(".pt2")
     export_checkpoint(str(merged_file), str(frozen_file), with_comm=False)
     with DeepPot(str(frozen_file)) as potential:
         result = potential.eval(
@@ -810,18 +799,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     state_cs = torch.tensor([[1.0, 2.0], [0.0, 1.0]], device=DEVICE)
     actual = hybrid(*batch, charge_spin=state_cs)
     assert_same_output(actual, standalone(*batch, charge_spin=state_cs))
-    reference = BaseModelDP.deserialize(hybrid.serialize()).call_common(
-        COORD,
-        ATYPE,
-        BOX,
-        charge_spin=state_cs.cpu().numpy(),
-        neighbor_graph_method="dense",
-    )
-    np.testing.assert_allclose(
-        actual["energy"].detach().cpu().numpy().ravel(),
-        reference["energy_redu"].ravel(),
-        atol=1e-10,
-    )
+    assert_predictions("hybrid-experts", {"energy": actual["energy"]})
 
     with pytest.raises(ValueError, match="moe-merge"):
         export_model_record(str(tmp_path / "router.pt2"), {"model": hybrid.serialize()})
@@ -875,9 +853,10 @@ def test_hybrid_expert_slots() -> None:
     record = jitter_zero_arrays(two_model.serialize(), np.random.default_rng(11))
     original = BaseModel.deserialize(record).to(DEVICE).eval()
     expected = original(*batch, charge_spin=fixed_cs)
-    dp_two = BaseModelDP.deserialize(record)
-    merge_experts(dp_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS))
-    merged_two = BaseModel.deserialize(dp_two.serialize()).to(DEVICE).eval()
+    merged_two = copy.deepcopy(original)
+    merge_experts(
+        merged_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS)
+    )
     assert merged_two.get_default_chg_spin() == [1.0, 2.0]
     np.testing.assert_array_equal(
         merged_two.atomic_model.preset_out_bias["@charge_spin"],

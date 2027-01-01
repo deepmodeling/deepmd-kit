@@ -8,12 +8,8 @@ from collections.abc import (
 import torch
 
 from deepmd.dpmodel.descriptor import dpa4c_nn as reference
-from deepmd.dpmodel.descriptor.dpa4c_nn.mlp import SwiGLUMLP as SwiGLUMLPDP
 from deepmd.execution.layers.module import (
     Module,
-)
-from deepmd.execution.layers.network import (
-    SwiGLU,
 )
 
 from .type_tables import (
@@ -21,16 +17,8 @@ from .type_tables import (
 )
 
 
-class SwiGLUMLP(Module, SwiGLUMLPDP):
-    """Bind the gated activation between the affine maps."""
-
-    _activation_cls = SwiGLU
-
-
 class BlockAttention(Module, reference.BlockAttention):
     """Attention and transport of the neighbor keys in a further block."""
-
-    _mlp_cls = SwiGLUMLP
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
         yield self.adam_field_gain, "adam"
@@ -40,7 +28,6 @@ class ChargeStateEmbedding(Module, reference.ChargeStateEmbedding):
     """Condition the type and pair representations on frame charge and spin."""
 
     _type_embedding_cls = SeZMTypeEmbedding
-    _mlp_cls = SwiGLUMLP
 
 
 class InvariantReadout(Module, reference.InvariantReadout):
@@ -49,8 +36,6 @@ class InvariantReadout(Module, reference.InvariantReadout):
 
 class OrderedPairFiLM(Module, reference.OrderedPairFiLM):
     """Ordered chemical pairs with optional spin conditioning."""
-
-    _mlp_cls = SwiGLUMLP
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
         for weight in (self.adamw_spin_head, self.adamw_soc_pair_film):

@@ -10,24 +10,22 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
 from deepmd.dpmodel.neighbor import graph as neighbor_graph
 from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
+)
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
 )
 
 from .support import (
     ATYPE,
     CONFIG,
     COORD,
+    active_descriptor,
     dense_inputs,
     evaluate,
-)
-from .tensors import (
     tensor_cluster,
-    tensor_descriptor,
 )
 
 SHARED_CONFIG = {
@@ -68,16 +66,17 @@ def test_single_reduction_dense_graph_parity(
     monkeypatch.setattr(neighbor_graph, "segment_sum", count_segment_sum)
     dense = evaluate(descriptor)
     assert calls == 1
+    coord, atype = tensor_cluster()
     graph = neighbor_graph.build_neighbor_graph(
-        COORD, ATYPE, None, descriptor.get_rcut()
+        coord, atype, None, descriptor.get_rcut()
     )
-    atype_local = ATYPE.reshape(-1)
+    atype_local = atype.reshape(-1)
     calls = 0
     features = descriptor.call_graph(graph, atype_local)
     graph_output, rotation = features.invariant, features.rot_mat
     assert calls == 1
     assert rotation is None
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         graph_output.reshape(dense.shape),
         dense,
         atol=1e-12,
@@ -86,7 +85,7 @@ def test_single_reduction_dense_graph_parity(
 
 
 def test_complete_source_neighborhoods_do_not_require_ownership() -> None:
-    descriptor = tensor_descriptor(n_blocks=2).eval()
+    descriptor = active_descriptor(n_blocks=2).eval()
     coord, atype, mapping, nlist = dense_inputs(descriptor, *tensor_cluster())
     graph, local_types = graph_from_dense_quartet(coord, atype, nlist, mapping)
     reference = descriptor.call_graph(graph, local_types).invariant
@@ -134,19 +133,19 @@ def test_shared_replica_retains_the_task_prior() -> None:
     replica = DescrptDPA4C(**{**SHARED_CONFIG, "seed": 1}, periodic_prior=-prior)
     reference = evaluate(DescrptDPA4C(**SHARED_CONFIG, periodic_prior=-prior))
     original = evaluate(base)
-    assert not np.allclose(original, reference)
+    assert not torch.allclose(original, reference)
     replica.share_params(base, 0)
-    np.testing.assert_array_equal(evaluate(replica), reference)
+    assert torch.equal(evaluate(replica), reference)
     replica.change_type_map(["H", "O"])
-    np.testing.assert_array_equal(evaluate(replica, COORD, 1 - ATYPE), reference)
+    assert torch.equal(evaluate(replica, COORD, 1 - ATYPE), reference)
     replica.change_type_map(["H"])
-    np.testing.assert_array_equal(evaluate(base), original)
+    assert torch.equal(evaluate(base), original)
 
 
 def test_sharing_keeps_the_branch_local_exclusion_mask() -> None:
     """Shared weights preserve each task's excluded pairs and measured scales."""
-    base = tensor_descriptor()
-    replica = tensor_descriptor(exclude_types=[[0, 1]])
+    base = active_descriptor()
+    replica = active_descriptor(exclude_types=[[0, 1]])
     coord, atype = tensor_cluster()
     sample = [{"coord": coord, "atype": atype}]
     base.compute_input_stats(sample)
@@ -164,8 +163,8 @@ def test_sharing_keeps_the_branch_local_exclusion_mask() -> None:
 
 def test_shared_spin_reference_counts_real_atoms() -> None:
     """Pool squared moments over unequal samples without counting padding."""
-    base = tensor_descriptor(use_spin=[True, False])
-    replica = tensor_descriptor(use_spin=[True, False])
+    base = active_descriptor(use_spin=[True, False])
+    replica = active_descriptor(use_spin=[True, False])
     coord, atype = tensor_cluster()
     base.compute_input_stats(
         [{"coord": coord, "atype": atype, "spin": torch.zeros_like(coord)}]

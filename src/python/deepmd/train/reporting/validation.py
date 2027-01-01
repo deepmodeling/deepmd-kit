@@ -36,6 +36,9 @@ from deepmd.data.sampling import (
 from deepmd.data.sources import (
     iter_test_systems,
 )
+from deepmd.device import (
+    to_torch_tensor,
+)
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
 )
@@ -50,9 +53,6 @@ from deepmd.execution.runtime.batch_size import (
 )
 from deepmd.execution.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
-)
-from deepmd.execution.runtime.tensor import (
-    to_torch_tensor,
 )
 from deepmd.metrics.errors import (
     energy_outputs,

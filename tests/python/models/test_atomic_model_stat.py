@@ -10,24 +10,16 @@ from typing import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.config.factory import (
-    get_model,
+from deepmd.device import (
+    to_torch_tensor,
 )
-from deepmd.dpmodel.atomic_model import (
-    DPAtomicModel,
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
-)
-from deepmd.dpmodel.descriptor import (
-    DescrptSeA,
-)
-from deepmd.dpmodel.fitting import (
-    InvarFitting,
-)
-from deepmd.dpmodel.model import (
-    BaseModel,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -39,6 +31,21 @@ from deepmd.dpmodel.stats.cache import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.execution.bindings.atomic_model import (
+    DPAtomicModel,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.models import (
+    BaseModel,
+)
+from deepmd.execution.descriptors import (
+    DescrptSeA,
+)
+from deepmd.execution.heads import (
+    InvarFitting,
 )
 from deepmd.train.input import (
     normalize,
@@ -74,13 +81,13 @@ class _FixedOutputs(InvarFitting):
         )
 
     def call_graph(
-        self, descriptor: np.ndarray, atype: np.ndarray, **kwargs: object
-    ) -> dict[str, np.ndarray]:
-        scalar = np.arange(1.0, 7.0)
+        self, descriptor: torch.Tensor, atype: torch.Tensor, **kwargs: object
+    ) -> dict[str, torch.Tensor]:
+        scalar = torch.arange(1, 7, dtype=descriptor.dtype, device=descriptor.device)
         return {
             "foo": scalar[:, None],
-            "pix": scalar.reshape(2, 3)[:, ::-1].reshape(-1, 1),
-            "bar": np.stack([scalar, scalar + 6.0], axis=-1)[:, None, :],
+            "pix": scalar.reshape(2, 3).flip(1).reshape(-1, 1),
+            "bar": torch.stack([scalar, scalar + 6.0], dim=-1)[:, None, :],
         }
 
 
@@ -114,8 +121,10 @@ def _labels(atomic: bool = False, only_a: bool = False) -> dict:
 
 
 def _predict(model: DPAtomicModel) -> dict[str, np.ndarray]:
-    graph, types, _ = build_batch_graph(model, COORD, TYPES, None)
-    return model.forward_common_atomic_graph(graph, types)
+    graph, types, _ = build_batch_graph(
+        model, to_torch_tensor(COORD), to_torch_tensor(TYPES), None
+    )
+    return {key: to_numpy_array(value) for key, value in model(graph, types).items()}
 
 
 def _unexpected_sample() -> NoReturn:
@@ -158,7 +167,9 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
         expected_std[0, 1, 0] = np.sqrt(2 / 3)
     if source == "partial":
         expected_std[0, 0, 0] = np.std([5, 5, 5, 5, 6, 13])
-    np.testing.assert_allclose(model.out_std, expected_std, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        to_numpy_array(model.out_std), expected_std, rtol=1e-12, atol=1e-12
+    )
 
     loaded = _model(preset)
     # The unlabeled pix column has no cache record. Update mode can reuse the
@@ -170,7 +181,7 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     actual = _predict(loaded)
     for key in ("foo", "pix", "bar"):
         np.testing.assert_array_equal(actual[key], fitted[key])
-    np.testing.assert_array_equal(loaded.out_std, model.out_std)
+    torch.testing.assert_close(loaded.out_std, model.out_std, rtol=0, atol=0)
 
     # The residual fit compensates the learned prediction in addition to the bias.
     loaded.change_out_bias(samples, bias_adjust_mode="change-by-statistic")
@@ -192,7 +203,9 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
         expected_std[0, :, 0] = [np.std([4, 3, 1]), np.std([2, 1, 1])]
     if source == "partial":
         expected_std[0, 0, 0] = np.std([4, 3, 2, 1, 1, 7])
-    np.testing.assert_allclose(loaded.out_std, expected_std, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        to_numpy_array(loaded.out_std), expected_std, rtol=1e-12, atol=1e-12
+    )
 
 
 @pytest.mark.parametrize("distinguish_types", [True, False])
@@ -223,15 +236,17 @@ def test_property_calibration_follows_remapped_atoms(distinguish_types: bool) ->
     del record["@variables"]["out_std"]
     with pytest.raises(ValueError, match="out_std"):
         BaseModel.deserialize(record)
-    model.atomic_model.out_bias[0, :, 0] = [2, 7]
-    model.atomic_model.out_std[0, :, 0] = [3, 4]
-    coord = np.array([[[0.0, 0, 0], [2.0, 0, 0]]])
-    reference = model.call_common(coord, np.array([[0, 1]]))["property"]
+    atomic = model.atomic_model
+    atomic.out_bias[0, :, 0] = atomic.out_bias.new_tensor([2, 7])
+    atomic.out_std[0, :, 0] = atomic.out_std.new_tensor([3, 4])
+    coord = atomic.out_bias.new_tensor([[[0.0, 0, 0], [2.0, 0, 0]]])
+    types = torch.tensor([[0, 1]], device=coord.device)
+    reference = model.call_common(coord, types)["property"]
     for elements in (["C", "H", "O"], ["H", "O", "C"]):
         model.change_type_map(elements)
-        types = np.array([[elements.index("O"), elements.index("H")]])
-        actual = model.call_common(coord, types)["property"]
-        np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-12)
+        remapped = types.new_tensor([[elements.index("O"), elements.index("H")]])
+        actual = model.call_common(coord, remapped)["property"]
+        torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
 
 
 def test_mixed_labels_and_preset_override() -> None:
@@ -284,9 +299,9 @@ def test_mixed_labels_and_preset_override() -> None:
     np.testing.assert_array_equal(before["bar"], fitted["bar"])
     seen = []
 
-    def predict(*args: object, **kwargs: object) -> dict[str, np.ndarray]:
+    def predict(*args: object, **kwargs: object) -> dict[str, torch.Tensor]:
         result = model._predict_for_bias(*args, **kwargs)
-        seen.append(result["foo"].reshape(-1, 1))
+        seen.append(to_numpy_array(result["foo"]).reshape(-1, 1))
         return result
 
     model.change_out_bias([_labels()], preset_out_bias={}, atomic_forward=predict)
@@ -326,12 +341,17 @@ def test_bias_prediction_preserves_atomic_parameter_rows() -> None:
     aparam = np.arange(TYPES.size * 2, dtype=np.float64).reshape(*TYPES.shape, 2) / 10
     actual = model._get_forward_wrapper_func()(COORD, TYPES, None, aparam=aparam)
     graph_energies = []
-    for coord, types, values in zip(COORD, TYPES, aparam, strict=True):
+    for coord, types, values in zip(
+        to_torch_tensor(COORD),
+        to_torch_tensor(TYPES),
+        to_torch_tensor(aparam),
+        strict=True,
+    ):
         graph, flat_types, _ = build_batch_graph(
             model, coord[None], types[None], None, bounded_neighbors=False
         )
         graph_energies.append(model(graph, flat_types, aparam=values)["energy"])
-    expected = np.stack(graph_energies)
+    expected = to_numpy_array(torch.stack(graph_energies))
     assert not np.allclose(expected[0, 0], expected[0, 1], atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(actual["energy"], expected, rtol=1e-12, atol=1e-12)
 
@@ -368,7 +388,9 @@ def test_fitting_statistics_require_representable_buffers(
     samples = energy_stat_sample()
     if floor == 0.0:
         model.atomic_model.compute_fitting_input_stats(samples)
-        np.testing.assert_equal(model.get_fitting_net().fparam_inv_std, [1.0])
+        np.testing.assert_equal(
+            to_numpy_array(model.get_fitting_net().fparam_inv_std), [1.0]
+        )
     samples[0][name].fill(value)
     with pytest.raises(ValueError, match=rf"{name}.*0"):
         model.atomic_model.compute_fitting_input_stats(samples)
@@ -389,8 +411,11 @@ def test_bias_fit_respects_missing_conditions(source: str) -> None:
     values = np.array([default, default])
     neutral = values.copy()
     neutral[:, 0] = 0.0
-    implicit = model(COORD, TYPES)["energy"]
-    explicit = model(COORD, TYPES, **{source: neutral})["energy"]
+    coord, types = to_torch_tensor(COORD), to_torch_tensor(TYPES)
+    implicit = to_numpy_array(model(coord, types)["energy"])
+    explicit = to_numpy_array(
+        model(coord, types, **{source: to_torch_tensor(neutral)})["energy"]
+    )
     assert not np.allclose(implicit, explicit)
     for found, inputs, energy in (
         (False, np.zeros_like(values), implicit),
@@ -401,7 +426,9 @@ def test_bias_fit_respects_missing_conditions(source: str) -> None:
         samples[source] = inputs
         samples[f"find_{source}"] = found
         model.change_out_bias([samples])
-        np.testing.assert_allclose(model.get_out_bias(), 0.0, atol=1e-12)
+        np.testing.assert_allclose(
+            to_numpy_array(model.get_out_bias()), 0.0, atol=1e-12
+        )
 
 
 def test_calibration_requires_complete_tables() -> None:
@@ -426,25 +453,29 @@ def test_calibrated_energy_roundtrip() -> None:
     row["fparam"].fill(1.0)
     model = get_model(config)
     model.compute_or_load_stat(lambda: samples)
-    inputs = {k: row[k] for k in ("coord", "atype", "fparam", "aparam")}
+    inputs = {
+        k: to_torch_tensor(row[k]) for k in ("coord", "atype", "fparam", "aparam")
+    }
     expected = model(**inputs)
     restored = BaseModel.deserialize(model.serialize())
     for current in (model, restored):
         np.testing.assert_allclose(
-            current.get_fitting_net().fparam_inv_std, 1.0 / 0.123
+            to_numpy_array(current.get_fitting_net().fparam_inv_std), 1.0 / 0.123
         )
         np.testing.assert_allclose(
-            current.atomic_model.out_bias.reshape(-1), [1.0, 2.0]
+            to_numpy_array(current.atomic_model.out_bias).reshape(-1), [1.0, 2.0]
         )
     actual = restored(**inputs)
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         actual["atom_energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
     )
-    restored.get_fitting_net().fparam_inv_std.fill(0.0)
+    restored.get_fitting_net().fparam_inv_std.zero_()
     restored.atomic_model.compute_fitting_input_stats(samples)
-    np.testing.assert_allclose(restored.get_fitting_net().fparam_inv_std, 1.0 / 0.123)
+    np.testing.assert_allclose(
+        to_numpy_array(restored.get_fitting_net().fparam_inv_std), 1.0 / 0.123
+    )
     restored.atomic_model.change_out_bias(samples)
     calibrated = restored(**inputs)
     np.testing.assert_allclose(
-        calibrated["energy"], row["energy"], rtol=1e-12, atol=1e-12
+        to_numpy_array(calibrated["energy"]), row["energy"], rtol=1e-12, atol=1e-12
     )

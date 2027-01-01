@@ -52,6 +52,22 @@ def to_numpy_array(x: Array | None) -> np.ndarray | None:
         return np.from_dlpack(x)
 
 
+def torch_host_array(value: np.ndarray) -> np.ndarray:
+    """Prepare a NumPy view for borrowing by PyTorch.
+
+    Torch strides count elements. A C-contiguous NumPy view can still have
+    a negative or unaligned byte stride on a singleton or empty axis.
+    Flattening and restoring the shape normalizes these strides without
+    copying a contiguous buffer.
+    """
+    array = np.asarray(value)
+    if not array.dtype.isnative or not array.flags.writeable:
+        return array.astype(array.dtype.newbyteorder("="), order="C")
+    if any(stride < 0 or stride % array.itemsize for stride in array.strides):
+        return array.ravel().reshape(array.shape)
+    return array
+
+
 STOP_GRADIENT_ANNOTATION = "deepmd_stop_gradient"
 
 
@@ -155,12 +171,14 @@ def xp_asarray_nodetach(
                 obj = array_api_compat.to_device(obj, device)
             return obj
         obj = to_numpy_array(obj)
-        if obj.dtype == ml_dtypes.bfloat16 and array_api_compat.is_torch_namespace(xp):
-            # PyTorch does not import ml_dtypes arrays. Float32 represents
-            # every bfloat16 value exactly during the host transfer.
-            obj = obj.astype(np.float32)
-            if dtype is None:
-                dtype = xp.bfloat16
+        if array_api_compat.is_torch_namespace(xp):
+            if obj.dtype == ml_dtypes.bfloat16:
+                # PyTorch does not import ml_dtypes arrays. Float32 represents
+                # every bfloat16 value exactly during the host transfer.
+                obj = obj.astype(np.float32)
+                if dtype is None:
+                    dtype = xp.bfloat16
+            obj = torch_host_array(obj)
     if dtype is None:
         return xp.asarray(obj, device=device)
     return xp.asarray(obj, dtype=dtype, device=device)

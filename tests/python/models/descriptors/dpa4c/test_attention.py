@@ -11,24 +11,28 @@ from typing import (
 
 import numpy as np
 import pytest
+import torch
 
-from deepmd.dpmodel.descriptor.dpa4c import (
-    DescrptDPA4C,
-)
-from deepmd.dpmodel.descriptor.dpa4c_nn import (
-    BlockAttention,
-)
 from deepmd.dpmodel.math.cartesian_harmonics import (
     build_angular_basis,
 )
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.execution.descriptors.dpa4c_nn import (
+    BlockAttention,
+)
 
+from .....cases.models.dpa4c import (
+    activate_blocks,
+)
 from .support import (
-    ATYPE,
     BLOCK_CONFIG,
+    CONFIG,
     COORD,
     evaluate,
     orthogonal_matrix,
-    randomize_attentions,
+    tensor_cluster,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -40,22 +44,21 @@ def test_further_block_is_the_identity_at_initialization() -> None:
     assert multi_block.get_dim_out() == single.get_dim_out()
     # Every output map starts at zero, so every block reproduces the
     # moments of the first.
-    np.testing.assert_allclose(
+    torch.testing.assert_close(
         evaluate(multi_block), evaluate(single), atol=1e-14, rtol=0.0
     )
 
 
 def test_further_blocks_are_o3_invariant_and_alter_the_descriptor() -> None:
     single = DescrptDPA4C(rcut=3.0, **BLOCK_CONFIG)
-    multi_block = randomize_attentions(
-        DescrptDPA4C(rcut=[3.0, 2.5, 2.5], n_blocks=3, **BLOCK_CONFIG)
-    )
+    multi_block = DescrptDPA4C(rcut=[3.0, 2.5, 2.5], n_blocks=3, **BLOCK_CONFIG)
+    activate_blocks(multi_block, seed=97)
     reference = evaluate(multi_block)
-    assert np.max(np.abs(reference - evaluate(single))) > 1e-3
+    assert (reference - evaluate(single)).abs().max() > 1e-3
     rng = np.random.default_rng(61)
     for determinant in (1.0, -1.0):
         rotation = orthogonal_matrix(rng, determinant)
-        np.testing.assert_allclose(
+        torch.testing.assert_close(
             evaluate(multi_block, COORD @ rotation.T),
             reference,
             atol=1e-11,
@@ -63,24 +66,25 @@ def test_further_blocks_are_o3_invariant_and_alter_the_descriptor() -> None:
         )
 
 
+@torch.no_grad()
 def test_large_half_precision_key_preserves_direction() -> None:
     block = BlockAttention([8, 6, 4], 16, precision="float16", seed=17)
     projection = block.key_projections[0]
-    projection.w.fill(0.0)
+    projection.w.zero_()
     projection.w[0, 0] = 1.0
-    moments = np.zeros((2, block.degree_offsets[-1]), dtype=np.float16)
+    moments = projection.w.new_zeros((2, block.degree_offsets[-1]))
     moments[0, 8] = 300.0
     moments[1, 14] = 300.0
-    sources, _ = block.node_features(moments, np.zeros((2, 16), dtype=np.float16))
+    sources, _ = block.node_features(moments, moments.new_zeros((2, 16)))
     keys = sources[:, : 3 * block.HEADS : block.HEADS]
     expected = np.eye(2, 3) * 300.0 / np.sqrt(1.0 + (300.0 / block.KEY_KNEE) ** 2)
     np.testing.assert_allclose(keys, expected, rtol=1e-3, atol=0)
 
 
+@torch.no_grad()
 def test_block_attention_matches_the_explicit_terms() -> None:
-    descriptor = randomize_attentions(
-        DescrptDPA4C(rcut=[3.0, 2.0], n_blocks=2, **BLOCK_CONFIG)
-    )
+    descriptor = DescrptDPA4C(rcut=[3.0, 2.0], n_blocks=2, **BLOCK_CONFIG)
+    activate_blocks(descriptor, seed=97)
     block = descriptor.attentions[0]
     rng = np.random.default_rng(67)
     n_node, n_edge, channels = 3, 7, 32
@@ -95,14 +99,14 @@ def test_block_attention_matches_the_explicit_terms() -> None:
     amplitude = rng.normal(size=(n_edge, channels))
     envelope = rng.uniform(0.0, 1.0, size=n_edge)
     block_envelope = rng.uniform(0.0, 1.0, size=n_edge)
-    rescaled, transport = block.call(
-        *block.node_features(moments, invariants),
-        amplitude,
-        basis,
-        envelope,
-        block_envelope,
-        src,
-        dst,
+    rescaled, transport = block(
+        *block.node_features(torch.from_numpy(moments), torch.from_numpy(invariants)),
+        torch.from_numpy(amplitude),
+        torch.from_numpy(basis),
+        torch.from_numpy(envelope),
+        torch.from_numpy(block_envelope),
+        torch.from_numpy(src),
+        torch.from_numpy(dst),
     )
 
     def saturate(value: np.ndarray, knee: float) -> np.ndarray:
@@ -130,14 +134,17 @@ def test_block_attention_matches_the_explicit_terms() -> None:
     amplitude_input = saturate(amplitude, block.AMPLITUDE_KNEE)
     field = np.einsum("elh,lh->eh", fields, block.adam_field_gain)
     hidden = (
-        block.hidden_state.call(state_input)
-        + block.hidden_field.call(fields.reshape(n_edge, -1))
-        + block.hidden_amplitude.call(amplitude_input)
+        state_input @ block.hidden_state.w.numpy()
+        + fields.reshape(n_edge, -1) @ block.hidden_field.w.numpy()
+        + amplitude_input @ block.hidden_amplitude.w.numpy()
     )
+    # Apply the bias-free SwiGLU projection directly to the stored matrices.
+    first, last = block.state_encoder.layers
+    gate, value = np.split(state_input @ first.w.numpy(), 2, axis=-1)
     logit = (
         field[:, np.arange(channels) % heads]
-        + block.state_encoder.call(state_input)
-        + block.hidden_output.call(hidden / (1.0 + np.exp(-hidden)))
+        + (gate * value / (1.0 + np.exp(-gate))) @ last.w.numpy()
+        + (hidden / (1.0 + np.exp(-hidden))) @ block.hidden_output.w.numpy()
     )
     np.testing.assert_allclose(
         rescaled,
@@ -152,12 +159,14 @@ def test_block_attention_matches_the_explicit_terms() -> None:
     mass = (envelope * block_envelope)[:, None] ** 2 * np.exp(
         cap * np.tanh(logit[:, :heads] / cap)
     )
-    null = np.log1p(
-        np.exp(block.null_mass.call(saturate(invariants, block.STATE_KNEE)))
+    null = np.logaddexp(
+        0.0,
+        saturate(invariants, block.STATE_KNEE) @ block.null_mass.w.numpy()
+        + block.null_mass.b.numpy(),
     )
     denominator = null + block.NULL_FLOOR
     numerator = np.zeros((n_node, keys.shape[1], heads))
-    weight = mass * block.transport_radial.call(amplitude_input)
+    weight = mass * (amplitude_input @ block.transport_radial.w.numpy())
     for edge in range(n_edge):
         denominator[dst[edge]] += mass[edge]
         numerator[dst[edge]] += weight[edge] * keys[edge]
@@ -176,55 +185,57 @@ def test_block_attention_matches_the_explicit_terms() -> None:
     )
 
 
+@torch.no_grad()
 def test_block_factor_is_bounded_and_saturates_far_from_the_data() -> None:
-    descriptor = randomize_attentions(
-        DescrptDPA4C(rcut=[3.0, 2.0], n_blocks=2, **BLOCK_CONFIG)
-    )
+    descriptor = DescrptDPA4C(rcut=[3.0, 2.0], n_blocks=2, **BLOCK_CONFIG)
+    activate_blocks(descriptor, seed=97)
     block = descriptor.attentions[0]
     rng = np.random.default_rng(71)
-    moments = 1.0e6 * rng.normal(size=(4, descriptor.degree_offsets[-1]))
-    direction = rng.normal(size=(9, 3))
-    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    moments = torch.from_numpy(
+        1.0e6 * rng.normal(size=(4, descriptor.degree_offsets[-1]))
+    )
+    direction = torch.from_numpy(rng.normal(size=(9, 3)))
+    direction /= direction.norm(dim=1, keepdim=True)
     basis = build_angular_basis(direction, 3)
-    distance = np.linspace(0.5, 2.8, 9)
-    src = rng.integers(0, 4, size=9)
+    distance = torch.linspace(0.5, 2.8, 9, dtype=torch.float64)
+    src = torch.from_numpy(rng.integers(0, 4, size=9))
+    block_envelope = descriptor.block_envelopes[0](distance)
 
-    def factor(invariants: np.ndarray) -> np.ndarray:
-        return block.call(
+    def factor(invariants: torch.Tensor) -> torch.Tensor:
+        return block(
             *block.node_features(moments, invariants),
-            np.ones((9, 32)),
+            moments.new_ones((9, 32)),
             basis,
-            np.ones(9),
-            descriptor.block_envelopes[0].call(distance),
+            moments.new_ones(9),
+            block_envelope,
             src,
-            np.zeros(9, dtype=np.int64),
+            torch.zeros_like(src),
         )[0]
 
-    far = 1.0e6 * rng.normal(size=(4, block.descriptor_dim))
+    far = torch.from_numpy(1.0e6 * rng.normal(size=(4, block.descriptor_dim)))
     value = factor(far)
-    # The factor lies in [0, 2] whatever its inputs, and equals one on
-    # every edge beyond the cutoff of the block.
+    # The factor lies in [0, 2] and equals one beyond the block cutoff.
     assert value.shape == (9, 32)
-    assert np.all((value >= 0.0) & (value <= 2.0))
-    np.testing.assert_array_equal(value[distance >= 2.0], 1.0)
+    assert ((value >= 0.0) & (value <= 2.0)).all()
+    assert (value[distance >= 2.0] == 1.0).all()
 
     # The saturation acts per component: a component far beyond the knee
     # loses its slope, while one near the data keeps it.
-    moments = np.zeros_like(moments)
-    near = 0.3 * rng.normal(size=(4, block.descriptor_dim))
-    far = 100.0 * rng.normal(size=(4, block.descriptor_dim))
+    moments.zero_()
+    near = torch.from_numpy(0.3 * rng.normal(size=(4, block.descriptor_dim)))
+    far = torch.from_numpy(100.0 * rng.normal(size=(4, block.descriptor_dim)))
 
-    def slopes(invariants: np.ndarray) -> np.ndarray:
+    def slopes(invariants: torch.Tensor) -> torch.Tensor:
         base = factor(invariants)
         step = 1.0e-6
         result = []
         for component in range(block.descriptor_dim):
-            shifted = invariants.copy()
+            shifted = invariants.clone()
             shifted[:, component] += step
-            result.append(np.max(np.abs(factor(shifted) - base)) / step)
-        return np.asarray(result)
+            result.append((factor(shifted) - base).abs().max() / step)
+        return torch.stack(result)
 
-    outside = np.all(np.abs(far) > 50.0, axis=0)
+    outside = (far.abs() > 50.0).all(dim=0)
     assert outside.sum() > 0
     assert slopes(far)[outside].max() < 1e-3 * slopes(near).mean()
 
@@ -238,71 +249,42 @@ def test_further_block_reads_the_second_shell() -> None:
     atype = np.zeros((1, 3), dtype=np.int64)
     config = {**BLOCK_CONFIG, "ntypes": 1, "channels": 16, "lmax": 2}
     single = DescrptDPA4C(rcut=2.5, **config)
-    multi_block = randomize_attentions(
-        DescrptDPA4C(rcut=[2.5, 2.5], n_blocks=2, **config)
-    )
+    multi_block = DescrptDPA4C(rcut=[2.5, 2.5], n_blocks=2, **config)
+    activate_blocks(multi_block, seed=97)
     assert not single.has_message_passing()
     assert multi_block.has_message_passing()
     assert multi_block.has_message_passing_across_ranks()
 
-    def change(descriptor: DescrptDPA4C) -> float:
-        return np.max(
-            np.abs(
-                evaluate(descriptor, moved, atype)[0, 0]
-                - evaluate(descriptor, coord, atype)[0, 0]
-            )
-        )
+    def change(descriptor: DescrptDPA4C) -> torch.Tensor:
+        before = evaluate(descriptor, coord, atype)[0, 0]
+        after = evaluate(descriptor, moved, atype)[0, 0]
+        return (after - before).abs().max()
 
     assert change(single) == 0.0
     assert change(multi_block) > 1e-6
 
 
 def test_block_attention_record_roundtrip_preserves_state_and_gradients() -> None:
-    """Portable records preserve multi-block outputs, checkpoint state and gradients."""
-    import torch
-
-    from deepmd.execution.descriptors.dpa4c import DescrptDPA4C as PTDescrptDPA4C
-    from deepmd.execution.descriptors.dpa4c_nn import BlockAttention as PTBlockAttention
+    """A restored multi-block descriptor retains its predictions and derivatives."""
     from deepmd.train.update.hybrid_muon import (
         parameter_roles,
     )
 
-    config = {
-        "rcut": [3.0, 2.5],
-        "n_blocks": 2,
-        "ntypes": 2,
-        "channels": 16,
-        "lmax": 2,
-        "n_radial": 4,
-        "precision": "float64",
-        "seed": 17,
-    }
-    descriptor = randomize_attentions(DescrptDPA4C(**config))
-    record = descriptor.serialize()
-    dp_restored = DescrptDPA4C.deserialize(record)
-    pt_restored = PTDescrptDPA4C.deserialize(record)
-    pt_loaded = PTDescrptDPA4C(**{**config, "seed": 99})
-    pt_loaded.load_state_dict(pt_restored.state_dict(), strict=True)
+    config = {**CONFIG, "channels": 16, "rcut": [3.0, 2.5], "n_blocks": 2}
+    descriptor = DescrptDPA4C(**config)
+    activate_blocks(descriptor, seed=97)
+    restored = DescrptDPA4C.deserialize(descriptor.serialize())
+    loaded = DescrptDPA4C(**{**config, "seed": 99})
+    loaded.load_state_dict(restored.state_dict(), strict=True)
 
-    expected = evaluate(descriptor)
-    np.testing.assert_array_equal(evaluate(dp_restored), expected)
-
-    device = pt_restored.mean.device
-    coord = torch.tensor(COORD, device=device, requires_grad=True)
-    atype = torch.tensor(ATYPE, device=device)
-    actual = evaluate(pt_restored, coord, atype)
-    np.testing.assert_allclose(
-        actual.detach().cpu().numpy(), expected, atol=1e-12, rtol=1e-12
-    )
-    np.testing.assert_allclose(
-        evaluate(pt_loaded, coord.detach(), atype).detach().cpu().numpy(),
-        expected,
-        atol=1e-12,
-        rtol=1e-12,
-    )
+    coord, atype = tensor_cluster()
+    expected = evaluate(descriptor, coord, atype)
+    assert torch.equal(evaluate(loaded, coord, atype), expected)
+    actual = evaluate(restored, coord.requires_grad_(), atype)
+    assert torch.equal(actual, expected)
 
     # Second-order force loss reaches every parameter of the restored block.
-    attn_params = dict(pt_restored.attentions[0].named_parameters())
+    attn_params = dict(restored.attentions[0].named_parameters())
     assert attn_params
     (force_grad,) = torch.autograd.grad(actual.square().sum(), coord, create_graph=True)
     param_grads = torch.autograd.grad(
@@ -312,12 +294,12 @@ def test_block_attention_record_roundtrip_preserves_state_and_gradients() -> Non
         assert torch.isfinite(grad).all(), name
         assert torch.count_nonzero(grad), name
 
-    # Checkpoint key order, trainability split and optimizer roles survive round-trip.
+    # Checkpoint key order, trainability and optimizer roles survive round-trip.
     for trainable in (True, False):
-        fresh = PTBlockAttention(
+        fresh = BlockAttention(
             [8, 6, 4], 16, precision="float64", trainable=trainable, seed=11
         )
-        restored = PTBlockAttention.deserialize(fresh.serialize())
+        restored = BlockAttention.deserialize(fresh.serialize())
         assert list(restored.state_dict()) == list(fresh.state_dict())
         for key, tensor in fresh.state_dict().items():
             assert torch.equal(restored.state_dict()[key], tensor), key
@@ -336,8 +318,6 @@ def test_block_attention_record_roundtrip_preserves_state_and_gradients() -> Non
 
 def test_block_attention_deserialize_rejects_malformed_dimensions() -> None:
     """Malformed layer rosters, list lengths and key weight dimensions are rejected."""
-    from deepmd.execution.descriptors.dpa4c_nn import BlockAttention as PTBlockAttention
-
     base = BlockAttention([8, 6, 4], 16, precision="float64", seed=17).serialize()
 
     def mutate(edit: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
@@ -396,21 +376,16 @@ def test_block_attention_deserialize_rejects_malformed_dimensions() -> None:
         ),
     ]
 
-    for cls in (BlockAttention, PTBlockAttention):
-        for pattern, payload in cases:
-            with pytest.raises(ValueError, match=pattern):
-                cls.deserialize(payload)
+    for pattern, payload in cases:
+        with pytest.raises(ValueError, match=pattern):
+            BlockAttention.deserialize(payload)
 
 
 def test_half_precision_transport_stays_finite_for_small_null_mass() -> None:
     """Float16 transport promotes softmax weights and avoids 1/denom NaN gradients."""
-    import torch
-
-    from deepmd.execution.descriptors.dpa4c_nn import BlockAttention as PTBlockAttention
-
     grads_by_precision = {}
     for precision, dtype in (("float16", torch.float16), ("float32", torch.float32)):
-        block = PTBlockAttention([8, 4, 4], 16, precision=precision, seed=17).cpu()
+        block = BlockAttention([8, 4, 4], 16, precision=precision, seed=17).cpu()
         gen = torch.Generator().manual_seed(99)
         with torch.no_grad():
             for param in block.parameters():
@@ -422,18 +397,24 @@ def test_half_precision_transport_stays_finite_for_small_null_mass() -> None:
                         * 0.2
                     )
             block.null_mass.b.fill_(-12.0)
-        torch.manual_seed(0)
+        gen.manual_seed(0)
         moments = (
-            torch.randn((2, block.degree_offsets[-1]), dtype=torch.float32)
+            torch.randn(
+                (2, block.degree_offsets[-1]), dtype=torch.float32, generator=gen
+            )
             .to(dtype)
             .requires_grad_(True)
         )
         invariants = (
-            torch.randn((2, 16), dtype=torch.float32).to(dtype).requires_grad_(True)
+            torch.randn((2, 16), dtype=torch.float32, generator=gen)
+            .to(dtype)
+            .requires_grad_(True)
         )
         sources, centers = block.node_features(moments, invariants)
         amplitude = (
-            torch.randn((1, 8), dtype=torch.float32).to(dtype).requires_grad_(True)
+            torch.randn((1, 8), dtype=torch.float32, generator=gen)
+            .to(dtype)
+            .requires_grad_(True)
         )
         basis = torch.ones((1, 9), dtype=dtype)
         env = torch.tensor([0.01], dtype=dtype, requires_grad=True)
