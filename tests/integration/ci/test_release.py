@@ -8,11 +8,15 @@ import urllib.request
 from pathlib import (
     Path,
 )
+from zipfile import (
+    ZipFile,
+)
 
 import pytest
 import yaml
 
 from tools.ci.packages.install import (
+    _other_requirements,
     checked_torch,
 )
 from tools.release.check_batch import (
@@ -130,6 +134,25 @@ def test_qualified_files_and_partial_publication(
     (packages / "package-21-1-cu126" / filenames["cu126"]).write_bytes(b"cu130")
     with pytest.raises(ValueError, match="digest"):
         inspect()
+
+
+def test_mismatch_dependencies(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate.whl"
+    requirements = [
+        "numpy>=2.3.5",
+        "array-api-compat>=1.15.0",
+        'vesin[torch]>=0.7.0; platform_system == "Linux"',
+        'pytest>=9.1.1; extra == "test"',
+    ]
+    with ZipFile(candidate, "w") as archive:
+        archive.writestr(
+            "deepmd_kit.dist-info/METADATA",
+            "Requires-Dist: torch==2.13.0+cu126\n"
+            + "".join(f"Requires-Dist: {item}\n" for item in requirements),
+        )
+    assert _other_requirements(candidate, "2.13.0+cu126") == requirements
+    with pytest.raises(ValueError):
+        _other_requirements(candidate, "2.13.0+cu130")
 
 
 def test_build_torch_identity(tmp_path: Path) -> None:

@@ -85,7 +85,7 @@ jobs:
   test_install:
     name: Install
     needs: build_wheel
-    runs-on: &runner ${{ fromJSON((inputs.target == 'portable') && '["ubuntu-22.04"]' || '["self-hosted","gpu","linux-x64"]') }}
+    runs-on: &runner ${{ fromJSON(needs.build_wheel.outputs.spec).runners.scientific }}
     steps:
       - *checkout
       - &default
@@ -250,7 +250,7 @@ jobs:
 
   test_shard:
     name: Python shard
-    needs: test_python
+    needs: [build_wheel, test_python]
     if: needs.test_python.outputs.shards != '[]'
     runs-on: *runner
     timeout-minutes: 480
@@ -269,7 +269,7 @@ jobs:
   test_distributed:
     name: Distributed
     needs: build_wheel
-    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.NCCL_RUNNERS || '["self-hosted","gpu-2","linux-x64"]') }}
+    runs-on: ${{ fromJSON(needs.build_wheel.outputs.spec).runners.distributed }}
     timeout-minutes: 120
     steps:
       - *checkout
@@ -316,7 +316,7 @@ jobs:
     name: Inductor
     needs: build_wheel
     if: contains(fromJSON(needs.build_wheel.outputs.spec).suites, 'compiled')
-    runs-on: [self-hosted, gpu, linux-x64]
+    runs-on: ${{ fromJSON(needs.build_wheel.outputs.spec).runners.compiled }}
     env:
       DEVICE: cuda
     steps:
@@ -338,7 +338,7 @@ jobs:
     name: Exchange
     needs: build_wheel
     if: fromJSON(needs.build_wheel.outputs.spec).mpi
-    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.MPI_GPU_RUNNERS || '["self-hosted","gpu-4","linux-x64"]') }}
+    runs-on: ${{ fromJSON(needs.build_wheel.outputs.spec).runners.mpi }}
     timeout-minutes: 60
     steps:
       - *checkout
@@ -470,13 +470,21 @@ jobs:
 
   test_lammps:
     name: ${{ inputs.target == 'portable' && 'LAMMPS' || 'Kokkos' }}
-    needs: [build_sdk, freeze_domain, freeze_api, freeze_trained, freeze_lammps]
+    needs:
+      [
+        build_wheel,
+        build_sdk,
+        freeze_domain,
+        freeze_api,
+        freeze_trained,
+        freeze_lammps,
+      ]
     if: >-
       always() && !cancelled() && needs.freeze_lammps.result == 'success' &&
       (inputs.target != 'portable' || (needs.build_sdk.result == 'success' &&
       needs.freeze_api.result == 'success' && needs.freeze_domain.result == 'success' &&
       needs.freeze_trained.result == 'success'))
-    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.NCCL_RUNNERS || '["self-hosted","gpu-2","linux-x64"]') }}
+    runs-on: ${{ fromJSON(needs.build_wheel.outputs.spec).runners.lammps }}
     timeout-minutes: 360
     steps:
       - *checkout

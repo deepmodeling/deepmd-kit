@@ -267,17 +267,35 @@ def force_training_and_prediction(
     return sorted(kernels)
 
 
-def _check_mismatch(required: str) -> None:
+def _check_mismatch(build: dict) -> dict:
     """Reject the other release's PyTorch build before any registration."""
+    required = build["torch_version"]
     actual = str(torch.__version__)
     assert required != actual
     try:
         _library.load()
     except RuntimeError as error:
-        assert required in str(error) and actual in str(error), str(error)
+        message = str(error)
+        assert message.endswith(
+            f"requires PyTorch {required} (CUDA {build['torch_cuda']}), "
+            f"found {actual} (CUDA {torch.version.cuda})."
+        ), message
     else:
         raise AssertionError(f"Loaded {required} kernels with {actual}")
-    assert not hasattr(torch.ops.deepmd, "neighbor_search")
+    registered = [
+        name
+        for name in torch._C._dispatch_get_all_op_names()
+        if name.startswith(("deepmd::", "deepmd_train::"))
+    ]
+    assert not registered, registered
+    return {
+        "rejected": actual.partition("+")[2],
+        "required": required,
+        "actual": actual,
+        "abi": build["abi"],
+        "error": message,
+        "registered": registered,
+    }
 
 
 def _check_installation(root: Path, architectures: list[str], *, offline: bool) -> None:
@@ -325,7 +343,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--work-dir", type=Path)
-    mode.add_argument("--mismatch", action="store_true")
+    mode.add_argument("--mismatch", type=Path, metavar="REPORT")
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
     if not __debug__:
@@ -339,17 +357,25 @@ def main() -> None:
     assert installation is not None and target in targets, target
     library, build = installation
     assert library.resolve().is_relative_to(Path(sys.prefix).resolve())
+    assert Path(_library.__file__).resolve().is_relative_to(library.parent.parent)
+    assert Path(torch.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
     assert build["torch_version"] == targets[target]["torch"]
+    assert build["torch_cuda"] == targets[target]["cuda"]
     assert metadata.version("torch") == str(torch.__version__)
+    runtime = targets[str(torch.__version__).partition("+")[2]]
+    assert runtime["torch"] == str(torch.__version__)
+    assert runtime["cuda"] == torch.version.cuda
     if args.mismatch:
         if args.offline:
             parser.error("--offline requires --work-dir")
-        versions = {t["torch"] for t in targets.values() if "torch" in t}
-        assert torch.__version__ in versions
-        _check_mismatch(build["torch_version"])
+        args.mismatch.write_text(json.dumps(_check_mismatch(build)), encoding="utf-8")
         return
     # The isolated interpreter needs the shared test inputs, not src/python.
-    sys.path.append(str(root))
+    sys.path.insert(0, str(root))
+    import tests
+
+    sys.path.pop(0)
+    assert Path(tests.__file__).resolve() == root / "tests/__init__.py"
     _check_installation(
         args.work_dir.resolve(), build["cuda_architectures"], offline=args.offline
     )

@@ -12,7 +12,7 @@ from pathlib import (
 )
 
 
-def check(target: str) -> dict[str, str]:
+def check(target: str) -> dict:
     import torch
 
     import deepmd
@@ -31,6 +31,19 @@ def check(target: str) -> dict[str, str]:
     if deepmd.__version__ != distribution.version:
         raise ValueError(
             f"Expected version {distribution.version}, loaded {deepmd.__version__}"
+        )
+    torch_package = Path(torch.__file__).resolve().parent
+    torch_dist = metadata.distribution("torch")
+    # PyPI builds can report a local CUDA suffix only at import time.
+    torch_build = str(torch.__version__)
+    if (
+        torch_package != torch_dist.locate_file("torch").resolve()
+        or not torch_package.is_relative_to(Path(sys.prefix).resolve())
+        or torch_dist.version not in (torch_build, torch_build.partition("+")[0])
+    ):
+        raise ValueError(
+            f"Expected installed torch {torch_dist.version} under {sys.prefix}, "
+            f"loaded {torch_build} in {torch_package}"
         )
     library = load()
     native = target != "portable"
@@ -54,8 +67,13 @@ def check(target: str) -> dict[str, str]:
         "machine": platform.machine().lower(),
         "python": platform.python_version(),
         "version": distribution.version,
-        "torch": metadata.version("torch"),
-        "torch_build": str(torch.__version__),
+        "torch": torch_dist.version,
+        "torch_build": torch_build,
+        "abi": record["abi"] if native else None,
+        "dependencies": {
+            dist.name: dist.version
+            for dist in metadata.distributions(path=[str(package.parent)])
+        },
     }
 
 

@@ -27,17 +27,6 @@ if(DEEPMD_NATIVE STREQUAL "nv")
 endif()
 set_property(TARGET deepmd PROPERTY INSTALL_RPATH "${paths}")
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  string(
-    RANDOM
-    LENGTH 40
-    ALPHABET 0123456789abcdef build_id)
-  set_property(
-    SOURCE src/cpp/api/c_api.cc TARGET_DIRECTORY deepmd_torch
-    APPEND
-    PROPERTY COMPILE_DEFINITIONS "DP_BUILD_ID=\"${build_id}\"")
-endif()
-
 set(config_dir lib/cmake/DeePMD)
 configure_package_config_file(
   cmake/DeePMDConfig.cmake.in "${PROJECT_BINARY_DIR}/DeePMDConfig.cmake"

@@ -134,6 +134,21 @@ Use exclusive runner pools. The default GPU labels are `gpu` for one
 device, `gpu-2` for NCCL and Kokkos, and `gpu-4` for MPI. Override the
 multi-device labels with JSON arrays in `NCCL_RUNNERS` and
 `MPI_GPU_RUNNERS`. Each runner must reserve all its devices together.
+
+On a heterogeneous fleet, set the optional repository variables
+`CU126_RUNNER_LABEL` and `CU130_RUNNER_LABEL` to one existing label
+each. The plan appends that label to the target's one-, two- and
+four-device selectors. Unset variables leave the selectors unchanged.
+The wide CUDA build and the portable Inductor suite use the cu130
+PyTorch wheel and follow the cu130 single-device selector.
+
+Choose a pool whose devices match the target in
+`tools/release/targets.toml`. For example, SM120 is listed for cu130
+and absent from cu126. The single GPU that freezes a
+LAMMPS program and both GPUs that run it with Kokkos must have the same
+compute capability. The labels constrain placement without increasing
+the shared scientific worker counts.
+
 The summary matches check IDs within the run attempt. Ambiguous matches
 disable timing updates. A missing creation time leaves the queue estimate
 unavailable. Compare setup, queue time, slowest worker and total worker time

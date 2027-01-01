@@ -1,12 +1,20 @@
 # The build ID survives stripping and installation-time changes to the RPATH.
-set(build_id "@build_id@")
 if("@CMAKE_SYSTEM_NAME@" STREQUAL "Linux")
   execute_process(COMMAND "@CMAKE_COMMAND@" -E env LC_ALL=C "@CMAKE_READELF@" -n "${library}"
     OUTPUT_VARIABLE notes COMMAND_ERROR_IS_FATAL ANY)
   if(NOT notes MATCHES "Build ID: ([0-9a-f]+)")
     message(FATAL_ERROR "Missing GNU build ID in ${library}.")
   endif()
-  set(build_id "${CMAKE_MATCH_1}")
+else()
+  file(STRINGS "${library}" notes REGEX "DeePMD-ID=<[0-9a-f]+>" LIMIT_COUNT 1)
+  if(NOT notes MATCHES "DeePMD-ID=<([0-9a-f]+)>")
+    message(FATAL_ERROR "Missing DeePMD build ID in ${library}.")
+  endif()
+endif()
+set(build_id "${CMAKE_MATCH_1}")
+string(LENGTH "${build_id}" id_length)
+if(NOT id_length EQUAL 40)
+  message(FATAL_ERROR "Expected a 20-byte build ID in ${library}, got '${build_id}'.")
 endif()
 
 get_filename_component(name "${library}" NAME)

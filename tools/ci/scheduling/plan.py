@@ -7,6 +7,9 @@ import os
 import subprocess
 import sys
 import tomllib
+from collections.abc import (
+    Mapping,
+)
 from pathlib import (
     Path,
 )
@@ -77,8 +80,34 @@ def program_groups(client: str, target: str) -> tuple[str, ...]:
     }.get(client, ())
 
 
+def _runner_pools(config: Mapping[str, str]) -> dict[str, list[str]]:
+    """Resolve device reservations independently of CUDA architecture labels."""
+    pools = {"gpu": ["self-hosted", "gpu", "linux-x64"]}
+    for resource, key, count in (
+        ("nccl", "NCCL_RUNNERS", 2),
+        ("mpi_cuda", "MPI_GPU_RUNNERS", 4),
+    ):
+        value = config.get(key)
+        labels = (
+            json.loads(value) if value else ["self-hosted", f"gpu-{count}", "linux-x64"]
+        )
+        if (
+            not isinstance(labels, list)
+            or not labels
+            or not all(isinstance(label, str) and label.strip() for label in labels)
+        ):
+            raise ValueError(f"{key} requires a nonempty JSON array of runner labels")
+        pools[resource] = labels
+    pools["kokkos"] = pools["nccl"]
+    return pools
+
+
 def select_checks(
-    event: dict[str, str], changes: list[str] | None, targets: dict[str, dict[str, Any]]
+    event: dict[str, str],
+    changes: list[str] | None,
+    targets: dict[str, dict[str, Any]],
+    *,
+    runners: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Decide the build and execution obligations, independently of runner capacity."""
     if set(targets) != _DISTRIBUTIONS:
@@ -157,7 +186,19 @@ def select_checks(
             "clients": [],
             "mpi": False,
         }
+    runners = runners or {}
+    pools = _runner_pools(runners) if gpu else {}
     for name, target in selected.items():
+        # Both the wide build and portable Inductor tests use the cu130 Torch wheel.
+        cuda_target = "cu130" if name in ("cuda-wide", "portable") else name
+        label = runners.get(f"{cuda_target.upper()}_RUNNER_LABEL", "").strip()
+        extra = [label] if label else []
+        target["runners"] = {
+            suite: ["ubuntu-22.04"]
+            if spec["resource"] == "cpu"
+            else pools[spec["resource"]] + extra
+            for suite, spec in target["suites"].items()
+        }
         consumers = [f"install-{platform}" for platform in target["install"]]
         if name == "portable" and full:
             consumers.append("source-arm64")
@@ -229,7 +270,9 @@ def main() -> None:
         "version": Path("VERSION").read_text().strip(),
     }
     targets = tomllib.loads(Path("tools/release/targets.toml").read_text())
-    plan = select_checks(event, changed_paths(args.base, revision), targets)
+    plan = select_checks(
+        event, changed_paths(args.base, revision), targets, runners=os.environ
+    )
     if plan["release"] and event["ref"] != f"refs/tags/v{event['version']}":
         raise ValueError("Release tag does not match VERSION")
     serialized = json.dumps(plan, indent=2) + "\n"

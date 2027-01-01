@@ -26,6 +26,8 @@ jobs:
   build_wheel:
     name: Wheel
     runs-on: ubuntu-22.04
+    outputs:
+      spec: ${{ steps.wheel.outputs.spec }}
     steps:
       - &checkout
         uses: actions/checkout@v7
@@ -58,7 +60,7 @@ jobs:
   test_python:
     name: Python
     needs: build_wheel
-    runs-on: &runner ${{ fromJSON((inputs.target == 'native-cpu') && '["ubuntu-22.04"]' || '["self-hosted","gpu","linux-x64"]') }}
+    runs-on: &runner ${{ fromJSON(needs.build_wheel.outputs.spec).runners.scientific }}
     timeout-minutes: 480
     outputs:
       shards: ${{ steps.test.outputs.shards }}
@@ -95,7 +97,7 @@ jobs:
 
   test_shard:
     name: Python shard
-    needs: test_python
+    needs: [build_wheel, test_python]
     if: needs.test_python.outputs.shards != '[]'
     runs-on: *runner
     timeout-minutes: 480

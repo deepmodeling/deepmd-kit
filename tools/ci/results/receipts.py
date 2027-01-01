@@ -121,7 +121,7 @@ def _verify_mpi(plan: dict, artifact: dict, directory: Path) -> None:
         raise ValueError("MPI ranks have different selections or duplicate reports")
 
 
-def check_replay(directory: Path, receipt: dict, target: dict) -> None:
+def check_replay(directory: Path, receipt: dict, targets: dict) -> None:
     """Require the original weights and matching default and offline results."""
     name = receipt["target"]
 
@@ -144,6 +144,7 @@ def check_replay(directory: Path, receipt: dict, target: dict) -> None:
         raise ValueError(f"{name}: water replay used a different checkpoint")
     if name == "portable":
         return
+    target = targets[name]["build"]
     cuda = replay("cuda")
     major, minor = cuda["capability"]
     if (
@@ -158,7 +159,20 @@ def check_replay(directory: Path, receipt: dict, target: dict) -> None:
     ):
         raise ValueError(f"{name}: incomplete accelerator replay")
     mismatch = json.loads((directory / "mismatch.json").read_bytes())
-    if mismatch["rejected"] != {"cu126": "cu130", "cu130": "cu126"}[name]:
+    other = {"cu126": "cu130", "cu130": "cu126"}[name]
+    alternate = targets[other]["build"]
+    rejection = (
+        f"requires PyTorch {target['torch']} (CUDA {target['cuda']}), "
+        f"found {alternate['torch']} (CUDA {alternate['cuda']})."
+    )
+    if (
+        mismatch.get("rejected") != other
+        or mismatch.get("required") != target["torch"]
+        or mismatch.get("actual") != alternate["torch"]
+        or mismatch.get("abi") != receipt["runtime"]["abi"]
+        or mismatch.get("registered") != []
+        or not mismatch.get("error", "").endswith(rejection)
+    ):
         raise ValueError(f"{name}: missing incompatible PyTorch check")
 
 
@@ -182,7 +196,7 @@ def read_receipts(directory: Path, artifacts: dict, plan: dict) -> list[dict]:
         if receipt["consumer"] == "mpi":
             _verify_mpi(plan, artifacts[target], path.parent)
         if receipt["consumer"].startswith("install-"):
-            check_replay(path.parent, receipt, plan["targets"][target]["build"])
+            check_replay(path.parent, receipt, plan["targets"])
             requirements = path.with_name("requirements.txt")
             if sha256(requirements) != receipt["dependencies"]:
                 raise ValueError(f"{target}: changed installation requirements")
@@ -204,6 +218,8 @@ def read_receipts(directory: Path, artifacts: dict, plan: dict) -> list[dict]:
                     f"{target}: offline installation used a different wheel"
                 )
             if target != "portable":
+                if runtime["abi"] != record["native"]["abi"]:
+                    raise ValueError(f"{target}: installed ABI differs from the build")
                 if record["torch"] != receipt["torch"]:
                     raise ValueError(f"{target}: PyTorch differs from the wheel build")
                 checksum = receipt["torch"].partition("#sha256=")[2]

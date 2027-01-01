@@ -37,6 +37,29 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     TARGET deepmd
     APPEND
     PROPERTY LINK_DEPENDS "${exports}")
+elseif(APPLE OR WIN32)
+  # Embed one identifier per link, including incremental builds that do not
+  # rerun configuration. Both installers read it from the resulting image.
+  set(marker "${CMAKE_CURRENT_BINARY_DIR}/build-id-$<CONFIG>")
+  set(build_id_script "${CMAKE_CURRENT_LIST_DIR}/BuildId.cmake")
+  set_property(
+    TARGET deepmd
+    APPEND
+    PROPERTY LINK_DEPENDS "${build_id_script}")
+  add_custom_command(
+    TARGET deepmd
+    PRE_LINK
+    COMMAND "${CMAKE_COMMAND}" "-Dmarker=${marker}" "-Drc=${CMAKE_RC_COMPILER}"
+            -P "${build_id_script}"
+    VERBATIM)
+  if(APPLE)
+    target_link_options(deepmd PRIVATE
+                        "LINKER:-sectcreate,__TEXT,__deepmd_id,${marker}")
+  else()
+    target_link_options(deepmd PRIVATE "$<HOST_LINK:${marker}.res>")
+  endif()
+else()
+  message(FATAL_ERROR "No native build ID for ${CMAKE_SYSTEM_NAME}.")
 endif()
 if(DEEPMD_NATIVE STREQUAL "nv")
   target_include_directories(deepmd_torch SYSTEM PRIVATE "${cccl_include}")

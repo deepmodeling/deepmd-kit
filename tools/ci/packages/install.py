@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tomllib
 import venv
+from email.message import (
+    Message,
+)
 from email.parser import (
     BytesParser,
 )
@@ -85,35 +88,89 @@ def checked_torch(record: dict, directory: Path) -> Path:
     return wheel.resolve()
 
 
-def _requirement(wheel: Path) -> str:
+def _metadata(wheel: Path) -> Message:
     with ZipFile(wheel) as archive:
         (name,) = [
             path
             for path in archive.namelist()
             if path.count("/") == 1 and path.endswith(".dist-info/METADATA")
         ]
-        package = BytesParser().parsebytes(archive.read(name))
+        return BytesParser().parsebytes(archive.read(name))
+
+
+def _requirement(wheel: Path) -> str:
+    package = _metadata(wheel)
     return f"{package['Name']}=={package['Version']} --hash=sha256:{sha256(wheel)}"
 
 
-def _mismatch(wheel: Path, target: str, script: Path, work: Path, result: Path) -> None:
-    """Probe incompatible registration in an isolated, disposable installation."""
-    other = {"cu126": "cu130", "cu130": "cu126"}[target]
-    prefix = work / "mismatch"
+def _environment(prefix: Path) -> tuple[list[str], dict[str, str]]:
     venv.create(prefix, with_pip=True)
-    cmd = [prefix / "bin" / "python", "-I"]
+    python = prefix / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    env = dict(os.environ)
+    # Console scripts and their subprocesses do not inherit the parent's -I.
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["VIRTUAL_ENV"] = str(prefix)
+    env["PATH"] = f"{python.parent}{os.pathsep}{env['PATH']}"
+    return [str(python), "-I"], env
+
+
+def _other_requirements(wheel: Path, torch_version: str) -> list[str]:
+    """Keep the wheel's dependency markers and extras for pip to evaluate."""
+    requirements = _metadata(wheel).get_all("Requires-Dist", [])
+    requirements.remove(f"torch=={torch_version}")
+    return requirements
+
+
+def _mismatch(
+    wheel: Path, wheels: Path, record: dict, script: Path, work: Path, result: Path
+) -> None:
+    """Probe incompatible registration in an isolated, disposable installation."""
+    other = {"cu126": "cu130", "cu130": "cu126"}[record["target"]]
+    cmd, env = _environment(work / "mismatch")
+    pip = [*cmd, "-m", "pip"]
     subprocess.run(
-        [*cmd, "-m", "pip", "install", torch_requirement(other)],
+        [
+            *pip,
+            "install",
+            "--only-binary=:all:",
+            "--find-links",
+            wheels,
+            torch_requirement(other),
+        ],
         cwd=work,
+        env=env,
         check=True,
     )
     subprocess.run(
-        [*cmd, "-m", "pip", "install", "--no-deps", wheel],
+        [
+            *pip,
+            "install",
+            "--no-index",
+            "--find-links",
+            wheels,
+            *_other_requirements(wheel, record["native"]["torch_version"]),
+        ],
         cwd=work,
+        env=env,
         check=True,
     )
-    subprocess.run([*cmd, script, "--mismatch"], cwd=work, check=True)
-    (result / "mismatch.json").write_text(json.dumps({"rejected": other}))
+    # The candidate's exact torch pin is intentionally violated only after
+    # the replacement stack and the other dependencies pass pip check.
+    subprocess.run([*pip, "check"], cwd=work, env=env, check=True)
+    subprocess.run(
+        [*pip, "install", "--no-index", "--no-deps", wheel],
+        cwd=work,
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [*cmd, script, "--mismatch", (result / "mismatch.json").resolve()],
+        cwd=work,
+        env=env,
+        check=True,
+    )
 
 
 def _default(wheel: Path, inputs: list[str], work: Path, record: dict) -> None:
@@ -167,16 +224,13 @@ def _default(wheel: Path, inputs: list[str], work: Path, record: dict) -> None:
         ),
     ):
         prefix = work / name
-        venv.create(prefix, with_pip=True)
-        binary = prefix / ("Scripts" if os.name == "nt" else "bin")
-        env = {**os.environ, "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"}
-        cmd = [binary / Path(sys.executable).name, "-I"]
+        cmd, env = _environment(prefix)
         subprocess.run(
             [*cmd, "-m", "pip", "install", *options], cwd=work, env=env, check=True
         )
         subprocess.run([*cmd, "-m", "pip", "check"], cwd=work, env=env, check=True)
         subprocess.run(
-            [*cmd, runtime, os.environ["TARGET"], (result / f"{name}.json").resolve()],
+            [*cmd, runtime, record["target"], (result / f"{name}.json").resolve()],
             cwd=work,
             env=env,
             check=True,
@@ -233,7 +287,7 @@ def _default(wheel: Path, inputs: list[str], work: Path, record: dict) -> None:
             )
         shutil.rmtree(prefix)
     if record["target"] != "portable":
-        _mismatch(wheel, record["target"], checks / "check_cuda.py", work, result)
+        _mismatch(wheel, wheels, record, checks / "check_cuda.py", work, result)
 
 
 def main() -> None:

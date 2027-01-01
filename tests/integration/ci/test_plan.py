@@ -71,6 +71,46 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     assert set(jobs["verify"]["needs"]) == {"plan", *plan["checks"]}
 
 
+def test_cuda_runner_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(REPO_ROOT)
+    targets = tomllib.loads((REPO_ROOT / "tools/release/targets.toml").read_text())
+    event = {"name": "workflow_dispatch", "ref": "", "repository": REPOSITORY}
+    default = select_checks(event, None, targets)
+    config = {
+        "CU126_RUNNER_LABEL": "first",
+        "CU130_RUNNER_LABEL": "second",
+        "NCCL_RUNNERS": '["self-hosted","pair"]',
+        "MPI_GPU_RUNNERS": '["self-hosted","quad"]',
+    }
+    plan = select_checks(event, None, targets, runners=config)
+    assert plan["slots"] == default["slots"]
+    selected = plan["targets"]
+    for name, label in (("cu126", "first"), ("cu130", "second")):
+        original = default["targets"][name]
+        assert original["suites"] == selected[name]["suites"]
+        assert original["consumers"] == selected[name]["consumers"]
+        assert len(original["consumers"]) == len(set(original["consumers"]))
+        base = original["runners"]
+        assert base["scientific"] == ["self-hosted", "gpu", "linux-x64"]
+        assert base["distributed"] == ["self-hosted", "gpu-2", "linux-x64"]
+        assert base["mpi"] == ["self-hosted", "gpu-4", "linux-x64"]
+        pools = selected[name]["runners"]
+        assert pools["scientific"] == [*base["scientific"], label]
+        assert pools["distributed"] == pools["lammps"] == ["self-hosted", "pair", label]
+        assert pools["mpi"] == ["self-hosted", "quad", label]
+
+    single = selected["cu130"]["runners"]["scientific"]
+    assert selected["cuda-wide"]["runners"]["scientific"] == single
+    assert selected["portable"]["runners"]["compiled"] == single
+    for name in ("portable", "native-cpu"):
+        for suite, labels in selected[name]["runners"].items():
+            if suite != "compiled":
+                assert labels == ["ubuntu-22.04"]
+
+    with pytest.raises(ValueError, match="NCCL_RUNNERS"):
+        select_checks(event, None, targets, runners={"NCCL_RUNNERS": "[]"})
+
+
 def test_release_requires_all_targets_and_suites(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

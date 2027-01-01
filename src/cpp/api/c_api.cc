@@ -13,6 +13,12 @@
 #ifdef __linux__
 #include <link.h>
 extern "C" const ElfW(Ehdr) __ehdr_start __attribute__((visibility("hidden")));
+#elif defined(__APPLE__)
+#include <mach-o/getsect.h>
+extern "C" const mach_header_64 __dso_handle;
+#elif defined(_WIN32)
+#include <windows.h>
+extern "C" IMAGE_DOS_HEADER __ImageBase;
 #endif
 
 namespace {
@@ -57,7 +63,28 @@ std::string build_id() {
   throw Failure(DP_BUILD_MISMATCH, "Missing DeePMD library build ID.");
 }
 #else
-std::string build_id() { return DP_BUILD_ID; }
+std::string build_id() {
+#ifdef __APPLE__
+  unsigned long size = 0;
+  const auto* data = reinterpret_cast<const char*>(
+      getsectiondata(&__dso_handle, "__TEXT", "__deepmd_id", &size));
+#else
+  const auto module = reinterpret_cast<HMODULE>(&__ImageBase);
+  const auto resource = FindResource(module, MAKEINTRESOURCE(1), RT_RCDATA);
+  const auto size = resource ? SizeofResource(module, resource) : 0;
+  const auto handle = resource ? LoadResource(module, resource) : nullptr;
+  const auto* data =
+      handle ? static_cast<const char*>(LockResource(handle)) : nullptr;
+#endif
+  constexpr char prefix[] = "DeePMD-ID=<";
+  constexpr auto offset = sizeof(prefix) - 1;
+  constexpr size_t length = 40;
+  if (!data || size != offset + length + 1 || data[offset + length] != '>' ||
+      std::memcmp(data, prefix, offset) != 0) {
+    throw Failure(DP_BUILD_MISMATCH, "Missing DeePMD library build ID.");
+  }
+  return std::string(data + offset, length);
+}
 #endif
 
 }  // namespace
