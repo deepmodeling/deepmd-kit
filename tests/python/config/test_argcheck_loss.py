@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import pytest
+from dargs.dargs import (
+    ArgumentError,
+)
 
 from deepmd.config.arguments.loss import (
     loss_args,
@@ -51,8 +54,10 @@ def test_hvp_options() -> None:
 
 def test_residual_weights_and_scales() -> None:
     schema = loss_args()
-    with pytest.raises(ValueError, match=r"loss_func.*mse"):
-        schema.check({"loss": {"loss_func": "mae", "use_huber": True}})
+    schema.check_value({"loss_func": "huber"}, strict=True)
+    for invalid in ({"use_huber": False}, {"type": "ener_spin", "loss_func": "huber"}):
+        with pytest.raises(ArgumentError, match=r"use_huber|loss_func"):
+            schema.check_value(invalid, strict=True)
     for key, invalid in (
         ("start_pref_e", -1.0),
         ("limit_pref_f", False),
@@ -61,7 +66,7 @@ def test_residual_weights_and_scales() -> None:
         ("huber_delta", [1.0, 0.0, 1.0]),
     ):
         with pytest.raises(ValueError, match="finite"):
-            schema.check({"loss": {key: invalid, "use_huber": key == "huber_delta"}})
+            schema.check({"loss": {key: invalid}})
 
 
 @pytest.mark.parametrize("kind", ["ener", "ener_spin"])

@@ -112,19 +112,19 @@ on the chosen weights.
 
 ### Alternatives to squared errors
 
-Set `loss_func` to `mae` for absolute errors and leave `use_huber` off.
+Set `loss_func` to `mae` for absolute errors.
 Energy and virial errors are divided by $N$. In the learning curve, `e`,
 `f`, `v`, `ae` and `pf` diagnostics use the `mae_` prefix. The `gf`, `h`
 and `hvp` diagnostics retain `rmse_`. The combined `rmse` is the square
 root of the weighted objective.
 
 For a penalty that is quadratic near zero and linear beyond a threshold,
-set `use_huber` to `true` with `loss_func` set to `mse`. `huber_delta`
+set `loss_func` to `huber`. The `huber_delta` option
 accepts one threshold or three thresholds in energy, force, virial order,
 including entries for disabled terms. Energy and virial thresholds apply
 to per-atom residuals. Atomic energy uses the energy threshold.
 
-Huber loss excludes MAE, `relative_f`, the `pf` and `gf` terms below and
+Huber loss excludes `relative_f`, the `pf` and `gf` terms below and
 full Hessian supervision. [Hessian-vector products](hessian.md#hessian-vector-products)
 use their own squared error.
 

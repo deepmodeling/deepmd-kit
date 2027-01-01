@@ -20,14 +20,12 @@ def _loss(spin: bool, symm: bool, loss_func: str = "mse") -> EnergyLoss:
         "limit_pref_e": 0.0,
         "start_pref_v": 1.0,
         "limit_pref_v": 1.0,
-        "loss_func": "mse" if loss_func == "huber" else loss_func,
+        "loss_func": loss_func,
         "symm_virial": symm,
     }
     if spin:
         return EnergySpinLoss(**kwargs)
-    return EnergyLoss(
-        **kwargs, start_pref_f=0.0, limit_pref_f=0.0, use_huber=loss_func == "huber"
-    )
+    return EnergyLoss(**kwargs, start_pref_f=0.0, limit_pref_f=0.0)
 
 
 @pytest.mark.parametrize(("spin", "loss_func"), [(False, "mse"), (True, "mae")])

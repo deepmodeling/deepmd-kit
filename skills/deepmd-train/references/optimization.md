@@ -64,7 +64,7 @@ For ordinary MSE, interpret `lcurve.out` as follows.
 ### Change the penalty for a specific reason
 
 - For less sensitivity to large residuals, choose `loss_func: "mae"`
-  for mean absolute errors, or `use_huber: true` with `loss_func: "mse"`
+  for mean absolute errors, or `loss_func: "huber"`
   for a quadratic penalty with linear tails. Set `huber_delta` to one
   threshold or three in energy, force, virial order. Energy and virial
   thresholds apply per atom. Huber diagnostics still report RMSE.

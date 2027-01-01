@@ -15,8 +15,9 @@ from dargs import (
 
 from deepmd.config.loss import (
     DEFAULT_HUBER_DELTA,
+    ENERGY_LOSS_FUNCTIONS,
     HVPConfig,
-    check_huber,
+    check_huber_delta,
     check_loss_weight,
     check_relative_f,
     check_smooth_l1_beta,
@@ -109,13 +110,23 @@ def _residual_options() -> list[Argument]:
     ]
 
 
-def _loss_function() -> Argument:
+def _loss_function(kind: str) -> Argument:
+    choices = ENERGY_LOSS_FUNCTIONS[kind]
+    doc = "Use mean squared error (``mse``) or mean absolute error (``mae``)."
+    if "huber" in choices:
+        doc += (
+            " Choose ``huber`` for a quadratic penalty up to ``huber_delta`` and a "
+            "linear penalty beyond it. Huber excludes atom-weighted, generalized "
+            "and relative forces and full Hessian supervision."
+        )
     return Argument(
         "loss_func",
         str,
         optional=True,
         default="mse",
-        doc="Use mean squared error (`mse`) or mean absolute error (`mae`).",
+        extra_check=lambda value: value in choices,
+        extra_check_errmsg=f"must be one of {choices}",
+        doc=doc,
     )
 
 
@@ -151,7 +162,7 @@ def loss_ener() -> list[Argument]:
                 "Project full Hessian labels from LMDB onto random probe vectors. "
                 "This option only applies when `start_pref_h` or `limit_pref_h` "
                 "is positive. Projections always use mean squared error, "
-                "including with `loss_func=mae` or `use_huber`. "
+                "including with `loss_func=mae` or `loss_func=huber`. "
                 "Omit `hvp` to compare full Hessian matrices."
             ),
             extra_check=_check_hvp,
@@ -202,19 +213,7 @@ def loss_ener() -> list[Argument]:
             doc="Number of generalized coordinates. Must be positive for generalized "
             "forces, which use mean squared error even with `loss_func=mae`.",
         ),
-        Argument(
-            "use_huber",
-            bool,
-            optional=True,
-            default=False,
-            doc=(
-                "Use a quadratic penalty up to `huber_delta` and a linear "
-                "penalty beyond it. Requires `loss_func` set to `mse`. "
-                "Incompatible with atom-weighted, generalized or relative "
-                "forces and full Hessian supervision."
-            ),
-        ),
-        _loss_function(),
+        _loss_function("ener"),
         Argument(
             "f_use_norm",
             bool,
@@ -230,6 +229,7 @@ def loss_ener() -> list[Argument]:
             [float, list[float]],
             optional=True,
             default=DEFAULT_HUBER_DELTA,
+            extra_check=check_huber_delta,
             doc="Positive Huber threshold, shared or listed in energy, force and virial order.",
         ),
         _intensive_energy_virial(),
@@ -251,7 +251,7 @@ def loss_ener_spin() -> list[Argument]:
         *_mechanical_weights(spin=True),
         *_atomic_weights(),
         *_residual_options(),
-        _loss_function(),
+        _loss_function("ener_spin"),
         _intensive_energy_virial(),
     ]
 
@@ -521,16 +521,6 @@ def loss_variant_type_args() -> Variant:
 
 def loss_args(*, multi_task: bool = False) -> Argument:
     """Declare and check each task's objective, including conditional options."""
-
-    def check_loss(data: dict[str, Any]) -> bool:
-        for options in data.values() if multi_task else (data,):
-            if options.get("use_huber"):
-                check_huber(
-                    options.get("loss_func", "mse"),
-                    options.get("huber_delta", DEFAULT_HUBER_DELTA),
-                )
-        return True
-
     doc_loss = (
         "Loss definitions keyed by task name. Omit to use the default ``ener`` "
         "loss for every task. When specified, every task must appear."
@@ -545,7 +535,6 @@ def loss_args(*, multi_task: bool = False) -> Argument:
         repeat=multi_task,
         fold_subdoc=multi_task,
         optional=True,
-        extra_check=check_loss,
         doc=doc_loss,
     )
 

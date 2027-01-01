@@ -443,6 +443,7 @@ def test_schema_validates_loss_and_loss_dict_by_key(
     _assert_valid(validators[False], single)
     _assert_valid(validators[False], {**single, "loss": {}})
     _assert_valid(validators[False], {**single, "loss": {"start_pref_e": 0.1}})
+    _assert_valid(validators[False], {**single, "loss": {"loss_func": "huber"}})
     _assert_valid(
         validators[False],
         {**single, "loss": {"type": "tensor", "pref": 1.0, "pref_atomic": 0.0}},
@@ -450,6 +451,9 @@ def test_schema_validates_loss_and_loss_dict_by_key(
     for bad_loss in (
         None,
         {"type": "other"},
+        {"use_huber": True},
+        {"loss_func": "huber", "huber_delta": [1, 2]},
+        {"type": "ener_spin", "loss_func": "huber"},
         {"start_pref_e": "high"},
         {"type": "ener", "start_pref_e": "high"},
         {"type": "tensor"},

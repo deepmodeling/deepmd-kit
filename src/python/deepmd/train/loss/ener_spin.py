@@ -5,6 +5,9 @@ from typing import (
     Self,
 )
 
+from deepmd.config.loss import (
+    ENERGY_LOSS_FUNCTIONS,
+)
 from deepmd.metrics.validation import (
     SPIN_FULL_VALIDATION_PROFILE,
 )
@@ -86,6 +89,7 @@ class EnergySpinLoss(EnergyLoss):
     """
 
     force_metric = "fr"
+    loss_functions = ENERGY_LOSS_FUNCTIONS["ener_spin"]
     validation_profile = SPIN_FULL_VALIDATION_PROFILE
 
     @classmethod

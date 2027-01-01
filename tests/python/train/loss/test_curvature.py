@@ -132,6 +132,6 @@ def test_full_hessian_data_contract(name: str, frames: int) -> None:
 
 def test_invalid_energy_loss_options() -> None:
     with pytest.raises(RuntimeError, match="Huber loss is not implemented"):
-        EnergyLoss(1.0, start_pref_h=1.0, use_huber=True)
+        EnergyLoss(1.0, start_pref_h=1.0, loss_func="huber")
     with pytest.raises(ValueError, match="loss_func"):
         EnergyLoss(1.0, loss_func="unknown")

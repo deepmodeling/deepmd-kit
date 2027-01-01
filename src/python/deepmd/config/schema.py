@@ -13,6 +13,9 @@ from deepmd.components import (
 from deepmd.config.branches import (
     RANDOM_HEAD,
 )
+from deepmd.config.loss import (
+    ENERGY_LOSS_FUNCTIONS,
+)
 from deepmd.config.model import (
     TASK_OPTIONS,
 )
@@ -105,6 +108,20 @@ def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
         loss = _repeat_dict_values(loss_dict)
     else:
         loss = schema["properties"]["loss"]
+    loss.update(patternProperties={"^_": {}}, unevaluatedProperties=False)
+    for clause in loss["allOf"]:
+        kind = clause["if"]["oneOf"][0]["properties"]["type"]["const"]
+        if kind not in ENERGY_LOSS_FUNCTIONS:
+            continue
+        fields = clause["then"]["properties"]
+        fields["loss_func"]["enum"] = list(ENERGY_LOSS_FUNCTIONS[kind])
+        if "huber_delta" in fields:
+            fields["huber_delta"].update(
+                exclusiveMinimum=0,
+                minItems=3,
+                maxItems=3,
+                items={"type": "number", "exclusiveMinimum": 0},
+            )
     _normalize_default_variant_clauses(loss)
     return schema
 

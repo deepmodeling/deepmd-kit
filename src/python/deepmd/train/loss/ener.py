@@ -12,8 +12,9 @@ import numpy as np
 
 from deepmd.config.loss import (
     DEFAULT_HUBER_DELTA,
+    ENERGY_LOSS_FUNCTIONS,
     HVPConfig,
-    check_huber,
+    check_huber_delta,
     check_relative_f,
 )
 from deepmd.data.fields import (
@@ -160,14 +161,12 @@ class EnergyLoss(ScheduledLoss):
         Settings for supervision with projected Cartesian Hessians.
     use_default_pf : bool
         Assign unit weight to atoms without an ``atom_pref`` label.
-    use_huber : bool
-        Apply the Huber penalty to the energy, force and virial residuals.
-        Requires ``loss_func="mse"``.
     huber_delta : float | list[float]
         Transition point shared by all terms or specified separately in
         energy, force and virial order.
     loss_func : str
-        Use squared errors (``mse``) or absolute errors (``mae``).
+        Use squared errors (``mse``), absolute errors (``mae``) or the Huber
+        penalty (``huber``).
     f_use_norm : bool
         Apply the Huber or absolute penalty to the length of each force
         residual vector.
@@ -181,6 +180,7 @@ class EnergyLoss(ScheduledLoss):
 
     output_kind = "ener"
     force_metric = "f"
+    loss_functions = ENERGY_LOSS_FUNCTIONS["ener"]
     validation_profile = ENERGY_FULL_VALIDATION_PROFILE
 
     def __init__(
@@ -203,7 +203,6 @@ class EnergyLoss(ScheduledLoss):
         numb_generalized_coord: int = 0,
         start_pref_h: float = 0.0,
         limit_pref_h: float = 0.0,
-        use_huber: bool = False,
         huber_delta: float | list[float] = DEFAULT_HUBER_DELTA,
         loss_func: str = "mse",
         f_use_norm: bool = False,
@@ -214,10 +213,9 @@ class EnergyLoss(ScheduledLoss):
         *,
         _magnetic_weights: tuple[float, float] = (0.0, 0.0),
     ) -> None:
-        valid_loss_funcs = ["mse", "mae"]
-        if loss_func not in valid_loss_funcs:
+        if loss_func not in self.loss_functions:
             raise ValueError(
-                f"Invalid loss_func '{loss_func}'. Must be one of {valid_loss_funcs}."
+                f"Invalid loss_func '{loss_func}'. Must be one of {self.loss_functions}."
             )
 
         self.loss_func = loss_func
@@ -261,38 +259,33 @@ class EnergyLoss(ScheduledLoss):
             raise RuntimeError(
                 "Set numb_generalized_coord to a positive integer for generalized forces."
             )
-        self.use_huber = use_huber
         self.f_use_norm = f_use_norm
         self.use_default_pf = use_default_pf
         self._included_types: tuple[int, ...] | None = None
         self._pf_labels = ("force",) if use_default_pf else ("force", "atom_pref")
         self.intensive_ener_virial = intensive_ener_virial
         self.symm_virial = symm_virial
-        if self.f_use_norm and not (self.use_huber or self.loss_func == "mae"):
-            raise RuntimeError(
-                "f_use_norm can only be True when use_huber or loss_func='mae'."
+        if f_use_norm and loss_func == "mse":
+            raise RuntimeError("f_use_norm requires loss_func='mae' or 'huber'.")
+        check_huber_delta(huber_delta)
+        deltas = None
+        if loss_func == "huber":
+            if self.has_pf or self.has_gf or self.relative_f is not None:
+                raise RuntimeError(
+                    "Huber loss excludes weighted, generalized and relative forces."
+                )
+            if self.has_h and self.hvp is None:
+                raise RuntimeError("Huber loss is not implemented for full Hessians.")
+            deltas = (
+                tuple(huber_delta)
+                if isinstance(huber_delta, list)
+                else (huber_delta,) * 3
             )
-        if use_huber:
-            check_huber(loss_func, huber_delta)
-            deltas = huber_delta if isinstance(huber_delta, list) else [huber_delta] * 3
             (
                 self._huber_delta_energy,
                 self._huber_delta_force,
                 self._huber_delta_virial,
             ) = deltas
-        if self.use_huber and (
-            self.has_pf or self.has_gf or self.relative_f is not None
-        ):
-            raise RuntimeError(
-                "Set use_huber to false when relative_f is set or any of "
-                "start_pref_pf, limit_pref_pf, start_pref_gf or limit_pref_gf "
-                "is nonzero."
-            )
-        if self.use_huber and self.has_h and self.hvp is None:
-            raise RuntimeError(
-                "Huber loss is not implemented for full Hessians. "
-                "Set use_huber to false."
-            )
 
         curvature = self.loss_func if self.has_h else None
         self._objective = (
@@ -300,7 +293,7 @@ class EnergyLoss(ScheduledLoss):
             weights,
             intensive_ener_virial,
             f_use_norm,
-            tuple(deltas) if use_huber else None,
+            deltas,
             astuple(self.hvp) if self.hvp is not None else curvature,
         )
 
@@ -544,7 +537,7 @@ class EnergyLoss(ScheduledLoss):
         mse = xp.mean(xp.square(diff), axis=1)
         intensive = observed_mean(mse * inverse**2, valid)
         metrics[f"rmse_{name}"] = self.display_if_exist(xp.sqrt(intensive), found)
-        if self.use_huber:
+        if self.loss_func == "huber":
             delta = (
                 self._huber_delta_energy if name == "e" else self._huber_delta_virial
             )
@@ -648,7 +641,7 @@ class EnergyLoss(ScheduledLoss):
 
         mse = mean(xp.square(diff))
         metrics[f"rmse_{name}"] = self.display_if_exist(xp.sqrt(mse), found)
-        if self.use_huber:
+        if self.loss_func == "huber":
             delta = (
                 self._huber_delta_energy if name == "ae" else self._huber_delta_force
             )
@@ -734,8 +727,8 @@ class EnergyLoss(ScheduledLoss):
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Declare sampling units after per-frame normalization of extensive terms."""
-        prefix = "rmse" if self.loss_func == "mse" else "mae"
-        reduction: Reduction = "rms" if self.loss_func == "mse" else "mean"
+        prefix = "mae" if self.loss_func == "mae" else "rmse"
+        reduction: Reduction = "mean" if self.loss_func == "mae" else "rms"
         metrics = {
             "rmse": Diagnostic("objective", convention=self._objective, reduction="rms")
         }

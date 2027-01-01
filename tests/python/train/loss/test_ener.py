@@ -17,11 +17,6 @@ from ....cases.seed import (
 )
 
 
-def test_huber_requires_squared_errors() -> None:
-    with pytest.raises(ValueError, match=r"loss_func.*mse"):
-        EnergyLoss(1.0, use_huber=True, loss_func="mae")
-
-
 def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
     """Only observed atomic contributions enter the signed sum and its gradient."""
     loss = EnergyLoss(
@@ -146,10 +141,10 @@ def test_frame_and_site_weights(mode: str) -> None:
         start_pref_v=1.0,
         start_pref_ae=1.0,
         intensive_ener_virial=mode == "intensive",
-        use_huber=mode == "huber",
         huber_delta=[1.0, 2.0, 3.0],
-        loss_func="mae" if mode == "mae" else "mse",
+        loss_func="mse" if mode == "intensive" else mode,
     )
+    assert ("rmse_f" in loss.training_metrics) == (mode != "mae")
     assert {item.key for item in loss.label_requirement} == {
         "energy",
         "force",
@@ -214,8 +209,7 @@ def test_force_norm_with_padding(mode: str) -> None:
         start_pref_e=0.0,
         limit_pref_e=0.0,
         start_pref_f=1.0,
-        loss_func="mae" if relative else "mse",
-        use_huber=not relative,
+        loss_func="mae" if relative else "huber",
         f_use_norm=True,
         relative_f=1.0 if relative else None,
         huber_delta=1.0,
