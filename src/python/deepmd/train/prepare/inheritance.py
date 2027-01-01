@@ -669,8 +669,11 @@ def _network_overrides(
         overrides["moe"] = target["moe"]
     if "exclude_types" in target:
         overrides["exclude_types"] = target["exclude_types"]
-    if region == "descriptor" and target.get("default_chg_spin") is not None:
-        overrides["default_chg_spin"] = target["default_chg_spin"]
+    if region == "descriptor":
+        if target.get("default_chg_spin") is not None:
+            overrides["default_chg_spin"] = target["default_chg_spin"]
+        if "virtual_token_position" in target:
+            overrides["virtual_token_position"] = target["virtual_token_position"]
     if region == "fitting_net" and "atom_ener" in target:
         overrides["atom_ener"] = target["atom_ener"]
     return overrides

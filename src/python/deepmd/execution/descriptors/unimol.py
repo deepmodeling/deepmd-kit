@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from typing import (
+    Any,
+)
 
 import torch
 
@@ -11,6 +14,7 @@ from deepmd.dpmodel.fitting.unimol_pretrain import (
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
+    check_saved_indices,
     has_trainable_parameters,
 )
 from deepmd.execution.layers.module import (
@@ -30,6 +34,20 @@ class DescrptUniMol(DescriptorModule, DescrptUniMolDP):
     _gaussian_cls = GaussianLayer
     _projection_cls = NonLinearHead
     _encoder_cls = TransformerEncoderWithPair
+    finetune_constants = ("type_to_token",)
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # Element remapping rebuilds this table, so the source has to agree
+        # with the saved vocabulary before any change of type map.
+        check_saved_indices(
+            state_dict,
+            prefix + "type_to_token",
+            self.type_to_token,
+            "Uni-Mol type map and token vocabulary",
+        )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _shared_modules(
         self, base_class: "DescrptUniMol", level: int

@@ -7,12 +7,11 @@ from typing import (
     ClassVar,
 )
 
-import torch
-
 from deepmd.dpmodel.descriptor.hybrid import DescrptHybrid as DescrptHybridDP
 from deepmd.execution.descriptors.base_descriptor import (
     BaseDescriptor,
     DescriptorModule,
+    check_saved_indices,
 )
 from deepmd.execution.runtime.precision import (
     descriptor_amp_context,
@@ -38,19 +37,12 @@ class DescrptHybrid(DescriptorModule, DescrptHybridDP):
     ) -> None:
         # Equal table lengths do not imply equal per-species slot assignments.
         for name in self.finetune_constants:
-            saved = state_dict.get(prefix + name)
-            if saved is None:
-                continue
-            indices = self.get_buffer(name)
-            if (
-                not isinstance(saved, torch.Tensor)
-                or saved.dtype != indices.dtype
-                or not torch.equal(saved, indices.to(saved.device))
-            ):
-                raise ValueError(
-                    f"Checkpoint indices at {prefix + name!r} disagree with the "
-                    "hybrid descriptor's neighbor quotas."
-                )
+            check_saved_indices(
+                state_dict,
+                prefix + name,
+                self.get_buffer(name),
+                "hybrid descriptor's neighbor quotas",
+            )
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _shared_children(

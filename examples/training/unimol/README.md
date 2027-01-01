@@ -29,3 +29,28 @@ identities.
 Check for `unimol/model.ckpt-2.pt` and finite training and validation
 values of `token_loss`, `coord_loss` and `dist_loss` in `unimol.out`.
 Each validation pass draws fresh masks.
+
+## Transfer the encoder to a property model
+
+Run these commands in the same example directory after pretraining.
+
+<!-- unimol-property -->
+
+```bash
+dp train training/unimol/property.json --finetune unimol/model.ckpt-2.pt -o unimol_property.out.json &&
+dp test -m unimol_property/model.ckpt-2.pt -s datasets/qm9/bands/validation -d unimol_property/check
+```
+
+<!-- /unimol-property -->
+
+The [property input](property.json) keeps the two encoder layers and
+sets `finetune_head` to `RANDOM` to initialize a separate fitting network.
+It reads clean molecules and their [three labels](../../properties/bands/README.md)
+from the original NPY splits. The target type map omits `[MASK]`.
+Expect a message about the change from `origin` to `centroid`. The latter
+keeps both virtual tokens at the molecular center when coordinates shift.
+
+Check for finite property errors on 80 validation molecules. The first
+three reference values in `unimol_property/check.property.out.0` are
+approximately −0.2417, 0.0368 and 0.2785. The two updates demonstrate the
+transfer procedure. Assess accuracy with a longer run and a separate test set.

@@ -136,6 +136,37 @@ conformer and have RDKit installed. Check the source atom order including
 explicit hydrogens. The 2D conformer comes last and counts toward
 `--max-conformers`.
 
+## Transfer the encoder to an invariant property
+
+After the small pretraining run, prepare the scalar labels and
+`property.json` as shown in **Prepare the scalar labels and input** in
+`dp skills read deepmd-properties references/properties-and-dos.md`.
+Keep the pretrained checkpoint in place. Use the same encoder and
+vocabulary with a fresh property fitting network and no masking.
+
+```bash
+python - <<'PY' &&
+import json
+from pathlib import Path
+
+config = json.loads(Path("property.json").read_text())
+model = config["model"]
+del model["preset"]
+model["descriptor"] = json.loads(Path("unimol.json").read_text())["model"]["descriptor"]
+model["descriptor"]["virtual_token_position"] = "centroid"
+model["finetune_head"] = "RANDOM"
+config["training"].update(save_ckpt="gap/model.ckpt", disp_file="gap.out")
+Path("gap.json").write_text(json.dumps(config, indent=2))
+PY
+dp train gap.json --finetune model.ckpt-2.pt -o gap.out.json &&
+dp test -m gap/model.ckpt-2.pt -s molecule -d gap/check
+```
+
+The property model reads clean O and H coordinates from `molecule`.
+The first reference value in `gap/check.property.out.0` should be 4.5.
+Testing on these two training frames checks the data and model wiring.
+Use held-out molecules to assess accuracy.
+
 ## Fit an invariant property from scratch
 
 In a fresh directory, run the preparation block in

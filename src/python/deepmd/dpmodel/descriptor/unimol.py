@@ -376,6 +376,31 @@ class DescrptUniMol(BaseDescriptor):
         """Remap element names while preserving the checkpoint vocabulary."""
         self._set_vocabulary(type_map, self.vocabulary)
 
+    def validate_encoder_target(self, target: "DescrptUniMol") -> None:
+        """Check the interpretation of token rows and every encoder block.
+
+        A downstream task can change the atom type map, sequence capacity,
+        placement of virtual tokens, training dropout and numerical precision.
+        The learned token and ordered-pair tables retain their original order.
+        """
+        for name in (
+            "vocabulary",
+            "encoder_layers",
+            "encoder_embed_dim",
+            "encoder_ffn_embed_dim",
+            "encoder_attention_heads",
+            "gaussian_kernels",
+            "activation_function",
+            "no_final_head_layer_norm",
+        ):
+            source_value = getattr(self, name)
+            target_value = getattr(target, name)
+            if source_value != target_value:
+                raise ValueError(
+                    f"Uni-Mol encoder transfer requires matching {name}, got "
+                    f"{source_value!r} in the source and {target_value!r} in the target."
+                )
+
     def _set_vocabulary(
         self, type_map: list[str], type_map_tokens: list[str] | None
     ) -> None:

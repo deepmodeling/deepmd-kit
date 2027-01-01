@@ -23,6 +23,23 @@ from deepmd.execution.layers.module import (
 )
 
 
+def check_saved_indices(
+    state: Mapping[str, Any], key: str, expected: torch.Tensor, definition: str
+) -> None:
+    """Validate an archived index table against its defining configuration."""
+    if key not in state:
+        return
+    saved = state[key]
+    if (
+        not isinstance(saved, torch.Tensor)
+        or saved.dtype != expected.dtype
+        or not torch.equal(saved, expected.to(saved.device))
+    ):
+        raise ValueError(
+            f"Checkpoint indices at {key!r} disagree with the {definition}."
+        )
+
+
 def has_trainable_parameters(*modules: torch.nn.Module | None) -> bool:
     """Check the bound projections and residuals, including partially frozen layers."""
     return any(

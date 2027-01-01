@@ -9,6 +9,9 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
+from deepmd.dpmodel.descriptor.unimol import (
+    DescrptUniMol,
+)
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
@@ -126,6 +129,22 @@ def aligned_finetune_state(
     for path, name in paths.items():
         source = sources[name]
         child = targets[path]
+        molecular = isinstance(source.descriptor, DescrptUniMol)
+        if molecular != isinstance(child.descriptor, DescrptUniMol):
+            raise ValueError(
+                f"Uni-Mol transfer requires matching encoders at {path}descriptor, "
+                f"got {type(source.descriptor).__name__} in the source and "
+                f"{type(child.descriptor).__name__} in the target."
+            )
+        if molecular:
+            source.descriptor.validate_encoder_target(child.descriptor)
+            same_head = type(source.fitting_net) is type(child.fitting_net)
+            if path not in fresh_fitting and not same_head:
+                raise ValueError(
+                    f"Cannot transfer {path}fitting_net to a different task. "
+                    "Set finetune_head='RANDOM' to retain the Uni-Mol encoder "
+                    "and initialize the target fitting network."
+                )
         check_expert_layout(child, source, path, fresh_fitting=path in fresh_fitting)
         # The charge network owns its task code and input moments, including
         # when frozen. The interaction kernel determines the reciprocal grid.

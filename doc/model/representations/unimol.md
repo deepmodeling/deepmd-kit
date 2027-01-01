@@ -42,6 +42,29 @@ For [testing](../../test/test.md) or
 [feature extraction](../../inference/embedding.md), use a supported
 supervised model, such as Uni-Mol with a property head.
 
+## Transfer to a labeled property task
+
+Continue in the same example directory to fit and test three molecular
+properties using the original labeled QM9 data.
+
+```{include} ../../../examples/training/unimol/README.md
+---
+start-after: <!-- unimol-property -->
+end-before: <!-- /unimol-property -->
+---
+```
+
+Use `model.finetune_head` set to `RANDOM` to start a fresh property head.
+Keep the encoder architecture and token order. The source embedding
+tables include rows for every token, even when the target `type_map`
+uses a subset of the elements. Omit `[MASK]` from the target type map
+and use `virtual_token_position` set to `centroid` for translation-invariant
+predictions. With `--use-pretrain-script`, set this field explicitly.
+Omitting it retains the pretrained `origin` convention, which requires
+centering each input molecule. Check the validation errors for all 80
+molecules in the label units. See [fine-tuning](../../train/finetuning.md)
+for source selection.
+
 ## Configure pretraining
 
 Use [LMDB data](../../data/system.md) with one conformation per frame,
@@ -104,6 +127,12 @@ end-at: DIST_STD =
 
 Both coordinate and distance errors use the smooth L1 loss with transition
 point `loss.beta`.
+
+For example, place C and O at 0 and 2 Å on the x axis. Their centered
+positions are −1 and 1 Å. When O is selected but keeps its element,
+its targets still include oxygen and its clean position. The raw
+distances to the start token, C, O and the end token are
+`[1, 2, 0, 1]` Å, including the zero distance to itself.
 
 To encode the input, the descriptor applies an affine transform for the
 ordered pair of elements and expands the distance in a Gaussian basis.
