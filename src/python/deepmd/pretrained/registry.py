@@ -5,6 +5,11 @@ from typing import (
     TypedDict,
 )
 
+DEFAULT_CACHE_PATH = "~/.cache/deepmd/pretrained/models"
+EMPTY_REGISTRY_MESSAGE = (
+    "No verified models are listed. Pass a local .pt file to dp show or dp test."
+)
+
 
 class ModelSource(TypedDict):
     """A verified checkpoint release with a distinct cache filename."""

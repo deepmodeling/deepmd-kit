@@ -14,12 +14,13 @@ from deepmd.files import (
     staged_file_path,
 )
 from deepmd.pretrained.registry import (
+    DEFAULT_CACHE_PATH,
+    EMPTY_REGISTRY_MESSAGE,
     MODEL_REGISTRY,
     available_model_names,
 )
 
 log = logging.getLogger(__name__)
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "deepmd" / "pretrained" / "models"
 DOWNLOAD_TIMEOUT_SECONDS = 120
 
 
@@ -42,7 +43,7 @@ def download_path(model_name: str, cache_dir: Path | None = None) -> Path:
     if model_info is None:
         available = ", ".join(available_model_names())
         if not available:
-            raise ValueError("No verified models are listed. Supply a local .pt file.")
+            raise ValueError(EMPTY_REGISTRY_MESSAGE)
         raise ValueError(f"Unknown model: {model_name}. Available: {available}")
 
     filename = model_info["filename"]
@@ -53,7 +54,9 @@ def download_path(model_name: str, cache_dir: Path | None = None) -> Path:
             raise ValueError(
                 f"Models {model_name!r} and {name!r} share cache filename {filename!r}."
             )
-    return (cache_dir or DEFAULT_CACHE_DIR) / filename
+    if cache_dir is None:
+        cache_dir = Path(DEFAULT_CACHE_PATH).expanduser()
+    return cache_dir / filename
 
 
 def download_model(model_name: str, *, cache_dir: Path | None = None) -> Path:

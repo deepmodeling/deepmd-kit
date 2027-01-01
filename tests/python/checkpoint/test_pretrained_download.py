@@ -25,6 +25,8 @@ from deepmd.pretrained import (
     resolve_model_path,
 )
 from deepmd.pretrained.registry import (
+    DEFAULT_CACHE_PATH,
+    EMPTY_REGISTRY_MESSAGE,
     MODEL_REGISTRY,
 )
 
@@ -106,13 +108,41 @@ def test_verified_download_and_offline_reuse(
         fetch.assert_not_called()
 
 
+def test_default_cache_dir_follows_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Omitting --cache-dir resolves DEFAULT_CACHE_PATH against the active home."""
+    payload = b"weights"
+    entry = {
+        "filename": "model.pt",
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "urls": ["https://a"],
+    }
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    expected = tmp_path / ".cache" / "deepmd" / "pretrained" / "models" / "model.pt"
+    expected.parent.mkdir(parents=True)
+    expected.write_bytes(payload)
+    with (
+        patch.dict(MODEL_REGISTRY, {"Example": entry}, clear=True),
+        patch.object(urllib.request.HTTPSHandler, "https_open") as fetch,
+    ):
+        main(["pretrained", "download", "Example"])
+        assert capsys.readouterr().out == f"{expected}\n"
+        fetch.assert_not_called()
+
+
 def test_empty_registry(capsys: pytest.CaptureFixture[str]) -> None:
     with patch.dict(MODEL_REGISTRY, clear=True):
         assert "pretrained" in main_parser().format_help()
         with pytest.raises(SystemExit) as result:
             main(["pretrained", "download", "--help"])
         assert result.value.code == 0
-        assert "local .pt file" in capsys.readouterr().out
+        help_text = capsys.readouterr().out
+        assert EMPTY_REGISTRY_MESSAGE in help_text
+        assert DEFAULT_CACHE_PATH in help_text
         assert resolve_model_path("local.pt") == "local.pt"
         with pytest.raises(ValueError, match=r"local \.pt file"):
             main(["pretrained", "download", "unknown"])
