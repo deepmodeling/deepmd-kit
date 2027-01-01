@@ -395,6 +395,10 @@ class GLUFittingNet(ExpertContainer, torch.nn.Module):
             bool(bias_out),
         )
 
+    def additive_layers(self) -> Iterator[NativeLayer]:
+        """Every hidden projection feeds a product with a feature-dependent gate."""
+        yield self.output_layer
+
     @property
     def bias_out(self) -> bool:
         """Whether the output projection includes a bias."""

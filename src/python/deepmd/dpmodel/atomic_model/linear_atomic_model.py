@@ -121,6 +121,32 @@ def learned_atomic_models(atomic_model: BaseAtomicModel | None) -> list[DPAtomic
     ]
 
 
+def energy_parameter_types(
+    model: BaseAtomicModel,
+) -> Iterator[tuple[Array, set[str], set[str]]]:
+    """Trace fitting dependencies through the atomic energy sum.
+
+    Element names preserve the association across terms with different type
+    orders. With a geometry-dependent coefficient, differentiating the
+    product also requires the undifferentiated child energy.
+    """
+    names = model.get_type_map()
+    if isinstance(model, DPAtomicModel) and model.fitting_output_def().is_energy():
+        for parameter, values, responses in model.fitting_net.parameter_types():
+            yield parameter, {names[i] for i in values}, {names[i] for i in responses}
+    elif isinstance(model, LinearEnergyAtomicModel):
+        weights = model.constant_weights()
+        selected = model.contributing_types()
+        included = set(names) if selected is None else {names[i] for i in selected}
+        for index, child in enumerate(model.models):
+            for parameter, values, responses in energy_parameter_types(child):
+                if weights is None:
+                    responses = responses | values
+                elif weights[index] == 0:
+                    values = responses = set()
+                yield parameter, values & included, responses & included
+
+
 def _excluded_pair_names(
     type_map: Sequence[str], pairs: Sequence[Sequence[int]]
 ) -> set[frozenset[str]]:

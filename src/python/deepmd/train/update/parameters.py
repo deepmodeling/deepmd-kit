@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Parameter rows addressed by the active task's element table."""
+"""Bind task-local output dependencies to unique model parameters."""
 
 from __future__ import (
     annotations,
@@ -7,9 +7,95 @@ from __future__ import (
 
 import torch
 
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    energy_parameter_types,
+)
 from deepmd.dpmodel.model.expert_merge import (
     element_banks,
 )
+from deepmd.dpmodel.neighbor.graph.graph import (
+    frame_id_from_n_node,
+)
+
+
+def _energy_sites(
+    types: torch.Tensor,
+    n_node: torch.Tensor | None,
+    positions: dict[str, torch.Tensor | bool],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mark energy sites directly supervised or needed for a response.
+
+    A derivative at one atom can involve energies centered at other atoms
+    of the same frame. Atomic energy observations select their own sites.
+    """
+    frame_id = (
+        frame_id_from_n_node(n_node, n_total=types.numel())
+        if n_node is not None
+        else None
+    )
+
+    def expand(frames: torch.Tensor | bool) -> torch.Tensor | bool:
+        if isinstance(frames, bool) or frames.ndim == 0:
+            return frames
+        return frames[:, None] if frame_id is None else frames[frame_id]
+
+    direct = torch.zeros_like(types, dtype=torch.bool)
+    direct |= expand(positions.get("energy", False))
+    direct |= positions.get("atom_energy", False)
+    responses = torch.zeros_like(direct)
+    for name in ("virial", "hessian"):
+        responses |= expand(positions.get(name, False))
+    for name in ("force", "force_mag", "hvp"):
+        responses |= positions.get(name, False)
+    if frame_id is None:
+        return direct, responses.any(dim=-1, keepdim=True)
+    active = n_node.new_zeros(len(n_node) + 1, dtype=torch.bool)
+    active[frame_id.masked_fill(~responses, -1)] = True
+    return direct, active[frame_id]
+
+
+class EnergyReadouts:
+    """Bind the value and derivative selections for each unique fitting parameter."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        names = model.get_type_map()
+        self._ntypes = len(names)
+        sources: dict[torch.nn.Parameter, set[int]] = {}
+        for parameter, values, responses in energy_parameter_types(model.atomic_model):
+            if not parameter.requires_grad:
+                continue
+            # The first half of the bitmap represents value dependencies,
+            # the second half the corresponding geometry responses.
+            indices = sources.setdefault(parameter, set())
+            indices.update(i for i, name in enumerate(names) if name in values)
+            indices.update(
+                i + self._ntypes for i, name in enumerate(names) if name in responses
+            )
+        groups: dict[tuple[int, ...], list[torch.nn.Parameter]] = {}
+        for parameter, indices in sources.items():
+            if len(indices) < 2 * self._ntypes:
+                groups.setdefault(tuple(sorted(indices)), []).append(parameter)
+        self._groups = groups
+
+    def discard_inactive_gradients(
+        self,
+        types: torch.Tensor,
+        n_node: torch.Tensor | None,
+        positions: dict[str, torch.Tensor | bool],
+    ) -> None:
+        """Remove gradients materialized by batched projections on unused sites."""
+        if not self._groups:
+            return
+        direct, responses = _energy_sites(types, n_node, positions)
+        # The last slot absorbs padding and sites outside each selection.
+        flags = types.new_zeros((2, self._ntypes + 1), dtype=torch.bool)
+        flags[0, types.masked_fill(~direct, -1)] = True
+        flags[1, types.masked_fill(~responses, -1)] = True
+        present = flags[:, :-1].flatten().tolist()
+        for indices, parameters in self._groups.items():
+            if not any(present[i] for i in indices):
+                for parameter in parameters:
+                    parameter.grad = None
 
 
 class ElementRows:

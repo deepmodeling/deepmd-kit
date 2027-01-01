@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Iterator,
+)
 from typing import (
     Any,
     ClassVar,
@@ -9,6 +12,9 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.nn.expert_linear import (
+    pair_task_increments,
 )
 from deepmd.dpmodel.options.fitting import (
     valid_output_width,
@@ -168,6 +174,33 @@ class InvarFitting(GeneralFitting):
                 )
             obj.zero_reference_mask = (True,)
         return obj
+
+    def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
+        """Match each network to the atom types that read its projections."""
+        included = set(self.get_sel_type())
+        for index in range(1 if self.mixed_types else self.ntypes):
+            network = self.nets[index]
+            types = included if self.mixed_types else included & {index}
+            # Subtraction at a zero or isolated reference cancels every
+            # additive term. Otherwise it is present in the value alone.
+            referenced = self.vacuum_ref or (
+                self.zero_reference_mask and self.zero_reference_mask[index]
+            )
+            value_types = set() if referenced else types
+            layers = set(network.additive_layers())
+            offsets = {layer.b for layer in layers if layer.b is not None}
+            if self.moe is not None:
+                maps, _ = self._unit_maps()
+                task = pair_task_increments(maps, self.task_weight, self.task_bias)
+                for layer, (_, bias) in zip(maps, task, strict=True):
+                    if layer in layers and bias is not None:
+                        yield bias, value_types, set()
+                        offsets.update((layer.element_bias, layer.expert_bias))
+            for parameter in network.parameters():
+                if parameter in offsets:
+                    yield parameter, value_types, set()
+                else:
+                    yield parameter, types, types
 
     def _net_out_dim(self) -> int:
         """Return the network width before projection."""

@@ -4,6 +4,7 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Iterator,
 )
 from typing import (
     Any,
@@ -67,6 +68,15 @@ class BaseFitting(NativeOP, AtomicComponent, registry="fitting"):
     def allows_preset_bias(self) -> bool:
         """Whether the fitted output can carry an assigned bias."""
         return self.uses_output_statistics and self.calibrate_output is not None
+
+    def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
+        """Yield fitting parameters and their site types for values and responses.
+
+        The first set selects the sites whose predictions can depend on the
+        parameter. The second selects the sites whose geometry derivatives
+        can depend on it. Omitted parameters use ordinary autograd participation.
+        """
+        return iter(())
 
     def needs_vacuum_descriptor(self) -> bool:
         """Whether the head needs a descriptor for each isolated reference atom."""

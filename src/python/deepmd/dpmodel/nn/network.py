@@ -738,10 +738,22 @@ class FittingNet(EmbeddingNet):
                 )
             )
 
+    def additive_layers(self) -> Iterator[NativeLayer]:
+        """Yield the affine suffix whose biases are independent of geometry."""
+        for layer in reversed(self.layers):
+            if canonical_activation(layer.activation_function) != "linear":
+                break
+            yield layer
+
+    @property
+    def output_layer(self) -> NativeLayer:
+        """Return the final projection of the fitting network."""
+        return self.layers[-1]
+
     @property
     def bias_out(self) -> bool:
         """Whether the final projection includes a bias."""
-        return self.layers[-1].b is not None
+        return self.output_layer.b is not None
 
     def serialize(self) -> dict:
         """Preserve the fitting network's configured precision alias."""

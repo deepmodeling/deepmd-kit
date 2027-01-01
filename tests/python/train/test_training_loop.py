@@ -9,6 +9,9 @@ import math
 from contextlib import (
     closing,
 )
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,6 +21,7 @@ from unittest.mock import (
     patch,
 )
 
+import numpy as np
 import pytest
 import torch
 
@@ -38,10 +42,22 @@ from deepmd.train.tasks import (
     TrainingTask,
     training_readers,
 )
+from deepmd.train.workflow import (
+    resolve_training,
+)
 
+from ...cases.data.lmdb import (
+    training_array,
+    training_frame,
+    write_mixed_lmdb,
+)
 from ...cases.training.config import (
     normalize_model,
     se_a_water_model,
+)
+from ...cases.training.multitask import (
+    _descriptor_se_e2_a,
+    _make_multitask_config,
 )
 from ...cases.training.restart import (
     _config,
@@ -179,7 +195,15 @@ def test_missing_labels_and_zero_residual(
             assert not trainer.train_step(task, 0).step_applied
             assert not trainer.optimizer.state and trainer.scheduler.last_epoch == 0
             force.fill_(True)
+            labels["force"] = forward_graph(
+                task.model, **batch.inputs, request=frozenset(("energy", "force"))
+            )["force"].detach()
             assert trainer.train_step(task, 1).step_applied
+            projection = task.model.get_fitting_net().nets[0].output_layer.w
+            assert projection in trainer.optimizer.state
+            torch.testing.assert_close(
+                projection.grad, torch.zeros_like(projection), atol=0, rtol=0
+            )
             assert bias.grad is None and bias not in trainer.optimizer.state
             torch.testing.assert_close(bias, before, atol=0, rtol=0)
             torch.testing.assert_close(shadow, before, atol=0, rtol=0)
@@ -197,6 +221,72 @@ def test_missing_labels_and_zero_residual(
             )
             torch.testing.assert_close(bias, before * (1 - 0.5 * fitted.learning_rate))
             torch.testing.assert_close(shadow, (before + bias) * 0.5)
+
+
+@pytest.mark.parametrize("activation", ["tanh", "linear"])
+def test_shared_readouts_follow_labeled_species(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activation: str
+) -> None:
+    """A force-only species uses hidden weights but no additive energy bias."""
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(
+        _descriptor_se_e2_a, numb_steps=2, share_fitting=True
+    )
+    config["model"]["shared_dict"]["my_fitting"]["activation_function"] = activation
+    config["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    config["training"]["disp_training"] = False
+    for model in config["model"]["model_dict"].values():
+        model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    for observed, task in enumerate(config["training"]["data_dict"].values()):
+        frames = []
+        for species in range(2):
+            frame = training_frame(2, species)
+            frame.update(
+                atom_types=training_array(np.full(2, species, dtype=np.int64)),
+                atom_numbs=[2, 0] if species == 0 else [0, 2],
+                coords=training_array(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])),
+            )
+            if species != observed:
+                del frame["energies"]
+                if observed == 1:
+                    del frame["forces"]
+            frames.append(frame)
+        path = tmp_path / f"{observed}.lmdb"
+        write_mixed_lmdb(path, [2, 2], frames)
+        task["training_data"].update(systems=str(path), batch_size=2)
+        task.pop("validation_data")
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        first, second = trainer.tasks.values()
+        nets = first.model.get_fitting_net().nets
+        oxygen, hydrogen = nets[0], nets[1]
+        assert (
+            oxygen.output_layer.b
+            is second.model.get_fitting_net().nets[0].output_layer.b
+        )
+        # Hydrogen has forces but no energy. Its constant bias has no
+        # derivative path, despite being materialized by the shared readout.
+        assert trainer.train_step(first, 0).step_applied
+        bias = hydrogen.output_layer.b
+        assert bias.grad is None and bias not in trainer.optimizer.state
+        for layer in hydrogen.layers:
+            assert layer.w.grad is not None
+            constant = layer is hydrogen.output_layer or activation == "linear"
+            assert (layer.b.grad is None) == constant
+        # The second task observes only hydrogen. Neither decay nor existing
+        # moments may move any part of the oxygen network.
+        before = {
+            p: (p.detach().clone(), deepcopy(trainer.optimizer.state[p]))
+            for p in oxygen.parameters()
+        }
+        assert trainer.train_step(second, 1).step_applied
+        assert bias.grad is not None and bias in trainer.optimizer.state
+        for parameter, (weight, state) in before.items():
+            assert parameter.grad is None
+            torch.testing.assert_close(parameter, weight, atol=0, rtol=0)
+            torch.testing.assert_close(
+                trainer.optimizer.state[parameter], state, atol=0, rtol=0
+            )
 
 
 def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(

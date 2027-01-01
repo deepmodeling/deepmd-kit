@@ -205,6 +205,7 @@ from deepmd.train.update.optimizer_state import (
 )
 from deepmd.train.update.parameters import (
     ElementRows,
+    EnergyReadouts,
 )
 from deepmd.train.update.zero import (
     optimizer_sharding,
@@ -767,6 +768,9 @@ class Trainer:
                 "Missing FP16 loss scaler state in the restart checkpoint."
             )
         self.training_amp.restore(progress.grad_scaler)
+        self._energy_readouts = {
+            key: EnergyReadouts(task.model) for key, task in self.tasks.items()
+        }
         self._reduction = None
         if self.is_distributed:
             self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
@@ -1418,7 +1422,7 @@ class Trainer:
             )
             write = self.tensorboard.should_write(step + 1)
             with self._training_context(task_key):
-                loss, train_metrics, diagnostics, _ = self.wrapper(
+                loss, train_metrics, diagnostics, positions = self.wrapper(
                     **batch.inputs,
                     cur_lr=cur_lr_sched,
                     label=batch.labels,
@@ -1433,6 +1437,9 @@ class Trainer:
                 if loss.requires_grad:
                     objective = self.training_amp.scaler.scale(loss) if scaled else loss
                     objective.backward()
+                    self._energy_readouts[task_key].discard_inactive_gradients(
+                        batch.inputs["atype"], batch.inputs.get("n_node"), positions
+                    )
             if self._prefetch is not None:
                 self._prefetch.mark_backward()
                 if scaled or reduction is not None:
