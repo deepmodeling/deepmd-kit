@@ -34,6 +34,12 @@ from deepmd.virial import (
 from ...cases.data.columns import (
     write_system,
 )
+from ...cases.data.lmdb import (
+    training_array,
+    write_lmdb,
+)
+
+pytestmark = pytest.mark.cpu_ci
 
 
 def test_repeated_mixed_frames(tmp_path: Path) -> None:
@@ -162,6 +168,13 @@ def test_shared_axes_and_packed_conditions() -> None:
             "spin": ObservedValues(cell, row_present=[False, True, True]),
         },
     ).take(np.array([2, 1, 0]))
+    part = packed.take(slice(1, 3))
+    assert np.shares_memory(part.positions, packed.positions)
+    assert np.shares_memory(
+        part.conditions["grid"].values, packed.conditions["grid"].values
+    )
+    np.testing.assert_array_equal(part.slot_offsets, [0, 0, 1])
+    np.testing.assert_array_equal(part.point_offsets, [0, 2, 2])
     np.testing.assert_array_equal(packed.slot_offsets, [0, 2, 2, 3])
     np.testing.assert_array_equal(packed.point_offsets, [0, 1, 3, 3])
     np.testing.assert_array_equal(packed.conditions["grid"].values, cell[[2, 0, 1]])
@@ -275,3 +288,77 @@ def test_invalid_type_width_and_fractional_indices(tmp_path: Path) -> None:
             dataset.reader(
                 columns={"charge_spin": QuantitySpec((2,), value_kind="index")}
             )(selection)
+
+
+def test_read_indexed_and_unindexed_occurrences(tmp_path: Path) -> None:
+    """A repeated record and a different-width NPY frame share one row order."""
+    arrays = tmp_path / "arrays"
+    records = tmp_path / "records.lmdb"
+    coords = np.arange(36, dtype=np.float64).reshape(4, 3, 3)
+    matrix = np.arange(36, dtype=np.float64).reshape(6, 6)
+    write_lmdb(
+        records,
+        {"type_map": ["H", "O"], "nframes": 4, "frame_idx_fmt": "03d"},
+        [
+            {
+                "atom_types": training_array(np.array([0, -1, 1])),
+                "coords": training_array(row[None]),
+                "energies": i,
+                "forces": training_array((-row).reshape(1, -1)),
+                "find_forces": i != 0,
+                "frame_mask": i != 1,
+                "find_frame_mask": 0,
+                "hessian": training_array(matrix + i),
+            }
+            for i, row in enumerate(coords)
+        ],
+    )
+    write_system(
+        arrays,
+        np.array([0, 1]),
+        [{"coord": np.array([1, 2, 3, 4, 5, 6]), "energy": np.array([5.0])}],
+        type_map=["O", "H"],
+    )
+    (arrays / "nopbc").touch()
+    with open_dataset([records, arrays, records]) as dataset:
+        assert dataset.index[0] is dataset.index[2]
+        selection = FrameSelection(0, [3, 0, 3])
+        np.testing.assert_array_equal(dataset.slot_counts(selection), [3, 3, 3])
+        read = dataset.reader(
+            type_map=("O", "H"),
+            frames=FrameRequirements(layout="packed"),
+            columns={
+                "energy": ENERGY,
+                "force": FORCE,
+                "hessian": QuantitySpec(("atom", "xyz", "atom", "xyz")),
+            },
+        )
+        repeated = read(selection)
+        mixed = read(FrameSelection([1, 0, 2], [0, 1, 0]))
+    np.testing.assert_array_equal(
+        repeated.frames.positions, coords[[3, 0, 3]].reshape(-1, 3)
+    )
+    np.testing.assert_array_equal(
+        repeated.columns["force"].frame_present, [True, False, True]
+    )
+    np.testing.assert_array_equal(repeated.columns["force"].values[-3:], -coords[3])
+    np.testing.assert_array_equal(repeated.columns["energy"].values, [3, 0, 3])
+    np.testing.assert_array_equal(mixed.eligible_frames, [True, False, True])
+    np.testing.assert_array_equal(mixed.frames.slot_offsets, [0, 2, 5, 8])
+    np.testing.assert_array_equal(mixed.frames.atom_types, [0, 1, 1, -1, 0, 1, -1, 0])
+    np.testing.assert_array_equal(mixed.columns["energy"].values, [5, 1, 0])
+    assert mixed.columns["hessian"].values[0] is None
+    np.testing.assert_array_equal(mixed.columns["hessian"].values[1], matrix + 1)
+
+
+def test_invalid_geometry_reports_original_frame(tmp_path: Path) -> None:
+    cells = np.tile(np.eye(3, dtype=np.float64), (4, 1, 1))
+    cells[2] = 0
+    write_system(
+        tmp_path / "singular",
+        np.array([0]),
+        [{"coord": np.ones((4, 3), dtype=np.float64), "box": cells}],
+    )
+    with open_dataset(tmp_path) as dataset:
+        with pytest.raises(ValueError, match=r"singular.*frame 2.*invertible"):
+            dataset.reader(frames=FrameRequirements())(FrameSelection(0, [1, 2]))

@@ -16,6 +16,7 @@ from pathlib import (
 import numpy as np
 
 from deepmd.structures import (
+    InvalidFrameError,
     remap_atom_types,
 )
 
@@ -114,7 +115,13 @@ class NpySource:
             columns = {}
             for key, candidates in names.items():
                 if key == "atype":
-                    columns[key] = self._read_types(index, rows, load, type_map)
+                    try:
+                        columns[key] = self._read_types(index, rows, load, type_map)
+                    except InvalidFrameError as error:
+                        frame = start + rows[error.frame]
+                        raise ValueError(
+                            f"{self.path}, frame {frame}, atom_types: {error}"
+                        ) from error
                     continue
                 if key == "box" and not self.pbc:
                     continue

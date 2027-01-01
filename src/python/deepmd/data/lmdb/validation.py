@@ -43,21 +43,17 @@ from deepmd.data.sampling import (
     frames_per_test_chunk,
 )
 
-from .codec import (
-    decode_value,
-    unpack_record,
-)
 from .fields import (
     _STRUCTURAL_KEYS,
     LmdbDecodeConfig,
     _batch_hessian,
     _frame_source_available,
     _is_periodic,
-    _normalize_box,
     _periodic_cells,
-    _remap_keys,
     _resolve_frame_dtype,
+    decode_columns,
     decode_lmdb_frame,
+    normalize_box,
     require_geometry,
 )
 from .source import (
@@ -146,13 +142,22 @@ class LmdbTestData:
                     self._file.transaction, int(index)
                 )
                 if raw is not None:
-                    frame = _remap_keys(unpack_record(raw))
-                    return decode_value(frame.get("box"), copy_arrays=True)
+                    frame = decode_columns(
+                        raw,
+                        int(index),
+                        self.lmdb_path,
+                        self._decode_config.source_names,
+                        ("box",),
+                        bound=self._decode_config.data_requirements,
+                    )
+                    return frame.get("box")
         return None
 
     def _refresh_pbc(self) -> None:
         self.pbc = self._probe_box is not None and _is_periodic(
-            _normalize_box(self._probe_box, self._decode_config)
+            normalize_box(
+                self._probe_box, self.lmdb_path, self._decode_config.box_dtype
+            )
         )
 
     @staticmethod

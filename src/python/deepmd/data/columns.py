@@ -8,8 +8,8 @@ from collections.abc import (
 from math import (
     prod,
 )
-from pathlib import (
-    Path,
+from typing import (
+    TYPE_CHECKING,
 )
 
 import numpy as np
@@ -27,9 +27,18 @@ from deepmd.quantities import (
 from deepmd.structures import (
     AtomicFrames,
     FrameRequirements,
+    InvalidFrameError,
 )
 
-type Group = tuple[np.ndarray, dict[str, np.ndarray], Path]
+if TYPE_CHECKING:
+    from deepmd.data.lmdb import (
+        LmdbSource,
+    )
+    from deepmd.data.npy import (
+        NpySource,
+    )
+
+type Group = tuple[np.ndarray, dict[str, np.ndarray], NpySource | LmdbSource]
 type Block = tuple[np.ndarray, np.ndarray, np.ndarray | None]
 
 _TYPES = QuantitySpec(("atom",), "1", "index")
@@ -82,9 +91,11 @@ def _decode(
     key: str,
     spec: QuantitySpec,
     group: Group,
+    selection: FrameSelection,
     selected: Sequence[int] | None,
 ) -> Block:
-    rows, data, path = group
+    rows, data, source = group
+    path = source.path
     values = data[key]
     if (
         spec.value_kind == "index"
@@ -113,22 +124,25 @@ def _decode(
                 raise ValueError(f"Expected positive point count for {key} in {path}")
         dimensions = (width, *components)
     count = len(rows)
-    if values.shape[1:] in (dimensions, (prod(dimensions),)):
+    shape = values.shape[1:]
+    shapes = (shape,)
+    if source.format == "lmdb" and len(shape) > 1 and shape[0] == 1:
+        shapes += (shape[1:],)
+    if dimensions in shapes or (prod(dimensions),) in shapes:
         return rows, values.reshape(count, *dimensions), None
     if selected is not None and row == 0 and spec.axes[0] == "atom":
         present = np.isin(data["atype"], selected) & (data["atype"] != -1)
         sizes = present.sum(axis=1)
         compact = (sizes[0], *components)
-        if np.all(sizes == sizes[0]) and values.shape[1:] in (
-            compact,
-            (prod(compact),),
+        if np.all(sizes == sizes[0]) and (
+            compact in shapes or (prod(compact),) in shapes
         ):
             expanded = np.zeros((count, *dimensions), dtype=values.dtype)
             expanded[present] = values.reshape(-1, *components)
             return rows, expanded, present
     raise ValueError(
-        f"Invalid {key} in {path}: expected {count} rows of shape "
-        f"{dimensions} or flattened, got {values.shape}"
+        f"Invalid {key} in {path}, frame {selection.frame_indices[rows[0]]}: "
+        f"expected shape {dimensions} or flattened, got {shape}"
     )
 
 
@@ -183,25 +197,30 @@ def _hessians(
     groups: list[Group], selection: FrameSelection, precision: str
 ) -> ObservedValues:
     blocks = [None] * len(selection)
-    for rows, data, path in groups:
+    for rows, data, source in groups:
+        path = source.path
         if "hessian" not in data:
             continue
-        slots = data["atype"].shape[1]
-        width = 3 * slots
         values = data["hessian"]
-        if values.shape[1:] not in (
-            (width * width,),
-            (width, width),
-            (slots, 3, slots, 3),
-        ):
-            raise ValueError(
-                f"Expected hessian with two ({slots}, 3) axes in {path}, "
-                f"got {values.shape[1:]} in frame {selection.frame_indices[rows[0]]}"
-            )
         dtype = np.result_type(values.dtype, precision)
         for row, matrix, types in zip(rows, values, data["atype"], strict=True):
+            frame_index = selection.frame_indices[row]
+            present = types != -1
+            widths = (len(types),)
+            shape = matrix.shape
+            if source.format == "lmdb":
+                widths += (int(present.sum()),)
+                if len(shape) in (2, 3, 5) and shape[0] == 1:
+                    shape = shape[1:]
+            if not any(
+                shape in (((3 * n) ** 2,), (3 * n, 3 * n), (n, 3, n, 3)) for n in widths
+            ):
+                raise ValueError(
+                    f"Expected hessian with two atom and xyz axes in {path}, "
+                    f"got {matrix.shape} in frame {frame_index}"
+                )
             blocks[row] = compact_hessian(
-                matrix, types != -1, selection.frame_indices[row], str(path)
+                matrix, present, frame_index, str(path)
             ).astype(dtype, copy=False)
     return ObservedValues(tuple(blocks))
 
@@ -220,7 +239,8 @@ def assemble(
     packed = frames is not None and frames.layout == "packed"
     eligible = True
     sizes = np.empty(count, dtype=np.int64) if "atype" in groups[0][1] else None
-    for rows, data, path in groups:
+    for rows, data, source in groups:
+        path = source.path
         if sizes is not None:
             if data["atype"].ndim != 2:
                 raise ValueError(
@@ -247,12 +267,14 @@ def assemble(
         points = np.zeros(count, dtype=np.int64)
         for key in point_keys:
             components = prod(_extent(axis) for axis in specs[key].axes[1:])
-            for rows, data, path in groups:
+            for rows, data, source in groups:
                 if key not in data:
                     continue
                 width = data[key][0].size // components
                 if np.any((points[rows] != 0) & (points[rows] != width)):
-                    raise ValueError(f"Inconsistent point count for {key} in {path}")
+                    raise ValueError(
+                        f"Inconsistent point count for {key} in {source.path}"
+                    )
                 points[rows] = width
         if packed:
             point_offsets = np.cumsum(np.r_[0, points])
@@ -269,7 +291,7 @@ def assemble(
                 return _hessians(groups, selection, precision)
             return None
         blocks = [
-            _decode(key, spec, group, selected_types.get(key))
+            _decode(key, spec, group, selection, selected_types.get(key))
             for group in groups
             if key in group[1]
         ]
@@ -305,16 +327,21 @@ def assemble(
         cells = read("box", _CELL)
         if cells is not None and cells.frame_present is not None:
             raise ValueError("Cannot mix periodic and isolated frames in one batch")
-        configurations = AtomicFrames(
-            positions.values,
-            types.values,
-            type_map,
-            cells is not None,
-            None if cells is None else cells.values,
-            {key: observed[key] for key in frames.conditions},
-            slot_offsets,
-            point_offsets,
-        )
+        try:
+            configurations = AtomicFrames(
+                positions.values,
+                types.values,
+                type_map,
+                cells is not None,
+                None if cells is None else cells.values,
+                {key: observed[key] for key in frames.conditions},
+                slot_offsets,
+                point_offsets,
+            )
+        except InvalidFrameError as error:
+            source = next(source for rows, _, source in groups if error.frame in rows)
+            frame = selection.frame_indices[error.frame]
+            raise ValueError(f"{source.path}, frame {frame}: {error}") from error
     return SampleBatch(
         selection,
         configurations,

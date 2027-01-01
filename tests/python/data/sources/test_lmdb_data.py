@@ -20,6 +20,9 @@ import pytest
 from deepmd.data.fields import (
     DataRequirementItem,
 )
+from deepmd.data.lmdb import (
+    LmdbSource,
+)
 from deepmd.data.lmdb import source as lmdb_source
 from deepmd.data.lmdb.prefetch import (
     LmdbBatchIterator,
@@ -42,12 +45,42 @@ from ....cases.data.lmdb import (
     _create_lmdb,
     _create_lmdb_with_system_ids,
     water_frame,
+    write_lmdb,
 )
 
 
 @pytest.fixture
 def path(tmp_path: Path) -> str:
     return _create_lmdb(str(tmp_path / "frames.lmdb"))
+
+
+def test_unindexed_frames_are_read_on_demand(tmp_path: Path) -> None:
+    """A missing key outside the requested window cannot affect its rows."""
+    path = tmp_path / "sparse.lmdb"
+    frames = [water_frame(i + 2, seed=i) for i in range(4)]
+    frames[0].update(energies=0, find_forces=0)
+    frames[2]["find_cells"] = 0
+    frames[3].update(energies=None, find_energy=1, frame_mask=False, find_frame_mask=0)
+    metadata = {"nframes": 4, "frame_idx_fmt": "03d", "type_map": ["O", "H"]}
+    write_lmdb(path, metadata, frames)
+    with lmdb.open(str(path)) as env, env.begin(write=True) as txn:
+        txn.delete(b"001")
+
+    keys = np.array([3, 0, 3])
+    names = {
+        name: (name,) for name in ("atype", "box", "force", "energy", "frame_mask")
+    }
+    with closing(LmdbSource(path)) as source:
+        assert source.slot_counts is None and source.system_ids is None
+        np.testing.assert_array_equal(source.read_slot_counts(keys), [5, 2, 5])
+        first, second, third = source.read_records(keys, names)
+        assert first["frame_mask"] is False and "energy" not in first
+        assert second["energy"] == 0 and "force" not in second
+        np.testing.assert_array_equal(first["force"], third["force"])
+        with pytest.raises(ValueError, match=r"nonperiodic.*sparse.*frame 2"):
+            list(source.read_records(np.array([2]), names))
+        with pytest.raises(IndexError, match=r"frame 1.*001.*sparse"):
+            source.read_slot_counts(np.array([1]))
 
 
 def test_reader_standalone(path: str) -> None:
@@ -113,9 +146,11 @@ def test_readahead_follows_the_access_pattern(path: str, tmp_path: Path) -> None
     train = _create_lmdb(str(tmp_path / "train"))
     test = _create_lmdb(str(tmp_path / "test"))
     with mock.patch.object(lmdb, "open", wraps=lmdb.open) as opened:
-        lmdb_source.LmdbIndex.read(path)
-    assert opened.called
-    assert all(call.kwargs["readahead"] for call in opened.call_args_list)
+        with closing(LmdbSource(Path(path))):
+            assert [call.kwargs["readahead"] for call in opened.call_args_list] == [
+                True,
+                False,
+            ]
     with mock.patch.object(lmdb, "open", wraps=lmdb.open) as opened:
         with closing(LmdbDataReader(train, ["O", "H"])):
             assert not opened.call_args.kwargs["readahead"]

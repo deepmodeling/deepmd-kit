@@ -2,9 +2,12 @@
 """Structural metadata shared by LMDB readers and dataset merging."""
 
 from collections.abc import (
+    Iterable,
     Iterator,
+    Mapping,
 )
 from contextlib import (
+    ExitStack,
     contextmanager,
 )
 from dataclasses import (
@@ -13,12 +16,16 @@ from dataclasses import (
 from functools import (
     cached_property,
 )
+from pathlib import (
+    Path,
+)
 
 import lmdb
 import numpy as np
 
 from deepmd.data.fields import (
     model_indices_for_source_types,
+    validate_atom_types,
     validate_stored_types,
 )
 
@@ -31,7 +38,10 @@ from .codec import (
 from .fields import (
     LmdbDecodeConfig,
     _is_periodic,
+    column_aliases,
+    decode_columns,
     decode_lmdb_geometry,
+    normalize_box,
 )
 from .storage import (
     _frame_key,
@@ -179,18 +189,117 @@ class LmdbIndex:
             return count, periodic, tuple(names)
         return count, periodic, None
 
-    def atom_counts(self, txn: lmdb.Transaction) -> np.ndarray:
-        """Use the stored counts, scanning the source only if the table is absent."""
+    def atom_counts(
+        self, txn: lmdb.Transaction, indices: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Read only the requested type vectors when there is no width table."""
         if self.slot_counts is not None:
-            return self.slot_counts
-        counts = np.empty(self.nframes, dtype=np.int32)
+            return self.slot_counts if indices is None else self.slot_counts[indices]
+        keys = range(self.nframes) if indices is None else indices
+        counts = np.empty(len(keys), dtype=np.int32)
         counter = SlotCounter()
-        for index in range(self.nframes):
+        for row, index in enumerate(keys):
             raw = self.read_frame(txn, index)
             try:
-                counts[index] = counter.count(raw)
+                counts[row] = counter.count(raw)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(
                     f"Invalid LMDB frame {index} in {self.path!r}: {exc}"
                 ) from exc
         return counts
+
+
+class LmdbSource:
+    """Read indexed columns from a single immutable database snapshot."""
+
+    format = "lmdb"
+    copy_counts = None
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        index = LmdbIndex.read(str(path))
+        self.index = index
+        self._resources = ExitStack()
+        self.transaction = self._resources.enter_context(index.transaction())
+        self.type_map = index.stored_types
+        self.ntypes = index.ntypes or None
+        self.nframes = index.nframes
+        self.slot_counts = index.slot_counts
+        self.system_ids = index.system_ids
+        self.label_availability = index.availability
+        self.pbc: bool | None = None
+
+    def close(self) -> None:
+        """Release the snapshot without invalidating previously delivered rows."""
+        self._resources.close()
+
+    def read_slot_counts(self, frame_indices: np.ndarray) -> np.ndarray:
+        """Read original slot counts in the requested order, including vacancies."""
+        return self.index.atom_counts(self.transaction, frame_indices)
+
+    def read_records(
+        self,
+        frame_indices: Iterable[int],
+        names: Mapping[str, tuple[str, ...]],
+    ) -> Iterator[dict[str, np.ndarray | float | int]]:
+        """Read one record per original key, omitting null or masked labels."""
+        aliases = column_aliases(names)
+        # Frame eligibility is metadata and has no observation flag.
+        observations = tuple(name for name in names if name != "frame_mask")
+        for key in frame_indices:
+            index = int(key)
+            raw = self.index.read_frame(self.transaction, index)
+            columns = decode_columns(raw, index, self.index.path, aliases, names)
+            frame = {}
+            if "frame_mask" in columns:
+                frame["frame_mask"] = columns["frame_mask"]
+            for name in observations:
+                value = columns.get(name)
+                if value is None or not columns.get(f"find_{name}", True):
+                    continue
+                if not isinstance(value, (int, float, np.ndarray)) or (
+                    isinstance(value, np.ndarray) and value.dtype.kind not in "biuf"
+                ):
+                    raise ValueError(
+                        f"Expected numeric {name!r} in LMDB frame {index} of {self.path}"
+                    )
+                frame[name] = value
+            if "atype" in names:
+                frame["atype"] = self._types(frame.get("atype"), index)
+            if "coord" in names and "coord" not in frame:
+                raise ValueError(f"Missing coord in LMDB frame {index} of {self.path}")
+            if "box" in names:
+                self._resolve_boundary(frame, index)
+            yield frame
+
+    def _types(self, values: np.ndarray | None, index: int) -> np.ndarray:
+        context = f"Atom types in LMDB frame {index} of {self.path}"
+        if (
+            not isinstance(values, np.ndarray)
+            or not values.size
+            or values.squeeze().ndim > 1
+        ):
+            raise ValueError(f"{context} must form a nonempty vector")
+        self.index.check_slot_count(index, values.size)
+        # A nameless type domain can be smaller than the caller's model table.
+        if self.type_map is None and self.ntypes is not None:
+            validate_atom_types(values, context, self.ntypes, dtype=np.int64)
+        return values.reshape(-1)
+
+    def _resolve_boundary(
+        self, frame: dict[str, np.ndarray | float | int], index: int
+    ) -> None:
+        box = frame.get("box")
+        if box is not None:
+            # The boundary convention is independent of model compute precision.
+            box = normalize_box(
+                box, f"LMDB frame {index} of {self.path}", np.dtype(np.float64)
+            )
+        periodic = _is_periodic(box)
+        if self.pbc is not None and periodic != self.pbc:
+            raise ValueError(
+                f"Inconsistent periodic and nonperiodic frames in {self.path} at frame {index}"
+            )
+        self.pbc = periodic
+        if not periodic:
+            frame.pop("box", None)

@@ -279,8 +279,11 @@ def _frame_table(
             f"[{min_value}, {_INT32_MAX}], got [{bounds[0]}, {bounds[1]}]"
         )
     if isinstance(values, np.ndarray):
-        return values.astype(np.int32, copy=False)
-    return np.fromiter(values, dtype=np.int32, count=len(values))
+        table = values.astype(np.int32, copy=False)
+    else:
+        table = np.fromiter(values, dtype=np.int32, count=len(values))
+    table.setflags(write=False)
+    return table
 
 
 def _group_positions_by_value(values: np.ndarray) -> dict[int, np.ndarray]:

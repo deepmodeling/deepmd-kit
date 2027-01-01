@@ -4,7 +4,9 @@
 import math
 from collections.abc import (
     Callable,
+    Collection,
     ItemsView,
+    Mapping,
     Sequence,
 )
 from copy import (
@@ -122,6 +124,20 @@ _SOURCE_SHAPES = {
 }
 
 
+def column_aliases(columns: Mapping[str, tuple[str, ...]]) -> dict[str, str]:
+    """Bind fixed and task-specific storage names together with their flags."""
+    aliases = _KEY_REMAP.copy()
+    for key, sources in columns.items():
+        for source in sources:
+            if source in aliases and aliases[source] != key:
+                raise ValueError(
+                    f"LMDB column {source!r} cannot supply both {aliases[source]!r} and {key!r}"
+                )
+            aliases[source] = key
+            aliases[f"find_{source}"] = f"find_{key}"
+    return aliases
+
+
 def _frame_columns(record: dict[str, Any]) -> ItemsView[str, Any]:
     """Separate a freshly unpacked frame's metadata from its numeric columns."""
     metadata = record.get("__metadata__")
@@ -227,11 +243,7 @@ class LmdbDecodeConfig:
 
     def _resolve_source_layouts(self) -> None:
         """Resolve fixed-width columns once, leaving the frame's atom count open."""
-        self.source_names = _KEY_REMAP.copy()
-        for key, sources in source_columns(self.data_requirements).items():
-            for source in sources:
-                self.source_names[source] = key
-                self.source_names[f"find_{source}"] = f"find_{key}"
+        self.source_names = column_aliases(source_columns(self.data_requirements))
         self.batch_fields = _STRUCTURAL_KEYS.union(self.data_requirements)
         self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS, 1)
         shapes = _SOURCE_SHAPES.copy()
@@ -404,13 +416,13 @@ def _normalize_coord(
     return coord.reshape(-1, 3).astype(config.coord_dtype, copy=False)
 
 
-def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
+def normalize_box(box: np.ndarray, dataset: str, dtype: np.dtype) -> np.ndarray:
     """Return a flat cell in the requested precision."""
     if not isinstance(box, np.ndarray) or box.dtype.kind not in "iuf" or box.size != 9:
-        raise ValueError(f"Expected nine numeric cell components in {config.dataset}")
-    cell = box.reshape(9).astype(config.box_dtype, copy=False)
+        raise ValueError(f"Expected nine numeric cell components in {dataset}")
+    cell = box.reshape(9).astype(dtype, copy=False)
     if not np.isfinite(cell).all():
-        raise ValueError(f"Non-finite LMDB cell in {config.dataset}")
+        raise ValueError(f"Non-finite LMDB cell in {dataset}")
     return cell
 
 
@@ -429,7 +441,12 @@ def validate_cells(
 
 def _decode_flag(key: str, value: Any, index: int, dataset: str) -> bool | float:
     """Decode one explicit availability flag or frame mask."""
-    flag = np.asarray(decode_value(value, copy_arrays=False))
+    try:
+        flag = np.asarray(decode_value(value, copy_arrays=False))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Invalid LMDB {key} in frame {index} of {dataset}: {exc}"
+        ) from exc
     if (
         flag.size != 1
         or flag.dtype.kind not in "biuf"
@@ -453,22 +470,31 @@ def _decode_flag(key: str, value: Any, index: int, dataset: str) -> bool | float
     return scalar
 
 
-def _decode_fields(
+def decode_columns(
     raw: bytes,
     original_key: int,
-    config: LmdbDecodeConfig,
-    copy_arrays: bool,
-    selected: frozenset[str] | None,
+    dataset: str,
+    aliases: Mapping[str, str],
+    selected: Collection[str] | None,
     *,
+    bound: Collection[str] | None = None,
+    copy_arrays: bool = False,
     for_publication: bool = False,
 ) -> dict[str, Any]:
-    """Unpack selected columns and map real atom indices into the model domain."""
-    record = unpack_record(raw)
+    """Decode selected storage fields without manufacturing absent values."""
+    if bound is None:
+        bound = selected or ()
+    try:
+        record = unpack_record(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Invalid LMDB record in frame {original_key} of {dataset}: {exc}"
+        ) from exc
     frame = {}
     for source, value in _frame_columns(record):
         if not isinstance(source, str):
             raise ValueError(
-                f"Invalid field name {source!r} in LMDB frame {original_key} of {config.dataset}"
+                f"Invalid field name {source!r} in LMDB frame {original_key} of {dataset}"
             )
         if source in _RECORD_METADATA:
             if not for_publication:
@@ -476,24 +502,24 @@ def _decode_fields(
             if source == "atom_names":
                 frame[source] = value
                 continue
-        key = config.source_names.get(source)
+        key = aliases.get(source)
         if key is None:
             key = canonical_data_key(source)
             # An unrelated column can share an internal key or atomic alias.
             # Only declared source names may supply a bound field.
-            if key.removeprefix("find_") in config.data_requirements:
+            if key.removeprefix("find_") in bound:
                 continue
         # Publication checks fixed aliases independently of task-specific
         # bindings such as the literal atomic_* frame properties.
         if key in frame or (for_publication and source in _KEY_REMAP and key in record):
             raise ValueError(
-                f"Duplicate {key!r} in LMDB frame {original_key} of {config.dataset}"
+                f"Duplicate {key!r} in LMDB frame {original_key} of {dataset}"
             )
         if key == "frame_mask" or key.startswith("find_"):
             keep = selected is None or key.removeprefix("find_") in selected
             if not keep and not for_publication:
                 continue
-            flag = _decode_flag(key, value, original_key, config.dataset)
+            flag = _decode_flag(key, value, original_key, dataset)
             if keep:
                 frame[key] = flag
         elif for_publication or selected is None or key in selected:
@@ -509,15 +535,41 @@ def _decode_fields(
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(
                     f"Invalid LMDB array {source!r} in frame {original_key} "
-                    f"of {config.dataset}: {exc}"
+                    f"of {dataset}: {exc}"
                 ) from exc
             if selected is None or key in selected:
                 frame[key] = decoded
 
+    # A masked cell is an absent optional input in both geometry and publication.
+    if not frame.get("find_box", True):
+        frame.pop("box", None)
+    return frame
+
+
+def _decode_fields(
+    raw: bytes,
+    original_key: int,
+    config: LmdbDecodeConfig,
+    copy_arrays: bool,
+    selected: frozenset[str] | None,
+    *,
+    for_publication: bool = False,
+) -> dict[str, Any]:
+    """Unpack selected columns and map real atom indices into the model domain."""
+    frame = decode_columns(
+        raw,
+        original_key,
+        config.dataset,
+        config.source_names,
+        selected,
+        bound=config.data_requirements,
+        copy_arrays=copy_arrays,
+        for_publication=for_publication,
+    )
     if frame.get("coord") is not None:
         frame["coord"] = _normalize_coord(frame["coord"], original_key, config)
     if frame.get("box") is not None:
-        frame["box"] = _normalize_box(frame["box"], config)
+        frame["box"] = normalize_box(frame["box"], config.dataset, config.box_dtype)
     if frame.get("atype") is not None:
         frame["atype"] = _normalize_types(frame["atype"], original_key, config)
         coord = frame.get("coord")

@@ -7,6 +7,7 @@ from __future__ import (
 
 from contextlib import (
     AbstractContextManager,
+    ExitStack,
 )
 from functools import (
     lru_cache,
@@ -32,6 +33,10 @@ from deepmd.data.paths import (
 from deepmd.files import (
     file_identity,
 )
+from deepmd.structures import (
+    InvalidFrameError,
+    remap_atom_types,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -48,6 +53,9 @@ if TYPE_CHECKING:
         FrameSelection,
         SampleBatch,
     )
+    from deepmd.data.lmdb import (
+        LmdbSource,
+    )
     from deepmd.quantities import (
         QuantitySpec,
     )
@@ -62,7 +70,7 @@ def open_dataset(
     base: str | Path = ".",
     rglob_patterns: list[str] | None = None,
 ) -> Dataset:
-    """Open NPY systems in source occurrence order.
+    """Open NPY systems and LMDB databases in source occurrence order.
 
     Relative paths, including paths listed in a text file, refer to the launch
     directory. Repeated entries retain distinct indices and share file handles.
@@ -73,7 +81,7 @@ def open_dataset(
         path = base / systems
         if path.is_file() and not is_lmdb(str(path)):
             if path.suffix.lower() in (".h5", ".hdf5"):
-                raise ValueError(f"Expected an NPY dataset, got {path}")
+                raise ValueError(f"Expected an NPY or LMDB dataset, got {path}")
             systems = read_system_list(str(path))
         else:
             systems = [systems]
@@ -81,13 +89,10 @@ def open_dataset(
     for system in systems:
         root = base / system
         if not root.is_dir() and not is_lmdb(str(root)):
-            raise ValueError(f"Expected an NPY dataset, got {root}")
+            raise ValueError(f"Expected an NPY or LMDB dataset, got {root}")
         paths.extend(process_systems(str(root), patterns=rglob_patterns))
     if not paths:
-        raise ValueError(f"No NPY sources in {systems!r}")
-    for path in paths:
-        if is_lmdb(path):
-            raise ValueError(f"Expected an NPY dataset, got {path}")
+        raise ValueError(f"No NPY or LMDB sources in {systems!r}")
     return Dataset(tuple(Path(p) for p in paths))
 
 
@@ -100,16 +105,29 @@ class Dataset(AbstractContextManager):
         self._load = lru_cache(maxsize=128)(partial(np.load, mmap_mode="r"))
         sources = {}
         index = []
-        for path in paths:
-            identity = file_identity(path)
-            if identity not in sources:
-                sources[identity] = NpySource(path)
-            index.append(sources[identity])
-        self.index = tuple(index)
+        with ExitStack() as resources:
+            for path in paths:
+                database = is_lmdb(str(path))
+                identity = file_identity(path / "data.mdb" if database else path)
+                if identity not in sources:
+                    if database:
+                        from deepmd.data.lmdb import (
+                            LmdbSource,
+                        )
+
+                        source = LmdbSource(path)
+                        resources.callback(source.close)
+                    else:
+                        source = NpySource(path)
+                    sources[identity] = source
+                index.append(sources[identity])
+            self.index = tuple(index)
+            self._resources = resources.pop_all()
 
     def close(self) -> None:
         """Release file handles. Previously delivered batches remain usable."""
         self._load.cache_clear()
+        self._resources.close()
         self._closed = True
 
     def __exit__(
@@ -122,7 +140,7 @@ class Dataset(AbstractContextManager):
 
     def _groups(
         self, selection: FrameSelection
-    ) -> Iterator[tuple[NpySource, np.ndarray, np.ndarray]]:
+    ) -> Iterator[tuple[NpySource | LmdbSource, np.ndarray, np.ndarray]]:
         if self._closed:
             raise RuntimeError("Cannot read a closed dataset")
         sources = selection.source_index
@@ -146,8 +164,15 @@ class Dataset(AbstractContextManager):
     def slot_counts(self, selection: FrameSelection) -> np.ndarray:
         """Return the original slot count of every draw, including vacancies."""
         counts = np.empty(len(selection), dtype=np.int64)
-        for source, rows, _ in self._groups(selection):
-            counts[rows] = source.slot_counts
+        for source, rows, indices in self._groups(selection):
+            sizes = source.slot_counts
+            if sizes is None:
+                keys, inverse = np.unique(indices, return_inverse=True)
+                counts[rows] = source.read_slot_counts(keys)[inverse]
+            elif isinstance(sizes, int):
+                counts[rows] = sizes
+            else:
+                counts[rows] = sizes[indices]
         return counts
 
     def reader(
@@ -204,12 +229,18 @@ class Dataset(AbstractContextManager):
                             "Mixed element tables require a target type_map"
                         )
                     result_map = source.type_map
-                    if result_map is None and source.mixed:
+                    if result_map is None and (
+                        source.mixed
+                        if isinstance(source, NpySource)
+                        else source.ntypes is None
+                    ):
                         raise ValueError(f"Missing type_map for {source.path}")
-                for positions, data in source.read_sets(
-                    indices, names, self._load, target
-                ):
-                    groups.append((rows[positions], data, source.path))
+                if isinstance(source, NpySource):
+                    blocks = source.read_sets(indices, names, self._load, target)
+                else:
+                    blocks = _read_records(source, indices, names, target, specs)
+                for positions, data in blocks:
+                    groups.append((rows[positions], data, source))
             return assemble(
                 selection,
                 groups,
@@ -221,3 +252,52 @@ class Dataset(AbstractContextManager):
             )
 
         return read
+
+
+def _read_records(
+    source: LmdbSource,
+    indices: np.ndarray,
+    names: dict[str, tuple[str, ...]],
+    type_map: tuple[str, ...] | None,
+    specs: Mapping[str, QuantitySpec],
+) -> Iterator[tuple[slice | list[int], dict[str, np.ndarray]]]:
+    """Decode each key once, gathering compatible columns in request order."""
+    keys = dict.fromkeys(indices)
+    records = dict(zip(keys, source.read_records(keys, names), strict=True))
+    if "hessian" in specs and specs["hessian"].axes.count("atom") == 2:
+        # A matrix can be the entire read window. Preserve the individual
+        # views instead of allocating a second, stacked set of matrices.
+        by_shape = ([row] for row in range(len(indices)))
+    elif len(records) == 1:
+        by_shape = [range(len(indices))]
+    else:
+        groups = {}
+        for row, index in enumerate(indices):
+            record = records[index]
+            signature = tuple(
+                (name, value.shape, value.dtype)
+                if isinstance(value, np.ndarray)
+                else (name, type(value))
+                for name, value in record.items()
+            )
+            groups.setdefault(signature, []).append(row)
+        by_shape = groups.values()
+
+    for rows in by_shape:
+        first = records[indices[rows[0]]]
+        if len(rows) == 1:
+            data = {key: np.asarray(value)[None] for key, value in first.items()}
+        else:
+            frames = [records[indices[row]] for row in rows]
+            data = {key: np.asarray([frame[key] for frame in frames]) for key in first}
+        if "atype" in data:
+            try:
+                data["atype"] = remap_atom_types(
+                    data["atype"], source.type_map, type_map
+                )
+            except InvalidFrameError as error:
+                frame = indices[rows[error.frame]]
+                raise ValueError(
+                    f"{source.path}, frame {frame}, atom_types: {error}"
+                ) from error
+        yield slice(None) if len(rows) == len(indices) else rows, data
