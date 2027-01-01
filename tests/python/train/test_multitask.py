@@ -45,11 +45,11 @@ from deepmd.data.paths import (
 from deepmd.data.samples import (
     make_stat_input,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -549,7 +549,7 @@ def test_change_type_map_stat(descriptor: dict) -> None:
     def model_with_stats(type_map: list[str]) -> torch.nn.Module:
         params = deepcopy(model_config)
         params["type_map"] = type_map
-        model = get_model(params).to(DEVICE)
+        model = build(params).to(DEVICE)
         data = DeepmdDataSystem(
             systems=process_systems([WATER_TRAIN]),
             batch_size=1,
@@ -629,13 +629,13 @@ def test_disjoint_task_parameters() -> None:
     second.weight = torch.nn.Parameter(storage[:, 1::2])
     first.register_buffer("mean", torch.ones(2, dtype=torch.float64))
     second.register_buffer("mean", first.mean)
-    models = ModelState({"A": first, "B": second})
+    models = TaskModels({"A": first, "B": second})
     assert len(list(models.parameters())) == 2
     models.float()
     assert first.mean is second.mean
     second.weight = torch.nn.Parameter(storage[:, 1:3])
     with pytest.raises(ValueError, match=r"A\.weight.*B\.weight.*overlap"):
-        ModelState({"A": first, "B": second})
+        TaskModels({"A": first, "B": second})
 
 
 def test_shared_fitting_checks_features_before_statistics(
@@ -1105,7 +1105,7 @@ def test_shared_periodic_potential(
     script = deepcopy(config)
     config, _ = resolve_training(config)
     branches = config["model"]["model_dict"]
-    single = {k: get_model(branch).to(DEVICE) for k, branch in branches.items()}
+    single = {k: build(branch).to(DEVICE) for k, branch in branches.items()}
     coord = torch.tensor(
         [[[0.1, 0.1, 0.1], [1.2, 0.2, 0.3], [0.3, 1.1, 0.2]]],
         dtype=torch.float64,
@@ -1122,7 +1122,7 @@ def test_shared_periodic_potential(
     assert not torch.equal(*bounds)
     second = single["model_2"].get_descriptor()
     second.set_stat_mean_and_stddev(second.mean + 0.1, second.stddev * 1.5)
-    torch.save(ModelState(single, config["model"]).state_dict(), "weights.pt")
+    torch.save(TaskModels(single, config["model"]).state_dict(), "weights.pt")
 
     # Only the target descriptor excludes O-H. The reciprocal sum is global.
     source = TrainingSource.load(init_model="weights.pt")
@@ -1351,12 +1351,10 @@ def test_finetune_partial_embedding(
     descriptor = {**_descriptor_dpa1, "attn_layer": 0, "precision": "float64"}
     script = resolve_training(_make_multitask_config(descriptor))[0]["model"]
     script["model_dict"]["model_2"]["descriptor"]["seed"] = 2
-    models = {
-        key: get_model(deepcopy(task)) for key, task in script["model_dict"].items()
-    }
+    models = {key: build(deepcopy(task)) for key, task in script["model_dict"].items()}
     left, right = (model.get_descriptor() for model in models.values())
     right.load_state_dict(left.state_dict())
-    state = ModelState(models, script)
+    state = TaskModels(models, script)
     _generate_random_data_dir("data", [0, 1, 2, 0, 1, 2], nframes=2, seed=19)
     target = _make_multitask_config(descriptor, data_dir="data")
     target["model"]["shared_dict"]["my_type_map"] = ["H", "O", "C"]
@@ -1479,7 +1477,7 @@ def test_finetune_shared_owner_and_restart(
         first = script["model_dict"]["head_0"]
         first["descriptor"]["axis_neuron"] = 2
         script["model_dict"]["B"]["fitting_net"]["neuron"] = [8, 8]
-    pretrained = {k: get_model(deepcopy(v)) for k, v in script["model_dict"].items()}
+    pretrained = {k: build(deepcopy(v)) for k, v in script["model_dict"].items()}
     stamp = next(
         n
         for n, p in pretrained["head_0"].get_descriptor().named_parameters()
@@ -1503,7 +1501,7 @@ def test_finetune_shared_owner_and_restart(
             fitting.fparam_avg.fill_(3.0 * idx)
             fitting.fparam_inv_std.fill_(0.5 * idx)
     source = TrainingSource(
-        "", "finetune", script, ModelState(pretrained, script).state_dict()
+        "", "finetune", script, TaskModels(pretrained, script).state_dict()
     )
 
     # Two different initial values cannot occupy the same parameter.

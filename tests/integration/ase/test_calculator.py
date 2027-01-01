@@ -19,8 +19,8 @@ from ase import (
 from deepmd import (
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.integrations.ase import (
     DP,
@@ -121,7 +121,7 @@ def test_atomic_parameters_follow_atom_order(tmp_path: Path) -> None:
         reordered.get_potential_energy()
     config["fitting_net"]["numb_aparam"] = 2
     dimer = atoms[:2]
-    dimer.calc = DP(get_model(config))
+    dimer.calc = DP(build(config))
     with pytest.raises(ValueError, match="aparam"):
         dimer.get_potential_energy()
     dimer.info["aparam"] = dimer.arrays.pop("aparam")
@@ -129,7 +129,7 @@ def test_atomic_parameters_follow_atom_order(tmp_path: Path) -> None:
 
 
 def test_live_model_update() -> None:
-    model = get_model(_config("se_e2_a")).eval()
+    model = build(_config("se_e2_a")).eval()
     resample_zero_parameters(model, seed=17, scale=0.05)
     atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]], calculator=DP(model))
     energy = atoms.get_potential_energy()
@@ -257,4 +257,4 @@ def test_freeze_requires_separate_destination(tmp_path: Path) -> None:
         DP(source, freeze=True, destination=destination)
     assert destination.read_bytes() == _CHECKPOINT.read_bytes()
     with pytest.raises(ValueError, match="destination"):
-        DP(get_model(_config("se_e2_a")), freeze=True)
+        DP(build(_config("se_e2_a")), freeze=True)

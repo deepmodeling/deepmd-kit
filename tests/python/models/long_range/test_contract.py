@@ -7,15 +7,15 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     segment_sum,
 )
 from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -140,7 +140,7 @@ def test_vector_only_readout() -> None:
 def short_range() -> DPAtomicModel:
     config = _config("les")
     config.pop("long_range")
-    return get_model(config).to(env.DEVICE).eval().atomic_model
+    return build(config).to(env.DEVICE).eval().atomic_model
 
 
 def test_long_range_component_requirements(short_range: DPAtomicModel) -> None:
@@ -148,7 +148,7 @@ def test_long_range_component_requirements(short_range: DPAtomicModel) -> None:
     prop_config = _config("les")
     prop_config.pop("long_range")
     prop_config["fitting_net"] = {"type": "property", "task_dim": 1, "neuron": [8]}
-    prop_model = get_model(prop_config)
+    prop_model = build(prop_config)
     with pytest.raises(ValueError, match="extensive, differentiable scalar energy"):
         DPAtomicModel(
             prop_model.atomic_model.descriptor,
@@ -175,7 +175,7 @@ def test_long_range_component_requirements(short_range: DPAtomicModel) -> None:
     # but fails the separate l=1 requirement.
     dpa4_l0_config = _config("les", descriptor="dpa4")
     dpa4_l0_config["descriptor"].update(lmax=0, mmax=0, kmax=0)
-    dpa4_l0 = get_model(dpa4_l0_config)
+    dpa4_l0 = build(dpa4_l0_config)
     assert dpa4_l0.atomic_model.descriptor.supports_long_range()
     assert dpa4_l0.atomic_model.descriptor.get_l1_channels() == 0
     with pytest.raises(ValueError, match="degree-one"):
@@ -191,7 +191,7 @@ def test_compression_requires_the_same_folded_charge_state() -> None:
     """The descriptor and the charge constraint must fold the same state."""
     cs_config = _config("les", constraint={"source": "charge_spin"})
     with pytest.raises(ValueError, match="add_chg_spin_ebd"):
-        get_model(cs_config)
+        build(cs_config)
     cs_config["descriptor"].update(
         n_radial=8,
         precision="float32",
@@ -199,7 +199,7 @@ def test_compression_requires_the_same_folded_charge_state() -> None:
         default_chg_spin=[0.0, 1.0],
     )
     cs_config["fitting_net"]["precision"] = "float32"
-    conditioned = get_model(cs_config).eval().atomic_model
+    conditioned = build(cs_config).eval().atomic_model
     conditioned.descriptor.enable_compression(0.5)
     with pytest.raises(ValueError, match="folds the charge/spin condition"):
         DPAtomicModel(
@@ -284,7 +284,7 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
         config["descriptor"].update(random_gamma=False)
     config["fitting_net"].update(precision="float64", vacuum_ref=True)
 
-    short_range = get_model(config).to(env.DEVICE).eval()
+    short_range = build(config).to(env.DEVICE).eval()
     sr_bias = short_range.atomic_model.out_bias.clone()
     sr_bias[0, :, 0] = torch.tensor([-3.0, 0.5], dtype=torch.float64, device=env.DEVICE)
     short_range.atomic_model.set_out_bias(sr_bias)

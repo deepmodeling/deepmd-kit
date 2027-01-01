@@ -12,14 +12,14 @@ from deepmd.config.bridging import (
     expand_bridging_method,
     resolve_bridging_options,
 )
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.config.multi_task import (
     task_models,
 )
 from deepmd.config.presets import (
     resolve_model_input,
+)
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
@@ -166,7 +166,7 @@ def test_contact_parameters_before_conversion(field: str, value: float) -> None:
         with pytest.raises(ValueError, match=field):
             normalize(_training_input(model))
         with pytest.raises(ValueError, match=field):
-            get_model(model)
+            build(model)
 
 
 def test_property_contacts_require_a_contact_descriptor() -> None:

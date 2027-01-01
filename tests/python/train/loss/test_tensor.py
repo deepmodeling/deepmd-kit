@@ -196,11 +196,11 @@ def test_density_excludes_empty_grids_and_padding() -> None:
 
 def _readout_model(fitting: dict) -> torch.nn.Module:
     """Build a small model sharing one descriptor across distinct output kinds."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
-    return get_model(
+    return build(
         {
             "type_map": ["O", "H"],
             "descriptor": {

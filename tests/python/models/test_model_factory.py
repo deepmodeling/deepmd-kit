@@ -9,8 +9,8 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -29,15 +29,15 @@ def test_registry_fallback() -> None:
         @BaseModel.register("custom")
         class CustomModel(EnergyModel):
             @classmethod
-            def get_model(cls, data: dict) -> "CustomModel":
-                return cls(atomic_model_=get_model(data["base"]).atomic_model)
+            def from_config(cls, data: dict) -> "CustomModel":
+                return cls(atomic_model_=build(data["base"]).atomic_model)
 
         from ...cases.training.config import (
             se_a_water_model,
         )
 
         data = {"type": "custom", "base": se_a_water_model()}
-        model = get_model(data)
+        model = build(data)
         assert isinstance(model, CustomModel)
         assert model.definition == data
         assert any(p.requires_grad for p in model.parameters())
@@ -73,7 +73,7 @@ def test_tensor_construction(tensor_config: dict, kind: str) -> None:
     """Tensor heads consume the descriptor's rotation rows and retain exclusions."""
     tensor_config["fitting_net"]["type"] = kind
     expected = copy.deepcopy(tensor_config)
-    model = get_model(tensor_config)
+    model = build(tensor_config)
     assert tensor_config == expected
     descriptor = model.get_descriptor()
     fitting = model.get_fitting_net()
@@ -108,7 +108,7 @@ def test_invalid_dipole_options(
     tensor_config: dict, options: dict, message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        get_model({**tensor_config, **options})
+        build({**tensor_config, **options})
 
 
 @pytest.mark.parametrize("kind", ["dipole", "polar"])
@@ -123,8 +123,8 @@ def test_uncalibrated_outputs_reject_assigned_bias(
     else:
         preset = {"dipole": {"O": [1.0, 2.0, 3.0]}}
     with pytest.raises(ValueError, match="do not apply an output bias"):
-        get_model({**tensor_config, "preset_out_bias": preset})
-    model = get_model(tensor_config)
+        build({**tensor_config, "preset_out_bias": preset})
+    model = build(tensor_config)
     before = model.get_out_bias().clone()
     with pytest.raises(ValueError, match="do not apply an output bias"):
         model.change_out_bias([], preset_out_bias=preset)

@@ -13,8 +13,8 @@ from scipy.special import (
     erf,
 )
 
-from deepmd.config.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.long_range import (
     BaseInteractionKernel,
@@ -184,10 +184,10 @@ def test_kernel_defaults_to_les() -> None:
         {"type": "latent_charge", "kernel": {"alpha": 2.0}}, trim_pattern="_*"
     )
     assert config["kernel"]["type"] == "les"
-    model = get_model(_model_config())
+    model = build(_model_config())
     kernel = model.atomic_model.long_range.kernel
     assert isinstance(kernel, LESKernel)
-    np.testing.assert_allclose(np.exp(kernel.log_alpha), 1.0)
+    assert kernel.log_alpha.exp().item() == pytest.approx(1.0)
 
 
 def test_full_cutoff_rejects_bounded_pair_table(tmp_path: pathlib.Path) -> None:
@@ -197,7 +197,7 @@ def test_full_cutoff_rejects_bounded_pair_table(tmp_path: pathlib.Path) -> None:
     child = _model_config()
     pairtab = {"type": "pairtab", "tab_file": str(table), "rcut": 5.0, "sel": 20}
     with pytest.raises(NotImplementedError, match="NeighborGraph"):
-        get_model(
+        build(
             {
                 "type": "linear_ener",
                 "type_map": ["A", "B"],

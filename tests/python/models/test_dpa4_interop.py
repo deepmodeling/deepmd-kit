@@ -10,8 +10,8 @@ import copy
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -92,7 +92,7 @@ class TestDPA4Interop:
                 "axis_neuron": 2,
                 "seed": 1,
             }
-        model = get_model(config).to("cpu")
+        model = build(config).to("cpu")
         roles = parameter_roles(model)
         parameters = dict(model.named_parameters())
         routed_inputs = (
@@ -159,7 +159,7 @@ class TestDPA4Interop:
         config["descriptor"].update(env_exp=5, basis_type=basis_type)
         model_params = normalize_model(config)
         assert model_params["descriptor"]["env_exp"] == 5
-        model = get_model(model_params).to(env.DEVICE).eval()
+        model = build(model_params).to(env.DEVICE).eval()
         generator = torch.Generator(device=env.DEVICE).manual_seed(29)
         with torch.no_grad():
             for parameter in model.parameters():

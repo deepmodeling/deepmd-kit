@@ -7,11 +7,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.spin import (
     Spin,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
@@ -57,14 +57,14 @@ def test_spin_requires_native_scheme(
         config["spin"]["scheme"] = scheme
     message = "Unknown spin scheme" if scheme else "require.*native"
     with pytest.raises(ValueError, match=message):
-        get_model(config)
+        build(config)
 
 
 def test_standard_native_spin_construction() -> None:
     config = native_spin_config()
     config["spin"]["use_spin"] = ["Ni"]
     original = copy.deepcopy(config)
-    model = get_model(config)
+    model = build(config)
     assert isinstance(model, NativeSpinEnergyModel)
     assert model.get_type_map() == ["Ni", "O"]
     assert model.get_sel() == [config["descriptor"]["sel"]]
@@ -92,7 +92,7 @@ def test_native_spin_child_uses_element_identity(child_types: list[str]) -> None
             ]
         },
     }
-    record = jitter_zero_arrays(get_model(config).serialize(), np.random.default_rng(5))
+    record = jitter_zero_arrays(build(config).serialize(), np.random.default_rng(5))
     model = NativeSpinEnergyModel.deserialize(record).cpu().eval()
     # A DPA4 term without its own preset retains the unfixed reference.
     assert not model.get_fitting_net().vacuum_ref
@@ -110,7 +110,7 @@ def test_native_spin_child_uses_element_identity(child_types: list[str]) -> None
     # A standard fitting inherits the external table, including its conditions.
     standard = {**dpa4c_config(), "type_map": child_types}
     standard["fitting_net"]["vacuum_ref"] = True
-    inherited = get_model({**config, "models": [standard]}).atomic_model.models[0]
+    inherited = build({**config, "models": [standard]}).atomic_model.models[0]
     reference = inherited.preset_out_bias
     padding = [None] * (len(child_types) - 2)
     assert reference["energy"] == [[-2.3], [-1.25], *padding]
@@ -124,7 +124,7 @@ def test_virtual_spin_rejects_native_backbones(layout: str) -> None:
     config = nio_model_config()
     if layout == "hybrid":
         config["descriptor"] = {"type": "hybrid", "list": [config["descriptor"]]}
-    backbone = get_model(config)
+    backbone = build(config)
     if layout == "nested":
         for _ in range(2):
             backbone = LinearEnergyModel(
@@ -177,7 +177,7 @@ def test_native_scheme_builds_and_serializes_mode(
     if descriptor == "dpa4":
         config["descriptor"].update(sel=8, n_blocks=1, mmax=1, random_gamma=False)
     config["fitting_net"]["seed"] = 3
-    model = get_model(config)
+    model = build(config)
     record = jitter_zero_arrays(model.serialize(), np.random.default_rng(11))
     model = type(model).deserialize(record).to(env.DEVICE).eval()
     coord, atype, spin, _ = (

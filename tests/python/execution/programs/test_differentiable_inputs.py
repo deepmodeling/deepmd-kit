@@ -24,12 +24,12 @@ from deepmd import (
 from deepmd.config.presets import (
     expand_model_preset,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     K_GRID,
     canonicalize_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -357,7 +357,7 @@ def test_differentiable_spin_and_mixed_precision_bounded_geometry() -> None:
         }
     )
     cfg["descriptor"].pop("default_chg_spin", None)
-    native = get_model(cfg).cpu().eval()
+    native = build(cfg).cpu().eval()
     gen = torch.Generator().manual_seed(312)
     with torch.no_grad():
         for name, param in native.named_parameters():
@@ -411,7 +411,7 @@ def test_differentiable_spin_and_mixed_precision_bounded_geometry() -> None:
         "fitting_net": {"neuron": [8], "precision": "float32", "seed": 42},
         "spin": {"use_spin": [True], "virtual_scale": [0.2]},
     }
-    vmodel = get_model(vcfg).cpu().train()
+    vmodel = build(vcfg).cpu().train()
     vcoord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.2, 0.1, 0.0], [0.2, 1.3, 0.1]]], dtype=torch.float64
     )
@@ -454,7 +454,7 @@ def test_differentiable_spin_and_mixed_precision_bounded_geometry() -> None:
         },
         "fitting_net": {"neuron": [8], "precision": "float32", "seed": 42},
     }
-    bmodel = get_model(bcfg).cpu().eval()
+    bmodel = build(bcfg).cpu().eval()
     bexec = ModelExecutor(bmodel, compiler=_fx_identity)
     bcoord0, btype = _h3()
     req = frozenset({"energy", "force"})
@@ -487,7 +487,7 @@ def test_direct_edge_vec_and_topology_gradients() -> None:
             },
         }
     )
-    model = get_model(cfg).cpu().eval()
+    model = build(cfg).cpu().eval()
     gen = torch.Generator().manual_seed(42)
     with torch.no_grad():
         for param in model.parameters():
@@ -755,7 +755,7 @@ def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
             },
         }
     )
-    pmodel = get_model(pcfg).cpu().train()
+    pmodel = build(pcfg).cpu().train()
     learned = pmodel.atomic_model
     pbatch = build_batch_graph(pmodel, "dense", coord, atype, None, None)
     pregion = CompiledRegion(_fx_identity)
@@ -809,7 +809,7 @@ def test_hooks_and_custom_long_range_require_joint_trace() -> None:
             },
         }
     )
-    model = get_model(cfg).cpu().train()
+    model = build(cfg).cpu().train()
     assert not needs_joint_trace(model)
 
     with model.get_descriptor().register_full_backward_hook(lambda m, gi, go: go):
@@ -853,7 +853,7 @@ def test_forward_graph_empty_batches_folded_charge_spin_and_shapes() -> None:
             "fitting_net": {"neuron": [8], "precision": "float32", "seed": 42},
         }
     )
-    uncompressed = get_model(cfg).cpu().eval()
+    uncompressed = build(cfg).cpu().eval()
     compiler = Mock(side_effect=_fx_identity)
     ex = ModelExecutor(uncompressed, compiler=compiler)
     # Empty frames and empty atoms bypass compilation cleanly, including charge_spin.
@@ -883,7 +883,7 @@ def test_forward_graph_empty_batches_folded_charge_spin_and_shapes() -> None:
     assert empty_public["energy"].shape == (0, 1)
     compiler.assert_not_called()
 
-    model = get_model(cfg).cpu().eval()
+    model = build(cfg).cpu().eval()
     model.enable_compression(0.5)
     empty_folded = forward_graph(
         model,
@@ -939,7 +939,7 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
             "spin": {"scheme": "native", "use_spin": ["O"]},
         }
     )
-    model = get_model(cfg).cpu().eval()
+    model = build(cfg).cpu().eval()
     gen = torch.Generator().manual_seed(42)
     with torch.no_grad():
         for param in model.parameters():
@@ -1007,7 +1007,7 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
             "fitting_net": {"neuron": [8, 8], "precision": "float32", "seed": 42},
         }
     )
-    compressed = get_model(cfg_nospin).cpu().eval()
+    compressed = build(cfg_nospin).cpu().eval()
     compressed.enable_compression(0.5)
     batch = build_batch_graph(compressed, "dense", coord, atype, None, None)
     graph = canonicalize_neighbor_graph(batch.graph, batch.atype.shape[0])
@@ -1067,7 +1067,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     atype = torch.tensor([[0, 1, 0]], dtype=torch.int64)
 
     # Custom EnergyFittingNet subclass is never bypassed by graph_fitting or fused EF.
-    model = get_model(cfg).cpu().eval()
+    model = build(cfg).cpu().eval()
     base_out = forward_graph(model, coord, atype)
     model.atomic_model.fitting_net = (
         DoubleEnergyFitting.deserialize(model.atomic_model.fitting_net.serialize())
@@ -1102,7 +1102,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     assert route.engine is None or route.fitting is not ReadoutMode.FUSED
 
     # Forward hooks on atomic_model bypass _fused_energy_force_graph cleanly.
-    hooked = get_model(cfg).cpu().eval()
+    hooked = build(cfg).cpu().eval()
     hooked.enable_compression(0.5)
     ref_e = hooked.forward_common_lower_graph(GraphInputs(graph, batch.atype))[
         "energy_redu"
@@ -1152,7 +1152,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
             },
         }
     )
-    lr_model = get_model(cfg_lr).cpu().train()
+    lr_model = build(cfg_lr).cpu().train()
 
     class CustomCharge(LatentChargeFitting):
         pass

@@ -12,8 +12,8 @@ import torch
 from deepmd import (
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.quantities import (
     ModelOutputs,
@@ -58,7 +58,7 @@ def _compare(actual: ModelOutputs, expected: ModelOutputs) -> None:
 def test_vacant_slots_cannot_source_a_long_range_field(tmp_path: Path) -> None:
     """Moving unused positions leaves all real-site energies and forces intact."""
     config = _config("les", descriptor="dpa4")
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     perturb_parameters(model.get_descriptor(), seed=99)
     checkpoint = tmp_path / "cluster.pt"
     _save_pt_checkpoint(model, config, checkpoint)
@@ -84,7 +84,7 @@ def test_periodic_kernel_update_matches_reopened_frames(
     """A borrowed model uses current kernel parameters and each frame's own cell."""
     config = _config(kernel)
     config["long_range"].update(periodic=True, k_grid_mode=grid)
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     positions, types, cells = _periodic_case()
     frames = AtomicFrames(
         np.repeat(positions, 2, axis=0),

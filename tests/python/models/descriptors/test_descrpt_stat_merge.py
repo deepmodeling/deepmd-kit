@@ -19,11 +19,11 @@ from deepmd.dpmodel.descriptor.dpa3 import (
 from deepmd.dpmodel.stats import (
     StatItem,
 )
+from deepmd.dpmodel.tasks import (
+    TaskModels,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,
@@ -181,7 +181,7 @@ def _bind_descriptors(
         )
         probabilities[task] = probability
         links.append(SharedReference(task, "descriptor"))
-    ModelState(models).share_params(
+    TaskModels(models).share_params(
         {"body": SharedGroup(tuple(links))}, probabilities, resume=resume
     )
 

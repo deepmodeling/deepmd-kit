@@ -78,8 +78,8 @@ def test_explicit_dpa4c_matches_preset() -> None:
     """The two DPA4C recipes describe the same potential on the packaged water frame."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,
@@ -102,7 +102,7 @@ def test_explicit_dpa4c_matches_preset() -> None:
         "atype": torch.as_tensor(types[None], device=DEVICE),
         "box": torch.as_tensor(box, device=DEVICE),
     }
-    prediction = get_model(actual["model"]).to(DEVICE).eval()(**inputs)
+    prediction = build(actual["model"]).to(DEVICE).eval()(**inputs)
     for key, shape in (("energy", (1, 1)), ("force", coord.shape), ("virial", (1, 9))):
         assert prediction[key].shape == shape
         assert torch.isfinite(prediction[key]).all()

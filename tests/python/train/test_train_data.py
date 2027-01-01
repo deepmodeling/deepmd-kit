@@ -24,11 +24,11 @@ from deepmd.data.progress import (
 from deepmd.data.samples import (
     make_stat_input,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.train.batches import (
     to_device,
@@ -201,7 +201,7 @@ def test_fparam_data_requirement(default: list[float] | None) -> None:
     """Frame parameters are mandatory unless the fitting supplies a default."""
     params = energy_model_params()
     params["fitting_net"].update(numb_fparam=2, numb_aparam=0, default_fparam=default)
-    (field,) = get_additional_data_requirement(get_model(params))
+    (field,) = get_additional_data_requirement(build(params))
     assert field.key == "fparam"
     assert field.ndof == 2
     assert field.must is (default is None)

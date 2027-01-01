@@ -6,8 +6,8 @@ import copy
 import numpy as np
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime import (
     env,
@@ -27,7 +27,7 @@ from .model_checks import (
 
 
 def _model(kernel: str = "les", **kwargs: object) -> torch.nn.Module:
-    return get_model(_config(kernel, **kwargs)).to(env.DEVICE).eval()
+    return build(_config(kernel, **kwargs)).to(env.DEVICE).eval()
 
 
 def _periodic_model(
@@ -42,7 +42,7 @@ def _periodic_model(
     """Build the periodic model and size a fixed grid from the supplied cells."""
     config = _config(kernel, constraint=constraint, descriptor=descriptor)
     config["long_range"].update(periodic=True, k_grid_mode=mode, **options)
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     if mode == "fixed" and boxes is not None:
         cells = torch.as_tensor(boxes, dtype=torch.float64).reshape(-1, 9)
         model.atomic_model.long_range.compute_input_stats([{"box": cells}])
@@ -82,7 +82,7 @@ def _vacuum_model() -> torch.nn.Module:
     config["descriptor"]["add_chg_spin_ebd"] = True
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
     config["fitting_net"]["vacuum_ref"] = True
-    return get_model(config).to(env.DEVICE).eval()
+    return build(config).to(env.DEVICE).eval()
 
 
 def _compressible_config(
@@ -122,7 +122,7 @@ def _fused_config(
 
 def _perturbed_model(config: dict) -> torch.nn.Module:
     """Build the model of ``config`` with every parameter moved off its initial value."""
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     generator = torch.Generator().manual_seed(5)
     with torch.no_grad():
         for parameter in model.parameters():

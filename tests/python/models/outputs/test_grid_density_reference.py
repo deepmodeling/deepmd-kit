@@ -356,8 +356,8 @@ def test_density_inference(
 @pytest.mark.parametrize(("explicit", "expected"), [(0.0, 1e-6), (0.1, 0.1)])
 def test_hybrid_grid_protection(explicit: float, expected: float) -> None:
     """Coincident queries need a common positive protection on every block."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     config = RECORD["model"]
@@ -365,5 +365,5 @@ def test_hybrid_grid_protection(explicit: float, expected: float) -> None:
     right = left.copy()
     right.pop("env_protection")
     hybrid = {"type": "hybrid", "list": [left, right]}
-    model = get_model({**config, "descriptor": hybrid})
+    model = build({**config, "descriptor": hybrid})
     assert model.get_descriptor().get_env_protection() == expected

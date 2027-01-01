@@ -30,8 +30,8 @@ from deepmd.cli.main import (
 from deepmd.deploy.package import (
     inspect,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -84,7 +84,7 @@ def test_failed_freeze_keeps_published_program(
 ) -> None:
     """A missing table domain must not replace a verified program."""
     source = tmp_path / "untrained.pt"
-    checkpoint.write(source, get_model(deepcopy(model_se_e2_a)))
+    checkpoint.write(source, build(deepcopy(model_se_e2_a)))
     output = tmp_path / "published.pt2"
     shutil.copyfile(bounded_program, output)
     identity = inspect(output).identity
@@ -234,7 +234,7 @@ def test_multitask_data_selection(
         "water": {**trained.definition, "model_branch_alias": ["Default", "H2O"]},
     }
     models = {
-        "other": get_model(deepcopy(model_se_e2_a)),
+        "other": build(deepcopy(model_se_e2_a)),
         "water": trained.restore(),
     }
     multitask = tmp_path / "multi.pt"
@@ -319,7 +319,7 @@ def contact_program(
     config = deepcopy(ZBL_CONFIG)
     if native_spin:
         config["spin"] = {"use_spin": [True, False], "scheme": "native:exchange"}
-    model = get_model(config).eval()
+    model = build(config).eval()
     device = next(model.parameters()).device
     generator = torch.Generator(device=device).manual_seed(2024)
     # The learned energy must respond to the contact geometry.

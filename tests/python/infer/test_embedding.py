@@ -21,11 +21,11 @@ from deepmd import (
 from deepmd.cli.main import (
     main,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
@@ -176,7 +176,7 @@ def dpa4_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A source checkpoint with both frame and atomic conditions."""
     path = tmp_path_factory.mktemp("dpa4_embedding") / "dpa4.pt"
     params = normalize_model(_DPA4_CONFIG)
-    model = get_model(copy.deepcopy(params)).to(torch.float64)
+    model = build(copy.deepcopy(params)).to(torch.float64)
     _perturb(model, seed=3)
     _save_pt_checkpoint(model.eval(), params, path)
     return path
@@ -207,7 +207,7 @@ def test_dpa4_embedding_exclusions_and_padding(dpa4_checkpoint: Path) -> None:
     )
     assert not actual["descriptor"][1, -1].any() and not atomic[1, -1].any()
 
-    model = get_model(normalize_model(_DPA4_CONFIG)).to(torch.float64)
+    model = build(normalize_model(_DPA4_CONFIG)).to(torch.float64)
     _perturb(model, seed=3)
     types = torch.from_numpy(_ATYPES)
     graph = build_neighbor_graph(
@@ -252,7 +252,7 @@ def test_compressed_empty_frames(
     config["fitting_net"].update(
         precision="float32", numb_fparam=1, numb_aparam=dim_aparam
     )
-    model = get_model(normalize_model(config)).eval()
+    model = build(normalize_model(config)).eval()
     descriptor_model = model.get_descriptor()
     descriptor_model.enable_compression(1.4, table_stride_1=0.01)
     nframes = 2
@@ -445,7 +445,7 @@ def test_lmdb_feature_groups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
             "fitting_net": {"neuron": [8], "precision": "float64", "seed": 1},
         }
     )
-    model = get_model(copy.deepcopy(params)).eval()
+    model = build(copy.deepcopy(params)).eval()
     checkpoint = tmp_path / "model.pt"
     params["model_branch_alias"] = ["H2O"]
     _save_pt_checkpoint({"water": model}, {"model_dict": {"water": params}}, checkpoint)
@@ -537,7 +537,7 @@ def test_linear_embedding_provider(tmp_path: Path) -> None:
     np.savetxt(table, [[0, 1], [1, 0.5], [2, 0.25], [3, 0]])
     pair = {"type": "pairtab", "tab_file": str(table), "rcut": 3.0, "sel": 8}
     params = {"type": "linear_ener", "type_map": ["O"], "models": [pair]}
-    model = get_model(params).eval()
+    model = build(params).eval()
     frames = AtomicFrames(_COORDS[:1], np.zeros_like(_ATYPES[0]))
     with infer.open_session(model) as session:
         assert not session.feature_specs
@@ -548,7 +548,7 @@ def test_linear_embedding_provider(tmp_path: Path) -> None:
         "descriptor": _DPA1_DESCRIPTOR,
         "fitting_net": {"neuron": [8], "seed": 1},
     }
-    model = get_model({**params, "models": [pair, learned]}).eval()
+    model = build({**params, "models": [pair, learned]}).eval()
     with infer.open_session(model) as session:
         result = session.predict(frames, features=_FEATURES)
     np.testing.assert_allclose(
@@ -571,7 +571,7 @@ def test_unimol_embedding_depends_on_fitting() -> None:
         },
         "fitting_net": {"type": "unimol_pretrain", "attention_heads": 2, "seed": 1},
     }
-    model = get_model(params).eval()
+    model = build(params).eval()
     frames = AtomicFrames(_COORDS[:1], _ATYPES[0])
     with infer.open_session(model) as session:
         result = session.predict(frames, features=("descriptor",))
@@ -580,7 +580,7 @@ def test_unimol_embedding_depends_on_fitting() -> None:
             session.prepare(features=_FEATURES)
 
     params["fitting_net"] = {"neuron": [], "seed": 1}
-    model = get_model(params).eval()
+    model = build(params).eval()
     with infer.open_session(model) as session:
         result = session.predict(frames, features=_FEATURES)
     np.testing.assert_allclose(result["atomic_feature"], result["descriptor"])
@@ -589,7 +589,7 @@ def test_unimol_embedding_depends_on_fitting() -> None:
 def test_spin_embedding_rejected(tmp_path: Path) -> None:
     """A spin-conditioned model cannot extract embeddings from geometry alone."""
     spin = {"scheme": "native", "use_spin": [True, False, False]}
-    model = get_model({**_DPA4C_CONFIG, "spin": spin}).eval()
+    model = build({**_DPA4C_CONFIG, "spin": spin}).eval()
     with (
         infer.open_session(model) as session,
         pytest.raises(ValueError, match="nonmagnetic"),
@@ -609,7 +609,7 @@ def test_bounded_embedding(descriptor: dict) -> None:
             "fitting_net": {"neuron": [8], "seed": 1},
         }
     )
-    model = get_model(copy.deepcopy(params)).eval()
+    model = build(copy.deepcopy(params)).eval()
     # Periodic images in the smaller cell exceed the selection limits.
     frames = AtomicFrames(
         _COORDS[:1] / 2, _ATYPES[0], pbc=True, cell=_CELLS[0].reshape(3, 3) / 2
@@ -661,7 +661,7 @@ def test_graph_descriptors_and_tensor_fittings(
             },
         }
     )
-    model = get_model(copy.deepcopy(model_params)).to(torch.float64)
+    model = build(copy.deepcopy(model_params)).to(torch.float64)
     _perturb(model, seed=3)
     path = str(tmp_path / "model.pt")
     _save_pt_checkpoint(model.eval(), copy.deepcopy(model_params), path)
@@ -694,7 +694,7 @@ class TestDPA4CEmbedding:
     @pytest.fixture(autouse=True)
     def _models(self, tmp_path: Path) -> None:
         params = normalize_model(_DPA4C_CONFIG)
-        self.plain = get_model(copy.deepcopy(params)).eval()
+        self.plain = build(copy.deepcopy(params)).eval()
         _perturb(self.plain, seed=11)
         self.plain_path = str(tmp_path / "plain.pt")
         _save_pt_checkpoint(self.plain, params, self.plain_path)
@@ -755,7 +755,7 @@ class TestDPA4CEmbedding:
         leaves the structural feature only.
         """
         params = normalize_model(_DPA4C_BRIDGED_CONFIG)
-        model = get_model(copy.deepcopy(params)).eval()
+        model = build(copy.deepcopy(params)).eval()
         model.atomic_model.models[0].load_state_dict(
             self.plain.atomic_model.state_dict()
         )

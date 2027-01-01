@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
@@ -182,7 +182,7 @@ def test_model_roundtrip_keeps_the_schedule() -> None:
     )
     config = normalize_model(model_config)
     assert config["descriptor"]["ffn_blocks"] == schedule
-    model = get_model(config)
+    model = build(config)
     model = type(model).deserialize(
         jitter_zero_arrays(model.serialize(), np.random.default_rng(29))
     )

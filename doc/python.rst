@@ -29,6 +29,21 @@ to save representations from a source checkpoint.
 
 .. autofunction:: deepmd.infer.write_embeddings
 
+Building and evaluating a model
+-------------------------------
+
+For a component or compiler change, use the
+:doc:`live model example <development/create-a-model>` to compare
+the requested outputs and gradients.
+
+.. autofunction:: deepmd.dpmodel.build
+
+.. autoclass:: deepmd.execution.Request
+
+.. autoclass:: deepmd.execution.Target
+
+.. autofunction:: deepmd.execution.bind
+
 Training and evaluation
 -----------------------
 

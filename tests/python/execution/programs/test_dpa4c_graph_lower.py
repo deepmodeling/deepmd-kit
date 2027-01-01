@@ -16,8 +16,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
@@ -72,7 +72,7 @@ def _padded_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Ten
 
 def test_ragged_padded_and_single_frames_agree() -> None:
     """Padding leaves real atom predictions unchanged and has exactly zero force."""
-    model = get_model(_config()).to(env.DEVICE).eval()
+    model = build(_config()).to(env.DEVICE).eval()
     generator = torch.Generator(device=env.DEVICE).manual_seed(1234)
     with torch.no_grad():
         for parameter in model.parameters():
@@ -104,7 +104,7 @@ def test_ragged_padded_and_single_frames_agree() -> None:
 
 def test_ragged_full_graph_validates_real_atoms_and_empty_frames() -> None:
     """Full-graph ragged calls reject negative types and preserve empty-frame offsets."""
-    model = get_model(_config()).to(env.DEVICE).eval()
+    model = build(_config()).to(env.DEVICE).eval()
     coord = torch.tensor(
         [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.5, 0.0]],
         dtype=torch.float64,
@@ -145,7 +145,7 @@ def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
     config["fitting_net"]["neuron"] = [8, 8]
     config["fitting_net"]["vacuum_ref"] = vacuum_ref
-    model = get_model(config).to(env.DEVICE).train()
+    model = build(config).to(env.DEVICE).train()
     assert model.get_fitting_net().needs_vacuum_descriptor() == vacuum_ref
     compiled = ModelExecutor(model)
 
@@ -248,7 +248,7 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
             "seed": 19,
         },
     }
-    model = get_model(config).to(env.DEVICE).train()
+    model = build(config).to(env.DEVICE).train()
     descriptor = model.get_descriptor()
     activate_blocks(descriptor)
     with torch.no_grad():
@@ -326,7 +326,7 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
         config["fitting_net"].update(neuron=[8, 8], dim_case_embd=3, vacuum_ref=True)
         if has_preset:
             config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
-        model = get_model(config).to(env.DEVICE).train()
+        model = build(config).to(env.DEVICE).train()
         assert model.get_fitting_net().vacuum_ref == has_preset
         if tasks:
             base = tasks["base"]
@@ -393,7 +393,7 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
     config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
     config["descriptor"].update({"channels": 8, "lmax": 2})
     config["fitting_net"].update({"neuron": [8, 8], "vacuum_ref": True})
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     am = model.atomic_model
     assert am.fitting_net.needs_vacuum_descriptor()
 
@@ -421,7 +421,7 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
 def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
     """The evaluation graph and direct inference share the physical input contract."""
     with torch.inference_mode():
-        model = get_model(native_spin_config()).to(env.DEVICE).eval()
+        model = build(native_spin_config()).to(env.DEVICE).eval()
     with torch.no_grad():
         model.get_descriptor().spin.spin_gate.fill_(1.0)
     coord = torch.tensor(
@@ -444,7 +444,7 @@ def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
 
 
 def test_graph_force_loss_trains_descriptor() -> None:
-    model = get_model(_config()).to(env.DEVICE).train()
+    model = build(_config()).to(env.DEVICE).train()
     assert model.get_descriptor().uses_full_neighbors()
     inputs = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
@@ -484,7 +484,7 @@ def test_linear_model_rejects_incompatible_neighborhoods() -> None:
     first = _compressed_config(32)
     first["descriptor"] = EXCHANGE_CONFIG["descriptor"].copy()
     with pytest.raises(ValueError, match=r"full neighbor list.*bounded"):
-        get_model(
+        build(
             {
                 "type": "linear_ener",
                 "type_map": first["type_map"],
@@ -503,7 +503,7 @@ def test_canonical_atom_virial_sums_to_frame(
 ) -> None:
     """The complete source CSR attributes the frame virial to its atoms."""
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    model = get_model(_compressed_config(64)).to(env.DEVICE).eval()
+    model = build(_compressed_config(64)).to(env.DEVICE).eval()
     inputs, graph = compact_sample(model)
     reference = inputs.evaluate(model, {}, do_atomic_virial=True)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
@@ -540,7 +540,7 @@ def test_charge_state_is_per_frame() -> None:
     config = _config()
     config["descriptor"]["add_chg_spin_ebd"] = True
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     activate_charge_projection(model)
     inputs = graph_example(
         model,
@@ -571,7 +571,7 @@ def test_compressed_level_two_matches_autograd(
     """Compare the fused composition against differentiation on the same graph."""
     from deepmd.execution.bindings import forward as make_model
 
-    model = get_model(_compressed_config(channels)).to(env.DEVICE).eval()
+    model = build(_compressed_config(channels)).to(env.DEVICE).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     inputs = graph_example(
@@ -610,7 +610,7 @@ def test_compressed_spin_lowers_match_autograd(
     assert graph_compress.ef_op_available(spin=True)
     config = _compressed_config()
     config["descriptor"]["use_spin"] = [True, False]
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     descriptor = model.get_descriptor()
     descriptor.spin.set_spin_reference(np.array([1.7, 1.0, 1.0]))
     with torch.no_grad():

@@ -19,6 +19,9 @@ from deepmd import (
 from deepmd.checkpoint.tasks import (
     restore_task,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -28,14 +31,11 @@ from deepmd.dpmodel.neighbor.default import (
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -185,7 +185,7 @@ class TestLinearEnerWeights(unittest.TestCase):
             _child(2),
         ]
         references = [
-            get_model({**child, "type_map": _type_map}).to(self.device).eval()
+            build({**child, "type_map": _type_map}).to(self.device).eval()
             for child in children
         ]
         for model, bias in zip(references, ([0.75, -1.0], [0.5, 2.0]), strict=True):
@@ -211,11 +211,11 @@ class TestLinearEnerWeights(unittest.TestCase):
             ([0.3, 0.7], 0.3, 0.7),
         ):
             params = {**config, "weights": weights}
-            model = get_model(params).to(self.device).eval()
+            model = build(params).to(self.device).eval()
             for child, ref in zip(model.atomic_model.models, references, strict=True):
                 child.load_state_dict(ref.atomic_model.state_dict())
             if isinstance(weights, list):
-                state = ModelState(model, model_params=params).state_dict()
+                state = TaskModels(model, model_params=params).state_dict()
                 model = restore_task(state).to(self.device).eval()
             cases.append((model, a, b))
 
@@ -233,7 +233,7 @@ class TestLinearEnerWeights(unittest.TestCase):
 
     def test_child_with_additional_elements(self) -> None:
         """A prefix of a child's type map still has a shorter bias table."""
-        child = get_model({**_child(1), "type_map": [*_type_map, "B"]}).eval()
+        child = build({**_child(1), "type_map": [*_type_map, "B"]}).eval()
         model = (
             LinearEnergyModel(
                 models=[child.atomic_model], type_map=_type_map, weights="sum"
@@ -253,7 +253,7 @@ class TestLinearEnerWeights(unittest.TestCase):
     def test_selected_types_and_exclusions(self) -> None:
         """Only parent exclusions suppress both the child and the output bias."""
         child = (
-            get_model({**_child(1), "type_map": ["H", "O"], "atom_exclude_types": [0]})
+            build({**_child(1), "type_map": ["H", "O"], "atom_exclude_types": [0]})
             .to(self.device)
             .eval()
         )
@@ -298,7 +298,7 @@ class TestLinearEnerWeights(unittest.TestCase):
     def test_ranked_child_neighborhoods(self) -> None:
         """Parent and child exclusions act on opposite sides of prefix selection."""
         types = ["O", "H", "B"]
-        short = get_model(
+        short = build(
             {
                 **_child(1),
                 "type_map": ["B", "O", "H"],
@@ -306,7 +306,7 @@ class TestLinearEnerWeights(unittest.TestCase):
             }
         ).to(self.device)
         short.atomic_model.descriptor.select_ranked_neighbors()
-        wide = get_model(
+        wide = build(
             {
                 **_child(2, sel=4),
                 "type_map": types,
@@ -335,7 +335,7 @@ class TestLinearEnerWeights(unittest.TestCase):
 
     def test_molecular_and_local_terms(self) -> None:
         """Only the local term separates a four-atom molecule into nearest pairs."""
-        molecule = get_model(
+        molecule = build(
             {
                 **_child(1),
                 "type_map": _type_map,
@@ -351,14 +351,14 @@ class TestLinearEnerWeights(unittest.TestCase):
                 },
             }
         ).eval()
-        full = get_model(dpa4_model_config())
+        full = build(dpa4_model_config())
         with self.assertRaisesRegex(
             ValueError, r"complete molecular frames.*full neighbor"
         ):
             LinearEnergyModel(
                 models=[full.atomic_model, molecule.atomic_model], type_map=_type_map
             )
-        local = get_model(
+        local = build(
             {
                 **_child(2, sel=1),
                 "type_map": _type_map[::-1],
@@ -403,7 +403,7 @@ class TestLinearEnergyInputs(unittest.TestCase):
             "weights": "sum",
             "data_stat_protect": 0.125,
         }
-        model = get_model(normalize_model(config)).atomic_model
+        model = build(normalize_model(config)).atomic_model
         model.compute_fitting_input_stats(
             [{"fparam": torch.ones(2, 1), "find_fparam": 1.0}]
         )
@@ -423,9 +423,7 @@ class TestLinearEnergyInputs(unittest.TestCase):
                 self.subTest(fitting=fitting),
                 self.assertRaisesRegex(ValueError, "energy fitting"),
             ):
-                get_model(
-                    {"type": "linear_ener", "type_map": _type_map, "models": [child]}
-                )
+                build({"type": "linear_ener", "type_map": _type_map, "models": [child]})
 
     @patch("deepmd.execution.neighbor.statistics.NeighborStat.measure")
     def test_updated_sel_written_back(self, stats: Mock) -> None:
@@ -467,7 +465,7 @@ class TestLinearEnergyInputs(unittest.TestCase):
         first, second = [m["descriptor"] for m in result["models"]]
         self.assertEqual([d["sel"] for d in first["list"]], [12, [24, 8]])
         self.assertEqual(second["list"][1]["sel"], [8, 0, 24])
-        self.assertTrue(model_uses_bounded_neighbors(get_model(result)))
+        self.assertTrue(model_uses_bounded_neighbors(build(result)))
         self.assertEqual(selector.min_nbor_dist, 0.4)
         self.assertCountEqual(
             [(c.args[2], c.kwargs["mixed_type"]) for c in stats.call_args_list],
@@ -500,7 +498,7 @@ class TestLinearEnergyInputs(unittest.TestCase):
         dpa4, dpa4c = [child["descriptor"] for child in result["models"]]
         self.assertEqual(dpa4["sel"], "auto")
         self.assertNotIn("sel", dpa4c)
-        self.assertFalse(model_uses_bounded_neighbors(get_model(result)))
+        self.assertFalse(model_uses_bounded_neighbors(build(result)))
         self.assertEqual(config, before)
         reader.assert_not_called()
 
@@ -524,10 +522,10 @@ def test_children_reference_the_isolated_atoms_by_the_composition_preset() -> No
         "models": [child, copy.deepcopy(child)],
         "weights": "mean",
     }
-    model = get_model(copy.deepcopy(config))
+    model = build(copy.deepcopy(config))
     assert not any(sub.fitting_net.vacuum_ref for sub in model.atomic_model.models)
     config["preset_out_bias"] = preset
-    model = get_model(config)
+    model = build(config)
     assert all(sub.fitting_net.vacuum_ref for sub in model.atomic_model.models)
 
 

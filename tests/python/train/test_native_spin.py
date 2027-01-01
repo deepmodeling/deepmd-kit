@@ -13,8 +13,8 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     NativeSpinEnergyModel,
@@ -51,7 +51,7 @@ def test_spin_data_requirement(allow_missing: bool) -> None:
     config["spin"]["use_spin"] = [0] if allow_missing else ["Ni"]
     if allow_missing:
         config["spin"]["allow_missing_label"] = True
-    model = get_model(config)
+    model = build(config)
     assert model.spin.use_spin.tolist() == [True, False]
     assert list(model.atomic_model.descriptor.use_spin) == [True, False]
     reqs = get_additional_data_requirement(model, config)

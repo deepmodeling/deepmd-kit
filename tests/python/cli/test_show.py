@@ -17,11 +17,11 @@ from deepmd.config.multi_task import (
     SharedGroup,
     SharedReference,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,
@@ -47,9 +47,7 @@ def inspection_models() -> tuple[dict, dict]:
     first["info"] = {"observed_type": ["H"]}
     second["model_branch_alias"] = ["water"]
     definitions = {"first": first, "second": second}
-    models = {
-        key: get_model(copy.deepcopy(value)) for key, value in definitions.items()
-    }
+    models = {key: build(copy.deepcopy(value)) for key, value in definitions.items()}
     with torch.no_grad():
         for model in models.values():
             model.atomic_model.out_bias[0, 1, 0] = 2.0
@@ -63,7 +61,7 @@ def test_shared_parameters(
 ) -> None:
     """Count a frozen backbone once, while two equal fitting networks count twice."""
     models, params = inspection_models
-    wrapper = ModelState(models, params)
+    wrapper = TaskModels(models, params)
     links = tuple(SharedReference(key, "descriptor") for key in models)
     wrapper.share_params(
         {"backbone": SharedGroup(links)}, dict.fromkeys(models, 0.5), resume=True

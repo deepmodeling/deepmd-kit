@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for the DPA4/SeZM model-type dispatch in PyTorch ``get_model``."""
+"""Tests for the DPA4/SeZM model-type dispatch in PyTorch ``build``."""
 
 import copy
 import unittest
@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -52,10 +52,10 @@ class TestGetModelDPA4(unittest.TestCase):
             "fitting_net": {"seed": 1},
             "bridging_method": "none",
         }
-        direct = get_model(config).to(self.device).eval()
+        direct = build(config).to(self.device).eval()
         model_params = normalize_model(config)
         self.assertEqual(model_params["type"], "dpa4")
-        model = get_model(model_params).to(self.device).eval()
+        model = build(model_params).to(self.device).eval()
         self.assertIsInstance(model, EnergyModel)
         self.assertEqual(model.get_dim_fparam(), 0)
         self.assertEqual(model.get_type_map(), ["O", "H"])
@@ -87,7 +87,7 @@ class TestGetModelDPA4(unittest.TestCase):
         """The Hessian is evaluated on the explicitly conditioned energy surface."""
         config = single_block_config()
         config["descriptor"]["add_chg_spin_ebd"] = True
-        model = get_model(config)
+        model = build(config)
         data = jitter_zero_arrays(model.serialize(), np.random.default_rng(17))
         model = type(model).deserialize(data).to(self.device).eval()
         model.enable_hessian()
@@ -136,19 +136,19 @@ class TestGetModelDPA4(unittest.TestCase):
             if component:
                 raw["descriptor"]["type"] = component
                 raw["fitting_net"]["type"] = f"{component}_ener"
-            self.assertIsInstance(get_model(raw), EnergyModel, msg=alias)
+            self.assertIsInstance(build(raw), EnergyModel, msg=alias)
 
     def test_explicit_mismatching_descriptor_type_raises(self) -> None:
         raw = single_block_config()
         raw["descriptor"]["type"] = "se_e2_a"
         with self.assertRaisesRegex(ValueError, "requires a DPA4/SeZM descriptor"):
-            get_model(raw)
+            build(raw)
 
     def test_explicit_mismatching_fitting_type_raises(self) -> None:
         raw = single_block_config()
         raw["fitting_net"]["type"] = "ener"
         with self.assertRaisesRegex(ValueError, "'dpa4_ener' or 'property'"):
-            get_model(raw)
+            build(raw)
 
     def test_pair_exclusion_scopes(self) -> None:
         """Only matching model and descriptor exclusions avoid a warning."""
@@ -160,7 +160,7 @@ class TestGetModelDPA4(unittest.TestCase):
                     raw["pair_exclude_types"] = pairs
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always", FutureWarning)
-                    model = get_model(raw)
+                    model = build(raw)
                 self.assertEqual(
                     sum(
                         w.category is FutureWarning
@@ -182,7 +182,7 @@ class TestGetModelDPA4(unittest.TestCase):
                 raw["descriptor"]["exclude_types"] = [[0, 1]]
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always", FutureWarning)
-                    model = get_model(normalize_model(raw))
+                    model = build(normalize_model(raw))
                 self.assertEqual(
                     sum(
                         "Using descriptor.exclude_types" in str(w.message)
@@ -193,7 +193,7 @@ class TestGetModelDPA4(unittest.TestCase):
                 self.assertEqual(model.atomic_model.get_pair_exclude_types(), [])
                 raw["pair_exclude_types"] = []
                 with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
-                    get_model(normalize_model(raw))
+                    build(normalize_model(raw))
 
     def test_linear_child_pair_exclusion_warning(self) -> None:
         for native_spin in (False, True):
@@ -209,16 +209,16 @@ class TestGetModelDPA4(unittest.TestCase):
                 if native_spin:
                     model["spin"] = {"use_spin": [True, False], "scheme": "native"}
                 with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
-                    built = get_model(copy.deepcopy(model))
+                    built = build(copy.deepcopy(model))
                 self.assertEqual(built.has_spin(), native_spin)
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
                         "error", "Using descriptor.exclude_types", FutureWarning
                     )
                     model["pair_exclude_types"] = [[0, 1], [1, 1]]
-                    get_model(copy.deepcopy(model))
+                    build(copy.deepcopy(model))
                     model["pair_exclude_types"] = [(1, 1), (1, 0)]
-                    get_model(copy.deepcopy(model))
+                    build(copy.deepcopy(model))
 
     def test_reordered_child_exclusion(self) -> None:
         child = single_block_config(type_map=["O", "C", "H"])
@@ -231,26 +231,26 @@ class TestGetModelDPA4(unittest.TestCase):
         }
         child["descriptor"]["exclude_types"] = [[0, 1]]
         with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
-            get_model(copy.deepcopy(model))
+            build(copy.deepcopy(model))
         child["descriptor"]["exclude_types"] = [[0, 2]]
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "error", "Using descriptor.exclude_types", FutureWarning
             )
-            get_model(copy.deepcopy(model))
+            build(copy.deepcopy(model))
             model["type_map"] = ["O", "H"]
-            get_model(copy.deepcopy(model))
+            build(copy.deepcopy(model))
 
     def test_unsupported_keys_raise(self) -> None:
         """Model construction rejects unsupported LoRA parameters."""
         with self.assertRaisesRegex(NotImplementedError, "`lora` is not supported"):
-            get_model(single_block_config(lora={"rank": 4}))
+            build(single_block_config(lora={"rank": 4}))
 
     def test_preset_out_bias_accepted(self) -> None:
         """A model-level ``preset_out_bias`` reaches the atomic model."""
         raw = single_block_config()
         raw["preset_out_bias"] = {"energy": [None, 1.0]}
-        model = get_model(raw)
+        model = build(raw)
         self.assertEqual(model.atomic_model.preset_out_bias, {"energy": [None, [1.0]]})
 
     def test_native_spin_rejected_by_se_a(self) -> None:
@@ -268,7 +268,7 @@ class TestGetModelDPA4(unittest.TestCase):
             "spin": {"use_spin": [True, False], "scheme": "native"},
         }
         with self.assertRaisesRegex(NotImplementedError, "native spin"):
-            get_model(raw)
+            build(raw)
 
     def test_native_spin_non_dpa4_descriptor_raises(self) -> None:
         """A dpa4-typed config rejects a foreign descriptor (family contract).
@@ -281,7 +281,7 @@ class TestGetModelDPA4(unittest.TestCase):
         raw["descriptor"] = {"type": "se_e2_a"}
         raw["spin"] = {"use_spin": [True, False], "scheme": "native"}
         with self.assertRaisesRegex(ValueError, "DPA4/SeZM descriptor"):
-            get_model(raw)
+            build(raw)
 
     def test_unrelated_construction_error_propagates(self) -> None:
         """An invalid fitting option must retain its specific error."""
@@ -289,4 +289,4 @@ class TestGetModelDPA4(unittest.TestCase):
         raw["spin"] = {"use_spin": [True, False], "scheme": "native"}
         raw["fitting_net"]["bogus_option"] = 1
         with self.assertRaisesRegex(TypeError, "bogus_option"):
-            get_model(raw)
+            build(raw)

@@ -57,14 +57,14 @@ def reference_model(reference: dict) -> DPModel:
     """Construct a model with the weights of the independent calculation."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,
     )
 
-    model = get_model(reference["model"]).to(DEVICE)
+    model = build(reference["model"]).to(DEVICE)
     with torch.no_grad():
         for parameter, values in reference_parameters(model, reference["weights"]):
             parameter.copy_(parameter.new_tensor(values))

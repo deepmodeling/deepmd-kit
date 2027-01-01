@@ -231,24 +231,15 @@ _TRAINING_SWEEPS = {
 
 def _checkpoint_shapes(filename: str) -> list[SweepShape]:
     """Recover shape-defining tables and priors before releasing the CPU weights."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-    from deepmd.execution.checkpoint import (
-        checkpoint_model_params,
-        load_model_state,
-    )
-    from deepmd.options import (
-        DEFAULT_TASK_KEY,
+    from deepmd.checkpoint import (
+        read,
     )
 
-    state = load_model_state(filename)
-    params = checkpoint_model_params(state)
-    branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
+    source = read(filename)
     shapes = []
     with kernel_target(torch.device("cpu")):
-        for task, branch in branches.items():
-            model = get_model(branch, reference_state=state, prefix=f"model.{task}.")
+        for task in source.tasks.names or (None,):
+            model = source.restore(task)
             for shape in collect_model_sweep_specs(model):
                 if shape not in shapes:
                     shapes.append(shape)

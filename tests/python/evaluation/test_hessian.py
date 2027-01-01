@@ -14,8 +14,8 @@ import pytest
 from deepmd.data import (
     open_dataset,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.infer import (
     Session,
@@ -41,7 +41,7 @@ def test_dp_test_optional_hessian(
     params = water_model(precision="float64")
     params["type_map"] = ["H", "O"]
     path = tmp_path / "model.pt"
-    _save_pt_checkpoint(get_model(params), params, str(path))
+    _save_pt_checkpoint(build(params), params, str(path))
     types = np.array([1, 0, 1])
     system = tmp_path / "data"
     system.mkdir()

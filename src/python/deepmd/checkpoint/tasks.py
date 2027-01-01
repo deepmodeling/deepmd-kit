@@ -228,7 +228,7 @@ def check_tensor_layout(
     """
     import torch
 
-    from deepmd.checkpoint.definition import (
+    from deepmd.dpmodel.definition import (
         MODEL_VERSION,
     )
 
@@ -289,46 +289,19 @@ def _contact_history(models: torch.nn.ModuleDict, key: str) -> bool:
 
 def restore_task(state: dict[str, Any]) -> torch.nn.Module:
     """Build one selected definition and strictly load its named tensors."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.checkpoint.definition import (
+        restore_definition,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel import (
+        build,
+    )
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
 
     definition = state["_extra_state"]["model_params"]
-    model = get_model(definition, reference_state=state)
-    wrapper = ModelState(model)
+    model = build(restore_definition(definition, state, f"model.{DEFAULT_TASK_KEY}."))
+    wrapper = TaskModels(model)
     check_tensor_layout(wrapper.model, state)
     wrapper.load_state_dict(state)
     return model
-
-
-def bind_references(
-    models: dict[str, torch.nn.Module], references: Mapping[str, str]
-) -> None:
-    """Bind each selected use to the first available member of its saved group.
-
-    A canonical owner can be absent when only a subset of tasks is restored.
-    Use the archived paths, never equality of weights or shared storage, to
-    decide which parameters and buffers must remain the same object.
-    """
-    owners = {}
-    for name in dict.fromkeys((*references.values(), *references)):
-        _, task, path = name.split(".", 2)
-        if task not in models:
-            continue
-        module, _, field = path.rpartition(".")
-        parent = models[task].get_submodule(module)
-        tensor = getattr(parent, field)
-        owner = owners.setdefault(references.get(name, name), tensor)
-        if owner is tensor:
-            continue
-        if (
-            type(owner) is not type(tensor)
-            or owner.dtype != tensor.dtype
-            or owner.shape != tensor.shape
-            or owner.requires_grad != tensor.requires_grad
-        ):
-            raise ValueError(f"Incompatible shared checkpoint tensor at {name!r}.")
-        setattr(parent, field, owner)

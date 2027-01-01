@@ -17,8 +17,8 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -49,7 +49,7 @@ def test_periodic_site_ties(tmp_path: Path) -> None:
     config = copy.deepcopy(SPIN_DPA3_DATA)
     config["descriptor"]["repflow"].update(e_sel=2, a_sel=2)
     config["spin"]["virtual_scale"] = [1.0]
-    model = get_model(config).to(DEVICE).eval()
+    model = build(config).to(DEVICE).eval()
     path = tmp_path / "spin.pt"
     checkpoint.write(path, model)
 
@@ -119,7 +119,7 @@ def test_magnetic_checkpoint(
     """A different cell, permutation and moment in the tail must reach the model."""
     config = copy.deepcopy(SPIN_CONFIG)
     config["fitting_net"].update(numb_fparam=1, default_fparam=[0.5], numb_aparam=2)
-    model = build_response_model() if native else get_model(config).eval()
+    model = build_response_model() if native else build(config).eval()
     path = tmp_path / "spin.pt"
     checkpoint.write(path, model)
     positions = np.asarray(COORD).reshape(-1, 3)
@@ -192,7 +192,7 @@ def test_deployed_virtual_sites(tmp_path: Path) -> None:
 
     config = copy.deepcopy(SPIN_CONFIG)
     config["fitting_net"].update(numb_fparam=1, default_fparam=[0.5], numb_aparam=2)
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     path = deploy.freeze(model, tmp_path / "spin.pt2").path
     positions = np.array([[0.0, 0.0, 0.0], [6.1, 0.0, 0.0]])
     moments = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])

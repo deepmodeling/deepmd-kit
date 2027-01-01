@@ -45,8 +45,8 @@ def test_projected_hessian_training(preset: str) -> None:
     from deepmd.config.presets import (
         expand_model_preset,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.neighbor.graph_builder import (
         build_neighbor_graph_for_method,
@@ -80,7 +80,7 @@ def test_projected_hessian_training(preset: str) -> None:
     )
     if params["descriptor"]["type"] == "dpa4":
         params["descriptor"]["sel"] = [32, 32]
-    model = get_model(params).cpu().eval()
+    model = build(params).cpu().eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=dtype
     )
@@ -413,8 +413,8 @@ def test_curvature_follows_coordinate_precision() -> None:
     from deepmd import (
         execution,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.runtime import (
         env,
@@ -426,7 +426,7 @@ def test_curvature_follows_coordinate_precision() -> None:
         predict,
     )
 
-    model = get_model(se_a_water_model()).cpu().eval()
+    model = build(se_a_water_model()).cpu().eval()
     direction_dtype = env.GLOBAL_PT_FLOAT_PRECISION
     dtype = torch.float32 if direction_dtype == torch.float64 else torch.float64
     coord = torch.tensor(
@@ -459,8 +459,8 @@ def test_joint_curvature_restores_both_cartesian_axes() -> None:
     from deepmd import (
         execution,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.structures import (
         AtomicFrames,
@@ -469,7 +469,7 @@ def test_joint_curvature_restores_both_cartesian_axes() -> None:
         predict,
     )
 
-    model = get_model(se_a_water_model()).cpu().eval()
+    model = build(se_a_water_model()).cpu().eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=torch.float64
     ).expand(2, -1, -1)

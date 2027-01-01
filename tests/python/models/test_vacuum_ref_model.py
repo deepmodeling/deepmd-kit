@@ -4,8 +4,8 @@
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -30,7 +30,7 @@ def test_isolated_atoms_and_reference_subtraction(descriptor: dict) -> None:
     """Reference subtraction and bias folding agree for isolated atoms and clusters."""
 
     def model(vacuum_ref: bool, preset: bool = True) -> EnergyModel:
-        potential = get_model(
+        potential = build(
             {
                 "type_map": TYPE_MAP,
                 "descriptor": {

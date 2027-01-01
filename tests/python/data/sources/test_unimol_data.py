@@ -17,15 +17,15 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
 from deepmd.data.lmdb.unimol import (
     convert_unimol_lmdb,
     read_unimol_lmdb,
+)
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_ELEMENTS,
@@ -127,7 +127,7 @@ class TestUniMolDataConversion(unittest.TestCase):
         tokens = unimol_vocabulary()
         carbon = tokens.index("C")
         tokens[0], tokens[carbon] = tokens[carbon], tokens[0]
-        model = get_model(
+        model = build(
             {
                 "type_map": type_map,
                 "descriptor": {

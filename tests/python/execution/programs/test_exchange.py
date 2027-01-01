@@ -9,11 +9,11 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph.selection import (
     ordered_edge_view,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -79,7 +79,7 @@ def _arguments(
 @pytest.mark.native_cpu_ci
 def test_border_program_round_trip(tmp_path: Path) -> None:
     """Self exchange must reproduce the periodic image owners on all outputs."""
-    model = get_model(copy.deepcopy(EXCHANGE_CONFIG)).to(DEVICE).eval()
+    model = build(copy.deepcopy(EXCHANGE_CONFIG)).to(DEVICE).eval()
 
     # In a ten-angstrom cell each atom sees only the other atom's image.
     # Distinct species make a reversed exchange visible in the energy.
@@ -151,7 +151,7 @@ def test_graph_with_comm_n_local_is_separate_device_input() -> None:
     """Owned-node reductions use a device count and atom parameters use all rows."""
     config = copy.deepcopy(DPA2_CONFIG)
     config["fitting_net"]["numb_aparam"] = 1
-    model = get_model(config).eval()
+    model = build(config).eval()
     # Site three is part of the connected cluster. Removing it from the
     # owned prefix changes the reduction while the same two ghosts exchange.
     nlocal, nghost = 4, 2
@@ -207,7 +207,7 @@ def test_native_spin_graph_lower_takes_border_plan(
         config.pop("type")
         config["spin"] = {"use_spin": [True, False], "scheme": "native"}
     config["descriptor"]["n_blocks"] = blocks
-    model = get_model(config).to(DEVICE).eval()
+    model = build(config).to(DEVICE).eval()
     assert model.atomic_model.has_message_passing_across_ranks() is reads_border
     sample = graph_example(
         model,

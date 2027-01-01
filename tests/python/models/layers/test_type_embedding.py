@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 
 from ....cases.models.dpa4 import (
@@ -143,7 +143,7 @@ def test_element_tables_keep_their_learned_projections() -> None:
     """Node and edge tables have distinct projections of the same fixed inputs."""
     definition = dpa4_model_config()
     definition["descriptor"].update(use_env_seed=True, use_element_prior=True)
-    model = get_model(definition)
+    model = build(definition)
     descriptor = model.get_descriptor()
     node = descriptor.type_embedding
     edge = descriptor.env_seed_embedding.env_type_embed

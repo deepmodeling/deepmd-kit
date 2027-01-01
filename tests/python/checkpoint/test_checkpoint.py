@@ -20,15 +20,11 @@ from deepmd.checkpoint.definition import (
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
 )
-from deepmd.config.multi_task import (
-    SharedGroup,
-    SharedReference,
+from deepmd.dpmodel import (
+    build,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.infer import (
     open_session,
@@ -86,8 +82,8 @@ def test_pt_expt_versioned_preset(
 
     name = "dpa4c-nano-v20261111"
     params = {"preset": name, "type_map": ["H", "O"]}
-    model = get_model(params)
-    state = ModelState({"full": model, "partial": get_model(params)}).state_dict()
+    model = build(params)
+    state = TaskModels({"full": model, "partial": build(params)}).state_dict()
     extra = state["_extra_state"]
     extra.pop("model_version")
     branches = extra["model_params"]["model_dict"]
@@ -117,7 +113,7 @@ def test_pt_expt_attention_mode(tmp_path: Path, options: dict[str, str]) -> None
         "descriptor": {"type": "se_atten", **geometry},
         "fitting_net": {},
     }
-    state = ModelState(get_model(definition)).state_dict()
+    state = TaskModels(build(definition)).state_dict()
     extra = state["_extra_state"]
     extra.pop("model_version")
     extra["model_params"]["descriptor"] = {
@@ -140,8 +136,8 @@ def test_pt_expt_scalar_les_width(tmp_path: Path) -> None:
     """Decode a v3 scalar LES width into its 1D axis and reject it in v4."""
     config = long_range_model_config("les")
     config["long_range"]["kernel"]["precision"] = "float64"
-    model = get_model(config).cpu()
-    state = ModelState(model, config).state_dict()
+    model = build(config).cpu()
+    state = TaskModels(model, config).state_dict()
     key = "model.Default.atomic_model.long_range.kernel.log_alpha"
     assert state[key].shape == (1,)
     assert state[key].dtype == torch.float64
@@ -173,9 +169,7 @@ def test_hybrid_requires_saved_slot_cutoff(tmp_path: Path) -> None:
         "weights": "sum",
         "models": [term],
     }
-    state = ModelState(
-        {"cn": get_model(model)}, {"model_dict": {"cn": model}}
-    ).state_dict()
+    state = TaskModels({"cn": build(model)}, {"model_dict": {"cn": model}}).state_dict()
     branch = state["_extra_state"]["model_params"]["model_dict"]["cn"]
     assert branch["models"][0]["descriptor"].pop("_slot_cutoff") == "child"
     path = tmp_path / "incomplete.pt"
@@ -311,14 +305,14 @@ def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
         "model_branch_alias": ["ion"],
         "descriptor": {**config["descriptor"], "default_chg_spin": [2.0, 3.0]},
     }
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     descriptor = model.get_descriptor()
     activate_blocks(descriptor)
     with torch.no_grad():
         descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.1)
-    neutral = get_model(config).cpu().eval()
+    neutral = build(config).cpu().eval()
     neutral.load_state_dict(model.state_dict())
-    state = ModelState(
+    state = TaskModels(
         {"charged": model, "neutral": neutral},
         {
             "model_dict": {
@@ -333,9 +327,9 @@ def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
     source = TrainingSource.from_path(path, mode="finetune")
     selected, _, name = source.select_finetune_head("ion")
     restored, _ = selected.restore_finetune_model(name)
-    initialized = get_model(charged).cpu()
+    initialized = build(charged).cpu()
     TrainingSource.from_path(path, mode="init").restore_weights(
-        ModelState({"charged": initialized, "neutral": get_model(config)})
+        TaskModels({"charged": initialized, "neutral": build(config)})
     )
     frames = AtomicFrames(np.array([[0.0, 0, 0], [1.0, 0, 0]]), [0, 1])
     outputs = ("energy", "force", "virial")
@@ -357,7 +351,7 @@ def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
 def test_task_names_do_not_classify_weights() -> None:
     """Only a component path can identify type tables or expert parameters."""
     names = ("mapping_list", "task_bias", "expert_router")
-    models = ModelState({name: _build_model_and_params()[0] for name in names})
+    models = TaskModels({name: _build_model_and_params()[0] for name in names})
     state = models.state_dict()
     source = TrainingSource("source.pt", "init", {}, state)
     source.restore_weights(models)
@@ -379,9 +373,21 @@ def test_pt_expt_shared_tasks(tmp_path: Path) -> None:
         "assigned": {**params, "preset_out_bias": {"energy": [1.0, 2.0]}},
         "fitted": {**params, "model_branch_alias": ["Default"], "task": None},
     }
-    models = ModelState({name: get_model(data) for name, data in tasks.items()})
-    shared = SharedGroup(tuple(SharedReference(key, "descriptor") for key in tasks))
-    models.share_params({"features": shared}, dict.fromkeys(tasks, 1.0))
+    models = build(
+        {
+            "shared_dict": {"features": params["descriptor"]},
+            "model_dict": {
+                key: {**data, "descriptor": "features"} for key, data in tasks.items()
+            },
+        }
+    )
+    assigned, fitted = models.values()
+    assert next(assigned.get_descriptor().parameters()) is next(
+        fitted.get_descriptor().parameters()
+    )
+    assert next(assigned.get_fitting_net().parameters()) is not next(
+        fitted.get_fitting_net().parameters()
+    )
     state = models.state_dict()
     extra = state["_extra_state"]
     extra.pop("model_version")
@@ -416,8 +422,8 @@ def test_pt_expt_shared_tasks(tmp_path: Path) -> None:
 def test_shared_checkpoint_round_trip(tmp_path: Path) -> None:
     """A task may reference an unselected owner's weights but own its readout."""
     params = model_params()
-    model = get_model(params)
-    models = {"source": model, "target": get_model(params), "peer": get_model(params)}
+    model = build(params)
+    models = {"source": model, "target": build(params), "peer": build(params)}
     for name in ("target", "peer"):
         models[name].atomic_model.descriptor = model.get_descriptor()
     models["target"].get_fitting_net().load_state_dict(
@@ -481,7 +487,7 @@ def test_checkpoint_with_single_precision_interface(tmp_path: Path) -> None:
     params = model_params()
     for field in ("descriptor", "fitting_net"):
         params[field]["precision"] = "default"
-    source = get_model(params).float()
+    source = build(params).float()
     path = tmp_path / "single.pt"
     write(path, source)
     restored = read(path).restore()
@@ -494,7 +500,7 @@ def test_failed_write_preserves_previous_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Validate staged values before replacing a readable model."""
-    model = get_model(model_params())
+    model = build(model_params())
     path = tmp_path / "snapshot.pt"
     write(path, model)
     before = path.read_bytes()
@@ -512,7 +518,7 @@ def test_failed_write_preserves_previous_snapshot(
         read(malformed).restore()
     with pytest.raises(ValueError, match=r"torch\.int32"):
         TrainingSource.load(init_model=str(malformed)).restore_weights(
-            ModelState(model)
+            TaskModels(model)
         )
     with pytest.raises(ValueError, match=r"torch\.int32"):
         write(path, state)

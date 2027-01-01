@@ -362,8 +362,8 @@ def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None
         MODEL_PRESETS,
         expand_model_preset,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.contract import (
         CanonicalStatus,
@@ -400,7 +400,7 @@ def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None
         }
         if with_spin:
             raw["spin"] = {"scheme": "native:orbit", "use_spin": [True, False]}
-        model = get_model(expand_model_preset(raw)).to("cpu").eval()
+        model = build(expand_model_preset(raw)).to("cpu").eval()
         desc = model.atomic_model.fused_decomposition()[0].descriptor
         assert supports_compression_profile(desc), (preset, with_spin)
         assert cuda_shape_available(desc), (preset, with_spin)
@@ -415,13 +415,13 @@ def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None
     custom["type_map"] = ["O", "H"]
     custom["descriptor"].update(lmax=4, rcut=3.0, seed=7)
     custom["fitting_net"]["seed"] = 7
-    custom_single = get_model(custom).cpu().eval().atomic_model.descriptor
+    custom_single = build(custom).cpu().eval().atomic_model.descriptor
     assert supports_compression_profile(custom_single)
     assert cuda_shape_available(custom_single) is extended
     assert graph_operator_eligible(custom_single) is extended
 
     custom["descriptor"].update(n_blocks=2, rcut=[3.0, 2.5])
-    custom_duo = get_model(custom).cpu().eval()
+    custom_duo = build(custom).cpu().eval()
     route = resolve_canonical_lower(custom_duo, as_compressed=True)
     if extended:
         assert route.status is CanonicalStatus.SELECTED, route

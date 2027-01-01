@@ -8,8 +8,8 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     SpinModel,
@@ -54,20 +54,20 @@ def test_spin_hybrid_protection() -> None:
     training = {"numb_steps": 1, "training_data": {"systems": "dataset"}}
     hybrid["env_protection"] = -1.5
     with pytest.raises(ValueError, match="env_protection"):
-        get_model(model)
+        build(model)
     hybrid["env_protection"] = 0.0
     explicit = normalize({"model": model, "training": training})["model"]
-    assert get_model(explicit).get_descriptor().get_env_protection() == 0.0
+    assert build(explicit).get_descriptor().get_env_protection() == 0.0
     del hybrid["env_protection"]
     restart = normalize({"model": model, "training": training}, recorded=explicit)
-    assert get_model(restart["model"]).get_descriptor().get_env_protection() == 0.0
-    assert get_model(model).get_descriptor().get_env_protection() == 1e-6
+    assert build(restart["model"]).get_descriptor().get_env_protection() == 0.0
+    assert build(model).get_descriptor().get_env_protection() == 1e-6
 
 
 @pytest.mark.usefixtures("deterministic_reductions")
 def test_spin_neighbors_are_selected_before_exclusions() -> None:
     """An excluded site occupies a slot even when a farther site lies in range."""
-    model = get_model(_spin_dpa1_config())
+    model = build(_spin_dpa1_config())
     atype = np.array([[0, 1, 0]])
     spin = np.zeros((1, 3, 3))
     spin[:, :, 1] = 1.0
@@ -96,7 +96,7 @@ def test_periodic_spin_statistics_follow_physical_images() -> None:
     config["spin"]["virtual_scale"] = [1.0]
     config["descriptor"].update(sel=2, rcut_smth=1.5, env_protection=1e-6)
     config["pair_exclude_types"] = [[0, 1]]
-    model = get_model(config)
+    model = build(config)
     delta = 2.0**-22
     coord = np.zeros((3, 3, 3))
     coord[:, :, 0] = [0.5, 7.5, 6.0]
@@ -141,7 +141,7 @@ def test_periodic_spin_statistics_follow_physical_images() -> None:
 def test_virtual_atom_spin_scheme_is_refused() -> None:
     """DPA4C accepts native magnetic moments but not virtual spin sites."""
     with pytest.raises(ValueError, match=r"require a native spin model.*deepspin"):
-        get_model(
+        build(
             {
                 "type_map": ["Ni", "O"],
                 "spin": {"use_spin": [True, False]},

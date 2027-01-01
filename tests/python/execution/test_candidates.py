@@ -9,8 +9,8 @@ from deepmd import (
     checkpoint,
     execution,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -70,7 +70,7 @@ def test_periodic_candidates() -> None:
 
 def test_full_search_inclusive_cutoff() -> None:
     """Keep exactly the two self images on the x faces across batch sizes."""
-    model = get_model(_config()).to(DEVICE).eval()
+    model = build(_config()).to(DEVICE).eval()
     evaluate = execution.bind(
         model, execution.Request(("force",)), execution.Target(DEVICE)
     )
@@ -91,7 +91,7 @@ def test_full_search_inclusive_cutoff() -> None:
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_periodic_cutoff_rounds_at_the_source_image(dtype: torch.dtype) -> None:
     """Adding the shift to the source can round only one direction onto the cutoff."""
-    model = get_model(_config()).to(DEVICE).eval()
+    model = build(_config()).to(DEVICE).eval()
     evaluate = execution.bind(
         model, execution.Request(("force",)), execution.Target(DEVICE)
     )

@@ -19,8 +19,8 @@ from deepmd.deploy.freezer import (
 from deepmd.deploy.package import (
     inspect,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -51,7 +51,7 @@ pytestmark = pytest.mark.cpu_ci
 @pytest.mark.parametrize("compress", [False, True])
 def test_dpa4c_site_responses(tmp_path: Path, compress: bool) -> None:
     """Test the full-precision model and the FP32 table without optional terms."""
-    model = get_model(_compressed_config() if compress else _config()).cpu().eval()
+    model = build(_compressed_config() if compress else _config()).cpu().eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.1, 0.2, 0.3], [0.1, 1.3, 0.2]]],
         dtype=torch.float64,
@@ -79,7 +79,7 @@ def test_dynamic_charge_spin(tmp_path: Path) -> None:
     """Explicit conditions apply per frame even after evaluating the default state."""
     config = _compressed_config()
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[2, 3])
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     activate_charge_projection(model)
     frozen = freeze_frames(model, tmp_path / "charged.pt2")
     assert frozen.package.info.default_values["charge_spin"] == (2, 3)
@@ -106,7 +106,7 @@ def test_rejected_reference_fold(tmp_path: Path) -> None:
     config = copy.deepcopy(SMALL_DPA1_CONFIG)
     config["fitting_net"]["vacuum_ref"] = True
     config["preset_out_bias"] = PRESET
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     model.restore_neighborhood(True)
     atomic = model.atomic_model
     descriptor = atomic.descriptor
@@ -151,7 +151,7 @@ def test_compiler_error_preserves_source(
     config["fitting_net"].update(vacuum_ref=True, dim_case_embd=3)
     config["type_map"] = ["O", "H"]
     config["preset_out_bias"] = PRESET
-    model = get_model(config).cpu().train()
+    model = build(config).cpu().train()
     model.get_fitting_net().set_case_embd(1)
     inputs = copy.deepcopy(model.state_dict())
     failure = RuntimeError("compiler failed")

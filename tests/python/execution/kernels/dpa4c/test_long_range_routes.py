@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.contract import (
     resolve_canonical_lower,
@@ -275,7 +275,7 @@ def test_the_route_tuner_measures_the_charge_network(
     config["long_range"]["charge_net"].update(
         activation_function="silu", resnet_dt=False
     )
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     model.atomic_model.enable_compression(0.5)
     learned, _ = model.atomic_model.fused_decomposition()
     energy_key = fitting_routes.network_key(learned.fitting_net)

@@ -15,15 +15,15 @@ from deepmd import (
     execution,
     infer,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
     DEFAULT_TRUNCATION,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -87,7 +87,7 @@ def _set_edges(clamp: torch.nn.Module, edges: np.ndarray) -> None:
 
 def _make_sensitive_model(config: dict | None = None) -> torch.nn.Module:
     """Perturb zero residual projections so the learned energy responds to geometry."""
-    model = get_model(copy.deepcopy(ZBL_CONFIG if config is None else config))
+    model = build(copy.deepcopy(ZBL_CONFIG if config is None else config))
     learned = model.atomic_model.models[0]
     if isinstance(learned.descriptor, DescrptDPA4):
         learned.descriptor = message_sensitive_descriptor(learned.descriptor, seed=3)
@@ -96,15 +96,13 @@ def _make_sensitive_model(config: dict | None = None) -> torch.nn.Module:
 
 def test_incomplete_contact_record(tmp_path: Path) -> None:
     """A complete checkpoint requires inference edges and training history."""
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
 
     config = copy.deepcopy(ZBL_CONFIG)
     del config["bridging_clamp"], config["bridging_truncation"]
-    state = ModelState(
-        get_model(copy.deepcopy(config)), model_params=config
-    ).state_dict()
+    state = TaskModels(build(copy.deepcopy(config)), model_params=config).state_dict()
     checkpoint = tmp_path / "model.pt"
     for field in ("edges", "contacts"):
         key = next(k for k in state if k.endswith(f".contact_clamp.{field}"))
@@ -231,7 +229,7 @@ class TestZBLBridgingTorch:
         config = copy.deepcopy(ZBL_CONFIG)
         for key in ("bridging_method", "bridging_truncation", "bridging_clamp"):
             config.pop(key)
-        state = get_model(config).atomic_model.state_dict()
+        state = build(config).atomic_model.state_dict()
         assert not any("contact_clamp" in key for key in state)
         version = "descriptor.version_tensor"
         for revision in (state[version], torch.full_like(state[version], 1.2)):
@@ -250,7 +248,7 @@ class TestZBLBridgingTorch:
     def test_unbridged_record_before_the_clamp_loads(self) -> None:
         """An unbridged record with an empty window loads and adopts the latest."""
         config = {k: v for k, v in ZBL_CONFIG.items() if not k.startswith("bridging_")}
-        record = get_model(config).get_descriptor().serialize()
+        record = build(config).get_descriptor().serialize()
         record["@version"] = 1.3
         record["config"].update(
             contact_clamp=None, inner_clamp_f_inner=None, inner_clamp_f_outer=None
@@ -414,7 +412,7 @@ def test_bridging_defaults() -> None:
     cfg = copy.deepcopy(ZBL_CONFIG)
     cfg.pop("bridging_truncation")
     cfg.pop("bridging_clamp")
-    learned, analytical = get_model(cfg).atomic_model.models
+    learned, analytical = build(cfg).atomic_model.models
     assert analytical.potential.truncation == DEFAULT_TRUNCATION
     clamp = learned.descriptor.contact_clamp
     assert clamp.inner == DEFAULT_CLAMP
@@ -426,7 +424,7 @@ def test_bridging_defaults() -> None:
     )
 
     cfg["bridging_clamp"] = None
-    learned, analytical = get_model(cfg).atomic_model.models
+    learned, analytical = build(cfg).atomic_model.models
     assert learned.descriptor.contact_clamp is None
     assert analytical.potential.truncation == DEFAULT_TRUNCATION
 
@@ -444,10 +442,8 @@ def test_property_contact_geometry(preset: str) -> None:
     head = {"type": "property", "property_name": "gap", "seed": 11}
     custom = {**config, "bridging_clamp": 0.65, "bridging_support": 2}
     with pytest.raises(ValueError, match="contact_clamp"):
-        get_model(
-            {**custom, "descriptor": {"contact_clamp": 0.85}, "fitting_net": head}
-        )
-    clamp = get_model({**custom, "fitting_net": head}).get_descriptor().contact_clamp
+        build({**custom, "descriptor": {"contact_clamp": 0.85}, "fitting_net": head})
+    clamp = build({**custom, "fitting_net": head}).get_descriptor().contact_clamp
     assert (clamp.inner, clamp.support) == (0.65, 2)
     shared = _make_sensitive_model(config)
     gaps = []
@@ -457,8 +453,8 @@ def test_property_contact_geometry(preset: str) -> None:
         ({"bridging_clamp": None}, True, False),
     ):
         params = {**config, **options}
-        energy = get_model(params) if options else shared
-        prop = get_model({**params, "fitting_net": head}).cpu().eval()
+        energy = build(params) if options else shared
+        prop = build({**params, "fitting_net": head}).cpu().eval()
         prop.get_descriptor().share_params(
             shared.get_descriptor(), shared_level=0, resume=True
         )
@@ -477,7 +473,7 @@ def test_bridged_metadata_carries_charge_spin_dim(tmp_path: Path) -> None:
     """The bridged archive declares the charge-spin input of its learned child."""
     config = copy.deepcopy(ZBL_CONFIG)
     config["descriptor"]["add_chg_spin_ebd"] = True
-    model = get_model(config).to(torch.device("cpu")).eval()
+    model = build(config).to(torch.device("cpu")).eval()
     path = tmp_path / "bridged.pt2"
     request = execution.Request(outputs=("energy",))
     deploy.freeze(

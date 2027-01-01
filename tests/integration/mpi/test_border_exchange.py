@@ -292,11 +292,11 @@ def test_open_charge_sources(partition: MPI.Comm) -> None:
     from deepmd import (
         execution,
     )
+    from deepmd.dpmodel import (
+        build,
+    )
     from deepmd.dpmodel.long_range import (
         COULOMB_CONSTANT,
-    )
-    from deepmd.execution.bindings.factory import (
-        get_model,
     )
     from deepmd.structures import (
         AtomicFrames,
@@ -311,7 +311,7 @@ def test_open_charge_sources(partition: MPI.Comm) -> None:
 
     config = _config("les")
     config["pair_exclude_types"] = [[0, 1]]
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     _set_constant_charges(model.atomic_model, np.array([[1.0], [-1.0]]))
     bias = model.atomic_model.long_range.charge_net.bias_atom_e.requires_grad_()
     request = execution.Request(
@@ -409,8 +409,8 @@ def test_multilayer_force_training_after_migration(
     from deepmd import (
         execution,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.structures import (
         AtomicFrames,
@@ -431,7 +431,7 @@ def test_multilayer_force_training_after_migration(
             "spin": {"use_spin": [True, False], "scheme": "native:exchange"},
         }
     )
-    model = get_model(config).eval()
+    model = build(config).eval()
     device = torch.device("cpu")
     generator = torch.Generator(device=device).manual_seed(2024)
     parameters = tuple(p for p in model.parameters() if p.requires_grad)

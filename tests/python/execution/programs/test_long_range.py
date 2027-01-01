@@ -5,14 +5,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     K_GRID,
     build_neighbor_graph,
     build_pair_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -178,7 +178,7 @@ def test_coordinate_evaluation_matches_pair_graph(
     config = _config(kernel, constraint=None if source is None else {"source": source})
     if source == "charge_spin":
         config["descriptor"]["add_chg_spin_ebd"] = True
-    long_range = get_model(config).atomic_model.long_range.eval()
+    long_range = build(config).atomic_model.long_range.eval()
     if source == "charge_spin":
         long_range.fold_charge_state([2.0, 1.0])
     rng = np.random.default_rng(7)

@@ -11,8 +11,8 @@ import pytest
 from deepmd.device import (
     to_torch_tensor,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     SpinModel,
@@ -27,7 +27,7 @@ def _make_spin_model(default: list[float] | None = None) -> SpinModel:
     fitting = {"type": "ener", "neuron": [4], "seed": GLOBAL_SEED}
     if default is not None:
         fitting.update(numb_fparam=len(default), default_fparam=default)
-    return get_model(
+    return build(
         {
             "type_map": ["Ni", "O"],
             "spin": {"use_spin": [True, False], "virtual_scale": [0.314]},

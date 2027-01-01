@@ -9,11 +9,11 @@ match the evaluation with the list built at ``rcut``.
 import numpy as np
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 
 from ....cases.data.graphs import (
@@ -27,7 +27,7 @@ from .neighbor_models import (
 def test_overcut_matches_canonical() -> None:
     config = model_config("se_r")
     config["descriptor"]["sel"] = [46, 92, 4]
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     coord = 5.5 * np.random.default_rng(20240131).random((1, 6, 3))
     atype = np.array([[0, 0, 1, 1, 2, 2]])
     cell = 6.0 * np.eye(3)[None]

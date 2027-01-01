@@ -66,11 +66,11 @@ def pretrained(tmp_path: Path) -> str:
     """Create two different descriptors so selecting the first task is observable."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
 
     params = {}
@@ -91,9 +91,9 @@ def pretrained(tmp_path: Path) -> str:
     params["selected"]["model_branch_alias"] = ["Source"]
     params["selected"]["descriptor"]["exclude_types"] = [[0, 0]]
     params["selected"]["pair_exclude_types"] = [[1, 1]]
-    models = {name: get_model(config) for name, config in params.items()}
+    models = {name: build(config) for name, config in params.items()}
     path = tmp_path / "source.pt"
-    state = ModelState(models, {"model_dict": params}).state_dict()
+    state = TaskModels(models, {"model_dict": params}).state_dict()
     torch.save({"model": state}, path)
     return str(path)
 

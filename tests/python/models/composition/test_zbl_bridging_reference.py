@@ -17,12 +17,12 @@ from deepmd import (
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.execution.bindings.atomic_model import (
     InnerPotentialAtomicModel,
     LinearEnergyAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -59,7 +59,7 @@ def test_single_precision_bridge() -> None:
     config = copy.deepcopy(ZBL_CONFIG)
     for component in ("descriptor", "fitting_net"):
         config[component]["precision"] = "float32"
-    model = get_model(config)
+    model = build(config)
     inner = model.atomic_model.models[1]
     assert inner.potential.pair_table.dtype == torch.float32
     restored = type(inner).deserialize(inner.serialize())
@@ -69,7 +69,7 @@ def test_single_precision_bridge() -> None:
 def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
     """Check the analytical energy against all open-boundary pairs and restored weights."""
     coord, atype, box = _close_pair_inputs()
-    model = get_model(ZBL_CONFIG)
+    model = build(ZBL_CONFIG)
     atomic = model.atomic_model
     learned, inner = atomic.models
     assert isinstance(atomic, LinearEnergyAtomicModel)
@@ -99,7 +99,7 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
         atol=1e-10,
     )
     periodic = model(coords, types, box=cells)
-    nlh = get_model({**ZBL_CONFIG, "bridging_method": "nlh"})
+    nlh = build({**ZBL_CONFIG, "bridging_method": "nlh"})
     nlh_energy = nlh(coords, types, box=cells)["energy"]
     assert abs((periodic["energy"] - nlh_energy).item()) > 1e-6
     for mode, source in (("ZBL", model), ("NLH", nlh)):
@@ -147,7 +147,7 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
 def test_bridged_preset_belongs_to_output_statistics() -> None:
     cfg = copy.deepcopy(ZBL_CONFIG)
     cfg["preset_out_bias"] = {"energy": {"Ni": 2.0, "O": 1.0}}
-    model = get_model(cfg)
+    model = build(cfg)
     am = model.atomic_model
     assert am.preset_out_bias == {"energy": [[2.0], [1.0]]}
     coord, atype, box = _close_pair_inputs()
@@ -178,7 +178,7 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
 
 def test_conditioning_and_exclusions() -> None:
     """The bridge exposes all inputs and exclusions of the physical model."""
-    plain = get_model(ZBL_CONFIG)
+    plain = build(ZBL_CONFIG)
     assert plain.atomic_model.atom_exclude_types == []
     assert plain.atomic_model.pair_exclude_types == []
     assert not plain.has_chg_spin_ebd() and plain.get_dim_chg_spin() == 0
@@ -186,7 +186,7 @@ def test_conditioning_and_exclusions() -> None:
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1.0, 2.0])
     config["pair_exclude_types"] = [[0, 1]]
     config["atom_exclude_types"] = [1]
-    model = get_model(config)
+    model = build(config)
     assert model.has_chg_spin_ebd()
     assert model.get_dim_chg_spin() == 2
     assert model.get_default_chg_spin() == [1.0, 2.0]
@@ -208,7 +208,7 @@ def test_bridged_spin_consumer() -> None:
         "spin": {"use_spin": [True, False], "scheme": "native:exchange"},
         "pair_exclude_types": [[0, 1]],
     }
-    atomic = get_model(config).atomic_model
+    atomic = build(config).atomic_model
     learned, inner = atomic.models
     assert atomic.supports_native_spin()
     assert not inner.supports_native_spin()
@@ -220,7 +220,7 @@ def test_bridged_frame_parameters() -> None:
     """The analytical child preserves the learned model's frame defaults."""
     config = copy.deepcopy(ZBL_CONFIG)
     config["fitting_net"].update(numb_fparam=3, default_fparam=[0.1, 0.2, 0.3])
-    bridged = get_model(config)
+    bridged = build(config)
     assert bridged.get_dim_fparam() == 3
     assert bridged.has_default_fparam()
     assert bridged.get_default_fparam() == [0.1, 0.2, 0.3]
@@ -228,7 +228,7 @@ def test_bridged_frame_parameters() -> None:
 
 def test_set_by_statistic_fits_raw_labels() -> None:
     """Set-by-statistic fits raw labels independently of both child energies."""
-    model = get_model(copy.deepcopy(ZBL_CONFIG))
+    model = build(copy.deepcopy(ZBL_CONFIG))
     rng = np.random.default_rng(5)
     coord = rng.uniform(1.0, 2.5, size=(1, 4, 3))
     box = (np.eye(3) * 8.0).reshape(1, 9)

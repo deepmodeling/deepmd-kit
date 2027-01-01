@@ -379,8 +379,8 @@ def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() 
 )
 def test_message_passing(child: str, messages: bool, exchange: bool) -> None:
     """Only children that read remote features require a halo exchange."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     if child.startswith("dpa3"):
@@ -391,7 +391,7 @@ def test_message_passing(child: str, messages: bool, exchange: bool) -> None:
         config = SMALL_DPA1_CONFIG["descriptor"] | {"attn_layer": 1}
     else:
         config = se_e2_a_child()
-    model = get_model(
+    model = build(
         {
             "type_map": ["O", "H"],
             "descriptor": {"type": "hybrid", "list": [se_e2_a_child(), config]},

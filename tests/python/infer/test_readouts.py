@@ -17,8 +17,8 @@ from deepmd import (
 from deepmd.config.presets import (
     expand_model_preset,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -43,7 +43,7 @@ def test_tensor_checkpoint_outputs(kind: str, tmp_path: Path) -> None:
     """Atomic responses use the original slot axis even after a component axis."""
     params = model_params()
     params["fitting_net"] = {"type": kind, "neuron": [8, 8], "seed": GLOBAL_SEED}
-    model = get_model(params).to(DEVICE).eval()
+    model = build(params).to(DEVICE).eval()
     path = tmp_path / f"{kind}.pt"
     checkpoint.write(path, model)
     coords = np.random.default_rng(GLOBAL_SEED).uniform(0, 2, (2, 4, 3))
@@ -102,7 +102,7 @@ def test_deployed_reduction(kind: str, tmp_path: Path) -> None:
         "seed": GLOBAL_SEED,
         **settings,
     }
-    model = get_model(params).eval()
+    model = build(params).eval()
     name = settings.get("property_name", "dos")
     atom = f"atom_{name}"
     frames = AtomicFrames(np.arange(12, dtype=float).reshape(4, 3) * 0.3, [0, 1, -1, 1])
@@ -143,7 +143,7 @@ def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
             },
         }
     )
-    model = get_model(params).to(DEVICE).eval()
+    model = build(params).to(DEVICE).eval()
     model.atomic_model.out_bias[0, 1].fill_(0.5)
     if preset == "dpa4c-mini":
         activate_charge_projection(model)

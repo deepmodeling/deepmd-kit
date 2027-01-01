@@ -16,8 +16,8 @@ from deepmd.checkpoint import (
     read,
     write,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -56,7 +56,7 @@ def test_charge_constraint_and_exclusions(tmp_path: pathlib.Path) -> None:
     config["long_range"]["charge_constraint"] = {"source": "fparam", "fparam_index": 0}
     config["fitting_net"].update(numb_fparam=1, numb_aparam=1)
     config["pair_exclude_types"] = [[0, 1]]
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     frozen = freeze_frames(model, tmp_path / "charge.pt2")
     generator = torch.Generator().manual_seed(7)
     for seed, nloc in ((7, 6), (8, 4)):
@@ -101,7 +101,7 @@ def test_deployed_grid(
     )
     if grid_mode == "fixed":
         config["long_range"]["k_grid_bounds"] = [2, 2, 2]
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     checkpoint = tmp_path / "periodic.pt"
     write(checkpoint, model)
     source = read(checkpoint).restore().cpu().eval()
@@ -161,7 +161,7 @@ def test_mixed_tables_restore_frame_charge(tmp_path: pathlib.Path) -> None:
         "models": [attention, charged],
         "weights": "mean",
     }
-    reference = get_model(config).cpu().eval()
+    reference = build(config).cpu().eval()
     checkpoint = tmp_path / "mixed.pt"
     write(checkpoint, reference)
     source = TrainingSource.from_path(str(checkpoint), mode="finetune")
@@ -287,7 +287,7 @@ def test_compressing_the_descriptor_alone_is_rejected() -> None:
         default_chg_spin=[0.0, 1.0],
     )
     config["fitting_net"]["precision"] = "float32"
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     model.atomic_model.descriptor.enable_compression(0.5)
     coord, atype = _batch()
     with pytest.raises(ValueError, match="folds the charge/spin condition"):

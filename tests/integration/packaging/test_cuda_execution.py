@@ -15,8 +15,8 @@ from torch.profiler import (
     profile,
 )
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 
 from ...cases.models.dpa4 import (
@@ -127,7 +127,7 @@ def test_cuda_force_training_and_prediction(monkeypatch: pytest.MonkeyPatch) -> 
     atype = torch.as_tensor(types, device="cuda")
 
     disable_kernel_levels(monkeypatch)
-    reference = get_model(config).cuda()
+    reference = build(config).cuda()
     # Activate the initially zero residual projections before copying weights.
     perturb_parameters(reference, seed=541)
     initial = {name: value.clone() for name, value in reference.state_dict().items()}
@@ -135,7 +135,7 @@ def test_cuda_force_training_and_prediction(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setenv("DP_CUDA_TRAIN", "1")
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    accelerated = get_model(config).cuda()
+    accelerated = build(config).cuda()
     accelerated.load_state_dict(initial)
     actual = _force_step(accelerated, coord, atype, enabled=True)
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)

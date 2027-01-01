@@ -17,6 +17,9 @@ import deepmd.dpmodel.computation as computation
 from deepmd.config.presets import (
     expand_model_preset,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
@@ -31,9 +34,6 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -106,7 +106,7 @@ def build_model(
     model["fitting_net"].update(fitting)
     data = normalize_model(model)
     data["type"] = "standard"
-    model = get_model(data).cpu().eval()
+    model = build(data).cpu().eval()
     assert model.atomic_model.fitting_net.needs_vacuum_descriptor() == bool(
         fitting.get("vacuum_ref")
     )
@@ -550,7 +550,7 @@ def test_plain_record_omits_expert_configuration() -> None:
     model["descriptor"].update(sel=40, seed=1)
     data = normalize_model(model)
     data["type"] = "standard"
-    record = get_model(data).atomic_model.serialize()
+    record = build(data).atomic_model.serialize()
     assert "moe" not in record["fitting"]
     assert not DPAtomicModel.deserialize(record).has_experts()
 
@@ -566,7 +566,7 @@ def test_native_spin_merge_keeps_the_moment_input() -> None:
     # MoE weights among them) makes the moments and the experts matter.
     model = (
         BaseModel.deserialize(
-            jitter_zero_arrays(get_model(config).serialize(), np.random.default_rng(9))
+            jitter_zero_arrays(build(config).serialize(), np.random.default_rng(9))
         )
         .cpu()
         .eval()

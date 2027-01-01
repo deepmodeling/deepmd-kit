@@ -15,14 +15,14 @@ import pytest
 from deepmd.cli.neighbor_stat import (
     neighbor_stat,
 )
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
 from deepmd.data.sources import (
     DataSelection,
+)
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -134,7 +134,7 @@ def test_selection_aligns_dataset_types(
     selector = UpdateSel(lambda: named, ["O", "H"])
     resolved = BaseModel.resolve_selection(_se_a(["O", "H"]), selector)
     assert resolved["descriptor"]["sel"] == [8, 4]
-    assert get_model(resolved).get_descriptor().get_sel() == [8, 4]
+    assert build(resolved).get_descriptor().get_sel() == [8, 4]
     assert BaseModel.resolve_selection(
         _linear_se_a(["O", "H"], ["C", "B", "H", "O"]), selector
     )["models"][0]["descriptor"]["sel"] == [12, 0, 4, 8]
@@ -219,6 +219,6 @@ def test_full_neighborhood_skips_data_scan() -> None:
             }
         )
         resolved = BaseModel.resolve_selection(config["model"], full_sel)
-        assert get_model(resolved).get_rcut() == 6.0
+        assert build(resolved).get_rcut() == 6.0
         forbid.assert_not_called()
         assert full_sel.min_nbor_dist is None

@@ -62,8 +62,8 @@ if TYPE_CHECKING:
     from deepmd.checkpoint import (
         Checkpoint,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
     from deepmd.train.tasks import (
         TrainingTask,
@@ -116,7 +116,7 @@ def change_model_out_bias_by_task(tasks: Iterable[TrainingTask]) -> None:
 
 
 def _calibration_buffers(
-    source: Checkpoint, task: ModelState
+    source: Checkpoint, task: TaskModels
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Identify task-local calibration tensors by their original checkpoint paths."""
     persistent = task.state_dict(keep_vars=True)
@@ -204,8 +204,8 @@ def change_bias(
     from deepmd import (
         checkpoint,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
     from deepmd.execution.runtime import (
         torch,
@@ -227,7 +227,7 @@ def change_bias(
         log.info("Adjusting the output bias for task %s.", branch)
     model_to_change = source.restore(branch)
     type_map = model_to_change.get_type_map()
-    wrapper = ModelState(
+    wrapper = TaskModels(
         model_to_change if branch is None else {branch: model_to_change}
     )
 

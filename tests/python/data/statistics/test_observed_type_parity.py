@@ -19,8 +19,8 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -84,7 +84,7 @@ def test_observed_types(
             before = live.predict(frames, outputs=("energy",))
 
     assert np.load("stats/O H Au/observed_type").astype(str).tolist() == data_types
-    cached = get_model(config["model"])
+    cached = build(config["model"])
     cached.compute_or_load_stat(
         lambda: pytest.fail("Reading the statistics cache must not sample data"),
         stat_file_path=DPPath("stats", mode="r"),

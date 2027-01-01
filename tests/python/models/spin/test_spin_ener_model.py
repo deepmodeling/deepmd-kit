@@ -18,11 +18,11 @@ from deepmd import (
 from deepmd.checkpoint.definition import (
     apply_checkpoint_defaults,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.spin import (
     site_indices,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -63,7 +63,7 @@ dtype = torch.float64
 
 
 def _make_model() -> SpinModel:
-    return get_model(SPIN_DATA).to(env.DEVICE).eval()
+    return build(SPIN_DATA).to(env.DEVICE).eval()
 
 
 def _periodic_frame() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -125,7 +125,7 @@ def test_mixed_size_padding_mask_is_public() -> None:
     spin[:, 0] = 0.0
     reference = _make_model()(coord, atype, spin, box)
     spin[atype < 0] = torch.nan
-    model = get_model(normalize_model(SPIN_DATA)).to(env.DEVICE).eval()
+    model = build(normalize_model(SPIN_DATA)).to(env.DEVICE).eval()
     with pytest.raises(ValueError, match="spin"):
         model(coord, atype, spin.transpose(0, 1), box)
     result = model(coord, atype, spin, box)
@@ -151,7 +151,7 @@ def test_signed_spin_image_derivatives() -> None:
     """Both sites of an image contribute to its owner's force and virial."""
     config = copy.deepcopy(SPIN_DATA)
     config["spin"]["virtual_scale"] = [-0.314]
-    model = get_model(config).cpu()
+    model = build(config).cpu()
     coord = torch.tensor([[[1.0, 2.0, 3.0], [7.0, 2.0, 3.0]]], dtype=dtype)
     atype = torch.tensor([[0, 1]])
     spin = coord.new_tensor([[[1.0, 0.5, -0.3], [0.0, 0.0, 0.0]]]).requires_grad_()
@@ -202,7 +202,7 @@ def test_executor_virtual_neighbors(slots: int, eager_backend: Mock) -> None:
     config["type_map"] = ["O"]
     config["spin"]["use_spin"] = [True]
     config["descriptor"]["sel"] = [slots]
-    model = get_model(config)
+    model = build(config)
     model = model.to(env.DEVICE).train()
     # The opposing site crosses the cutoff in frame one. The farthest
     # owner carries a closer site in frame two. In frame three two real
@@ -254,7 +254,7 @@ def test_mapped_site_ties() -> None:
     config = copy.deepcopy(SPIN_DPA3_DATA)
     config["descriptor"]["repflow"].update(e_sel=2, a_sel=2)
     config["spin"]["virtual_scale"] = [-0.25]
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     coord = torch.zeros((4, 3), dtype=dtype)
     coord[:, 0] = torch.arange(4, dtype=coord.dtype)
     atype = torch.zeros(4, dtype=torch.long)
@@ -306,7 +306,7 @@ def test_periodic_site_derivatives() -> None:
     """A virtual center wraps independently of its physical energy center."""
     config = copy.deepcopy(SPIN_DPA3_DATA)
     config["spin"]["virtual_scale"] = [-0.314]
-    model = get_model(config)
+    model = build(config)
     model.cpu().train()
     coord = torch.tensor(
         [
@@ -464,7 +464,7 @@ def test_spin_hybrid_routes_explicit_env_protection(
         "pair_exclude_types": [[0, 1]],
     }
     original = copy.deepcopy(config)
-    model = get_model(config)
+    model = build(config)
     expected = 0.03 if child_protection is None else child_protection
     hybrid = model.get_descriptor()
     assert hybrid.get_env_protection() == expected
@@ -476,7 +476,7 @@ def test_spin_hybrid_routes_explicit_env_protection(
     # The archived mask also determines the exclusions after a portable
     # round trip, even if the input declared a different local exclusion.
     del original["descriptor"]["list"][1]["exclude_types"]
-    unmasked = get_model(original).to(env.DEVICE).eval()
+    unmasked = build(original).to(env.DEVICE).eval()
     model = model.to(env.DEVICE).eval()
     target_config = copy.deepcopy(config)
     target_config["atom_exclude_types"] = [0]
@@ -484,7 +484,7 @@ def test_spin_hybrid_routes_explicit_env_protection(
     for leaf in target_config["descriptor"]["list"]:
         leaf.pop("env_protection", None)
     apply_checkpoint_defaults(target_config, config, restart=True)
-    target = get_model(target_config).to(env.DEVICE).eval()
+    target = build(target_config).to(env.DEVICE).eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype, device=env.DEVICE
     )

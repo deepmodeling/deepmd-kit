@@ -16,8 +16,8 @@ import torch
 from deepmd import (
     execution,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime import (
     env,
@@ -185,7 +185,7 @@ def _nonfinite_frame(
     return failing_frame(frames.nframes, fails)
 
 
-class TrainingObjective(ModelState):
+class TrainingObjective(TaskModels):
     """Evaluate a task and retain the positions supervised by each prediction."""
 
     def __init__(

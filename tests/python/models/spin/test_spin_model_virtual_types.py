@@ -5,6 +5,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -16,9 +19,6 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 )
 from deepmd.dpmodel.neighbor.spin import (
     build_site_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     SpinModel,
@@ -55,7 +55,7 @@ MODEL_CONFIG = {
 @pytest.fixture
 def model() -> SpinModel:
     """Build a small spin model with a magnetic final real type."""
-    return get_model(MODEL_CONFIG).cpu().eval()
+    return build(MODEL_CONFIG).cpu().eval()
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -109,7 +109,7 @@ def test_spin_predictions_ignore_padding(model: SpinModel) -> None:
 def test_magnetic_activity_is_independent_of_scale(scale: float) -> None:
     """A signed or zero displacement leaves the configured magnetic types active."""
     spin_config = {**MODEL_CONFIG["spin"], "virtual_scale": [scale]}
-    model = get_model({**MODEL_CONFIG, "spin": spin_config}).cpu().eval()
+    model = build({**MODEL_CONFIG, "spin": spin_config}).cpu().eval()
     atype = torch.tensor([[0, -1, 2]], dtype=torch.int32)
     coord = torch.arange(9, dtype=torch.float64).reshape(1, 3, 3)
     spin = torch.ones_like(coord)
@@ -136,7 +136,7 @@ def test_virtual_sites_follow_the_element_order() -> None:
         "preset_out_bias": {"energy": {"A": 1.0}},
     }
     model = (
-        get_model({**config, "pair_exclude_types": [[0, 1]], "atom_exclude_types": [1]})
+        build({**config, "pair_exclude_types": [[0, 1]], "atom_exclude_types": [1]})
         .cpu()
         .eval()
     )
@@ -158,7 +158,7 @@ def test_virtual_sites_follow_the_element_order() -> None:
     # The nonmagnetic D site coincides with its placeholder. It must
     # have zero isolated energy, just as if the placeholder were absent.
     elements = ["B", "D", "A", "C"]
-    donor = get_model(
+    donor = build(
         {
             **config,
             "type_map": elements,
@@ -184,7 +184,7 @@ def test_real_type_sequence_bias_override(model: SpinModel) -> None:
         "spin": np.ones((1, 3, 3), dtype=np.float64),
     }
     preset = {"energy": [1.0, 2.0, 3.0]}
-    configured = get_model({**MODEL_CONFIG, "preset_out_bias": preset}).cpu()
+    configured = build({**MODEL_CONFIG, "preset_out_bias": preset}).cpu()
     configured.change_out_bias([sample])
     model.change_out_bias([sample], preset_out_bias=preset)
     for target in (configured, model):
@@ -276,7 +276,7 @@ def test_external_sites_preserve_ownership_and_padding(model: SpinModel) -> None
 
 def test_virtual_sites_follow_the_owner_displacement() -> None:
     """An SE-A backbone expands Ni and O sites but cannot reorder its type slots."""
-    model = get_model(
+    model = build(
         {
             "type_map": ["Ni", "O"],
             "descriptor": {**MODEL_CONFIG["descriptor"], "sel": [10, 10]},

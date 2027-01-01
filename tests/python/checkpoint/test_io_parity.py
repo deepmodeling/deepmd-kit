@@ -13,8 +13,8 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -51,7 +51,7 @@ def test_reopened_predictions(tmp_path: Path, case: str) -> None:
             distinguish_types=True,
         )
 
-    model = get_model(definition).cpu().eval()
+    model = build(definition).cpu().eval()
     # The serialized offset cannot be reconstructed from the component seeds.
     with torch.no_grad():
         model.atomic_model.out_bias[:, 1].add_(0.25)

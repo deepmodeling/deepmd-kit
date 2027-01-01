@@ -10,14 +10,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -54,7 +54,7 @@ def test_noninteracting_energy(family: str) -> None:
     else:
         config = dpa4_model_config()
         config["descriptor"].update(n_blocks=0, use_env_seed=False)
-    model = get_model(config).to(env.DEVICE)
+    model = build(config).to(env.DEVICE)
     model.enable_hessian()
     coord = torch.zeros(2, 2, 3, dtype=dtype, device=env.DEVICE)
     coord[:, 1, 0] = torch.arange(1, 3, device=env.DEVICE)

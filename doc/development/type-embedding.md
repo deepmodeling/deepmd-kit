@@ -5,6 +5,23 @@ each chemical species. When two calculations agree for one element but
 differ for a mixture, check the table order, the order of each pair and
 the treatment of virtual atoms.
 
+For a source checkpoint, inspect the learned tables without creating a
+frame. Use the [water example](../getting-started/quick_start.md) if you have no trained model. In the
+directory containing `model.ckpt-2.pt`, run
+
+```python
+from deepmd import infer
+
+with infer.open_session("model.ckpt-2.pt", device="cpu") as session:
+    for key, table in session.type_embeddings().items():
+        print(key, table.type_map, table.values.shape)
+        print(table.virtual_rows, table.padding_row)
+```
+
+The keys identify components. The table values include any learned
+projection of the fixed input features. For each table, inspect
+`table.prior` separately when present.
+
 ## Trace the DPA-1 table
 
 [DPA-1](../model/representations/dpa1.md) constructs `TypeEmbedNet` in

@@ -7,8 +7,8 @@ from copy import (
 
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 
 from ...cases.models.bridging import (
@@ -39,7 +39,7 @@ def _bridged_model(spin: bool = False) -> torch.nn.Module:
     config = deepcopy(ZBL_CONFIG)
     if spin:
         config["spin"] = {"use_spin": [True, False], "scheme": "native"}
-    model = get_model(config)
+    model = build(config)
     learned = model.atomic_model.models[0]
     learned.descriptor = message_sensitive_descriptor(learned.descriptor)
     return model.to(torch.float64).cpu().eval()
@@ -63,6 +63,6 @@ def _dpa4c_model(*, bridged: bool, blocks: int) -> torch.nn.Module:
     }
     if bridged:
         config.update(bridging_method="zbl", bridging_clamp=0.75)
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     perturb_weights(model)
     return model

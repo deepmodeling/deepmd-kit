@@ -11,6 +11,9 @@ import torch
 from deepmd.checkpoint import (
     read,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -19,9 +22,6 @@ from deepmd.dpmodel.neighbor.default import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -60,7 +60,7 @@ from ...support.tracing import (
 
 def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
     """Activate zero-initialized residuals so that energies depend on edges."""
-    model = get_model(dpa4_model_config()).to(device)
+    model = build(dpa4_model_config()).to(device)
     model.atomic_model.descriptor = message_sensitive_descriptor(model.get_descriptor())
     return model
 
@@ -68,7 +68,7 @@ def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
 @pytest.mark.native_cpu_ci
 def test_dpa4_exchange_border_op_self_communication() -> None:
     """A self exchange updates four-dimensional ghost features from their owners."""
-    block = get_model(dpa4_model_config()).get_descriptor().blocks[0]
+    block = build(dpa4_model_config()).get_descriptor().blocks[0]
     nlocal, nghost = 4, 3
     n, d, c = nlocal + nghost, 4, 5
     owners = torch.tensor([1, 0, 2], dtype=torch.int32, device="cpu")
@@ -98,7 +98,7 @@ class TestDpa4GraphLower:
 
     def test_requires_full_neighborhood(self) -> None:
         """DPA4 cannot opt into selection-limited neighborhoods."""
-        model = get_model(dpa4_model_config()).to(self.device).eval()
+        model = build(dpa4_model_config()).to(self.device).eval()
         descriptor = model.atomic_model.descriptor
         with pytest.raises(NotImplementedError, match="full neighbor list"):
             descriptor.select_ranked_neighbors()
@@ -111,8 +111,8 @@ class TestDpa4GraphLower:
         self, tmp_path: Path, disabled: bool | None
     ) -> None:
         """A checkpoint's selection count and legacy flag cannot truncate edges."""
-        from deepmd.execution.bindings.state import (
-            ModelState,
+        from deepmd.dpmodel.tasks import (
+            TaskModels,
         )
 
         model = _make_message_sensitive_model(self.device).eval()
@@ -121,7 +121,7 @@ class TestDpa4GraphLower:
         )
         config = dpa4_model_config()
         config["descriptor"]["sel"] = 1
-        state = ModelState(model, model_params=config).state_dict()
+        state = TaskModels(model, model_params=config).state_dict()
         key = "model.Default.atomic_model.descriptor.graph_lower_disabled"
         assert key not in state
         if disabled is not None:

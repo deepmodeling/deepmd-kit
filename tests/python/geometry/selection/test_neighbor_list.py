@@ -5,7 +5,6 @@ An explicit search supplies a bounded neighborhood. The model's default
 search can include every neighbor inside the cutoff.
 """
 
-import copy
 from unittest.mock import (
     patch,
 )
@@ -14,7 +13,9 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.factory import get_model as get_model_dp
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.geometry import build_batch_graph as reference_batch
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
@@ -36,9 +37,6 @@ from deepmd.dpmodel.neighbor.neighbor_list import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -145,13 +143,13 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
         },
         "fitting_net": {"neuron": [8, 8], "seed": 1},
     }
-    unmasked = get_model_dp({**config, "pair_exclude_types": []}).atomic_model
+    unmasked = build({**config, "pair_exclude_types": []}).atomic_model
     assert unmasked.get_pair_exclude_types() == []
     assert unmasked.pair_excl is None
-    atomic = get_model_dp(copy.deepcopy(config)).atomic_model
+    model = build(config).to(env.DEVICE)
+    atomic = model.atomic_model
     reference_model = type(atomic).deserialize(atomic.serialize())
-    model = get_model(config).to(env.DEVICE)
-    for component in (atomic, reference_model, model.atomic_model):
+    for component in (atomic, reference_model):
         np.testing.assert_array_equal(component.get_pair_exclude_types(), [[0, 1]])
         assert {tuple(pair) for pair in component.pair_excl.get_exclude_types()} == {
             (0, 1),
@@ -419,7 +417,7 @@ def predictions(request: pytest.FixtureRequest) -> tuple:
     """Evaluate the bounded reference once for each model and geometry."""
     name, periodic, multiframe = request.param
     coord, atype, box = _system(multiframe)
-    model = get_model(model_config(name)).to(env.DEVICE).eval()
+    model = build(model_config(name)).to(env.DEVICE).eval()
     positions = torch.as_tensor(coord, device=env.DEVICE)
     types = torch.as_tensor(atype, device=env.DEVICE)
     cell = torch.as_tensor(box, device=env.DEVICE) if periodic else None

@@ -16,12 +16,12 @@ import torch
 from deepmd.checkpoint.definition import (
     checkpoint_descriptor,
 )
-from deepmd.config.factory import (
-    expand_model_composition,
-)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
     learned_atomic_models,
+)
+from deepmd.dpmodel.definition import (
+    expand_model_composition,
 )
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,

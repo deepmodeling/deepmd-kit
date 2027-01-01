@@ -46,8 +46,8 @@ from nvalchemi.neighbors import (
 from deepmd import (
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime import (
     env,
@@ -153,7 +153,7 @@ def _compare(model: DeePMDModelWrapper, batch: Batch, reference: infer.Session) 
 @pytest.mark.native_ci
 def test_ragged_groups() -> None:
     with (
-        infer.open_session(get_model(_config("dpa1")), device=_TEST_DEVICE) as session,
+        infer.open_session(build(_config("dpa1")), device=_TEST_DEVICE) as session,
         DeePMDModelWrapper(session, compute_stress=True) as model,
     ):
         for sizes in ((3, 5), (4, 4), (2, 3, 3)):
@@ -176,9 +176,7 @@ def test_empty_partition_in_mixed_pbc_batch(empty: int, cluster: int) -> None:
     config = long_range_config()
     config["long_range"]["periodic"] = True
     config["type_map"] = ["O", "H"]
-    with DeePMDModelWrapper(
-        get_model(config), device="cpu", compute_stress=True
-    ) as model:
+    with DeePMDModelWrapper(build(config), device="cpu", compute_stress=True) as model:
         sizes = (0, 2) if empty == 0 else (2, 0)
         mixed = _batch(model, *sizes, cluster=cluster, dtype=torch.float32)
         result = model(mixed)
@@ -208,7 +206,7 @@ def test_empty_partition_in_mixed_pbc_batch(empty: int, cluster: int) -> None:
 def test_packed_outputs() -> None:
     """Predictions follow the active keys, while embeddings span storage capacity."""
     with DeePMDModelWrapper(
-        get_model(copy.deepcopy(SMALL_DPA1_CONFIG)), device="cpu", compute_stress=True
+        build(copy.deepcopy(SMALL_DPA1_CONFIG)), device="cpu", compute_stress=True
     ) as model:
         batch = _batch(model, 3, 5, cluster=1, dtype=torch.float32)
         expected = model(batch)
@@ -262,7 +260,7 @@ def test_shared_cpu_metadata() -> None:
     config = _compressed_config(32)
     config["type_map"] = ["O", "H"]
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
-    live = get_model(config).to("cpu").eval()
+    live = build(config).to("cpu").eval()
     with (
         infer.open_session(live, device="cpu") as dp,
         DeePMDModelWrapper(dp) as model,
@@ -416,7 +414,7 @@ def test_parameters_and_species(tmp_path: Path) -> None:
 
 @pytest.mark.native_ci
 def test_stress_and_periodic_cell() -> None:
-    live = get_model(copy.deepcopy(SMALL_DPA1_CONFIG))
+    live = build(copy.deepcopy(SMALL_DPA1_CONFIG))
     with DeePMDModelWrapper(live, device=_TEST_DEVICE, compute_stress=True) as model:
         b = _batch(model, 3, 4, cluster=1)
         b.cell[1].zero_()
@@ -456,7 +454,7 @@ def test_stress_and_periodic_cell() -> None:
 @_CUDA
 def test_dynamics() -> None:
     with DeePMDModelWrapper(
-        get_model(copy.deepcopy(SMALL_DPA1_CONFIG)),
+        build(copy.deepcopy(SMALL_DPA1_CONFIG)),
         device=_TEST_DEVICE,
         compute_stress=True,
     ) as model:
@@ -514,7 +512,7 @@ def test_dispersion(tmp_path: Path) -> None:
         params,
     )
     with DeePMDModelWrapper(
-        get_model(copy.deepcopy(SMALL_DPA1_CONFIG)),
+        build(copy.deepcopy(SMALL_DPA1_CONFIG)),
         device=_TEST_DEVICE,
         compute_stress=True,
     ) as model:
@@ -547,7 +545,7 @@ def test_freeze_and_reopen(tmp_path: Path) -> None:
     """The actual published candidate program remains independent of the source."""
     config = _config("dpa1")
     config["descriptor"].update(tebd_input_mode="strip", sel=4, precision="float64")
-    module = get_model(config).eval()
+    module = build(config).eval()
     module.min_nbor_dist = 0.5
     path = tmp_path / "potential.pt2"
     with (
@@ -574,4 +572,4 @@ def test_freeze_and_reopen(tmp_path: Path) -> None:
 @pytest.mark.native_ci
 def test_bounded_potential() -> None:
     with pytest.raises(NotImplementedError, match="full neighborhoods"):
-        DeePMDModelWrapper(get_model(_config("se_e2_a")), device="cpu")
+        DeePMDModelWrapper(build(_config("se_e2_a")), device="cpu")

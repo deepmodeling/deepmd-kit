@@ -197,8 +197,8 @@ def test_trainer_evaluate_streams_without_concatenation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Stream summaries over unequal chunks, retaining every requested occurrence."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from tests.cases.models.dpa3 import (
         deployment_config,
@@ -215,7 +215,7 @@ def test_trainer_evaluate_streams_without_concatenation(
     params = {name: deployment_config() for name in ("first", "second")}
     params["first"]["model_branch_alias"] = ["source"]
     params["second"]["descriptor"]["seed"] = 2
-    models = {name: get_model(config) for name, config in params.items()}
+    models = {name: build(config) for name, config in params.items()}
     pretrained = str(tmp_path / "source.pt")
     _save_pt_checkpoint(models, {"model_dict": params}, pretrained)
     # A 4-atom budget splits the 2-atom systems into unequal 2-frame and 1-frame chunks.
@@ -382,8 +382,8 @@ def _scalar_model(root: Path, label: str, *, invalid: bool = False) -> NeuralMod
     from deepmd import (
         checkpoint,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.train import (
         PublishedCheckpoint,
@@ -395,7 +395,7 @@ def _scalar_model(root: Path, label: str, *, invalid: bool = False) -> NeuralMod
     params = model_params()
     params["type_map"] = ["O", "H"]
     params["fitting_net"].update(type="property", property_name=label, task_dim=1)
-    model = get_model(params)
+    model = build(params)
     if invalid:
         # Finite atomic contributions overflow only when summed over the frame.
         model.get_out_bias().fill_(np.finfo(np.float64).max)

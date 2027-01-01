@@ -22,11 +22,11 @@ def test_atomic_extension_folds_its_own_vacuum_energy() -> None:
     """An atomic extension can add a site term to a built-in descriptor."""
     import torch
 
+    from deepmd.dpmodel import (
+        build,
+    )
     from deepmd.execution.bindings.atomic_model import (
         DPAtomicModel,
-    )
-    from deepmd.execution.bindings.factory import (
-        get_model,
     )
 
     from ...cases.models.dpa4c import (
@@ -39,7 +39,7 @@ def test_atomic_extension_folds_its_own_vacuum_energy() -> None:
             return desc, desc.new_full((self.get_ntypes(), 1), 1.25)
 
     params = water_model()
-    model = get_model(params)
+    model = build(params)
     fitting = model.get_fitting_net()
     atomic = SiteEnergy(
         model.get_descriptor(), fitting, model.get_type_map(), recorded_vacuum_ref=True
@@ -127,8 +127,8 @@ def _check_descriptor() -> None:
         BaseDescriptor.register("se_a")(type(external))
     assert BaseDescriptor.get_class_by_type("se_a") is DescrptSeA
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.bindings.models import (
         BaseModel,
@@ -149,7 +149,7 @@ def _check_descriptor() -> None:
         "fitting_net": {"type": "ener", "neuron": [4], "seed": 6, "vacuum_ref": True},
         "preset_out_bias": {"energy": {"H": 0.5}},
     }
-    model = get_model(config).eval()
+    model = build(config).eval()
     with torch.inference_mode():
         restored = BaseModel.deserialize(model.serialize()).eval()
     assert type(restored.get_descriptor()) is type(external)
@@ -320,8 +320,8 @@ if __name__ == "__main__":
         from deepmd.checkpoint import (
             read,
         )
-        from deepmd.execution.bindings.factory import (
-            get_model,
+        from deepmd.dpmodel import (
+            build,
         )
 
         path = "model.ckpt-1.pt"
@@ -334,7 +334,7 @@ if __name__ == "__main__":
         paired = dpmodel.lookup("fitting", "paired")
         readout = model.get_fitting_net()
         assert type(readout) is paired.constructor
-        initial = get_model(params).get_fitting_net()
+        initial = build(params).get_fitting_net()
         assert any(
             not torch.equal(before, after)
             for before, after in zip(

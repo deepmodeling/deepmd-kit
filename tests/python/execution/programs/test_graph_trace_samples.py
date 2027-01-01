@@ -8,15 +8,15 @@ from dataclasses import (
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
     build_bounded_graph,
     build_neighbor_graph,
     pack_molecules,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,
@@ -34,7 +34,7 @@ from deepmd.execution.programs.samples import (
 
 
 def _full_model(ntypes: int) -> torch.nn.Module:
-    model = get_model(
+    model = build(
         {
             "type": "dpa4",
             "type_map": [f"T{i}" for i in range(ntypes)],
@@ -183,7 +183,7 @@ def test_ranked_site_sample(deploy: bool, exchange: bool) -> None:
         env,
     )
 
-    model = get_model(
+    model = build(
         {
             "type_map": ["Fe"],
             "descriptor": {
@@ -307,7 +307,7 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
         },
         "fitting_net": {"neuron": [8, 8], "seed": 42},
     }
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     # The unfused force assembly reads edge indices directly and needs no source CSR.
     monkeypatch.setattr(edge_force_virial, "op_available", lambda: False)
     monkeypatch.setenv("DP_TRITON_INFER", "0")

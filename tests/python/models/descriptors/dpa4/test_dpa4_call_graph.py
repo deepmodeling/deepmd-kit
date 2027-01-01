@@ -305,17 +305,17 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         patch,
     )
 
+    from deepmd.dpmodel import (
+        build,
+    )
     from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
-    )
-    from deepmd.execution.bindings.factory import (
-        get_model,
     )
 
     config = nio_model_config()
     config["descriptor"]["add_chg_spin_ebd"] = True
     del config["fitting_net"]["precision"], config["fitting_net"]["seed"]
-    model = get_model(config)
+    model = build(config)
     data = model.serialize()
     data = jitter_zero_arrays(data, np.random.default_rng(17))
     model = type(model).deserialize(data).cpu().eval()

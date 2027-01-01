@@ -25,11 +25,11 @@ from deepmd.checkpoint import (
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -142,8 +142,8 @@ def test_property_resume_with_omitted_distinguish_types(
 
     stored_params = copy.deepcopy(config["model"])
     stored_params["fitting_net"]["distinguish_types"] = False
-    model = get_model(copy.deepcopy(stored_params)).to(DEVICE)
-    source = ModelState(model, model_params=stored_params)
+    model = build(copy.deepcopy(stored_params)).to(DEVICE)
+    source = TaskModels(model, model_params=stored_params)
     saved_train_infos = {
         "lr": 0.001,
         "step": 3,
@@ -430,7 +430,7 @@ def test_torch_energy_cache_round_trip_uses_fitting_outputs_only(
     tmp_path: Path,
 ) -> None:
     assert_energy_stat_cache_round_trip(
-        lambda: get_model(energy_model_params()),
+        lambda: build(energy_model_params()),
         tmp_path / "stat.hdf5",
     )
 

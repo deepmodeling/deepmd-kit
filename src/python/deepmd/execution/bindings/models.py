@@ -8,10 +8,10 @@ from typing import (
 
 import torch
 
-from deepmd.checkpoint.definition import (
+from deepmd.dpmodel import model as dp
+from deepmd.dpmodel.definition import (
     record_definition,
 )
-from deepmd.dpmodel import model as dp
 from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.density_model import (
     DensityModelBase,

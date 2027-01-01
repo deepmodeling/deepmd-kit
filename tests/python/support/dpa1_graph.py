@@ -3,8 +3,8 @@
 
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 
 from ...cases.seed import (
@@ -31,4 +31,4 @@ def dpa1_graph_model(device: torch.device, numb_aparam: int = 0) -> torch.nn.Mod
             "seed": GLOBAL_SEED,
         },
     }
-    return get_model(config).to(device)
+    return build(config).to(device)

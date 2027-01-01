@@ -13,6 +13,21 @@ a scalar averaged over valid atoms can use the property head with
 and reduction in `output_def`. See `PropertyFittingNet` in
 `src/python/deepmd/dpmodel/fitting/property_fitting.py`.
 
+## Follow one calculation
+
+`dpmodel.build` takes the model section of a training input. A named
+model returns `TaskModels` with its declared task order and shared
+parameters. An ordinary model returns one module. See `dpmodel/builder.py`
+for construction, `dpmodel/composition.py` for the output models and
+`dpmodel/atomic_model/` for the terms contributing to each total.
+
+The model declares its quantities, their axes and the responses that
+follow from differentiating them. `execution.bind` prepares one
+request for a target device and input layout. For example, a loss
+on forces requires the coordinate derivative of the energy and its
+derivative with respect to the participating parameters. See the
+[live model example](#test-a-compiler-on-a-live-model) below.
+
 ## Add a built-in descriptor
 
 Follow the [explicit DPA4C input](../../examples/quickstart/dpa4c_explicit.json)
@@ -53,9 +68,10 @@ section are relative to `src/python/deepmd/`.
    supplies tensor operations and mixed precision. Register the input
    name once on the shared definition.
 1. Preserve the type, version, configuration, element order, networks and
-   statistics in the portable record. Read `DescrptDPA4C.serialize` and
-   `deserialize` together. A reload must select the same descriptor type
-   and reconstruct all trained layers and persistent buffers.
+   statistics in the source checkpoint. Reopen the file from a different
+   directory and compare the task, learned parameters, persistent buffers
+   and predictions. Keep explicit task sharing distinct from two layers
+   initialized with equal weights.
 
 ### Specify which neighbors contribute
 
@@ -207,11 +223,29 @@ Inspect the [saved features](../inference/embedding.md) in
 the accuracy of the potential.
 
 Check the extension's equation independently. For this one-block
-input, the last eight columns of each descriptor should equal the
-hyperbolic tangent of the learned center embedding. Use the source
-checkpoint's type table, select rows in input atom order and compare
-them with both frames. Comparing only two outputs produced by the same
-extension would miss a shared error in the equation.
+input the last eight descriptor components should equal the hyperbolic
+tangent of the learned center embedding. From `water/`, select the
+table rows by the original atom types and compare them with both frames.
+
+```python
+import h5py
+import numpy as np
+from deepmd import infer
+
+with infer.open_session("model.ckpt-2.pt", device="cpu") as session:
+    table = session.type_embeddings()["descriptor"]
+    assert table.type_map == ("O", "H")
+with h5py.File("features.hdf5") as data:
+    group = data["tiny"]
+    types = group["atom_types"][:]
+    expected = np.tanh(table.values.numpy()[types])
+    actual = group["descriptor"][:, :, -8:]
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
+```
+
+The input has no padding and every center is defined. For other
+descriptors, inspect each embedding's `type_map`, `virtual_rows` and
+`padding_row` before indexing it.
 
 ## Verify the implementation
 
@@ -249,70 +283,66 @@ python -m pytest -q -rs \
 
 ### Test a compiler on a live model
 
-To replace code generation, pass a callable to `ModelExecutor`. It receives
-a PyTorch FX graph with the requested physical derivatives and returns an
-executable with the same tensor contract. The default compiler uses
-Inductor. This CPU example uses PyTorch's `aot_eager` backend to check
-the predictions and parameter gradients. Run it from the checkout root
-with `DEVICE=cpu`.
+Compare the same live module with direct and compiled execution.
+This example needs a CPU compiler. Run from the checkout root with
+`DEVICE=cpu`. It initializes the explicit water model without reading
+a checkpoint. The three positions in Å form an isolated test geometry.
+
+Request the same names in `outputs` and `parameter_gradients` so that
+both the energy and the force terms of the test loss can reach model
+parameters. The loss uses numerical values in eV and eV/Å to check the
+two derivative paths. It is independent of any training labels.
 
 ```python
 import json
-from collections.abc import Callable
 from pathlib import Path
 
 import torch
 
-from deepmd.execution.bindings.factory import get_model
-from deepmd.execution.programs.executor import ModelExecutor
-from deepmd.execution.programs.graph import forward_graph
+from deepmd import dpmodel, execution
+from deepmd.structures import AtomicFrames
+
+device = torch.device("cpu")
+config = json.loads(Path("examples/quickstart/dpa4c_explicit.json").read_text())
+model = dpmodel.build(config["model"]).to(device)
+positions = torch.tensor(
+    [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+    dtype=torch.float64,
+    device=device,
+)
+frames = AtomicFrames(positions, torch.tensor([0, 1, 1], device=device))
+target = execution.Target(device)
+names = ("energy", "force")
+request = execution.Request(outputs=names, parameter_gradients=names)
+parameters = tuple(p for p in model.parameters() if p.requires_grad)
 
 
-def compile_fx(
-    graph: torch.fx.GraphModule,
-    *,
-    device: torch.device,
-    training: bool,
-    direction_arg: int | None,
-) -> Callable:
-    if device.type != "cpu" or direction_arg is not None:
-        raise NotImplementedError("Expected a CPU energy and force program.")
-    return torch.compile(graph, backend="aot_eager", dynamic=True)
+def evaluate_loss(compile_graph: bool) -> tuple[torch.Tensor, ...]:
+    evaluate = execution.bind(model, request, target, compile=compile_graph)
+    result = evaluate(frames)
+    assert result.valid("force").all()
+    loss = result["energy"].square().mean() + result["force"].square().mean()
+    gradients = torch.autograd.grad(loss, parameters)
+    return result["energy"], result["force"], *gradients
 
 
-source = Path("examples/quickstart/dpa4c_explicit.json")
-config = json.loads(source.read_text(encoding="utf-8"))
-model = get_model(config["model"]).cpu().train()
-executor = ModelExecutor(model, compiler=compile_fx)
-coord = torch.tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=torch.float64)
-types = torch.tensor([[0, 1, 1]])
-request = frozenset({"energy", "force"})
-expected = forward_graph(model, coord, types, request=request)
-actual = forward_graph(model, coord, types, request=request, executor=executor)
-torch.testing.assert_close(actual, expected)
-weights = tuple(p for p in model.parameters() if p.requires_grad)
-
-
-def gradients(result: dict[str, torch.Tensor]) -> tuple[torch.Tensor | None, ...]:
-    loss = result["energy"].square().sum() + result["force"].square().sum()
-    return torch.autograd.grad(loss, weights, allow_unused=True)
-
-
-torch.testing.assert_close(gradients(actual), gradients(expected))
+direct = evaluate_loss(False)
+compiled = evaluate_loss(True)
+torch.testing.assert_close(compiled, direct, rtol=1e-4, atol=1e-6)
 ```
 
-A runtime extension can stop a gradient inside its equation. The tracer
-differentiates that equation before handing separate forward and backward
-graphs to the compiler. A full Hessian can require a batched force pullback.
-See `GraphCompiler` in `execution/programs/compiler.py` for the direction
-slot and `execution/programs/inductor.py` for the assembly.
+The tolerances here apply to this single-precision example. Check
+finite differences independently before using the direct calculation
+as a reference. A force-only objective cannot identify an additive
+constant in the energy. During training, parameter participation follows
+the supervised quantities and contributing sites. A materialized zero
+gradient alone cannot determine whether a parameter should be updated.
 
-For multiple tasks, create one `ModelExecutor` per model. Before the first
-call, pass the mapping of task names to executors to `share_task_graphs`
-in `execution/programs/executor.py`. Tasks can share compiled code when
-they use the same compiler callable and have matching equations, parameter
-identities and tensor layouts. Each call reads the task's own statistics
-and biases. To deploy a fixed program, follow the [freeze guide](../freeze/freeze.md).
+For a different compiler, check the selected callable and response
+requirements in `execution/compilers.py`. Bind outside the step loop.
+For deployment, `execution.build_entry` prepares the requested program.
+Follow the [freeze guide](../freeze/freeze.md) to verify the published
+file against the same source task.
 
 ### Verify tabulated embeddings
 

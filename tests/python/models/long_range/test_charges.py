@@ -8,15 +8,15 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     PME_MESH,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -88,8 +88,8 @@ def test_charges_follow_the_fitting_conditions(condition: str) -> None:
     config["fitting_net"][key] = 2
     short_range_config = copy.deepcopy(config)
     short_range_config.pop("long_range")
-    model = get_model(config).to(env.DEVICE).eval()
-    short_range = get_model(short_range_config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
+    short_range = build(short_range_config).to(env.DEVICE).eval()
     neutral = copy.deepcopy(model)
     with torch.no_grad():
         for parameter in neutral.atomic_model.long_range.charge_net.parameters():
@@ -220,7 +220,7 @@ def test_constraint_default_matches_explicit_target(source: str) -> None:
     explicit = _tensor(np.array([default, default]))
     other = explicit.clone()
     other[1, column] = 0.0
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     _set_constant_charges(model.atomic_model, np.zeros((2, 1)))
     coord, atype = _batch()
     coord, atype = coord[:2], atype[:2]
@@ -250,7 +250,7 @@ def test_pair_exclusion_removes_the_interaction() -> None:
     """Neutrality counts the excluded type when shifting (1, 1, -1) by -1/3."""
     config = _config("les")
     config["pair_exclude_types"] = [[0, 1]]
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     model.atomic_model.reinit_pair_exclude([])
     model.atomic_model.reinit_pair_exclude([(0, 1)])
     _set_constant_charges(model.atomic_model, np.array([[1.0], [-1.0]]))
@@ -274,7 +274,7 @@ def test_linear_composition_owns_pair_exclusions(descriptor: str) -> None:
         "models": [child],
         "pair_exclude_types": [[0, 1]],
     }
-    model = get_model(copy.deepcopy(composition)).to(env.DEVICE).eval()
+    model = build(copy.deepcopy(composition)).to(env.DEVICE).eval()
     _set_constant_charges(model.atomic_model.models[0], np.array([[1.0], [-1.0]]))
     _assert_excluded_pair(model, 1.0)
     model.atomic_model.models[0].reinit_pair_exclude([(1, 0)])
@@ -282,7 +282,7 @@ def test_linear_composition_owns_pair_exclusions(descriptor: str) -> None:
         model.atomic_model.reinit_pair_exclude([])
     _assert_excluded_pair(model, 1.0)
     with pytest.raises(NotImplementedError, match="atom_exclude_types"):
-        get_model({**composition, "atom_exclude_types": [1]})
+        build({**composition, "atom_exclude_types": [1]})
     for key, value, error, match in (
         ("pair_exclude_types", [[0, 1]], ValueError, "from the composition"),
         ("atom_exclude_types", [1], NotImplementedError, "atom_exclude_types"),
@@ -291,15 +291,15 @@ def test_linear_composition_owns_pair_exclusions(descriptor: str) -> None:
         config.pop("pair_exclude_types")
         config["models"][0][key] = value
         with pytest.raises(error, match=match):
-            get_model(config)
+            build(config)
     config = copy.deepcopy(composition)
     config.pop("pair_exclude_types")
     config["models"][0]["descriptor"]["exclude_types"] = [[0, 1]]
-    local = get_model(config)
+    local = build(config)
     assert not local.atomic_model.pair_exclude_types
     assert local.atomic_model.models[0].descriptor.exclude_types
     if descriptor == "dpa4":
-        bridged = get_model(
+        bridged = build(
             dict(config["models"][0], type_map=["O", "H"], bridging_method="ZBL")
         )
         restored = type(bridged).deserialize(bridged.serialize())
@@ -320,10 +320,10 @@ def test_periodic_composition_restrictions() -> None:
     periodic["long_range"]["periodic"] = True
     for models in ([periodic, child], [periodic, periodic]):
         with pytest.raises(NotImplementedError, match="serves periodic systems"):
-            get_model({**composition, "models": copy.deepcopy(models)})
+            build({**composition, "models": copy.deepcopy(models)})
     second = _config("sog", constraint=None)
     second["type_map"] = child["type_map"][::-1]
-    shared = get_model(
+    shared = build(
         {**composition, "models": [child, second], "pair_exclude_types": [[0, 1]]}
     ).to(env.DEVICE)
     coord, _ = _batch()
@@ -333,7 +333,7 @@ def test_periodic_composition_restrictions() -> None:
     )[ALL_PAIRS]
     torch.testing.assert_close(pairs.index[:, pairs.mask], types.new_tensor([[0], [1]]))
     with pytest.raises(NotImplementedError, match="pair_exclude_types"):
-        get_model(
+        build(
             {
                 **composition,
                 "models": [copy.deepcopy(periodic)],
@@ -341,7 +341,7 @@ def test_periodic_composition_restrictions() -> None:
             }
         )
     with pytest.raises(NotImplementedError, match="pair_exclude_types"):
-        get_model({**periodic, "pair_exclude_types": [[0, 1]]})
+        build({**periodic, "pair_exclude_types": [[0, 1]]})
 
 
 def test_vacuum_reference_with_long_range() -> None:
@@ -385,7 +385,7 @@ def test_linear_composition_combines_complete_energies() -> None:
     weights = [0.3, 1.4]
     terms = [local, periodic]
     composition = (
-        get_model(
+        build(
             {
                 "type": "linear_ener",
                 "type_map": periodic["type_map"],
@@ -396,7 +396,7 @@ def test_linear_composition_combines_complete_energies() -> None:
         .to(env.DEVICE)
         .eval()
     )
-    standalone = [get_model(term).to(env.DEVICE).eval() for term in terms]
+    standalone = [build(term).to(env.DEVICE).eval() for term in terms]
     for index, model in enumerate(standalone):
         model.atomic_model.load_state_dict(
             composition.atomic_model.models[index].state_dict()
@@ -444,7 +444,7 @@ def test_serialization_round_trip() -> None:
     """The portable record and the state dict preserve the perturbed charge network."""
     local_config = _config("sog")
     del local_config["long_range"]
-    local = get_model(local_config)
+    local = build(local_config)
     local_record = local.serialize()
     assert local_record["@version"] == 2
     assert "long_range" not in local_record
@@ -475,7 +475,7 @@ def test_construction_is_reproducible() -> None:
     del config["long_range"]["charge_net"]["seed"]
 
     def charge_parameters() -> dict[str, torch.Tensor]:
-        model = get_model(copy.deepcopy(config))
+        model = build(copy.deepcopy(config))
         return dict(model.atomic_model.long_range.charge_net.named_parameters())
 
     first = charge_parameters()
@@ -557,4 +557,4 @@ def test_incompatible_cell_and_missing_topologies() -> None:
 )
 def test_unsupported_model_options(options: dict, message: str) -> None:
     with pytest.raises(NotImplementedError, match=message):
-        get_model({**_config("les"), **options})
+        build({**_config("les"), **options})

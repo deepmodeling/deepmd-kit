@@ -8,11 +8,11 @@ from copy import (
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -28,7 +28,7 @@ from deepmd.execution.runtime import (
 
 
 def _attention_model(attn_layer: int) -> EnergyModel:
-    model = get_model(
+    model = build(
         {
             "type_map": ["O", "H"],
             "descriptor": {

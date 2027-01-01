@@ -8,11 +8,11 @@ def test_query_vacancies() -> None:
     """A partial or empty query row must be independent of source atom order."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
-    model = get_model(
+    model = build(
         {
             "type_map": ["O", "H", "X"],
             "descriptor": {

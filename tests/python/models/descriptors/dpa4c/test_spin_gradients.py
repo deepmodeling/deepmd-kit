@@ -4,12 +4,12 @@
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
@@ -267,7 +267,7 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
     """Neighbour quadrupoles distinguish equal-magnitude compensated moments."""
     coord, atype, spin_a, spin_b = tetrahedral_spin_configurations()
     model = (
-        get_model(
+        build(
             {
                 "type_map": ["Fe", "C"],
                 "descriptor": {
@@ -342,7 +342,7 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
 @pytest.mark.cpu_ci
 def test_inline_spin_preset_round_trip_trains_the_spin_gate() -> None:
     """A serialized inline spin model keeps its compression profile and trainable gate."""
-    model = get_model(
+    model = build(
         {
             "preset": "dpa4c-air-v20261111",
             "type_map": ["Fe", "C"],

@@ -11,8 +11,8 @@ import pytest
 from deepmd.cli.main import (
     main,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.infer import (
     evaluate_dataset,
@@ -56,7 +56,7 @@ def _save_readout(
         },
         "fitting_net": {"neuron": [4], "seed": 12, **fitting},
     }
-    _save_pt_checkpoint(get_model(params), params, path)
+    _save_pt_checkpoint(build(params), params, path)
 
 
 def test_property_with_tensor_name(tmp_path: Path) -> None:

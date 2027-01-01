@@ -19,6 +19,9 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
@@ -28,9 +31,6 @@ from deepmd.dpmodel.options.model import (
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -98,7 +98,7 @@ def _config(case: str) -> dict:
 def test_site_and_frame_predictions(case: str) -> None:
     head = _HEADS[case]
     config = standard_model_config({"numb_fparam": 0, **head.fitting})
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     output = model(
         *map(to_torch_tensor, water_inputs()), request=frozenset(head.fields)
     )
@@ -114,7 +114,7 @@ def test_atomic_outputs(case: str) -> None:
     """Match explicit image edges and evaluate the declared atomic quantities."""
     head = _OUTPUTS[case]
     config = _config(case)
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     assert model.get_type_map() == config["type_map"]
     assert model.get_dim_fparam() == config["fitting_net"].get("numb_fparam", 0)
     assert model.get_dim_aparam() == config["fitting_net"].get("numb_aparam", 0)
@@ -157,7 +157,7 @@ def test_task_embedding(case: str) -> None:
     config["fitting_net"].update(
         dim_case_embd=3, numb_fparam=0, numb_aparam=0, default_fparam=None
     )
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     inputs = tuple(map(to_torch_tensor, water_inputs()))
     outputs = []
     for index in (0, 1):
@@ -192,7 +192,7 @@ def _labels(case: str, atype: np.ndarray) -> dict:
 def test_minimum_norm_bias(case: str) -> None:
     """Identical compositions determine only the bias along the count vector."""
     head = _OUTPUTS[case]
-    model = get_model(model_args().normalize_value(_config(case)))
+    model = build(model_args().normalize_value(_config(case)))
     atype = np.array([[0, 0, 1, 1, 1, 1], [0, 1, 1, 0, 1, 1]], dtype=np.int32)
     sample = _labels(case, atype)
     rng = np.random.default_rng(42)
@@ -216,14 +216,14 @@ def test_cached_oxygen_bias(case: str, tmp_path: Path) -> None:
     """Oxygen-only labels leave the unobserved rows zero after a cache read."""
     head = _OUTPUTS[case]
     config = model_args().normalize_value(_config(case))
-    model = get_model(deepcopy(config))
+    model = build(deepcopy(config))
     sample = _labels(case, np.zeros((2, 6), dtype=np.int32))
     expected = np.zeros((1, model.get_ntypes(), head.width))
     expected[0, 0] = sample[head.quantity].mean(axis=0) / 6
     filename = str(tmp_path / "stats.h5")
     with open_stat_file(StatFileSpec(filename)) as root:
         model.atomic_model.compute_or_load_out_stat([sample], stat_file_path=root)
-    restored = get_model(config)
+    restored = build(config)
     with open_stat_file(StatFileSpec(filename, "read")) as root:
         restored.atomic_model.compute_or_load_out_stat(no_sampling, stat_file_path=root)
     for item in (model, restored):
@@ -266,7 +266,7 @@ def _type_map_model(case: str, type_map: list[str], seed: int) -> BaseModel:
             **_HEADS[case].fitting,
         },
     }
-    return get_model(model_args().normalize_value(config))
+    return build(model_args().normalize_value(config))
 
 
 @pytest.mark.parametrize("case", _HEADS)

@@ -14,6 +14,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -31,9 +34,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.stats.envelope import (
     load_or_measure_envelope_mass,
     mean_envelope_mass,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
@@ -128,7 +128,7 @@ def test_sparse_force_in_half_precision(heads: int) -> None:
         rcut=6.0,
     )
     options["fitting_net"].update(type="ener", precision="float32", seed=19)
-    model = get_model(options).cpu().train()
+    model = build(options).cpu().train()
     coord = np.array([[0.0, 0.0, 0.0, 5.98, 0.0, 0.0]])
     atype = np.array([[0, 1]])
     model.atomic_model.descriptor.compute_input_stats(
@@ -136,7 +136,7 @@ def test_sparse_force_in_half_precision(heads: int) -> None:
     )
     perturb_parameters(model, 47)
     options["descriptor"]["precision"] = "float32"
-    reference = get_model(options).cpu().train()
+    reference = build(options).cpu().train()
     reference.load_state_dict(model.state_dict())
     inputs = torch.from_numpy(coord.reshape(1, 2, 3)), torch.from_numpy(atype)
     expected = reference(*inputs)

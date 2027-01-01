@@ -7,8 +7,8 @@ import pytest
 from deepmd import (
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -77,7 +77,7 @@ def test_molecular_neighbors() -> None:
         "seed": 3,
     }
     params = {"type_map": ["C", "N"], "fitting_net": {"neuron": [4], "seed": 5}}
-    standalone = get_model({**params, "descriptor": molecule})
+    standalone = build({**params, "descriptor": molecule})
     frames = AtomicFrames(np.eye(3), [0, 1, 0])
     with (
         infer.open_session(standalone, neighbor_skin=0.5) as molecular,
@@ -86,7 +86,7 @@ def test_molecular_neighbors() -> None:
         molecular.predict(frames, outputs=("energy",))
 
     descriptor = {"type": "hybrid", "list": [molecule, se_e2_a_child()]}
-    model = get_model({**params, "descriptor": descriptor})
+    model = build({**params, "descriptor": descriptor})
     with (
         infer.open_session(model) as direct,
         infer.open_session(model, neighbor_skin=0.5) as cached,

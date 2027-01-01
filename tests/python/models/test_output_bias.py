@@ -172,8 +172,8 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
     """The change in elemental offsets fits the residuals before recalibration."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,
@@ -195,7 +195,7 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
             "attn": 4,
             "seed": 1,
         }
-    model = get_model(params).to(DEVICE).eval()
+    model = build(params).to(DEVICE).eval()
     initial = np.array([[[0.75], [-1.25]]])
     model.set_out_bias(initial.copy())
     coord = np.array([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.1, 0.0]]])

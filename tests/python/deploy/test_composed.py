@@ -8,8 +8,8 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -45,7 +45,7 @@ def test_composed_energy_readout(tmp_path: Path) -> None:
         "models": [child],
         "weights": "sum",
     }
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     coord, types = _batch(seed=12)
     coord, types = coord.cpu(), types.cpu()
     original = model(coord, types)

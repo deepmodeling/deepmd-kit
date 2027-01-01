@@ -14,15 +14,15 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.options.model import (
     model_args,
 )
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -42,8 +42,8 @@ def check_cached_statistics(
 ) -> BaseModel:
     """Reopen the cache with an independent model initialized from the same seed."""
     definition = model_args().normalize_value(config)
-    model = get_model(deepcopy(definition))
-    restored = get_model(definition)
+    model = build(deepcopy(definition))
+    restored = build(definition)
     data = {key: to_torch_tensor(np.asarray(value)) for key, value in sample.items()}
     filename = str(tmp_path / "stats.h5")
     with open_stat_file(StatFileSpec(filename)) as root:

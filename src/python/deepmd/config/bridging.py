@@ -145,11 +145,7 @@ def warn_descriptor_exclusions(data: dict, parent: dict | None) -> None:
         )
 
 
-def expand_bridging_method(
-    data: dict,
-    *,
-    fitting_base: type | None = None,
-) -> dict:
+def expand_bridging_method(data: dict) -> dict:
     """Resolve the contact geometry and optional analytical energy term.
 
     A config without an active ``bridging_method`` is returned unchanged
@@ -167,8 +163,6 @@ def expand_bridging_method(
     ----------
     data : dict
         The model section of a training config.
-    fitting_base : type or None
-        Optional fitting registry used to resolve ``output_kind``.
 
     Returns
     -------
@@ -195,7 +189,7 @@ def expand_bridging_method(
             'Spell the composition explicitly with `type: "linear_ener"` '
             "and an `inner_potential` sub-model instead."
         )
-    output = fitting_output_kind(fitting_type_of(data), fitting_base=fitting_base)
+    output = fitting_output_kind(fitting_type_of(data))
     validate_interaction_output(data, output)
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)

@@ -14,14 +14,14 @@ import torch
 from deepmd.checkpoint import (
     read,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
+)
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 
 from ....cases.paths import (
@@ -67,12 +67,12 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
         },
     }
 
-    model = get_model(params).cpu().eval()
+    model = build(params).cpu().eval()
     model.atomic_model.change_out_bias(
         [], bias_adjust_mode="set-by-statistic", observed_type=params["type_map"]
     )
     checkpoint = tmp_path / "model.pt"
-    torch.save(ModelState(model, params).state_dict(), checkpoint)
+    torch.save(TaskModels(model, params).state_dict(), checkpoint)
     table.unlink()
     restored = read(checkpoint).restore().eval()
     restored.cpu()

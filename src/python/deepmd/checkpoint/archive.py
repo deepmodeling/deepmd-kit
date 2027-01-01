@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from deepmd.config.multi_task import (
         SharedGroup,
     )
-    from deepmd.execution.bindings.state import (
+    from deepmd.dpmodel.tasks import (
         TaskModels,
     )
 
@@ -108,7 +108,7 @@ class Checkpoint:
 
     def restore_tasks(self, names: Iterable[str] | None = None) -> TaskModels:
         """Restore an ordered collection with its own sharing declarations."""
-        from deepmd.execution.bindings.state import (
+        from deepmd.dpmodel.tasks import (
             TaskModels,
         )
 
@@ -122,9 +122,8 @@ class Checkpoint:
         branches = {key: self.tasks.branch(key) for key in selected}
         validate_tasks(branches)
         models = {key: self.restore(key) for key in selected}
-        result = TaskModels(
-            models, {**self.definition, "model_dict": branches}, self.shared_links
-        )
+        result = TaskModels(models, {**self.definition, "model_dict": branches})
+        result.bind_shared_components(self.shared_links)
         result.source_file = self.source_file
         if self.version == 3:
             # Compare the stored copies at their original precision, using
@@ -251,12 +250,12 @@ def _snapshot(models: torch.nn.Module | dict[str, Any]) -> dict[str, Any]:
     if isinstance(models, dict) and "_extra_state" in models:
         return copy(models)
 
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
 
-    if not isinstance(models, ModelState):
-        models = ModelState(models)
+    if not isinstance(models, TaskModels):
+        models = TaskModels(models)
     return models.state_dict()
 
 
@@ -301,7 +300,7 @@ def write(
     path
         Destination .pt file. The current file remains intact until publication.
     models
-        A constructed model, named models, a bound ModelState or a captured
+        A constructed model, named models, a bound TaskModels or a captured
         wrapper state for the current training step.
     progress
         Training record captured at the same step. Omit for standalone weights.

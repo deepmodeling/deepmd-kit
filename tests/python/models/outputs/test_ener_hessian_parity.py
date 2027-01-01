@@ -6,11 +6,11 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.options.model import (
     model_args,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 
 from ....cases.data.water import (
@@ -29,7 +29,7 @@ def test_periodic_energy_derivatives() -> None:
             {"rcut_smth": 0.5, "neuron": [3, 6], "axis_neuron": 2},
         )
     )
-    model = get_model(data)
+    model = build(data)
     coords, types, box = water_inputs()
     model.enable_hessian()
     coord = to_torch_tensor(coords).requires_grad_(True)

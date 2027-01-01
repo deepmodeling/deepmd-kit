@@ -16,8 +16,8 @@ import torch
 from deepmd.deploy.compression import (
     compress,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.kernels.tabulation import (
     tabulate_points,
@@ -52,7 +52,7 @@ pytestmark = pytest.mark.cpu_ci
 def _embedding_model(*, attention: int = 0) -> torch.nn.Module:
     config = deepcopy(SMALL_DPA1_CONFIG)
     config["descriptor"].update(tebd_input_mode="strip", attn_layer=attention)
-    return get_model(config).eval().requires_grad_(False)
+    return build(config).eval().requires_grad_(False)
 
 
 def test_lmdb_full_domain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,7 +109,7 @@ def test_virtual_sites_and_copies(tmp_path: Path) -> None:
     )
     script = tmp_path / "input.json"
     script.write_text(json.dumps({"training": {"training_data": {"systems": [path]}}}))
-    model = get_model(config).eval()
+    model = build(config).eval()
     info = compress(model, mode="required", training_script=script)
     assert info["minimum_distance"]["eligible_frames"] == 1
     assert model.get_min_nbor_dist() == pytest.approx(0.2)
@@ -143,7 +143,7 @@ def test_folded_charge_and_multiblock_response() -> None:
     """The frame constraint and both descriptor blocks use the same fixed condition."""
     config = _compressible_config("les", {"source": "charge_spin"})
     config["descriptor"].update(n_blocks=2, add_chg_spin_ebd=True)
-    model = get_model(config).eval().requires_grad_(False)
+    model = build(config).eval().requires_grad_(False)
     activate_blocks(model.get_descriptor())
     pos = torch.tensor(
         [[[0, 0, 0], [1.4, 0, 0]], [[0, 0, 0], [1.3, 0, 0]]], dtype=torch.float64
@@ -175,7 +175,7 @@ def test_fixed_state_with_untabulated_consumer(monkeypatch: pytest.MonkeyPatch) 
     dpa3 = config["descriptor"]
     dpa3.update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
     config["descriptor"] = {"type": "hybrid", "list": [se_e2_a_child(), dpa3]}
-    model = get_model(config).eval().requires_grad_(False)
+    model = build(config).eval().requires_grad_(False)
     model.min_nbor_dist = 0.7
     pos = torch.tensor(
         [[[0, 0, 0], [1.28, 0, 0]], [[0, 0, 0], [1.45, 0, 0]]], dtype=torch.float64

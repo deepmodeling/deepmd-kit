@@ -18,8 +18,8 @@ from torch.distributed.optim import (
 from deepmd.config.optimization import (
     validate_adam_coefficients,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 
 from .adam import (
@@ -68,7 +68,7 @@ class OptimizerPlan:
         self.checkpoint = checkpoint
         self.roles: tuple[str, ...] = ()
         if self.optimizer_class is HybridMuonOptimizer:
-            if isinstance(wrapper, ModelState) and wrapper.multi_task:
+            if isinstance(wrapper, TaskModels) and wrapper.multi_task:
                 # The restored group controls delayed activations as well
                 # as parameters with populated moments.
                 mode = config["muon_mode"]

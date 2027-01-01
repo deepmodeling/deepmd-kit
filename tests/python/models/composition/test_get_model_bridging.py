@@ -14,11 +14,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 
 from ....cases.models.bridging import (
@@ -41,7 +41,7 @@ def test_bridged_dpa4_forwards_preset() -> None:
     """The composition built from a bridged DPA4 config carries the preset."""
     data = _dpa4_standard_config()
     data["preset_out_bias"] = {"energy": {"Ni": 2.0}}
-    model = get_model(data)
+    model = build(data)
     assert model.atomic_model.preset_out_bias == {"energy": [[2.0], None]}
 
 
@@ -72,16 +72,16 @@ def test_shorthand_matches_explicit_composition() -> None:
     """Shorthand preserves all weights and the explicit short-range options."""
     config = _canonical_config()
     config["shared_dict"] = {}
-    model = get_model(ZBL_CONFIG)
+    model = build(ZBL_CONFIG)
     assert isinstance(model.atomic_model, LinearEnergyAtomicModel)
     learned, analytical = model.atomic_model.models
     assert learned.descriptor.contact_clamp.inner == 0.7
     assert analytical.potential.truncation == 1.05
-    np.testing.assert_equal(get_model(config).serialize(), model.serialize())
+    np.testing.assert_equal(build(config).serialize(), model.serialize())
 
     config["models"][0]["type"] = "standard"
-    shorthand = get_model(_dpa4_standard_config()).cpu().eval()
-    explicit = get_model(config).cpu().eval()
+    shorthand = build(_dpa4_standard_config()).cpu().eval()
+    explicit = build(config).cpu().eval()
     np.testing.assert_equal(explicit.serialize(), shorthand.serialize())
     coord = torch.tensor([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=torch.float64)
     atype = torch.tensor([[0, 1]])
@@ -99,7 +99,7 @@ def test_canonical_native_spin_composition(scheme: str) -> None:
 
     cfg = _canonical_config()
     cfg["spin"] = {"scheme": scheme, "use_spin": [True, False]}
-    model = get_model(cfg)
+    model = build(cfg)
     assert isinstance(model, NativeSpinEnergyModel)
     assert isinstance(model.atomic_model, LinearEnergyAtomicModel)
     assert model.atomic_model.models[0].descriptor.spin_mode == scheme.split(":")[1]
@@ -110,7 +110,7 @@ def test_rejects_spin_on_child() -> None:
     cfg = _canonical_config()
     cfg["models"][0]["spin"] = {"scheme": "native", "use_spin": [True, False]}
     with pytest.raises(NotImplementedError, match="spin"):
-        get_model(cfg)
+        build(cfg)
 
 
 def test_canonical_child_gets_dpa4_defaults() -> None:
@@ -120,7 +120,7 @@ def test_canonical_child_gets_dpa4_defaults() -> None:
     cfg = _canonical_config()
     del cfg["models"][0]["descriptor"]["type"]
     del cfg["models"][0]["fitting_net"]["type"]
-    model = get_model(cfg)
+    model = build(cfg)
     assert isinstance(model.atomic_model, LinearEnergyAtomicModel)
     assert model.atomic_model.models[0].descriptor.contact_clamp is not None
 
@@ -153,33 +153,33 @@ class TestInvalidComposition:
         cfg = _canonical_config()
         cfg["models"].append({"type": "pairtab", "tab_file": "unused.txt"})
         with pytest.raises(ValueError, match="exactly one learned"):
-            get_model(cfg)
+            build(cfg)
 
     def test_two_inner_children_raise(self) -> None:
         cfg = _canonical_config()
         cfg["models"].append(dict(cfg["models"][1]))
         with pytest.raises(ValueError, match="at most one"):
-            get_model(cfg)
+            build(cfg)
 
     def test_inner_without_learned_sibling_raises(self) -> None:
         cfg = _canonical_config()
         cfg["models"] = [cfg["models"][1]]
         with pytest.raises(ValueError, match="exactly one learned"):
-            get_model(cfg)
+            build(cfg)
 
     def test_portable_fitting_cannot_be_replaced_by_family_defaults(self) -> None:
         cfg = _canonical_config()
         child = cfg["models"][0]
         child["fitting"] = child.pop("fitting_net")
         with pytest.raises(ValueError, match="fitting_net"):
-            get_model(cfg)
+            build(cfg)
 
     def test_mean_weights_with_inner_child_raise(self) -> None:
         """`weights: "mean"` would silently halve both energy terms."""
         cfg = _canonical_config()
         cfg["weights"] = "mean"
         with pytest.raises(ValueError, match="sum"):
-            get_model(cfg)
+            build(cfg)
 
     def test_nested_bridging_flag_on_child_raises(self) -> None:
         """A `bridging_method` flag on a linear child must not be dropped."""
@@ -187,7 +187,7 @@ class TestInvalidComposition:
         cfg["models"] = [cfg["models"][0]]
         cfg["models"][0]["bridging_method"] = "ZBL"
         with pytest.raises(ValueError, match="sub-model"):
-            get_model(cfg)
+            build(cfg)
 
     def test_inner_child_with_descriptor_raises_cleanly(self) -> None:
         """A child carrying both `type: inner_potential` and a descriptor is
@@ -196,7 +196,7 @@ class TestInvalidComposition:
         cfg = _canonical_config()
         cfg["models"][1]["descriptor"] = {"type": "dpa4"}
         with pytest.raises(ValueError, match="must not carry"):
-            get_model(cfg)
+            build(cfg)
 
     def test_canonical_rejects_mismatched_learned_type_map(self) -> None:
         """A remapped learned-child type_map builds a model the graph
@@ -205,7 +205,7 @@ class TestInvalidComposition:
         cfg = _canonical_config()
         cfg["models"][0]["type_map"] = list(reversed(cfg["type_map"]))
         with pytest.raises(ValueError, match="type_map"):
-            get_model(cfg)
+            build(cfg)
 
     def test_canonical_conflicting_top_level_option_raises(self) -> None:
         """A learned-owned option set differently at both levels must
@@ -215,13 +215,13 @@ class TestInvalidComposition:
         cfg["data_stat_protect"] = 0.123
         cfg["models"][0]["data_stat_protect"] = 0.456
         with pytest.raises(ValueError, match="data_stat_protect"):
-            get_model(cfg)
+            build(cfg)
 
     def test_nonempty_shared_dict_raises(self) -> None:
         cfg = _canonical_config()
         cfg["shared_dict"] = {"my_descriptor": "descriptor"}
         with pytest.raises(NotImplementedError, match="shared_dict"):
-            get_model(cfg)
+            build(cfg)
 
     def test_non_dpa4_learned_sibling_raises_cleanly(self) -> None:
         """Reject unsupported descriptors before injecting the contact clamp."""
@@ -233,7 +233,7 @@ class TestInvalidComposition:
             "sel": [8, 8],
         }
         with pytest.raises(NotImplementedError, match="DPA4/SeZM"):
-            get_model(cfg)
+            build(cfg)
 
 
 @pytest.mark.parametrize("family", ["dpa4", "dpa4c"])
@@ -241,8 +241,8 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
     """Bridging follows the fitting class's output_kind, not its registered name."""
     from deepmd.dpmodel.fitting import BaseFitting as DPBaseFitting
     from deepmd.dpmodel.fitting import PropertyFittingNet as DPPropertyFittingNet
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
     from deepmd.train.prepare.finetune import (
         prepare_finetune_layout,
@@ -291,10 +291,10 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
             "fitting_net": {**head, "type": "property"},
         }
 
-        custom = get_model(copy.deepcopy(custom_cfg)).cpu().eval()
+        custom = build(copy.deepcopy(custom_cfg)).cpu().eval()
         np.testing.assert_equal(
             custom.serialize(),
-            get_model(copy.deepcopy(builtin_cfg)).cpu().eval().serialize(),
+            build(copy.deepcopy(builtin_cfg)).cpu().eval().serialize(),
         )
 
         # Activate zero-initialized residuals so separation changes affect the readout.
@@ -309,7 +309,7 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
         # Element-row validation and fine-tuning preserve the bridged property layout.
         ckpt_path = tmp_path / f"{family}_gap.pt"
         torch.save(
-            {"model": ModelState(model, copy.deepcopy(custom_cfg)).state_dict()},
+            {"model": TaskModels(model, copy.deepcopy(custom_cfg)).state_dict()},
             ckpt_path,
         )
         init_source = TrainingSource.load(init_model=str(ckpt_path))
@@ -330,7 +330,7 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
         updated, rules = get_finetune_rules(
             ft_source, reordered, change_model_params=True
         )
-        tuned = get_model(copy.deepcopy(updated)).cpu().eval()
+        tuned = build(copy.deepcopy(updated)).cpu().eval()
         prepare_finetune_layout(ft_source, tuned, rules["Default"])
         transfer_finetune_weights(ft_source, tuned, updated, rules["Default"])
         torch.testing.assert_close(
@@ -354,11 +354,11 @@ def test_linear_child_vacuum_reference() -> None:
             {**child, "descriptor": dpa4c_config()["descriptor"]},
         ],
     }
-    terms = get_model(config).atomic_model.models
+    terms = build(config).atomic_model.models
     assert [term.fitting_net.vacuum_ref for term in terms] == [True, False, False]
 
     # Dropping the only assigned element leaves the subtraction active.
-    model = get_model(child).cpu().eval()
+    model = build(child).cpu().eval()
     x = torch.zeros((1, 1, 3), dtype=torch.float64)
     oxygen = model.get_type_map().index("O")
     reference = model(x, torch.tensor([[oxygen]]))["energy"]
@@ -392,17 +392,15 @@ def test_standard_dpa4_default_ener_in_compositions() -> None:
         "models": [copy.deepcopy(explicit["models"][0])],
     }
 
-    assert get_model(standalone).serialize()["fitting"]["type"] == "ener"
-    shorthand_model = get_model(copy.deepcopy(shorthand)).cpu().eval()
-    explicit_model = get_model(copy.deepcopy(explicit)).cpu().eval()
+    assert build(standalone).serialize()["fitting"]["type"] == "ener"
+    shorthand_model = build(copy.deepcopy(shorthand)).cpu().eval()
+    explicit_model = build(copy.deepcopy(explicit)).cpu().eval()
     assert shorthand_model.serialize()["models"][0]["fitting"]["type"] == "ener"
-    assert get_model(linear_only).serialize()["models"][0]["fitting"]["type"] == "ener"
+    assert build(linear_only).serialize()["models"][0]["fitting"]["type"] == "ener"
     np.testing.assert_equal(explicit_model.serialize(), shorthand_model.serialize())
     for cfg in (shorthand, explicit):
         normalized = model_args().normalize_value(copy.deepcopy(cfg), trim_pattern="_*")
-        assert (
-            get_model(normalized).serialize()["models"][0]["fitting"]["type"] == "ener"
-        )
+        assert build(normalized).serialize()["models"][0]["fitting"]["type"] == "ener"
 
     coord = torch.tensor([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=torch.float64)
     atype = torch.tensor([[0, 1]])
@@ -418,10 +416,7 @@ def test_standard_dpa4_default_ener_in_compositions() -> None:
     dpa4_linear["models"] = [
         {**dpa4_linear["models"][0], "fitting_net": copy.deepcopy(fit)}
     ]
-    assert (
-        get_model(dpa4_linear).serialize()["models"][0]["fitting"]["type"]
-        == "sezm_ener"
-    )
+    assert build(dpa4_linear).serialize()["models"][0]["fitting"]["type"] == "sezm_ener"
 
     dpa4_ener = {
         **copy.deepcopy(standalone),
@@ -436,15 +431,15 @@ def test_standard_dpa4_default_ener_in_compositions() -> None:
         {**_canonical_config(), "models": [dpa4_ener]},
     ):
         with pytest.raises(ValueError, match="'dpa4_ener' or 'property'"):
-            get_model(copy.deepcopy(invalid))
+            build(copy.deepcopy(invalid))
 
     # Non-property, non-energy heads and non-DPA4 property bridges remain rejected.
     with pytest.raises(ValueError, match="energy or property fitting"):
-        get_model(
+        build(
             {**copy.deepcopy(shorthand), "fitting_net": {"type": "dos", "numb_dos": 2}}
         )
     with pytest.raises(NotImplementedError, match="DPA4/SeZM"):
-        get_model(
+        build(
             {
                 "type_map": ["Ni", "O"],
                 "descriptor": {

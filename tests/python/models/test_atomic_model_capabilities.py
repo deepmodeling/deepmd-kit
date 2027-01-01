@@ -5,8 +5,8 @@ import copy
 
 import pytest
 
-from deepmd.config.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
@@ -149,7 +149,7 @@ def test_hybrid_descriptor_aggregates_communication() -> None:
 
 def test_bridged_graph_capabilities() -> None:
     """The learned term requires halo exchange and double-precision edges."""
-    atomic = get_model(copy.deepcopy(ZBL_CONFIG)).atomic_model
+    atomic = build(copy.deepcopy(ZBL_CONFIG)).atomic_model
     assert atomic.has_message_passing_across_ranks()
     assert atomic.supports_edge_parallel()
     assert atomic.supports_graph_export()
@@ -160,7 +160,7 @@ def test_bridged_graph_capabilities() -> None:
     fp32_cfg = copy.deepcopy(ZBL_CONFIG)
     fp32_cfg["descriptor"]["precision"] = "float32"
     fp32_cfg["fitting_net"]["precision"] = "float32"
-    bridged_fp32 = get_model(fp32_cfg).atomic_model
+    bridged_fp32 = build(fp32_cfg).atomic_model
     assert bridged_fp32.graph_edge_dtype() == "float64"
     assert bridged_fp32.supports_canonical_graph()
 

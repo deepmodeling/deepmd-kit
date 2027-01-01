@@ -15,6 +15,9 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -34,9 +37,6 @@ from deepmd.dpmodel.stats.samples import (
 )
 from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -211,7 +211,7 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
 @pytest.mark.parametrize("distinguish_types", [True, False])
 def test_property_calibration_follows_remapped_atoms(distinguish_types: bool) -> None:
     """Inserting an unseen element must not change an existing dimer's prediction."""
-    model = get_model(
+    model = build(
         {
             "type_map": ["O", "H"],
             "descriptor": {
@@ -337,7 +337,7 @@ def test_bias_prediction_preserves_atomic_parameter_rows() -> None:
     """The statistics wrapper must pass each atom its own parameter row."""
     config = single_block_config()
     config["fitting_net"].update(numb_aparam=2, neuron=[16])
-    model = get_model(config).atomic_model
+    model = build(config).atomic_model
     aparam = np.arange(TYPES.size * 2, dtype=np.float64).reshape(*TYPES.shape, 2) / 10
     actual = model._get_forward_wrapper_func()(COORD, TYPES, None, aparam=aparam)
     graph_energies = []
@@ -366,7 +366,7 @@ def test_invalid_protection(field: str) -> None:
         with pytest.raises(ValueError, match=field):
             normalize({"model": model, "training": training})
         with pytest.raises(ValueError, match=field):
-            get_model(model)
+            build(model)
 
 
 @pytest.mark.parametrize(
@@ -384,7 +384,7 @@ def test_fitting_statistics_require_representable_buffers(
     config = energy_model_params()
     config["data_stat_protect"] = floor
     config["fitting_net"]["precision"] = "float32"
-    model = get_model(config)
+    model = build(config)
     samples = energy_stat_sample()
     if floor == 0.0:
         model.atomic_model.compute_fitting_input_stats(samples)
@@ -406,7 +406,7 @@ def test_bias_fit_respects_missing_conditions(source: str) -> None:
     else:
         default = [1.0]
         config["fitting_net"].update(numb_fparam=1, default_fparam=default)
-    model = get_model(config)
+    model = build(config)
     samples = _labels()
     values = np.array([default, default])
     neutral = values.copy()
@@ -432,7 +432,7 @@ def test_bias_fit_respects_missing_conditions(source: str) -> None:
 
 
 def test_calibration_requires_complete_tables() -> None:
-    model = get_model(energy_model_params())
+    model = build(energy_model_params())
     record = model.serialize()
     tables = record["@variables"]
     del tables["out_bias"]
@@ -451,7 +451,7 @@ def test_calibrated_energy_roundtrip() -> None:
     samples = energy_stat_sample()
     row = samples[0]
     row["fparam"].fill(1.0)
-    model = get_model(config)
+    model = build(config)
     model.compute_or_load_stat(lambda: samples)
     inputs = {
         k: to_torch_tensor(row[k]) for k in ("coord", "atype", "fparam", "aparam")

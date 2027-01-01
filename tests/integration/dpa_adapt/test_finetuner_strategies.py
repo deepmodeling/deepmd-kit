@@ -169,11 +169,11 @@ def test_frozen_contact_geometry(
     from deepmd.config.bridging import (
         expand_bridging_method,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
 
     params = {
@@ -194,7 +194,7 @@ def test_frozen_contact_geometry(
     if canonical:
         params = expand_bridging_method(params)
     source_path = str(tmp_path / "source.pt")
-    model = get_model(params)
+    model = build(params)
     if "moe" in descriptor:
         increments = model.get_descriptor().branch_local_parameters()
         assert increments
@@ -202,7 +202,7 @@ def test_frozen_contact_geometry(
         with torch.no_grad():
             for parameter in increments:
                 parameter.normal_(std=0.05, generator=generator)
-    state = ModelState(model, params).state_dict()
+    state = TaskModels(model, params).state_dict()
     torch.save({"model": state}, source_path)
     system = systems_npy[1]
     trainer = DPATrainer(

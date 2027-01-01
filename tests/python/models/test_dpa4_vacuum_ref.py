@@ -13,15 +13,15 @@ from deepmd import (
     execution,
     infer,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -56,7 +56,7 @@ from .deployment import (
 
 
 def make_model(vacuum_ref: bool = True, **options: dict | None) -> EnergyModel:
-    model = get_model(
+    model = build(
         {
             **CONFIG,
             "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": vacuum_ref},
@@ -241,7 +241,7 @@ def test_default_reference_for_non_element_types() -> None:
         },
         "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": True},
     }
-    model = get_model(config)
+    model = build(config)
     state = model.atomic_model.vacuum_charge_spin
     spin = model.atomic_model.vacuum_spin
     torch.testing.assert_close(state, state.new_tensor([[0, 1], [0, 1]]))
@@ -250,7 +250,7 @@ def test_default_reference_for_non_element_types() -> None:
 
 def test_fold_after_removing_the_only_preset_element() -> None:
     """An element subset preserves the fitting's isolated-atom subtraction."""
-    model = get_model(
+    model = build(
         {
             **CONFIG,
             "descriptor": {**CONFIG["descriptor"], "precision": "float32"},

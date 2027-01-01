@@ -16,17 +16,20 @@ import torch
 from deepmd import (
     checkpoint,
 )
+from deepmd.checkpoint.definition import (
+    restore_definition,
+)
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
 )
 from deepmd.dpmodel.elements.prior import (
     element_prior,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
@@ -208,7 +211,7 @@ def test_pretrained_element_subset(
         "preset_out_bias": {"energy": [-1.0, 2.0, 3.0, 0.0]},
         "pair_exclude_types": [[0, 3], [1, 2]],
     }
-    model = get_model(params, reference_state=state, prefix="").cpu().eval()
+    model = build(restore_definition(params, state, prefix="")).cpu().eval()
     source = model.get_descriptor()
     source.reinit_exclude([(0, 3), (1, 2)])
     rows = [2, 3, 0]
@@ -253,7 +256,7 @@ def test_pretrained_element_subset(
     # The selected task must recover the recorded prior before binding its weights.
     path = tmp_path / "elements.pt"
     checkpoint.write(
-        path, ModelState({"elements": restored}, {"model_dict": {"elements": params}})
+        path, TaskModels({"elements": restored}, {"model_dict": {"elements": params}})
     )
     saved = checkpoint.read(path).restore("elements").state_dict()
     # A loaded mask determines both type selection and the next portable record.

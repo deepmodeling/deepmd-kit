@@ -21,15 +21,15 @@ def main(*, domain: bool = False) -> None:
     from deepmd.deploy import (
         freeze,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     directory = model_dir(create=True)
     config = deployment_config()
     if not domain:
         path = directory / "deeppot_dpa3.pt2"
-        freeze(get_model(config), path)
+        freeze(build(config), path)
         write_dpa_reference(path, "dpa3", __file__)
         return
 
@@ -44,7 +44,7 @@ def main(*, domain: bool = False) -> None:
         ("dpa3_mpi_fp32", single),
     ):
         freeze(
-            get_model(definition),
+            build(definition),
             directory / f"deeppot_{stem}.pt2",
             accept=require_domain,
         )

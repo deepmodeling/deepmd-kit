@@ -6,8 +6,8 @@ import copy
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime.target import (
     kernel_target,
@@ -39,4 +39,4 @@ def reference_model(
     )
     config["preset_out_bias"] = PRESET
     with kernel_target(torch.device("cpu")):
-        return get_model(config).eval()
+        return build(config).eval()

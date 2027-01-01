@@ -268,7 +268,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         )
 
     @classmethod
-    def get_model(cls, model_params: dict) -> Self:
+    def from_config(cls, model_params: dict) -> Self:
         """Construct a registered model whose input fields are constructor arguments."""
         options = model_params.copy()
         options.pop("type", None)

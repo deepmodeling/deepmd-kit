@@ -9,11 +9,11 @@ from copy import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.train.prepare.finetune import (
     transfer_finetune_weights,
@@ -34,13 +34,13 @@ def test_unimol_encoder_transfer() -> None:
     """Reordering elements must preserve the learned token and pair tables."""
     example = EXAMPLES / "training" / "unimol"
     params = json.loads((example / "input.json").read_text())["model"]
-    pretrain = get_model(deepcopy(params))
-    saved = ModelState(pretrain, params)
+    pretrain = build(deepcopy(params))
+    saved = TaskModels(pretrain, params)
     source = TrainingSource("", "finetune", params, saved.state_dict())
     target = json.loads((example / "property.json").read_text())["model"]
     target["type_map"] = ["O", "C"]
     target, rules = get_finetune_rules(source, target, change_model_params=True)
-    model = get_model(deepcopy(target)).eval()
+    model = build(deepcopy(target)).eval()
     fresh = deepcopy(model.get_fitting_net().state_dict())
     transfer_finetune_weights(source, model, target, rules["Default"])
     descriptor = model.get_descriptor()
@@ -73,7 +73,7 @@ def test_unimol_encoder_transfer() -> None:
         invalid["descriptor"].update(override)
         with pytest.raises(ValueError, match=reason):
             transfer_finetune_weights(
-                source, get_model(deepcopy(invalid)), invalid, rules["Default"]
+                source, build(deepcopy(invalid)), invalid, rules["Default"]
             )
 
     # A source mapping inconsistent with the stored vocabulary must fail

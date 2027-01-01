@@ -27,8 +27,14 @@ import torch
 from deepmd.checkpoint import (
     read,
 )
+from deepmd.checkpoint.definition import (
+    restore_definition,
+)
 from deepmd.config.bridging import (
     expand_bridging_method,
+)
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.elements.prior import (
     element_prior,
@@ -36,11 +42,8 @@ from deepmd.dpmodel.elements.prior import (
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -124,7 +127,7 @@ def _check_transfer(
     assert any(".descriptor." in name for name in names)
     assert any(".fitting_net." in name for name in names)
     if random_target is not None:
-        fresh = ModelState(get_model(deepcopy(random_target))).to(DEVICE)
+        fresh = TaskModels(build(deepcopy(random_target))).to(DEVICE)
         assert _network_parameters(fresh) == names
     distinct = False
     for name, target_key in names.items():
@@ -199,7 +202,7 @@ def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
     # A deliberately changed cutoff uses the target's slot convention.
     config["model"]["descriptor"]["list"][1]["rcut"] = 4.25
     config["training"]["save_ckpt"] = "changed"
-    target = get_model(config["model"]).to(DEVICE)
+    target = build(config["model"]).to(DEVICE)
     target.load_state_dict(reference.state_dict())
     with closing(Trainer(*resolve_training(config, source))) as trainer:
         torch.testing.assert_close(
@@ -272,8 +275,8 @@ class TestEnergyModelDPA1(unittest.TestCase):
                 self.assertEqual(target.get_type_map(), names)
                 # A direct type change preserves the energy. Fine-tuning
                 # adjusts only its per-element constant for the target data.
-                direct = get_model(deepcopy(source.model_params)).to(DEVICE)
-                ModelState(direct).load_state_dict(source.model_state)
+                direct = build(deepcopy(source.model_params)).to(DEVICE)
+                TaskModels(direct).load_state_dict(source.model_state)
                 direct.change_type_map(names, model_with_new_type_stat=target)
                 raw = predict(direct)
                 result = predict(target)
@@ -302,10 +305,10 @@ class TestEnergyModelDPA1(unittest.TestCase):
         )
         config["model"]["descriptor"]["attn_layer"] = 0
         resolved, _ = resolve_training(deepcopy(config))
-        model = get_model(deepcopy(resolved["model"]))
+        model = build(deepcopy(resolved["model"]))
         checkpoint = "water.pt"
         torch.save(
-            {"model": ModelState(model, resolved["model"]).state_dict()}, checkpoint
+            {"model": TaskModels(model, resolved["model"]).state_dict()}, checkpoint
         )
         os.remove(table)
 
@@ -385,8 +388,8 @@ class TestFinetuneCLI(unittest.TestCase):
         state = torch.load("model.ckpt.pt", map_location=DEVICE, weights_only=True)[
             "model"
         ]
-        model = get_model(state["_extra_state"]["model_params"]).to(DEVICE)
-        wrapper = ModelState(model)
+        model = build(state["_extra_state"]["model_params"]).to(DEVICE)
+        wrapper = TaskModels(model)
         wrapper.load_state_dict(state, strict=True)
         self.assertEqual(tuple(model.get_out_bias().shape), (1, 2, 1))
         if use_pretrain_script:
@@ -488,8 +491,8 @@ def test_inherited_shared_descriptor_layout() -> None:
     first = {**se_a_water_model(), "descriptor": descriptor_dpa3}
     second = {**first, "descriptor": {"type": "hybrid", "list": [descriptor_dpa3]}}
     branches = {"model_1": first, "model_2": second}
-    saved = ModelState(
-        {name: get_model(params) for name, params in branches.items()},
+    saved = TaskModels(
+        {name: build(params) for name, params in branches.items()},
         {"model_dict": branches},
     )
     source = TrainingSource("", "finetune", saved.model_params, saved.state_dict())
@@ -504,10 +507,10 @@ def test_finetune_new_element_statistics() -> None:
     """An inherited head keeps its known offsets and takes new rows from its target."""
     params = se_a_water_model()
     params["descriptor"] = {**descriptor_dpa3, "precision": "float64", "seed": 1}
-    original = get_model(params)
+    original = build(params)
     bias = original.get_out_bias()
     bias[0, :, 0] = bias.new_tensor([3.0, 4.0])
-    saved = ModelState({"model_1": original}, {"model_dict": {"model_1": params}})
+    saved = TaskModels({"model_1": original}, {"model_dict": {"model_1": params}})
     source = TrainingSource("", "finetune", saved.model_params, saved.state_dict())
     config = _make_multitask_config(params["descriptor"])
     config["model"]["shared_dict"]["my_type_map"] = ["H", "O", "C"]
@@ -555,7 +558,7 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
         state["atomic_model.descriptor.pair_film.periodic_prior"] = torch.as_tensor(
             table
         )
-    model = get_model(deepcopy(params), reference_state=state, prefix="").to(DEVICE)
+    model = build(restore_definition(params, state, prefix="")).to(DEVICE)
     prior = (
         "type_embedding.element_prior.prior_features"
         if family == "dpa4"
@@ -577,11 +580,11 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
         ({"type_map": ["Fe", "C"]}, [0, 1], types),
     ):
         source = TrainingSource(
-            "", "finetune", params, ModelState(model, params).state_dict()
+            "", "finetune", params, TaskModels(model, params).state_dict()
         )
         params, rules = get_finetune_rules(source, target, change_model_params=True)
         rule = rules["Default"]
-        model = get_model(finetune_definition(source, params, rule)).to(DEVICE)
+        model = build(finetune_definition(source, params, rule)).to(DEVICE)
         transfer_finetune_weights(source, model, params, rule)
         if family == "dpa4c":
             rows.append(3)
@@ -597,9 +600,9 @@ def test_finetune_retains_existing_expert_layout(component: str) -> None:
     """A target with fewer slots must not silently drop a trained expert."""
     params = dpa4_model_config()
     params[component]["moe"] = {"n_experts": 2}
-    model = get_model(deepcopy(params))
+    model = build(deepcopy(params))
     source = TrainingSource(
-        "", "finetune", params, ModelState(model, params).state_dict()
+        "", "finetune", params, TaskModels(model, params).state_dict()
     )
     for experts in (None, 0):
         target = deepcopy(params)
@@ -609,9 +612,7 @@ def test_finetune_retains_existing_expert_layout(component: str) -> None:
             target[component]["moe"]["n_experts"] = experts
         target, rules = get_finetune_rules(source, target, change_model_params=False)
         with pytest.raises(ValueError, match=rf"{component}.*moe"):
-            transfer_finetune_weights(
-                source, get_model(target), target, rules["Default"]
-            )
+            transfer_finetune_weights(source, build(target), target, rules["Default"])
 
 
 class TestFinetuneComposition(unittest.TestCase):
@@ -656,7 +657,7 @@ class TestFinetuneComposition(unittest.TestCase):
             "type_map": ["O", "H"],
             "models": [{**plain, "type_map": ["H", "O"]}],
         }
-        model = get_model(plain).to(DEVICE).eval()
+        model = build(plain).to(DEVICE).eval()
         model.atomic_model.descriptor.repinit.mean[1, :, 0] = 0.75
         bias = model.atomic_model.out_bias
         bias[0, :, 0] = bias.new_tensor([3.0, 5.0])
@@ -671,12 +672,12 @@ class TestFinetuneComposition(unittest.TestCase):
                 path="",
                 mode="finetune",
                 model_params=params,
-                model_state=ModelState(model, model_params=params).state_dict(),
+                model_state=TaskModels(model, model_params=params).state_dict(),
             )
             params, rules = get_finetune_rules(
                 source, target, change_model_params=False
             )
-            model = get_model(params).to(DEVICE).eval()
+            model = build(params).to(DEVICE).eval()
             transfer_finetune_weights(source, model, params, rules["Default"])
             torch.testing.assert_close(model.atomic_model.out_bias, bias)
             result = model(coords.clone().requires_grad_(), types)
@@ -706,9 +707,9 @@ class TestFinetuneComposition(unittest.TestCase):
             }
 
         params = composition(["O", "H"], values)
-        original = get_model(params).to(DEVICE).eval()
+        original = build(params).to(DEVICE).eval()
         source = TrainingSource(
-            "", "finetune", params, ModelState(original, params).state_dict()
+            "", "finetune", params, TaskModels(original, params).state_dict()
         )
         coord = original.get_out_bias().new_tensor([[[0, 0, 0], [1, 0, 0]]])
         types = torch.zeros((1, 2), dtype=torch.long, device=DEVICE)
@@ -718,7 +719,7 @@ class TestFinetuneComposition(unittest.TestCase):
             params, rules = get_finetune_rules(
                 source, target, change_model_params=False
             )
-            tuned = get_model(params).to(DEVICE).eval()
+            tuned = build(params).to(DEVICE).eval()
             transfer_finetune_weights(source, tuned, params, rules["Default"])
             return tuned(coord, types)
 
@@ -741,19 +742,19 @@ class TestFinetuneComposition(unittest.TestCase):
         """A learned child's exclusion applies to its own bias after reordering."""
         params = expand_bridging_method(deepcopy(ZBL_CONFIG))
         params["models"][0].update(pair_exclude_types=[[0, 1]], atom_exclude_types=[1])
-        original = get_model(params).to(DEVICE).eval()
+        original = build(params).to(DEVICE).eval()
         self.assertIsNone(original.atomic_model.fused_decomposition())
         learned, analytical = original.atomic_model.models
         learned.out_bias.fill_(2.0)
         analytical.out_bias.fill_(1.0)
         source = TrainingSource(
-            "", "finetune", params, ModelState(original, params).state_dict()
+            "", "finetune", params, TaskModels(original, params).state_dict()
         )
         target = deepcopy(params)
         target["models"].reverse()
         target["models"][1]["fitting_net"]["seed"] = 20
         target, rules = get_finetune_rules(source, target, change_model_params=False)
-        model = get_model(target).to(DEVICE).eval()
+        model = build(target).to(DEVICE).eval()
         transfer_finetune_weights(source, model, target, rules["Default"])
 
         coords = learned.out_bias.new_tensor([[[0, 0, 0], [0, 3.5, 0], [1.2, 0, 0]]])
@@ -887,7 +888,7 @@ class TestFinetuneComposition(unittest.TestCase):
                     del params["model_2"]["long_range"]
                 else:
                     params["model_2"]["long_range"]["k_grid_mode"] = mode
-                models = {key: get_model(deepcopy(p)) for key, p in params.items()}
+                models = {key: build(deepcopy(p)) for key, p in params.items()}
                 models["model_1"].set_case_embd(1)
                 models["model_2"].set_case_embd(0)
                 readout = models["model_2"].atomic_model.long_range
@@ -898,7 +899,7 @@ class TestFinetuneComposition(unittest.TestCase):
                     with torch.no_grad():
                         readout.kernel.log_alpha.zero_()
                         next(readout.charge_net.nets.parameters()).fill_(1.2)
-                state = ModelState(models, {"model_dict": params})
+                state = TaskModels(models, {"model_dict": params})
 
                 def transfer() -> Trainer:
                     source = TrainingSource(
@@ -969,7 +970,7 @@ class TestFinetuneComposition(unittest.TestCase):
             "weights": "sum",
             "models": [child],
         }
-        state = ModelState(get_model(deepcopy(params)), params)
+        state = TaskModels(build(deepcopy(params)), params)
         source = TrainingSource("", "finetune", params, state.state_dict())
         target = deepcopy(params)
         target["type_map"] = child["type_map"]
@@ -1024,7 +1025,7 @@ class TestFinetuneComposition(unittest.TestCase):
         params["fitting_net"].update(
             dim_case_embd=2, numb_fparam=1, default_fparam=[5.0]
         )
-        model = get_model(deepcopy(params))
+        model = build(deepcopy(params))
         model.set_case_embd(1)
         original = model.atomic_model.long_range
         original.charge_net.set_case_embd(0)
@@ -1033,7 +1034,7 @@ class TestFinetuneComposition(unittest.TestCase):
             next(original.charge_net.nets.parameters()).add_(0.25)
         original.k_grid_bounds.fill_(23)
         source = TrainingSource(
-            "", "finetune", params, ModelState(model, params).state_dict()
+            "", "finetune", params, TaskModels(model, params).state_dict()
         )
         target = deepcopy(params)
         target["long_range"]["kernel"] = {"type": "sog", "n_gaussian": 3}
@@ -1058,9 +1059,9 @@ class TestFinetuneComposition(unittest.TestCase):
         params["fitting_net"].update(
             dim_case_embd=2, numb_fparam=1, default_fparam=[5.0]
         )
-        model = get_model(deepcopy(params))
+        model = build(deepcopy(params))
         source = TrainingSource(
-            "", "finetune", params, ModelState(model, params).state_dict()
+            "", "finetune", params, TaskModels(model, params).state_dict()
         )
         config = _make_multitask_config(params["descriptor"])
         config["model"]["shared_dict"]["charges"] = {

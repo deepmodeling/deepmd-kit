@@ -19,14 +19,14 @@ from deepmd import (
 from deepmd.deploy.compression import (
     compress,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -121,7 +121,7 @@ class TestModelCompression:
             },
             "fitting_net": {"neuron": [8], "seed": GLOBAL_SEED},
         }
-        model = get_model(config).cpu().eval()
+        model = build(config).cpu().eval()
         model.min_nbor_dist = 0.5
         source = tmp_path / "source.pt"
         checkpoint.write(source, model)
@@ -168,7 +168,7 @@ class TestModelCompression:
 )
 def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
     """Compressed moments retain real neighbors after padding and skin entries."""
-    model = get_model(
+    model = build(
         {
             "type_map": ["O", "H"],
             "descriptor": {
@@ -342,7 +342,7 @@ def test_compressed_dpa2_full_neighborhood() -> None:
     config["descriptor"]["repinit"].update(nsel=2, tebd_input_mode="strip")
     config["descriptor"]["repformer"]["nsel"] = 1
     config["descriptor"]["seed"] = GLOBAL_SEED
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     coord = torch.tensor(
         [[[0, 0, 0], [1.2, 0.1, 0], [0.1, 1.4, 0], [1.5, 1.5, 0.1]]],
         dtype=torch.float64,
@@ -368,7 +368,7 @@ def test_compressed_spin_snapshot(tmp_path: Path) -> None:
         SPIN_DATA,
     )
 
-    model = get_model(SPIN_DATA).cpu().eval()
+    model = build(SPIN_DATA).cpu().eval()
     coord = torch.tensor(
         [[[0, 0, 0], [1.9, 0.2, 0], [0.6, 1.8, 0.3]]],
         dtype=torch.float64,

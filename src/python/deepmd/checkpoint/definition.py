@@ -13,12 +13,6 @@ from collections.abc import (
 from copy import (
     deepcopy,
 )
-from functools import (
-    cache,
-)
-from inspect import (
-    signature,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -38,26 +32,17 @@ from deepmd.config.multi_task import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.conditions import (
-    frame_default_values,
-)
-from deepmd.dpmodel.descriptor.base_descriptor import (
-    BaseDescriptor,
-)
-from deepmd.dpmodel.descriptor.dpa2 import (
-    RepinitArgs,
-)
-from deepmd.dpmodel.descriptor.dpa3 import (
-    RepFlowArgs,
+from deepmd.dpmodel.definition import (
+    MODEL_VERSION,
+    TaskDefinition,
+    embedding_defaults,
+    hybrid_child_options,
 )
 from deepmd.dpmodel.descriptor.hybrid import (
     DescrptHybrid,
 )
 from deepmd.dpmodel.descriptor.type_tables import (
     TypeSelection,
-)
-from deepmd.dpmodel.elements.output_bias import (
-    remap_preset_out_bias,
 )
 from deepmd.dpmodel.options.composition import (
     TASK_OPTIONS,
@@ -78,44 +63,8 @@ from deepmd.options import (
 
 if TYPE_CHECKING:
     import numpy as np
-    import torch
 
 log = logging.getLogger(__name__)
-
-MODEL_VERSION = 4
-
-
-@cache
-def _embedding_defaults(kind: str) -> dict[str, Any]:
-    """Read the SE and DPA1 constructor defaults shared by model versions 3 and 4."""
-    component = BaseDescriptor.get_class_by_type(kind)
-    parameters = signature(component.__init__).parameters
-    # The training schema supplies different defaults for these physical fields.
-    fields = (
-        "neuron",
-        "axis_neuron",
-        "type_one_side",
-        "smooth_type_embedding",
-        "set_davg_zero",
-        "use_tebd_bias",
-        "precision",
-    )
-    return {name: parameters[name].default for name in fields if name in parameters}
-
-
-def _hybrid_child(child: dict[str, Any]) -> dict[str, Any]:
-    """Resolve settings omitted by programmatic descriptor construction."""
-    kind = canonical_descriptor_type(child["type"])
-    if kind in ("se_e2_a", "se_e2_r", "se_e3", "se_e3_tebd", "se_atten", "se_atten_v2"):
-        defaults = _embedding_defaults(kind)
-        return {**deepcopy(defaults), **child}
-    if kind == "dpa2":
-        repinit = RepinitArgs.deserialize(child["repinit"], name="repinit")
-        return {**child, "repinit": repinit.serialize()}
-    if kind == "dpa3":
-        repflow = RepFlowArgs.deserialize(child["repflow"], name="repflow")
-        return {**child, "repflow": repflow.serialize()}
-    return child
 
 
 def _descriptor_settings(
@@ -138,7 +87,7 @@ def _descriptor_settings(
         if kind == "se_atten" and stripped is not None:
             leaf["tebd_input_mode"] = "strip" if stripped else "concat"
         if leaf is descriptor:
-            for key, value in _embedding_defaults(kind).items():
+            for key, value in embedding_defaults(kind).items():
                 leaf.setdefault(key, deepcopy(value))
 
 
@@ -223,7 +172,7 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
                 # child's switch, even outside the child's radial cutoff.
                 descriptor["_slot_cutoff"] = "parent"
                 descriptor["list"] = [
-                    _hybrid_child(child) for child in descriptor["list"]
+                    hybrid_child_options(child) for child in descriptor["list"]
                 ]
             elif "_slot_cutoff" not in descriptor:
                 path = f"models[{index}]." if "models" in branch else ""
@@ -231,135 +180,6 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
                     f"Task {task!r} lacks {path}descriptor._slot_cutoff "
                     f"for the version {version} hybrid descriptor."
                 )
-
-
-def _record_elements(
-    config: dict[str, Any],
-    atomic: torch.nn.Module,
-    elements: list[str],
-) -> dict[str, Any]:
-    """Record physical rows only. DeepSpin derives its virtual sites on construction."""
-    count = len(elements)
-    options = dict(config)
-    if "type_map" in config:
-        options["type_map"] = list(elements)
-    if config.get("preset_out_bias"):
-        options["preset_out_bias"] = remap_preset_out_bias(
-            atomic.preset_out_bias, list(range(count))
-        )
-    excluded = [i for i in atomic.atom_exclude_types if i < count]
-    pairs = [[i, j] for i, j in atomic.pair_exclude_types if max(i, j) < count]
-    if excluded or config.get("atom_exclude_types"):
-        options["atom_exclude_types"] = excluded
-    if pairs or config.get("pair_exclude_types"):
-        options["pair_exclude_types"] = pairs
-    return options
-
-
-def _network_options(
-    config: dict[str, Any], component: torch.nn.Module
-) -> dict[str, Any]:
-    """Retain expert slots in bank order, independently of the type rows."""
-    options = dict(config)
-    if config.get("moe") is not None:
-        options["moe"] = deepcopy(component.expert_options()["moe"])
-    return options
-
-
-def _record_descriptor(
-    config: dict[str, Any], descriptor: torch.nn.Module, inherited_pairs: int
-) -> dict[str, Any]:
-    """Record the active slot policy and the descriptor's own pair exclusions."""
-    if config.get("type") == "hybrid":
-        return {
-            **config,
-            "_slot_cutoff": descriptor.slot_cutoff,
-            "list": [
-                _record_descriptor(_hybrid_child(child), leaf, inherited_pairs)
-                for child, leaf in zip(
-                    config["list"], descriptor.descrpt_list, strict=True
-                )
-            ],
-        }
-    options = _network_options(config, descriptor)
-    default = descriptor.get_default_chg_spin()
-    if default is not None or "default_chg_spin" in options:
-        options["default_chg_spin"] = frame_default_values(default)
-    # The persistent buffer supplies the prior, including its padding row.
-    options.pop("periodic_prior", None)
-    if config.get("exclude_types"):
-        blocks = descriptor._environment_blocks()
-        pairs = (blocks[0] if blocks else descriptor).exclude_types
-        options["exclude_types"] = [list(pair) for pair in pairs[inherited_pairs:]]
-    return options
-
-
-def _record_learned(
-    options: dict[str, Any], atomic: torch.nn.Module, *, virtual: bool = False
-) -> None:
-    """Record settings that follow the learned term, including its references."""
-    inherited = len(atomic.pair_exclude_types) if virtual else 0
-    options["descriptor"] = _record_descriptor(
-        options["descriptor"], atomic.descriptor, inherited
-    )
-    fitting = atomic.fitting_net
-    head = _network_options(options.get("fitting_net", {}), fitting)
-    if fitting.output_kind == "property":
-        head["distinguish_types"] = fitting.get_distinguish_types()
-    if head.get("atom_ener"):
-        head["atom_ener"] = fitting.atom_ener
-        if fitting.zero_reference_mask and all(x is None for x in fitting.atom_ener):
-            head["_zero_reference"] = True
-    if head.get("scale") is not None:
-        head["scale"] = to_numpy_array(fitting.scale).reshape(-1).tolist()
-    if "vacuum_ref" in head or getattr(fitting, "vacuum_ref", False):
-        head["vacuum_ref"] = fitting.vacuum_ref
-    if head:
-        options["fitting_net"] = head
-
-
-def record_definition(model: torch.nn.Module, params: dict[str, Any]) -> dict[str, Any]:
-    """Record the live task and each component in its own element order."""
-    if "type_map" not in params:
-        return params
-    target = model.get_type_map()
-    atomic = model.atomic_model
-    params = _record_elements(params, atomic, target)
-    if model.fixed_charge_spin is not None:
-        params["_fixed_charge_spin"] = list(model.fixed_charge_spin)
-    if params.get("spin"):
-        spin = {**params["spin"], "use_spin": model.spin.use_spin.tolist()}
-        if model.spin.virtual_scale is not None:
-            spin["virtual_scale"] = model.spin.virtual_scale.tolist()
-        params["spin"] = spin
-        normalize_spin_scheme(params)
-    info = params.get("info") or {}
-    observed = atomic.observed_type
-    if observed is None:
-        observed = info.get("observed_type")
-    if observed is not None:
-        names = [name for name in observed if name in target]
-        params["info"] = {**info, "observed_type": names}
-    if "models" in params:
-        children = []
-        for config, child in zip(params["models"], atomic.models, strict=True):
-            elements = child.get_type_map()
-            config = _record_elements(config, child, elements)
-            if elements != target:
-                config["type_map"] = list(elements)
-            if "descriptor" in config:
-                _record_learned(config, child)
-            children.append(config)
-        params["models"] = children
-    elif "descriptor" in params and hasattr(atomic, "models"):
-        # Switches and short-range bridges keep the learned term first.
-        learned, short_range = atomic.models
-        if "use_srtab" in params and short_range.get_type_map() != target:
-            params["_srtab_type_map"] = list(short_range.get_type_map())
-        _record_learned(params, learned)
-    elif "descriptor" in params:
-        _record_learned(params, atomic, virtual=atomic.get_type_map() != target)
-    return params
 
 
 def checkpoint_descriptor(
@@ -397,13 +217,17 @@ def checkpoint_descriptor(
     return {**config, "periodic_prior": rows}
 
 
-def restore_definition(data: dict, state: dict[str, Any], prefix: str) -> dict:
+def restore_definition(
+    data: dict[str, Any], state: dict[str, Any], prefix: str
+) -> TaskDefinition:
     """Restore recorded component settings and arrays before constructing a task.
 
     The expanded composition and hybrid descriptor lists have the same
     order as their registered modules. A switching potential places the
     learned descriptor first and its spline grid second.
     """
+    definition = TaskDefinition.resolve(data, recorded=True)
+    data = definition.components
     atomic = f"{prefix}atomic_model."
     task = prefix.removeprefix("model.").removesuffix(".")
     params = state.get("_extra_state", {}).get("model_params", {})
@@ -472,16 +296,18 @@ def restore_definition(data: dict, state: dict[str, Any], prefix: str) -> dict:
             **learned.get("fitting_net", {}),
             "vacuum_ref": references.get(task, False),
         }
-        return {**learned, "use_srtab": table(1), "fitting_net": fitting}
-    if "models" not in data:
-        return term(data)
-    children = [
-        {**child, "tab_file": table(index)}
-        if child.get("type") == "pairtab"
-        else term(child, index)
-        for index, child in enumerate(data["models"])
-    ]
-    return {**data, "models": children}
+        data = {**learned, "use_srtab": table(1), "fitting_net": fitting}
+    elif "models" in data:
+        children = [
+            {**child, "tab_file": table(index)}
+            if child.get("type") == "pairtab"
+            else term(child, index)
+            for index, child in enumerate(data["models"])
+        ]
+        data = {**data, "models": children}
+    else:
+        data = term(data)
+    return TaskDefinition(definition.record, data)
 
 
 def _property_defaults(

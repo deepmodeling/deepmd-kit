@@ -15,8 +15,8 @@ from weakref import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.kernels.dispatch import (
     triton_available,
@@ -151,7 +151,7 @@ def test_shared_update_rule_resolved_per_task() -> None:
 
     config = {"type": "HybridMuon", "muon_mode": "slice"}
     column = torch.nn.Parameter(torch.ones(4, 1))
-    tasks = ModelState(
+    tasks = TaskModels(
         {
             "left": Projection(column, "sparse", "adam"),
             "right": Projection(column, "sparse"),
@@ -161,7 +161,7 @@ def test_shared_update_rule_resolved_per_task() -> None:
         OptimizerPlan(tasks, config)
 
     bank = torch.nn.Parameter(torch.ones(2, 3, 4))
-    tasks = ModelState(
+    tasks = TaskModels(
         {
             "left": Projection(bank),
             "right": Projection(bank, "sparse"),

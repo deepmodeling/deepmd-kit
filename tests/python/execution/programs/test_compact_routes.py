@@ -7,11 +7,11 @@ import re
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.contract import (
     CanonicalStatus,
@@ -86,7 +86,7 @@ def test_compact_canonical_eligibility(
         config = copy.deepcopy(_CONFIG)
         (config if region is None else config[region])[key] = value
         assert (
-            resolve_canonical_lower(get_model(config), device=nvidia_target).evaluator
+            resolve_canonical_lower(build(config), device=nvidia_target).evaluator
             is None
         )
 
@@ -110,7 +110,7 @@ def test_compressed_graph_uses_compute_precision_edge_geometry(
     config["descriptor"].update(type=descriptor, precision=precision)
     if descriptor == "se_atten":
         config["descriptor"]["tebd_input_mode"] = "strip"
-    model = get_model(config).eval()
+    model = build(config).eval()
     model.get_descriptor().enable_compression(0.5)
     assert model.atomic_model.graph_edge_dtype() == precision
     assert not model_uses_bounded_neighbors(model)
@@ -140,7 +140,7 @@ def test_reject_unsupported_multiblock_compression(
             config[key].update(value)
         else:
             config[key] = value
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     pattern = f"compact canonical.*{condition}"
     route = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
     assert route.status is CanonicalStatus.REJECTED
@@ -163,7 +163,7 @@ def test_compression_checks_each_term_of_a_linear_model(
         "models": [first, second],
         "weights": "mean",
     }
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     route = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
     assert route.status is CanonicalStatus.REJECTED
     reason = route.reason
@@ -179,7 +179,7 @@ def test_compression_preflight_checks_canonical_operator_availability(
 ) -> None:
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     # The generic single-block operator is not part of this deployment.
     monkeypatch.setattr(graph_compress, "op_available", lambda spin=False: False)
     from deepmd.execution.runtime.target import (
@@ -208,7 +208,7 @@ def test_auto_lower_kind_selects_compact_canonical(
 ) -> None:
     monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
-    model = get_model(_compressed_config(channels)).to("cpu").eval()
+    model = build(_compressed_config(channels)).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "dpa4c"
     monkeypatch.setattr(profile, "cuda_shape_available", lambda _: False)
@@ -224,7 +224,7 @@ def test_folded_charge_state_selects_compact_lower(
     config = _compressed_config()
     config["descriptor"]["add_chg_spin_ebd"] = True
     config["descriptor"]["default_chg_spin"] = [2.0, 3.0]
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     assert model.get_dim_chg_spin() == 2
     assert resolve_canonical_lower(model, device=nvidia_target).evaluator != "dpa4c"
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
@@ -265,7 +265,7 @@ def test_compressed_export_accounts_for_charge_folding(
     if charge_state:
         config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1, 2])
         config["long_range"]["charge_constraint"] = {"source": "charge_spin"}
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     initial = resolve_canonical_lower(model, device=nvidia_target)
     assert initial.status is not CanonicalStatus.REJECTED
     before = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
@@ -288,7 +288,7 @@ def test_canonical_operator_requirements(
     """Only the explicit long-range composition needs the source CSR and pullback."""
     config = _compressible_config("les")
     config["long_range"]["charge_net"]["precision"] = "float32"
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     model.atomic_model.enable_compression(0.5)
     fused = {"dpa4c_canonical_compress_long_range_energy_force"}
     composed = {
@@ -336,7 +336,7 @@ def test_source_csr_placeholders(
 ) -> None:
     """Two-entry source CSR placeholders suppress only the per-atom virial."""
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    model = get_model(_compressed_config(channels)).to(env.DEVICE).eval()
+    model = build(_compressed_config(channels)).to(env.DEVICE).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)
     inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
@@ -370,7 +370,7 @@ def test_multiblock_trace_reads_border_plan(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)
     plan = BorderPlan.single_domain(env.DEVICE)
@@ -411,7 +411,7 @@ def test_compact_case_embedding_with_vacuum_reference(
     config["type_map"] = ["O", "H"]
     config["fitting_net"].update({"dim_case_embd": 3, "vacuum_ref": True})
     config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     model.get_fitting_net().set_case_embd(1)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)

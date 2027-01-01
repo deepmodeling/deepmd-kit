@@ -12,8 +12,8 @@ import torch
 from deepmd import (
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.programs.samples import (
     sample_geometry,
@@ -59,7 +59,7 @@ def test_dynamic_conditions(
         config = copy.deepcopy(DPA2_CONFIG)
         config["descriptor"]["repformer"].update(nsel=3, nlayers=2)
     config["fitting_net"][f"numb_{condition}"] = width
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     model.restore_neighborhood(True)
     frozen = freeze_frames(model, tmp_path / "bounded.pt2")
     assert frozen.package.info.bounded_neighbors
@@ -90,7 +90,7 @@ def test_dynamic_conditions(
 
 def test_bounded_dpa2_without_site_virials(tmp_path: Path) -> None:
     """The absence of site virials leaves site energies and total virials available."""
-    model = get_model(copy.deepcopy(DPA2_CONFIG)).cpu().eval()
+    model = build(copy.deepcopy(DPA2_CONFIG)).cpu().eval()
     model.restore_neighborhood(True)
     path = tmp_path / "bounded.pt2"
     outputs = ENERGY[:-1]

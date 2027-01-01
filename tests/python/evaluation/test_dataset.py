@@ -24,11 +24,11 @@ from deepmd.cli.main import (
 from deepmd.data import (
     open_dataset,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.infer import (
     DatasetSplit,
@@ -66,7 +66,7 @@ def multi_pt(tmp_path_factory: pytest.TempPathFactory) -> Path:
         config = {**model_params(seed=seed), "type_map": ["O", "H"]}
         if name == "water":
             config["model_branch_alias"] = ["Default", "H2O"]
-        models[name] = get_model(dict(config)).to(torch.float64).eval()
+        models[name] = build(dict(config)).to(torch.float64).eval()
         params[name] = config
     path = tmp_path_factory.mktemp("models") / "multi.pt"
     _save_pt_checkpoint(models, {"model_dict": params}, path)

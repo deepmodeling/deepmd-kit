@@ -31,6 +31,9 @@ from deepmd.config.bridging import (
 from deepmd.config.multi_task import (
     preprocess_shared_params,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
 )
@@ -40,14 +43,11 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_TRUNCATION,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 from deepmd.execution.contract import (
     CanonicalStatus,
@@ -152,7 +152,7 @@ def _dimer(distance: float) -> np.ndarray:
 def test_bridging_adds_the_analytical_energy_with_long_range() -> None:
     """Adding ZBL changes only the close pair, with charges and clamp held fixed."""
     config = {**ZBL_CONFIG, "long_range": {"type": "latent_charge"}}
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     learned, inner = model.atomic_model.models
     assert learned.long_range is not None
     distances = (0.45, 2.0)
@@ -223,10 +223,8 @@ def test_multitask_shared_descriptor(
     config, links = preprocess_shared_params(
         {"shared_dict": {"rep": PLAIN_CONFIG["descriptor"]}, "model_dict": heads}
     )
-    models = {key: get_model(params) for key, params in config["model_dict"].items()}
-    references = {
-        key: get_model(params) for key, params in config["model_dict"].items()
-    }
+    models = {key: build(params) for key, params in config["model_dict"].items()}
+    references = {key: build(params) for key, params in config["model_dict"].items()}
     for seed, (key, model) in enumerate(models.items(), start=11):
         perturb_weights(model, seed=seed)
         references[key].load_state_dict(model.state_dict())
@@ -237,7 +235,7 @@ def test_multitask_shared_descriptor(
         for name, param in references["second"].get_descriptor().named_parameters():
             param.copy_(owner[name])
 
-    wrapper = ModelState(models)
+    wrapper = TaskModels(models)
     wrapper.share_params(links, {"first": 0.5, "second": 0.5})
     for key, method in zip(("first", "second"), methods, strict=True):
         learned, potential = models[key].atomic_model.fused_decomposition()
@@ -286,21 +284,21 @@ def test_multitask_shared_descriptor(
 def test_linear_descriptor_selection() -> None:
     config = expand_bridging_method(copy.deepcopy(ZBL_CONFIG))
     config["models"].reverse()
-    model = get_model(config)
+    model = build(config)
     assert model.get_descriptor() is model.atomic_model.models[1].descriptor
 
     config["models"][0] = copy.deepcopy(config["models"][1])
     with pytest.raises(ValueError, match="ambiguous"):
-        get_model(config).get_descriptor()
+        build(config).get_descriptor()
 
 
 class TestDPA4CZBLBridging:
     @classmethod
     def setup_class(cls) -> None:
-        cls.model = get_model(copy.deepcopy(ZBL_CONFIG)).eval()
+        cls.model = build(copy.deepcopy(ZBL_CONFIG)).eval()
         perturb_weights(cls.model)
         cls.learned = cls.model.atomic_model.models[0]
-        cls.plain = get_model(copy.deepcopy(PLAIN_CONFIG)).eval()
+        cls.plain = build(copy.deepcopy(PLAIN_CONFIG)).eval()
         cls.plain.atomic_model.load_state_dict(_learned_state(cls.model))
 
     def test_builder_composes_a_graph_route_linear_model(self) -> None:
@@ -405,7 +403,7 @@ class TestDPA4CZBLBridging:
             config = copy.deepcopy(base)
             config["fitting_net"]["vacuum_ref"] = True
             config["preset_out_bias"] = preset
-            model = get_model(config).eval()
+            model = build(config).eval()
             perturb_weights(model)
             fitting = model.atomic_model.fused_decomposition()[0].fitting_net
             assert fitting.vacuum_ref
@@ -449,7 +447,7 @@ def test_force_matches_finite_difference(blocks: int) -> None:
     config = copy.deepcopy(ZBL_CONFIG)
     if blocks == 2:
         config["descriptor"].update(rcut=[4.0, 3.5], n_blocks=2)
-    model = get_model(config).eval()
+    model = build(config).eval()
     perturb_weights(model)
     distances = (0.3, 0.95, 1.1, 1.25) if blocks == 1 else (0.5, 0.95, 1.15)
     coord = torch.as_tensor(
@@ -502,9 +500,9 @@ class TestDPA4CZBLBridgingWithNativeSpin:
     """
 
     def setup_method(self) -> None:
-        self.model = get_model(_native_spin(ZBL_CONFIG)).eval()
+        self.model = build(_native_spin(ZBL_CONFIG)).eval()
         perturb_weights(self.model)
-        self.plain = get_model(_native_spin(PLAIN_CONFIG)).eval()
+        self.plain = build(_native_spin(PLAIN_CONFIG)).eval()
         self.plain.atomic_model.load_state_dict(_learned_state(self.model))
         # The oxygen-helium pair is read as it is from its data edge on, so a
         # dimer of 0.7 Å is a pair that the analytical term acts on strongly
@@ -567,7 +565,7 @@ def test_compression_keeps_the_default_charge_state(
     """
     config = _compressed_config(True, channels)
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     assert model.get_dim_chg_spin() == 0
     assert model.get_default_chg_spin() == [0.0, 1.0]
@@ -610,7 +608,7 @@ def test_compression_preserves_isolated_electronic_states(channels: int) -> None
         "energy": {"O": 0.1, "H": -0.2},
         "@charge_spin": [[0, 1], [0, 1]],
     }
-    learned = get_model(config).to(env.DEVICE).eval().atomic_model
+    learned = build(config).to(env.DEVICE).eval().atomic_model
     with torch.no_grad():
         learned.descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.2)
     model = LinearEnergyModel([learned, learned], type_map=["O", "H"], weights="sum")
@@ -634,7 +632,7 @@ class TestCompressedDPA4CZBLBridging:
         # populate the frozen zone, the transition zone and the plain zone of
         # the clamp alike, and the end radius of the analytical term lies
         # inside the sample as well.
-        plain = get_model(_compressed_config(False, channels)).to(env.DEVICE).eval()
+        plain = build(_compressed_config(False, channels)).to(env.DEVICE).eval()
         cls.inputs = graph_example(
             plain,
             nframes=2,
@@ -645,7 +643,7 @@ class TestCompressedDPA4CZBLBridging:
         edge_vec, edge_mask = cls.inputs.graph.edge_vec, cls.inputs.graph.edge_mask
         length = edge_vec[edge_mask].norm(dim=-1)
         edge = float(torch.quantile(length, 0.5))
-        cls.model = get_model(_compressed_config(True, channels)).to(env.DEVICE).eval()
+        cls.model = build(_compressed_config(True, channels)).to(env.DEVICE).eval()
         perturb_weights(cls.model)
         descriptor = cls.model.atomic_model.models[0].descriptor
         assert descriptor.channels == channels
@@ -834,7 +832,7 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
 
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     types = ["O", "H"]
-    learned = get_model(_compressed_config(False, channels)).to(env.DEVICE).eval()
+    learned = build(_compressed_config(False, channels)).to(env.DEVICE).eval()
     learned.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     rcut = learned.get_rcut()
     inner = InnerPotentialAtomicModel(
@@ -920,7 +918,7 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
     if is_nvidia(env.DEVICE):
         multiblock = _compressed_config(False, channels)
         multiblock["descriptor"]["n_blocks"] = 2
-        mb_learned = get_model(multiblock).to(env.DEVICE).eval()
+        mb_learned = build(multiblock).to(env.DEVICE).eval()
         mb_learned.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
         mb_mixed = (
             LinearEnergyModel(

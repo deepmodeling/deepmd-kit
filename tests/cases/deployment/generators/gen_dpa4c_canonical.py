@@ -125,8 +125,8 @@ def _build_model(
     """Build a canonical model with active residual and charge-state projections."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     from ...models.parameters import (
@@ -145,7 +145,7 @@ def _build_model(
     if family == "dpa4c":
         config["descriptor"]["channels"] = 8 if n_blocks == 1 else 32
 
-    model = get_model(config).eval()
+    model = build(config).eval()
     if spin or family == "dpa4":
         resample_zero_parameters(
             model,

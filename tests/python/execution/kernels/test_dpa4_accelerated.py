@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
@@ -771,7 +771,7 @@ def test_o3_accelerated_model_matches_dense(
         pytest.skip("Requires CUDA training operators")
     if gate.startswith("DP_TRITON") and not dispatch.triton_available(env.DEVICE):
         pytest.skip("Requires Triton")
-    dense = get_model(config).to("cuda").train(training)
+    dense = build(config).to("cuda").train(training)
     perturb_parameters(dense, 541)
     baseline_calls = trace_so2(monkeypatch, dense.atomic_model.descriptor)
     coord, atype, spin, _ = (
@@ -782,7 +782,7 @@ def test_o3_accelerated_model_matches_dense(
     assert not baseline_calls
 
     monkeypatch.setenv(gate, "1" if training else "2")
-    fused = get_model(config).to("cuda").train(training)
+    fused = build(config).to("cuda").train(training)
     fused.load_state_dict(dense.state_dict())
     calls = trace_so2(monkeypatch, fused.atomic_model.descriptor)
     actual = fused(coord.float(), *args)
@@ -806,7 +806,7 @@ def test_o3_accelerated_model_matches_dense(
         gold_config = copy.deepcopy(config)
         gold_config["descriptor"]["precision"] = "float64"
         gold_config["fitting_net"]["precision"] = "float64"
-        gold = get_model(gold_config).to("cuda").train()
+        gold = build(gold_config).to("cuda").train()
         gold.load_state_dict(dense.state_dict())
 
         def collect_gradients(module: torch.nn.Module) -> dict[str, torch.Tensor]:

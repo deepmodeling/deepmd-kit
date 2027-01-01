@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -84,7 +84,7 @@ def test_spin_free_replica_shares_common_layers() -> None:
     config = nio_model_config()
     # Native spin implies parity, which a spin-free replica sets explicitly.
     config["descriptor"]["parity"] = True
-    replica = get_model(config).cpu().train()
+    replica = build(config).cpu().train()
     descriptor = replica.atomic_model.descriptor
     standalone = descriptor.state_dict().keys()
     base_descriptor = base.atomic_model.descriptor
@@ -98,4 +98,4 @@ def test_spin_free_replica_shares_common_layers() -> None:
     for name, parameter in descriptor.named_parameters():
         assert parameter is shared[name], name
     with pytest.raises(ValueError, match="native-spin branch"):
-        base_descriptor.share_params(get_model(config).atomic_model.descriptor, 0)
+        base_descriptor.share_params(build(config).atomic_model.descriptor, 0)

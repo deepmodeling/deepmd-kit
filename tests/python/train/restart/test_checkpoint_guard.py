@@ -25,8 +25,8 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.metrics.reduction import (
     MetricTotal,
@@ -95,7 +95,7 @@ def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> Non
     right.weight = left.weight
     left.register_buffer("mean", torch.zeros_like(left.bias))
     right.register_buffer("mean", left.mean)
-    wrapper = ModelState({"peer": peer, "left": left, "right": right})
+    wrapper = TaskModels({"peer": peer, "left": left, "right": right})
     parameters = optimizer_parameters(wrapper)
     optimizer = torch.optim.Adam(wrapper.parameters())
     left(torch.ones_like(left.bias)).sum().backward()

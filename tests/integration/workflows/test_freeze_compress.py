@@ -23,8 +23,8 @@ from deepmd.cli.main import (
 from deepmd.deploy.package import (
     inspect,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -62,7 +62,7 @@ def test_freeze_preserves_dpa1_neighborhood(
     """A recorded one-slot limit changes the energy relative to a full graph."""
     config = _config("dpa1")
     config["descriptor"].update(tebd_input_mode="strip", sel=1, precision="float64")
-    model = get_model(config).eval()
+    model = build(config).eval()
     model.min_nbor_dist = 0.5
     frames = _water()
     contrast = deepcopy(model)

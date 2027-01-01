@@ -63,8 +63,8 @@ def main() -> None:
     from deepmd.deploy import (
         freeze,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.infer import (
         open_session,
@@ -79,7 +79,7 @@ def main() -> None:
         cfg["descriptor"]["seed"] = seed
         cfg["fitting_net"].update(seed=seed, neuron=[width] * 3)
         archive = directory / f"model_devi_md{index}.pt2"
-        freeze(get_model(cfg), archive)
+        freeze(build(cfg), archive)
         with open_session(archive) as session:
             predictions.append(
                 predict(session, coord, box, atype, fparam=fparam, aparam=aparam)

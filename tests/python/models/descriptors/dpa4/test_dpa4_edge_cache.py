@@ -279,8 +279,8 @@ def test_segment_envelope_gated_softmax_tiny_envelope_derivatives() -> None:
     # Compiled tracing preserves the shift stop-gradient in both the dpmodel
     # path and the Triton reference fallback so scatter_reduce stays out of
     # compiled first- and second-order graphs.
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
         _segment_softmax_reference,
@@ -350,7 +350,7 @@ def test_segment_envelope_gated_softmax_tiny_envelope_derivatives() -> None:
     cfg = single_block_config()
     cfg["descriptor"]["precision"] = "float32"
     cfg["fitting_net"]["precision"] = "float32"
-    model = get_model(cfg).cpu().train(True)
+    model = build(cfg).cpu().train(True)
     with torch.no_grad():
         for param in model.parameters():
             if param.abs().max() == 0:

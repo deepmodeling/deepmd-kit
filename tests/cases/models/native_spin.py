@@ -4,8 +4,8 @@ import copy
 import numpy as np
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     NativeSpinEnergyModel,
@@ -27,7 +27,7 @@ def build_response_model(
     device: str | torch.device = "cpu",
 ) -> NativeSpinEnergyModel:
     """Activate the descriptor projections used by the magnetic forces."""
-    model = get_model(copy.deepcopy(config))
+    model = build(copy.deepcopy(config))
     descriptor = model.atomic_model.descriptor
     data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
     model.atomic_model.descriptor = type(descriptor).deserialize(data)

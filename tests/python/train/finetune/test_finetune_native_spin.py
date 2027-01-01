@@ -28,17 +28,17 @@ from deepmd.config.bridging import (
 from deepmd.config.presets import (
     get_model_preset,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -75,8 +75,8 @@ from ....cases.training.finetune import (
 
 @pytest.mark.parametrize("descriptor", _NATIVE_SPIN_DESCRIPTORS)
 def test_archived_spin_mask_preserves_target_selection(descriptor: str) -> None:
-    model = get_model(_native_spin_config(descriptor, [True, False]))
-    archived = get_model(_native_spin_config(descriptor, [False, False])).state_dict()
+    model = build(_native_spin_config(descriptor, [True, False]))
+    archived = build(_native_spin_config(descriptor, [False, False])).state_dict()
     assert not any(key.endswith("spin_mask") for key in model.state_dict())
     masks = {
         name: value.clone()
@@ -109,7 +109,7 @@ def _canonical_config(config: dict) -> dict:
 
 
 def _build(config: dict) -> torch.nn.Module:
-    return get_model(deepcopy(config)).to(DEVICE)
+    return build(deepcopy(config)).to(DEVICE)
 
 
 def _learned(model: torch.nn.Module) -> torch.nn.Module:
@@ -722,7 +722,7 @@ def test_shared_spin_finetune_restart(
     plain["descriptor"]["parity"] = True
     source = _pretrained(plain)
     torch.save(
-        {"model": ModelState(source, model_params=plain).state_dict()}, "source.pt"
+        {"model": TaskModels(source, model_params=plain).state_dict()}, "source.pt"
     )
     inputs = _inputs()
     geometry = {key: value for key, value in inputs.items() if key != "spin"}
@@ -820,7 +820,7 @@ def _prepare_spin_transfer(
     for section in expert_components:
         params[section]["moe"] = {"n_experts": 2}
     source = _pretrained(params)
-    wrapper = ModelState(
+    wrapper = TaskModels(
         {"magnetic": source} if multitask else source,
         model_params={"model_dict": {"magnetic": params}} if multitask else params,
     )
@@ -989,7 +989,7 @@ def test_spin_free_native_finetune_cli(
     assert "source_only" not in saved["optimizer"]
     assert "source_only" not in saved["ema"]
     trained = _build(model_params)
-    loaded = ModelState(
+    loaded = TaskModels(
         {"magnetic": trained} if multitask else trained, model_params=params
     )
     loaded.load_state_dict(saved["model"])

@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     S2GridNet,
@@ -457,7 +457,7 @@ def test_o3_spin_free_physical_symmetries(options: dict) -> None:
     """Every descriptor branch preserves inversion for nonzero trained weights."""
     config = {"type": "dpa4", **nio_model_config()}
     config["descriptor"].update(parity=True, channels=8, **options)
-    model = get_model(config)
+    model = build(config)
     model = model.to(device="cpu", dtype=torch.float64).eval()
     perturb_parameters(model, 517)
     coord, atype, _, _ = (torch.from_numpy(value) for value in four_atom_spin_inputs())

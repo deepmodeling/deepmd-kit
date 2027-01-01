@@ -48,11 +48,11 @@ from deepmd.checkpoint.tasks import (
     shared_links,
     task_state,
 )
-from deepmd.config.factory import (
-    expand_model_composition,
-)
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
+)
+from deepmd.dpmodel.definition import (
+    expand_model_composition,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     expert_parameter_names,
@@ -97,8 +97,8 @@ if TYPE_CHECKING:
     from deepmd.config.multi_task import (
         SharedGroup,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
     from deepmd.options import (
         CheckpointHead,
@@ -159,7 +159,7 @@ def iter_finetune_weights(
             yield name, value
 
 
-def optimizer_parameters(wrapper: ModelState) -> list[tuple[list[str], bool]]:
+def optimizer_parameters(wrapper: TaskModels) -> list[tuple[list[str], bool]]:
     """Record each optimizer slot's model paths and trainability before sharding.
 
     The first occurrence of a parameter determines its position in
@@ -176,9 +176,6 @@ def _model_nodes(
     params: dict[str, Any],
 ) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
     """Visit task definitions in state-dictionary order with inherited type maps."""
-    from deepmd.execution.heads import (
-        BaseFitting,
-    )
 
     def visit(
         node: dict[str, Any], path: str, types: list[str] | None
@@ -195,7 +192,7 @@ def _model_nodes(
             for index, child in enumerate(node.get(key, ())):
                 yield from visit(child, f"{path}{attr}.{index}.", types)
 
-    definition = expand_model_composition(params, fitting_base=BaseFitting)
+    definition = expand_model_composition(params)
     yield from visit(definition, "", None)
 
 
@@ -214,7 +211,7 @@ def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def _added_expert_banks(
-    wrapper: ModelState, tasks: Mapping[str, dict[str, Any]]
+    wrapper: TaskModels, tasks: Mapping[str, dict[str, Any]]
 ) -> Iterator[set[str]]:
     """Collect each component's additions to its recorded expert layout."""
     from deepmd.dpmodel.nn.expert_route import (
@@ -523,7 +520,7 @@ class TrainingSource:
         # Output checks may run in a different working directory. Preserve
         # the selected entry as well as any numbered target it points to.
         path = str(Path(path).absolute())
-        from deepmd.checkpoint.definition import (
+        from deepmd.dpmodel.definition import (
             MODEL_VERSION,
         )
 
@@ -587,7 +584,7 @@ class TrainingSource:
 
     def bind_references(
         self,
-        wrapper: ModelState,
+        wrapper: TaskModels,
         groups: Mapping[str, SharedGroup] | None,
         *,
         inherit_model: bool,
@@ -676,7 +673,7 @@ class TrainingSource:
                     f"The checkpoint requires {expected}, got {actual}."
                 )
 
-    def restore_weights(self, wrapper: ModelState) -> None:
+    def restore_weights(self, wrapper: TaskModels) -> None:
         """Load weights into the target architecture before binding the optimizer."""
         import torch
 
@@ -731,7 +728,7 @@ class TrainingSource:
                 f"{', '.join(sorted(required)[:5])}"
             )
 
-    def _validate_shared_values(self, wrapper: ModelState) -> None:
+    def _validate_shared_values(self, wrapper: TaskModels) -> None:
         """Require one archived value for every shared destination tensor."""
         import torch
 
@@ -785,7 +782,7 @@ class TrainingSource:
                         return False
         return True
 
-    def keep_descriptor_trainability(self, wrapper: ModelState) -> bool:
+    def keep_descriptor_trainability(self, wrapper: TaskModels) -> bool:
         """Preserve residual updates only when explicitly recorded for these slots."""
         return (
             self.mode == "restart"
@@ -794,7 +791,7 @@ class TrainingSource:
 
     def validate_parameters(
         self,
-        wrapper: ModelState,
+        wrapper: TaskModels,
         parameters: list[tuple[list[str], bool]],
         *,
         inherit_model: bool = False,
@@ -878,7 +875,7 @@ class CheckpointWriter:
     names and aliases describe the complete model before distribution.
     """
 
-    wrapper: ModelState
+    wrapper: TaskModels
     optimizer: torch.optim.Optimizer
     parameters: list[tuple[list[str], bool]]
     shard_optimizer: bool

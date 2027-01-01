@@ -24,6 +24,12 @@ from typing import (
 import torch
 import torch.distributed as dist
 
+from deepmd.checkpoint.definition import (
+    restore_definition,
+)
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
@@ -43,14 +49,12 @@ from deepmd.dpmodel.stats.cache import (
     open_stat_file,
     stat_file_specs_by_task,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel.tasks import (
+    assign_case_codes,
+    eligible_owners,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
-)
-from deepmd.execution.bindings.state import (
-    eligible_owners,
 )
 from deepmd.execution.neighbor.statistics import (
     UpdateSel,
@@ -187,11 +191,9 @@ def build_tasks(
             definition = finetune_definition(
                 source, definition, bindings.finetune_links[key]
             )
-        model = get_model(
-            definition,
-            reference_state=reference,
-            prefix=f"model.{key}.",
-        ).to(env.DEVICE)
+        if reference is not None:
+            definition = restore_definition(definition, reference, f"model.{key}.")
+        model = build(definition).to(env.DEVICE)
         loss = build_loss(
             params.loss_params,
             model,
@@ -274,7 +276,7 @@ def bind_task_layout(
     if shared_links:
         wrapper.prepare_shared_parameters(shared_links, calibrate=source is None)
     if source is None and wrapper.multi_task:
-        _assign_case_codes(wrapper.model, shared_links)
+        assign_case_codes(wrapper.model, shared_links)
     for key, task in wrapper.tasks.items():
         bind_task_data(task, configs[key])
     return observed
@@ -670,89 +672,6 @@ def _descriptor_group_owner(
     return _first_owner(eligible, preferred - new_tasks or preferred)
 
 
-def _allocate_columns(
-    heads: Mapping[str, torch.nn.Module],
-    fresh: set[str],
-    group: str,
-    *,
-    charge: bool,
-) -> None:
-    """Reserve inherited one-hot codes and keep compatible local fitting codes."""
-    keys = sorted(fresh.intersection(heads))
-    if not keys:
-        return
-    dimension = heads[keys[0]].dim_case_embd
-
-    def column(head: torch.nn.Module) -> int | None:
-        code = head.case_embd.tolist()
-        if code.count(0.0) == dimension - 1 and 1.0 in code:
-            return code.index(1.0)
-        return None
-
-    occupied = {
-        index
-        for key, head in heads.items()
-        if key not in fresh and (index := column(head)) is not None
-    }
-    required = len(keys) + len(occupied)
-    if required > dimension:
-        raise ValueError(
-            f"dim_case_embd={dimension} is too small for {group}. "
-            f"At least {required} columns are required for distinct case indices."
-        )
-    pending = []
-    for key in keys:
-        preferred = column(heads[key]) if charge else None
-        if preferred is None or preferred in occupied:
-            pending.append(key)
-        else:
-            occupied.add(preferred)
-    available = (index for index in range(dimension) if index not in occupied)
-    for key in pending:
-        heads[key].set_case_embd(next(available))
-
-
-def _assign_case_codes(
-    models: Mapping[str, torch.nn.Module],
-    groups: Mapping[str, SharedGroup] | None,
-    transfers: Mapping[str, TaskTransfer] | None = None,
-) -> None:
-    """Allocate codes per network, resolving local fittings before charge networks."""
-    parts = [
-        (key, part)
-        for key, model in models.items()
-        for part in learned_atomic_models(model.atomic_model)
-        if getattr(part.fitting_net, "dim_case_embd", 0)
-    ]
-    for field in ("fitting_net", "long_range.charge_net"):
-        charge = field == "long_range.charge_net"
-        shared = {
-            ref.task: name
-            for name, group in (groups or {}).items()
-            for ref in group.links
-            if ref.field == field or (charge and ref.field == "long_range")
-        }
-        heads: dict[str, dict[str, torch.nn.Module]] = {}
-        fresh = set()
-        for key, part in parts:
-            if charge and part.long_range is None:
-                continue
-            head = part.long_range.charge_net if charge else part.fitting_net
-            if key in shared:
-                heads.setdefault(shared[key], {})[key] = head
-            if transfers is not None:
-                new = transfers[key].long_range if charge else transfers[key].fitting
-                if part not in new:
-                    continue
-            fresh.add(key)
-            if charge:
-                part.long_range.copy_case_embd(part.fitting_net.case_embd)
-            elif key not in shared:
-                head.set_case_embd(0)
-        for name, members in heads.items():
-            _allocate_columns(members, fresh, f"{field} {name!r}", charge=charge)
-
-
 def _finetune_binding(
     models: Mapping[str, torch.nn.Module],
     rules: Mapping[str, FinetuneRuleItem],
@@ -801,7 +720,18 @@ def _finetune_binding(
         chosen = _first_owner(links, candidates)
         if chosen is not None:
             owners[name] = chosen
-    _assign_case_codes(models, groups, transfers)
+    assign_case_codes(
+        models,
+        groups,
+        fresh_heads={
+            head
+            for transfer in transfers.values()
+            for head in (
+                *(part.fitting_net for part in transfer.fitting),
+                *(part.long_range.charge_net for part in transfer.long_range),
+            )
+        },
+    )
     return _FinetuneBinding(owners, spin, fitting, long_range, merge)
 
 

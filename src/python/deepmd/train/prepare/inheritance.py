@@ -32,11 +32,11 @@ from dargs.dargs import (
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
 )
-from deepmd.config.factory import (
-    resolve_fitting_widths,
-)
 from deepmd.config.multi_task import (
     SharedReference,
+)
+from deepmd.dpmodel.builder import (
+    resolve_fitting_widths,
 )
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,

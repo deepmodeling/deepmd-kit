@@ -4,14 +4,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,
@@ -155,7 +155,7 @@ def test_hybrid_molecular_full_neighbors() -> None:
     """A full neighbor search cannot use the nominal molecular cutoff."""
     full = {"type": "dpa4c", "rcut": 4.0, "channels": 8, "seed": GLOBAL_SEED}
     with pytest.raises(ValueError, match=r"complete molecular frames.*full neighbor"):
-        get_model(
+        build(
             {
                 "type_map": ["C", "N"],
                 "descriptor": {"type": "hybrid", "list": [_unimol_child(), full]},
@@ -183,7 +183,7 @@ def test_hybrid_molecular_graph(child: str, exclude: bool) -> None:
             "attn_layer": 2,
             "set_davg_zero": False,
         }
-    model = get_model(
+    model = build(
         {
             "type_map": ["C", "N"],
             "descriptor": {"type": "hybrid", "list": [molecule, other]},

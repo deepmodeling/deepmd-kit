@@ -13,8 +13,8 @@ import h5py
 import numpy as np
 import pytest
 
-from deepmd.config.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
@@ -167,7 +167,7 @@ def test_dpmodel_energy_cache_round_trip_uses_fitting_outputs_only(
     tmp_path: Path,
 ) -> None:
     assert_energy_stat_cache_round_trip(
-        lambda: get_model(energy_model_params()),
+        lambda: build(energy_model_params()),
         tmp_path / "stat.hdf5",
     )
 
@@ -641,7 +641,7 @@ def test_update_mode_recomputes_partial_descriptor_group(tmp_path: Path) -> None
     target = tmp_path / "stat.hdf5"
     with open_stat_file(StatFileSpec(str(target))) as path:
         assert path is not None
-        get_model(energy_model_params()).compute_or_load_stat(energy_stat_sample, path)
+        build(energy_model_params()).compute_or_load_stat(energy_stat_sample, path)
 
     with h5py.File(target, "r+") as file:
         (dataset,) = (
@@ -656,13 +656,13 @@ def test_update_mode_recomputes_partial_descriptor_group(tmp_path: Path) -> None
     with open_stat_file(StatFileSpec(str(target), "read")) as path:
         assert path is not None
         with pytest.raises(FileNotFoundError, match="'r_0'"):
-            get_model(energy_model_params()).compute_or_load_stat(read_sampler, path)
+            build(energy_model_params()).compute_or_load_stat(read_sampler, path)
     read_sampler.assert_not_called()
 
     sampler = Mock(return_value=energy_stat_sample())
     with open_stat_file(StatFileSpec(str(target))) as path:
         assert path is not None
-        get_model(energy_model_params()).compute_or_load_stat(sampler, path)
+        build(energy_model_params()).compute_or_load_stat(sampler, path)
 
     sampler.assert_called_once_with()
     with h5py.File(target, "r") as file:
@@ -679,14 +679,14 @@ def test_dppath_and_scoped_hdf5_caches_are_interoperable(tmp_path: Path) -> None
     assert isinstance(direct_path, DPH5Path)
     direct_handle = direct_path.root
     try:
-        fitted = get_model(energy_model_params())
+        fitted = build(energy_model_params())
         fitted.compute_or_load_stat(energy_stat_sample, direct_path)
     finally:
         direct_handle.close()
 
     with open_stat_file(StatFileSpec(str(scoped_file))) as scoped_path:
         assert scoped_path is not None
-        get_model(energy_model_params()).compute_or_load_stat(
+        build(energy_model_params()).compute_or_load_stat(
             energy_stat_sample,
             scoped_path,
         )
@@ -718,5 +718,5 @@ def test_dppath_and_scoped_hdf5_caches_are_interoperable(tmp_path: Path) -> None
         np.testing.assert_array_equal(scoped_value, direct_value)
 
     assert_energy_stat_cache_hit(
-        lambda: get_model(energy_model_params()), direct_file, fitted
+        lambda: build(energy_model_params()), direct_file, fitted
     )

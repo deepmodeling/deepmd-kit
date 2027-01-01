@@ -19,8 +19,8 @@ from jsonschema import (
 from deepmd.cli.doc import (
     gen_json_schema,
 )
-from deepmd.config.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.train.input import (
     normalize,
@@ -328,12 +328,12 @@ def test_type_names_are_unique_in_each_model(
         with pytest.raises(ValueError, match="type_map"):
             resolve_training(copy.deepcopy(data))
         with pytest.raises(ValueError, match="type_map"):
-            get_model(model)
+            build(model)
     child["type_map"] = ["Fe", "Co"]
     _assert_valid(validators[False], _input(composition))
     resolved = resolve_training(_input(composition))[0]["model"]
     assert resolved["spin"]["scheme"] == "native:soc"
-    model = get_model(resolved)
+    model = build(resolved)
     assert model.atomic_model.models[0].descriptor.use_spin == [False, True]
 
 

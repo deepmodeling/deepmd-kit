@@ -3,7 +3,6 @@ from __future__ import (
     annotations,
 )
 
-import copy
 from typing import (
     TYPE_CHECKING,
 )
@@ -121,15 +120,19 @@ def native_spin_config() -> dict:
 
 def native_spin_weights(config: dict) -> dict:
     """Activate magnetic coupling and the optional charge-state projection."""
-    from deepmd.config.factory import (
-        get_model,
+    import torch
+
+    from deepmd.dpmodel import (
+        build,
     )
 
-    model = get_model(copy.deepcopy(config))
+    model = build(config)
     descriptor = model.get_descriptor()
-    descriptor.spin.spin_gate[...] = 1.0
-    if descriptor.charge_spin_embedding is not None:
-        weight = descriptor.charge_spin_embedding.network.layers[-1].w
-        rng = np.random.default_rng(20260817)
-        weight[...] = rng.normal(scale=weight.shape[0] ** -0.5, size=weight.shape)
+    with torch.no_grad():
+        descriptor.spin.spin_gate.fill_(1.0)
+        if descriptor.charge_spin_embedding is not None:
+            weight = descriptor.charge_spin_embedding.network.layers[-1].w
+            rng = np.random.default_rng(20260817)
+            values = rng.normal(scale=weight.shape[0] ** -0.5, size=weight.shape)
+            weight.copy_(weight.new_tensor(values))
     return model.serialize()

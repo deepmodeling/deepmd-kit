@@ -9,14 +9,14 @@ import torch
 from deepmd import (
     checkpoint,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
+)
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,
@@ -101,7 +101,7 @@ def _build_graph_dpa1_model_and_params() -> tuple[EnergyModel, dict]:
             "seed": 1,
         },
     }
-    model = get_model(copy.deepcopy(model_params)).to(torch.float64).to(DEVICE).eval()
+    model = build(copy.deepcopy(model_params)).to(torch.float64).to(DEVICE).eval()
     with torch.no_grad():
         model.atomic_model.descriptor.se_atten.mean.fill_(0.01)
         model.atomic_model.descriptor.se_atten.stddev.fill_(0.1)
@@ -127,7 +127,7 @@ def _save_pt_checkpoint(
     compiled: bool = False,
 ) -> None:
     """Save a model and its definition without the state needed for full restart."""
-    wrapper = ModelState(model, model_params=model_params)
+    wrapper = TaskModels(model, model_params=model_params)
     if not compiled:
         checkpoint.write(path, wrapper)
         return

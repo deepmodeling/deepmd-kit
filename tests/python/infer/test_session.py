@@ -136,8 +136,8 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
 
 def test_type_embeddings_keep_rows_and_own_their_storage() -> None:
     """A smaller parent type map selects the same rows in values and priors."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     from ...cases.models.dpa3 import (
@@ -147,7 +147,7 @@ def test_type_embeddings_keep_rows_and_own_their_storage() -> None:
     left, right = deployment_config(), deployment_config()
     right["type_map"] = ["H", "O", "C"]
     right["descriptor"]["use_econf_tebd"] = True
-    model = get_model(
+    model = build(
         {"type": "linear_ener", "type_map": ["O", "H"], "models": [left, right]}
     )
     projection = model.atomic_model.models[1].descriptor.type_embedding
@@ -218,15 +218,15 @@ def test_neighbor_reuse_tracks_motion_and_cell_changes() -> None:
 
 def test_prepared_conditions_follow_the_selected_computation() -> None:
     """The descriptor ignores fitting data, and only real atomic rows need values."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     from ...cases.models.energy import (
         energy_model_params,
     )
 
-    model = get_model(energy_model_params()).eval()
+    model = build(energy_model_params()).eval()
     positions = torch.eye(3, dtype=torch.float64)
     types = torch.tensor([0, 1, -1])
     parameters = positions.new_ones((1, 3, 1))
@@ -252,15 +252,15 @@ def test_prepared_conditions_follow_the_selected_computation() -> None:
 @pytest.mark.parametrize("training", [True, False])
 def test_borrowed_type_map_is_bound_to_the_session(training: bool) -> None:
     """A remapped parameter row cannot be used with a previous element index."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     from ...cases.models.dpa1 import (
         DPA1_CONFIG,
     )
 
-    model = get_model({**DPA1_CONFIG, "type_map": ["Ni", "O"]}).cpu().train(training)
+    model = build({**DPA1_CONFIG, "type_map": ["Ni", "O"]}).cpu().train(training)
     frames = AtomicFrames(np.eye(3), [0, 1, 0], type_map=("Ni", "O"))
     tensors = AtomicFrames(torch.eye(3, dtype=torch.float64), torch.tensor([0, 1, 0]))
     names = ("energy", "force")

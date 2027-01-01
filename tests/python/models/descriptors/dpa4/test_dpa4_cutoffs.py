@@ -365,14 +365,14 @@ def test_contact_edge_inside_every_cutoff() -> None:
 
 def test_analytical_end_inside_every_cutoff() -> None:
     """The ZBL end radius must lie inside the smallest interaction cutoff."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     config = descriptor_config([1.3, 4.0])
     config.pop("ntypes")
     with pytest.raises(ValueError, match="strictly inside the cutoff"):
-        get_model(
+        build(
             {
                 "type": "dpa4",
                 "type_map": ["O", "H"],
@@ -389,8 +389,8 @@ def test_analytical_end_inside_every_cutoff() -> None:
 
 def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> None:
     """Compare compiled force training across batch and compact-edge counts."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
@@ -420,7 +420,7 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
         config["fitting_net"]["precision"] = "float32"
     with pytest.MonkeyPatch.context() as baseline:
         disable_kernel_levels(baseline)
-        reference = get_model(copy.deepcopy(config)).to(env.DEVICE).train()
+        reference = build(copy.deepcopy(config)).to(env.DEVICE).train()
     generator = torch.Generator(device=env.DEVICE).manual_seed(15)
     with torch.no_grad():
         for parameter in reference.parameters():
@@ -433,7 +433,7 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
                     generator=generator,
                 )
             )
-    model = get_model(config).to(env.DEVICE).train()
+    model = build(config).to(env.DEVICE).train()
     model.load_state_dict(reference.state_dict())
     compiled = ModelExecutor(model)
     cases = [([1.0], 1), ([1.3] * 2, 1), ([4.0] * 3, 1)]

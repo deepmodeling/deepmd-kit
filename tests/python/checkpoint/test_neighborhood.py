@@ -19,15 +19,15 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
         checkpoint,
         infer,
     )
+    from deepmd.dpmodel import (
+        build,
+    )
     from deepmd.dpmodel.model.base_model import (
         model_output_kind,
         model_uses_bounded_neighbors,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
     from deepmd.structures import (
         AtomicFrames,
@@ -58,7 +58,7 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
     frames = AtomicFrames(
         np.array([[[0.0, 0, 0], [1, 0, 0], [0, 1.5, 0]]]), np.array([[0, 1, 1]])
     )
-    model = get_model(config).eval()
+    model = build(config).eval()
     assert not model_uses_bounded_neighbors(model)
     model.min_nbor_dist = 0.5
     # Hydrogen is observed but has zero bias, so only the recorded metadata
@@ -67,7 +67,7 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
     if bounded:
         model.atomic_model.descriptor.select_ranked_neighbors()
     path = tmp_path / "model.pt"
-    state = ModelState(model, config)
+    state = TaskModels(model, config)
     state.record_observed_types({"Default": ["O"]})
     checkpoint.write(path, state)
     restored = checkpoint.read(path).restore()
@@ -105,11 +105,11 @@ def test_element_rows_survive_checkpoint(tmp_path: Path) -> None:
         read,
         write,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
 
     from ...cases.models.dpa1 import (
@@ -124,8 +124,8 @@ def test_element_rows_survive_checkpoint(tmp_path: Path) -> None:
         "preset_out_bias": {"energy": [1.0, 8.0]},
         "fitting_net": {**DPA1_CONFIG["fitting_net"], "atom_ener": [1.0, None]},
     }
-    model = get_model(config).eval()
-    wrapper = ModelState(model, config)
+    model = build(config).eval()
+    wrapper = TaskModels(model, config)
     bias = model.get_out_bias()
     model.set_out_bias(bias.new_tensor([[[1.0], [8.0]]]))
     path = tmp_path / "model.pt"

@@ -12,8 +12,8 @@ import torch
 from deepmd import (
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.quantities import (
     ObservedValues,
@@ -32,7 +32,7 @@ from ...cases.models.energy import (
 
 def test_shared_atomic_conditions_across_a_short_tail() -> None:
     """A shared cell and site parameters keep their axes when frames equal sites."""
-    model = get_model(energy_model_params()).eval()
+    model = build(energy_model_params()).eval()
     positions = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0]], dtype=np.uint8)
     frames = AtomicFrames(
         np.broadcast_to(positions, (3, 3, 3)),
@@ -91,7 +91,7 @@ def test_missing_frame_parameter_belongs_to_each_model() -> None:
     for default in (0.25, -0.5):
         definition = energy_model_params()
         definition["fitting_net"].update(numb_aparam=0, default_fparam=[default])
-        model = get_model(definition).eval()
+        model = build(definition).eval()
         complete = replace(frames, conditions={"fparam": np.array([[default], [0.0]])})
         with infer.open_session(model, device="cpu") as session:
             expected = session.predict(complete, outputs=("energy",))
@@ -112,7 +112,7 @@ def test_channel_width_cannot_broadcast() -> None:
     """Each explicit value must supply the entire two-channel vector."""
     definition = energy_model_params()
     definition["fitting_net"].update(numb_aparam=2, numb_fparam=2)
-    model = get_model(definition).eval()
+    model = build(definition).eval()
     frames = AtomicFrames(
         np.stack([np.eye(3)] * 2),
         np.array([0, 1, 0]),
@@ -132,7 +132,7 @@ def test_charge_and_multiplicity_condition_the_descriptor() -> None:
     """The backbone reads each electronic state, even without a fitting request."""
     definition = deployment_config()
     definition["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
-    model = get_model(definition).cpu().eval()
+    model = build(definition).cpu().eval()
     states = np.array([[-100.0, 0.0], [99.0, 99.0], [0.0, 1.0]])
     frames = AtomicFrames(
         np.stack([np.eye(3)] * 3),

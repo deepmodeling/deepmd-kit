@@ -14,11 +14,11 @@ import torch
 from deepmd import (
     execution,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -74,12 +74,12 @@ def _share_weights(model: EnergyModel, base: EnergyModel) -> None:
 
 def test_trace_key_distinguishes_descriptor_operations() -> None:
     """Shared weights can enter distinct environment or activation formulas."""
-    base = get_model(se_a_water_model())
+    base = build(se_a_water_model())
     key = model_structure_key(base)
     for protection in (0.0, 0.25):
         config = se_a_water_model()
         config["descriptor"]["env_protection"] = protection
-        model = get_model(config)
+        model = build(config)
         _share_weights(model, base)
         assert (model_structure_key(model) == key) == (protection == 0.0)
 
@@ -95,7 +95,7 @@ def test_trace_key_preserves_hybrid_parameter_positions() -> None:
     """The third block can repeat either of the first two parameter sets."""
     config = se_a_water_model()
     config["descriptor"] = {"type": "hybrid", "list": [config["descriptor"]] * 3}
-    model = get_model(config)
+    model = build(config)
     first, second, last = model.get_descriptor().iter_leaf_descriptors()
     last.share_params(first, 0, resume=True)
     key = model_structure_key(model)
@@ -109,7 +109,7 @@ def test_trace_key_distinguishes_magnetic_types() -> None:
     for element in ("O", "O", "H"):
         config = dpa4_model_config()
         config["spin"] = {"scheme": "native", "use_spin": [element]}
-        model = get_model(config)
+        model = build(config)
         if models:
             _share_weights(model, models[0])
         models.append(model)
@@ -120,8 +120,8 @@ def test_trace_key_distinguishes_magnetic_types() -> None:
 
 def test_shared_dpa4_weights_retain_their_equation_version() -> None:
     """DPA4 1.0 and later radial envelopes can use identical parameters."""
-    base = get_model(dpa4_model_config())
-    legacy = get_model(dpa4_model_config())
+    base = build(dpa4_model_config())
+    legacy = build(dpa4_model_config())
     _share_weights(legacy, base)
     assert model_structure_key(base) == model_structure_key(legacy)
     legacy.get_descriptor().version = 1.0
@@ -211,7 +211,7 @@ def test_shared_trace_reads_reference_conditions() -> None:
             "multiplicity": multiplicity,
         }
         return (
-            get_model(
+            build(
                 {
                     **CONFIG,
                     "fitting_net": {**CONFIG["fitting_net"], "vacuum_ref": True},
@@ -276,12 +276,12 @@ def test_composite_spin_request() -> None:
     )
     request = execution.Request(("energy", "force", "force_mag"))
     for config in (branch, composite):
-        model = get_model({**config, "spin": spin}).cpu().train()
+        model = build({**config, "spin": spin}).cpu().train()
         evaluate = execution.bind(
             model, request, execution.Target(positions.device), graph_method="dense"
         )
         assert evaluate(frames).valid("force_mag").tolist() == [[True, False]]
-    plain = get_model(composite).cpu().train()
+    plain = build(composite).cpu().train()
     with pytest.raises(ValueError, match="force_mag"):
         execution.bind(
             plain, request, execution.Target(positions.device), graph_method="dense"
@@ -299,8 +299,8 @@ def test_composition_trace_preserves_coefficients_and_hooks() -> None:
     }
     scaled = {**multiple, "models": [branch], "weights": [0.5]}
     for config in (scaled, multiple):
-        assert ModelParts.resolve(get_model(config).atomic_model) is None
-    bridged = get_model({**branch, "bridging_method": "zbl"}).cpu().train()
+        assert ModelParts.resolve(build(config).atomic_model) is None
+    bridged = build({**branch, "bridging_method": "zbl"}).cpu().train()
     assert ModelParts.resolve(bridged.atomic_model) is not None
     assert not needs_joint_trace(bridged)
     with bridged.atomic_model.models[1].register_forward_hook(lambda *args: None):
@@ -313,7 +313,7 @@ def test_compiled_global_counts_are_live() -> None:
         build_neighbor_graph,
     )
 
-    model = get_model(water_model()).cpu().eval()
+    model = build(water_model()).cpu().eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.1]]], dtype=torch.float64
     )

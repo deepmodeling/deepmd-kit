@@ -7,11 +7,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.runtime import (
     env,
@@ -72,7 +72,7 @@ def test_parameter_gradients_and_freezing(kernel: str) -> None:
     for frozen, active in (("kernel", "charge_net"), ("charge_net", "kernel")):
         config = _config(kernel)
         config["long_range"][frozen]["trainable"] = False
-        model = get_model(config).to(env.DEVICE).train()
+        model = build(config).to(env.DEVICE).train()
         model(coord, atype)["energy"].sum().backward()
         interaction = model.atomic_model.long_range
         assert not any(
@@ -155,7 +155,7 @@ def test_shared_les_curvature() -> None:
             },
         }
     )
-    models = {k: get_model(v).cpu() for k, v in params["model_dict"].items()}
+    models = {k: build(v).cpu() for k, v in params["model_dict"].items()}
     ef = EnergyLoss(starter_learning_rate=1.0, start_pref_e=1.0, start_pref_f=1.0)
     curvature = {
         "starter_learning_rate": 1.0,

@@ -22,11 +22,11 @@ from deepmd import (
 from deepmd.deploy.package import (
     open_package,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.execution import (
     compilers,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -75,7 +75,7 @@ def test_frame_energy(
     target = execution.Target(device)
     config = _compressed_config()
     config["fitting_net"]["resnet_dt"] = learned_timestep
-    model = get_model(config).to(device).eval()
+    model = build(config).to(device).eval()
     request = execution.Request(("energy", "force", "virial", "atom_virial"))
     frames = AtomicFrames(
         torch.tensor(
@@ -188,7 +188,7 @@ def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     config = _compressed_config(32)
     config["spin"] = {"use_spin": [True, False], "scheme": "native"}
     config["descriptor"].update(spin_mode="exchange", n_blocks=2, rcut=[3.0, 2.0])
-    model = get_model(config).to(device).eval()
+    model = build(config).to(device).eval()
     with torch.no_grad():
         model.get_descriptor().spin.spin_gate.fill_(1.0)
         activate_blocks(model.get_descriptor())

@@ -8,6 +8,9 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
 )
@@ -16,9 +19,6 @@ from deepmd.dpmodel.neighbor.nlist import (
 )
 from deepmd.dpmodel.options.model import (
     model_args,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
@@ -70,7 +70,7 @@ def test_energy_exclusions(case: str, kind: str, pairs: list, atoms: list) -> No
             {"rcut_smth": 0.5, "neuron": [3, 6], "axis_neuron": 2},
         )
     config.update(pair_exclude_types=pairs, atom_exclude_types=atoms)
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     output = model(*map(to_torch_tensor, water_inputs()), request=_ENERGY)
     assert_predictions(case, {key: output[key] for key in _ENERGY})
 
@@ -86,7 +86,7 @@ def test_external_images(case: str, pairs: list, atoms: list) -> None:
         {"rcut_smth": 0.5, "neuron": [3, 6], "axis_neuron": 2},
     )
     config.update(pair_exclude_types=pairs, atom_exclude_types=atoms)
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     coord, atype, box = water_inputs()
     positions, types, _, slots = extend_input_and_build_neighbor_list(
         coord,
@@ -145,7 +145,7 @@ def test_attention_energy(case: str, mode: str, smooth: bool) -> None:
             "seed": 1,
         },
     }
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     result = model(*map(to_torch_tensor, water_inputs()), request=_ENERGY)
     assert_predictions(case, {key: result[key] for key in _ENERGY})
 
@@ -161,7 +161,7 @@ def test_charge_spin_defaults(conditioned: bool) -> None:
         "descriptor": descriptor,
         "fitting_net": {"neuron": [10, 10], "precision": "float64", "seed": 1},
     }
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     coords, atype, box = map(to_torch_tensor, water_inputs())
 
     def predict(state: list[float] | None = None) -> dict[str, torch.Tensor]:

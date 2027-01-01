@@ -14,8 +14,8 @@ from deepmd import (
     deploy,
     execution,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -68,7 +68,7 @@ def test_o3_freeze_roundtrip(
         so3_readout="mlp",
         readout_layers=2,
     )
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     perturb_parameters(model, 547)
     source = tmp_path / "o3.pt"
     checkpoint.write(source, model)
@@ -104,7 +104,7 @@ def test_block_cutoff_freeze_roundtrip(tmp_path: Path) -> None:
         density_floor=8.0,
         edge_norm=False,
     )
-    model = get_model(config).to("cpu").eval()
+    model = build(config).to("cpu").eval()
     generator = torch.Generator().manual_seed(131)
     with torch.no_grad():
         for parameter in model.parameters():
@@ -146,11 +146,11 @@ def test_dpa4_checkpoint_neighborhood(tmp_path: Path, bridging: str) -> None:
     """Plain and bridged checkpoints retain every neighbor despite a small limit."""
     config = dpa4_model_config()
     config["bridging_method"] = bridging
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     perturb_parameters(model, 547)
     limited = copy.deepcopy(config)
     limited["descriptor"]["sel"] = 1
-    narrow = get_model(limited).cpu().eval()
+    narrow = build(limited).cpu().eval()
     narrow.load_state_dict(model.state_dict())
     source = tmp_path / "source.pt"
     checkpoint.write(source, narrow)
@@ -226,10 +226,10 @@ def test_full_graph_low_limit(tmp_path: Path) -> None:
     config = dpa4_model_config()
     config["descriptor"].update(precision="float32", sel=8)
     config["fitting_net"]["precision"] = "float32"
-    wide = get_model(config).cpu().eval()
+    wide = build(config).cpu().eval()
     perturb_parameters(wide, 103)
     config["descriptor"]["sel"] = 1
-    narrow = get_model(config).cpu().eval()
+    narrow = build(config).cpu().eval()
     narrow.load_state_dict(wide.state_dict())
     source = tmp_path / "narrow.pt"
     checkpoint.write(source, narrow)

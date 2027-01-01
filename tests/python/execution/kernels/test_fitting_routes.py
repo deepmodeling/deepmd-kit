@@ -348,12 +348,12 @@ def _route_model(
     neuron: tuple[int, ...] = (192, 192, 192),
 ) -> Any:
     """Return a DPA4C energy model for route measurement and export."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     model = (
-        get_model(
+        build(
             {
                 "type_map": ["O", "H"],
                 "descriptor": {

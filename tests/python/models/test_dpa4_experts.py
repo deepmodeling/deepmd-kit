@@ -31,6 +31,9 @@ from deepmd.config.multi_task import (
 from deepmd.config.presets import (
     expand_model_preset,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
@@ -47,14 +50,11 @@ from deepmd.dpmodel.nn.expert_route import (
     ExpertScenario,
     frame_states,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 from deepmd.execution.programs.tracing import (
     model_structure_key,
@@ -160,10 +160,10 @@ def _shared_models(model: dict) -> tuple[dict[str, BaseModel], dict]:
         },
     )
     models = {
-        key: get_model(copy.deepcopy(params)).to(DEVICE)
+        key: build(copy.deepcopy(params)).to(DEVICE)
         for key, params in config["model"]["model_dict"].items()
     }
-    wrapper = ModelState(models)
+    wrapper = TaskModels(models)
     wrapper.share_params(
         shared_links, model_key_prob_map=dict.fromkeys(models, 0.5), resume=True
     )
@@ -201,7 +201,7 @@ def load_checkpoint(path: Path) -> tuple[BaseModel, dict]:
 def save_checkpoint(
     path: Path, models: BaseModel | dict[str, BaseModel], params: dict
 ) -> None:
-    checkpoint.write(path, ModelState(models, model_params=params))
+    checkpoint.write(path, TaskModels(models, model_params=params))
 
 
 def assert_same_output(actual: dict, expected: dict, atol: float = 1e-10) -> None:
@@ -222,7 +222,7 @@ def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
 def test_expert_parameters_energy_and_forces() -> None:
     batch = _inputs()
-    model = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
+    model = build(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     parameters = expert_parameters(model)
     expected = {
         "task_weight",
@@ -256,7 +256,7 @@ def test_expert_parameters_energy_and_forces() -> None:
         atol=1e-8,
     )
     # A state dict restores the model.
-    restored = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
+    restored = build(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     restored.load_state_dict(model.state_dict())
     assert_same_output(restored(*batch), out)
 
@@ -278,7 +278,7 @@ def test_absent_elements_train_no_row(
     coord, types, box = _inputs()
     params = model_params(descriptor, fitting)
     params["fitting_net"]["vacuum_ref"] = vacuum_ref
-    model = trained_like(get_model(params).to(DEVICE)).train()
+    model = trained_like(build(params).to(DEVICE)).train()
     # Neither H nor C occurs, and one atom of every frame is padding.
     atype = torch.full_like(types, 2)
     atype[:, -1] = -1
@@ -311,7 +311,7 @@ def test_merge_aware_training_acts_in_training_only(
     """Both components must drop their element weights on the same frames."""
     batch = _inputs()
     moe = {"n_experts": 2, "mat_prob": 0.5}
-    model = trained_like(get_model(model_params(moe, moe)).to(DEVICE)).eval()
+    model = trained_like(build(model_params(moe, moe)).to(DEVICE)).eval()
     full = model(*batch)["energy"].detach()
 
     dropped = copy.deepcopy(model)
@@ -349,7 +349,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     params = model_params(moe, moe)
     # Without a preset, the bias follows the statistics of the model.
     params.pop("preset_out_bias")
-    model = trained_like(get_model(params).to(DEVICE)).eval()
+    model = trained_like(build(params).to(DEVICE)).eval()
     energy = model(*batch)["energy"].detach().cpu().numpy()
     energy += np.array([[0.5], [-1.25]])
     sample = [
@@ -379,7 +379,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     """Merging preserves the selected state or the model default if omitted."""
     batch = _inputs()
     params = model_params(EXPERTS, EXPERTS)
-    model = trained_like(get_model(copy.deepcopy(params)).to(DEVICE).eval())
+    model = trained_like(build(copy.deepcopy(params)).to(DEVICE).eval())
     checkpoint = tmp_path / "moe.pt"
     save_checkpoint(checkpoint, model, params)
     state_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
@@ -432,10 +432,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     plain = model_params()
     assert {
         name: tuple(value.shape) for name, value in merged.state_dict().items()
-    } == {
-        name: tuple(value.shape)
-        for name, value in get_model(plain).state_dict().items()
-    }
+    } == {name: tuple(value.shape) for name, value in build(plain).state_dict().items()}
 
 
 def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
@@ -620,7 +617,7 @@ def test_frame_states_compile_once_for_several_frames() -> None:
 
 
 def test_export_refuses_a_router(tmp_path: Path) -> None:
-    model = get_model(model_params(EXPERTS))
+    model = build(model_params(EXPERTS))
     with pytest.raises(ValueError, match="moe-merge"):
         deploy.freeze(model, tmp_path / "model.pt2")
 
@@ -628,9 +625,9 @@ def test_export_refuses_a_router(tmp_path: Path) -> None:
 def test_spin_free_branch_holds_its_own_state() -> None:
     """A spin-free branch shares the common layers of its native-spin base."""
     models, params = multitask_models(spin={"scheme": "native", "use_spin": ["O"]})
-    shared = ModelState(models).state_dict()
-    own = ModelState(
-        {key: get_model(copy.deepcopy(value)) for key, value in params.items()}
+    shared = TaskModels(models).state_dict()
+    own = TaskModels(
+        {key: build(copy.deepcopy(value)) for key, value in params.items()}
     ).state_dict()
     assert shared.keys() == own.keys()
     gas, bulk = (
@@ -650,7 +647,7 @@ def test_spin_free_branch_holds_its_own_state() -> None:
 def test_merge_refusals(tmp_path: Path) -> None:
     params = model_params(EXPERTS, EXPERTS)
     checkpoint = tmp_path / "moe.pt"
-    save_checkpoint(checkpoint, get_model(copy.deepcopy(params)), params)
+    save_checkpoint(checkpoint, build(copy.deepcopy(params)), params)
     output = str(tmp_path / "merged.pt")
     with pytest.raises(ValueError, match="Use '--elements all' alone"):
         moe_merge(str(checkpoint), output, ["all", "H"])
@@ -660,7 +657,7 @@ def test_merge_refusals(tmp_path: Path) -> None:
         moe_merge(str(checkpoint), output, ["Xx"])
     # Without a router nothing reads the charge and spin multiplicity.
     params = model_params({"n_experts": 0}, {"n_experts": 0})
-    save_checkpoint(checkpoint, get_model(copy.deepcopy(params)), params)
+    save_checkpoint(checkpoint, build(copy.deepcopy(params)), params)
     with pytest.raises(ValueError, match="No descriptor router"):
         moe_merge(str(checkpoint), output, charge_spin=[1, 2])
     assert not (tmp_path / "merged.pt").exists()
@@ -701,18 +698,18 @@ def test_growing_experts_preserves_energy_and_force(
     target_params = model_params(EXPERTS, EXPERTS)
     for config in (params, target_params):
         config["fitting_net"]["trainable"] = trainable
-    original = trained_like(get_model(copy.deepcopy(params)).to(DEVICE)).eval()
+    original = trained_like(build(copy.deepcopy(params)).to(DEVICE)).eval()
     with torch.no_grad():
         original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
     expected = original(*batch)
-    target = get_model(copy.deepcopy(target_params)).to(DEVICE).eval()
+    target = build(copy.deepcopy(target_params)).to(DEVICE).eval()
     assert not torch.allclose(target(*batch)["energy"], expected["energy"])
     with pytest.raises(RuntimeError, match="Missing key"):
         copy.deepcopy(target).load_state_dict(original.state_dict())
     path = tmp_path / "source.pt"
     save_checkpoint(path, original, params)
     record = TrainingSource.load(init_model=str(path))
-    record.restore_weights(ModelState(target))
+    record.restore_weights(TaskModels(target))
     state = target.state_dict()
     missing = state.keys() - original.state_dict().keys()
     assert missing
@@ -725,25 +722,25 @@ def test_growing_experts_preserves_energy_and_force(
         save_checkpoint(path, target, target_params)
         with pytest.raises(ValueError, match="entries absent from the target model"):
             TrainingSource.load(init_model=str(path)).restore_weights(
-                ModelState(original)
+                TaskModels(original)
             )
         key = next(iter(dict(original.named_parameters())))
     else:
         key = "atomic_model.fitting_net.task_weight.1"
     record.model_state.pop(f"model.Default.{key}")
     with pytest.raises(ValueError, match=key):
-        record.restore_weights(ModelState(target))
+        record.restore_weights(TaskModels(target))
 
 
 def test_existing_experts_require_complete_weights(tmp_path: Path) -> None:
     """A missing router or task increment must not fall back to its initial value."""
     params = _hybrid_expert_params(EXPERTS, EXPERTS)
-    original = trained_like(get_model(copy.deepcopy(params)).to(DEVICE)).eval()
+    original = trained_like(build(copy.deepcopy(params)).to(DEVICE)).eval()
     path = tmp_path / "experts.pt"
     save_checkpoint(path, original, params)
     record = TrainingSource.load(init_model=str(path))
-    target = get_model(copy.deepcopy(params)).to(DEVICE).eval()
-    record.restore_weights(ModelState(target))
+    target = build(copy.deepcopy(params)).to(DEVICE).eval()
+    record.restore_weights(TaskModels(target))
     assert_same_output(target(*_inputs()), original(*_inputs()))
     for suffix in (
         "descriptor.descrpt_list.0.expert_router.adamw_head",
@@ -752,7 +749,7 @@ def test_existing_experts_require_complete_weights(tmp_path: Path) -> None:
         key = f"model.Default.atomic_model.{suffix}"
         saved = record.model_state.pop(key)
         with pytest.raises(ValueError, match=suffix):
-            record.restore_weights(ModelState(target))
+            record.restore_weights(TaskModels(target))
         record.model_state[key] = saved
 
 
@@ -780,9 +777,9 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     standalone_params["type"] = "standard"
     hybrid_params = _hybrid_expert_params(EXPERTS, EXPERTS)
     standalone = trained_like(
-        get_model(copy.deepcopy(standalone_params)).to(DEVICE).eval(), seed=9
+        build(copy.deepcopy(standalone_params)).to(DEVICE).eval(), seed=9
     )
-    hybrid = get_model(copy.deepcopy(hybrid_params)).to(DEVICE).eval()
+    hybrid = build(copy.deepcopy(hybrid_params)).to(DEVICE).eval()
     src_state = standalone.state_dict()
     dst_state = {
         key: src_state[
@@ -845,7 +842,7 @@ def test_hybrid_expert_slots() -> None:
         {"n_experts": 2, "element": ["H", "O"]}, extra_descriptors=[second_leaf]
     )
     two_model = trained_like(
-        get_model(copy.deepcopy(two_params)).to(DEVICE).eval(), seed=11
+        build(copy.deepcopy(two_params)).to(DEVICE).eval(), seed=11
     )
     banks = element_banks(two_model)
     assert len(banks) == 2
@@ -872,14 +869,14 @@ def test_hybrid_expert_slots() -> None:
 
     swapped_leaf = copy.deepcopy(second_leaf)
     swapped_leaf["moe"] = {"n_experts": 0, "element": ["H", "O"]}
-    swapped_model = get_model(
+    swapped_model = build(
         _hybrid_expert_params(
             {"n_experts": 2, "element": ["H", "O"]}, extra_descriptors=[swapped_leaf]
         )
     ).to(DEVICE)
     aligned_finetune_state(
         two_model,
-        get_model(copy.deepcopy(two_params)).to(DEVICE),
+        build(copy.deepcopy(two_params)).to(DEVICE),
         fresh_fitting={"atomic_model."},
     )
     with pytest.raises(ValueError, match=r"descrpt_list\.1:.*in this order"):

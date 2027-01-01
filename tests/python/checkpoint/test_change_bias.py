@@ -20,14 +20,14 @@ from deepmd import (
 from deepmd.cli.main import (
     main,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -359,8 +359,8 @@ def test_set_bias_saves_calibrated_grid(tmp_path: Path) -> None:
     params = long_range_model()
     params["type_map"] = ["O", "H"]
     params["long_range"].update(periodic=True, k_grid_mode="fixed")
-    models = {key: get_model(deepcopy(params)) for key in ("one", "two")}
-    state = ModelState(models, {"model_dict": dict.fromkeys(models, params)})
+    models = {key: build(deepcopy(params)) for key in ("one", "two")}
+    state = TaskModels(models, {"model_dict": dict.fromkeys(models, params)})
     source = tmp_path / "unsized.pt"
     output = tmp_path / "calibrated.pt"
     torch.save({"model": state.state_dict()}, source)
@@ -396,10 +396,10 @@ def test_physical_spin_bias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     output = folder / "input_updated.pt"
     config = _water_config()["model"]
     config["spin"] = {"use_spin": [True, False], "virtual_scale": [0.314]}
-    model = get_model(config)
+    model = build(config)
     bias = model.get_out_bias()
     bias[0, 2:, 0] = bias.new_tensor([8.0, 9.0])
-    state = ModelState(model, config).state_dict()
+    state = TaskModels(model, config).state_dict()
     # The spin mask comes from the configuration. Calibration must leave
     # ignored checkpoint entries intact even if their shapes differ.
     mask = "model.Default.spin_mask"
@@ -440,7 +440,7 @@ def test_bias_adjustment_with_frame_parameters() -> None:
     config = _water_config()["model"]
     config["descriptor"]["sel"] = [1, 1]
     config["fitting_net"]["numb_fparam"] = 1
-    model = get_model(config).to(DEVICE).eval()
+    model = build(config).to(DEVICE).eval()
     fitting = model.get_fitting_net()
     # Both H atoms compete for one slot at O in the first frame.
     # Both O atoms compete for one slot at H in the second.
@@ -491,7 +491,7 @@ def test_spin_fitting_statistics(
     config["spin"] = {"use_spin": [True, False], "virtual_scale": [0.314]}
     config["fitting_net"]["numb_aparam"] = 1
     model_path = tmp_path / "spin.pt"
-    checkpoint.write(model_path, get_model(config))
+    checkpoint.write(model_path, build(config))
     data = write_system(
         tmp_path / "sites",
         np.array([0, 1]),

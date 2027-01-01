@@ -16,8 +16,8 @@ from deepmd import (
     checkpoint,
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -49,7 +49,7 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     """A nonzero descriptor mean makes vacant neighbor slots observable."""
     config = deepcopy(DPA1_CONFIG)
     config["pair_exclude_types"] = [[0, 1]]
-    reference = get_model(config).cpu().eval()
+    reference = build(config).cpu().eval()
     mean, _ = reference.get_descriptor().get_stat_mean_and_stddev()
     mean.fill_(0.01)
     # An excluded nearest neighbor leaves the surviving pair in a later slot.
@@ -130,7 +130,7 @@ def test_property_neighborhood(tmp_path: Path, family: str, width: int) -> None:
         config["descriptor"] = {"sel": 1, "precision": "float64", "seed": 1}
         config = expand_model_preset(config)
 
-    model = get_model(config).cpu().eval()
+    model = build(config).cpu().eval()
     if family == "dpa1":
         model.restore_neighborhood(True)
     else:

@@ -220,11 +220,11 @@ def test_auxiliary_potential(
     """Before training, the selected energy, force and virial survive joint setup."""
     import torch
 
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
-    from deepmd.execution.bindings.state import (
-        ModelState,
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
     )
     from deepmd.train.prepare.finetune import (
         transfer_finetune_weights,
@@ -259,9 +259,9 @@ def test_auxiliary_potential(
         params["fitting_net"]["atom_ener"] = [None, 0.0]
         params["descriptor"]["exclude_types"] = []
 
-    original = get_model(params).eval()
+    original = build(params).eval()
     checkpoint = tmp_path / "energy.pt"
-    torch.save({"model": ModelState(original, params).state_dict()}, checkpoint)
+    torch.save({"model": TaskModels(original, params).state_dict()}, checkpoint)
     tuner = MFTFineTuner(
         str(checkpoint),
         property_name="gap",
@@ -303,7 +303,7 @@ def test_auxiliary_potential(
     else:
         assert interaction not in heads["property"]
     assert heads["property"]["preset_out_bias"] is None
-    target = get_model(heads["Default"]).eval()
+    target = build(heads["Default"]).eval()
     transfer_finetune_weights(
         source, target, heads["Default"], bindings.finetune_links["Default"]
     )

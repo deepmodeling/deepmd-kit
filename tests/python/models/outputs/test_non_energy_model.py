@@ -16,12 +16,12 @@ from deepmd import (
 from deepmd.config.presets import (
     expand_model_preset,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -65,7 +65,7 @@ class TestNonEnergyModel:
         atom, frame = keys
         if frame == "property":
             fitting = {**fitting, "intensive": True}
-        model = get_model(
+        model = build(
             {
                 "type_map": ["O", "H"],
                 "descriptor": {
@@ -169,7 +169,7 @@ class TestNonEnergyModel:
     ) -> None:
         atom, frame = keys
         model = (
-            get_model(
+            build(
                 {
                     "type_map": ["O", "H"],
                     "descriptor": {
@@ -235,7 +235,7 @@ def test_graph_property(compact: bool) -> None:
         "fitting_net": head,
     }
     params = expand_model_preset(config)
-    model = get_model(params).to(DEVICE).train()
+    model = build(params).to(DEVICE).train()
     descriptor = model.get_descriptor()
     fitting = model.get_fitting_net()
     rng = torch.Generator(device=DEVICE).manual_seed(51)
@@ -253,7 +253,7 @@ def test_graph_property(compact: bool) -> None:
     if compact:
         fitting_config = {k: v for k, v in head.items() if k != "property_name"}
         fitting_config["type"] = "ener"
-        energy = get_model({**params, "fitting_net": fitting_config}).to(DEVICE).train()
+        energy = build({**params, "fitting_net": fitting_config}).to(DEVICE).train()
         energy.atomic_model.load_state_dict(model.atomic_model.state_dict())
         expected = energy(xyz, types)
     else:
@@ -309,11 +309,11 @@ def test_tensor_rotation_basis(kind: str) -> None:
         "fitting_net": {"type": kind, "neuron": [8], "seed": GLOBAL_SEED},
     }
     with pytest.raises(ValueError, match="requires a rotation matrix"):
-        get_model({**model, "descriptor": angular})
+        build({**model, "descriptor": angular})
 
     basis = {**angular, "type": "se_e2_a", "axis_neuron": 2}
     descriptor = {"type": "hybrid", "list": [angular, basis]}
-    tensor = get_model({**model, "descriptor": descriptor}).to(DEVICE)
+    tensor = build({**model, "descriptor": descriptor}).to(DEVICE)
     result = forward_graph(
         tensor,
         torch.empty((0, 3), device=DEVICE, dtype=torch.float64),

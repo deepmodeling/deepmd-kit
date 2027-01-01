@@ -51,12 +51,12 @@ ENERGY_OUTPUTS = ("energy", "force", "virial", "atom_energy", "atom_virial")
 
 def model_record(config: dict, *, jitter_seed: int | None = None) -> dict:
     """Serialize a model with its original definition for export."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
 
     definition = copy.deepcopy(config)
-    weights = get_model(definition).serialize()
+    weights = build(definition).serialize()
     if jitter_seed is not None:
         from ...models.dpa4 import (
             jitter_zero_arrays,

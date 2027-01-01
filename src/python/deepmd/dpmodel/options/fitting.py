@@ -551,26 +551,19 @@ def fitting_unimol_pretrain() -> list[Argument]:
     ]
 
 
-def fitting_output_kind(
-    tag: str | None, *, fitting_base: type | None = None
-) -> str | None:
-    """Read the output declared in the caller's component registry."""
-    if fitting_base is not None:
-        component = fitting_base.find_class_by_type(tag)
-        return getattr(component, "output_kind", None)
+def fitting_output_kind(tag: str | None) -> str | None:
+    """Read the output declared for a built-in or installed fitting."""
     if tag is None:
         return None
     from deepmd.dpmodel.registry import (
-        installed_component,
+        class_registry,
     )
 
     canonical = fitting_fields.canonical_name(tag)
     if canonical is not None:
         return "ener" if canonical in DPA4_ENERGY_FITTINGS else canonical
-    declaration = installed_component("fitting", tag)
-    if declaration is None:
-        return None
-    return getattr(declaration.constructor, "output_kind", None)
+    component = class_registry("fitting").find_class_by_type(tag)
+    return getattr(component, "output_kind", None)
 
 
 def fitting_variant_type_args() -> Variant:

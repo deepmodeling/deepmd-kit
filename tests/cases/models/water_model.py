@@ -4,8 +4,8 @@ from pathlib import (
     Path,
 )
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime import (
     env,
@@ -66,7 +66,7 @@ def _config(kind: str) -> dict:
 
 def _write_checkpoint(path: Path, config: dict, head: str | None = None) -> Path:
     """Save a water model with active residual projections and an optional named head."""
-    model = get_model(copy.deepcopy(config)).to("cpu").eval()
+    model = build(copy.deepcopy(config)).to("cpu").eval()
     resample_zero_parameters(model, seed=17, scale=0.05)
     if head is None:
         _save_pt_checkpoint(model, config, path)

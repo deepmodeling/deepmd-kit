@@ -8,11 +8,11 @@ from unittest import (
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.neighbor.csr import (
     validate_graph_csr_for_export,
@@ -140,7 +140,7 @@ def test_prepare_bound_value_path_weights(
     monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     """Only a bound Triton value path without a CUDA convolution packs weights."""
-    descriptor = get_model(dpa4_model_config()).get_descriptor()
+    descriptor = build(dpa4_model_config()).get_descriptor()
     layer = descriptor.blocks[0].so2_conv
     provider = mock.Mock(spec=["prepare_inference_weights"])
     monkeypatch.setattr(
@@ -207,7 +207,7 @@ def test_dpa4_export_matches_eager(
         config["fitting_net"]["precision"] = "float32"
     target = torch.device(device)
     with kernel_target(cpu):
-        model = get_model(config).cpu().eval()
+        model = build(config).cpu().eval()
         perturb_parameters(model, 105 if triton else 103)
         samples = [
             graph_example(model, nframes=1, nloc=n, dtype=torch.float64, device=cpu)
@@ -217,7 +217,7 @@ def test_dpa4_export_matches_eager(
             sample.evaluate(model, {}, do_atomic_virial=True) for sample in samples
         ]
     with kernel_target(target):
-        selected = get_model(config).to(target).eval()
+        selected = build(config).to(target).eval()
         selected.load_state_dict(model.state_dict())
         sample = graph_example(
             selected, nframes=2, nloc=7, dtype=torch.float64, device=target
@@ -252,7 +252,7 @@ def test_case_embedding_selects_available_fitting(
     # fused operator evaluates; the descriptor stays uncompressed.
     config = _compressed_config()
     config["fitting_net"]["dim_case_embd"] = 3
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     model.get_fitting_net().set_case_embd(1)
     sample = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float32, device=env.DEVICE
@@ -298,7 +298,7 @@ def test_triton_operators_and_casts(monkeypatch: pytest.MonkeyPatch, amp: bool) 
     monkeypatch.setenv("DP_TRITON_INFER", "1")
     monkeypatch.setenv("DP_CUDA_INFER", "0")
     with kernel_target(target):
-        model = get_model(config).to(target).eval()
+        model = build(config).to(target).eval()
         perturb_parameters(model, 107)
         sample = graph_example(
             model, nframes=1, nloc=6, dtype=torch.float64, device=target

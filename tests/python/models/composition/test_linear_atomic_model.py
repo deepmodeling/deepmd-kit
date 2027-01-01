@@ -11,6 +11,9 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
@@ -21,9 +24,6 @@ from deepmd.execution.bindings.atomic_model import (
     InnerPotentialAtomicModel,
     LinearEnergyAtomicModel,
     PairTabAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
@@ -446,7 +446,7 @@ def test_linear_graph_requires_compatible_neighborhoods(tmp_path: Path) -> None:
 def _learned(dim: int, default: list[float] | None) -> DPAtomicModel:
     config = nio_model_config()
     config["fitting_net"].update(numb_fparam=dim, default_fparam=default)
-    return get_model(config).atomic_model
+    return build(config).atomic_model
 
 
 def test_composition_frame_parameters() -> None:

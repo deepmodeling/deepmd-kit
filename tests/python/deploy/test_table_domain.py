@@ -19,8 +19,8 @@ from deepmd.cli.main import (
 from deepmd.deploy.compression import (
     compress,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 
 from ...cases.data.columns import (
@@ -45,7 +45,7 @@ def _radial_config() -> dict:
 
 def test_spin_model_min_nbor_dist_reaches_the_backbone() -> None:
     """The supplied distance reaches the backbone that constructs the tables."""
-    wrapper = get_model(copy.deepcopy(SPIN_CONFIG))
+    wrapper = build(copy.deepcopy(SPIN_CONFIG))
     wrapper.min_nbor_dist = 1.25
     assert wrapper.backbone_model.min_nbor_dist == 1.25
     assert wrapper.min_nbor_dist == 1.25
@@ -90,7 +90,7 @@ def test_scan_protects_coordinates(pair_script: Path, system: str) -> None:
     directory = pair_script.parent
     config = _radial_config()
     source = directory / "model.pt"
-    checkpoint.write(source, get_model(config))
+    checkpoint.write(source, build(config))
     coordinates = directory / system / "set.000/coord.npy"
     original = coordinates.read_bytes()
     target = directory / "frozen.pt2"
@@ -115,7 +115,7 @@ def test_scan_protects_coordinates(pair_script: Path, system: str) -> None:
 
 def test_measured_table_domain(pair_script: Path) -> None:
     """The closest eligible row sets the fine grid despite a training filter."""
-    model = get_model(_radial_config()).eval()
+    model = build(_radial_config()).eval()
     report = compress(model, mode="required", training_script=pair_script)
     distance = report["minimum_distance"]
     assert distance["source"] == "measurement"
@@ -128,7 +128,7 @@ def test_measured_table_domain(pair_script: Path) -> None:
 def test_saved_distance_avoids_rescan(tmp_path: Path) -> None:
     """A saved domain and a fixed-domain table need no data files."""
     absent = tmp_path / "missing.json"
-    model = get_model(_radial_config()).eval()
+    model = build(_radial_config()).eval()
     model.min_nbor_dist = 1.25
     report = compress(model, mode="required", training_script=absent)
     assert report["minimum_distance"] == {
@@ -137,7 +137,7 @@ def test_saved_distance_avoids_rescan(tmp_path: Path) -> None:
         "unit": "Å",
     }
     assert model.get_descriptor().compress_info[0][1] == 1.0
-    fixed = get_model(_compressed_config()).eval()
+    fixed = build(_compressed_config()).eval()
     fixed.min_nbor_dist = 0.75
     report = compress(fixed, mode="required", training_script=absent)
     assert report["minimum_distance"] is None

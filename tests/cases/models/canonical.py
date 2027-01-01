@@ -3,8 +3,8 @@ import copy
 
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime import (
     env,
@@ -54,7 +54,7 @@ def _model(variant: str, config: dict | None = None) -> torch.nn.Module:
         config["bridging_method"] = "zbl"
     elif variant != "plain":
         raise ValueError(f"Unknown canonical model variant {variant!r}")
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     resample_zero_parameters(
         model, seed=11, scale=0.1, sample_dtype=torch.float64, scale_after_cast=True
     )

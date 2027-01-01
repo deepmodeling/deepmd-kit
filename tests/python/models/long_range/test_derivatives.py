@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.layers.radial import (
     LESKernel,
@@ -39,7 +39,7 @@ def test_bridged_force_matches_finite_differences() -> None:
     config = _config("les", constraint=None)
     # Disable the clamp to isolate the derivatives of the summed energy.
     config.update(type_map=["O", "H"], bridging_method="ZBL", bridging_clamp=None)
-    model = get_model(config).to(env.DEVICE).eval()
+    model = build(config).to(env.DEVICE).eval()
     rng = np.random.default_rng(5)
     coord = rng.uniform(0.4, 2.2, (1, 4, 3))
     atype = np.array([[0, 1, 0, 1]])

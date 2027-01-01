@@ -30,15 +30,15 @@ def main() -> None:
     from deepmd.deploy import (
         freeze,
     )
-    from deepmd.execution.bindings.factory import (
-        get_model,
+    from deepmd.dpmodel import (
+        build,
     )
     from deepmd.infer import (
         open_session,
     )
 
     archive = model_dir(create=True) / "chg_spin.pt2"
-    artifact = freeze(get_model(config), archive)
+    artifact = freeze(build(config), archive)
     assert artifact.info.default_values["charge_spin"] == (0.0, 1.0)
     coord, box, atype = six_atom_inputs()
     sections = {}

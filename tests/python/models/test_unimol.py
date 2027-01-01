@@ -17,6 +17,9 @@ from deepmd import (
     deploy,
     infer,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.execution import (
     Request,
     Target,
@@ -24,9 +27,6 @@ from deepmd.execution import (
 )
 from deepmd.execution.bindings.atomic_model import (
     BaseAtomicModel,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -135,7 +135,7 @@ class TestUniMolTorch(unittest.TestCase):
     def reference(cls, nloc: int, single_precision_basis: bool) -> UniMolPretrainModel:
         """Load the upstream backbone and attach all three pretraining heads."""
         config = normalize(cls.config(nloc, single_precision_basis))["model"]
-        model = get_model(config).cpu().eval()
+        model = build(config).cpu().eval()
         apply_unimol_backbone(model.get_descriptor(), cls.backbone)
         fitting = model.get_fitting_net()
         load_heads(
@@ -160,22 +160,22 @@ class TestUniMolTorch(unittest.TestCase):
         head = config["model"]["fitting_net"]
         head.update(attention_heads=SMALL["heads"] + 1, coord_head=False)
         with self.assertRaisesRegex(ValueError, "attention_heads"):
-            get_model(normalize(config)["model"])
+            build(normalize(config)["model"])
         # Token logits are indexed by vocabulary position. Hydrogen occupies
         # column eight, irrespective of its position in the model type map.
         head.update(dist_head=False, n_token=8)
         options = {"masked_coord_loss": 0, "masked_dist_loss": 0}
-        model = get_model(normalize(config)["model"])
+        model = build(normalize(config)["model"])
         with self.assertRaisesRegex(ValueError, "n_token"):
             UniMolLoss.from_config(model, 1e-3, **options)
         head["n_token"] = 9
-        model = get_model(normalize(config)["model"])
+        model = build(normalize(config)["model"])
         UniMolLoss.from_config(model, 1e-3, **options)
 
     def test_optional_distance_head(self) -> None:
         config = self.config(8)
         config["model"]["fitting_net"]["dist_head"] = False
-        model = get_model(normalize(config)["model"])
+        model = build(normalize(config)["model"])
         with self.assertRaisesRegex(ValueError, "pair_dist.*dist_head"):
             UniMolLoss.from_config(model, 1e-3)
         objective = UniMolLoss.from_config(model, 1e-3, masked_dist_loss=0)
@@ -188,7 +188,7 @@ class TestUniMolTorch(unittest.TestCase):
         config = self.config(coord.shape[1])
         for part in ("descriptor", "fitting_net"):
             config["model"][part]["precision"] = "float32"
-        model = get_model(normalize(config)["model"])
+        model = build(normalize(config)["model"])
         model.eval()
         self.assertIsInstance(model, UniMolPretrainModel)
         self.assertEqual(
@@ -218,7 +218,7 @@ class TestUniMolTorch(unittest.TestCase):
             else:
                 del descriptor["virtual_token_position"]
             with self.assertRaisesRegex(ValueError, "virtual_token_position='origin'"):
-                get_model(normalize(config)["model"])
+                build(normalize(config)["model"])
 
     def test_the_norm_regularisers_ignore_the_padding(self) -> None:
         """Only real rows contribute to the two norm penalties."""
@@ -345,7 +345,7 @@ class TestUniMolTorch(unittest.TestCase):
         config["model"]["type_map"] = ["C", "O", "[MASK]"]
         config["model"]["descriptor"]["max_seq_len"] = 4
         config["model"]["fitting_net"]["max_atoms"] = 2
-        model = get_model(normalize(config)["model"]).cpu().eval()
+        model = build(normalize(config)["model"]).cpu().eval()
         objective = UniMolLoss.from_config(
             model, 1e-3, mask_prob=0.5, leave_unmasked_prob=1.0, random_token_prob=0.0
         )
@@ -455,8 +455,8 @@ class TestUniMolTorch(unittest.TestCase):
         other["model"]["descriptor"].update(
             dropout=0.0, emb_dropout=0.0, attention_dropout=0.0, activation_dropout=0.0
         )
-        model = get_model(normalize(config)["model"]).cpu()
-        quiet = get_model(normalize(other)["model"]).cpu()
+        model = build(normalize(config)["model"]).cpu()
+        quiet = build(normalize(other)["model"]).cpu()
         model.load_state_dict(self.build_torch_model(coord.shape[1]).state_dict())
         quiet.load_state_dict(model.state_dict())
         owner = model.get_descriptor()
@@ -600,7 +600,7 @@ class TestUniMolTorch(unittest.TestCase):
             "precision": "float64",
             "seed": 2,
         }
-        model = get_model(normalize(config)["model"]).eval()
+        model = build(normalize(config)["model"]).eval()
         device = next(model.parameters()).device
         coord = torch.tensor(
             [[[0.4, 0.0, 0.2], [1.1, 1.0, 0.5], [0.0, 0.0, -0.8]]],

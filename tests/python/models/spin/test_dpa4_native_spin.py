@@ -18,8 +18,8 @@ from deepmd import (
     execution,
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -63,7 +63,7 @@ def test_spin_backbone_input_projections() -> None:
     """Descriptor-level spin inputs use AdamW even without a magnetic output head."""
     config = nio_model_config()
     config["descriptor"]["use_spin"] = [True, False]
-    model = get_model(config)
+    model = build(config)
     descriptor = model.atomic_model.descriptor
     roles = zip(model.parameters(), parameter_roles(model), strict=True)
     assert {p for p, role in roles if p.ndim == 2 and role == "adamw"} == {
@@ -388,7 +388,7 @@ def test_native_spin_resolves_zero_total_neighbor_correlations(
     """Equal first spin moments retain distinct second-order correlations."""
     config = copy.deepcopy(NATIVE_SPIN_CONFIG)
     config["spin"]["scheme"] = f"native:{spin_mode}"
-    model = get_model(config)
+    model = build(config)
     model = model.to(device="cpu", dtype=torch.float64).eval()
     generator = torch.Generator().manual_seed(37)
     with torch.no_grad():
@@ -414,7 +414,7 @@ def test_native_spin_requires_environment_seed() -> None:
     config = copy.deepcopy(NATIVE_SPIN_CONFIG)
     config["descriptor"]["use_env_seed"] = False
     with pytest.raises(ValueError, match=r"Native spin requires.*use_env_seed=True"):
-        get_model(config)
+        build(config)
 
 
 @pytest.mark.parametrize(
@@ -539,7 +539,7 @@ def test_o3_energy_force_with_bridging(native: bool) -> None:
         ffn_so3_grid=True,
         so3_readout="mlp",
     )
-    model = get_model(config).to(device="cpu", dtype=torch.float64).eval()
+    model = build(config).to(device="cpu", dtype=torch.float64).eval()
     perturb_parameters(model, seed=541)
     coord, atype, spin, _ = (
         torch.from_numpy(value) for value in four_atom_spin_inputs()

@@ -14,6 +14,9 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_coord_with_ghosts,
 )
@@ -25,9 +28,6 @@ from deepmd.dpmodel.options.model import (
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.execution.bindings.factory import (
-    get_model,
 )
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
@@ -88,7 +88,7 @@ def _spin_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
 
 def test_conditioned_spin_predictions() -> None:
     config = _conditioned_config()
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     assert model.get_type_map() == config["type_map"]
     assert model.get_dim_fparam() == 2 and model.get_dim_aparam() == 3
     assert model.do_grad_r("energy") and model.do_grad_c("energy")
@@ -109,7 +109,7 @@ def test_conditioned_spin_predictions() -> None:
 def test_external_candidates_include_displaced_site() -> None:
     """A physical atom outside the cutoff can have a virtual site inside it."""
     config = _conditioned_config()
-    model = get_model(model_args().normalize_value(config))
+    model = build(model_args().normalize_value(config))
     coord, atype, box, spin = _spin_inputs()
     frame, atom = _conditions(config, atype, np.random.default_rng(42))
     coord[0, 1] = coord[0, 0] - [4.10, 0.0, 0.0]

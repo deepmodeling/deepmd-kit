@@ -24,12 +24,6 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.checkpoint.definition import (
-    MODEL_VERSION,
-)
-from deepmd.config.factory import (
-    prepare_model_config,
-)
 from deepmd.config.multi_task import (
     SHARED_COMPONENTS,
     SharedGroup,
@@ -37,18 +31,23 @@ from deepmd.config.multi_task import (
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
+    learned_atomic_models,
+)
+from deepmd.dpmodel.definition import (
+    MODEL_VERSION,
+    TaskDefinition,
 )
 from deepmd.dpmodel.model.native_spin_model import (
     NativeSpinModelBase,
+)
+from deepmd.dpmodel.neighbor.contact_clamp import (
+    ContactClamp,
 )
 from deepmd.dpmodel.options.composition import (
     TASK_OPTIONS,
 )
 from deepmd.dpmodel.sharing import (
     get_atomic_model_attr,
-)
-from deepmd.execution.neighbor.contact_clamp import (
-    require_checkpoint_contact_records,
 )
 from deepmd.options import (
     DEFAULT_TASK_KEY,
@@ -231,10 +230,6 @@ def _merge_descriptor_group_statistics(
     probabilities: Mapping[str, float],
 ) -> None:
     """Pool moments independently for each fully shared environment block."""
-    from deepmd.execution.descriptors.base_descriptor import (
-        EnvironmentDescriptor,
-    )
-
     members = []
     for ref in links:
         if ref.level != 0:
@@ -246,8 +241,6 @@ def _merge_descriptor_group_statistics(
         return
     keys, descriptors = zip(*members, strict=True)
     for leaves in zip(*descriptors, strict=True):
-        if not isinstance(leaves[0], EnvironmentDescriptor):
-            continue
         blocks = (leaf._environment_blocks() for leaf in leaves)
         for group in zip(*blocks, strict=True):
             _merge_environment_blocks(
@@ -291,7 +284,139 @@ def _bind_group(
     return type(base).__name__
 
 
-class ModelState(torch.nn.Module):
+def _allocate_columns(
+    heads: Mapping[str, torch.nn.Module],
+    fresh: set[str],
+    group: str,
+    *,
+    charge: bool,
+) -> None:
+    """Reserve inherited one-hot codes and keep compatible local fitting codes."""
+    keys = sorted(fresh.intersection(heads))
+    if not keys:
+        return
+    dimension = heads[keys[0]].dim_case_embd
+
+    def column(head: torch.nn.Module) -> int | None:
+        code = head.case_embd.tolist()
+        if code.count(0.0) == dimension - 1 and 1.0 in code:
+            return code.index(1.0)
+        return None
+
+    occupied = {
+        index
+        for key, head in heads.items()
+        if key not in fresh and (index := column(head)) is not None
+    }
+    required = len(keys) + len(occupied)
+    if required > dimension:
+        raise ValueError(
+            f"dim_case_embd={dimension} is too small for {group}. "
+            f"At least {required} columns are required for distinct case indices."
+        )
+    pending = []
+    for key in keys:
+        preferred = column(heads[key]) if charge else None
+        if preferred is None or preferred in occupied:
+            pending.append(key)
+        else:
+            occupied.add(preferred)
+    available = (index for index in range(dimension) if index not in occupied)
+    for key in pending:
+        heads[key].set_case_embd(next(available))
+
+
+def assign_case_codes(
+    models: Mapping[str, torch.nn.Module],
+    groups: Mapping[str, SharedGroup] | None,
+    *,
+    fresh_heads: Collection[torch.nn.Module] | None = None,
+) -> None:
+    """Allocate codes per network, resolving local fittings before charge networks."""
+    parts = [
+        (key, part)
+        for key, model in models.items()
+        for part in learned_atomic_models(model.atomic_model)
+        if getattr(part.fitting_net, "dim_case_embd", 0)
+    ]
+    for field in ("fitting_net", "long_range.charge_net"):
+        charge = field == "long_range.charge_net"
+        shared = {
+            ref.task: name
+            for name, group in (groups or {}).items()
+            for ref in group.links
+            if ref.field == field or (charge and ref.field == "long_range")
+        }
+        heads: dict[str, dict[str, torch.nn.Module]] = {}
+        fresh = set()
+        for key, part in parts:
+            if charge and part.long_range is None:
+                continue
+            head = part.long_range.charge_net if charge else part.fitting_net
+            if key in shared:
+                heads.setdefault(shared[key], {})[key] = head
+            if fresh_heads is not None and head not in fresh_heads:
+                continue
+            fresh.add(key)
+            if charge:
+                part.long_range.copy_case_embd(part.fitting_net.case_embd)
+            elif key not in shared:
+                head.set_case_embd(0)
+        for name, members in heads.items():
+            _allocate_columns(members, fresh, f"{field} {name!r}", charge=charge)
+
+
+def _bind_references(
+    models: dict[str, torch.nn.Module], references: Mapping[str, str]
+) -> None:
+    """Bind each selected use to the first available member of its saved group.
+
+    A canonical owner can be absent when only a subset of tasks is restored.
+    Use the archived paths, never equality of weights or shared storage, to
+    decide which parameters and buffers must remain the same object.
+    """
+    owners = {}
+    for name in dict.fromkeys((*references.values(), *references)):
+        _, task, path = name.split(".", 2)
+        if task not in models:
+            continue
+        module, _, field = path.rpartition(".")
+        parent = models[task].get_submodule(module)
+        tensor = getattr(parent, field)
+        owner = owners.setdefault(references.get(name, name), tensor)
+        if owner is tensor:
+            continue
+        if (
+            type(owner) is not type(tensor)
+            or owner.dtype != tensor.dtype
+            or owner.shape != tensor.shape
+            or owner.requires_grad != tensor.requires_grad
+        ):
+            raise ValueError(f"Incompatible shared checkpoint tensor at {name!r}.")
+        setattr(parent, field, owner)
+
+
+def _require_contact_records(
+    wrapper: torch.nn.Module, state_dict: dict[str, Any], prefix: str, *args: Any
+) -> None:
+    """Require the state of each active clamp when restoring a wrapped model.
+
+    A bare descriptor can take weights from an unbridged source and retain its
+    own edges. A complete checkpoint must supply the edges used in inference
+    and the contact history used on restart. Explicit forced initialization
+    supplies target buffers before loading; a disabled clamp needs neither.
+    """
+    for name, module in wrapper.named_modules(remove_duplicate=False):
+        if isinstance(module, ContactClamp):
+            for buffer in ("edges", "contacts"):
+                key = f"{prefix}{name}.{buffer}"
+                if key not in state_dict:
+                    raise ValueError(
+                        f"Cannot restore the active contact clamp: missing {key!r}."
+                    )
+
+
+class TaskModels(torch.nn.Module):
     """Registered model branches and their persistent checkpoint metadata.
 
     The scheduler and optimizer state determine the learning rate.
@@ -304,7 +429,7 @@ class ModelState(torch.nn.Module):
         model_params: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
-        self.register_load_state_dict_pre_hook(require_checkpoint_contact_records)
+        self.register_load_state_dict_pre_hook(_require_contact_records)
         self._shared_records: dict[str, dict[str, Any]] | None = {}
         self.model_params = model_params if model_params is not None else {}
         self.train_infos: dict[str, Any] = {"lr": 0, "step": 0}
@@ -323,7 +448,7 @@ class ModelState(torch.nn.Module):
                     # the construction options supplied by its caller.
                     resolved = getattr(self.model[key], "definition", None)
                     if resolved is None:
-                        resolved = prepare_model_config(branch)
+                        resolved = TaskDefinition.resolve(branch).record
                     metadata = {
                         field: branch[field]
                         for field in (*TASK_OPTIONS, "info")
@@ -522,12 +647,8 @@ class ModelState(torch.nn.Module):
         included: Collection[str] | None = None,
     ) -> None:
         """Bind explicit tensor identities or verify the declared component groups."""
-        from deepmd.checkpoint.tasks import (
-            bind_references,
-        )
-
         if not self._shared_records:
-            bind_references(dict(self.model.items()), recorded)
+            _bind_references(dict(self.model.items()), recorded)
             return
         actual = self.tensor_references(included=included)
         expected = self.tensor_references(recorded, included)
@@ -563,17 +684,10 @@ class ModelState(torch.nn.Module):
                 state["references"] = aliases
         return state
 
-
-class TaskModels(ModelState):
-    """Ordered restored tasks with their shared parameters and source definition."""
-
-    def __init__(
-        self,
-        models: torch.nn.Module | dict[str, torch.nn.Module],
-        definition: dict[str, Any],
-        shared_links: Mapping[str, SharedGroup] | None = None,
+    def bind_shared_components(
+        self, shared_links: Mapping[str, SharedGroup] | None
     ) -> None:
-        super().__init__(models, definition)
+        """Keep references between selected tasks without recomputing statistics."""
         if shared_links is None:
             # An absent declaration cannot establish that tasks are independent.
             self._shared_records = None
@@ -583,7 +697,6 @@ class TaskModels(ModelState):
             links = tuple(ref for ref in group.links if ref.task in self.model)
             if len(links) > 1:
                 groups[key] = SharedGroup(links)
-        # The archived statistics already include the contributions of all tasks.
         self.share_params(groups, dict.fromkeys(self.model, 1.0), resume=True)
 
     @property
@@ -616,10 +729,6 @@ class TaskModels(ModelState):
         the new rows before rebinding shared layers so a rejected composition
         leaves every task in its original order.
         """
-        from deepmd.checkpoint.tasks import (
-            bind_references,
-        )
-
         staged = deepcopy(self.model)
         for name, model in staged.items():
             donor = (
@@ -633,7 +742,7 @@ class TaskModels(ModelState):
             for group in groups.values():
                 _bind_group(staged, group.links, probabilities, resume=True)
         else:
-            bind_references(dict(staged.items()), self.tensor_references())
+            _bind_references(dict(staged.items()), self.tensor_references())
         self.model = staged
         # The expanded tasks own the settings. The shared input declarations
         # can still refer to element positions in the source type map.

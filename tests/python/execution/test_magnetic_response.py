@@ -16,8 +16,8 @@ from deepmd import (
     execution,
     infer,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -45,7 +45,7 @@ from ..support.model_checks import (
 def _virtual_model() -> torch.nn.Module:
     config = deepcopy(SPIN_DPA3_DATA)
     config["spin"]["virtual_scale"] = [-0.314]
-    return get_model(config).cpu().eval()
+    return build(config).cpu().eval()
 
 
 @pytest.mark.parametrize("native", [True, False])
