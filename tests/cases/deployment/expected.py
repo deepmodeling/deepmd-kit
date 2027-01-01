@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Reference observables and sidecar files for the native deployment tests."""
 
+import json
 from functools import (
     cache,
 )
@@ -9,7 +10,6 @@ from pathlib import (
 )
 
 import numpy as np
-import yaml
 
 from ..paths import (
     DEPLOYMENT_EXPECTED,
@@ -49,9 +49,12 @@ def energy_reference(
 
 @cache
 def inference_reference() -> dict:
-    """Read independent predictions for the fixed native test systems."""
-    with (DEPLOYMENT_EXPECTED / "inference_reference.yaml").open() as stream:
-        return yaml.safe_load(stream)
+    """Read the independent CPU float64 predictions from ff78ea256.
+
+    The generator inputs and seeds define the test systems. Atom-major
+    energies, forces and virials use eV, eV/angstrom and eV, respectively.
+    """
+    return json.loads((DEPLOYMENT_EXPECTED / "inference_reference.json").read_bytes())
 
 
 def check_reference(model: str, section: str, **outputs: np.ndarray) -> None:

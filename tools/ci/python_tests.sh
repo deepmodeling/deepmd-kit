@@ -69,7 +69,6 @@ numpy)
 		"$root/tests/python/cli/test_serialization_tree.py" \
 		"$root/tests/python/config/test_argcheck_training.py" \
 		"$root/tests/python/infer/test_deep_eval_serialize_api.py" \
-		"$root/tests/python/infer/test_dpmodel_deep_eval_spin.py" \
 		"$root/tests/python/infer/test_parameter_shorthand.py::test_integral_positions_preserve_fractional_inputs" \
 		"$root/tests/python/infer/test_parameter_shorthand.py::test_batch_views_and_parameter_order[.dp]" \
 		"$root/tests/python/models/test_dp_model.py" \

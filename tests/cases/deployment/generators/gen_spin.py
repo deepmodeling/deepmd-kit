@@ -19,16 +19,14 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    export_yaml,
+    export_fixture,
     prepare_runtime,
+    read_weights,
 )
 
 
 def _export_dpa3() -> None:
     """Hold weights fixed and switch only the treatment of halo atoms."""
-    from deepmd.dpmodel.serialization import (
-        load_dp_model,
-    )
     from deepmd.execution.programs.archive import (
         read_archive,
     )
@@ -36,7 +34,7 @@ def _export_dpa3() -> None:
         export_model_record,
     )
 
-    source = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_dpa3_spin.yaml"))
+    source = read_weights(DEPLOYMENT_INPUTS / "deeppot_dpa3_spin.json")
     directory = model_dir(create=True)
     for name, local in (("deeppot_dpa3_spin", True), ("deeppot_dpa3_spin_mpi", False)):
         data = copy.deepcopy(source)
@@ -54,7 +52,7 @@ def _export_baseline() -> None:
     )
 
     archive = model_dir(create=True) / "deeppot_dpa_spin.pt2"
-    export_yaml(str(DEPLOYMENT_INPUTS / "deeppot_dpa_spin.yaml"), str(archive))
+    export_fixture(DEPLOYMENT_INPUTS / "deeppot_dpa_spin.json", str(archive))
     coord, box, atype = six_atom_inputs()
     spin = six_atom_spins()
     sections = {}
@@ -77,9 +75,9 @@ def _export_baseline() -> None:
 
 def _export_deviation() -> None:
     """Export the second member of the virtual-spin deviation pair."""
-    source = DEPLOYMENT_INPUTS / "deeppot_dpa_spin_md1.yaml"
+    source = DEPLOYMENT_INPUTS / "deeppot_dpa_spin_md1.json"
     target = model_dir(create=True) / source.with_suffix(".pt2").name
-    export_yaml(str(source), str(target))
+    export_fixture(source, str(target))
 
 
 TASKS = {"base": _export_baseline, "deviation": _export_deviation, "dpa3": _export_dpa3}

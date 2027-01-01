@@ -77,7 +77,7 @@ if (( ${#torch[@]} == 0 )); then
 fi
 
 DP_ENABLE_PYTORCH=0 install_packages "${torch[@]}" .
-model="$PWD/tests/cases/deployment/inputs/deeppot_sea.yaml"
+model="$PWD/tests/cases/deployment/inputs/deeppot_sea.json"
 check="$PWD/tests/integration/packaging/c_consumer/check_water.py"
 torch_dirs=$("$PYTHON_BIN" tools/build/torch_library_path.py)
 cd "$work"

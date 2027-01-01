@@ -23,6 +23,9 @@ from deepmd.infer import (
 from ...cases.deployment.case import (
     get_cases,
 )
+from ...cases.deployment.generators.gen_common import (
+    read_weights,
+)
 from ...cases.models.bounded_descriptors import (
     se_e2_a_child,
 )
@@ -174,10 +177,10 @@ class TestParameterizedWater(DeepPotTestMixin, unittest.TestCase):
     key = "fparam_aparam"
 
 
-def test_portable_model_identity() -> None:
+def test_live_model_identity() -> None:
     """Repeated access returns the loaded model with its original metadata."""
     case = get_cases()["se_e2_a"]
-    with DeepEval(case.get_model(".dp")) as evaluator:
+    with DeepEval(read_weights(case.filename)) as evaluator:
         model = evaluator.get_model()
         assert evaluator.get_model() is model
         assert model.get_type_map() == case.type_map

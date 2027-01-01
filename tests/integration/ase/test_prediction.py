@@ -4,9 +4,6 @@
 from pathlib import (
     Path,
 )
-from unittest import (
-    mock,
-)
 
 import dpdata
 import numpy as np
@@ -14,17 +11,10 @@ import pytest
 from ase import (
     Atoms,
 )
-from ase.calculators.calculator import (
-    PropertyNotImplementedError,
-)
 from ase.neighborlist import (
     NewPrimitiveNeighborList,
 )
 
-from deepmd.dpmodel.serialization import (
-    deserialize_model,
-    load_dp_model,
-)
 from deepmd.export.serialization import (
     export_model_record,
     serialize_from_file,
@@ -151,40 +141,6 @@ def test_dpdata_frame_conditions() -> None:
         assert labels["atom_names"] == ["H"]
         with pytest.raises(ValueError, match="Atom type 'C'"):
             hydrogen.predict(potential, driver="dp")
-
-
-def test_reference_capabilities() -> None:
-    """ASE reads NumPy energies and both clients reject unavailable derivatives."""
-    case = get_cases()["se_e2_a"]
-    dp_path = case.get_model(".dp")
-    live_numpy = deserialize_model(load_dp_model(dp_path))
-
-    frame = next(frame for frame in case.results if frame.box is not None)
-    system, _ = _dpdata_system(case, frame)
-    for source in (dp_path, DeepPot(live_numpy)):
-        calc = DP(source)
-        atoms = _atoms(case, frame, calc)
-        assert calc.implemented_properties == ["energy", "free_energy"]
-        with mock.patch.object(calc.dp, "predict", wraps=calc.dp.predict) as evaluate:
-            with pytest.raises(NotImplementedError, match="NumPy reference"):
-                system.predict(source, driver="dp")
-            for prop in ("forces", "virial", "stress"):
-                with pytest.raises(PropertyNotImplementedError):
-                    calc.get_property(prop, atoms)
-            with pytest.raises(PropertyNotImplementedError):
-                calc.calculate(atoms, properties=["energy", "forces", "virial"])
-            evaluate.assert_not_called()
-        # Rejection must leave the caller's predictor available for ASE.
-        np.testing.assert_almost_equal(
-            atoms.get_potential_energy(), frame.energy[0], case.places
-        )
-        np.testing.assert_almost_equal(
-            atoms.get_potential_energy(force_consistent=True),
-            frame.energy[0],
-            case.places,
-        )
-        assert set(calc.results) == {"energy", "free_energy"}
-        calc.dp.close()
 
 
 def test_frame_derivatives_without_atomic_virial(tmp_path: Path) -> None:

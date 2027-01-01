@@ -144,52 +144,34 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
     np.testing.assert_array_equal(atoms.get_initial_magnetic_moments(), moments)
 
 
-def test_spin_reference_session_exposes_energy_and_mask_only() -> None:
-    """A NumPy spin model provides energy and magnetic mask without NaN forces."""
-    from ...cases.data.water import (
-        six_atom_inputs,
-        six_atom_spins,
+def test_spin_energy_and_mask_without_derivatives() -> None:
+    """A predictor with no derivatives cannot supply forces for relaxation."""
+    model = Mock(
+        spec=DeepPot,
+        has_spin=True,
+        available_outputs=frozenset({"energy", "mask_mag"}),
     )
-    from ...cases.paths import (
-        DEPLOYMENT_INPUTS,
+    model.get_type_map.return_value = ["Fe", "O"]
+    model.get_ntypes.return_value = 2
+    model.predict.return_value = {
+        "energy": np.array([[1.25]]),
+        "mask_mag": np.array([[[1], [0]]]),
+    }
+    calc = DP(model)
+    atoms = Atoms("FeO", positions=[[0, 0, 0], [1, 0, 0]], calculator=calc)
+    atoms.set_initial_magnetic_moments([[0.1, 0.2, 0.3], [0.0, 0.0, 0.0]])
+    assert calc.implemented_properties == ["energy", "free_energy", "magnetic_mask"]
+    for prop in ("forces", "virial", "stress", "magnetic_forces"):
+        with pytest.raises(PropertyNotImplementedError):
+            calc.get_property(prop, atoms)
+    with pytest.raises(PropertyNotImplementedError):
+        calc.calculate(atoms, properties=["energy", "forces", "virial"])
+    model.predict.assert_not_called()
+    assert atoms.get_potential_energy() == 1.25
+    assert atoms.get_potential_energy(force_consistent=True) == 1.25
+    np.testing.assert_array_equal(
+        calc.get_property("magnetic_mask", atoms), [True, False]
     )
-
-    model_file = DEPLOYMENT_INPUTS / "deeppot_dpa_spin.yaml"
-    coords, box, atom_types = six_atom_inputs()
-    spins = six_atom_spins()
-    with DeepPot(model_file) as potential:
-        expected = potential.predict(
-            coords, box, atom_types, spin=spins, output=("energy", "mask_mag")
-        )
-        type_map = potential.get_type_map()
-        symbols = [type_map[index] for index in atom_types]
-        for source in (model_file, potential):
-            atoms = Atoms(
-                symbols,
-                positions=coords.reshape(-1, 3),
-                cell=box.reshape(3, 3),
-                pbc=True,
-            )
-            atoms.set_initial_magnetic_moments(spins.reshape(-1, 3))
-            calc = DP(source)
-            atoms.calc = calc
-            assert calc.implemented_properties == [
-                "energy",
-                "free_energy",
-                "magnetic_mask",
-            ]
-            np.testing.assert_allclose(
-                atoms.get_potential_energy(), expected["energy"][0, 0]
-            )
-            np.testing.assert_array_equal(
-                calc.get_property("magnetic_mask", atoms),
-                expected["mask_mag"].reshape(-1).astype(bool),
-            )
-            assert set(calc.results) == {"energy", "free_energy", "magnetic_mask"}
-            for prop in ("forces", "virial", "stress", "magnetic_forces"):
-                with pytest.raises(PropertyNotImplementedError):
-                    calc.get_property(prop, atoms)
-            with pytest.raises(PropertyNotImplementedError):
-                calc.calculate(atoms, properties=["energy", "forces", "virial"])
-            with pytest.raises(ValueError, match="SpinFilter"):
-                SpinFilter(atoms)
+    assert set(calc.results) == {"energy", "free_energy", "magnetic_mask"}
+    with pytest.raises(ValueError, match="SpinFilter"):
+        SpinFilter(atoms)

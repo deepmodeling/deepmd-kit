@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Regression tests for spin inputs in the NumPy evaluator."""
+"""Spin inputs and automatic batching with fixed virtual-spin weights."""
 
 from unittest.mock import (
     patch,
@@ -16,11 +16,14 @@ from ...cases.data.water import (
     six_atom_inputs,
     six_atom_spins,
 )
+from ...cases.deployment.generators.gen_common import (
+    read_weights,
+)
 from ...cases.paths import (
     DEPLOYMENT_INPUTS,
 )
 
-MODEL_FILE = DEPLOYMENT_INPUTS / "deeppot_dpa_spin.yaml"
+WEIGHTS = DEPLOYMENT_INPUTS / "deeppot_dpa_spin.json"
 COORD, BOX, ATOM_TYPES = six_atom_inputs()
 SPIN = six_atom_spins()
 
@@ -35,7 +38,7 @@ def test_spin_is_forwarded_and_sliced_by_auto_batch(
 
     monkeypatch.setenv("DP_INFER_BATCH_SIZE", str(len(ATOM_TYPES)))
     with (
-        DeepEval(MODEL_FILE) as batched_eval,
+        DeepEval(read_weights(WEIGHTS)) as batched_eval,
         patch.object(
             batched_eval.session, "_eval_model", wraps=batched_eval.session._eval_model
         ) as evaluate,
@@ -43,7 +46,7 @@ def test_spin_is_forwarded_and_sliced_by_auto_batch(
         actual = batched_eval.eval(coords, boxes, ATOM_TYPES, spin=spins)
     assert [len(call.args[0]) for call in evaluate.call_args_list] == [1, 1]
 
-    with DeepEval(MODEL_FILE, auto_batch_size=False) as separate:
+    with DeepEval(read_weights(WEIGHTS), auto_batch_size=False) as separate:
         assert separate.use_spin == batched_eval.use_spin
         expected_by_frame = [
             separate.eval(COORD, BOX, ATOM_TYPES, spin=frame_spin)
@@ -56,7 +59,7 @@ def test_spin_is_forwarded_and_sliced_by_auto_batch(
 
     assert len(actual) == 5  # energy, force, virial, magnetic force, magnetic mask
     for actual_value, expected_value in zip(actual, expected, strict=True):
-        np.testing.assert_allclose(actual_value, expected_value, equal_nan=True)
+        np.testing.assert_allclose(actual_value, expected_value, equal_nan=False)
     assert not np.isnan(actual[-1]).any()
     # Distinct spin vectors must reach the model instead of being ignored.
     assert actual[0][0, 0] != pytest.approx(actual[0][1, 0])
@@ -64,7 +67,8 @@ def test_spin_is_forwarded_and_sliced_by_auto_batch(
 
 def test_spin_model_requires_spin_input() -> None:
     """Report the missing model input at the evaluator boundary."""
-    evaluator = DeepEval(MODEL_FILE, auto_batch_size=False)
-
-    with pytest.raises(ValueError, match="spin must be provided"):
+    with (
+        DeepEval(read_weights(WEIGHTS), auto_batch_size=False) as evaluator,
+        pytest.raises(ValueError, match="spin must be provided"),
+    ):
         evaluator.eval(COORD, BOX, ATOM_TYPES)

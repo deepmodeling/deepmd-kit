@@ -20,6 +20,7 @@ from ..expected import (
 )
 from .gen_common import (
     prepare_runtime,
+    read_weights,
 )
 
 
@@ -36,9 +37,6 @@ def _with_default(data: dict, fparam: np.ndarray) -> dict:
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.dpmodel.serialization import (
-        load_dp_model,
-    )
     from deepmd.export.serialization import (
         export_model_record,
     )
@@ -50,7 +48,7 @@ def main() -> None:
     archive = directory / "fparam_aparam.pt2"
     default_archive = directory / "fparam_aparam_default.pt2"
     coord, box, atype, fparam, aparam = oxygen_inputs()
-    source = load_dp_model(str(DEPLOYMENT_INPUTS / "fparam_aparam.yaml"))
+    source = read_weights(DEPLOYMENT_INPUTS / "fparam_aparam.json")
     conditioned = _with_default(source, fparam)
     export_model_record(str(archive), source, do_atomic_virial=True)
     export_model_record(str(default_archive), conditioned, do_atomic_virial=True)

@@ -6,6 +6,7 @@ forces and atomic virials. Frame and atom parameters and internal features
 are optional.
 """
 
+import json
 import tempfile
 from functools import (
     lru_cache,
@@ -15,12 +16,6 @@ from pathlib import (
 )
 
 import numpy as np
-import yaml
-
-from deepmd.dpmodel.serialization import (
-    load_dp_model,
-    save_dp_model,
-)
 
 from ..paths import (
     DEPLOYMENT_EXPECTED,
@@ -30,7 +25,7 @@ from .expected import (
     inference_reference,
 )
 from .generators.gen_common import (
-    export_yaml,
+    export_fixture,
 )
 
 tempdir = tempfile.TemporaryDirectory(prefix="deepmd_test_models_")
@@ -118,12 +113,11 @@ class Case:
     """
 
     def __init__(self, filename: Path) -> None:
-        with filename.open() as file:
-            config = yaml.safe_load(file)
+        config = json.loads(filename.read_bytes())
         self.key = config["key"]
         self.places = config["places"]
         self.feature_places = config.get("feature_places", self.places)
-        self.filename = str(DEPLOYMENT_INPUTS / config["filename"])
+        self.filename = DEPLOYMENT_INPUTS / config["filename"]
         self.results = []
         for frame in config["results"]:
             if "reference" in frame:
@@ -140,12 +134,9 @@ class Case:
     def get_model(self, suffix: str) -> str:
         """Save the fixture once per format and return its temporary path."""
         out_file = str(Path(tempdir.name) / f"{self.key}{suffix}")
-        if suffix == ".dp":
-            save_dp_model(out_file, load_dp_model(self.filename))
-        elif suffix in (".pte", ".pt2"):
-            export_yaml(self.filename, out_file)
-        else:
+        if suffix not in (".pte", ".pt2"):
             raise ValueError(f"Unsupported inference fixture format {suffix!r}")
+        export_fixture(self.filename, out_file)
         return out_file
 
 
@@ -165,7 +156,7 @@ def get_cases() -> dict[str, Case]:
     >>> get_cases()["se_e2_a"]
     """
     cases = {}
-    for path in sorted(DEPLOYMENT_EXPECTED.glob("*-testcase.yaml")):
+    for path in sorted(DEPLOYMENT_EXPECTED.glob("*-testcase.json")):
         case = Case(path)
         cases[case.key] = case
     return cases

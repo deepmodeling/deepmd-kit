@@ -12,6 +12,9 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from ...cases.deployment.generators.gen_common import (
+    read_weights,
+)
 from ...cases.paths import (
     DEPLOYMENT_INPUTS,
 )
@@ -23,9 +26,6 @@ from ...cases.paths import (
 def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from deepmd.cli.main import (
         main,
-    )
-    from deepmd.dpmodel.serialization import (
-        load_dp_model,
     )
     from deepmd.export.serialization import (
         export_model_record,
@@ -40,7 +40,7 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     main(["skills", "example", "water"])
     water = tmp_path / "water"
-    data = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_sea.yaml"))
+    data = read_weights(DEPLOYMENT_INPUTS / "deeppot_sea.json")
     export_model_record(str(water / "model.pt2"), data, do_atomic_virial=True)
     # Continue from the packaged static frame to exercise a second force call.
     subprocess.run(

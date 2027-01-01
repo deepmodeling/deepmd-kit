@@ -17,8 +17,8 @@ def main() -> None:
     # The Python package has no native extensions of its own.
     torch.ops.load_library(Path("libdeepmd_c/lib/libdeepmd_op_pt.so").resolve())
 
-    from deepmd.dpmodel.serialization import (
-        load_dp_model,
+    from deepmd.execution.programs.archive import (
+        decode_model_record,
     )
     from deepmd.export.serialization import (
         export_model_record,
@@ -27,7 +27,7 @@ def main() -> None:
         DeepPot,
     )
 
-    data = load_dp_model(model)
+    data = decode_model_record(Path(model).read_bytes())
     # The native example uses H-O-H in a periodic 10 Å cube.
     coord = np.array([[5.9572, 5, 5], [5, 5, 5], [4.76, 5.927, 5]])
     with DeepPot(data) as potential:

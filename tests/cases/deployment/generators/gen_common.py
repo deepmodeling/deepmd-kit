@@ -71,16 +71,22 @@ def write_dpa_reference(archive: str, model: str, source_script: str) -> None:
     )
 
 
-def export_yaml(source: str, target: str) -> None:
-    """Export the committed portable weights with per-atom virial support."""
-    from deepmd.dpmodel.serialization import (
-        load_dp_model,
+def read_weights(source: Path) -> dict:
+    """Read the fixed weights and model definition of a deployment test."""
+    from deepmd.execution.programs.archive import (
+        decode_model_record,
     )
+
+    return decode_model_record(source.read_bytes())
+
+
+def export_fixture(source: Path, target: str) -> None:
+    """Export the test weights with per-atom virial support."""
     from deepmd.export.serialization import (
         export_model_record,
     )
 
-    export_model_record(target, load_dp_model(source), do_atomic_virial=True)
+    export_model_record(target, read_weights(source), do_atomic_virial=True)
 
 
 def archive_entries(path: str | Path) -> tuple[dict, set[str]]:

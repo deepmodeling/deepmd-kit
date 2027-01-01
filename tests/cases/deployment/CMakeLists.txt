@@ -143,8 +143,8 @@ deepmd_test_model(
   cc
   INPUTS
   case.py
-  inputs/deeppot_sea.yaml
-  expected/deeppot-testcase.yaml
+  inputs/deeppot_sea.json
+  expected/deeppot-testcase.json
   OUTPUTS
   deeppot_sea.expected
   deeppot_sea.pt2
@@ -166,8 +166,8 @@ deepmd_test_model(
   c
   cc
   INPUTS
-  inputs/fparam_aparam.yaml
-  expected/inference_reference.yaml
+  inputs/fparam_aparam.json
+  expected/inference_reference.json
   OUTPUTS
   fparam_aparam.pt2
   PAIRS
@@ -190,7 +190,7 @@ deepmd_test_model(
   cc
   INPUTS
   "${test_cases}/models/dpa1.py"
-  expected/inference_reference.yaml
+  expected/inference_reference.json
   OUTPUTS
   deeppot_dpa1_graph_bounded_ref.pt2
   PAIRS
@@ -205,7 +205,7 @@ deepmd_test_model(
   dpa1
   INPUTS
   generators/gen_dpa1.py
-  expected/inference_reference.yaml
+  expected/inference_reference.json
   OUTPUTS
   deeppot_dpa1_pairexcl_bounded.pt2
   PAIRS
@@ -237,7 +237,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
-  expected/inference_reference.yaml
+  expected/inference_reference.json
   OUTPUTS
   ${dpa2_archives}
   PAIRS
@@ -249,7 +249,7 @@ deepmd_test_model(
   cc
   INPUTS
   "${test_cases}/models/dpa3.py"
-  expected/inference_reference.yaml
+  expected/inference_reference.json
   OUTPUTS
   deeppot_dpa3_mpi.pt2
   deeppot_dpa3_mpi_fp32.pt2
@@ -263,7 +263,7 @@ deepmd_test_model(
   cc
   INPUTS
   "${test_cases}/models/dpa3.py"
-  expected/inference_reference.yaml
+  expected/inference_reference.json
   PAIRS
   chg_spin)
 deepmd_test_model(
@@ -277,7 +277,7 @@ deepmd_test_model(
   c
   cc
   INPUTS
-  inputs/deeppot_dpa_spin_md1.yaml
+  inputs/deeppot_dpa_spin_md1.json
   OUTPUTS
   deeppot_dpa_spin_md1.pt2)
 deepmd_test_model(
@@ -290,7 +290,7 @@ deepmd_test_model(
   --task
   dpa3
   INPUTS
-  inputs/deeppot_dpa3_spin.yaml
+  inputs/deeppot_dpa3_spin.json
   OUTPUTS
   deeppot_dpa3_spin.pt2
   deeppot_dpa3_spin_mpi.pt2)
@@ -303,8 +303,8 @@ deepmd_test_model(
   --task
   base
   INPUTS
-  inputs/deeppot_dpa_spin.yaml
-  expected/inference_reference.yaml
+  inputs/deeppot_dpa_spin.json
+  expected/inference_reference.json
   PAIRS
   deeppot_dpa_spin)
 deepmd_test_model(

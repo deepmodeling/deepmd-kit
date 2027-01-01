@@ -12,15 +12,13 @@ from ..expected import (
 )
 from .gen_common import (
     prepare_runtime,
+    read_weights,
 )
 
 
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.dpmodel.serialization import (
-        load_dp_model,
-    )
     from deepmd.export.serialization import (
         export_model_record,
     )
@@ -30,7 +28,7 @@ def main() -> None:
     )
 
     directory = model_dir(create=True)
-    data = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_sea.yaml"))
+    data = read_weights(DEPLOYMENT_INPUTS / "deeppot_sea.json")
     # The traced derivatives and output signature depend on the request.
     for name, atomic in (
         ("deeppot_sea.pt2", True),
@@ -38,8 +36,8 @@ def main() -> None:
     ):
         export_model_record(str(directory / name), data, do_atomic_virial=atomic)
 
-    # The independent predictions retain the precision of the YAML records.
-    case = Case(DEPLOYMENT_EXPECTED / "deeppot-testcase.yaml")
+    # The independent predictions retain the precision of the reference data.
+    case = Case(DEPLOYMENT_EXPECTED / "deeppot-testcase.json")
     periodic, isolated, _ = case.results
     sections = {
         name: {
