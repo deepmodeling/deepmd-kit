@@ -56,7 +56,7 @@ def supports_cell_list(coord: Array, nloc: Any, *, periodic: bool) -> bool:
         )
     if not array_api_compat.is_torch_array(coord):
         return False
-    device = array_api_compat.device(coord)
+    device = coord.device
     if device.type == "cpu":
         return nloc >= (
             _TORCH_CPU_PERIODIC_CELL_LIST_THRESHOLD
@@ -91,7 +91,7 @@ def _neighbor_cell_pairs(
     memory at constant density and preserves non-decreasing center order.
     """
     xp = array_api_compat.array_namespace(coord, atype)
-    device = array_api_compat.device(coord)
+    device = coord.device
     nframes, nall = atype.shape
     real_mask = atype >= 0
     # Subtraction and division each round both endpoints before floor.

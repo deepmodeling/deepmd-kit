@@ -46,7 +46,8 @@ class TestAutoBatchSize(unittest.TestCase):
     def test_cpu_and_explicit_limits(self) -> None:
         with patch.dict(os.environ, {"DP_INFER_BATCH_SIZE": "256"}):
             manual = CustomizedAutoBatchSizeGPU(999)
-        for auto in (AutoBatchSize(256), manual):
+        cpu = AutoBatchSize(256, device=torch.device("cpu"))
+        for auto in (cpu, manual):
             with self.subTest(controller=type(auto).__name__):
                 for _ in range(5):
                     nframes, result = auto.execute(self.oom, 1, 2)
@@ -130,15 +131,15 @@ class TestLargeFrameBatchGrowth(unittest.TestCase):
         self.assertEqual(attempts, [1, 2, 4, 80000])
 
     def test_large_frames_do_not_expand_explicit_or_cpu_limits(self) -> None:
-        for cls, limit in (
-            (AutoBatchSize, "0"),
-            (CustomizedAutoBatchSizeGPU, "1024"),
+        for cls, device, limit in (
+            (AutoBatchSize, "cpu", "0"),
+            (CustomizedAutoBatchSizeGPU, "cuda", "1024"),
         ):
             with (
                 self.subTest(cls=cls, limit=limit),
                 patch.dict(os.environ, {"DP_INFER_BATCH_SIZE": limit}),
             ):
-                auto = cls(1024)
+                auto = cls(1024, device=torch.device(device))
                 for _ in range(3):
                     nframes, _ = auto.execute(lambda n, start: (n, None), 0, 10000)
                     self.assertEqual(nframes, 1)

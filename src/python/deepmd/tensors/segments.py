@@ -23,6 +23,16 @@ if TYPE_CHECKING:
 type OffsetArray = np.ndarray | torch.Tensor
 
 
+def check_frame_counts(natoms: int, *, negative: bool, mismatch: bool) -> None:
+    """Check packed frame counts using the search's host-side validation flags."""
+    if negative:
+        raise ValueError("Ragged batches require nonnegative frame counts.")
+    if mismatch:
+        raise ValueError(
+            f"Invalid sum(n_node): frame counts do not sum to {natoms} atoms."
+        )
+
+
 def check_offsets(
     offsets: OffsetArray, name: str, total: int | None, count: int
 ) -> None:

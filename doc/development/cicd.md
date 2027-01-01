@@ -112,10 +112,16 @@ or neighbor suite when selected. Other suites retain their own execution
 reports.
 
 Without comparable history the suite runs in one process. With
-`--history history.json --slots 2`, the scheduler can put whole files on
-different workers if the predicted saving exceeds the measured overhead
-and variation. To run a partition after a collection-only pass, use its
-one-based number and original assignment. Each worker writes separately.
+`--history history.json --slots 2`, the scheduler can split the work if
+the predicted saving exceeds measured overhead and variation. Each file
+stays together by default. Use `pytest.mark.shard_group` on independent
+cases or a module of independent cases. Use `pytest.mark.shard_group("name")`
+on a fixture parameter to keep its consumers together within the file.
+Each worker verifies the complete selection in its files before running
+its assigned cases.
+
+To run a partition after a collection-only pass, use its one-based number
+and original assignment. Each worker writes separately.
 
 ```bash
 python -m tools.ci.testing.shards run --plan plan.json --target portable \
@@ -126,7 +132,7 @@ python -m tools.ci.testing.shards run --plan plan.json --target portable \
 The repository variables `CPU_TEST_SLOTS` and `GPU_TEST_SLOTS` give the
 available scientific worker counts after reserving multi-device work.
 The planner restores a single successful timing snapshot for the target
-set. The scientific suites compare whole-file assignments on a common
+set. The scientific suites compare assignments on a common
 timeline. A suite already running in place pays no additional queue time.
 A single slot disables splitting while retaining all required jobs.
 
@@ -168,8 +174,11 @@ with `-DDEEPMD_TEST_PROGRAMS=<directory>` pointing at a fresh directory
 containing the unpacked `api-` artifacts from the same attempt. Each CPU
 model group has one independent freezing job. Pass `--programs` to the
 registration check to require the frame, density, tensor, condition,
-spin and exclusion cases. The CPU LAMMPS job
-uses those same programs. Each model group includes checksums for its
+spin and exclusion cases. The CPU LAMMPS job reuses those programs and
+merges both host-specific artifacts from the same attempt. The DPA3
+domain programs compile separately from the other host programs.
+Each NVIDIA target produces its own single LAMMPS artifact.
+Each model group includes checksums for its
 programs and numerical references. The producer records the declared
 device, layout, boundary and outputs of each deployment entry.
 

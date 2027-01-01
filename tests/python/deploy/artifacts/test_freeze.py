@@ -24,6 +24,7 @@ from deepmd import (
 )
 from deepmd.atomistic.frames import (
     AtomicFrames,
+    FrameRequirements,
 )
 from deepmd.atomistic.quantities import (
     QuantitySpec,
@@ -71,6 +72,58 @@ from tests.python.deploy.entries.frames import (
 from tests.support.deployment.artifacts.responses import (
     assert_energy_response,
 )
+
+
+@pytest.mark.cpu_ci
+def test_parameter_units(tmp_path: Path) -> None:
+    """A selected computation can declare units without model-level input metadata."""
+
+    class Conditions(torch.nn.Module):
+        output_specs: ClassVar[dict[str, QuantitySpec]] = {
+            "value": QuantitySpec((), "eV")
+        }
+        responses: ClassVar[dict[str, Response]] = {}
+        feature_specs: ClassVar[dict[str, QuantitySpec]] = {}
+
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            def compute(frames: AtomicFrames) -> DirectValues:
+                scale = frames.conditions["fparam"].values
+                energy = frames.conditions["aparam"].values
+                return DirectValues({"value": scale[:, 1] * energy[:, :, 0].sum(1)})
+
+            return Computation(
+                compute,
+                FrameRequirements(
+                    conditions={
+                        "fparam": QuantitySpec((2,)),
+                        "aparam": QuantitySpec(("atom", 1), "eV"),
+                    }
+                ),
+                type_map=("H",),
+                deterministic=True,
+            )
+
+    path = tmp_path / "conditions.pt2"
+    model = Conditions()
+    for invalid in (
+        ("K",),
+        ("K", ""),
+        ("K", "\u00a0\u3000"),
+        ("K,eV", "1"),
+        ("1", "K\x00"),
+        "eV",
+    ):
+        with pytest.raises(ValueError, match="fparam"):
+            deploy.freeze(model, path, fparam_units=invalid)
+    with pytest.raises(ValueError, match="Conflicting aparam"):
+        deploy.freeze(model, path, aparam_units=("K",))
+    assert not path.exists()
+    deploy.freeze(model, path, fparam_units=("K", "1"))
+    with infer.open_session(path, device="cpu") as session:
+        assert session.input_specs["fparam"] == QuantitySpec((2,), ("K", "1"))
+        assert session.input_specs["aparam"] == QuantitySpec(("atom", 1), "eV")
 
 
 @pytest.mark.cpu_ci
@@ -467,3 +520,43 @@ def test_independent_frame_model(
         assert torch.get_float32_matmul_precision() == level
         assert torch.is_autocast_enabled(device.type)
     assert torch.get_float32_matmul_precision() == host
+
+
+@pytest.mark.cpu_ci
+def test_fixed_atom_count_with_vacancies(tmp_path: Path) -> None:
+    """A fixed real atom count permits extra slots between occupied rows."""
+
+    class Dimer(torch.nn.Module):
+        output_specs: ClassVar[dict[str, QuantitySpec]] = {
+            "center": QuantitySpec(("xyz",), "Å")
+        }
+        feature_specs: ClassVar[dict[str, QuantitySpec]] = {}
+        responses: ClassVar[dict[str, Response]] = {}
+
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            def compute(frames: AtomicFrames) -> DirectValues:
+                real = frames.atom_types >= 0
+                positions = torch.where(real[..., None], frames.positions, 0.0)
+                return DirectValues({"center": positions.sum(1) / 2})
+
+            return Computation(
+                compute,
+                type_map=("H",),
+                deterministic=True,
+                min_frame_size=2,
+                max_frame_size=2,
+            )
+
+    path = tmp_path / "dimer.pt2"
+    request = execution.Request(("center",))
+    target = execution.Target(torch.device("cpu"), geometry_dtype=torch.float64)
+    deploy.freeze(Dimer(), path, entries=((request, target),))
+    positions = torch.arange(18, dtype=torch.float64).reshape(2, 3, 3)
+    with deploy.load(path, request=request, target=target) as evaluate:
+        frames = AtomicFrames(positions, torch.tensor([[0, -1, 0], [-1, 0, 0]]))
+        expected = torch.stack((positions[0, [0, 2]], positions[1, [1, 2]])).mean(1)
+        torch.testing.assert_close(evaluate(frames)["center"], expected)
+        with pytest.raises(ValueError, match="at most 2 real atoms"):
+            evaluate(AtomicFrames(positions, torch.zeros_like(frames.atom_types)))

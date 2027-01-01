@@ -64,14 +64,15 @@ def changed_paths(base: str, revision: str) -> list[str] | None:
     return paths
 
 
+def _lammps_groups(target: str) -> tuple[str, ...]:
+    return ("lammps-domain", "lammps") if target == "portable" else ("lammps",)
+
+
 def program_groups(client: str, target: str) -> tuple[str, ...]:
     """Return the disjoint deployment artifacts consumed by one installed client."""
     if client == "lammps":
-        return (
-            ("lammps", "domain", "trained", *API_GROUPS)
-            if target == "portable"
-            else ("lammps",)
-        )
+        shared = ("domain", "trained", *API_GROUPS) if target == "portable" else ()
+        return (*_lammps_groups(target), *shared)
     return {
         "c": ("trained",),
         "ipi": ("trained",),
@@ -208,6 +209,9 @@ def select_checks(
             consumers.append("sdk")
         target["api_groups"] = (
             list(API_GROUPS) if "cpu-api" in target["clients"] else []
+        )
+        target["lammps_groups"] = (
+            list(_lammps_groups(name)) if "lammps" in target["clients"] else []
         )
         consumers.extend(target["clients"])
         producers = {

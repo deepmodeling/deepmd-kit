@@ -221,6 +221,87 @@ A selected entry requires a bounded physical row with a declared width.
 Full neighborhoods, virtual sites, query grids and domain partitions
 cannot use it. Python tensor calls take equal-width complete frames.
 
+## Evaluate a spatial domain
+
+Use `DP_DOMAIN` with `DP_Call.partition` and `DP_Call.neighbors` for one
+physical frame. In Python, select `layout="domain"` in
+`deepmd.execution.Target` and pass `partition`, `offsets`, `source` and
+`image_shifts` to the prepared session or loaded evaluator. The host
+coordinates the ranks in both interfaces.
+
+### Prepare the group and rows
+
+Before any rank submits, confirm that all ranks are ready and agree on
+group membership and rank order, program, entry, type map, actual cell
+vectors, periodicity along each axis and frame conditions after applying
+defaults. Compare both widths and values, including `fparam` and
+`charge_spin` (charge and multiplicity) when present. Two different
+charges can each pass local validation. The host must reject that frame
+across the group before evaluation.
+
+Pack O owned atoms first, then H copies, without padding. Set
+`DP_Partition.owned_count` to O. Supply O + 1 offsets for owned centers
+only. Sources may index any of the O + H rows. Include all candidates
+without holes and apply only the image shift still needed after any
+translation of a copy. For ranked neighbors, supply distinct `stable_ids`
+for distinct atoms and repeat each owner's ID on all its copies.
+
+Refresh positions, types, spins and atomic parameters by atom identity.
+Rebuild the row mapping whenever ownership or routing changes, even if
+counts and buffer addresses stay fixed. Advance `generation` for native
+calls on each such change. Keep the group and route alive through
+production. Every rank joins the same exchange sequence, including relays
+and empty domains. With zero owners pass offsets `[0]`. With no local
+output requests in C pass `output_count = 0`.
+
+### Implement the transfers
+
+In C, supply these callbacks in `DP_Partition`. In Python, implement
+the corresponding methods of `deepmd.execution.exchange.rows.Partition`.
+Use contiguous C packets. Preserve the packet dtype and device.
+
+- `read_rows` gathers owner features into copy order, including repeated
+  images. For D channels the input is `(O, D)` and the copies are `(H, D)`.
+- `add_to_owners` reverses the relay stages and sums all contributions
+  for each owner. C adds into the existing owner buffer. Python returns
+  fresh increments and the runtime adds them to the local values.
+- `frame_sum` sums equally shaped shares and delivers the total to every
+  rank. For open long-range interactions, C also uses this operation for
+  integer owner counts and floating-point source rows in rank order.
+  Python tensor entries requiring remote sources use a `remote` route
+  to read all other ranks' owned rows and return their contributions.
+
+Check `evaluate.entry(frames.pbc).requires_native` for a loaded domain
+entry. Native Python calls require `NativePartition`, which extends
+`Partition` with group-relative `rank`, `size`, `generation` and
+`agree(local_status)`. Supply a working agreement method on every rank
+before calling. If Python input validation fails during native preparation,
+the binding uses this method to join the first vote with an error.
+
+For native calls, `agree` combines local statuses before transfers.
+Return the same decision on every rank, giving failures priority over
+`DP_INSUFFICIENT_CAPACITY` and then `DP_OK`. In C, write this decision
+to `group_status` and return `DP_OK` for successful communication.
+In Python, return the group status directly. Coordinate any resize and
+retry across the group. A transport failure is terminal.
+
+C callbacks run on the submitting thread and must never throw. Finish
+access to borrowed packets before returning or order the last access on
+the production stream. C receives a null stream on CPU and the actual
+production stream on CUDA. Python native callbacks use the current
+PyTorch stream on CUDA. Join work from any auxiliary streams before
+the runtime uses the returned values.
+
+### Apply results once
+
+The runtime returns copy contributions to owners and performs the
+reductions declared by the entry. In C, check `DP_OutputView.distribution`.
+Apply `DP_OWNED_ROWS` in owner order, count a replicated `DP_WHOLE_FRAME`
+once and sum `DP_FRAME_SHARE` across ranks once. Stage forces until every
+rank accepts the results and all required communication has completed.
+On rejection, leave host forces untouched. Stop if a host write may
+have completed only in part.
+
 ## Reuse buffers
 
 The result manages storage for omitted output buffers. Give each

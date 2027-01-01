@@ -14,29 +14,37 @@ from tools.release.check_batch import (
 )
 
 # Keep one writer for each family shared by the standalone SDK and LAMMPS.
-# DPA2's three-body compilation runs separately from the cheaper descriptors.
+# The two DPA2 graphs share weights and a comparison. The three-body model
+# has an independent reference and can compile alongside them.
 API_GROUPS = {
-    "se-tensor": (
+    "se-tensor-three-body": (
+        ("energy.dpa2", "--task", "three-body"),
         ("fixed_weights.se_a",),
         ("fixed_weights.tensor",),
         ("fixed_weights.density",),
         ("fixed_weights.fparam_aparam",),
-        ("energy.dpa3_charge_spin",),
     ),
-    "dpa1": (
+    "dpa1-dpa3": (
+        ("energy.dpa3",),
         ("energy.dpa1",),
         ("energy.dpa1_exclusions",),
         ("spin.virtual_spin", "--task", "base"),
         ("spin.virtual_spin", "--task", "deviation"),
     ),
-    "dpa2": (("energy.dpa2",),),
-    "dpa3-dpa4": (("energy.dpa3",), ("energy.dpa4",), ("energy.dpa4_zbl",)),
-    "native-spin": (
+    "dpa2-dpa4-zbl": (
+        ("energy.dpa2", "--task", "graph"),
+        ("energy.dpa4_zbl",),
+    ),
+    "charge-spin": (
+        ("energy.dpa3_charge_spin",),
         ("spin.dpa4_spin",),
         ("spin.dpa4_spin_zbl",),
         ("spin.dpa4_spin_charge",),
     ),
-    "long-range": (("energy.long_range", "--task", "graph"),),
+    "dpa4-long-range": (
+        ("energy.dpa4",),
+        ("energy.long_range", "--task", "graph"),
+    ),
 }
 
 
@@ -67,10 +75,11 @@ def build(group: str) -> None:
         _generate(f"{source}.energy.long_range", "--task", "compressed")
         _generate(f"{host}.dpa4c_lattice")
         _generate(f"{host}.dpa4c_spin", "--kokkos")
+    elif group == "lammps-domain":
+        _generate(f"{source}.energy.dpa3", "--domain")
     elif group == "lammps":
         _generate(f"{host}.deviation")
         _generate(f"{host}.dpa4c_spin")
-        _generate(f"{source}.energy.dpa3", "--domain")
         _generate(f"{source}.spin.virtual_spin", "--task", "dpa3")
     else:
         for module, *options in API_GROUPS[group]:

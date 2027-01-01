@@ -129,9 +129,17 @@ def verify_assignment(plan: dict, artifact: dict, assignment: dict) -> None:
     expected = Counter(chain.from_iterable(collected.values()))
     if missing := set(suite["required"]) - expected.keys():
         raise ValueError(f"{name}: missing required test {min(missing)}")
+    groups = assignment["groups"]
+    grouped = Counter(chain.from_iterable(groups.values()))
+    if not all(groups.values()) or grouped != expected:
+        raise ValueError(f"{name}: groups do not partition the independent collection")
     shards = assignment["shards"]
     if not all(shards) or Counter(chain.from_iterable(shards)) != expected:
         raise ValueError(f"{name}: shards do not partition the independent collection")
+    owners = {node: index for index, shard in enumerate(shards) for node in shard}
+    for group, ids in groups.items():
+        if len({owners[node] for node in ids}) != 1:
+            raise ValueError(f"{name}: shards split group {group}")
 
 
 def verify_report(assignment: dict, report: dict) -> dict[str, float]:
@@ -212,7 +220,7 @@ def verify_suite(
             "target": assignment["target"],
             "suite": assignment["suite"],
             "environment": assignment["environment"],
-            "collected": assignment["collected"],
+            "collected": assignment["groups"],
             "timings": {
                 "seconds": seconds,
                 "setup": median(setup),

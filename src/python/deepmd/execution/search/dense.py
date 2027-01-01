@@ -75,7 +75,7 @@ def candidate_radius(rcut: float, *, eps: float, extent: float = 0.0) -> float:
 def image_shifts(bounds: Array) -> Array:
     """Enumerate integer translations in shell order with lexicographic ties."""
     xp = array_api_compat.array_namespace(bounds)
-    device = array_api_compat.device(bounds)
+    device = bounds.device
     # The portable stable sort uses signed 32-bit offsets for one segment.
     # Preserve invalid reaches as invalid widths even if doubling overflows.
     limit = 2**31 - 1
@@ -137,9 +137,7 @@ def extend_coord_with_ghosts(
     nf, nloc = atype.shape
     # int64 for index
     aidx = xp.tile(
-        xp.arange(nloc, dtype=xp.int64, device=array_api_compat.device(atype))[
-            xp.newaxis, :
-        ],
+        xp.arange(nloc, dtype=xp.int64, device=atype.device)[xp.newaxis, :],
         (nf, 1),
     )
     if cell is None:
@@ -249,7 +247,7 @@ def dense_pair_geometry(
     dist = xp.linalg.vector_norm(diff, axis=-1)
     # A query can share an index with a periodic image in the shorter source
     # table. Only an atom and its own unshifted copy form a self pair.
-    dev = array_api_compat.device(extended_coord)
+    dev = extended_coord.device
     image = xp.arange(nall, dtype=xp.int64, device=dev)
     center = xp.arange(nloc, dtype=xp.int64, device=dev)
     distinct = center[:, None] != image[None, :]
@@ -391,7 +389,7 @@ def _supports_padded_selection(coord: Array) -> bool:
         import torch
 
         # Padding reads the row width on the host, so tracing uses the compact sort.
-        device = array_api_compat.device(coord)
+        device = coord.device
         return device.type in ("cpu", "cuda") and not torch.compiler.is_compiling()
     return False
 
@@ -410,7 +408,7 @@ def _build_neighbor_list_cell(
     host-dependent shape.
     """
     xp = array_api_compat.array_namespace(coord, atype)
-    device = array_api_compat.device(coord)
+    device = coord.device
     nframes = atype.shape[0]
     if nloc == 0:
         return xp.full((nframes, 0, nsel), -1, dtype=xp.int64, device=device)
@@ -537,7 +535,7 @@ def _graph_from_extended_pairs(
     candidate slots to validate before compaction or shape-static conversion.
     """
     xp = array_api_compat.array_namespace(extended_coord, mapping)
-    dev = array_api_compat.device(extended_coord)
+    dev = extended_coord.device
     nf, nall = extended_coord.shape[:2]
     g_nei, src, edge_mask = _mapped_images(mapping, nloc, dst, neighbor, edge_mask)
     if compact and edge_mask is not None:
@@ -622,7 +620,7 @@ def from_dense_quartet(
             "Omit edge_capacity or set compact=True."
         )
     xp = array_api_compat.array_namespace(extended_coord, nlist, mapping)
-    dev = array_api_compat.device(extended_coord)
+    dev = extended_coord.device
     nf, nloc, nsel = nlist.shape
     # Flattening (frame, center, slot) makes destination order intrinsic.
     dst = xp.reshape(
@@ -686,7 +684,7 @@ def graph_from_dense_quartet(
         Flat local atom types, ``(nf * nloc,)``.
     """
     xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-    dev = array_api_compat.device(coord_ext)
+    dev = coord_ext.device
     nf, nloc, _ = nlist.shape
     nall = atype_ext.shape[1]
     coord_ext_3 = xp.reshape(coord_ext, (nf, nall, 3))

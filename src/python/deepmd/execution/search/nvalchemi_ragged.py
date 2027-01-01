@@ -50,6 +50,9 @@ from deepmd.execution.search.nvalchemi_matrix import (
     batch_neighbor_matrix,
     matrix_candidates,
 )
+from deepmd.tensors.segments import (
+    check_frame_counts,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.local.exclusions import (
@@ -290,12 +293,11 @@ def _search_pairs(
     cell_bound = cell_bound_raw if periodic else None
 
     widest, has_phantom, _, search, bad_flag, max_half_sh, e_valid = meta_t.tolist()
-    if bad_flag & _NEGATIVE_COUNT:
-        raise RuntimeError("NV graph requires nonnegative per-frame node counts")
-    if bad_flag & _COUNT_MISMATCH:
-        raise RuntimeError(
-            f"NV graph requires sum(n_node) to match the {len(coord_flat)} coordinates"
-        )
+    check_frame_counts(
+        len(coord_flat),
+        negative=bool(bad_flag & _NEGATIVE_COUNT),
+        mismatch=bool(bad_flag & _COUNT_MISMATCH),
+    )
     if bad_flag & _INVALID_CELL_OR_SHIFT:
         raise ValueError("Invalid periodic cell or unsupported NV image range")
     if has_phantom:

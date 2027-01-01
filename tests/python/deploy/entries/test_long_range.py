@@ -53,6 +53,8 @@ from tests.support.deployment.artifacts.responses import (
     energy_value,
 )
 
+pytestmark = pytest.mark.shard_group
+
 
 @pytest.mark.cpu_ci
 def test_frozen_mesh_with_single_precision_positions(tmp_path: Path) -> None:

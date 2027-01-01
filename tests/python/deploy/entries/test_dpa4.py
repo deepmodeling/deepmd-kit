@@ -54,7 +54,7 @@ from tests.support.numerics.derivatives import (
     check_inversion,
 )
 
-pytestmark = pytest.mark.cpu_ci
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.shard_group]
 
 
 @pytest.mark.parametrize(("native", "bridging"), [(False, "none"), (True, "zbl")])

@@ -174,7 +174,7 @@ def neighbor_graph_from_ijs(
     if layout is None:
         layout = GraphLayout()
     xp = array_api_compat.array_namespace(coord)
-    dev = array_api_compat.device(coord)
+    dev = coord.device
     n_node = xp.asarray(n_node, device=dev, dtype=xp.int64)
     nf = n_node.shape[0]
     coord_flat = xp.reshape(coord, (-1, 3))
@@ -1113,7 +1113,7 @@ def _candidate_images(
     rows = xp.reshape(rows, (nf * nloc, width))
     valid = rows >= 0
     if selected and width:
-        columns = xp.arange(width, dtype=xp.int64, device=array_api_compat.device(rows))
+        columns = xp.arange(width, dtype=xp.int64, device=rows.device)
         stop = xp.max(xp.where(valid, columns + 1, 0), axis=1)
         valid = columns < stop[:, None]
     dst, slot = xp.nonzero(valid)

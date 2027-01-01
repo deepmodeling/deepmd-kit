@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare full and bounded DPA2 graphs and exercise three-body initialization."""
 
-import copy
+import argparse
 
 import numpy as np
 
@@ -27,7 +27,7 @@ from tests.support.deployment.artifacts.source import (
 )
 
 
-def main() -> None:
+def main(task: str) -> None:
     from deepmd.deploy import (
         freeze,
     )
@@ -49,7 +49,7 @@ def main() -> None:
                 "tebd_input_mode": "concat",
                 "set_davg_zero": True,
                 "type_one_side": True,
-                "use_three_body": True,
+                "use_three_body": task == "three-body",
                 "three_body_neuron": [2, 4],
                 "three_body_sel": 20,
                 "three_body_rcut": 4.0,
@@ -86,14 +86,14 @@ def main() -> None:
     }
 
     base_dir = model_dir(create=True)
-    archive = base_dir / "deeppot_dpa2.pt2"
-    freeze(source_model(model_record(config), bounded=True), archive)
-    write_dpa_reference(archive, "dpa2", __file__)
+    if task == "three-body":
+        archive = base_dir / "deeppot_dpa2.pt2"
+        freeze(source_model(model_record(config), bounded=True), archive)
+        write_dpa_reference(archive, "dpa2", __file__)
+        return
 
     coord, box, atype = six_atom_inputs()
-    graph_config = copy.deepcopy(config)
-    graph_config["descriptor"]["repinit"]["use_three_body"] = False
-    data = model_record(graph_config)
+    data = model_record(config)
     bounded_path = base_dir / "deeppot_dpa2_graph_bounded_ref.pt2"
     graph_path = base_dir / "deeppot_dpa2_graph.pt2"
     freeze(source_model(data, bounded=True), bounded_path)
@@ -126,9 +126,9 @@ def main() -> None:
             sections[label] = atomic_reference(actual)
     write_expected_ref(graph_path.with_suffix(".expected"), sections, __file__)
 
-    graph_config["fitting_net"]["numb_aparam"] = 1
+    config["fitting_net"]["numb_aparam"] = 1
     aparam_path = base_dir / "deeppot_dpa2_graph_aparam.pt2"
-    freeze(source_model(model_record(graph_config), bounded=False), aparam_path)
+    freeze(source_model(model_record(config), bounded=False), aparam_path)
     with open_session(aparam_path) as session:
         aparam = np.full((len(atype), 1), 0.25, dtype=np.float64)
         original = predict(session, coord, box, atype, aparam=aparam)
@@ -143,4 +143,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", choices=("three-body", "graph"), required=True)
+    main(parser.parse_args().task)

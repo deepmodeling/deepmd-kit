@@ -48,6 +48,9 @@ from deepmd.execution.search.vesin import (
 from deepmd.tensors.array_api import (
     xp_type_indices,
 )
+from deepmd.tensors.segments import (
+    check_frame_counts,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -169,21 +172,19 @@ def pad_frames(
     atype = xp_type_indices(atype)
     counts = n_node.to(device=atype.device, dtype=torch.int64)
     nf, natoms = counts.numel(), atype.numel()
-    width = 0
+    width = smallest = total = 0
+    real = True
     if nf:
         # Read the bounds and validity with the width needed for allocation.
         minimum, maximum = torch.aminmax(counts)
         width, smallest, total, real = torch.stack(
             (maximum, minimum, counts.sum(), (atype >= 0).all())
         ).tolist()
-        if smallest < 0:
-            raise ValueError("Ragged batches require nonnegative frame counts.")
-        if not real:
-            raise ValueError("Ragged batches accept real atoms only (atype >= 0).")
-    else:
-        total = 0
-    if width > natoms or total != natoms:
-        raise ValueError(f"Ragged batch counts do not sum to {natoms} atoms.")
+    check_frame_counts(
+        natoms, negative=smallest < 0, mismatch=width > natoms or total != natoms
+    )
+    if not real:
+        raise ValueError("Ragged batches accept real atoms only (atype >= 0).")
     positions = coord.reshape(natoms, 3)
     frame = torch.repeat_interleave(
         torch.arange(nf, dtype=torch.int64, device=counts.device),

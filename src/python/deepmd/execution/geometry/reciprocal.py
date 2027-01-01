@@ -71,9 +71,7 @@ def _cells(box: Array) -> Array:
 
 def _zero_strain(box: Array) -> Array:
     xp = array_api_compat.array_namespace(box)
-    return xp.zeros(
-        (box.shape[0], 3, 3), dtype=box.dtype, device=array_api_compat.device(box)
-    )
+    return xp.zeros((box.shape[0], 3, 3), dtype=box.dtype, device=box.device)
 
 
 def enumerate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
@@ -339,7 +337,7 @@ def mesh_grid_of_dims(
         The cells, the mesh and the geometry of the frames.
     """
     xp = array_api_compat.array_namespace(box)
-    device = array_api_compat.device(box)
+    device = box.device
     return UniformMesh(
         *_mesh_geometry(box, coord, mask),
         *(mesh_modes(xp, n, xp.float64, device) for n in dims),
@@ -428,7 +426,7 @@ def mesh_plan(
 ) -> MeshPlan:
     """Pack group membership and dimensions in a fixed number of tensor slots."""
     xp = array_api_compat.array_namespace(coord)
-    device = array_api_compat.device(coord)
+    device = coord.device
     indices = {size: i for i, size in enumerate(dict.fromkeys(dimensions))}
     return MeshPlan(
         *_mesh_geometry(box, coord, mask),
@@ -440,7 +438,7 @@ def mesh_plan(
 def empty_mesh_grid(nf: int, coord: Array, *, packed: bool = False) -> MeshGrid:
     """The mesh grid of a batch without periodic frames: every frame masked."""
     xp = array_api_compat.array_namespace(coord)
-    device = array_api_compat.device(coord)
+    device = coord.device
     box = xp.tile(xp.eye(3, dtype=coord.dtype, device=device)[None, ...], (nf, 1, 1))
     mask = xp.zeros((nf,), dtype=xp.bool, device=device)
     if packed:

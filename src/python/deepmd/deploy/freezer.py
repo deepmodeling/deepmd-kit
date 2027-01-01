@@ -48,6 +48,7 @@ from deepmd.deploy.manifest import (
     Entry,
     Manifest,
     TensorSpec,
+    encode_parameter_units,
     frame_inputs,
 )
 from deepmd.deploy.package import (
@@ -122,6 +123,7 @@ if TYPE_CHECKING:
     )
     from deepmd.atomistic.quantities import (
         ModelOutputs,
+        QuantitySpec,
     )
     from deepmd.execution.binding.entry import (
         Program,
@@ -218,7 +220,28 @@ def select_source(
     return source
 
 
-def _conditions(model: torch.nn.Module, program: Program) -> tuple[TensorSpec, ...]:
+def _parameter_unit(
+    name: str, spec: QuantitySpec, requested: Sequence[str] | None
+) -> str | None:
+    """Complete the selected input declaration without overriding known units."""
+    width = spec.axes[-1]
+    supplied = (
+        None if requested is None else encode_parameter_units(name, width, requested)
+    )
+    if spec.unit is None:
+        return supplied
+    columns = (spec.unit,) * width if isinstance(spec.unit, str) else spec.unit
+    source = encode_parameter_units(name, width, columns)
+    if supplied is not None and source != supplied:
+        raise ValueError(
+            f"Conflicting {name} units: source {source!r}, requested {supplied!r}"
+        )
+    return source
+
+
+def _conditions(
+    model: torch.nn.Module, program: Program, units: Mapping[str, Sequence[str]]
+) -> tuple[TensorSpec, ...]:
     conditions = []
     for name, observed in program.frames.conditions.items():
         if name == "first_atom_type":
@@ -235,8 +258,10 @@ def _conditions(model: torch.nn.Module, program: Program) -> tuple[TensorSpec, .
             unit = "1"
             if fixed is None and hasattr(model, "get_default_chg_spin"):
                 default = frame_default_values(model.get_default_chg_spin())
-        elif name == "fparam" and hasattr(model, "get_default_fparam"):
-            default = frame_default_values(model.get_default_fparam())
+        elif name in ("fparam", "aparam"):
+            unit = _parameter_unit(name, spec, units.get(name))
+            if name == "fparam" and hasattr(model, "get_default_fparam"):
+                default = frame_default_values(model.get_default_fparam())
         conditions.append(
             TensorSpec(
                 name,
@@ -256,6 +281,7 @@ def _entry(
     program: Program,
     model: torch.nn.Module,
     constant: Callable[[torch.Tensor], Constant],
+    units: Mapping[str, Sequence[str]],
 ) -> Entry:
     frames = program.frames
     reference = program.reference
@@ -294,7 +320,7 @@ def _entry(
             candidates=program.layout != "padded",
             stable_ids="stable_ids" in program.neighbor_names,
         )
-        + _conditions(model, program),
+        + _conditions(model, program, units),
         outputs=outputs,
         program=f"data/deepmd/programs/{key}.pt2" if program.data else None,
         size=len(program.data) if program.data else 0,
@@ -571,6 +597,8 @@ def freeze(
     destination: str | Path,
     *,
     task: str | None = None,
+    fparam_units: Sequence[str] | None = None,
+    aparam_units: Sequence[str] | None = None,
     entries: tuple[tuple[execution.Request, execution.Target], ...] | None = None,
     compression: Literal["off", "required", "auto"] = "off",
     periodic: Literal["source", "pme"] = "source",
@@ -585,6 +613,11 @@ def freeze(
     local candidate interfaces on the default execution device.
     Each explicit (request, target) pair selects one input layout and device. Compression and changing the periodic method are separate
     transformations.
+
+    Supply one unit per frame or atom parameter column of the selected task
+    with ``fparam_units`` or ``aparam_units``. These declarations supplement
+    missing input units without converting values or changing source weights.
+    A conflicting source unit raises ``ValueError``.
 
     The caller must keep borrowed source weights stable during preparation.
     The optional acceptance callback inspects the staged file and raises on
@@ -601,6 +634,11 @@ def freeze(
         protected.append(InputFile(training_script))
     check_output_paths([path, *log_destinations()], protected)
     model = selected.model
+    units = {
+        name: columns
+        for name, columns in (("fparam", fparam_units), ("aparam", aparam_units))
+        if columns is not None
+    }
     if hasattr(model, "atomic_model") and has_expert_router(model):
         raise ValueError("Merge dynamic experts with dp moe-merge before freezing")
     if entries is None:
@@ -615,6 +653,11 @@ def freeze(
         target.require_deployment()
         entries = ((request, target),)
         evaluate = execution.bind(model, request, target)
+        for name, columns in units.items():
+            spec = evaluate.frame_requirements.conditions.get(name)
+            if spec is None:
+                raise ValueError(f"The selected task has no {name} input")
+            _parameter_unit(name, spec, columns)
         if evaluate.supports_candidates:
             entries += ((request, execution.Target(target.device, "candidates")),)
         if outputs := evaluate.domain_outputs:
@@ -715,7 +758,9 @@ def freeze(
         task=selected.task,
         type_map=type_map,
         cutoff=cutoff,
-        entries=tuple(_entry(i, p, model, constant) for i, p in enumerate(programs)),
+        entries=tuple(
+            _entry(i, p, model, constant, units) for i, p in enumerate(programs)
+        ),
         output_kind=(
             model_output_kind(model)
             if hasattr(model, "model_output_type")
@@ -731,6 +776,8 @@ def freeze(
         periodic=methods,
         citations=selected.citations,
     )
+    if missing := units.keys() - info.input_specs.keys():
+        raise ValueError(f"No selected entry uses inputs {sorted(missing)}")
     with staged_file_path(path, filename="model.pt2") as staged:
         artifact = Artifact(Path(staged), info)
         write(artifact.path, info, tuple(p.data for p in programs), constants=constants)

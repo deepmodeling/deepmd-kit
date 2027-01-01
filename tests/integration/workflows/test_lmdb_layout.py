@@ -237,15 +237,17 @@ class TestRaggedTrainingBatches(_MixedBatches):
         assert prefetch is not None
         prefetch.submit()
         batch = trainer.next_batch()
-        geometry = batch.inputs.pop("prepared_batch")
+        prepared = batch.inputs.pop("prepared_batch")
+        self.assertIs(prepared.owner, task.training_evaluator)
         next_progress = data.state_dict()
         data.load_state_dict(progress)
         expected = trainer.next_batch()
         self.assertEqual(next_progress, data.state_dict())
         torch.testing.assert_close(batch, expected)
-        direct = expected.geometry(task.model)
-        torch.testing.assert_close(geometry.graph.edge_index, direct.graph.edge_index)
-        torch.testing.assert_close(geometry.graph.edge_vec, direct.graph.edge_vec)
+        queued = prepared.batch.graph
+        direct = expected.geometry(task.training_evaluator).batch.graph
+        torch.testing.assert_close(queued.edge_index, direct.edge_index)
+        torch.testing.assert_close(queued.edge_vec, direct.edge_vec)
 
     def test_bridged_graph_model_trains_on_a_flat_node_axis(self) -> None:
         """A bridged model retains the full neighborhood's flat node axis.

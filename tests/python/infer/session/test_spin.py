@@ -204,7 +204,7 @@ def test_deployed_virtual_sites(tmp_path: Path) -> None:
     moments = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
     with (
         infer.open_session(model, device="cpu") as source,
-        infer.open_session(path, device="cpu") as program,
+        infer.open_session(path) as program,
     ):
         for periodic in (False, True):
             frames = AtomicFrames(

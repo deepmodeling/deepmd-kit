@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Schedule whole files across the available CPU and GPU runners."""
+"""Schedule files and independent fixture groups on CPU and GPU runners."""
 
 import json
 import math
@@ -50,10 +50,10 @@ class Capacity:
 def _schedules(
     collected: dict[str, list[str]], timings: Timings, capacity: Capacity
 ) -> list[tuple[float, dict[str, int]]]:
-    """Compare whole-file schedules from the start of the first worker."""
+    """Compare fixture-preserving schedules from the start of the first worker."""
     nodes = list(chain.from_iterable(collected.values()))
     if not nodes or len(nodes) != len(set(nodes)) or not all(collected.values()):
-        raise ValueError("expected nonempty files and unique collected test IDs")
+        raise ValueError("expected nonempty groups and unique collected test IDs")
     delays = sorted(capacity.queue) or [0.0] * capacity.slots
     if capacity.slots < 1 or len(delays) != capacity.slots:
         raise ValueError("expected at least one slot and one queue delay per slot")
@@ -73,10 +73,18 @@ def _schedules(
     if not known:
         return [(timings.setup, dict.fromkeys(collected, 0))]
 
+    # A new independent parameter has no group history of its own. Only
+    # the first separator identifies the file, as parameter IDs may contain ::.
+    by_file: dict[str, list[float]] = {}
+    for node in nodes:
+        if node in timings.seconds:
+            path = node.partition("::")[0]
+            by_file.setdefault(path, []).append(timings.seconds[node])
     work = {}
     for path, ids in collected.items():
         local = [timings.seconds[node] for node in ids if node in timings.seconds]
-        estimate = median(local or known)
+        path_samples = by_file.get(ids[0].partition("::")[0], [])
+        estimate = median(local or path_samples or known)
         work[path] = timings.files.get(path, 0) + math.fsum(
             timings.seconds.get(node, estimate) for node in ids
         )
@@ -105,8 +113,9 @@ def assign_shards(
 ) -> list[list[str]]:
     """Return complete node IDs per shard in their original collection order.
 
-    Keep files together to share fixtures. Compare longest-first assignments
-    against the unsplit suite, charging queue time to the critical path only.
+    Files stay together unless tests declare independent groups. Compare
+    longest-first assignments against the unsplit suite, charging queue time
+    to the critical path only.
     The smallest allocation within measured variation of the fastest schedule
     avoids extra worker setup when another branch limits completion.
     """

@@ -62,6 +62,26 @@ const char* optional_text(const Json& field, const char* key) {
   return it == field.end() || it->is_null() ? nullptr : text(*it);
 }
 
+bool has_unit_text(std::string_view value) {
+  // JSON strings are valid UTF-8. Python str.isspace() includes Unicode
+  // White_Space and the four information separators U+001C through U+001F.
+  constexpr std::string_view spaces =
+      " \t\n\r\v\f\x1c\x1d\x1e\x1f\u0085\u00a0\u1680\u2000\u2001\u2002"
+      "\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029"
+      "\u202f\u205f\u3000";
+  while (!value.empty()) {
+    size_t end = 1;
+    while (end < value.size() && (value[end] & 0xc0) == 0x80) {
+      ++end;
+    }
+    if (spaces.find(value.substr(0, end)) == std::string_view::npos) {
+      return true;
+    }
+    value.remove_prefix(end);
+  }
+  return false;
+}
+
 int64_t extent(const Json& field) {
   verify(field.is_number_unsigned() && field.get<uint64_t>() <= INT64_MAX,
          "Expected a nonnegative integer extent.");
@@ -340,6 +360,21 @@ struct Archive {
     const auto [known, inserted] = conditions.emplace(name, field);
     verify(inserted || known->second == field,
            "Inconsistent condition " + name);
+    if (slot.unit && (name == "fparam" || name == "aparam")) {
+      std::string_view units(slot.unit);
+      size_t columns = 0;
+      while (true) {
+        const auto end = units.find(',');
+        verify(has_unit_text(units.substr(0, end)),
+               "Empty column unit for " + name);
+        ++columns;
+        if (end == std::string_view::npos) {
+          break;
+        }
+        units.remove_prefix(end + 1);
+      }
+      verify(columns == width, "Expected one unit per column for " + name);
+    }
     slot.default_values = values(field, "default_values", width, slot.dtype);
     slot.fixed_values = values(field, "fixed_values", width, slot.dtype);
     verify(!(slot.default_values && slot.fixed_values),

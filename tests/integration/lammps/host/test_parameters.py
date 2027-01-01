@@ -64,16 +64,59 @@ def test_pair_deepmd_fparam_aparam(
 
 
 @pytest.mark.parametrize(
-    ("model", "frame"), [(pt2_file, ""), (pt2_file_no_default, "fparam 0.1")]
+    ("unit", "diagnostic"),
+    [
+        ("K,eV", "Expected one unit per column for aparam"),
+        ("\u00a0\u3000", "Empty column unit for aparam"),
+        ("K\x00", "without embedded nulls"),
+    ],
+)
+def test_invalid_parameter_unit(tmp_path: Path, unit: str, diagnostic: str) -> None:
+    """Python and the native reader reject malformed units before evaluation."""
+    from deepmd.deploy.package import (
+        inspect,
+    )
+    from tests.python.deploy.entries.frames import (
+        rewrite_manifest,
+    )
+
+    def change(manifest: dict) -> None:
+        for entry in manifest["entries"]:
+            for slot in entry["inputs"]:
+                if slot["name"] == "aparam":
+                    slot["unit"] = unit
+
+    invalid = rewrite_manifest(pt2_file, tmp_path / "invalid.pt2", change)
+    with pytest.raises(ValueError, match="aparam"):
+        inspect(invalid)
+    run_lmp(
+        tmp_path,
+        ["units metal", f'pair_style deepmd "{invalid}" aparam 1'],
+        diagnostic=diagnostic,
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "frame", "kelvin_per_unit"),
+    [
+        (pt2_file, "", 1.0),
+        (pt2_file_no_default, "fparam 0.1", 1.602176634e-19 / 1.380649e-23),
+    ],
 )
 def test_ttm_periodic_cell(
-    lmp: Lammps, tmp_path: Path, model: Path, frame: str
+    lmp: Lammps, tmp_path: Path, model: Path, frame: str, kelvin_per_unit: float
 ) -> None:
     """An atom just below xlo samples the last x cell of a noncubic grid."""
     if not lmp.has_style("fix", "ttm"):
         pytest.skip("LAMMPS was built without fix ttm")
     temperatures = tmp_path / "grid.dat"
-    temperatures.write_text("1 1 1 0.25\n2 1 1 0.5\n3 1 1 1.0\n")
+    # One eV of thermal energy corresponds to (joules per eV) / k_B kelvin.
+    temperatures.write_text(
+        "".join(
+            f"{i} 1 1 {value * kelvin_per_unit}\n"
+            for i, value in enumerate((0.25, 0.5, 1.0), start=1)
+        )
+    )
     pair = f"pair_style deepmd {model.resolve()} {frame}"
     # Atom 3 moves from x = 0.25 to -0.05 before the next neighbor rebuild.
     lmp.commands_list(
@@ -92,7 +135,7 @@ def test_ttm_periodic_cell(
         -0.05
     )
 
-    # The last cell has temperature one. Atoms outside the fix group receive zero.
+    # The last cell supplies one model unit. Atoms outside the group receive zero.
     # The temperature fix adds forces but no potential energy.
     lmp.commands_list(
         [

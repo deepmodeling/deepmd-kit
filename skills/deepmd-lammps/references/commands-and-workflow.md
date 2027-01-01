@@ -160,7 +160,12 @@ With `ttm` and `Q=1`, atoms in the fix group receive their grid cell's
 temperature. Other atoms receive zero. Supply any required frame
 parameters separately. With `Q=0` and `P=1`, the frame input is the mean
 over nonzero cells, or zero if there are none. Other widths cannot use
-`ttm`. Grid values pass through unchanged. Check training units.
+`ttm`. Check the selected input's `unit` in the deployment signature.
+The plugin passes grid temperatures through for `K` and multiplies by
+the Boltzmann constant in eV/K for `eV`. It rejects other or unknown
+units. If the training data establish the missing unit, freeze again
+with `--aparam-units K` for an atomic temperature or `--fparam-units eV`
+for a frame thermal energy, as applicable. See `dp skills read deepmd-freeze`.
 
 For example, if a model expects `k_B T` in eV, use `fparam 0.25852028`
 for a fixed 3000 K.

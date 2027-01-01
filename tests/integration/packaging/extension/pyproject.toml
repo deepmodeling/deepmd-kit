@@ -14,9 +14,11 @@ call_only = "sample_model.descriptor:incomplete"
 
 [project.entry-points."deepmd.components.fitting"]
 paired = "sample_model.readout:declaration"
+paired_kernel = "sample_model.kernel:declaration"
 external_alias = "sample_model.readout:declaration"
 
 [project.entry-points."deepmd.components.model"]
+paired_model = "sample_model.model:declaration"
 unused = "sample_model.unused:declaration"
 native_spin = "sample_model.unused:conflict"
 

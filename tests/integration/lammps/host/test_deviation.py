@@ -18,6 +18,7 @@ from tests.integration.lammps.fixtures import (
 from tests.integration.lammps.fixtures.launch import (
     read_force_dump,
     run_lmp,
+    run_mpi,
 )
 from tests.integration.lammps.fixtures.models import (
     MODEL_DIR,
@@ -40,6 +41,7 @@ from tests.support.deployment.artifacts.expected import (
     read_expected_ref,
 )
 
+NONFINITE_FORCE = "DeePMD model 2 at step 0 on rank 0: Nonfinite DeePMD output force"
 models = [MODEL_DIR / f"model_devi_md{i}.pt2" for i in range(2)]
 # The parameterized oxygen model maps every site to LAMMPS type 1.
 type_all = np.ones(len(water.COORD), dtype=int)
@@ -129,9 +131,26 @@ def test_nonfinite_secondary_model(tmp_path: Path) -> None:
             "run 0",
         ],
         ranks=2,
-        diagnostic="Non-finite force deviation at step 0",
+        diagnostic=NONFINITE_FORCE,
     )
     report = (tmp_path / "model_devi.out").read_text().splitlines()
+    assert len(report) == 1 and report[0].startswith("#")
+
+
+@pytest.mark.mpi
+def test_rejected_member_preserves_forces(tmp_path: Path) -> None:
+    """Rejection leaves the preceding pair style's force on each atom intact."""
+    output = tmp_path / "model_devi.out"
+    run_mpi(
+        "rejected_member",
+        2,
+        MODEL_DIR / "deeppot_sea_pairexcl.pt2",
+        MODEL_DIR / "deeppot_sea.pt2",
+        output,
+        NONFINITE_FORCE,
+        timeout=120,
+    )
+    report = output.read_text().splitlines()
     assert len(report) == 1 and report[0].startswith("#")
 
 

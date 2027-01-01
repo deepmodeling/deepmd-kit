@@ -78,6 +78,24 @@ if TYPE_CHECKING:
     )
 
 
+def _shard_group(item: pytest.Item, path: str) -> str:
+    """Keep a file intact unless a case declares an independent unit of work."""
+    marker = item.get_closest_marker("shard_group")
+    if marker is None:
+        return path
+    if not marker.args and not marker.kwargs:
+        return item.nodeid
+    if marker.kwargs or len(marker.args) != 1:
+        raise pytest.UsageError(
+            f"{item.nodeid}: expected shard_group or shard_group(name)"
+        )
+    (name,) = marker.args
+    if not isinstance(name, str) or not name or ":" in name:
+        raise pytest.UsageError(f"{item.nodeid}: invalid shard group {name!r}")
+    # A single colon distinguishes named groups from pytest's full node IDs.
+    return f"{path}:{name}"
+
+
 @dataclass(eq=False)
 class _Recorder:
     """Retain the independent selection and all phase reports without deduplication."""
@@ -86,6 +104,8 @@ class _Recorder:
     expected: dict[str, list[str]] | None
     timings: Timings
     capacity: Capacity
+    assigned: set[str] | None = None
+    groups: dict[str, list[str]] = field(default_factory=dict)
     shards: list[list[str]] = field(default_factory=list)
     discovered: dict[str, list[tuple[str, list[str]]]] = field(default_factory=dict)
     collected: dict[str, list[str]] = field(default_factory=dict)
@@ -130,20 +150,40 @@ class _Recorder:
         for item in session.items:
             path = item.path.relative_to(session.config.rootpath).as_posix()
             self.collected.setdefault(path, []).append(item.nodeid)
-            self.selected.append(item.nodeid)
+            group = _shard_group(item, path)
+            self.groups.setdefault(group, []).append(item.nodeid)
         try:
             verify_collection(self.suite, self.discovered, self.collected)
         except ValueError as error:
             raise pytest.UsageError(str(error)) from error
-        if self.expected is not None and Counter(self.selected) != Counter(
-            chain.from_iterable(self.expected.values())
-        ):
+        if self.expected is not None and Counter(
+            chain.from_iterable(self.collected.values())
+        ) != Counter(chain.from_iterable(self.expected.values())):
             raise pytest.UsageError(
                 "test selection differs from independent collection"
             )
+        # Verify the full file selection before restricting execution to this
+        # worker. A changed case in a sibling group must invalidate the run.
+        if self.assigned is not None:
+            for ids in self.groups.values():
+                assigned = self.assigned.intersection(ids)
+                if assigned and len(assigned) != len(ids):
+                    raise pytest.UsageError(
+                        f"assignment splits a fixture group: {ids[0]}"
+                    )
+            selected, excluded = [], []
+            for item in session.items:
+                if item.nodeid in self.assigned:
+                    selected.append(item)
+                else:
+                    excluded.append(item)
+            session.config.hook.pytest_deselected(items=excluded)
+            session.items[:] = selected
+            session.testscollected = len(selected)
+        self.selected = [item.nodeid for item in session.items]
         self.collected_at = time.perf_counter()
         if self.expected is None:
-            self.shards = assign_shards(self.collected, self.timings, self.capacity)
+            self.shards = assign_shards(self.groups, self.timings, self.capacity)
         return result
 
     @pytest.hookimpl(tryfirst=True)
@@ -310,6 +350,7 @@ def run_suite(
 
     # === Step 1. Resolve only the files needed by this worker. ===
     expected = None
+    nodes = None
     paths = suite["paths"]
     timings, capacity = Timings({}), Capacity(1)
     if assignment is not None:
@@ -329,7 +370,7 @@ def run_suite(
         timings, capacity = schedule(history, slots, identity, plan)
 
     # === Step 2. Fix the selection before any test can execute. ===
-    recorder = _Recorder(suite, expected, timings, capacity)
+    recorder = _Recorder(suite, expected, timings, capacity, assigned=nodes)
     junit = output / f"report-{shard}.xml"
     status = _execute(root, paths, recorder, junit, plugins)
     elapsed = time.perf_counter() - started
@@ -348,6 +389,7 @@ def run_suite(
             "collection": uuid4().hex,
             "discovered": recorder.discovered,
             "collected": recorder.collected,
+            "groups": recorder.groups,
             "shards": shards,
             "previous_shard_seconds": [
                 math.fsum(timings.seconds[node] for node in nodes) for nodes in shards

@@ -109,7 +109,7 @@ def build_edge_csr(
         If an int32 edge payload has more than ``2**31 - 1`` entries.
     """
     xp = array_api_compat.array_namespace(edge_index)
-    device = array_api_compat.device(edge_index)
+    device = edge_index.device
     edge_count = edge_index.shape[1]
     if (
         edge_index.dtype == xp.int32

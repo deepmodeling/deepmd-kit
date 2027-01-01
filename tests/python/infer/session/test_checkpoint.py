@@ -123,7 +123,7 @@ def test_pt_expt_hybrid_predictions(tmp_path: Path, extension: str) -> None:
     path = HYBRID
     if extension == "pt2":
         path = deploy.freeze(path, tmp_path / "hybrid.pt2").path
-    with infer.open_session(path, device="cpu") as session:
+    with infer.open_session(path) as session:
         assert session.type_map == ("C", "N")
         result = session.predict(frames, outputs=tuple(expected), batch_size=2)
     assert result.keys() == expected.keys()

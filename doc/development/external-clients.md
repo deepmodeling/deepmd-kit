@@ -8,10 +8,14 @@ Verify a specific combination before using it for production.
 ## Applications that call the native library
 
 For an external dynamics engine such as Generative MD, check the
-[candidate list and domain requirements](/skills/deepmd-simulation/references/sdk.md#supply-an-external-neighbor-list)
+[neighbor list](/skills/deepmd-simulation/references/sdk.md#supply-an-external-neighbor-list),
+[spatial domain protocol](/skills/deepmd-simulation/references/sdk.md#evaluate-a-spatial-domain)
 and [buffer lifetimes](/skills/deepmd-simulation/references/sdk.md#reuse-buffers).
-Verify atom identities again after repartitioning. These contracts
-describe the DeePMD-kit side of an integration.
+The adapter coordinates frame inputs across ranks before submission.
+Test this by changing a valid frame condition on one rank only. The
+adapter should reject the step everywhere before any rank enters the
+model. Repeat a valid step after swapping owners with equal row counts
+and compare forces by atom identity. Include an empty rank in the group.
 
 For [GROMACS](https://github.com/HuXioAn/gromacs/tree/deepmd-oneModel),
 [OpenMM](https://github.com/JingHuangLab/openmm_deepmd_plugin),

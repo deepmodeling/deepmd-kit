@@ -53,6 +53,17 @@ with your filenames and the intended `DEVICE`.
   `dp freeze -c model.pt --task water_1 -o water_1.pt2`. Replace
   `water_1` with your task. Use the same task to evaluate the source.
   Open the exported file without a task selector.
+- For frame or atom parameters, check the training data's column order
+  and units. If the selected task lacks this information, supply one
+  unit per column with `--fparam-units` or `--aparam-units`. For example,
+  `--fparam-units K 1 --aparam-units eV` declares a frame temperature,
+  a dimensionless frame value and a thermal energy per atom. The Python
+  equivalents are `fparam_units=("K", "1")` and `aparam_units=("eV",)`
+  in `deploy.freeze`. These declarations leave input values and the
+  checkpoint unchanged. They must agree with any known source units.
+  Omit a declaration if the units are unknown. Check `inputs` in
+  `dp show model.pt2 deployment --json`. Multiple units appear in
+  column order separated by commas.
 - For a mixture of experts with an active router, merge the experts for
   the intended task, elements and electronic state before freezing.
   See `dp skills read deepmd-finetune references/dpa4.md`.

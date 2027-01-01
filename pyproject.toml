@@ -288,6 +288,7 @@ dpa_adapt = ["src/python/dpa_adapt", "*/site-packages/dpa_adapt"]
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/integration"]
 markers = [
+    "shard_group(name): schedule this case independently or with the named group in its file",
     "cpu_ci: cover this device-independent case in CPU CI only",
     "cuda_ci: requires the CUDA test environment",
     "cuda_default_ci: checks the default CUDA build without development-only shapes",

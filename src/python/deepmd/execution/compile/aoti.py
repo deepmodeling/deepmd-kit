@@ -609,6 +609,13 @@ def compile_program(
         # Tune with the actual graph inputs during AOT compilation. Synthetic
         # per-kernel inputs break the relation between offsets and edge rows.
         options["triton.autotune_at_compile_time"] = False
+        width = shapes[0][1]
+        if evaluate.computation.neighborhood is None and width.min == 1:
+            # Whole-frame reductions can fuse with pointwise input checks.
+            # If Inductor then flattens the checks, it cannot split the
+            # product frames * width into two loops when width may equal one.
+            # Merge loops before testing fusion against the reduction axes.
+            options["loop_ordering_after_fusion"] = False
         if check.pbc and K_GRID in evaluate.computation.topologies:
             # The cutoff sphere needs individually rounded products.
             # Triton must fuse only the explicit multiply-adds in the solve

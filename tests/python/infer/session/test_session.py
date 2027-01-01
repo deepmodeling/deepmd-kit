@@ -179,7 +179,7 @@ def test_type_embeddings_keep_rows_and_own_their_storage() -> None:
         {"type": "linear_ener", "type_map": ["O", "H"], "models": [left, right]}
     )
     projection = model.atomic_model.models[1].descriptor.type_embedding
-    with infer.open_session(model, device="cpu") as session:
+    with infer.open_session(model) as session:
         key = "models.1.descriptor"
         table = session.type_embeddings()[key]
         assert table.type_map == ("O", "H") and table.padding_row == 2
@@ -407,12 +407,21 @@ def test_borrowed_model_keeps_identity_and_live_bias(training: bool) -> None:
     saved = checkpoint.read(REFERENCE / "pt_expt" / "hybrid.pt")
     model = saved.restore().train(training)
     frames = AtomicFrames(np.array([[0.0, 0, 0], [1.25, 0, 0]]), [0, 1])
-    with infer.open_session(model, device="cpu") as session:
+    with (
+        infer.open_session(model) as session,
+        infer.open_session(model, device="cpu") as cpu,
+    ):
+        assert session.borrowed
+        assert cpu.borrowed == (session.device.type == "cpu")
         before = session.predict(frames, outputs=("energy",))
         bias = model.get_out_bias()
         model.set_out_bias(bias + 0.5)
         after = session.predict(frames, outputs=("energy",))
         np.testing.assert_allclose(after["energy"], before["energy"] + 1)
+        expected = after if session.device.type == "cpu" else before
+        np.testing.assert_allclose(
+            cpu.predict(frames, outputs=("energy",))["energy"], expected["energy"]
+        )
         assert model.get_out_bias() is bias
         assert model.training == training
         assert session.source_file is saved.source_file
@@ -445,7 +454,7 @@ def test_partial_conditions_use_the_current_default() -> None:
     config["fitting_net"].update(numb_aparam=0, default_fparam=[0.25])
     model = build(config).eval()
     positions = np.repeat(np.eye(3)[None], 2, axis=0)
-    with infer.open_session(model, device="cpu") as session:
+    with infer.open_session(model) as session:
 
         def energies(**conditions: ObservedValues | np.ndarray) -> np.ndarray:
             frames = AtomicFrames(positions, [0, 1, 1], conditions=conditions)

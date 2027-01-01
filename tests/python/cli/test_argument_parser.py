@@ -36,6 +36,7 @@ def test_training_initialization() -> None:
 
 def test_freeze_options() -> None:
     args = parse_args(["freeze"])
+    assert args.fparam_units is args.aparam_units is None
     assert args.periodic == "source"
     assert not args.compress
     args = parse_args(
@@ -49,11 +50,18 @@ def test_freeze_options() -> None:
             "2",
             "--periodic",
             "pme",
+            "--fparam-units",
+            "K",
+            "1",
+            "--aparam-units",
+            "eV",
         ]
     )
     assert args.charge_spin == [-1, 2]
     assert args.training_script == "input.json"
     assert args.periodic == "pme"
+    assert args.fparam_units == ["K", "1"]
+    assert args.aparam_units == ["eV"]
 
 
 def test_log_levels() -> None:

@@ -10,6 +10,7 @@ import math
 import re
 from collections.abc import (
     Mapping,
+    Sequence,
 )
 from dataclasses import (
     MISSING,
@@ -66,8 +67,11 @@ class TensorSpec:
 
     @property
     def quantity(self) -> QuantitySpec:
+        unit = self.unit
+        if self.name in ("fparam", "aparam") and unit and "," in unit:
+            unit = tuple(unit.split(","))
         return QuantitySpec(
-            self.axes, self.unit, "index" if self.dtype == "int64" else "real"
+            self.axes, unit, "index" if self.dtype == "int64" else "real"
         )
 
 
@@ -271,6 +275,21 @@ def _name(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
 
 
+def encode_parameter_units(name: str, width: int, units: Sequence[str]) -> str:
+    """Encode one unit per parameter column in the ABI's single unit string."""
+    if (
+        not isinstance(units, Sequence)
+        or isinstance(units, str)
+        or len(units) != width
+        or any(not _name(unit) or "," in unit for unit in units)
+    ):
+        raise ValueError(
+            f"Expected {width} nonempty {name} units without commas or nulls, "
+            f"got {units!r}"
+        )
+    return ",".join(units)
+
+
 def _slots(records: list[dict]) -> tuple[TensorSpec, ...]:
     if not isinstance(records, list) or not records:
         raise ValueError("Expected a nonempty array of tensor declarations")
@@ -363,6 +382,8 @@ def _check_condition(slot: TensorSpec) -> None:
             or slot.index_ranges is not None
         ):
             raise ValueError(f"Invalid deployment condition {slot.name}")
+        if slot.name in ("fparam", "aparam") and slot.unit is not None:
+            encode_parameter_units(slot.name, width, slot.unit.split(","))
     if slot.default_values is not None and slot.fixed_values is not None:
         raise ValueError(f"Conflicting default and fixed values for {slot.name}")
     values = slot.fixed_values if slot.fixed_values is not None else slot.default_values

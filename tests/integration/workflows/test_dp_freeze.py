@@ -39,6 +39,9 @@ from deepmd.dpmodel import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
+from deepmd.tensors.device import (
+    resolve_device,
+)
 from tests.cases.compositions.bridging import (
     ZBL_CONFIG,
 )
@@ -99,7 +102,7 @@ def test_failed_freeze_keeps_published_program(
     with pytest.raises(ValueError, match=r"Expected .*\.pt\b"):
         main(["freeze", "-c", str(output), "-o", str(source)])
     frames = AtomicFrames(np.array([[0, 0, 0], [1, 0, 0]]), [0, 1], type_map=("O", "H"))
-    with infer.open_session(output, expected=identity, device="cpu") as session:
+    with infer.open_session(output, expected=identity) as session:
         assert np.isfinite(session.predict(frames, outputs=("energy",))["energy"]).all()
 
 
@@ -114,8 +117,8 @@ def test_freeze_bounded(bounded_checkpoint: Path, bounded_program: Path) -> None
     cluster[2, 2, 0] = 1.5
     frames = AtomicFrames(cluster, [0, 1, 1], type_map=info.type_map)
     with (
-        infer.open_session(bounded_checkpoint, device="cpu") as source,
-        infer.open_session(bounded_program, device="cpu") as frozen,
+        infer.open_session(bounded_checkpoint) as source,
+        infer.open_session(bounded_program) as frozen,
     ):
         for session in (source, frozen):
             result = session.predict(frames, outputs=("atom_energy",))
@@ -141,8 +144,8 @@ def test_unobserved_species_outputs(
         "atom_virial": (1, 3, 3, 3),
     }
     with (
-        infer.open_session(bounded_checkpoint, device="cpu") as source,
-        infer.open_session(bounded_program, device="cpu") as frozen,
+        infer.open_session(bounded_checkpoint) as source,
+        infer.open_session(bounded_program) as frozen,
     ):
         for positions, cell in (
             ([[0, 0, 0.1], [1.0, 0.3, 0.2], [0.1, 1.9, 3.4]], np.eye(3) * 5),
@@ -313,7 +316,14 @@ class ContactProgram:
     reference: dict[str, np.ndarray]
 
 
-@pytest.fixture(scope="module", params=[False, True], ids=["zbl", "native-spin-zbl"])
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(False, marks=pytest.mark.shard_group("zbl")),
+        pytest.param(True, marks=pytest.mark.shard_group("native-spin-zbl")),
+    ],
+    ids=["zbl", "native-spin-zbl"],
+)
 def contact_program(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> ContactProgram:
@@ -391,7 +401,7 @@ def test_freeze_preserves_contact_responses(contact_program: ContactProgram) -> 
     assert info.spin_scheme == ("native" if native_spin else None)
     assert info.virtual_scale is None
     for path in (case.checkpoint, case.program):
-        with infer.open_session(path, device="cpu") as session:
+        with infer.open_session(path) as session:
             actual = session.predict(case.frames, outputs=tuple(case.reference))
         if native_spin:
             np.testing.assert_array_equal(
@@ -426,38 +436,42 @@ def test_contact_program_declares_domain_exchange(
 ) -> None:
     """Force every message to cross a copy and return all endpoint responses."""
     case = contact_program
+    device = resolve_device()
     evaluate = deploy.load(
         case.program,
         request=execution.Request(outputs=tuple(case.reference)),
-        target=execution.Target(torch.device("cpu"), "domain"),
+        target=execution.Target(device, "domain"),
     )
     required = {"energy": "frame_sum", "force": "add_to_owners"}
     if "force_mag" in case.reference:
         required["force_mag"] = "add_to_owners"
     assert required.items() <= evaluate.entry(True).exchange.items()
     original = case.frames
-    rows = torch.tensor([0, 1, 2, 3, 3, 2, 1, 0])
+    rows = torch.tensor([0, 1, 2, 3, 3, 2, 1, 0], device=device)
     frames = AtomicFrames(
-        torch.as_tensor(original.positions)[:, rows],
-        torch.as_tensor(original.atom_types)[rows],
+        torch.as_tensor(original.positions, device=device)[:, rows],
+        torch.as_tensor(original.atom_types, device=device)[rows],
         pbc=True,
-        cell=torch.as_tensor(original.cell),
+        cell=torch.as_tensor(original.cell, device=device),
         conditions={
-            name: torch.as_tensor(data.values)[:, rows]
+            name: torch.as_tensor(data.values, device=device)[:, rows]
             for name, data in original.conditions.items()
         },
     )
     source = [7 - j for i in range(4) for j in range(4) if i != j]
     actual = evaluate(
         frames,
-        offsets=torch.arange(5) * 3,
-        source=torch.tensor(source),
-        image_shifts=torch.zeros(len(source), 3, dtype=torch.int64),
+        offsets=torch.arange(5, device=device) * 3,
+        source=torch.tensor(source, device=device),
+        image_shifts=torch.zeros(len(source), 3, dtype=torch.int64, device=device),
         partition=_ReverseCopies(),
     )
     for name, expected in case.reference.items():
         torch.testing.assert_close(
-            actual[name], torch.as_tensor(expected), rtol=1e-10, atol=1e-10
+            actual[name],
+            torch.as_tensor(expected, device=device),
+            rtol=1e-10,
+            atol=1e-10,
         )
     if "force_mag" in actual:
         assert actual.valid("force_mag").tolist() == [[True, False, True, False]]

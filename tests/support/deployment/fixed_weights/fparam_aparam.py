@@ -55,8 +55,9 @@ def main() -> None:
     coord, box, atype, fparam, aparam = oxygen_inputs()
     source = read_weights(INFERENCE / "fparam_aparam.json")
     conditioned = _with_default(source, fparam)
-    freeze(source_model(source), archive)
-    freeze(source_model(conditioned), default_archive)
+    # The TTM fixtures interpret the atomic input as thermal energy or temperature.
+    freeze(source_model(source), archive, aparam_units=("eV",))
+    freeze(source_model(conditioned), default_archive, aparam_units=("K",))
 
     with open_session(archive) as session:
         explicit = predict(session, coord, box, atype, fparam=fparam, aparam=aparam)

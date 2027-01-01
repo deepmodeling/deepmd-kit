@@ -144,7 +144,7 @@ def test_dpa4_embedding_exclusions_and_padding(dpa4_checkpoint: Path) -> None:
     )
     assert not actual["descriptor"][1, -1].any() and not atomic[1, -1].any()
 
-    model = build(normalize_model(_DPA4_CONFIG)).to(torch.float64)
+    model = build(normalize_model(_DPA4_CONFIG)).to(device="cpu", dtype=torch.float64)
     perturb_weights(model, seed=3, scale=0.05)
     types = torch.from_numpy(_ATYPES)
     graph = build_neighbor_graph(

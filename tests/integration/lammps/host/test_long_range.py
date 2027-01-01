@@ -13,6 +13,7 @@ from tests.cases.data import (
     water,
 )
 from tests.integration.lammps.fixtures.launch import (
+    run_mpi,
     run_pair,
 )
 from tests.integration.lammps.fixtures.models import (
@@ -170,12 +171,22 @@ def test_cluster_deviation(water_data: dict[str, Path], tmp_path: Path) -> None:
 
 
 @pytest.mark.mpi
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_uncompressed_cluster(water_data: dict[str, Path], ranks: int) -> None:
+    """Both layouts return global virial and forces for the open cluster."""
+    run_mpi("cluster", ranks, water_data["metal"], CLUSTER)
+
+
+@pytest.mark.mpi
 def test_uncompressed_mpi_rejected(water_data: dict[str, Path]) -> None:
+    """The domain entry cannot supply the requested atomic virials."""
     run_pair(
         water_data["metal"],
         CLUSTER,
         args=["--boundary", "f f f"],
-        diagnostic="no external-neighbor entry for this device",
+        diagnostic=(
+            "No external-neighbor entry supports the device, boundary and requested outputs."
+        ),
     )
 
 

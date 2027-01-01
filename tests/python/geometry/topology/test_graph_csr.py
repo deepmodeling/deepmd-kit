@@ -84,11 +84,15 @@ def test_permutation_csr_keeps_dynamic_extents(dtype: torch.dtype) -> None:
     index = torch.tensor([[2, 0, 1, 2, 0], [2, 1, 0, 0, 1]], dtype=dtype)
     mask = torch.tensor([True, False, True, True, False])
     traced = make_fx(views, tracing_mode="symbolic")(torch.empty(35), index, mask)
+    compiled = torch.compile(views, backend="eager", fullgraph=True)
     # Both endpoints have repeated keys and an active row beyond the trace extent.
     index[index == 2] = 511
     for count in (5, 0):
         edges, valid = index[:, :count], mask[:count]
-        dst, dptr, src, sptr, order, ptr = traced(torch.empty(512), edges, valid)
+        nodes = torch.empty(512)
+        expected_views = traced(nodes, edges, valid)
+        torch.testing.assert_close(compiled(nodes, edges, valid), expected_views)
+        dst, dptr, src, sptr, order, ptr = expected_views
         validate_graph_csr_for_export(
             edges, valid, dst, dptr, src, sptr, node_count=512, destination_sorted=False
         )

@@ -48,6 +48,8 @@ def _freeze(args: argparse.Namespace) -> None:
             args.checkpoint,
             args.output,
             task=args.task,
+            fparam_units=args.fparam_units,
+            aparam_units=args.aparam_units,
             compression="required" if args.compress else "off",
             charge_spin=args.charge_spin,
             training_script=args.training_script,
@@ -84,6 +86,15 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         freeze,
         help="Task name or alias, required for multi-task checkpoints.",
     )
+    for name in ("fparam", "aparam"):
+        freeze.add_argument(
+            f"--{name}-units",
+            action="extend",
+            nargs="+",
+            metavar="UNIT",
+            help=f"Declare one unit per {name} column in training order, "
+            "without converting values. Omit for unspecified units.",
+        )
     freeze.add_argument(
         "--compress",
         action="store_true",

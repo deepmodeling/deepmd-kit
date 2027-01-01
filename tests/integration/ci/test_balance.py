@@ -26,6 +26,16 @@ def test_balance_whole_files_on_the_critical_path() -> None:
     assert assign_shards(files, costly, Capacity(2)) == single
 
 
+def test_independent_case_estimate() -> None:
+    """A new parameter inherits the file's measured cost before the suite median."""
+    old, new = "freeze.py::test_model[0]", "freeze.py::test_model[1]"
+    groups = {old: [old], new: [new], "other.py": ["a", "b", "c"]}
+    timings = Timings({old: 100, "a": 1, "b": 1, "c": 1})
+    shards = assign_shards(groups, timings, Capacity(2, critical_path=110))
+    assert len(shards) == 2
+    assert all((old in shard) != (new in shard) for shard in shards)
+
+
 def test_joint_capacity() -> None:
     """Only dependent workers queue again, even with a single slot per pool."""
     files = {"a": ["a"], "b": ["b"]}

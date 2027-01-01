@@ -74,17 +74,17 @@ class Program:
 def sample_frames(
     evaluate: Evaluator, *, periodic: bool, verify: bool = False
 ) -> AtomicFrames:
-    """Construct trace and verification inputs within the site's width limits."""
+    """Vary the slot width independently of the real atom count."""
     target = evaluate.target.device
     calculation = evaluate.computation
     cutoff = calculation.cutoff
     type_count = len(calculation.type_map) if calculation.type_map is not None else 1
-    minimum = max(1, calculation.min_frame_size)
-    width = min(4, calculation.max_frame_size or 4)
-    if width < minimum:
+    minimum = calculation.min_frame_size
+    maximum = calculation.max_frame_size
+    if maximum is not None and maximum < minimum:
         raise ValueError(f"Insufficient frame capacity for {minimum} real atoms")
-    if verify and width > minimum:
-        width -= 1
+    capacity = max(4, minimum + 1)
+    width = capacity - int(verify)
     if (cutoff is not None and cutoff <= 0) or type_count < 1:
         raise ValueError(
             "Expected a positive cutoff and a nonempty type map when given"
@@ -102,17 +102,24 @@ def sample_frames(
         dtype=dtype,
         device=target,
     )
-    types = torch.arange(8, device=target, dtype=torch.int64).reshape(2, 4) % type_count
+    extra = capacity - positions.shape[1]
+    if extra > 0:
+        steps = torch.arange(1, extra + 1, device=target, dtype=dtype)
+        positions = torch.cat((positions, positions[:, -1:] + steps[:, None]), dim=1)
+    indices = torch.arange(2 * capacity, device=target, dtype=torch.int64)
+    types = indices.reshape(2, capacity) % type_count
     slots = evaluate.neighbor_slots
     if slots is not None and len(slots) > 1:
         # Include a source type with a physical column even for sparse quotas.
         types[:, 1] = max(range(len(slots)), key=slots.__getitem__)
+    if maximum is not None:
+        types[:, maximum:] = -1
     cell = None
     if periodic:
         precision = evaluate.frame_requirements.precision.get("cell")
         cell_dtype = getattr(torch, precision) if precision else dtype
         cell = torch.eye(3, device=target, dtype=cell_dtype).repeat(2, 1, 1)
-        side = 2 * cutoff if cutoff is not None else 4.0
+        side = (2 * cutoff if cutoff is not None else 4.0) + extra * scale
         cell *= side
         positions[1, 2, 0] = side / scale - 0.4
     return AtomicFrames(
@@ -138,7 +145,10 @@ def _conditioned_frames(
             types = evaluate.computation.type_map
             if types is not None:
                 frames = replace(
-                    frames, atom_types=frames.atom_types % (len(types) - 1)
+                    frames,
+                    atom_types=torch.where(
+                        frames.atom_types >= 0, frames.atom_types % (len(types) - 1), -1
+                    ),
                 )
             values[name] = positions[:, :2] + positions.new_tensor([0.5, 0.2, 0.7])
         elif name == "charge_spin":
@@ -169,7 +179,7 @@ def _conditioned_frames(
 
 
 def verification_frames(evaluate: Evaluator, *, periodic: bool) -> AtomicFrames:
-    """Use a different atom count from the trace to catch specialization."""
+    """Use a different slot width from the trace to catch specialization."""
     return _conditioned_frames(
         sample_frames(evaluate, periodic=periodic, verify=True),
         evaluate,
@@ -194,9 +204,9 @@ def _selected_args(
         nf, width
     )[:, :-1]
     capacities = types.new_tensor(slots)
-    kinds = types[:, 1:] if len(slots) > 1 else torch.zeros_like(dst)
+    kinds = types[:, 1:].clamp_min(0) if len(slots) > 1 else torch.zeros_like(dst)
     column = capacities.cumsum(0)[kinds] - 1
-    present = capacities[kinds] > 0
+    present = (types[:, :-1] >= 0) & (types[:, 1:] >= 0) & (capacities[kinds] > 0)
     index = (dst * count + column)[present]
     source[index] = (dst + 1)[present]
     if frames.pbc:
@@ -347,12 +357,9 @@ def _compile(
     limit = torch.iinfo(torch.int64).max // (3 * frames.positions.element_size())
     nframes = 1 if domain else torch.export.Dim("frames", min=1, max=limit)
     minimum = 0 if domain else max(1, evaluate.computation.min_frame_size)
-    maximum = limit if domain else evaluate.computation.max_frame_size
-    natoms = (
-        torch.export.Dim.STATIC
-        if maximum == minimum
-        else torch.export.Dim("atoms", min=minimum, max=maximum)
-    )
+    # A frame needs a slot for each real atom, but vacancies can extend
+    # its storage beyond any upper bound on the number of real atoms.
+    natoms = torch.export.Dim("atoms", min=minimum, max=limit if domain else None)
     args = [frames.positions, frames.atom_types]
     shapes = [{0: nframes, 1: natoms}, {0: nframes, 1: natoms}]
     if frames.cell is not None:

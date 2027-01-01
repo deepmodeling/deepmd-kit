@@ -29,7 +29,7 @@ def suite(
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     for name in ("GITHUB_OUTPUT", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
         monkeypatch.delenv(name, raising=False)
-    pytester.makeini("[pytest]\nmarkers =\n    cpu_ci\n    cuda_ci\n")
+    pytester.makeini("[pytest]\nmarkers =\n    cpu_ci\n    cuda_ci\n    shard_group\n")
     tests = pytester.path / "checks"
     tests.mkdir()
     (tests / "test_force.py").write_text(
@@ -225,3 +225,61 @@ def test_exact_suite(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
     assignment["shards"] = [other]
     with pytest.raises(ValueError, match="selection"):
         verify_suite(plan, artifact, assignment, [report])
+
+
+def test_fixture_groups(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
+    """Share each parameter's setup and reject changes outside a worker's subset."""
+    root, plan, artifact = suite
+    job = (root, plan, artifact, "science")
+    source = root / "checks/test_force.py"
+    source.write_text(
+        "import pytest\n"
+        "@pytest.fixture(scope='module', params=[\n"
+        "    pytest.param(8, marks=pytest.mark.shard_group('small')),\n"
+        "    pytest.param(64, marks=pytest.mark.shard_group('large'))],\n"
+        "    ids=['8', 'wide::64'])\n"
+        "def width(request: pytest.FixtureRequest) -> int: return request.param\n"
+        "def test_force(width: int) -> None: assert width > 0\n"
+        "def test_energy(width: int) -> None: assert width > 0\n"
+        "@pytest.mark.shard_group\n"
+        "def test_independent() -> None: pass\n"
+    )
+    plan["targets"]["portable"]["suites"]["science"]["paths"] = ["checks/test_force.py"]
+    initial = tmp_path / "initial"
+    assert run_suite(*job, initial) == 0
+    collection = json.loads((initial / "assignment.json").read_bytes())
+    single = json.loads((initial / "report-1.json").read_bytes())
+    history = verify_suite(plan, artifact, collection, [single])["history"]
+    history["timings"]["seconds"] = dict.fromkeys(single["selected"], 30)
+    cache = tmp_path / "history.json"
+    cache.write_text(json.dumps(history))
+    split = tmp_path / "split"
+    assert run_suite(*job, split, history=cache, slots=4) == 0
+    assignment = json.loads((split / "assignment.json").read_bytes())
+    assert sorted(map(len, assignment["shards"])) == [1, 2, 2]
+    reports = []
+    for shard, nodes in enumerate(assignment["shards"], 1):
+        if len(nodes) == 2:
+            assert len({node.partition("[")[2] for node in nodes}) == 1
+        output = split / str(shard)
+        assert run_suite(*job, output, assignment=assignment, shard=shard) == 0
+        reports.append(json.loads((output / f"report-{shard}.json").read_bytes()))
+    assert verify_suite(plan, artifact, assignment, reports)["passed"] == 5
+
+    swapped = [nodes.copy() for nodes in assignment["shards"]]
+    swapped[0][0], swapped[1][0] = swapped[1][0], swapped[0][0]
+    with pytest.raises(ValueError, match="split group"):
+        verify_suite(plan, artifact, assignment | {"shards": swapped}, reports)
+
+    # A collection missing a sibling case still describes a complete partition
+    # of its own IDs. Each worker must compare it with the file it discovers.
+    path = "checks/test_force.py"
+    extra = f"{path}::test_independent"
+    assignment["discovered"][path] = [
+        entry for entry in assignment["discovered"][path] if entry[0] != extra
+    ]
+    assignment["collected"][path].remove(extra)
+    del assignment["groups"][extra]
+    assignment["shards"].remove([extra])
+    status = run_suite(*job, tmp_path / "changed", assignment=assignment, shard=1)
+    assert status == pytest.ExitCode.USAGE_ERROR

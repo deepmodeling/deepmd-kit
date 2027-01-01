@@ -21,7 +21,7 @@ For example, a raw `se_atten` section can omit `smooth_type_embedding`
 and `set_davg_zero`. The training defaults can differ from those of a
 direct constructor and change the cutoff weighting. A named
 model returns `TaskModels` with its declared task order and shared
-parameters. An ordinary model returns one module. See `dpmodel/builder.py`
+parameters. An ordinary model returns one module. See `dpmodel/assembly/build.py`
 for construction, `dpmodel/composition/models/` for the output models and
 `dpmodel/composition/terms/` for the terms contributing to each total.
 
@@ -245,6 +245,23 @@ with h5py.File("features.hdf5") as data:
 The input has no padding and every center is defined. For other
 descriptors, inspect each embedding's `type_map`, `virtual_rows` and
 `padding_row` before indexing it.
+
+## Register a complete model
+
+Use `deepmd.components.model` for a class that owns the composition.
+Set `model.type` to the registered name. The declaration's field factory
+defines the options for this model, and the class method `from_config`
+constructs the model from the resolved definition. A class that inherits
+`DPModel` can reuse its neighborhood selection and atomic reductions.
+
+For a working package, see `tests/integration/packaging/extension/`.
+Its `paired_model` combines a descriptor and a two-channel readout.
+The model's `average` option selects a mean or sum over contributing
+sites for each channel. The package must be installed to restore the
+model from a `.pt` checkpoint. A frozen `.pt2` can run without the package
+when the exported computation uses only operators supplied by PyTorch
+and DeePMD-kit. Freezing rejects a program that still calls an operator
+provided by the extension.
 
 ## Verify the implementation
 

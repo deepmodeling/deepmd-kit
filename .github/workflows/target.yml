@@ -453,20 +453,24 @@ jobs:
     name: Freeze (LAMMPS)
     needs: build_wheel
     if: contains(fromJSON(needs.build_wheel.outputs.spec).clients, 'lammps')
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.build_wheel.outputs.spec).lammps_groups }}
     runs-on: *runner
     timeout-minutes: 360
     steps:
       - *checkout
       - *install-freezer
-      - run: python -m tools.ci.clients.programs lammps
+      - run: python -m tools.ci.clients.programs ${{ matrix.group }}
       - uses: actions/upload-artifact@v7
         with:
-          name: lammps-models-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+          name: lammps-models-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-${{ matrix.group }}
           path: models
           if-no-files-found: error
       - uses: ./.github/actions/record
         with:
-          consumer: freeze-lammps
+          consumer: freeze-${{ matrix.group }}
 
   test_lammps:
     name: ${{ inputs.target == 'portable' && 'LAMMPS' || 'Kokkos' }}
@@ -507,7 +511,8 @@ jobs:
       - *download-trained
       - uses: actions/download-artifact@v8
         with:
-          name: lammps-models-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+          pattern: lammps-models-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-*
+          merge-multiple: true
           path: models
       - run: tools/ci/clients/hosts.sh lammps
       - uses: ./.github/actions/record

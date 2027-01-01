@@ -18,6 +18,7 @@ from tools.ci.results.receipts import (
 )
 from tools.ci.scheduling.plan import (
     REPOSITORY,
+    program_groups,
     select_checks,
 )
 from tools.ci.testing.verify_suite import (
@@ -43,9 +44,18 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
         plan = select_checks(event, changes, targets)
         assert plan["targets"]["portable"]["source"] == "sdist"
         portable = plan["targets"]["portable"]
-        assert "dpa2" in portable["api_groups"]
+        api = set(portable["api_groups"])
+        host = set(portable["lammps_groups"])
+        assert {"se-tensor-three-body", "dpa2-dpa4-zbl"} <= api
+        assert host == {"lammps", "lammps-domain"}
+        assert api.isdisjoint(host)
+        assert set(program_groups("cpu-api", "portable")) == api
+        assert set(program_groups("lammps", "portable")) == api | host | {
+            "domain",
+            "trained",
+        }
         assert {"freeze-domain", "mpi-client", "cpu-api"} | {
-            f"freeze-{group}" for group in portable["api_groups"]
+            f"freeze-{group}" for group in api | host
         } <= set(portable["consumers"])
         clients = plan["targets"]["portable"]["suites"]
         assert {"lammps", "ipi"} <= clients.keys()
@@ -54,6 +64,8 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
             assert plan["targets"][target]["source"] == "snapshot"
             host = plan["targets"][target]["suites"]["lammps"]
             assert host["resource"] == "kokkos"
+            assert plan["targets"][target]["lammps_groups"] == ["lammps"]
+            assert program_groups("lammps", target) == ("lammps",)
             assert host["required"][0].endswith("test_domain_migration[cuda]")
             assert {"mpi", "cuda-api"} <= set(plan["targets"][target]["consumers"])
     request = {**event, "name": "pull_request"}

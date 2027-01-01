@@ -49,7 +49,7 @@ enum DP_StatusCode {
  * output in this domain. It is zero for a rejection from another domain.
  * DP_ABI_MISMATCH leaves the entire structure untouched.
  */
-typedef struct {
+typedef struct DP_Error {
   char* message;
   uint64_t capacity;
   uint64_t required;
@@ -58,7 +58,7 @@ typedef struct {
 
 enum DP_DeviceKind { DP_CPU = 0, DP_CUDA = 1 };
 
-typedef struct {
+typedef struct DP_Device {
   int32_t kind;
   int32_t index;
 } DP_Device;
@@ -69,7 +69,7 @@ typedef struct {
  * submission selects the session device's current stream. The caller orders
  * production of every input and previous use of every buffer before it.
  */
-typedef struct {
+typedef struct DP_Stream {
   DP_Device device;
   void* handle;
 } DP_Stream;
@@ -86,7 +86,7 @@ enum DP_DataType {
  * Shapes and strides count elements. NULL strides denote contiguous row-major
  * storage. Zero strides are allowed for reads. accessible_bytes starts at data.
  */
-typedef struct {
+typedef struct DP_Layout {
   DP_Device device;
   int32_t dtype;
   uint32_t rank;
@@ -95,12 +95,12 @@ typedef struct {
   uint64_t accessible_bytes;
 } DP_Layout;
 
-typedef struct {
+typedef struct DP_View {
   const void* data;
   DP_Layout layout;
 } DP_View;
 
-typedef struct {
+typedef struct DP_Buffer {
   void* data;
   DP_Layout layout;
 } DP_Buffer;
@@ -131,7 +131,7 @@ typedef struct {
  * and required presence checks may synchronize with the host. Declared
  * defaults are resident on the device.
  */
-typedef struct {
+typedef struct DP_Input {
   const char* name;
   DP_View values;
   const DP_View* frame_present;
@@ -167,7 +167,7 @@ typedef struct {
  * memory. Device producers guarantee finite occupied positions, nonsingular
  * cells and in-range types on occupied slots.
  */
-typedef struct {
+typedef struct DP_Frames {
   const DP_View* positions;
   DP_View atom_types;
   DP_View pbc;
@@ -179,13 +179,13 @@ typedef struct {
 } DP_Frames;
 
 /** Half-open interval of valid indices for one condition column. */
-typedef struct {
+typedef struct DP_IndexRange {
   int64_t begin;
   int64_t end;
 } DP_IndexRange;
 
 /** Ordered names of the channels on a single logical axis. */
-typedef struct {
+typedef struct DP_ChannelLabels {
   const char* const* names;
   uint64_t count;
 } DP_ChannelLabels;
@@ -193,8 +193,10 @@ typedef struct {
 /** Logical axes of one frame. Equal-width batches prepend a frame axis.
  * For a single atom or point axis with corresponding offsets, omit the
  * frame axis and use the combined row count at that axis.
- * Fixed channel counts are decimal strings. A unit may be absent. */
-typedef struct {
+ * Fixed channel counts are decimal strings. A null unit means unspecified.
+ * For fparam and aparam inputs, a non-null unit lists one nonempty unit
+ * per column in order, separated by commas. "1" denotes dimensionless. */
+typedef struct DP_Quantity {
   const char* name;
   const char* unit;
   int32_t dtype;
@@ -234,7 +236,7 @@ enum DP_LayoutKind {
 };
 enum DP_Exchange { DP_NO_EXCHANGE = 0, DP_ADD_TO_OWNERS = 1, DP_FRAME_SUM = 2 };
 
-typedef struct {
+typedef struct DP_EntryInfo {
   const char* entry_id;
   int32_t device_kind;
   int32_t boundary;
@@ -262,7 +264,7 @@ typedef struct {
   const int64_t* neighbor_slots;
 } DP_EntryInfo;
 
-typedef struct {
+typedef struct DP_ProgramInfo {
   const char* identity;
   /** NULL for an unnamed task. */
   const char* task;
@@ -284,7 +286,7 @@ typedef struct {
 
 /** Each omitted buffer is managed by the result. Supplied buffers are
  * exclusive and must not overlap any live inputs or other output buffers. */
-typedef struct {
+typedef struct DP_OutputRequest {
   const char* name;
   const DP_Buffer* values_buffer;
   const DP_Buffer* valid_buffer;
@@ -314,7 +316,7 @@ typedef struct {
  * guarantee offsets, frame membership, image shifts and, for DP_SELECTED,
  * column order, occupancy and type segments before submission.
  */
-typedef struct {
+typedef struct DP_Neighbors {
   DP_View offsets;
   DP_View source;
   DP_View image_shifts;
@@ -381,7 +383,7 @@ typedef struct DP_Partition {
                      DP_Status* group_status);
 } DP_Partition;
 
-typedef struct {
+typedef struct DP_Call {
   DP_Frames frames;
   const DP_Neighbors* neighbors;
   const DP_Partition* partition;
@@ -401,7 +403,7 @@ typedef struct {
  * Each supplied frame boundary array is copied into the result. All outputs
  * borrow the same immutable CPU DP_INT64 views, NULL for omitted offsets.
  */
-typedef struct {
+typedef struct DP_OutputView {
   DP_Quantity definition;
   DP_View values;
   const DP_View* valid;
@@ -490,7 +492,7 @@ DP_API DP_Status dp_close(DP_Program* program, DP_Error* error);
  * The scale must be finite and positive. CUDA requires an explicit stream
  * on the device shared by all inputs, outputs and the error flag.
  */
-typedef struct {
+typedef struct DP_Comparison {
   const char* quantity;
   const DP_View* members;
   uint64_t member_count;
@@ -501,7 +503,7 @@ typedef struct {
 } DP_Comparison;
 
 /** Exclusive DP_FLOAT64 and DP_BOOL buffers with the shape of the mask. */
-typedef struct {
+typedef struct DP_Destination {
   DP_Buffer values;
   DP_Buffer valid;
   /**

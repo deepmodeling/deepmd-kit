@@ -778,14 +778,18 @@ def test_cuda_invalid_frame_counts(
 @pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
-def test_cuda_frame_count_diagnostics() -> None:
+@pytest.mark.parametrize("method", ["dense", "nv"])
+def test_cuda_frame_count_diagnostics(method: str) -> None:
     """Distinguish an invalid frame from an incorrect batch total."""
     coord = torch.zeros((2, 3), device="cuda")
     atype = torch.zeros(2, dtype=torch.int64, device="cuda")
-    for counts, message in (([3, -1], "nonnegative"), ([2**32 + 2], r"sum\(n_node\)")):
-        with pytest.raises(RuntimeError, match=message):
+    for counts, message in (
+        ([3, -1], "nonnegative frame counts"),
+        ([2**32 + 2], r"sum\(n_node\).*do not sum to 2"),
+    ):
+        with pytest.raises(ValueError, match=message):
             build_ragged_neighbor_graph(
-                "nv", coord, atype, atype.new_tensor(counts), None, 2.5, None
+                method, coord, atype, atype.new_tensor(counts), None, 2.5, None
             )
 
 

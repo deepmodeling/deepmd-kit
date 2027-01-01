@@ -44,6 +44,8 @@ from tests.support.deployment.artifacts.responses import (
     assert_energy_response,
 )
 
+pytestmark = pytest.mark.shard_group
+
 
 @pytest.mark.cpu_ci
 @pytest.mark.parametrize("compress", [False, True])
