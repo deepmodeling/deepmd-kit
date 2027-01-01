@@ -357,19 +357,14 @@ def test_hybrid_slot_policy_round_trip() -> None:
 
     record = model.serialize()
     for data, expected in (({**record, "@version": 1}, retained), (record, vacant)):
-        model.load_state_dict(DescrptHybrid.deserialize(data).state_dict())
-        # Updating only the parameters preserves the loaded slot layout.
-        model.load_state_dict(dict(model.named_parameters()), strict=False)
-        actual = model.call_graph(graph, atype.flatten()).invariant
+        restored = DescrptHybrid.deserialize(data).to(env.DEVICE)
+        # Equal weights can belong to models with distinct slot layouts.
+        restored.load_state_dict(model.state_dict())
+        actual = restored.call_graph(graph, atype.flatten()).invariant
         torch.testing.assert_close(actual[:, : child.get_dim_out()], expected[0])
-
-    reference = DPDescrptHybrid.deserialize(record)
-    dense = reference.call(
-        coord.cpu().numpy(), atype.cpu().numpy(), np.array([[[1, -1], [0, -1]]])
-    )[0][0]
-    np.testing.assert_allclose(
-        actual.detach().cpu().numpy(), dense, rtol=1e-7, atol=1e-6, equal_nan=False
-    )
+        slots = atype.new_tensor([[[1, -1], [0, -1]]])
+        dense = restored(coord, atype, slots)[0][0]
+        torch.testing.assert_close(actual, dense, rtol=1e-7, atol=1e-6)
 
 
 def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:

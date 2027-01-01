@@ -26,27 +26,31 @@ class DescrptHybrid(DescriptorModule, DescrptHybridDP):
     manages_amp: ClassVar[bool] = True
     _descriptor_amp_context = staticmethod(descriptor_amp_context)
 
-    finetune_constants = ("_child_cutoffs",)
-
-    def _save_to_state_dict(
-        self, destination: dict, prefix: str, keep_vars: bool
-    ) -> None:
-        super()._save_to_state_dict(destination, prefix, keep_vars)
-        if self._child_cutoffs:
-            destination[prefix + "_child_cutoffs"] = torch.tensor(
-                True, dtype=torch.bool, device="cpu"
-            )
+    @property
+    def finetune_constants(self) -> tuple[str, ...]:
+        """Slot indices follow the target descriptor's ordered quotas."""
+        if self.nlist_cut_idx is None:
+            return ()
+        return tuple(f"nlist_cut_idx.{i}" for i in range(len(self.nlist_cut_idx)))
 
     def _load_from_state_dict(
         self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
     ) -> None:
-        # Every bounded hybrid stores one index table per child. A partial
-        # weight update without that layout leaves the slot policy intact.
-        if self.nlist_cut_idx is not None and all(
-            f"{prefix}nlist_cut_idx.{i}" in state_dict
-            for i in range(len(self.nlist_cut_idx))
-        ):
-            self._child_cutoffs = bool(state_dict.pop(prefix + "_child_cutoffs", False))
+        # Equal table lengths do not imply equal per-species slot assignments.
+        for name in self.finetune_constants:
+            saved = state_dict.get(prefix + name)
+            if saved is None:
+                continue
+            indices = self.get_buffer(name)
+            if (
+                not isinstance(saved, torch.Tensor)
+                or saved.dtype != indices.dtype
+                or not torch.equal(saved, indices.to(saved.device))
+            ):
+                raise ValueError(
+                    f"Checkpoint indices at {prefix + name!r} disagree with the "
+                    "hybrid descriptor's neighbor quotas."
+                )
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _shared_children(

@@ -10,6 +10,9 @@ from typing import (
 
 import torch
 
+from deepmd.checkpoint.definition import (
+    checkpoint_descriptor,
+)
 from deepmd.config.factory import (
     expand_model_composition,
 )
@@ -19,9 +22,6 @@ from deepmd.dpmodel.atomic_model.linear_atomic_model import (
 )
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
-)
-from deepmd.execution.bindings.factory import (
-    checkpoint_descriptor,
 )
 from deepmd.execution.descriptors.base_descriptor import (
     NeighborSelectionState,
@@ -60,7 +60,7 @@ def finetune_definition(
     params: dict[str, Any],
     rule: FinetuneRuleItem,
 ) -> dict[str, Any]:
-    """Build input widths from the selected descriptor, leaving target tables intact."""
+    """Bind inherited neighborhoods and input widths to the target composition."""
     prefix = f"model.{rule.model_branch}.atomic_model."
     script = expand_model_composition(source.task_params[rule.model_branch])
     children = {
@@ -92,6 +92,7 @@ def finetune_definition(
                 child.get("type_map", rule.source_types),
                 target.get("type_map", rule.type_map),
             ),
+            source=child["descriptor"],
         )
         return {**target, "descriptor": descriptor}
 

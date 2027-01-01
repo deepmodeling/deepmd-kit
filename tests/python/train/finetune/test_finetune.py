@@ -35,6 +35,7 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
+    restore_checkpoint_head,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -59,6 +60,9 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ....cases.data.columns import (
+    write_system,
+)
 from ....cases.data.water import (
     water_inputs,
 )
@@ -74,6 +78,7 @@ from ....cases.models.dpa4 import (
 )
 from ....cases.models.dpa4c import _config as dpa4c_model_config
 from ....cases.paths import (
+    REFERENCE,
     SYNTHETIC_THREE_TYPE_TABLE,
     WATER_TRAIN,
 )
@@ -142,6 +147,62 @@ def _subsample_data(src_dir: str, dst_dir: str, nframes: int = 2) -> None:
         if name.endswith(".npy"):
             arr = np.load(os.path.join(set_dir, name))
             np.save(os.path.join(set_dir, name), arr[:nframes])
+
+
+def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
+    """An unchanged hybrid retains the source slots through a training step."""
+    source = TrainingSource.load(
+        finetune_model=str(REFERENCE / "pt_expt" / "hybrid.pt")
+    )
+    coords = np.zeros((2, 6))
+    coords[:, 3] = [1.25, 5.0]
+    data = write_system(
+        tmp_path / "cn",
+        np.array([0, 1]),
+        [
+            {
+                "box": np.tile(24 * np.eye(3).ravel(), (2, 1)),
+                "coord": coords,
+                "energy": np.zeros(2),
+                "force": np.zeros_like(coords),
+            }
+        ],
+    )
+    config = _make_config(data, source.model_params)
+    config["model"]["descriptor"]["list"][1]["trainable_ln"] = False
+
+    def predict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+        coord = torch.tensor(coords.reshape(2, 2, 3), device=DEVICE)
+        types = torch.tensor([[0, 1], [0, 1]], device=DEVICE)
+        result = model(coord, types)
+        energy = result["energy"].detach()
+        return {
+            "energy_difference": energy[1] - energy[0],
+            "force": result["force"].detach(),
+            "virial": result["virial"].detach(),
+        }
+
+    reference, _ = source.restore_finetune_model("Default")
+    expected = predict(reference.to(DEVICE))
+    with closing(Trainer(*resolve_training(config, source))) as trainer:
+        model = trainer.tasks["Default"].model
+        # Residual calibration shifts both energies by the same constant.
+        torch.testing.assert_close(predict(model), expected)
+        trainer.run()
+        updated = predict(model)
+        assert not torch.allclose(updated["force"], expected["force"])
+    restored, _, _ = restore_checkpoint_head("model.ckpt.pt")
+    torch.testing.assert_close(predict(restored.to(DEVICE)), updated)
+
+    # A deliberately changed cutoff uses the target's slot convention.
+    config["model"]["descriptor"]["list"][1]["rcut"] = 4.25
+    config["training"]["save_ckpt"] = "changed"
+    target = get_model(config["model"]).to(DEVICE)
+    target.load_state_dict(reference.state_dict())
+    with closing(Trainer(*resolve_training(config, source))) as trainer:
+        torch.testing.assert_close(
+            predict(trainer.tasks["Default"].model), predict(target)
+        )
 
 
 class TestEnergyModelDPA1(unittest.TestCase):

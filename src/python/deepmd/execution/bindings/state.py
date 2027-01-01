@@ -13,6 +13,10 @@ from typing import (
 
 import torch
 
+from deepmd.checkpoint.definition import (
+    MODEL_VERSION,
+    record_definition,
+)
 from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
 )
@@ -219,20 +223,6 @@ def _bind_group(
     return type(base).__name__
 
 
-def _checkpoint_branch(
-    model: torch.nn.Module, params: dict[str, Any]
-) -> dict[str, Any]:
-    """Record the effective property statistics mode for programmatic inputs."""
-    head = params.get("fitting_net")
-    if isinstance(head, dict) and getattr(model, "output_kind", None) == "property":
-        head = {
-            **head,
-            "distinguish_types": model.get_fitting_net().get_distinguish_types(),
-        }
-        return {**params, "fitting_net": head}
-    return params
-
-
 class ModelState(torch.nn.Module):
     """Registered model branches and their persistent checkpoint metadata.
 
@@ -352,16 +342,16 @@ class ModelState(torch.nn.Module):
         self.train_infos = state.get("train_infos", {"lr": 0, "step": 0})
 
     def _checkpoint_params(self) -> dict[str, Any]:
-        """Include the calibrated property statistics mode in each definition."""
+        """Include effective component settings in each task definition."""
         params = self.model_params
         if "model_dict" in params:
             branches = {
-                key: _checkpoint_branch(self.model[key], branch)
+                key: record_definition(self.model[key], branch)
                 for key, branch in params["model_dict"].items()
             }
             params = {**params, "model_dict": branches}
         elif not self.multi_task:
-            params = _checkpoint_branch(self.model[DEFAULT_TASK_KEY], params)
+            params = record_definition(self.model[DEFAULT_TASK_KEY], params)
         return params
 
     def record_observed_types(self, observed: dict[str, list[str] | None]) -> None:
@@ -389,6 +379,7 @@ class ModelState(torch.nn.Module):
 
     def get_extra_state(self) -> dict:
         state = {
+            "model_version": MODEL_VERSION,
             "model_params": self._checkpoint_params(),
             "train_infos": self.train_infos,
         }

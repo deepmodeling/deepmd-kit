@@ -112,6 +112,9 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
     has an empty run state. Keeping these distinct lets a weight edit retain
     the input layout without retaining a second copy of the model.
     """
+    from deepmd.checkpoint.definition import (
+        decode_definitions,
+    )
     from deepmd.execution.runtime import (
         torch,
     )
@@ -138,6 +141,7 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
                 f"Expected a dictionary of model branches in '{filename}'."
             )
         drop_inert_checkpoint_options(params)
+        decode_definitions(branches, extra.get("model_version", 3))
         frozen = {name for name, cfg in branches.items() if cfg.get("type") == "frozen"}
 
     return project_checkpoint_state(

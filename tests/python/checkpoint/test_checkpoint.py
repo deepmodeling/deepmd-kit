@@ -34,9 +34,35 @@ from ...cases.models.dpa4c import (
     _compressed_config,
     activate_blocks,
 )
+from ...cases.paths import (
+    REFERENCE,
+)
 from ...cases.training.checkpoints import (
     _build_model_and_params,
 )
+
+
+def test_hybrid_requires_saved_slot_cutoff(tmp_path: Path) -> None:
+    """A missing component definition in a current archive is not a v3 default."""
+    original = torch.load(
+        REFERENCE / "pt_expt" / "hybrid.pt", map_location="cpu", weights_only=True
+    )
+    term = original["model"]["_extra_state"]["model_params"]
+    model = {
+        "type": "linear_ener",
+        "type_map": term["type_map"],
+        "weights": "sum",
+        "models": [term],
+    }
+    state = ModelState(
+        {"cn": get_model(model)}, {"model_dict": {"cn": model}}
+    ).state_dict()
+    branch = state["_extra_state"]["model_params"]["model_dict"]["cn"]
+    assert branch["models"][0]["descriptor"].pop("_slot_cutoff") == "child"
+    path = tmp_path / "incomplete.pt"
+    torch.save(state, path)
+    with pytest.raises(ValueError, match=r"cn.*models\[0\]\.descriptor\._slot_cutoff"):
+        TrainingSource.from_path(str(path), mode="finetune")
 
 
 def test_checkpoint_requires_exact_case_for_ambiguous_tasks() -> None:

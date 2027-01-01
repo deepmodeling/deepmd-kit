@@ -10,6 +10,7 @@ from contextlib import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     Self,
 )
 
@@ -17,6 +18,7 @@ import array_api_compat
 import numpy as np
 
 from deepmd.components import (
+    canonical_descriptor_type,
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
@@ -53,6 +55,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 from deepmd.dpmodel.neighbor.nlist import (
     nlist_distinguish_types,
 )
+from deepmd.dpmodel.neighbor.update_sel import (
+    UpdateSel,
+)
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
@@ -71,13 +76,30 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.descriptor import (
         DescriptorOp,
     )
-    from deepmd.dpmodel.neighbor.update_sel import (
-        UpdateSel,
-    )
     from deepmd.dpmodel.nn.expert_route import (
         ExpertCondition,
         ExpertScenario,
     )
+
+
+class _SlotLayout(UpdateSel):
+    """Collect the ordered selection rules declared by each descriptor block."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks: list[tuple[float, list[int]]] = []
+
+    def capacity(
+        self,
+        config: dict,
+        *,
+        mixed_type: bool,
+        field: str = "sel",
+        cutoff: str = "rcut",
+    ) -> int | list[int]:
+        sel = config[field]
+        self.blocks.append((config[cutoff], self._slot_layout(sel, mixed_type, config)))
+        return sel
 
 
 def _nlist_distances(coord_ext: Array, nlist: Array) -> Array:
@@ -139,10 +161,12 @@ class DescrptHybrid(BaseDescriptor):
         Defaults for child dictionaries. Explicit child values take precedence.
         All children use the same type indices. Named element orders must
         agree, and children without element names use the shared row order.
+    slot_cutoff
+        Radius used to fill bounded slots before evaluating the child switch.
+        A parent slot carries the neighbor type even outside the child radius.
     """
 
     _descriptor_base = BaseDescriptor
-    _child_cutoffs = False
     _descriptor_amp_context = staticmethod(nullcontext)
 
     def __init__(
@@ -150,6 +174,8 @@ class DescrptHybrid(BaseDescriptor):
         list: list[BaseDescriptor | dict[str, Any]],
         type_map: list[str] | None = None,
         ntypes: int | None = None,
+        *,
+        slot_cutoff: Literal["parent", "child"] = "child",
     ) -> None:
         super().__init__()
         if not list:
@@ -199,15 +225,17 @@ class DescrptHybrid(BaseDescriptor):
             child.get_sel() for child in self.descrpt_list if not child.mixed_types()
         ]
         self._type_capacities = np.max(by_type, axis=0).tolist() if by_type else []
+        if slot_cutoff not in ("parent", "child"):
+            raise ValueError(
+                f"Expected 'parent' or 'child' for the hybrid slot cutoff, got {slot_cutoff!r}."
+            )
+        self.slot_cutoff = slot_cutoff
         # A full-neighborhood child cannot use finite slice indices.
         if self.requires_full_neighbors():
+            self.slot_cutoff = "child"
             self.nlist_cut_idx = None
             self.sel_no_mixed_types = None
             return
-        parent_rcut = self.get_rcut()
-        self._child_cutoffs = any(
-            child.get_rcut() < parent_rcut for child in self.descrpt_list
-        )
         starts = np.cumsum([0, *self._type_capacities[:-1]]) if by_type else []
         self.sel_no_mixed_types = (
             self._type_capacities if by_type and self.mixed_types() else None
@@ -345,9 +373,7 @@ class DescrptHybrid(BaseDescriptor):
         if scenario.charge_spin is None and self.router_reads_state():
             scenario = scenario.with_frame_state(self)
         merged = [child.merge_experts(scenario) for child in self.descrpt_list]
-        result = type(self)(list=merged)
-        result._child_cutoffs = self._child_cutoffs
-        return result
+        return type(self)(list=merged, slot_cutoff=self.slot_cutoff)
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
@@ -361,7 +387,7 @@ class DescrptHybrid(BaseDescriptor):
         Slots beyond a child's own cutoff can still contribute through their
         normalized channels even when the switch vanishes.
         """
-        if self._child_cutoffs or self.nlist_cut_idx is None:
+        if self.slot_cutoff == "child":
             return tuple(child.get_rcut() for child in self.descrpt_list)
         return (self.get_rcut(),) * len(self.descrpt_list)
 
@@ -774,7 +800,19 @@ class DescrptHybrid(BaseDescriptor):
         return _combine_features(features)
 
     @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def slot_layout(
+        cls, config: dict
+    ) -> tuple[list[str], list[tuple[float, list[int]]]]:
+        """Identify child order, radii and quotas independently of trainability."""
+        layout = _SlotLayout()
+        cls.update_sel(config, layout)
+        children = [
+            canonical_descriptor_type(child["type"]) for child in config["list"]
+        ]
+        return children, layout.blocks
+
+    @classmethod
+    def update_sel(cls, config: dict, selector: UpdateSel) -> dict:
         """Resolve each child with its own cutoff and type grouping."""
         children = [
             cls._descriptor_base.resolve_selection(child, selector.child("list", i))
@@ -786,7 +824,7 @@ class DescrptHybrid(BaseDescriptor):
         return {
             "@class": "Descriptor",
             "type": "hybrid",
-            "@version": 2 if self._child_cutoffs else 1,
+            "@version": 2 if self.slot_cutoff == "child" else 1,
             "list": [descrpt.serialize() for descrpt in self.descrpt_list],
         }
 
@@ -800,7 +838,7 @@ class DescrptHybrid(BaseDescriptor):
             )
         version = data["@version"]
         check_version_compatibility(version, 2, 1)
-        obj = cls(list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]])
-        if version == 1:
-            obj._child_cutoffs = False
-        return obj
+        return cls(
+            list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]],
+            slot_cutoff="parent" if version == 1 else "child",
+        )
