@@ -300,7 +300,8 @@ def test_training_coefficients() -> None:
 
     for field, value in (
         ("zero_stage", True),
-        ("zero_stage", 4),
+        ("zero_stage", 2),
+        ("zero_stage", 3),
         ("ema_decay", False),
         ("ema_ckpt_keep", True),
         ("tensorboard_freq", 0),

@@ -17,14 +17,6 @@ from typing import (
 import numpy as np
 import torch
 
-try:
-    from torch.distributed.tensor import (
-        DTensor,
-        Replicate,
-    )
-except ImportError:
-    DTensor = ()
-
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
@@ -265,15 +257,9 @@ class GramNewtonSchulz:
 
     @staticmethod
     def _gram(blocks: list[torch.Tensor], sizes: list[int]) -> torch.Tensor:
-        """Keep independent batch shards and form complete square matrices."""
+        """Form the square Gram matrices for all blocks."""
         if len(blocks) == 1:
-            gram = torch.bmm(blocks[0], blocks[0].mT)
-            if isinstance(gram, DTensor):
-                placements = [
-                    p if p.is_shard(0) else Replicate() for p in gram.placements
-                ]
-                gram = gram.redistribute(placements=placements)
-            return gram
+            return torch.bmm(blocks[0], blocks[0].mT)
         m = blocks[0].shape[1]
         gram = blocks[0].new_empty((sum(sizes), m, m))
         for x, g in zip(blocks, gram.split(sizes), strict=True):
@@ -340,10 +326,7 @@ class GramNewtonSchulz:
             if transform is None:
                 # Q_k = Z_k + a * I
                 transform = poly
-                # A distributed diagonal can be a copy even on a batch shard.
-                # Every local square is complete, so its diagonal aliases storage.
-                local = poly.to_local() if isinstance(poly, DTensor) else poly
-                local.diagonal(dim1=-2, dim2=-1).add_(_GRAM_DIAGONAL[idx])
+                transform.diagonal(dim1=-2, dim2=-1).add_(_GRAM_DIAGONAL[idx])
             else:
                 # Q_k = Q_{k-1} @ (Z_k + a * I) = a * Q_{k-1} + Q_{k-1} @ Z_k
                 transform = torch.baddbmm(
@@ -367,65 +350,24 @@ MAGMA_SIGMOID_MIN: float = 1.0 / (1.0 + math.exp(1.0 / MAGMA_TAU))
 MAGMA_SIGMOID_MAX: float = 1.0 / (1.0 + math.exp(-1.0 / MAGMA_TAU))
 
 
-def _damping_dims(shape: torch.Size, slices: int) -> tuple[int, ...] | None:
-    """Return trailing reduction axes whose leading axes form ``slices``."""
-    batch = 1
-    for split, size in enumerate(shape):
-        if batch == slices:
-            return tuple(range(split, len(shape)))
-        batch *= size
-    return None
-
-
 def damping(
     momentum: torch.Tensor, grad: torch.Tensor, score: torch.Tensor
 ) -> torch.Tensor:
     """Advance the alignment EMA independently for each matrix slice."""
-    dims = _damping_dims(momentum.shape, score.numel())
-    if dims is None or grad.shape != momentum.shape:
-        if isinstance(momentum, DTensor):
-            replicated = (Replicate(),) * momentum.device_mesh.ndim
-            if momentum.placements != replicated:
-                momentum = momentum.redistribute(
-                    device_mesh=momentum.device_mesh, placements=replicated
-                )
-        if isinstance(grad, DTensor):
-            replicated = (Replicate(),) * grad.device_mesh.ndim
-            if grad.placements != replicated:
-                grad = grad.redistribute(
-                    device_mesh=grad.device_mesh, placements=replicated
-                )
-        momentum = momentum.reshape(score.numel(), -1)
-        grad = grad.reshape_as(momentum)
-        dims = (1,)
+    momentum = momentum.reshape(score.numel(), -1)
+    grad = grad.reshape_as(momentum)
     # FP64 covers products and sums of any finite FP32 inputs. Keeping
     # the dot product and both norms in this range also preserves the
     # absolute floor when only one of the vectors is small.
     m, g = momentum.double(), grad.double()
-    dot = (m * g).sum(dim=dims)
+    dot = (m * g).sum(dim=1)
     denom = (
-        torch.linalg.vector_norm(m, dim=dims) * torch.linalg.vector_norm(g, dim=dims)
+        torch.linalg.vector_norm(m, dim=1) * torch.linalg.vector_norm(g, dim=1)
     ).clamp_min(MAGMA_EPS)
     cosine = (dot / denom).float().clamp(-1.0, 1.0)
     raw = (
         (torch.sigmoid(cosine / MAGMA_TAU) - MAGMA_SIGMOID_MIN)
         / (MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN)
     ).clamp(0.0, 1.0)
-    if raw.shape != score.shape:
-        if isinstance(raw, DTensor):
-            replicated = (Replicate(),) * raw.device_mesh.ndim
-            if raw.placements != replicated:
-                raw = raw.redistribute(
-                    device_mesh=raw.device_mesh, placements=replicated
-                )
-        raw = raw.reshape(score.shape)
-    if (
-        isinstance(score, DTensor)
-        and isinstance(raw, DTensor)
-        and raw.placements != score.placements
-    ):
-        raw = raw.redistribute(
-            device_mesh=score.device_mesh, placements=score.placements
-        )
-    score.mul_(MAGMA_EMA_DECAY).add_(raw, alpha=1.0 - MAGMA_EMA_DECAY)
+    score.mul_(MAGMA_EMA_DECAY).add_(raw.view_as(score), alpha=1.0 - MAGMA_EMA_DECAY)
     return MAGMA_MIN_SCALE + (1.0 - MAGMA_MIN_SCALE) * score

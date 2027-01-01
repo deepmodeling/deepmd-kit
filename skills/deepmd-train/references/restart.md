@@ -98,8 +98,7 @@ Keep independent copies of milestones you want to retain indefinitely.
 
 ## Evaluate averaged weights
 
-For EMA, set `training.enable_ema` to
-`true` with `training.zero_stage` 0 or 1. The default `ema_decay` of
+For EMA, set `training.enable_ema` to `true`. The default `ema_decay` of
 0.999 gives each successful update a weight of 0.001 and retains 0.999
 of the preceding average. With the default checkpoint prefix, evaluate
 on the same validation data as the ordinary weights.

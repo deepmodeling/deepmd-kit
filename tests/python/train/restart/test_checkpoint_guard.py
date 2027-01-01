@@ -84,10 +84,7 @@ def test_optimizer_group_is_valid_before_the_first_update() -> None:
                 OptimizerPlan(model, config, checkpoint=checkpoint)
 
 
-@pytest.mark.parametrize("named_slots", [False, True])
-def test_restart_checks_order_and_aliases_before_sharding(
-    tmp_path: Path, named_slots: bool
-) -> None:
+def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> None:
     """An inactive head can lack moments, but its optimizer slot must stay in order."""
     peer = torch.nn.Linear(2, 2, bias=False, device="cpu")
     left = torch.nn.Linear(2, 2, device="cpu")
@@ -100,12 +97,6 @@ def test_restart_checks_order_and_aliases_before_sharding(
     optimizer.step()
 
     saved = optimizer.state_dict()
-    group = saved["param_groups"][0]
-    if named_slots:
-        group["params"] = [names[0] for names, _ in parameters]
-        saved["state"] = {
-            group["params"][index]: value for index, value in saved["state"].items()
-        }
     path = tmp_path / "shared.pt"
     torch.save(
         {

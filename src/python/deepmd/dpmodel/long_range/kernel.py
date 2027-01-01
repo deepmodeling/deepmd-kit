@@ -277,7 +277,6 @@ class LESKernel(BaseInteractionKernel):
         super().__init__(trainable, precision)
         if not np.isfinite(alpha) or alpha <= 0.0:
             raise ValueError(f"`alpha` must be finite and positive, got {alpha}")
-        # A one-dimensional parameter can be sharded by FSDP.
         log_alpha = np.full((1,), np.log(alpha), dtype=self.prec)
         set_parameter(self, "log_alpha", log_alpha, trainable=self.trainable)
 

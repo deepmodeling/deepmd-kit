@@ -1112,7 +1112,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             else:
                 self.film_scale_norm = None
                 self.film_shift_norm = None
-            # A one-dimensional parameter can be sharded by FSDP.
             for name in ("film_scale_strength_log", "film_shift_strength_log"):
                 set_parameter(
                     self,

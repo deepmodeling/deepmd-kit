@@ -29,9 +29,6 @@ from typing import (
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import (
-    DTensor,
-)
 
 from deepmd.execution.kernels.dispatch import (
     triton_available,
@@ -55,43 +52,14 @@ __all__ = [
 ]
 
 
-@torch.no_grad()
-def _total_norm(grads: list[torch.Tensor]) -> torch.Tensor:
-    if not grads:
-        return torch.zeros((), dtype=torch.float64, device="cpu")
-    if not isinstance(grads[0], DTensor):
-        return _local_norm(grads)
-
-    # FSDP partitions the model on a one-dimensional mesh. Each shard
-    # contributes once, and only the first rank counts replicated values.
-    # Sharing one norm per rank avoids a second collective for FP64 scaling.
-    mesh = grads[0].device_mesh
-    first = mesh.get_local_rank() == 0
-    local = []
-    for grad in grads:
-        if not first and grad.placements[0].is_replicate():
-            continue
-        shard = grad.to_local()
-        if shard.numel():
-            local.append(shard)
-    norm = (
-        _local_norm(local)
-        if local
-        else grads[0].to_local().new_zeros((), dtype=torch.float64)
-    )
-    norms = norm.new_empty((mesh.size(),))
-    dist.all_gather_single(norms, norm.reshape(1), group=mesh.get_group())
-    if any(g.dtype == torch.float64 for g in grads):
-        scale = _positive_scale(norms.max())
-        return scale * torch.linalg.vector_norm(norms / scale)
-    return torch.linalg.vector_norm(norms)
-
-
 def _positive_scale(scale: torch.Tensor) -> torch.Tensor:
     return torch.where(scale > 0, scale, scale.new_ones(()))
 
 
-def _local_norm(grads: list[torch.Tensor]) -> torch.Tensor:
+@torch.no_grad()
+def _total_norm(grads: list[torch.Tensor]) -> torch.Tensor:
+    if not grads:
+        return torch.zeros((), dtype=torch.float64, device="cpu")
     device = grads[0].device
     if triton_available(device) and all(dense_cuda(g, device) for g in grads):
         from deepmd.execution.kernels.train.gpu.nv.multi_tensor import (
@@ -124,8 +92,7 @@ def grad_norm_and_scale(
     """Compute the global L2 norm and its clipping multiplier without modifying gradients.
 
     The stable reduction squares ordinary CUDA gradients in FP64 and normalizes
-    FP64 inputs by their largest magnitude. Sharded gradients contribute
-    local norms on the training mesh. Empty inputs return CPU scalars.
+    FP64 inputs by their largest magnitude. Empty inputs return CPU scalars.
     For scaled FP32 gradients the FP64 sum covers the entire squared range.
     The optional loss scale divides the norm and the final multiplier once.
     """
@@ -175,14 +142,6 @@ def register_gradient_clone_hooks(parameters: Iterable[torch.nn.Parameter]) -> N
         parameter.register_hook(torch.clone)
 
 
-def _local_gradient(param: torch.nn.Parameter) -> torch.Tensor | None:
-    """Select the locally stored gradient without reducing across a mesh."""
-    grad = param.grad
-    if isinstance(grad, DTensor):
-        grad = grad.to_local()
-    return grad if grad is not None and grad.numel() else None
-
-
 class NonFiniteGradGuard:
     """
     Detect non-finite gradient norms without a per-step host synchronization.
@@ -216,7 +175,7 @@ class NonFiniteGradGuard:
     def accumulate_local_max(self, parameters: Iterable[torch.nn.Parameter]) -> None:
         """Accumulate the largest local magnitude without clipping or communication."""
         gradients = [
-            grad for param in parameters if (grad := _local_gradient(param)) is not None
+            p.grad for p in parameters if p.grad is not None and p.grad.numel()
         ]
         if gradients:
             self.update(
@@ -268,12 +227,12 @@ def raise_nonfinite_gradient_norm(
     """Report non-finite entries in the gradients currently held on this rank.
 
     The maximum magnitude detects invalid elements without squaring finite
-    values. Other ranks can own different shards or have no local gradient.
+    values. Other ranks may have no local gradient.
     """
     bad_params = []
     for name, param in named_parameters:
-        grad = _local_gradient(param)
-        if grad is None:
+        grad = param.grad
+        if grad is None or not grad.numel():
             continue
         peak = torch.linalg.vector_norm(grad.detach(), ord=float("inf"))
         if not torch.isfinite(peak):

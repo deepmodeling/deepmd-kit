@@ -99,9 +99,6 @@ if TYPE_CHECKING:
     from deepmd.train.update.amp import (
         TrainingAmpPolicy,
     )
-    from deepmd.train.update.distributed import (
-        ShardingPolicy,
-    )
     from deepmd.train.update.ema import (
         ModelEMA,
     )
@@ -576,7 +573,7 @@ class TrainingSource:
                 )
 
     def restore_weights(self, wrapper: ModelState) -> None:
-        """Load weights into the target architecture before parameter sharding."""
+        """Load weights into the target architecture before binding the optimizer."""
         import torch
 
         extra = wrapper.get_extra_state()
@@ -706,9 +703,8 @@ class TrainingSource:
         """Match stored slots to the complete model before any sharding.
 
         The optimizer owns a single ordered group, including frozen and
-        inactive parameters. Replicated models and ZeRO-1 use integer indices.
-        FSDP records the first path of each parameter instead. The state can
-        omit unused slots, but every present slot must belong to the group.
+        inactive parameters. State may omit unused slots. Every stored
+        slot belongs to the group and uses its global integer index.
         """
         optimizer = self.progress.optimizer
         assert optimizer is not None
@@ -726,25 +722,21 @@ class TrainingSource:
                 "and a single parameter group."
             )
         keys = groups[0]["params"]
-        names = [aliases[0] for aliases, _ in parameters]
-        positional = len(keys) == len(names) and all(
-            type(key) is int and key == index for index, key in enumerate(keys)
-        )
-        if not positional and keys != names:
+        if len(keys) != len(parameters) or any(
+            type(key) is not int or key != index for index, key in enumerate(keys)
+        ):
             raise ValueError(
                 f"Cannot restart '{self.path}' with a different optimizer parameter "
                 "group or slot order."
             )
-        members = dict(zip(keys, names, strict=True))
-        key_type = int if positional else str
         for key, slot in state.items():
-            if type(key) is not key_type or key not in members:
+            if type(key) is not int or not 0 <= key < len(keys):
                 raise ValueError(
                     f"Optimizer state in '{self.path}' refers to unknown slot {key!r}."
                 )
             if not isinstance(slot, dict):
                 raise ValueError(
-                    f"Expected an optimizer state dictionary for {members[key]!r} "
+                    f"Expected an optimizer state dictionary for {parameters[key][0][0]!r} "
                     f"in '{self.path}'."
                 )
 
@@ -760,7 +752,7 @@ class CheckpointWriter:
     wrapper: ModelState
     optimizer: torch.optim.Optimizer
     parameters: list[tuple[list[str], bool]]
-    sharding: ShardingPolicy
+    shard_optimizer: bool
     rank: int
     amp: TrainingAmpPolicy
     scheduler: torch.optim.lr_scheduler.LRScheduler
@@ -771,25 +763,9 @@ class CheckpointWriter:
     )
 
     def collect(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Assemble the model and optimizer on the chief from all shards."""
-        if self.sharding.shards_parameters:
-            from torch.distributed.checkpoint.state_dict import (
-                StateDictOptions,
-                get_model_state_dict,
-                get_optimizer_state_dict,
-            )
-
-            options = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            model = get_model_state_dict(self.wrapper, options=options)
-            # With no moments to shard, the distributed serializer would
-            # perform a dummy update even if no gradients were observed.
-            if not self.optimizer.state:
-                return model, self.optimizer.state_dict()
-            return model, get_optimizer_state_dict(
-                self.wrapper, self.optimizer, options=options
-            )
+        """Collect the complete optimizer state alongside the chief's model."""
         model = self.wrapper.state_dict()
-        if self.sharding.shards_only_optimizer_state:
+        if self.shard_optimizer:
             from deepmd.train.update.zero import (
                 collect_optimizer_state,
             )
@@ -891,7 +867,7 @@ class CheckpointWriter:
         """Publish a periodic live checkpoint and its optional EMA snapshot."""
         # Sharded collection is collective. Replicated models require a
         # snapshot only on the writer, inside the publication transaction.
-        states = self.collect() if self.sharding.enabled else None
+        states = self.collect() if self.shard_optimizer else None
 
         def save() -> None:
             stores = [store] if self.ema is None else [store, ema_store]

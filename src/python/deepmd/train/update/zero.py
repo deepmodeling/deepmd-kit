@@ -17,6 +17,10 @@ from torch.utils._pytree import (
     tree_map_only,
 )
 
+from deepmd.config.training import (
+    validate_zero_stage,
+)
+
 from .hybrid_muon import (
     HybridMuonOptimizer,
 )
@@ -35,9 +39,23 @@ if TYPE_CHECKING:
 _RECEIVE_BYTES = 64 << 20
 
 
+def optimizer_sharding(training: dict[str, Any], world_size: int) -> bool:
+    """Resolve whether the optimizer state is partitioned across ranks."""
+    stage = training.get("zero_stage", 0)
+    validate_zero_stage(stage)
+    if stage == 0 or world_size == 1:
+        return False
+    if training.get("change_bias_after_training"):
+        raise ValueError(
+            "Set training.change_bias_after_training to false when sharding "
+            "optimizer state with training.zero_stage=1."
+        )
+    return True
+
+
 def _gather_shards(
-    state: dict[int | str, Any], group: dist.ProcessGroup, device: torch.device
-) -> dict[int | str, Any]:
+    state: dict[int, Any], group: dist.ProcessGroup, device: torch.device
+) -> dict[int, Any]:
     """Route variable-length CPU archives only to the checkpoint writer."""
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     archive = io.BytesIO()
@@ -96,8 +114,8 @@ def _gather_shards(
 
 def _parameter_indices(
     optimizer: ZeroRedundancyOptimizer, groups: list[dict[str, Any]]
-) -> dict[torch.Tensor, int | str]:
-    """Map live parameters to integer IDs or FSDP names across rank partitions."""
+) -> dict[torch.Tensor, int]:
+    """Map live parameters to their global slot numbers across rank partitions."""
     return {
         p: index
         for live, saved in zip(optimizer.param_groups, groups, strict=True)

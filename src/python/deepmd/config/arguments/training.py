@@ -19,7 +19,6 @@ from deepmd.config.training import (
     TASK_SAMPLING_MODES,
     tensorboard_frequency,
     training_budget,
-    validate_ema_stage,
     validate_zero_stage,
 )
 from deepmd.dpmodel.stats.cache import (
@@ -173,14 +172,9 @@ def training_args(multi_task: bool = False) -> Argument:
     doc_zero_stage = (
         "ZeRO stage for distributed training with ``torchrun``. Stage 0 replicates "
         "the training state on each process. Stage 1 shards the optimizer state "
-        "and supports multi-task training. Stages 2 and 3 also shard gradients "
-        "and parameters using FSDP2. Stage 3 releases the gathered parameters "
-        "after the forward pass and gathers them again for the backward pass. "
-        "Stages 2 and 3 require single-task training and "
-        "``enable_compile`` set to false. Disable ``change_bias_after_training`` "
-        "when using any sharding stage. Requesting stage 2 or 3 in the input "
-        "rules out EMA and full validation even on a single process, where "
-        "training runs at stage 0."
+        "across processes while each keeps the complete model and gradients. "
+        "Set ``change_bias_after_training`` to false when sharding. "
+        "A single process always uses stage 0."
     )
     doc_neighbor_graph_method = (
         "Select the neighbor search for training and validation. Full neighborhoods "
@@ -452,9 +446,7 @@ def training_args(multi_task: bool = False) -> Argument:
     def training_extra_check(data: dict[str, Any]) -> bool:
         tasks = data.get("data_dict", {})
         training_budget(data, multi_task=multi_task, tasks=tasks)
-        stage = data.get("zero_stage", 0)
-        validate_zero_stage(stage)
-        validate_ema_stage(stage, enable_ema=data.get("enable_ema", False))
+        validate_zero_stage(data.get("zero_stage", 0))
         tensorboard_frequency(data)
         if multi_task:
             for key, task in tasks.items():

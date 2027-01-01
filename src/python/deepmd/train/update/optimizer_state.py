@@ -48,7 +48,7 @@ def check_finite_updates(
 
 
 def validate_moments(
-    parameter: torch.Tensor, slot: int | str, values: dict[str, Any]
+    parameter: torch.Tensor, slot: int, values: dict[str, Any]
 ) -> None:
     """Check moment shapes before replacing any live optimizer state."""
     for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer"):
@@ -68,13 +68,6 @@ def load_local_state(
 ) -> None:
     """Give each optimizer exclusive ownership of its local mutable tensors."""
     optimizer.load_state_dict(checkpoint)
-    isolate_shared_state(optimizer, checkpoint)
-
-
-def isolate_shared_state(
-    optimizer: torch.optim.Optimizer, checkpoint: dict[str, Any]
-) -> None:
-    """Detach mutable slots retained by local and distributed checkpoint loaders."""
     # A device or dtype transfer already creates independent storage. On
     # the same device PyTorch can retain the source moments and step counter.
     for live, saved in zip(

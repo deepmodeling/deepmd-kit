@@ -684,116 +684,28 @@ def _tensor_shapes(state: dict) -> dict[str, list[int]]:
     }
 
 
-def _check_positional_restart(config: dict[str, Any], checkpoint: str) -> None:
-    """Restore a replicated optimizer's integer slots into the sharded tensors."""
-    source = TrainingSource.load(restart_model=checkpoint)
-    assert source is not None
-    saved = source.progress.optimizer
-    assert saved is not None
-    group = saved["param_groups"][0]
-    names = group["params"]
-    group["params"] = list(range(len(names)))
-    saved["state"] = {
-        index: saved["state"][name]
-        for index, name in enumerate(names)
-        if name in saved["state"]
-    }
-    resumed = Trainer(config, TrainingBindings(source=source))
-    try:
-        for index, parameter in enumerate(resumed.wrapper.parameters()):
-            if index not in saved["state"]:
-                assert parameter not in resumed.optimizer.state
-                continue
-            actual = resumed.optimizer.state[parameter]
-            for key in ("exp_avg", "exp_avg_sq"):
-                torch.testing.assert_close(
-                    actual[key].full_tensor().cpu(),
-                    saved["state"][index][key],
-                    rtol=0,
-                    atol=0,
-                )
-    finally:
-        resumed.close()
-
-
-def _local_weights(trainer: Trainer) -> dict[str, torch.Tensor]:
-    """Keep local shards on each rank, including empty partitions."""
-    from torch.distributed.tensor import (
-        DTensor,
-    )
-
+def _weights(trainer: Trainer) -> dict[str, torch.Tensor]:
+    """Retain independent copies of the current parameters on each rank."""
     return {
-        name: (value.to_local() if isinstance(value, DTensor) else value)
-        .detach()
-        .clone()
+        name: value.detach().clone()
         for name, value in trainer._unwrapped.named_parameters()
     }
 
 
 def _local_moments(trainer: Trainer) -> dict[str, dict[str, torch.Tensor]]:
-    """Match optimizer state to parameter names, including equal-shaped shards."""
-    from torch.distributed.tensor import (
-        DTensor,
-    )
-
+    """Identify optimizer moments by their owning parameter names."""
     optimizer = trainer.optimizer
-    if trainer.sharding.shards_only_optimizer_state:
+    if trainer.shard_optimizer:
         optimizer = optimizer.optim
     return {
         name: {
-            key: value.to_local() if isinstance(value, DTensor) else value
+            key: value
             for key, value in optimizer.state[parameter].items()
             if key in ("exp_avg", "exp_avg_sq")
         }
         for name, parameter in trainer._unwrapped.named_parameters()
         if parameter in optimizer.state
     }
-
-
-def _worker_sharded_norm(rank: int) -> None:
-    from torch.distributed.device_mesh import (
-        init_device_mesh,
-    )
-    from torch.distributed.tensor import (
-        Replicate,
-        Shard,
-        distribute_tensor,
-    )
-
-    from deepmd.train.update.gradient import (
-        NonFiniteGradGuard,
-        clip_grad_norm_,
-    )
-
-    mesh = init_device_mesh(DEVICE.type, (2,))
-    for dtype, magnitude in ((torch.float32, 1e19), (torch.float64, 1e200)):
-        params = []
-        for size, layout in ((13, Shard(0)), (3, Replicate())):
-            grad = torch.full((size,), magnitude, dtype=dtype, device=DEVICE)
-            param = torch.nn.Parameter(distribute_tensor(grad, mesh, [layout]))
-            param.grad = param.detach().clone()
-            params.append(param)
-        norm = clip_grad_norm_(params, 2.0)
-        assert norm.item() == pytest.approx(4 * magnitude)
-        for p in params:
-            actual = p.grad.full_tensor()
-            torch.testing.assert_close(actual, torch.full_like(actual, 0.5))
-
-    # Only rank one holds a non-finite value. Its peer must stop without
-    # trying to reduce the gradient of a locally absent parameter.
-    guard = NonFiniteGradGuard()
-    if rank == 1:
-        params[0].grad.to_local()[0] = float("inf")
-    else:
-        params[0].grad = None
-    guard.accumulate_local_max(params)
-    message = "sharded: max_abs=inf" if rank == 1 else "other ranks"
-    with pytest.raises(RuntimeError, match=message):
-        guard.raise_if_nonfinite(lambda: [("sharded", params[0])], synchronize=True)
-
-
-def test_sharded_norm_counts_replica_once(tmp_path: Path) -> None:
-    spawn_two_ranks(_worker_sharded_norm, tmp_path, device=DEVICE.type, timeout=30)
 
 
 def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
@@ -810,7 +722,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     def record_step(
         optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
     ) -> None:
-        steps.append((_local_weights(trainer), trainer.scheduler.get_last_lr()[0]))
+        steps.append((_weights(trainer), trainer.scheduler.get_last_lr()[0]))
 
     with trainer.optimizer.register_step_pre_hook(record_step):
         batches = _record_training(trainer)
@@ -818,8 +730,6 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     checkpoint = "model.ckpt-2.pt"
     assert len(steps) == len(batches) == 3
     trained, learning_rate = steps[-1]
-    if stage == 2:
-        _check_positional_restart(deepcopy(config), checkpoint)
     source = TrainingSource.load(restart_model=checkpoint)
     saved = source.progress.optimizer["state"]
     counters = [slot["step"] for slot in saved.values()]
@@ -827,12 +737,12 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     resumed = Trainer(config, TrainingBindings(source=source))
     assert resumed.start_step == 2
     assert resumed.scheduler.get_last_lr()[0] == learning_rate
-    torch.testing.assert_close(_local_weights(resumed), trained, rtol=0, atol=0)
+    torch.testing.assert_close(_weights(resumed), trained, rtol=0, atol=0)
     _assert_records_equal(batches[-1:], _record_training(resumed))
     torch.testing.assert_close(counters, before, rtol=0, atol=0)
-    updated = _local_weights(resumed)
+    updated = _weights(resumed)
     assert any(not torch.equal(value, updated[name]) for name, value in trained.items())
-    torch.testing.assert_close(updated, _local_weights(trainer), rtol=0, atol=0)
+    torch.testing.assert_close(updated, _weights(trainer), rtol=0, atol=0)
     moments = _local_moments(trainer)
     assert moments and all(
         set(slot) == {"exp_avg", "exp_avg_sq"} for slot in moments.values()
@@ -840,9 +750,9 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     torch.testing.assert_close(_local_moments(resumed), moments, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("stage", [1, 2, 3])
+@pytest.mark.parametrize("stage", [0, 1])
 @pytest.mark.usefixtures("deterministic_reductions")
-def test_sharded_checkpoint_restores_whole_model(
+def test_checkpoint_restores_whole_model(
     data: tuple[str, str], pretrained: tuple[Path, dict], stage: int, tmp_path: Path
 ) -> None:
     _, unsharded = pretrained
@@ -853,25 +763,8 @@ def test_sharded_checkpoint_restores_whole_model(
     assert _tensor_shapes(checkpoint["model"]) == _tensor_shapes(unsharded)
 
 
-def _full_weights(trainer: Trainer) -> dict[str, torch.Tensor]:
-    """Gather sharded parameters onto CPU for cross-rank equality checks."""
-    from torch.distributed.tensor import (
-        DTensor,
-    )
-
-    return {
-        name: (value.full_tensor() if isinstance(value, DTensor) else value)
-        .detach()
-        .cpu()
-        .clone()
-        for name, value in trainer._unwrapped.named_parameters()
-    }
-
-
-def _worker_fsdp2_fp16_overflow(
-    rank: int, data: tuple[str, str], stage: int
-) -> dict[str, Any]:
-    """Verify FSDP2 + FP16 AMP keeps scale, LR and shards synchronized on overflow."""
+def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
+    """Keep scale, learning rate and optimizer state synchronized on overflow."""
 
     def make_config() -> dict[str, Any]:
         config = _make_config(*data, numb_steps=3, model=se_a_water_model())
@@ -880,7 +773,7 @@ def _worker_fsdp2_fp16_overflow(
             config["model"][key]["precision"] = "float32"
         config["learning_rate"].update(decay_steps=1, decay_rate=0.5)
         config["training"].update(
-            zero_stage=stage,
+            zero_stage=1,
             enable_amp="fp16",
             gradient_max_norm=5.0,
             save_freq=1,
@@ -902,50 +795,28 @@ def _worker_fsdp2_fp16_overflow(
         scaler = trainer.training_amp.scaler
         assert scaler is not None
         initial_scale = scaler.get_scale()
-        initial_local = _local_weights(trainer)
-        inject_rank = 0 if stage == 2 else 1
-        inject_value = float("inf") if stage == 2 else float("nan")
-        original_step = trainer._optimizer_step
+        initial_local = _weights(trainer)
 
-        def inject_overflow() -> bool:
-            if rank == inject_rank:
-                injected = False
-                for param in trainer.wrapper.parameters():
-                    if param.grad is None:
-                        continue
-                    local = param.grad.to_local()
-                    if local.numel() == 0:
-                        continue
-                    if stage == 2 and param.shape[0] != 1:
-                        continue
-                    local.fill_(inject_value)
-                    injected = True
-                    break
-                assert injected
-            else:
-                for param in trainer.wrapper.parameters():
-                    if param.grad is not None:
-                        assert torch.isfinite(param.grad.to_local()).all()
-            return original_step()
+        # Inject upstream of the gradient reduction, on one rank only.
+        def overflow(grad: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(grad, float("inf")) if rank else grad
 
-        trainer._optimizer_step = inject_overflow
-        step0 = trainer.train_step(task, 0)
-        trainer._optimizer_step = original_step
+        parameter = next(p for p in trainer.wrapper.parameters() if p.requires_grad)
+        with parameter.register_hook(overflow):
+            step0 = trainer.train_step(task, 0)
         assert not step0.step_applied
-        assert not trainer.optimizer.state
+        assert not trainer.optimizer.optim.state
         assert trainer.scheduler.last_epoch == 0
         scale0 = scaler.get_scale()
         assert scale0 == initial_scale / 2
         lr0 = float(trainer.scheduler.get_last_lr()[0])
-        torch.testing.assert_close(
-            _local_weights(trainer), initial_local, rtol=0, atol=0
-        )
+        torch.testing.assert_close(_weights(trainer), initial_local, rtol=0, atol=0)
         trainer.save_checkpoint(1)
         dist.barrier()
 
         step1 = trainer.train_step(task, 1)
         assert step1.step_applied
-        after_step1 = _local_weights(trainer)
+        after_step1 = _weights(trainer)
         scale1 = scaler.get_scale()
         lr1 = float(trainer.scheduler.get_last_lr()[0])
         epoch1 = trainer.scheduler.last_epoch
@@ -967,35 +838,28 @@ def _worker_fsdp2_fp16_overflow(
         assert resumed.scheduler.last_epoch == epoch1
         assert float(resumed.scheduler.get_last_lr()[0]) == lr1
         assert resumed.training_amp.scaler.get_scale() == scale1
-        torch.testing.assert_close(
-            _local_weights(resumed), after_step1, atol=1e-6, rtol=1e-6
-        )
+        torch.testing.assert_close(_weights(resumed), after_step1, atol=1e-6, rtol=1e-6)
 
         torch.testing.assert_close(
             _local_moments(resumed), _local_moments(trainer), atol=1e-6, rtol=1e-6
         )
-        if stage == 2:
-            trainer.save_checkpoint(2)
-            dist.barrier()
+        trainer.save_checkpoint(2)
+        dist.barrier()
         step2 = trainer.train_step(task, 2)
         assert step2.step_applied
-        after_step2 = _local_weights(trainer)
-        if stage == 2:
-            # The same AMP update must also run on replicated parameters.
-            # Their fused Adam path consumes the scaler state differently.
-            config["training"]["zero_stage"] = 0
-            source = TrainingSource.load(restart_model="model.ckpt-2.pt")
-            with closing(Trainer(config, TrainingBindings(source=source))) as replica:
-                replica.on_train_begin()
-                result = replica.train_step(replica.tasks["Default"], 2)
-                assert result.step_applied
-                assert (
-                    replica.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
-                )
-                assert replica.training_amp.scaler.state_dict() == scaler.state_dict()
-                torch.testing.assert_close(
-                    _full_weights(replica), _full_weights(trainer), atol=1e-6, rtol=1e-6
-                )
+        after_step2 = _weights(trainer)
+        # Restore the full Adam state without partitioning the optimizer.
+        config["training"]["zero_stage"] = 0
+        source = TrainingSource.load(restart_model="model.ckpt-2.pt")
+        with closing(Trainer(config, TrainingBindings(source=source))) as replica:
+            replica.on_train_begin()
+            result = replica.train_step(replica.tasks["Default"], 2)
+            assert result.step_applied
+            assert replica.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
+            assert replica.training_amp.scaler.state_dict() == scaler.state_dict()
+            torch.testing.assert_close(
+                _weights(replica), _weights(trainer), atol=1e-6, rtol=1e-6
+            )
         assert any(
             value.numel() and not torch.equal(value, after_step1[name])
             for name, value in after_step2.items()
@@ -1004,7 +868,7 @@ def _worker_fsdp2_fp16_overflow(
             "scales": (scale0, scale1, scaler.get_scale()),
             "lrs": (lr0, lr1, float(trainer.scheduler.get_last_lr()[0])),
             "epochs": (0, epoch1, trainer.scheduler.last_epoch),
-            "weights": _full_weights(trainer),
+            "weights": {k: v.cpu() for k, v in _weights(trainer).items()},
         }
     finally:
         if resumed is not None:
@@ -1013,17 +877,15 @@ def _worker_fsdp2_fp16_overflow(
 
 
 @pytest.mark.cuda_ci
-@pytest.mark.parametrize("stage", [2, 3])
-def test_fsdp2_fp16_single_rank_overflow_stays_synchronized(
-    data: tuple[str, str], stage: int, tmp_path: Path
+def test_zero_stage_1_fp16_single_rank_overflow(
+    data: tuple[str, str], tmp_path: Path
 ) -> None:
     if DEVICE.type != "cuda" or torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 AMP requires CUDA compute capability 7.0")
     spawn_two_ranks(
-        _worker_fsdp2_fp16_overflow,
+        _worker_fp16_overflow,
         tmp_path,
         data,
-        stage,
         device=DEVICE.type,
         shared=True,
         timeout=60,
@@ -1390,146 +1252,6 @@ def test_element_rows_reduce_to_the_whole_average(data: tuple[str, str]) -> None
     for result in run_two_ranks(_worker_experts_gradients, data):
         both, oxygen = result["reduced"]
         assert 0 < oxygen < both < result["whole"]
-
-
-def _worker_fsdp2_hybrid_muon_shapes(rank: int) -> None:
-    """Check FSDP2 HybridMuon parity on single-slice, mixed-rank and flat shapes."""
-    from torch.distributed.device_mesh import (
-        init_device_mesh,
-    )
-    from torch.distributed.fsdp import (
-        fully_shard,
-    )
-
-    from deepmd.train.update.hybrid_muon import (
-        HybridMuonOptimizer,
-    )
-
-    mesh = init_device_mesh(DEVICE.type, (2,))
-    for shapes, mode in (
-        ([(32, 64), (3, 32, 64), (1, 32, 64)], "slice"),
-        ([(3, 32, 64), (1, 32, 64)], "flat"),
-    ):
-        torch.manual_seed(19)
-        init_w = [torch.randn(shape, device=DEVICE) for shape in shapes]
-        init_g = [torch.randn(shape, device=DEVICE) for shape in shapes]
-
-        ref_params = [torch.nn.Parameter(w.clone()) for w in init_w]
-        ref_opt = HybridMuonOptimizer(
-            ref_params,
-            lr=1e-2,
-            weight_decay=0.01,
-            muon_mode=mode,
-            use_foreach=False,
-            use_cuda_graph=False,
-        )
-        for _ in range(2):
-            for param, grad in zip(ref_params, init_g, strict=True):
-                param.grad = grad.clone()
-            ref_opt.step()
-
-        class _MixedModel(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.weights = torch.nn.ParameterList(
-                    [torch.nn.Parameter(w.clone()) for w in init_w]
-                )
-
-            def forward(self, grads: list[torch.Tensor]) -> torch.Tensor:
-                return sum(
-                    (p * g).sum() for p, g in zip(self.weights, grads, strict=True)
-                )
-
-        module = fully_shard(_MixedModel(), mesh=mesh, reshard_after_forward=False)
-        opt = HybridMuonOptimizer(
-            module.parameters(),
-            lr=1e-2,
-            weight_decay=0.01,
-            muon_mode=mode,
-            use_foreach=False,
-            use_cuda_graph=False,
-        )
-        for _ in range(2):
-            opt.zero_grad(set_to_none=True)
-            module(init_g).backward()
-            opt.step()
-        for expected, sharded in zip(ref_params, module.parameters(), strict=True):
-            torch.testing.assert_close(
-                sharded.full_tensor(), expected, atol=1e-4, rtol=1e-4
-            )
-
-
-def test_fsdp2_hybrid_muon_handles_single_slice_and_flat_shapes(
-    tmp_path: Path,
-) -> None:
-    """FSDP2 HybridMuon matches unsharded updates across size-1, mixed and flat shapes."""
-    spawn_two_ranks(
-        _worker_fsdp2_hybrid_muon_shapes, tmp_path, device=DEVICE.type, timeout=60
-    )
-
-
-def _worker_fsdp2_dpa4_pro_and_les(
-    rank: int, data: tuple[str, str], case: str
-) -> dict[str, torch.Tensor]:
-    """Train with FSDP2 + HybridMuon, restart on FSDP2 and resume unsharded."""
-    if case == "dpa45-pro":
-        model: dict[str, Any] = {
-            "preset": "dpa4.5-pro-v20261111",
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "channels": 32,
-                "focus_dim": 16,
-                "l_schedule": [2, 2],
-                "mixing_layers": [2, 2],
-                "seed": 1,
-            },
-            "fitting_net": {"seed": 1},
-        }
-    else:
-        model = {
-            "preset": "dpa4c-mini-v20261111",
-            "type_map": ["O", "H"],
-            "descriptor": {"seed": 1},
-            "fitting_net": {"seed": 1},
-            "long_range": {"type": "latent_charge", "periodic": True},
-        }
-    config = _make_config(*data, numb_steps=2, model=model)
-    config["training"].pop("validation_data", None)
-    config["training"].update(zero_stage=2, save_freq=2)
-    config["optimizer"] = {"type": "HybridMuon", "weight_decay": 0.01}
-
-    with closing(_trainer(deepcopy(config))) as trainer:
-        trainer.run()
-    dist.barrier()
-
-    checkpoint = "model.ckpt-2.pt"
-    config["training"].update(numb_steps=3, save_freq=10)
-    with closing(
-        _trainer(deepcopy(config), TrainingSource.load(restart_model=checkpoint))
-    ) as resumed:
-        resumed.run()
-        weights = _full_weights(resumed)
-    dist.barrier()
-
-    config["training"]["zero_stage"] = 0
-    with closing(
-        _trainer(deepcopy(config), TrainingSource.load(restart_model=checkpoint))
-    ) as replica:
-        replica.run()
-        unsharded = _full_weights(replica)
-    return {"sharded": weights, "unsharded": unsharded}
-
-
-@pytest.mark.parametrize("case", ["dpa45-pro", "dpa4c-les"])
-def test_fsdp2_v20261111_readout_and_les_kernel(
-    data: tuple[str, str], case: str
-) -> None:
-    """FSDP2 HybridMuon trains and restarts DPA4.5 so3_readout='none' and LES models."""
-    first, second = run_two_ranks(
-        _worker_fsdp2_dpa4_pro_and_les, data, case, shared=True
-    )
-    torch.testing.assert_close(first["sharded"], second["sharded"], rtol=0, atol=0)
-    torch.testing.assert_close(first["unsharded"], second["unsharded"], rtol=0, atol=0)
 
 
 def _worker_dpa4_gated_fast_path(rank: int, data: tuple[str, str]) -> dict[str, Any]:

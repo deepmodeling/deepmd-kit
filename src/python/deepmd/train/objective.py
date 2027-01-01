@@ -140,8 +140,7 @@ class TrainingObjective(ModelState):
         atomic_virial = do_atomic_virial or (
             request is not None and "atom_virial" in request
         )
-        # Geometry leaves belong to the model evaluation. The batch remains
-        # detached so that FSDP can reshard after the force-loss backward.
+        # Geometry leaves belong to the evaluation. The input batch stays detached.
         input_dict = {
             "coord": coord,
             "atype": atype,

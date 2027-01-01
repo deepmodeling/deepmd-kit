@@ -162,7 +162,6 @@ from deepmd.train.update.amp import (
     TrainingAmpPolicy,
 )
 from deepmd.train.update.distributed import (
-    ShardingPolicy,
     active_contact_clamps,
     broadcast_model_stat,
     distribute,
@@ -182,6 +181,9 @@ from deepmd.train.update.learning_rate import (
 )
 from deepmd.train.update.optimizer import (
     OptimizerPlan,
+)
+from deepmd.train.update.zero import (
+    optimizer_sharding,
 )
 
 if TYPE_CHECKING:
@@ -350,7 +352,7 @@ class Trainer:
 
     def _configure_run(self) -> None:
         """Resolve device, rank, sampling stream and reporting options."""
-        # NCCL object collectives and FSDP resolve the current device before
+        # NCCL object collectives resolve the current device before
         # the first forward. Bind the selected ordinal before any collective.
         if env.DEVICE.type == "cuda":
             torch.cuda.set_device(env.DEVICE)
@@ -363,6 +365,7 @@ class Trainer:
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
         validate_training_ranks(self.rank, self.world_size)
+        self.shard_optimizer = optimizer_sharding(training_params, self.world_size)
         self.trace_output = TraceOutput.from_config(
             training_params, self.rank, self.world_size
         )
@@ -389,10 +392,6 @@ class Trainer:
             self._task_rng.bit_generator.state = self._broadcast_value_from_rank0(
                 self._task_rng.bit_generator.state if self.rank == 0 else None
             )
-        self.sharding = ShardingPolicy.from_training_params(
-            training_params, is_distributed=self.is_distributed, named=named
-        )
-
         self.disp_file = training_params.get("disp_file", "lcurve.out")
         self.disp_freq = training_params.get("disp_freq", 1000)
         self.disp_avg = training_params.get("disp_avg", False)
@@ -657,20 +656,17 @@ class Trainer:
         )
         self._element_rows = None
         if self.is_distributed:
-            self.wrapper, self._element_rows = distribute(
-                self.wrapper, self.sharding, env.DEVICE
-            )
-            if self.sharding.enabled:
-                log.info(self.sharding.describe())
+            self.wrapper, self._element_rows = distribute(self.wrapper, env.DEVICE)
+            if self.shard_optimizer:
+                log.info("ZeRO stage 1 partitions optimizer state across ranks.")
 
         live_parameters = list(self.wrapper.parameters())
         # LambdaLR multiplies each group's initial rate by the scheduled
         # factor. A warmup can start at zero, so the base must stay nonzero.
         initial_lr = float(self.lr_schedule.start_lr)
         self.optimizer, self._deferred_optimizer = plan.bind(
-            self.wrapper,
             live_parameters,
-            self.sharding,
+            shard_optimizer=self.shard_optimizer,
             initial_lr=initial_lr,
             multiple_tasks=len(self.tasks) > 1,
             gradient_max_norm=self.gradient_max_norm,
@@ -716,11 +712,7 @@ class Trainer:
         """Restore the display window and register its readers for the next save."""
         self._configure_metrics()
         validation_readers = {}
-        if (
-            self.rank == 0
-            and self.display_in_training
-            and not self.sharding.shards_parameters
-        ):
+        if self.rank == 0 and self.display_in_training:
             validation_readers = {
                 key: (config.validation_data.config, self.tasks[key].validation_data)
                 for key, config in configs.items()
@@ -740,7 +732,7 @@ class Trainer:
             wrapper=self._unwrapped,
             optimizer=self.optimizer,
             parameters=parameters,
-            sharding=self.sharding,
+            shard_optimizer=self.shard_optimizer,
             rank=self.rank,
             amp=self.training_amp,
             scheduler=self.scheduler,
@@ -784,7 +776,7 @@ class Trainer:
             restart_training=self.restart_training,
             checkpoint_dir=self._best_directory,
             model_ema=self.model_ema,
-            sharding=self.sharding,
+            shard_optimizer=self.shard_optimizer,
         )
 
     def _configure_metrics(self) -> None:
@@ -1203,11 +1195,7 @@ class Trainer:
 
         # Only a deterministic queued decode can run ahead of task selection,
         # filtering and data-source RNG draws.
-        if (
-            env.DEVICE.type != "cuda"
-            or len(self.tasks) > 1
-            or self.sharding.shards_parameters
-        ):
+        if env.DEVICE.type != "cuda" or len(self.tasks) > 1:
             return
         task = next(iter(self.tasks.values()))
         data = task.training_data
@@ -1317,13 +1305,8 @@ class Trainer:
         step: int,
         learning_rate: float,
     ) -> MetricResults | None:
-        """Evaluate validation diagnostics and effective counts for one task.
-
-        Sharded parameters are gathered by the forward itself, which makes it
-        a collective operation, while the display runs on the chief alone.
-        Both sampled and full validation require unsharded parameters.
-        """
-        if task.validation_data is None or self.sharding.shards_parameters:
+        """Evaluate validation diagnostics and effective counts for one task."""
+        if task.validation_data is None:
             return None
 
         metrics = ValidationMetricAccumulator(task.loss)
@@ -1467,7 +1450,7 @@ class Trainer:
             for task in self.tasks.values()
             if task.validation_data is not None
         }
-        if not validation or self.sharding.shards_parameters:
+        if not validation:
             return dict.fromkeys(self.tasks)
         shared = {
             key: task.training_data

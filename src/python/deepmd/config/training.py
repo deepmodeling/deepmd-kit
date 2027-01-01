@@ -26,7 +26,7 @@ MODEL_PROB_POLICIES = ("native_size", "epoch_length")
 DEFAULT_MODEL_PROB_POLICY = MODEL_PROB_POLICIES[0]
 TASK_SAMPLING_MODES = ("synchronized", "independent")
 DEFAULT_FULL_VAL_START = 0.5
-ZERO_STAGES = (0, 1, 2, 3)
+ZERO_STAGES = (0, 1)
 
 
 def require_learning_rate(config: Mapping[str, Any]) -> None:
@@ -142,7 +142,7 @@ def validate_zero_stage(stage: int) -> None:
         or not isinstance(stage, Integral)
         or stage not in ZERO_STAGES
     ):
-        raise ValueError(f"training.zero_stage must be 0, 1, 2, or 3, got {stage!r}")
+        raise ValueError(f"training.zero_stage must be 0 or 1, got {stage!r}")
 
 
 def tensorboard_frequency(training: Mapping[str, Any]) -> int:
@@ -153,12 +153,6 @@ def tensorboard_frequency(training: Mapping[str, Any]) -> int:
     ):
         raise ValueError("training.tensorboard_freq must be a positive integer")
     return interval
-
-
-def validate_ema_stage(zero_stage: int, *, enable_ema: bool) -> None:
-    """Check whether the given stage permits an averaged model."""
-    if enable_ema and zero_stage >= 2:
-        raise ValueError("training.enable_ema requires training.zero_stage < 2.")
 
 
 def full_validation_modes(
@@ -173,14 +167,12 @@ def full_validation_modes(
     )
 
 
-def validate_full_validation_task(*, multi_task: bool, zero_stage: int) -> None:
-    """Check the task layout and sharding stage for either validation mode."""
+def validate_full_validation_task(*, multi_task: bool) -> None:
+    """Check the task layout for either validation mode."""
     if multi_task:
         raise ValueError(
             "Full validation only supports single-task energy or spin-energy training."
         )
-    if zero_stage >= 2:
-        raise ValueError("Full validation requires training.zero_stage < 2.")
 
 
 def fraction_steps(num_steps: int, ratio: float) -> int:

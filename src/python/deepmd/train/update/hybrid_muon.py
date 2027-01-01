@@ -60,11 +60,9 @@ from deepmd.config.optimization import (
 )
 from deepmd.execution.kernels.train.muon import (
     ADAM_EPS,
-    DTensor,
     MuonGroup,
     MuonKernels,
     MuonMatrix,
-    Replicate,
     damping,
 )
 
@@ -98,60 +96,10 @@ class _Routing:
     matrix_capacity: int
 
 
-def _replicate_dtensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Redistribute a distributed tensor to replicated placement across its mesh."""
-    replicated = (Replicate(),) * tensor.device_mesh.ndim
-    if tensor.placements == replicated:
-        return tensor
-    return tensor.redistribute(device_mesh=tensor.device_mesh, placements=replicated)
-
-
-def _as_matrix_batch(tensor: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
-    """View a parameter update as ``(batch, rows, cols)`` without illegal shard views."""
-    if not isinstance(tensor, DTensor):
-        return tensor.reshape(-1, rows, cols)
-    # Replicate leading shards narrower than the mesh to avoid empty-rank
-    # Newton-Schulz calls, and replicate reshapes that cross a sharded axis.
-    if (
-        any(p.is_shard(0) for p in tensor.placements)
-        and tensor.shape[0] < tensor.device_mesh.size()
-    ):
-        return _replicate_dtensor(tensor).reshape(-1, rows, cols)
-    if tensor.ndim == 2 and tensor.shape == (rows, cols):
-        return tensor.unsqueeze(0)
-    if tensor.ndim == 3 and tensor.shape[1:] == (rows, cols):
-        return tensor
-    return _replicate_dtensor(tensor).reshape(-1, rows, cols)
-
-
-def _apply_matrix_update(
-    param: torch.Tensor, delta: torch.Tensor, lr: torch.Tensor
-) -> None:
-    """Apply an orthogonalized matrix step while preserving sharded parameter placement."""
-    if not isinstance(param, DTensor):
-        param.add_((delta.reshape_as(param) * lr).to(param.dtype), alpha=-1)
-        return
-    if isinstance(delta, DTensor) and delta.shape != param.shape:
-        direct_squeeze = (
-            param.ndim == 2
-            and delta.shape == (1, *param.shape)
-            and not any(p.is_shard(0) for p in delta.placements)
-        )
-        if not direct_squeeze:
-            delta = _replicate_dtensor(delta)
-    update = (delta.reshape_as(param) * lr).to(param.dtype)
-    if isinstance(update, DTensor) and update.placements != param.placements:
-        update = update.redistribute(
-            device_mesh=param.device_mesh, placements=param.placements
-        )
-    param.add_(update, alpha=-1)
-
-
 def _compute_muon_nesterov_updates(
     gradients: list[torch.Tensor],
     momentum_buffers: list[torch.Tensor],
     momentum: float,
-    use_foreach: bool = False,
 ) -> list[torch.Tensor]:
     """
     Update Muon momentum buffers and return Nesterov updates.
@@ -164,8 +112,6 @@ def _compute_muon_nesterov_updates(
         Momentum buffers associated with ``gradients``.
     momentum : float
         Momentum coefficient.
-    use_foreach : bool
-        Use ``torch._foreach_*`` multi-tensor kernels when True.
 
     Returns
     -------
@@ -176,7 +122,7 @@ def _compute_muon_nesterov_updates(
     # of opposite sign near the dtype limit. FP16 interpolation already
     # computes this difference in FP32 and can retain subnormal endpoints.
     scales = [1.0 if g.dtype == torch.float16 else 0.5 for g in gradients]
-    if use_foreach and len(gradients) > 1:
+    if len(gradients) > 1:
         inverse = [1.0 / scale for scale in scales]
         scaled = torch._foreach_mul(gradients, scales)
         torch._foreach_mul_(momentum_buffers, scales)
@@ -302,7 +248,7 @@ def get_matrix_view_shape(
 
 
 def _check_moments(
-    state: dict[str, Any], slot: int | str, matrix: tuple[int, int, int] | None
+    state: dict[str, Any], slot: int, matrix: tuple[int, int, int] | None
 ) -> None:
     """Reject a saved update that would silently initialize different moments."""
     adam = {"exp_avg", "exp_avg_sq"}
@@ -358,7 +304,7 @@ def validate_muon_group(
     parameters: Iterable[torch.Tensor],
     roles: dict[torch.Tensor, str] | None,
     group: dict[str, Any],
-    state: dict[int | str, dict[str, Any]],
+    state: dict[int, dict[str, Any]],
 ) -> None:
     """Match saved slots to their update rules before loading or partitioning."""
     _validate_options(group)
@@ -373,7 +319,7 @@ def validate_muon_group(
             raise ValueError(f"HybridMuon Adam slot {slot} is missing its clock")
 
 
-def _validate_clock(record: dict[str, Any], slot: int | str | None = None) -> bool:
+def _validate_clock(record: dict[str, Any], slot: int | None = None) -> bool:
     """Validate the paired corrections or powers of a populated Adam clock."""
     label = "group" if slot is None else "per-parameter"
     powers = _POWER_KEYS if slot is None else _PARAMETER_POWER_KEYS
@@ -401,7 +347,7 @@ def _validate_clock(record: dict[str, Any], slot: int | str | None = None) -> bo
 def _restore_clock(
     record: dict[str, Any],
     powers: tuple[str, str],
-    device: torch.device | None = None,
+    device: torch.device,
 ) -> None:
     """Convert historical powers to the FP32 correction on the owning device."""
     for key, power in zip(_CORRECTION_KEYS, powers, strict=True):
@@ -459,9 +405,6 @@ class HybridMuonOptimizer(Optimizer):
         This computes momentum-gradient cosine alignment per Muon block,
         applies EMA smoothing, and rescales Muon updates in [0.1, 1.0].
         Damping leaves Adam and AdamW updates unchanged.
-    use_foreach : bool, optional
-        Use multi-tensor operations by default. Set to False for FSDP2
-        because some foreach operations lack DTensor sharding rules.
     use_cuda_graph : bool
         Capture and replay the matrix iteration on CUDA after warmup.
 
@@ -484,7 +427,6 @@ class HybridMuonOptimizer(Optimizer):
         enable_gram: bool = True,
         flash_muon: bool = True,
         magma_muon: bool = True,
-        use_foreach: bool | None = None,
         use_cuda_graph: bool = True,
     ) -> None:
         muon_mode = str(muon_mode).lower()
@@ -505,7 +447,6 @@ class HybridMuonOptimizer(Optimizer):
 
         self._multiple_tasks = False
         self._kernels = MuonKernels(flash=flash_muon, use_cuda_graph=use_cuda_graph)
-        self._use_foreach = True if use_foreach is None else bool(use_foreach)
         self._next_grad_scale: torch.Tensor | None = None
         self._skip_update: torch.Tensor | None = None
         self._parameters: tuple[torch.Tensor, ...] = ()
@@ -531,26 +472,12 @@ class HybridMuonOptimizer(Optimizer):
     ) -> None:
         """Bind the ordered declarations to the live distributed parameters.
 
-        FSDP replaces parameters with DTensors in module order. ZeRO assigns
-        a subset of those slots to each optimizer and may reorder them. The
-        parameter objects identify the owners independently of rank order.
+        ZeRO assigns a subset of slots to each optimizer and may reorder
+        them. Parameter identity determines ownership across partitions.
         """
         self._roles = dict(zip(parameters, roles, strict=True))
         self._multiple_tasks = multiple_tasks
         self._invalidate_binding()
-
-    @staticmethod
-    def checkpoint_record(
-        record: dict[str, Any], *, slot: int | str | None = None
-    ) -> dict[str, Any]:
-        """Normalize saved Adam clocks before sharding creates its own slots."""
-        powers = _POWER_KEYS if slot is None else _PARAMETER_POWER_KEYS
-        if powers[0] not in record:
-            return record
-        _validate_clock(record, slot)
-        record = record.copy()
-        _restore_clock(record, powers)
-        return record
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """
@@ -644,7 +571,7 @@ class HybridMuonOptimizer(Optimizer):
         """
         # Weight one gradient factor before multiplying. The weighted
         # second moment can fit in FP32 even when the raw square does not.
-        if self._use_foreach and len(exp_avgs) > 1:
+        if len(exp_avgs) > 1:
             torch._foreach_lerp_(exp_avgs, grads_fp32, 1.0 - beta1)
             torch._foreach_mul_(exp_avg_sqs, beta2)
             weighted = torch._foreach_mul(grads_fp32, 1.0 - beta2)
@@ -664,7 +591,7 @@ class HybridMuonOptimizer(Optimizer):
         ``factor`` is a 0-dim device tensor (``1 - lr * weight_decay``), so
         the decay follows the learning-rate schedule inside a captured graph.
         """
-        if self._use_foreach and len(params) > 1:
+        if len(params) > 1:
             torch._foreach_mul_(params, factor)
         else:
             for p in params:
@@ -705,7 +632,7 @@ class HybridMuonOptimizer(Optimizer):
                 weight = torch.where(skip, 0.0, weight)
             if not self._per_parameter_adam_clock:
                 clocks[0].lerp_(one, weight)
-            elif self._use_foreach and len(clocks) > 1:
+            elif len(clocks) > 1:
                 weights = weight if skip is None else [weight] * len(clocks)
                 torch._foreach_lerp_(clocks, [one] * len(clocks), weights)
             else:
@@ -718,7 +645,7 @@ class HybridMuonOptimizer(Optimizer):
         exp_avgs, exp_avg_sqs = active.averages, active.squares
         bias_correction1, bias_correction2 = active.corrections
         group, lr_factor = active.group, active.adam_factor
-        if self._use_foreach and len(params) > 1:
+        if len(params) > 1:
             if self._per_parameter_adam_clock:
                 step_sizes = torch._foreach_reciprocal(bias_correction1)
                 torch._foreach_mul_(step_sizes, group["lr_device"] * lr_factor)
@@ -760,7 +687,7 @@ class HybridMuonOptimizer(Optimizer):
 
     @staticmethod
     def attach_shard_clocks(
-        state: dict[int | str, Any], groups: list[dict[str, Any]]
+        state: dict[int, Any], groups: list[dict[str, Any]]
     ) -> None:
         """Attach each shard's Adam corrections to its serialized moments.
 
@@ -778,9 +705,7 @@ class HybridMuonOptimizer(Optimizer):
                         slot[key] = group[key]
 
     @staticmethod
-    def merge_shard_clocks(
-        state: dict[int | str, Any], groups: list[dict[str, Any]]
-    ) -> None:
+    def merge_shard_clocks(state: dict[int, Any], groups: list[dict[str, Any]]) -> None:
         """Keep a shared checkpoint clock only when every initialized slot agrees."""
         for group in groups:
             slots = [state[i] for i in group["params"] if "exp_avg" in state.get(i, {})]
@@ -965,27 +890,14 @@ class HybridMuonOptimizer(Optimizer):
         grads = [
             gradient(p).to(buf.dtype) for p, buf in zip(params, buffers, strict=True)
         ]
-        updates = _compute_muon_nesterov_updates(
-            grads, buffers, group["momentum"], self._use_foreach
-        )
+        updates = _compute_muon_nesterov_updates(grads, buffers, group["momentum"])
         matrices = [
-            _as_matrix_batch(u, entry.rows, entry.cols)
+            u.reshape(entry.batch_size, entry.rows, entry.cols)
             for u, entry in zip(updates, active.muon, strict=True)
         ]
         buckets: dict[tuple[Any, ...], list[int]] = {}
         for i, entry in enumerate(active.muon):
-            matrix = matrices[i]
-            if isinstance(matrix, DTensor):
-                # Keep batch-sharded DTensors independent so cat along dim 0
-                # neither all-gathers slices nor mixes incompatible placements.
-                dist_key: Any = (
-                    ("s0", i)
-                    if any(p.is_shard(0) for p in matrix.placements)
-                    else matrix.placements
-                )
-            else:
-                dist_key = None
-            key = (entry.rows, entry.cols, params[i].device, params[i].dtype, dist_key)
+            key = (entry.rows, entry.cols, params[i].device, params[i].dtype)
             buckets.setdefault(key, []).append(i)
         for indices in buckets.values():
             batch = [matrices[i] for i in indices]
@@ -1002,7 +914,7 @@ class HybridMuonOptimizer(Optimizer):
                 if entry.score is not None:
                     factor = damping(buffers[i], grads[i], entry.score)
                     delta = delta * factor.to(delta.dtype).view(-1, 1, 1)
-                _apply_matrix_update(p, delta, lr)
+                p.add_((delta.reshape_as(p) * lr).to(p.dtype), alpha=-1)
                 pos = end
 
     def set_next_grad_scale(

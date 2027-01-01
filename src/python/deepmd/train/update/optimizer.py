@@ -7,15 +7,10 @@ from __future__ import (
 
 import math
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 
 import torch
-from torch.distributed.checkpoint.state_dict import (
-    StateDictOptions,
-    set_optimizer_state_dict,
-)
 from torch.distributed.optim import (
     ZeroRedundancyOptimizer,
 )
@@ -31,18 +26,12 @@ from .hybrid_muon import (
 )
 from .optimizer_state import (
     checkpoint_scalar,
-    isolate_shared_state,
     load_local_state,
     validate_moments,
 )
 from .zero import (
     load_optimizer_state,
 )
-
-if TYPE_CHECKING:
-    from .distributed import (
-        ShardingPolicy,
-    )
 
 
 class OptimizerPlan:
@@ -131,10 +120,9 @@ class OptimizerPlan:
 
     def bind(
         self,
-        wrapper: torch.nn.Module,
         params: list[torch.Tensor],
-        sharding: ShardingPolicy,
         *,
+        shard_optimizer: bool,
         initial_lr: float,
         multiple_tasks: bool,
         gradient_max_norm: float,
@@ -157,12 +145,7 @@ class OptimizerPlan:
         uniform = len({(p.device, p.dtype) for p in params}) == 1
         if optimizer_class is not HybridMuonOptimizer:
             options.update(betas=betas, eps=float(config["adam_eps"]))
-            if (
-                uniform
-                and not sharding.shards_parameters
-                and params[0].is_cuda
-                and params[0].is_floating_point()
-            ):
+            if uniform and params[0].is_cuda and params[0].is_floating_point():
                 options["fused"] = True
         else:
             options.update(
@@ -174,10 +157,9 @@ class OptimizerPlan:
                 enable_gram=bool(config["enable_gram"]),
                 flash_muon=bool(config["flash_muon"]),
                 magma_muon=bool(config["magma_muon"]),
-                use_foreach=False if sharding.shards_parameters else None,
             )
 
-        if sharding.shards_only_optimizer_state:
+        if shard_optimizer:
             optimizer = ZeroRedundancyOptimizer(
                 params,
                 parameters_as_bucket_view=uniform,
@@ -203,73 +185,16 @@ class OptimizerPlan:
             }
             checkpoint = {**checkpoint, "param_groups": [group | execution]}
         if checkpoint is not None:
-            _restore_optimizer(wrapper, optimizer, sharding, checkpoint)
+            if shard_optimizer:
+                load_optimizer_state(optimizer, checkpoint)
+            else:
+                load_local_state(optimizer, checkpoint)
         for group in optimizer.param_groups:
             group["initial_lr"] = initial_lr
         if (
             isinstance(local, HybridMuonOptimizer)
-            and not sharding.shards_parameters
             and device.type == "cuda"
             and gradient_max_norm > 0
         ):
             return optimizer, local
         return optimizer, None
-
-
-def _restore_optimizer(
-    wrapper: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    sharding: ShardingPolicy,
-    checkpoint: dict[str, Any],
-) -> None:
-    """Restore only the slots populated when the checkpoint was recorded."""
-    if sharding.shards_only_optimizer_state:
-        load_optimizer_state(optimizer, checkpoint)
-        return
-    # An overflow before the first update leaves no state to shard.
-    # Distributed checkpoint loading would run a dummy update and advance
-    # Adam's first real step.
-    saved = checkpoint["state"]
-    if not sharding.shards_parameters or not saved:
-        load_local_state(optimizer, checkpoint)
-        return
-
-    # Distributed checkpoint loading associates each moment with a named
-    # DTensor. Replicated and ZeRO-1 checkpoints store ordered integer IDs.
-    groups = checkpoint["param_groups"]
-    if isinstance(optimizer, HybridMuonOptimizer):
-        # FSDP initializes both groups and slots with a dummy update.
-        # The saved clock must replace the corresponding correction in place.
-        groups = [optimizer.checkpoint_record(group) for group in groups]
-        saved = {
-            slot: optimizer.checkpoint_record(state, slot=slot)
-            for slot, state in saved.items()
-        }
-    if isinstance(next(iter(saved)), int):
-        names = [name for name, _ in wrapper.named_parameters()]
-        saved = {names[slot]: state for slot, state in saved.items()}
-        groups = [
-            dict(group, params=[names[slot] for slot in group["params"]])
-            for group in groups
-        ]
-    inactive = [p for name, p in wrapper.named_parameters() if name not in saved]
-    # Distributed loading initializes absent slots with a dummy step. Only
-    # options from construction or the checkpoint belong to a restored group.
-    group_keys = [
-        live.keys() | saved_group.keys()
-        for live, saved_group in zip(optimizer.param_groups, groups, strict=True)
-    ]
-    set_optimizer_state_dict(
-        wrapper,
-        optimizer,
-        optim_state_dict={"state": saved, "param_groups": groups},
-        options=StateDictOptions(
-            full_state_dict=True, broadcast_from_rank0=True, strict=not inactive
-        ),
-    )
-    isolate_shared_state(optimizer, checkpoint)
-    for live, keys in zip(optimizer.param_groups, group_keys, strict=True):
-        for key in live.keys() - keys:
-            del live[key]
-    for parameter in inactive:
-        optimizer.state.pop(parameter, None)

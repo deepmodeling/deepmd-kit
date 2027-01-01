@@ -4,7 +4,7 @@
 
 Set {ref}`training.validation_data.systems <training/validation_data/systems>` to the systems reserved for validation. The [water example](training.md) ships with training frames only. In a source checkout, work from a copy of `examples/` and set `systems` in `training.validation_data` to `["datasets/water/validation"]` in `quickstart/dpa4c.json`.
 
-With [sharding stages 2 and 3](parallel-training.md#shard-training-state), training skips sampled validation. Otherwise, `lcurve.out` adds `_val` columns beside the training errors at each reporting step. Set `training.disp_freq` to the interval in steps. The first step is also reported. {ref}`numb_btch <training/validation_data/numb_btch>` selects how many batches to draw across the validation data. Sampled errors can fluctuate because the frames change.
+`lcurve.out` adds `_val` columns beside the training errors at each reporting step. Set `training.disp_freq` to the interval in steps. The first step is also reported. {ref}`numb_btch <training/validation_data/numb_btch>` selects how many batches to draw across the validation data. Sampled errors can fluctuate because the frames change.
 
 Each sampled validation error uses the frames or atoms carrying its labels. The combined `rmse_val` weights each batch objective by the number of real atoms in supervised frames before taking the square root. Regrouping frames can change this value when terms have different label coverage or when frames contain different numbers of atoms, even for a single fully labeled term. Compare the individual errors across batch layouts.
 
@@ -14,7 +14,7 @@ With `training.disp_avg` enabled, each column averages the steps with observatio
 
 ## Select a checkpoint using the full validation set
 
-Full validation requires a single energy or spin-energy model without `model_dict` and `training.zero_stage` below 2. Configure `training.validation_data` and add a top-level `validating` section. Supply labels for the selected quantity and set both its starting and limiting loss weights to nonzero values.
+Full validation requires a single energy or spin-energy model without `model_dict`. Configure `training.validation_data` and add a top-level `validating` section. Supply labels for the selected quantity and set both its starting and limiting loss weights to nonzero values.
 
 Use `F:RMSE` for the water energy model to rank checkpoints by the root mean square error of force components. For a spin-energy model, choose `FR:RMSE` for spatial forces or `FM:RMSE` for magnetic forces. See [spin loss weights](../model/outputs/spin.md#train-and-check-a-nio-frame).
 

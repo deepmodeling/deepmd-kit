@@ -40,17 +40,8 @@ A launcher waits for the other node before training starts. The summary should s
 
 For [multiple tasks](multi-task-training.md), the default {dargs:argument}`task_sampling <multi-task/training/task_sampling>` policy, `"synchronized"`, draws a common task and allows different batches on each rank. With `"independent"`, ranks draw tasks separately from the same probabilities. One update can combine gradients from several tasks. Expected task proportions agree between modes, but the updates can differ. Changing the policy on restart requires `training.reset_data_progress`, which resets both task and data sampling.
 
-## Shard training state
+## Shard optimizer state
 
-Use {ref}`training.zero_stage <training/zero_stage>` to divide training state across ranks when device memory is limited. A single process uses stage 0.
+Set {ref}`training.zero_stage <training/zero_stage>` to `0` (default) or `1`. Each rank stores the complete model and gradients. Stage 0 keeps all optimizer state on each rank. Stage 1 partitions the optimizer state across ranks and synchronizes the updated parameters. A single process uses stage 0.
 
-| Stage | What each rank stores                                                                                                                                          |
-| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0     | A complete model, gradients and optimizer state with DistributedDataParallel (DDP).                                                                            |
-| 1     | A complete model and gradients with a share of the optimizer state.                                                                                            |
-| 2     | Sharded optimizer state and gradients. Fully Sharded Data Parallel (FSDP2) keeps the gathered parameters through the backward pass.                            |
-| 3     | Sharded optimizer state, gradients and parameters. FSDP2 releases the gathered parameters after the forward pass and gathers them again for the backward pass. |
-
-Set `training.change_bias_after_training` to `false` for all nonzero stages. Check the selected stage in the startup log.
-
-Stages 2 and 3 use FSDP2 and require a single-task input without `model_dict`. Disable `training.enable_ema`, `training.enable_compile`, `validating.full_validation` and `validating.ema_full_validation` for these stages. They also skip sampled validation during training. Run [`dp test`](../test/test.md) on saved checkpoints to evaluate held-out frames.
+For stage 1, set `training.change_bias_after_training` to `false` and check the startup log for the sharding message.

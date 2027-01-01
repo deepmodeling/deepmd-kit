@@ -213,8 +213,8 @@ def validating_args() -> Argument:
         doc="Compilation and precision options apply to sampled and full "
         "validation in this training run. Environment variables override the "
         "precision settings. Full validation runs on its own schedule and "
-        "requires single-task energy or spin-energy training, "
-        "``training.validation_data`` and ``training.zero_stage`` below 2.",
+        "requires single-task energy or spin-energy training with "
+        "``training.validation_data``.",
     )
     section.default = section.normalize_value({})
     return section
@@ -231,9 +231,7 @@ def validate_full_validation_config(
     )
     if not (live or ema):
         return
-    validate_full_validation_task(
-        multi_task=multi_task, zero_stage=int(training.get("zero_stage", 0))
-    )
+    validate_full_validation_task(multi_task=multi_task)
     loss_params = data.get("loss", {})
     loss_type = loss_params.get("type", "ener")
     if loss_type not in ("ener", "ener_spin"):

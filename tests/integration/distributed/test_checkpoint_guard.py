@@ -107,7 +107,7 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
         assert len(set(file_ids)) == 1
     # Every rank participates in a sharded restart save. EMA weights
     # are complete on the chief and require no model or optimizer gather.
-    expected = not ema and (rank == 0 or trainer.sharding.enabled)
+    expected = not ema and (rank == 0 or trainer.shard_optimizer)
     assert collect.call_count == int(expected)
     if boundary != "regular":
         # A tie at a later step cannot displace the earlier model.

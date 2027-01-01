@@ -6,9 +6,6 @@ from collections.abc import (
     Iterable,
     Sequence,
 )
-from dataclasses import (
-    dataclass,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,10 +14,6 @@ from typing import (
 import torch
 import torch.distributed as dist
 
-from deepmd.config.training import (
-    validate_ema_stage,
-    validate_zero_stage,
-)
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
 )
@@ -29,113 +22,6 @@ if TYPE_CHECKING:
     from deepmd.train.objective import (
         TrainingObjective,
     )
-
-
-@dataclass(frozen=True)
-class ShardingPolicy:
-    """What a ZeRO stage implies for the mechanics of a training run.
-
-    Attributes
-    ----------
-    stage : int
-        The ZeRO stage in effect, between zero and three. A run that is not
-        distributed is always stage zero: there is nothing to shard across.
-    """
-
-    stage: int = 0
-
-    def __post_init__(self) -> None:
-        validate_zero_stage(self.stage)
-
-    @classmethod
-    def from_training_params(
-        cls,
-        training_params: dict,
-        *,
-        is_distributed: bool,
-        named: bool = False,
-    ) -> "ShardingPolicy":
-        """Read the policy from a normalized ``training`` section.
-
-        Parameters
-        ----------
-        training_params : dict
-            The normalized ``training`` section.
-        is_distributed : bool
-            Whether the run spans several ranks. A single-process run cannot
-            shard anything, so any requested stage is dropped rather than
-            rejected, which keeps one configuration usable in both settings.
-        named : bool, optional
-            Whether the model is a collection of named tasks.
-
-        Returns
-        -------
-        ShardingPolicy
-            The policy in effect for the run.
-        """
-        # Construct first, so that an out-of-range stage is rejected whether or
-        # not this run is in a position to honour it.
-        policy = cls(stage=training_params.get("zero_stage", 0))
-        if not is_distributed:
-            return cls()
-        policy._validate(training_params, named=named)
-        return policy
-
-    @property
-    def enabled(self) -> bool:
-        """Whether any training state is sharded."""
-        return self.stage > 0
-
-    @property
-    def shards_only_optimizer_state(self) -> bool:
-        """Whether ZeRO partitions the optimizer and replicates model parameters."""
-        return self.stage == 1
-
-    @property
-    def shards_parameters(self) -> bool:
-        """Whether parameters and gradients live as shards of a whole.
-
-        A sharded parameter is a ``DTensor``, which rules out any reduction
-        that assumes a rank holds the complete tensor.
-        """
-        return self.stage >= 2
-
-    @property
-    def reshards_after_forward(self) -> bool:
-        """Whether parameters are released again once the forward is done."""
-        return self.stage >= 3
-
-    def _validate(self, training: dict[str, Any], *, named: bool) -> None:
-        """Reject combinations incompatible with the selected ZeRO stage."""
-        if not self.enabled:
-            return
-        if named and self.shards_parameters:
-            raise ValueError(
-                "training.zero_stage >= 2 is currently only supported in "
-                "single-task training."
-            )
-        if training.get("change_bias_after_training"):
-            raise ValueError(
-                "training.zero_stage does not support change_bias_after_training."
-            )
-        if not self.shards_parameters:
-            return
-        validate_ema_stage(self.stage, enable_ema=training.get("enable_ema", False))
-        if training.get("enable_compile"):
-            raise ValueError(
-                "training.enable_compile only supports training.zero_stage < 2: "
-                "the compiled graph is traced from the parameters, which FSDP2 "
-                "shards as DTensors."
-            )
-
-    def describe(self) -> str:
-        """Return a one-line description of the strategy in effect."""
-        if not self.enabled:
-            return "Distributed data parallel without state sharding."
-        if self.shards_only_optimizer_state:
-            return "Enabled DDP + ZeRO Stage-1 Optimizer State Sharding."
-        stage = "FULL_SHARD (Stage 3)" if self.stage >= 3 else "SHARD_GRAD_OP (Stage 2)"
-        return f"Enabled FSDP2 {stage}."
 
 
 class ElementRowReduction:
@@ -346,51 +232,31 @@ def synchronize_contact_edges(clamps: list[ContactClamp]) -> None:
 
 def distribute(
     wrapper: "TrainingObjective",
-    sharding: ShardingPolicy,
     device: torch.device,
 ) -> tuple[torch.nn.Module, ElementRowReduction | None]:
-    """Wrap replicas in DDP or shard the registered model parameters in place."""
+    """Replicate the objective and bind its gradient reduction."""
     from deepmd.dpmodel.model.expert_merge import (
         element_banks,
     )
 
-    if not sharding.shards_parameters:
-        kwargs: dict[str, Any] = {
-            "find_unused_parameters": len(wrapper.tasks) > 1
-            or next(iter(wrapper.tasks.values())).may_have_unused_parameters,
-            "gradient_as_bucket_view": True,
-        }
-        if device.type == "cuda":
-            kwargs |= {"device_ids": [device.index], "output_device": device.index}
-        replica = torch.nn.parallel.DistributedDataParallel(wrapper, **kwargs)
-        # The element banks of an MoE hold most of the parameters, and a
-        # step trains the rows of the elements in its batches alone.
-        components = [
-            (banks, slots)
-            for model in wrapper.model.values()
-            for banks, slots in element_banks(model)
-            if any(bank.requires_grad for bank in banks)
-        ]
-        rows = None
-        if components:
-            rows = ElementRowReduction(components, device)
-            replica.register_comm_hook(None, rows.hook)
-        return replica, rows
-
-    from torch.distributed.device_mesh import (
-        init_device_mesh,
-    )
-    from torch.distributed.fsdp import (
-        fully_shard,
-    )
-
-    # Unlike the DDP constructor, FSDP2 does not broadcast: the ranks have
-    # to already agree on the weights before they are cut into shards.
-    broadcast_model_stat(wrapper)
-    # The implicit mesh prefers an available accelerator, even for a CPU run.
-    mesh = init_device_mesh(device.type, (dist.get_world_size(),))
-    return fully_shard(
-        wrapper,
-        mesh=mesh,
-        reshard_after_forward=sharding.reshards_after_forward,
-    ), None
+    kwargs: dict[str, Any] = {
+        "find_unused_parameters": len(wrapper.tasks) > 1
+        or next(iter(wrapper.tasks.values())).may_have_unused_parameters,
+        "gradient_as_bucket_view": True,
+    }
+    if device.type == "cuda":
+        kwargs |= {"device_ids": [device.index], "output_device": device.index}
+    replica = torch.nn.parallel.DistributedDataParallel(wrapper, **kwargs)
+    # The element banks of an MoE hold most of the parameters, and a
+    # step trains the rows of the elements in its batches alone.
+    components = [
+        (banks, slots)
+        for model in wrapper.model.values()
+        for banks, slots in element_banks(model)
+        if any(bank.requires_grad for bank in banks)
+    ]
+    rows = None
+    if components:
+        rows = ElementRowReduction(components, device)
+        replica.register_comm_hook(None, rows.hook)
+    return replica, rows

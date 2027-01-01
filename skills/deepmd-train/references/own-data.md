@@ -134,9 +134,8 @@ can therefore give different errors on identical frames.
 ## Select by the intended observable
 
 Use `validating` at the top level for single-task energy or spin-energy
-training with `training.zero_stage` below 2. Choose a metric whose
-labels are present and whose start and limit loss weights are both
-positive. Use `E:RMSE` for energy per atom or `F:RMSE` for ordinary
+training. Choose a metric whose labels are present and whose start and
+limit loss weights are both positive. Use `E:RMSE` for energy per atom or `F:RMSE` for ordinary
 force components. Spin models use `FR:RMSE` for real forces and
 `FM:RMSE` for magnetic forces. `V:MAE` selects the mean absolute error
 in virial per atom. `S` uses stress, the negative virial divided by cell

@@ -65,10 +65,10 @@ def test_budget_schema(
     data = _input(model, multi_task)
     training = data["training"]
     training["numb_steps"] = 0
-    for invalid in (-1, 4, True):
+    for invalid in (-1, 2, 3, 4, True):
         training["zero_stage"] = invalid
         assert not validators[multi_task].is_valid(data)
-    training["zero_stage"] = 3
+    training["zero_stage"] = 1
     _assert_valid(validators[multi_task], data)
     if multi_task:
         training["model_prob"] = {"a": False}

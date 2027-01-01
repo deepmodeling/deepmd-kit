@@ -109,27 +109,16 @@ process count restarts sampling. Changing `task_sampling` requires
 `training.reset_data_progress`. For inherited network definitions and
 older sharing records, see `dp skills read deepmd-train references/restart.md`.
 
-## Choose how much state to shard
+## Shard optimizer state
 
-Set `training.zero_stage` in the input. Start with replicated training
-when it fits, then shard the state that limits memory. Single-process
-runs use stage 0.
+Set `training.zero_stage` to `0` (default) or `1`. Both modes keep a
+complete model and gradients on every rank. Stage 0 also keeps a full
+copy of the optimizer state. Stage 1 divides optimizer state across
+ranks and synchronizes the updated parameters. A single process uses
+stage 0.
 
-| Stage | Distribution and cost                                                                                                                      |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0     | Each DistributedDataParallel (DDP) rank keeps its own parameters, gradients and optimizer state.                                           |
-| 1     | Each DDP rank keeps full parameters and gradients. `ZeroRedundancyOptimizer` shards optimizer state. Multi-task training is supported.     |
-| 2     | Fully Sharded Data Parallel (FSDP2) shards optimizer state, gradients and parameters. Gathered parameters stay available through backward. |
-| 3     | FSDP2 also releases gathered parameters after forward and gathers them again for backward, trading communication for memory.               |
-
-For stages 1–3 keep `training.change_bias_after_training` false. Stages
-2 and 3 require FSDP2, a single task and
-`training.enable_ema` and `training.enable_compile` disabled. They skip
-sampled validation and exclude `validating.full_validation` and
-`validating.ema_full_validation`. Evaluate saved models separately with
-`dp test -m model.ckpt.pt --valid-data input.json -n 0`.
-
-Check the enabled stage in the startup log. Sharding model state cannot
+For stage 1, keep `training.change_bias_after_training` false. Check the
+startup log for the sharding message. Sharding optimizer state cannot
 bound the memory needed for a single unusually large neighborhood.
 Inspect the largest frames and tune the per-rank batch as described in
 `dp skills read deepmd-train references/optimization.md`.

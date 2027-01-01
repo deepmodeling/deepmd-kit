@@ -93,9 +93,6 @@ if TYPE_CHECKING:
     from deepmd.train.tasks import (
         TrainingTask,
     )
-    from deepmd.train.update.distributed import (
-        ShardingPolicy,
-    )
     from deepmd.train.update.ema import (
         ModelEMA,
     )
@@ -281,7 +278,7 @@ def build_full_validators(
     restart_training: bool,
     checkpoint_dir: Path,
     model_ema: ModelEMA | None = None,
-    sharding: ShardingPolicy | None = None,
+    shard_optimizer: bool = False,
 ) -> tuple[FullValidator | None, FullValidator | None]:
     """Bind both validation flows to the same model and execution resources."""
     live, ema = full_validation_modes(
@@ -294,10 +291,7 @@ def build_full_validators(
     )
     if start_step > num_steps:
         return None, None
-    validate_full_validation_task(
-        multi_task=wrapper.multi_task,
-        zero_stage=sharding.stage if sharding is not None else 0,
-    )
+    validate_full_validation_task(multi_task=wrapper.multi_task)
     (task,) = wrapper.tasks.values()
     if not isinstance(task.loss, EnergyLoss):
         raise ValueError(
@@ -350,12 +344,7 @@ def build_full_validators(
             ),
             emit_best_save_log=not averaged,
             stage=_DistributedStage if distributed else ValidationStage,
-            collective_checkpoint=(
-                distributed
-                and not averaged
-                and sharding is not None
-                and sharding.enabled
-            ),
+            collective_checkpoint=shard_optimizer and not averaged,
         )
 
     return (

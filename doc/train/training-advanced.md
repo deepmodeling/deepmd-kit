@@ -106,7 +106,7 @@ Set `training.stat_file` to an HDF5 path ending in `.h5` or `.hdf5`, or to a dir
 
 Use a [compatible PyTorch build](../install/install-from-source.md#select-a-pytorch-build) and a C++ compiler. In a fresh copy of the [water example](training.md), edit `quickstart/dpa4c.json`. Set {ref}`training.enable_compile <training/enable_compile>` to `true` and run `dp train quickstart/dpa4c.json`. Check for the training compilation message and completion of both steps. Compare the errors with the uncompiled run on the same device. The first call includes compilation, so use a longer run to measure steady-state throughput.
 
-Tasks that share only a type embedding compile independently. [Sharding stages 2 and 3](parallel-training.md#shard-training-state) exclude compilation.
+Tasks that share only a type embedding compile independently.
 
 To compile validation as well, set `validating.compiled_infer` to `true`. If `training.enable_compile` is `false`, validation runs eagerly. For repeated predictions outside training, [freeze the checkpoint](../freeze/freeze.md) as a `.pt2` package.
 

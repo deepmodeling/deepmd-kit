@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Delayed Adam clock activation, CUDA graph restart, and FSDP2 damping in HybridMuon."""
+"""Delayed Adam clock activation and CUDA graph restart in HybridMuon."""
 
 from __future__ import (
     annotations,
@@ -8,17 +8,12 @@ from __future__ import (
 from copy import (
     deepcopy,
 )
-from pathlib import (
-    Path,
-)
 from weakref import (
     ref,
 )
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from deepmd.execution.kernels.dispatch import (
     triton_available,
@@ -362,105 +357,4 @@ def test_cuda_replay_follows_active_heads(
     assert joint() is None
     torch.testing.assert_close(
         opt.state_dict()["state"], reference.state_dict()["state"], rtol=0, atol=0
-    )
-
-
-class _ShardedMuonModule(torch.nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        gen = torch.Generator().manual_seed(7)
-        self.even = torch.nn.Parameter(torch.randn((4, 4), generator=gen))
-        self.odd = torch.nn.Parameter(torch.randn((5, 4), generator=gen))
-        self.singleton = torch.nn.Parameter(torch.randn((5, 1, 4), generator=gen))
-        self.batched = torch.nn.Parameter(torch.randn((3, 5, 4), generator=gen))
-
-    def forward(self, weights: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        return torch.stack(
-            [
-                (param * weight).sum()
-                for param, weight in zip(self.parameters(), weights, strict=True)
-            ]
-        ).sum()
-
-
-def _check_fsdp2_magma_damping(rank: int, store: str) -> None:
-    from torch.distributed.device_mesh import (
-        init_device_mesh,
-    )
-    from torch.distributed.fsdp import (
-        fully_shard,
-    )
-    from torch.distributed.tensor import (
-        DTensor,
-    )
-
-    torch.set_num_threads(1)
-    dist.init_process_group(
-        "gloo", init_method=Path(store).as_uri(), rank=rank, world_size=2
-    )
-    try:
-        ref = _ShardedMuonModule()
-        sharded = _ShardedMuonModule()
-        fully_shard(
-            sharded, mesh=init_device_mesh("cpu", (2,)), reshard_after_forward=False
-        )
-        ref_opt = HybridMuonOptimizer(
-            ref.parameters(),
-            lr=0.05,
-            weight_decay=0.01,
-            magma_muon=True,
-            use_foreach=False,
-        )
-        sharded_opt = HybridMuonOptimizer(
-            sharded.parameters(),
-            lr=0.05,
-            weight_decay=0.01,
-            magma_muon=True,
-            use_foreach=False,
-        )
-        for step_idx in range(2):
-            gen = torch.Generator().manual_seed(100 + step_idx)
-            sign = -1.0 if step_idx else 1.0
-            weights = tuple(
-                sign * torch.randn(p.shape, generator=gen) for p in ref.parameters()
-            )
-            ref_opt.zero_grad(set_to_none=True)
-            ref(weights).backward()
-            ref_opt.step()
-
-            sharded_opt.zero_grad(set_to_none=True)
-            sharded(weights).backward()
-            sharded_opt.step()
-
-        for p_ref, p_sharded in zip(
-            ref.parameters(), sharded.parameters(), strict=True
-        ):
-            actual = (
-                p_sharded.full_tensor() if isinstance(p_sharded, DTensor) else p_sharded
-            )
-            torch.testing.assert_close(actual, p_ref, rtol=1e-3, atol=5e-4)
-            score_ref = ref_opt.state[p_ref]["magma_score"]
-            score_sharded = sharded_opt.state[p_sharded]["magma_score"]
-            score_actual = (
-                score_sharded.full_tensor()
-                if isinstance(score_sharded, DTensor)
-                else score_sharded
-            )
-            torch.testing.assert_close(score_actual, score_ref, rtol=1e-6, atol=1e-6)
-            assert not torch.allclose(score_actual, torch.full_like(score_actual, 0.5))
-    finally:
-        dist.destroy_process_group()
-
-
-def test_fsdp2_magma_damping_matches_unsharded_on_uneven_shards(
-    tmp_path: Path,
-) -> None:
-    """FSDP2 Magma damping matches unsharded updates on even and uneven shards."""
-    if not dist.is_available() or not dist.is_gloo_available():
-        pytest.skip("Gloo process groups are unavailable")
-    mp.spawn(
-        _check_fsdp2_magma_damping,
-        args=(str(tmp_path / "store"),),
-        nprocs=2,
-        join=True,
     )

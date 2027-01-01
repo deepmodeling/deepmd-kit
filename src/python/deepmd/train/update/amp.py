@@ -69,9 +69,6 @@ class TrainingAmpPolicy:
             self.dtype = torch.float32
         if self.dtype is torch.float16:
             if self.scaler is None:
-                # FSDP2 wraps parameters and gradients as sharded DTensors;
-                # PyTorch's DTensor unscale handler reduces found_inf across
-                # the mesh without adding collectives to DDP or ZeRO-1 runs.
                 self.scaler = torch.amp.GradScaler("cuda")
                 self._scale = self.scaler.get_scale()
         else:
