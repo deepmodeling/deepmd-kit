@@ -29,6 +29,10 @@ from deepmd.execution.runtime.policy import (
     ValidationPolicy,
     validation_policy,
 )
+from deepmd.execution.runtime.precision import (
+    parameter_gradient_scope,
+    supports_block_kernels,
+)
 
 from ....cases.models.dpa4 import (
     dpa4_model_config,
@@ -74,12 +78,24 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
             monkeypatch.setenv("DP_ACT_INFER", str(int(enabled)))
             model = DescrptDPA4.deserialize(data).cpu().train(training)
             positions, *neighbors = self.inputs()
-            with patch.object(
-                block, "checkpoint", wraps=block.checkpoint
-            ) as checkpoint:
-                output = model(positions.requires_grad_(), *neighbors)[0]
-            assert checkpoint.called is recompute
-            (gradient,) = torch.autograd.grad(output.sum(), positions)
+            routes = []
+            convolution = next(
+                m for m in model.modules() if isinstance(m, SO2Convolution)
+            )
+            with (
+                convolution.register_forward_pre_hook(
+                    lambda module, args: routes.append(
+                        supports_block_kernels(module.training)
+                    )
+                ),
+                patch.object(block, "checkpoint", wraps=block.checkpoint) as checkpoint,
+            ):
+                with parameter_gradient_scope():
+                    output = model(positions.requires_grad_(), *neighbors)[0]
+                assert checkpoint.called is recompute
+                (gradient,) = torch.autograd.grad(output.sum(), positions)
+            if recompute:
+                assert routes == [False, False]
             return output.detach(), gradient
 
         baseline = evaluate(False, False)

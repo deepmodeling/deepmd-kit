@@ -44,6 +44,25 @@ if TYPE_CHECKING:
 # Bindings describe available operators. The active objective determines
 # which derivative orders an invocation of a shared module must support.
 _hvp_method: ContextVar[str | None] = ContextVar("hvp_method", default=None)
+_parameter_gradients: ContextVar[bool] = ContextVar(
+    "parameter_gradients", default=False
+)
+
+
+@contextmanager
+def parameter_gradient_scope() -> Iterator[None]:
+    """Preserve a parameter pullback independently of the module's training mode."""
+    token = _parameter_gradients.set(True)
+    try:
+        yield
+    finally:
+        _parameter_gradients.reset(token)
+
+
+@torch.compiler.assume_constant_result
+def supports_inference_kernels() -> bool:
+    """Allow implementations with only a first-order geometry pullback."""
+    return _hvp_method.get() is None and not _parameter_gradients.get()
 
 
 @contextmanager
@@ -117,7 +136,7 @@ def supports_block_kernels(training: bool) -> bool:
     ):
         return False
     if not training:
-        return hvp_method() is None
+        return supports_inference_kernels()
     return hvp_method() != "exact" and training_dtype() is not torch.float16
 
 

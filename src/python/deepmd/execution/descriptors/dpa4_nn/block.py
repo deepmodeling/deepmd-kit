@@ -13,6 +13,9 @@ from __future__ import (
 )
 
 import dataclasses
+from contextvars import (
+    copy_context,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -51,6 +54,7 @@ from .so2 import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
     )
 
@@ -60,6 +64,18 @@ if TYPE_CHECKING:
     from deepmd.execution.runtime.communication import (
         RowExchange,
     )
+
+
+def _checkpoint(operation: Callable[..., torch.Tensor], *inputs: Any) -> torch.Tensor:
+    """Recompute under the forward call's device and derivative policies."""
+    context = copy_context()
+
+    def run(*args: Any) -> torch.Tensor:
+        # The caller may differentiate after leaving the evaluation scope.
+        # A fresh context permits independent pullbacks on a retained graph.
+        return context.copy().run(operation, *args)
+
+    return checkpoint(run, *inputs, use_reentrant=False, preserve_rng_state=True)
 
 
 class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
@@ -120,14 +136,7 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
                 D_to_m_cache=None,
                 Dt_from_m_cache=None,
             )
-            return checkpoint(
-                super()._run_projected_so2,
-                source,
-                cache,
-                radial_feat,
-                use_reentrant=False,
-                preserve_rng_state=True,
-            )
+            return _checkpoint(super()._run_projected_so2, source, cache, radial_feat)
         return super()._run_projected_so2(source, edge_cache, radial_feat)
 
     def _run_ffn_unit(
@@ -138,12 +147,5 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
     ) -> torch.Tensor:
         run_ffn = super()._run_ffn_unit
         if self._use_infer_activation_checkpoint(x):
-            return checkpoint(
-                run_ffn,
-                x,
-                unit_idx,
-                route,
-                use_reentrant=False,
-                preserve_rng_state=True,
-            )
+            return _checkpoint(run_ffn, x, unit_idx, route)
         return run_ffn(x, unit_idx, route)

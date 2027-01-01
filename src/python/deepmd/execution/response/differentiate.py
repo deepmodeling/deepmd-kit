@@ -39,6 +39,10 @@ from deepmd.execution.response.curvature import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    parameter_gradient_scope,
+)
+from deepmd.execution.runtime.target import (
+    kernel_target,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -400,7 +404,9 @@ def evaluate(
     retain = bool(outer or request.feature_gradients)
     method = "exact" if needs.hessian is not None else request.hvp_method
     with (
+        kernel_target(frames.positions.device),
         torch.set_grad_enabled(retain or needs.source is not None),
+        parameter_gradient_scope() if retain else nullcontext(),
         precision.projected(method) if precision is not None else nullcontext(),
     ):
         frames = _prepare_frames(frames, computation)

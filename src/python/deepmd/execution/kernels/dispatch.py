@@ -51,7 +51,7 @@ from deepmd.execution.runtime.policy import (
     parse_boolean,
 )
 from deepmd.execution.runtime.precision import (
-    hvp_method,
+    supports_inference_kernels,
 )
 from deepmd.execution.runtime.target import (
     backend_device,
@@ -187,7 +187,7 @@ def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None
 
 
 def _fused_inference_enabled(cuda_level: int) -> bool:
-    if hvp_method() is not None:
+    if not supports_inference_kernels():
         return False
     device = backend_device_type()
     return device == "cpu" or (is_nvidia(device) and cuda_infer_level() >= cuda_level)

@@ -18,6 +18,9 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -50,6 +53,9 @@ from deepmd.execution.heads import (
 )
 from deepmd.execution.interactions import (
     BaseLongRange,
+)
+from deepmd.execution.kernels.dispatch import (
+    torch_operators_only,
 )
 from deepmd.execution.layers.radial import (
     LESKernel,
@@ -94,6 +100,9 @@ from deepmd.execution.programs.training import (
     CompileScope,
     TrainingRequest,
     resolve_training_engine,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 
@@ -1059,6 +1068,29 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
         out = forward_graph(model, coord, atype, spin=s, request=req, executor=engine)
         (g_force,) = torch.autograd.grad((out["force"] * weights).sum(), s)
         torch.testing.assert_close(g_force[0, 0, 0], fd_force, rtol=1e-2, atol=5e-3)
+
+    # A model can use deterministic evaluation behavior and still need
+    # gradients through the force and the output projection.
+    frames = AtomicFrames(coord, atype, conditions={"spin": spin0})
+    evaluate = execution.bind(
+        model,
+        execution.Request(("energy", "force"), parameter_gradients=("energy", "force")),
+        coord.device,
+    )
+
+    def parameter_gradients() -> tuple[torch.Tensor | None, ...]:
+        result = evaluate(frames)
+        loss = result["energy"].sum() + (result["force"] * weights).sum()
+        return torch.autograd.grad(
+            loss,
+            tuple(p for p in model.parameters() if p.requires_grad),
+            allow_unused=True,
+        )
+
+    with torch_operators_only():
+        expected = parameter_gradients()
+    torch.testing.assert_close(parameter_gradients(), expected)
+    assert not model.training
 
     # Compressed folded DPA4C retains second-order d(force)/d(edge_vec) via portable spline.
     cfg_nospin = expand_model_preset(
