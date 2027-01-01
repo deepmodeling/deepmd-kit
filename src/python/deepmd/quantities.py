@@ -107,6 +107,7 @@ class ModelOutputs(Mapping[str, Output]):
         slot_offsets: Array | None = None,
         point_offsets: Array | None = None,
         real_atom_offsets: Array | None = None,
+        contributions: Mapping[str, Array] | None = None,
     ) -> None:
         self._values = dict(values)
         self.specs = MappingProxyType({name: specs[name] for name in values})
@@ -114,6 +115,9 @@ class ModelOutputs(Mapping[str, Output]):
         self.slot_offsets = slot_offsets
         self.point_offsets = point_offsets
         self.real_atom_offsets = real_atom_offsets
+        self._contributions = dict(contributions) if contributions else {}
+        if self._contributions:
+            self._check_contributions()
         for name, mask in self._validity.items():
             expected = self._domain_shape(name)
             if mask.shape != expected or str(mask.dtype) not in ("bool", "torch.bool"):
@@ -131,18 +135,75 @@ class ModelOutputs(Mapping[str, Output]):
     def __len__(self) -> int:
         return len(self._values)
 
-    def _domain_shape(self, name: str) -> tuple[int, ...]:
-        value = self[name]
+    def _check_contributions(self) -> None:
+        """Contributions always refer to source slots, including vacant rows."""
+        offsets = self.slot_offsets
+        expected = next(iter(self._contributions.values())).shape
+        for name, spec in self.specs.items():
+            row = spec.row_axis
+            if (
+                row is not None
+                and spec.axes[row] == "atom"
+                and self._domain_shape(name) != expected
+            ):
+                raise ValueError(
+                    f"The contribution domain does not match the slots of {name!r}"
+                )
+        for name, mask in self._contributions.items():
+            if self.specs[name].row_axis is not None:
+                raise ValueError(f"Expected a frame reduction for {name!r}")
+            frames = len(self[name])
+            if offsets is None:
+                aligned = mask.ndim == 2 and len(mask) == frames
+            else:
+                aligned = mask.ndim == 1 and offsets.shape == (frames + 1,)
+            if (
+                not aligned
+                or mask.shape != expected
+                or str(mask.dtype) not in ("bool", "torch.bool")
+            ):
+                raise ValueError(
+                    f"Expected one boolean contribution flag per slot for {name!r}, "
+                    f"got {mask.dtype} with shape {mask.shape}"
+                )
+
+        if offsets is not None:
+            message = "Packed contribution masks must cover exactly the source slots"
+            if isinstance(offsets, np.ndarray):
+                if offsets[-1] != expected[0]:
+                    raise ValueError(message)
+            elif offsets.device.type == "cpu":
+                import torch
+
+                torch._check_tensor_all_with(
+                    ValueError, offsets[-1] == expected[0], lambda: message
+                )
+
+    def contributions(self, name: str) -> Array | None:
+        """Return the source row mask of a reduction when explicitly supplied."""
+        if name not in self._values:
+            raise KeyError(name)
+        return self._contributions.get(name)
+
+    def row_offsets(self, name: str) -> Array | None:
+        """Return the packed row boundaries, or None for dense and frame quantities."""
         spec = self.specs[name]
         row = spec.row_axis
         if row is None:
+            return None
+        axis = spec.axes[row]
+        if axis == "atom":
+            return self.slot_offsets
+        if axis == "point":
+            return self.point_offsets
+        return self.real_atom_offsets
+
+    def _domain_shape(self, name: str) -> tuple[int, ...]:
+        value = self[name]
+        row = self.specs[name].row_axis
+        if row is None:
             return (len(value),)
-        offsets = {
-            "atom": self.slot_offsets,
-            "point": self.point_offsets,
-            "real_atom": self.real_atom_offsets,
-        }[spec.axes[row]]
-        if offsets is not None:
+        if self.row_offsets(name) is not None:
             return (value.shape[row],)
         return (value.shape[0], value.shape[row + 1])
 
