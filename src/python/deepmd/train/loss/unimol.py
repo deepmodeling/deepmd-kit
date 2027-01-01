@@ -20,6 +20,7 @@ from typing import (
 import array_api_compat
 
 from deepmd.config.loss import (
+    check_loss_weight,
     check_smooth_l1_beta,
 )
 from deepmd.data.fields import (
@@ -228,6 +229,8 @@ class UniMolLoss(Loss):
             ("x_norm", "x_norm_loss", x_norm_loss),
             ("delta_pair_norm", "delta_pair_norm_loss", delta_pair_repr_norm_loss),
         )
+        for _, _, weight in terms:
+            check_loss_weight(weight)
         self._terms = [(key, name, weight) for key, name, weight in terms if weight > 0]
         self.required_outputs = frozenset(key for key, _, _ in self._terms)
         if masked_token_loss > 0 or masked_coord_loss > 0 or masked_dist_loss > 0:
@@ -309,7 +312,7 @@ class UniMolLoss(Loss):
             observed = selected if active is True else selected & active
             rows = xp.nonzero(observed)
             if supervised_positions is not None:
-                for name in ("token_logits", "coord_update", "pair_dist"):
+                for name in ("token_logits", "coord_update"):
                     if name in self.required_outputs:
                         supervised_positions[name] = observed
         metrics = {}
@@ -347,6 +350,13 @@ class UniMolLoss(Loss):
             token_mask = label_dict.get("unimol_token_mask")
             if token_mask is None:
                 token_mask = _token_mask_from_atoms(mask, mask.shape[1] + 2)
+            if supervised_positions is not None:
+                # Derived token columns always include the two sequence markers.
+                supervised_positions["pair_dist"] = (
+                    observed
+                    if "unimol_token_mask" not in label_dict
+                    else observed & xp.any(token_mask != 0, axis=1)[:, None]
+                )
             columns = token_mask[rows[0]]
             ncol = columns.shape[1]
             prediction = model_dict["pair_dist"]

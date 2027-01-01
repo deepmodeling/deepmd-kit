@@ -4,12 +4,17 @@
 import unittest
 
 import numpy as np
+import pytest
+import torch
 
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_ELEMENTS,
 )
 from deepmd.train.loss.property import (
     PropertyLoss,
+)
+from deepmd.train.loss.reduction import (
+    BatchMetrics,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,
@@ -88,3 +93,41 @@ class TestUniMolFrameTransform(unittest.TestCase):
     def test_transform_requires_the_mask_pseudo_element(self) -> None:
         with self.assertRaisesRegex(ValueError, r"\[MASK\]"):
             UniMolFrameTransform(list(UNIMOL_ELEMENTS))
+
+
+def test_distance_supervision_requires_a_token_column() -> None:
+    """Selected sites without distance targets cannot activate the distance head."""
+    loss = UniMolLoss(
+        masked_token_loss=0,
+        masked_coord_loss=0,
+        x_norm_loss=0,
+        delta_pair_repr_norm_loss=0,
+    )
+    tokens = torch.ones(2, 1, dtype=torch.int64)
+    prediction = torch.zeros(2, 1, 1, requires_grad=True)
+    labels = {
+        "unimol_token_target": tokens,
+        "unimol_dist_target": torch.zeros_like(prediction),
+        "unimol_token_mask": torch.zeros_like(tokens),
+    }
+    for active in (False, True):
+        labels["unimol_token_mask"][1] = active
+        positions = {}
+        report = BatchMetrics(tokens)
+        value, _ = loss(
+            1.0,
+            1,
+            {"pair_dist": prediction},
+            labels,
+            supervised_positions=positions,
+            report=report,
+        )
+        assert report.totals["dist_loss"].weight == int(active)
+        assert positions["pair_dist"].tolist() == [[False], [active]]
+        assert value.requires_grad is active
+
+
+def test_invalid_weight_does_not_disable_a_head() -> None:
+    for weight in (-1.0, np.nan, np.inf):
+        with pytest.raises(ValueError, match="finite and nonnegative"):
+            UniMolLoss(masked_dist_loss=weight)
