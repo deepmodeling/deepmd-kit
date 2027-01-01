@@ -25,7 +25,13 @@ struct DP_Result {
     DP_View contributor_view{};
   };
 
+  explicit DP_Result(const DP_Program& source) : program(source) {}
+
   DP_Program program;
+  at::Tensor slots;
+  at::Tensor points;
+  DP_View slot_offsets{};
+  DP_View point_offsets{};
   std::vector<Output> outputs;
   std::shared_ptr<c10::Event> produced;
   std::weak_ptr<deepmd::runtime::Readers> readers;
@@ -51,8 +57,6 @@ struct Destination {
   size_t mask;
   size_t contributors;
   std::optional<int64_t> axis;
-  std::vector<int64_t> shape;
-  std::vector<int64_t> rows;
   at::Tensor values;
   at::Tensor valid;
 };
@@ -63,16 +67,18 @@ struct Pending {
   std::unique_ptr<DP_Result> result;
 };
 
-std::vector<Destination> destinations(const DP_Call& call,
-                                      const DP_EntryInfo& entry,
-                                      const Batch& batch,
-                                      Arrays& arrays);
+Pending destinations(const DP_Call& call,
+                     const DP_Session& session,
+                     const Batch& batch,
+                     Arrays& arrays);
 
-Pending prepare_result(const DP_Session& session,
-                       const DP_Call& call,
-                       const Inputs& inputs,
-                       std::vector<Destination> targets,
-                       Tensors predictions);
+void collect(Pending& pending,
+             const DP_Session& session,
+             const DP_Call& call,
+             const Batch& batch,
+             int64_t first,
+             const Inputs& inputs,
+             Tensors predictions);
 
 std::unique_ptr<DP_Result> deliver(Pending pending);
 

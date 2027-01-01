@@ -22,7 +22,7 @@ set(DEEPMD_TEST_PROGRAMS
     ""
     CACHE PATH "Directory of frozen CPU test programs and references")
 if(DEEPMD_TEST_PROGRAMS)
-  foreach(case IN ITEMS frames tensors spin conditions exclusions)
+  foreach(case IN ITEMS frames density tensors spin conditions exclusions)
     add_executable(test_${case} api/test_${case}.cc)
     target_compile_features(test_${case} PRIVATE cxx_std_17)
     target_link_libraries(test_${case} PRIVATE DeePMD::c)

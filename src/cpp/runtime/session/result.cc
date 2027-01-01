@@ -15,15 +15,57 @@
 
 namespace deepmd::runtime {
 
-std::vector<Destination> destinations(const DP_Call& call,
-                                      const DP_EntryInfo& entry,
-                                      const Batch& batch,
-                                      Arrays& arrays) {
+namespace {
+
+struct OutputShape {
+  std::vector<int64_t> values;
+  std::vector<int64_t> valid;
+
+  OutputShape(const Batch& batch,
+              const DP_Partition* domain,
+              const DP_Quantity& spec,
+              std::optional<int64_t> axis)
+      : values(batch.shape(spec)), valid{batch.frames} {
+    if (!axis) {
+      return;
+    }
+    if (domain) {
+      values[1 + *axis] = domain->owned_count;
+    }
+    valid.push_back(values[1 + *axis]);
+  }
+
+  void pack(int64_t axis, int64_t total) {
+    values.erase(values.begin());
+    values[axis] = total;
+    valid = {total};
+  }
+};
+
+}  // namespace
+
+Pending destinations(const DP_Call& call,
+                     const DP_Session& session,
+                     const Batch& batch,
+                     Arrays& arrays) {
+  const auto& entry = session.entry;
   require((call.output_count ? call.outputs != nullptr
                              : call.partition != nullptr) &&
               call.output_count <= entry.output_count,
           "Expected a subset of the entry outputs.");
-  std::vector<Destination> result;
+  Pending pending;
+  pending.result = std::make_unique<DP_Result>(session.program);
+  auto& result = *pending.result;
+  result.slots = batch.slot_offsets;
+  result.points = batch.point_offsets;
+  if (result.slots.defined()) {
+    result.slot_offsets = view(result.slots, DP_INT64);
+  }
+  if (result.points.defined()) {
+    result.point_offsets = view(result.points, DP_INT64);
+  }
+  result.outputs.reserve(call.output_count);
+  pending.targets.reserve(call.output_count);
   const size_t first_contributor =
       entry.output_count +
       std::count_if(
@@ -45,32 +87,37 @@ std::vector<Destination> destinations(const DP_Call& call,
       throw Failure(DP_UNSUPPORTED,
                     std::string("Unknown output: ") + output.name);
     }
-    for (const auto& item : result) {
+    for (const auto& item : pending.targets) {
       require(item.index != index, "Duplicate output request.");
     }
     const auto& spec = entry.outputs[index];
-    auto shape = batch.shape(spec);
     const auto axis = row_axis(spec);
-    std::vector<int64_t> rows{batch.frames};
-    if (axis) {
-      const auto count =
-          call.partition ? call.partition->owned_count : batch.atoms;
-      shape[1 + *axis] = count;
-      rows.push_back(count);
+    if (!axis && batch.grouped() && batch.slot_offsets.defined()) {
+      // Coupled atom axes (e.g. the Hessian) retain the frame axis and
+      // cannot represent matrices of different orders in one tensor.
+      for (uint32_t d = 0; d < spec.rank; ++d) {
+        if (std::string_view(spec.axes[d]) == "atom") {
+          require(batch.begin(batch.frames) / batch.frames == batch.atoms,
+                  "Coupled atom axes require equal slot widths.");
+        }
+      }
     }
-    auto& target = result.emplace_back(
-        Destination{index, mask, contributors, axis, shape, rows, {}, {}});
-    if (axis && batch.row_map.defined()) {
-      shape.erase(shape.begin());
-      shape[*axis] = batch.row_map.numel();
-      rows = {batch.row_map.numel()};
+    result.outputs.push_back({spec, {}, {}, {}, {}, {}});
+    auto& target = pending.targets.emplace_back(
+        Destination{index, mask, contributors, axis, {}, {}});
+    if (output.values_buffer || output.valid_buffer) {
+      OutputShape shape(batch, call.partition, spec, axis);
+      if (axis && batch.offsets(spec, *axis).defined()) {
+        const auto& offsets = batch.offsets(spec, *axis);
+        shape.pack(*axis, offsets.const_data_ptr<int64_t>()[batch.frames]);
+      }
+      target.values = arrays.write(output.values_buffer, output.name,
+                                   spec.dtype, shape.values);
+      target.valid =
+          arrays.write(output.valid_buffer, output.name, DP_BOOL, shape.valid);
     }
-    target.values =
-        arrays.write(output.values_buffer, output.name, spec.dtype, shape);
-    target.valid =
-        arrays.write(output.valid_buffer, output.name, DP_BOOL, rows);
   }
-  return result;
+  return pending;
 }
 
 namespace {
@@ -126,72 +173,110 @@ void prepare_domain(const DP_Partition& domain,
   }
 }
 
+// Join the frame and row axes in physical order. For example a dipole
+// response with shape (F,3,S,3) becomes (3,sum(S_f),3). A single execution
+// can transfer its storage directly. Multiple groups write disjoint slices
+// of one private tensor before any caller-owned destination is modified.
+void store(at::Tensor& result,
+           at::Tensor value,
+           const Batch& batch,
+           int64_t first,
+           const Inputs& inputs,
+           const at::Tensor& offsets,
+           int64_t axis,
+           bool borrowed = false) {
+  const auto count = inputs.batch.frames;
+  int64_t start = first;
+  int64_t total = batch.frames;
+  if (offsets.defined()) {
+    const auto* rows = offsets.const_data_ptr<int64_t>();
+    start = rows[first];
+    total = rows[batch.frames];
+    value = value.movedim(0, axis).flatten(axis, axis + 1);
+    if (batch.row_map.defined()) {
+      value = value.index_select(axis, batch.row_map);
+    } else if (rows[first + count] == start) {
+      value = value.narrow(axis, 0, 0);
+    }
+  }
+  if (count == batch.frames) {
+    result = borrowed ? value : managed(value, inputs.arguments);
+    return;
+  }
+  if (!result.defined()) {
+    auto shape = value.sizes().vec();
+    shape[axis] = total;
+    result = value.new_empty(shape);
+  }
+  result.narrow(axis, start, value.size(axis)).copy_(value);
+}
+
 }  // namespace
 
-Pending prepare_result(const DP_Session& session,
-                       const DP_Call& call,
-                       const Inputs& inputs,
-                       std::vector<Destination> targets,
-                       Tensors predictions) {
+void collect(Pending& pending,
+             const DP_Session& session,
+             const DP_Call& call,
+             const Batch& batch,
+             int64_t first,
+             const Inputs& inputs,
+             Tensors predictions) {
   const auto& entry = session.entry;
   const auto device = session.device;
-  std::vector<Transfer> transfers;
   if (call.partition) {
     prepare_domain(*call.partition, session, inputs.batch, predictions,
-                   transfers);
+                   pending.transfers);
   }
-  auto result =
-      std::make_unique<DP_Result>(DP_Result{session.program, {}, {}, {}});
-  result->outputs.reserve(targets.size());
-  for (const auto& target : targets) {
-    const auto& spec = entry.outputs[target.index];
+  for (size_t i = 0; i < pending.targets.size(); ++i) {
+    const auto& target = pending.targets[i];
+    auto& output = pending.result->outputs[i];
+    const auto& spec = output.definition;
+    const auto axis = target.axis;
+    const bool point = axis && std::string_view(spec.axes[*axis]) == "point";
+    const auto& offsets = axis ? batch.offsets(spec, *axis) : at::Tensor{};
+    const OutputShape shape(inputs.batch, call.partition, spec, axis);
     auto value = predictions.at(target.index);
-    if (value.device() != device || value.sizes() != target.shape ||
+    if (value.device() != device || value.sizes() != shape.values ||
         value.scalar_type() != scalar_type(spec.dtype)) {
       throw Failure(DP_INVALID_PROGRAM,
                     std::string("Invalid output: ") + spec.name);
+    }
+    if (!axis && !batch.atoms && inputs.batch.atoms) {
+      for (uint32_t d = 0; d < spec.rank; ++d) {
+        if (std::string_view(spec.axes[d]) == "atom") {
+          value = value.narrow(d + 1, 0, 0);
+        }
+      }
     }
     at::Tensor valid;
     if (spec.validity) {
       valid = predictions.at(target.mask);
       if (valid.device() != device || valid.scalar_type() != at::kBool ||
-          valid.sizes() != target.rows) {
+          valid.sizes() != shape.valid) {
         throw Failure(DP_INVALID_PROGRAM,
                       std::string("Invalid mask: ") + spec.validity);
       }
-      valid = managed(valid, inputs.arguments);
-    } else if (target.axis) {
+    } else if (axis && !point) {
       valid = call.partition
-                  ? at::ones(target.rows, at::device(device).dtype(at::kBool))
+                  ? at::ones(shape.valid, at::device(device).dtype(at::kBool))
                   : inputs.arguments[1].ge(0);
     }
-    if (target.axis && inputs.batch.row_map.defined()) {
-      value = inputs.batch.original_rows(value, *target.axis);
-      valid = inputs.batch.original_rows(valid, 0);
+    if (valid.defined()) {
+      store(output.valid, valid, batch, first, inputs, offsets, 0);
     }
-    at::Tensor contributors;
     if (spec.contributors) {
-      contributors = predictions.at(target.contributors);
+      const auto& contributors = predictions.at(target.contributors);
       if (contributors.device() != device ||
           contributors.scalar_type() != at::kBool ||
           contributors.sizes() != inputs.arguments[1].sizes()) {
         throw Failure(DP_INVALID_PROGRAM,
                       std::string("Invalid contributors: ") + spec.name);
       }
-      contributors = inputs.batch.row_map.defined()
-                         ? inputs.batch.original_rows(contributors, 0)
-                         : managed(contributors, inputs.arguments);
+      store(output.contributors, contributors, batch, first, inputs,
+            batch.slot_offsets, 0);
     }
-    result->outputs.push_back(
-        {spec,
-         target.values.defined() ? value : managed(value, inputs.arguments),
-         valid,
-         {},
-         contributors,
-         {}});
+    store(output.values, value, batch, first, inputs, offsets,
+          offsets.defined() ? *axis : 0, target.values.defined());
   }
-
-  return {std::move(targets), std::move(transfers), std::move(result)};
 }
 
 std::unique_ptr<DP_Result> deliver(Pending pending) {
@@ -304,7 +389,9 @@ DP_OutputView DP_Result::get_output(const char* name) const {
           output.valid.defined() ? &output.valid_view : nullptr,
           nullptr,
           output.contributors.defined() ? &output.contributor_view : nullptr,
-          output.definition.distribution};
+          output.definition.distribution,
+          slots.defined() ? &slot_offsets : nullptr,
+          points.defined() ? &point_offsets : nullptr};
     }
   }
   throw Failure(DP_NOT_REQUESTED,

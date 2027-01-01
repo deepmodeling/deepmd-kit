@@ -688,6 +688,7 @@ def freeze(
             else getattr(model, "output_kind", None)
         ),
         bounded_neighbors=any(program.bounded_neighbors for program in programs),
+        independent_points=getattr(model, "independent_points", False),
         supports_partial_pbc=atomic is not None and atomic.supports_partial_pbc(),
         selected_types=selected_types,
         spin_scheme=scheme,

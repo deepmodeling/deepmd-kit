@@ -22,6 +22,7 @@ def native_cases(*, cuda: bool, programs: bool) -> set[str]:
         required.update(
             {
                 "api.frames",
+                "api.density",
                 "api.conditions",
                 "api.spin",
                 "api.tensors",

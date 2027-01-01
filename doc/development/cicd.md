@@ -151,8 +151,9 @@ tools/ci/testing/check_ctest.sh build/native
 For installed CPU tests, configure the standalone `tests/cpp` project
 with `-DDEEPMD_TEST_PROGRAMS=<directory>` pointing at a fresh directory
 containing the unpacked `api-` artifacts from the same attempt. Each CPU
-model group has one independent freezing job. Pass `--programs` to the registration check to require the
-frame, tensor, condition, spin and exclusion cases. The CPU LAMMPS job
+model group has one independent freezing job. Pass `--programs` to the
+registration check to require the frame, density, tensor, condition,
+spin and exclusion cases. The CPU LAMMPS job
 uses those same programs. Each model group includes checksums for its
 programs and numerical references. The producer records the declared
 device, layout, boundary and outputs of each deployment entry.

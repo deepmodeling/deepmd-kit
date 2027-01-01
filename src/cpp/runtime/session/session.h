@@ -11,6 +11,7 @@ struct DP_Session {
   DP_Program program;
   const DP_EntryInfo& entry;
   c10::Device device;
+  int64_t source_types;
   // Each declared default or fixed condition lives on the session device.
   std::vector<at::Tensor> condition_defaults;
   deepmd::runtime::Runner runner;

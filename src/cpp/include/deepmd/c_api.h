@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 /** ABI of the structures below. The SDK target supplies DP_BUILD_ID. */
-#define DP_ABI_VERSION 9u
+#define DP_ABI_VERSION 10u
 #ifndef DP_BUILD_ID
 #define DP_BUILD_ID ((const char*)0)
 #endif
@@ -109,9 +109,16 @@ typedef struct {
  * A named condition uses its declared dtype and axes after the frame axis.
  * charge_spin accepts one shared pair or (F,2). Packed atomic conditions
  * use the same row boundaries as positions. The optional boolean masks
- * frame_present (F,) and row_present (F,S) or packed (C,) are mutually
- * exclusive. Only atomic inputs accept row_present. Required atomic
- * conditions must be present on every occupied slot.
+ * frame_present (F,) and row_present are mutually exclusive. Atomic inputs
+ * accept row_present (F,S) or packed (C,). Required atomic conditions must
+ * be present on every occupied slot.
+ *
+ * For density, supply grid as finite query positions in angstroms. Without
+ * point_offsets use (P,3) shared across frames or (F,P,3). With point_offsets
+ * use (Q,3) in frame order. Every frame requires at least one point. For
+ * grid, row_present has shape (F,P), (P,) for one frame or packed (Q,).
+ * All supplied grid presence flags must be true. The last type_map index
+ * is reserved for queries and cannot occur in atom_types.
  *
  * When declared, first_atom_type is the type_map index at slot zero of
  * each original physical frame, before reordering or partitioning. Use zero
@@ -142,14 +149,18 @@ typedef struct {
  * pbc has shape (F,3) with all flags matching the entry. Periodic entries
  * require cell (F,3,3), with lattice vectors as rows in angstroms. Use NULL
  * for open boundaries. For one frame, positions, pbc and cell also accept
- * (S,3), (3,) and (3,3). Query points are unsupported. Set point_offsets
- * to NULL. Periodic cells require finite, linearly independent rows.
- * With reciprocal-space terms, the absolute volume divided by the
+ * (S,3), (3,) and (3,3). Periodic cells require finite, linearly independent
+ * rows. With reciprocal-space terms, the absolute volume divided by the
  * product of the three vector lengths must exceed 1e-6.
  *
- * CPU DP_CANDIDATES entries accept packed frames. Supply slot_offsets as
- * F+1 strictly increasing DP_INT64 boundaries from zero to C, positions
- * (C,3) and atom_types (C,). Atomic outputs follow the original slot order.
+ * CPU DP_PADDED entries accept independent slot_offsets and point_offsets.
+ * CPU DP_CANDIDATES entries accept slot_offsets only. Each supplied view
+ * contains F+1 increasing DP_INT64 boundaries starting at zero. Repeated
+ * boundaries are allowed only for slots of CPU DP_PADDED entries with
+ * dynamic slot width that accept frames with zero real atoms.
+ * slot_offsets ends at the number C of packed slots, with positions (C,3)
+ * and atom_types (C,). point_offsets ends at the number Q of packed grid
+ * points. Leave unused offsets NULL, including both for CUDA and DP_DOMAIN.
  *
  * CUDA entries take equal-width frames with host pbc flags and device
  * positions and types. The cell may also reside in contiguous pinned host
@@ -180,7 +191,8 @@ typedef struct {
 } DP_ChannelLabels;
 
 /** Logical axes of one frame. Equal-width batches prepend a frame axis.
- * Packed atomic outputs replace the atom axis with the combined slot axis.
+ * For a single atom or point axis with corresponding offsets, omit the
+ * frame axis and use the combined row count at that axis.
  * Fixed channel counts are decimal strings. A unit may be absent. */
 typedef struct {
   const char* name;
@@ -199,7 +211,8 @@ typedef struct {
   const double* fixed_values;
   /** One range per index column, NULL for continuous inputs. */
   const DP_IndexRange* index_ranges;
-  /** Output ownership after any in-program exchanges. Ignore on inputs. */
+  /** Output ownership after any in-program exchanges. DP_OWNED_ROWS
+   * covers a single atom or point axis. Ignore on inputs. */
   int32_t distribution;
   /** NULL when all axes are unnamed. Otherwise contains rank entries,
    * with zero names for unnamed axes. axes retains the decimal width. */
@@ -227,7 +240,8 @@ typedef struct {
   int64_t frame_count;
   int64_t slot_count;
   int64_t edge_count;
-  /** Lower bounds on frame count and slot width. */
+  /** Lower bounds on compiled frame count and slot width. The slot width
+   * includes padding and is independent of limits on real atom counts. */
   int64_t frame_min;
   int64_t slot_min;
   const DP_Quantity* inputs;
@@ -361,8 +375,10 @@ typedef struct {
  * use slot occupancy as their validity. The optional contributors view gives
  * the source slots of a frame reduction, independent of output validity.
  * Equal-width outputs keep the frame axis even for a single frame. Packed
- * atomic values and masks follow the original slots. row_map is NULL for
- * outputs in caller order. Virials have force axis first.
+ * values and validity masks follow the corresponding slot or point order.
+ * row_map is NULL for outputs in caller order. Virials have force axis first.
+ * Each supplied frame boundary array is copied into the result. All outputs
+ * borrow the same immutable CPU DP_INT64 views, NULL for omitted offsets.
  */
 typedef struct {
   DP_Quantity definition;
@@ -371,6 +387,8 @@ typedef struct {
   const DP_View* row_map;
   const DP_View* contributors;
   int32_t distribution;
+  const DP_View* slot_offsets;
+  const DP_View* point_offsets;
 } DP_OutputView;
 
 /** Check the ABI and expected build before registering operators.

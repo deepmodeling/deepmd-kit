@@ -310,7 +310,7 @@ def test_borrowed_type_map_is_bound_to_the_session(training: bool) -> None:
                     )
 
 
-def test_packed_vectors_keep_their_row_axes() -> None:
+def test_packed_vectors_keep_their_row_axes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Restore unequal point and atom counts after component-first slicing."""
 
     class Vectors(torch.nn.Module):
@@ -356,8 +356,19 @@ def test_packed_vectors_keep_their_row_axes() -> None:
             "vectors": ObservedValues(vectors, row_present=present),
         },
     )
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "8")
     with infer.open_session(Vectors()) as session:
         result = session.predict(frames, outputs=("samples", "vectors"))
+        # One slot and three shared points per frame, with two columns
+        # describing the same rows. The model does not permit point splits.
+        shared = AtomicFrames(
+            np.ones((5, 1, 3)),
+            [0],
+            conditions={"samples": samples[:, :3], "weights": np.ones(3)},
+        )
+        assert [
+            rows for rows, _ in session.iter_batches(shared, outputs=("samples",))
+        ] == [slice(0, 2), slice(2, 4), slice(4, 5)]
         dense = AtomicFrames(
             np.ones((2, 1, 3)),
             [0],

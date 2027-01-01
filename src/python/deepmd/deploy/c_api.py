@@ -184,6 +184,8 @@ class _Output(ct.Structure):
         ("row_map", ct.POINTER(_View)),
         ("contributors", ct.POINTER(_View)),
         ("distribution", ct.c_int32),
+        ("slot_offsets", ct.POINTER(_View)),
+        ("point_offsets", ct.POINTER(_View)),
     ]
 
 
@@ -313,18 +315,17 @@ class Session:
         )
         finalize(self, _check, self.library.dp_destroy_session, self.handle)
 
-    def _call(self, args: list[torch.Tensor], slots: list[TensorSpec]) -> _Call:
-        """Translate the validated argument order into borrowed C views."""
-        frames = args[1].shape[0]
-        tensors = dict(zip((s.name for s in self.entry.arguments), args, strict=True))
+    def _call(self, tensors: dict[str, torch.Tensor], slots: list[TensorSpec]) -> _Call:
+        """Borrow one equal-width batch from the deployment loader."""
+        frames = tensors["atom_types"].shape[0]
         conditions = [
             _Input(slot.name.encode(), _view(tensors[slot.name]))
             for slot in self.entry.conditions
             if slot.fixed_values is None
         ]
         batch = _Frames(
-            ct.pointer(_view(args[0])),
-            _view(args[1]),
+            ct.pointer(_view(tensors["positions"])),
+            _view(tensors["atom_types"]),
             _view(self.pbc.expand(frames, 3)),
             ct.pointer(_view(tensors["cell"])) if "cell" in tensors else None,
             inputs=(_Input * len(conditions))(*conditions),
@@ -347,27 +348,28 @@ class Session:
         return _Call(batch, neighbors, None, requests, len(slots))
 
     def _device_buffers(
-        self, call: _Call, slots: list[TensorSpec], args: list[torch.Tensor]
+        self, call: _Call, slots: list[TensorSpec], tensors: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
         """Keep allocator tracking across slicing and independent CUDA readers."""
         stream = torch.cuda.current_stream(self.target)
         call.stream = ct.pointer(_Stream(_device(self.target), stream.cuda_stream))
-        for tensor in args:
+        for tensor in tensors.values():
             tensor.record_stream(stream)
-        frames, atoms = args[1].shape
+        frames, atoms = tensors["atom_types"].shape
+        points = tensors["grid"].shape[-2] if "grid" in tensors else None
         values = {}
         for index, slot in enumerate(slots):
             value = torch.empty(
-                slot.shape(frames, atoms),
+                slot.shape(frames, atoms, points),
                 device=self.target,
                 dtype=getattr(torch, slot.dtype),
             )
             values[slot.name] = value
             call.outputs[index].values_buffer = ct.pointer(_view(value))
             if slot.validity:
-                valid = torch.empty(
-                    (frames, atoms), dtype=torch.bool, device=self.target
-                )
+                axis = slot.quantity.row_axis
+                shape = (frames,) if axis is None else (frames, value.shape[1 + axis])
+                valid = torch.empty(shape, dtype=torch.bool, device=self.target)
                 values[slot.validity] = valid
                 call.outputs[index].valid_buffer = ct.pointer(_view(valid))
         return values
@@ -376,9 +378,10 @@ class Session:
         self, args: list[torch.Tensor], outputs: tuple[str, ...]
     ) -> dict[str, torch.Tensor]:
         slots = [slot for slot in self.entry.outputs if slot.name in outputs]
-        call = self._call(args, slots)
+        tensors = dict(zip((s.name for s in self.entry.arguments), args, strict=True))
+        call = self._call(tensors, slots)
         cuda = self.target.type == "cuda"
-        values = self._device_buffers(call, slots, args) if cuda else {}
+        values = self._device_buffers(call, slots, tensors) if cuda else {}
         result = ct.c_void_p()
         with self.lock:
             _check(

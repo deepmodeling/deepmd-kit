@@ -315,6 +315,37 @@ def test_density_inference(
         check(predict(session, xyz, atype[0], None, grid), EXPECTED["without_box"])
         check(predict(session, xyz[:1], atype[0], cells[:1], grid[0]), density[:1])
         check(predict(*args, grid[:, repeated]), density[:, repeated])
+
+        # Moving a vacancy across the frame boundary preserves both structures.
+        # The query crossing its own boundary must be evaluated in the new frame.
+        width = xyz.shape[1]
+        queries = np.concatenate((grid[0, :1], grid[1, :4]))
+        packed = AtomicFrames(
+            np.concatenate((xyz[0], np.zeros((1, 3)), xyz[1])),
+            np.r_[atype[0], -1, atype[1]],
+            cell=cells,
+            pbc=True,
+            conditions={"grid": queries},
+            slot_offsets=[0, width, 2 * width + 1],
+            point_offsets=[0, 1, 5],
+        )
+        with monkeypatch.context() as limits:
+            limits.setenv("DP_INFER_BATCH_SIZE", "2")
+            bound = session.prepare(outputs=("density",))
+            previous = bound.forward_calls
+            first = session.predict(packed, outputs=("density",))
+            assert bound.forward_calls - previous == 3
+        packed.point_offsets[1] = len(queries)
+        with pytest.raises(ValueError, match=r"at least one .*point"):
+            session.predict(packed, outputs=("density",))
+        packed.slot_offsets[1] += 1
+        packed.point_offsets[1] = 2
+        queries[1] = grid[0, 1]
+        second = session.predict(packed, outputs=("density",))
+        check(second["density"], np.r_[density[0, :2], density[1, 1:4]])
+        np.testing.assert_array_equal(second.slot_offsets, packed.slot_offsets)
+        np.testing.assert_array_equal(second.row_offsets("density"), [0, 2, 5])
+
         errors = evaluate_dataset(
             session, ROOT / "data", detail_file=tmp_path / "detail"
         ).metrics
@@ -332,6 +363,39 @@ def test_density_inference(
             np.testing.assert_array_equal(rows["point"], np.arange(len(rows)))
             check(rows["data_density"], labels[frame].cpu().numpy().reshape(-1))
             check(rows["pred_density"], density[frame])
+
+    check(first["density"], np.r_[density[0, 0], density[1, :4]])
+    np.testing.assert_array_equal(first.valid("density"), np.ones(5, dtype=bool))
+    np.testing.assert_array_equal(first.slot_offsets, [0, width, 2 * width + 1])
+    np.testing.assert_array_equal(first.row_offsets("density"), [0, 1, 5])
+    assert not first.slot_offsets.flags.writeable
+    assert not first.point_offsets.flags.writeable
+
+    if extension == "pt2":
+        from dataclasses import (
+            replace,
+        )
+
+        from deepmd.deploy.package import (
+            open_package,
+        )
+
+        # Restrict the same executable to isolate each batching constraint.
+        monkeypatch.setenv("DP_INFER_BATCH_SIZE", "2")
+        with open_package(path) as package:
+            info = package.info
+            assert info.independent_points
+            fixed = tuple(replace(entry, frame_count=1) for entry in info.entries)
+            for restricted in (
+                replace(info, independent_points=False),
+                replace(info, entries=fixed),
+            ):
+                package.info = restricted
+                with open_session(package) as session:
+                    bound = session.prepare(outputs=("density",))
+                    values = predict(session, xyz, atype[0], cells, grid[:, :4])
+                    check(values, density[:, :4])
+                    assert bound.forward_calls == len(xyz)
 
     if extension == "pt":
         # At low interface precision both cell and grid must round with the atoms.

@@ -326,13 +326,15 @@ def _point_blocks(
             return part
         segment = slice(start, start + size)
         for name, value in part.items():
-            shape = (frames.nframes, total)
+            axis = 1 + part.specs[name].axes.index("point")
             if name not in values:
-                values[name] = value.new_empty((*shape, *value.shape[2:]))
-            values[name][:, segment] = value
+                shape = list(value.shape)
+                shape[axis] = total
+                values[name] = value.new_empty(shape)
+            values[name].narrow(axis, start, size).copy_(value)
             if (mask := part.validity_mask(name)) is not None:
                 if name not in masks:
-                    masks[name] = mask.new_ones(shape)
+                    masks[name] = mask.new_ones((frames.nframes, total))
                 masks[name][:, segment] = mask
         start += size
     return ModelOutputs(values, part.specs, masks)
@@ -691,9 +693,26 @@ class Session:
             frames, self.type_map, requirements, self._condition_default
         )
 
-        grid = frames.conditions.get("grid")
-        independent = grid is not None and getattr(
-            self._source, "independent_points", False
+        point_inputs = {
+            name
+            for name in frames.conditions
+            if "point" in requirements.conditions[name].axes
+        }
+        offsets = frames.point_offsets
+        points = 0
+        if point_inputs and offsets is None:
+            points = frames.check_condition_rows(requirements.conditions) or 0
+        declaration = self._source.info if self.deployed else self._source
+        independent = (
+            point_inputs == {"grid"}
+            and getattr(declaration, "independent_points", False) is True
+            and not features
+            and outputs is not None
+            and all(
+                "point" in self.output_specs[name].axes
+                and self.output_specs[name].row_axis is not None
+                for name in outputs
+            )
         )
 
         def compute(count: int, start: int) -> tuple[int, Result]:
@@ -704,7 +723,7 @@ class Session:
                     slice(start, start + count), conditions=requirements.conditions
                 )
             )
-            if independent and (
+            if split_points and (
                 points > _POINT_LIMIT or (batch_size == "auto" and count == 1)
             ):
                 return count, _point_blocks(
@@ -727,19 +746,22 @@ class Session:
                 self.output_specs[name].axes.count("atom") == 2 for name in outputs
             ):
                 width = max(width, (3 * width) ** 2)
-            if independent:
-                offsets = frames.point_offsets
-                points = (
-                    grid.values.shape[-2]
-                    if offsets is None
-                    else int(offsets[start + 1] - offsets[start])
+            entry = evaluate._evaluate.entry(periodic) if self.deployed else None
+            fixed = entry.frame_count if entry is not None else 0
+            split_points = (
+                independent
+                and not fixed
+                and (
+                    entry is None
+                    or any(slot.name == "grid" for slot in entry.conditions)
                 )
-                if not points:
-                    raise ValueError(f"Frame {start} requires at least one query point")
-                width += min(points, _POINT_LIMIT)
-            fixed = (
-                evaluate._evaluate.entry(periodic).frame_count if self.deployed else 0
             )
+            if point_inputs:
+                if offsets is not None:
+                    points = int(offsets[start + 1] - offsets[start])
+                if not points and "grid" in point_inputs:
+                    raise ValueError(f"Frame {start} requires at least one query point")
+                width += min(points, _POINT_LIMIT) if split_points else points
             if fixed and (
                 (end - start) % fixed or (batch_size != "auto" and batch_size < fixed)
             ):

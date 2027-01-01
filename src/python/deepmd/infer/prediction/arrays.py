@@ -207,6 +207,14 @@ def device_frames(
     )
 
 
+def _snapshot_offsets(offsets: np.ndarray | None) -> np.ndarray | None:
+    if offsets is None:
+        return None
+    snapshot = offsets.copy()
+    snapshot.setflags(write=False)
+    return snapshot
+
+
 class HostResults:
     """Write completed frame intervals directly into independently owned arrays."""
 
@@ -314,10 +322,6 @@ class HostResults:
             self.specs,
             self.validity,
             contributions=self.contributions,
-            slot_offsets=None
-            if self.frames.slot_offsets is None
-            else self.frames.slot_offsets.copy(),
-            point_offsets=None
-            if self.frames.point_offsets is None
-            else self.frames.point_offsets.copy(),
+            slot_offsets=_snapshot_offsets(self.frames.slot_offsets),
+            point_offsets=_snapshot_offsets(self.frames.point_offsets),
         )

@@ -22,12 +22,13 @@
 
 namespace deepmd::runtime {
 
-// A per-atom quantity has exactly one atom axis. A Hessian couples two
-// atom axes and is valid per frame, irrespective of their positions.
+// A row quantity has one atom or point axis. A Hessian couples two atom
+// axes and is valid per frame, irrespective of their positions.
 std::optional<int64_t> row_axis(const DP_Quantity& spec) {
   std::optional<int64_t> row;
   for (uint32_t i = 0; i < spec.rank; ++i) {
-    if (std::string_view(spec.axes[i]) == "atom") {
+    const std::string_view axis(spec.axes[i]);
+    if (axis == "atom" || axis == "point") {
       if (row) {
         return std::nullopt;
       }
@@ -35,6 +36,12 @@ std::optional<int64_t> row_axis(const DP_Quantity& spec) {
     }
   }
   return row;
+}
+
+bool has_grid(const DP_EntryInfo& entry) {
+  return std::any_of(
+      entry.inputs, entry.inputs + entry.input_count,
+      [](const auto& slot) { return std::string_view(slot.name) == "grid"; });
 }
 
 namespace {
@@ -208,6 +215,14 @@ void check_inputs(const DP_EntryInfo& entry, bool magnetic, bool reciprocal) {
              "Expected fparam with one channel axis.");
       continue;
     }
+    if (name == "grid") {
+      verify(entry.layout == DP_PADDED && slot.rank == 2 &&
+                 std::string_view(slot.axes[0]) == "point" &&
+                 std::string_view(slot.axes[1]) == "xyz" && slot.unit &&
+                 std::string_view(slot.unit) == "Å" && !slot.default_values,
+             "Expected grid coordinates in Å on a padded point axis.");
+      continue;
+    }
     verify(slot.rank == 2 && std::string_view(slot.axes[0]) == "atom" &&
                !slot.default_values,
            "Invalid per-atom condition: " + std::string(name));
@@ -283,8 +298,8 @@ struct Archive {
         verify(extent(axis) > 0, "Expected a positive channel count.");
         dimensions.push_back(channel_counts.emplace_back(axis.dump()).c_str());
       } else {
-        verify(axis == "atom" || axis == "xyz" || axis == "edge" ||
-                   axis == "center_offsets",
+        verify(axis == "atom" || axis == "point" || axis == "xyz" ||
+                   axis == "edge" || axis == "center_offsets",
                "Unknown axis: " + axis.dump());
         dimensions.push_back(text(axis));
       }
@@ -391,7 +406,7 @@ struct Archive {
               (!inputs && !axis && slot.contributors == "contributors:" + name),
           "Invalid contribution mask for " + name);
       if (inputs && (name == "charge_spin" || name == "spin" ||
-                     name == "aparam" || name == "fparam")) {
+                     name == "aparam" || name == "fparam" || name == "grid")) {
         const size_t width = slot.rank && axes.back().is_number_unsigned()
                                  ? extent(axes.back())
                                  : 0;
@@ -605,6 +620,14 @@ struct Archive {
              "Unexpected installed function input for " + id);
     }
     auto& outputs = definitions(field.at("outputs"), false);
+    for (const auto& slot : outputs) {
+      for (uint32_t i = 0; i < slot.rank; ++i) {
+        if (std::string_view(slot.axes[i]) == "point") {
+          verify(row_axis(slot) && has_grid(entry),
+                 "Point outputs require a single row axis and a grid input.");
+        }
+      }
+    }
     entry.outputs = outputs.data();
     entry.output_count = outputs.size();
     if (domain) {
@@ -615,6 +638,7 @@ struct Archive {
 
   DP_ProgramInfo describe() {
     verify(manifest.size() == 6u + manifest.contains("bounded_neighbors") +
+                                  manifest.contains("independent_points") +
                                   manifest.contains("supports_partial_pbc") +
                                   manifest.contains("spin_scheme") +
                                   manifest.contains("virtual_scale") +
@@ -624,7 +648,8 @@ struct Archive {
                                   manifest.contains("output_kind") +
                                   manifest.contains("selected_types"),
            "Unexpected deployment manifest fields.");
-    for (const auto* flag : {"bounded_neighbors", "supports_partial_pbc"}) {
+    for (const auto* flag :
+         {"bounded_neighbors", "independent_points", "supports_partial_pbc"}) {
       verify(!manifest.contains(flag) || manifest.at(flag).is_boolean(),
              std::string("Expected a boolean for ") + flag);
     }

@@ -28,21 +28,33 @@ Pending prepare(const DP_Session& session,
           "Partition presence disagrees with the selected entry.");
   require((entry.layout != DP_PADDED) == bool(call.neighbors),
           "Neighbor list presence disagrees with the selected entry.");
-  require(call.frames.positions && !call.frames.point_offsets,
-          "Expected positions without query points.");
-  require(!call.frames.slot_offsets || entry.layout == DP_CANDIDATES,
-          "Packed slots require complete candidate frames.");
+  require(call.frames.positions, "Missing positions.");
+  require(!call.partition ||
+              (!call.frames.slot_offsets && !call.frames.point_offsets),
+          "Spatial domains require a single unsegmented frame.");
   Arrays arrays{device, {}};
   auto positions = arrays.read(*call.frames.positions, "positions");
   if (!call.frames.slot_offsets && positions.dim() == 2) {
     positions = positions.unsqueeze(0);
   }
   Inputs inputs(arrays, session, call, positions);
-  auto targets = destinations(call, entry, inputs.batch, arrays);
-  Exchange::Scope scope(exchange, inputs.batch.atoms);
-  auto predictions = session.run(inputs.arguments, stream);
-  return prepare_result(session, call, inputs, std::move(targets),
-                        std::move(predictions));
+  const auto& batch = inputs.batch;
+  auto pending = destinations(call, session, batch, arrays);
+  auto evaluate = [&](const Inputs& part, int64_t first) {
+    Exchange::Scope scope(exchange, part.batch.atoms);
+    collect(pending, session, call, batch, first, part,
+            session.run(part.arguments, stream));
+  };
+  if (batch.grouped()) {
+    for (int64_t first = 0; first < batch.frames;) {
+      const auto part = inputs.group(session, first);
+      evaluate(part, first);
+      first += part.batch.frames;
+    }
+  } else {
+    evaluate(inputs, 0);
+  }
+  return pending;
 }
 
 }  // namespace
@@ -57,7 +69,8 @@ DP_Session::DP_Session(const DP_Program& source,
                        DP_Device target)
     : program(source),
       entry(selected),
-      device(deepmd::runtime::execution_device(target)) {
+      device(deepmd::runtime::execution_device(target)),
+      source_types(source.info.type_count - deepmd::runtime::has_grid(entry)) {
   const c10::DeviceGuard guard(device);
   if (entry.layout == DP_DOMAIN) {
     deepmd::runtime::register_domain_operators();
@@ -106,7 +119,7 @@ std::unique_ptr<DP_Result> DP_Session::submit(const DP_Call& call) {
   c10::OptionalStreamGuard guard;
   std::shared_ptr<c10::Event> completion;
   const auto stream = deepmd::runtime::Exchange(call.partition).prepare([&] {
-    require(!call.frames.slot_offsets,
+    require(!call.frames.slot_offsets && !call.frames.point_offsets,
             "CUDA programs require equal-width frames.");
     const auto selected = deepmd::runtime::device_stream(device, call.stream);
     guard.reset_stream(selected);

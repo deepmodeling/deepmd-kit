@@ -81,6 +81,7 @@ def test_delayed_read_after_replacement(tmp_path: Path) -> None:
         ("missing", "missing program"),
         ("size", "Invalid or missing program"),
         ("target", "single|one device"),
+        ("independent_points", "boolean for independent_points"),
         ("output", "Inconsistent definitions"),
         ("geometry", "frame signature"),
         ("narrow_mesh_cell", "frame signature"),
@@ -98,6 +99,8 @@ def test_reject_malformed_declaration(tmp_path: Path, change: str, error: str) -
         second = replace(second, size=2)
     if change == "target":
         second = replace(second, device="cuda")
+    if change == "independent_points":
+        manifest = replace(manifest, independent_points=1)
     if change == "output":
         second = replace(second, outputs=(replace(second.outputs[0], axes=("atom",)),))
     if change == "geometry":
@@ -169,6 +172,41 @@ def test_virtual_sites_require_one_scale_per_element(
         archive.writestr(f"model/{entry.program}", b"A")
     with pytest.raises(ValueError, match="one finite virtual-site scale"):
         package.inspect(path)
+
+
+def test_point_declarations(tmp_path: Path) -> None:
+    """A query row has its own width, independent of the atom count."""
+    info = replace(_manifest("points"), type_map=("O", "H", "X"))
+    entry = info.entries[0]
+    grid = declaration.TensorSpec("grid", "float64", ("point", "xyz"), "Å")
+    density = declaration.TensorSpec(
+        "density", "float64", ("point",), None, validity="valid:density"
+    )
+    points = replace(entry, inputs=(*entry.inputs, grid), outputs=(density,))
+    path = tmp_path / "points.pt2"
+    package.write(path, replace(info, entries=(points,)), (b"A",))
+    loaded = package.inspect(path).entries[0]
+    assert loaded.arguments == points.inputs
+    assert loaded.outputs == (density,)
+    assert loaded.outputs[0].shape(2, 3, 5) == (2, 5)
+
+    candidates = declaration.frame_inputs("float64", periodic=False, candidates=True)
+    mixed = replace(density, axes=("atom", "point"))
+    reduction = replace(density, contributors="contributors:density")
+    for invalid, error in (
+        (replace(points, inputs=entry.inputs), "grid input"),
+        (replace(points, outputs=(mixed,)), "single row axis"),
+        (replace(points, outputs=(reduction,)), "frame reduction"),
+        (
+            replace(
+                points, layout="candidates", inputs=(*candidates, grid), edge_count=0
+            ),
+            "padded entry",
+        ),
+    ):
+        package.write(path, replace(info, entries=(invalid,)), (b"A",))
+        with pytest.raises(ValueError, match=error):
+            package.inspect(path)
 
 
 def test_fixed_state_is_not_an_installed_argument(tmp_path: Path) -> None:

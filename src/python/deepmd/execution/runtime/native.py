@@ -18,7 +18,7 @@ from pathlib import (
 )
 
 # Layouts consumed by Python must match before any diagnostic is written.
-ABI_VERSION = 9
+ABI_VERSION = 10
 
 
 class Error(ctypes.Structure):

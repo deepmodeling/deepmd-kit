@@ -19,6 +19,7 @@ API_GROUPS = {
     "se-tensor": (
         ("fixed_weights.se_a",),
         ("fixed_weights.tensor",),
+        ("fixed_weights.density",),
         ("fixed_weights.fparam_aparam",),
         ("energy.dpa3_charge_spin",),
     ),

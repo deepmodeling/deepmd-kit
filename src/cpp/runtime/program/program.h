@@ -41,6 +41,7 @@ struct FrameLimits {
 };
 
 std::optional<int64_t> row_axis(const DP_Quantity& spec);
+bool has_grid(const DP_EntryInfo& entry);
 
 inline bool in_range(int64_t value, const DP_IndexRange& range) {
   return value >= range.begin && value < range.end;

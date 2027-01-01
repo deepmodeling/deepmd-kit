@@ -184,6 +184,7 @@ class Manifest:
     periodic: tuple[Mapping[str, Any], ...] = ()
     spin_scheme: str | None = None
     virtual_scale: tuple[float, ...] | None = None
+    independent_points: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compression", _immutable(self.compression))
@@ -534,11 +535,12 @@ def _entry(record: dict, members: dict[str, int], *, reciprocal: bool) -> Entry:
             _check_condition(slot)
         if slot.validity or slot.contributors or slot.reference:
             raise ValueError(f"Output metadata on input {slot.name}")
+    grid = any(field.name == "grid" for field in entry.conditions)
+    if grid and entry.layout != "padded":
+        raise ValueError("Grid inputs require a padded entry")
     for slot in entry.outputs:
-        if "point" in slot.axes and not any(
-            field.name == "grid" for field in entry.conditions
-        ):
-            raise ValueError("Point outputs require grid inputs")
+        if "point" in slot.axes and (not grid or slot.quantity.row_axis is None):
+            raise ValueError("Point outputs require a single row axis and a grid input")
         if any(
             value is not None
             for value in (slot.default_values, slot.fixed_values, slot.index_ranges)
@@ -589,6 +591,8 @@ def decode(data: bytes, members: dict[str, int]) -> Manifest:
     revision = record.get("revision")
     if type(revision) is not int or revision != _REVISION:
         raise ValueError(f"Unsupported deployment revision {revision!r}")
+    if type(record.get("independent_points", False)) is not bool:
+        raise ValueError("Expected a boolean for independent_points")
     elements = record["type_map"]
     cutoff = record["cutoff"]
     if (

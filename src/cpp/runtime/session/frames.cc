@@ -44,7 +44,7 @@ at::Tensor index_vector(Arrays& arrays,
     throw Failure(DP_INVALID_ARGUMENT,
                   std::string("Expected an int64 vector: ") + name);
   }
-  return value.contiguous();
+  return value;
 }
 
 struct Candidates {
@@ -57,8 +57,8 @@ struct Candidates {
              const DP_EntryInfo& entry,
              const DP_Neighbors& input,
              const DP_Partition* domain)
-      : offsets(index_vector(arrays, input.offsets, "offsets")),
-        source(index_vector(arrays, input.source, "source")),
+      : offsets(index_vector(arrays, input.offsets, "offsets").contiguous()),
+        source(index_vector(arrays, input.source, "source").contiguous()),
         shifts(arrays.read(input.image_shifts, "image_shifts")) {
     const auto slots = domain ? domain->owned_count : batch.begin(batch.frames);
     const auto edges = source.numel();
@@ -116,8 +116,8 @@ AtomSlots read_slots(Arrays& arrays,
   auto types = arrays.read(input, "atom_types");
   require(types.scalar_type() == at::kLong || types.scalar_type() == at::kInt,
           "Expected int32 or int64 atom types.");
-  if (batch.row_map.defined()) {
-    require(types.dim() == 1 && types.size(0) == batch.row_map.numel(),
+  if (batch.slot_offsets.defined()) {
+    require(types.dim() == 1 && types.size(0) == batch.begin(batch.frames),
             "Expected one type per packed atom slot.");
   } else if (types.dim() == 1) {
     require(types.size(0) == batch.atoms, "Expected one type per slot.");
@@ -305,51 +305,63 @@ at::Tensor read_cells(Arrays& arrays,
 }
 
 at::Tensor condition_values(Arrays& arrays,
-                            const Batch& batch,
+                            Batch& batch,
                             const DP_Quantity& slot,
                             const DP_Input& input) {
   auto values = arrays.read(input.values, slot.name);
-  const auto shape = batch.shape(slot);
-  const bool atomic = slot.rank == 2;
-  const bool shared = std::string_view(slot.name) == "charge_spin";
-  if (atomic && batch.row_map.defined()) {
-    require(
-        values.sizes() == at::IntArrayRef{batch.row_map.numel(), shape.back()},
-        "Expected one condition row per packed slot.");
-    values = batch.padded(values, 0);
-  } else if (values.dim() == slot.rank && (batch.frames == 1 || shared)) {
-    values = values.unsqueeze(0);
+  const auto axis = row_axis(slot);
+  const bool grid = axis && std::string_view(slot.axes[*axis]) == "point";
+  if (grid) {
+    require((values.dim() == 2 || values.dim() == 3) && values.size(-1) == 3 &&
+                values.size(-2) > 0,
+            "Expected nonempty grid coordinates with three components.");
+    if (!batch.point_offsets.defined()) {
+      batch.points = values.size(-2);
+    }
   }
-  if (shared && values.sizes() == at::IntArrayRef{1, 2}) {
+  auto shape = batch.shape(slot);
+  if (axis && batch.offsets(slot, *axis).defined()) {
+    const auto& offsets = batch.offsets(slot, *axis);
+    shape = {offsets.const_data_ptr<int64_t>()[batch.frames], shape.back()};
+  } else if ((grid && values.dim() == 2) ||
+             (std::string_view(slot.name) == "charge_spin" &&
+              (values.sizes() == at::IntArrayRef{2} ||
+               values.sizes() == at::IntArrayRef{1, 2}))) {
     values = values.expand(shape);
+  } else if (batch.frames == 1 && values.dim() == slot.rank) {
+    values = values.unsqueeze(0);
   }
   if (values.sizes() != shape ||
       values.scalar_type() != scalar_type(slot.dtype)) {
     throw Failure(DP_INVALID_ARGUMENT,
                   std::string("Invalid shape or dtype: ") + slot.name);
   }
-  return values;
+  return axis ? batch.padded(values, 0) : values;
 }
 
 at::Tensor condition_mask(Arrays& arrays,
                           const Batch& batch,
                           const DP_Input& input,
-                          bool atomic) {
+                          const DP_Quantity& slot) {
+  const auto axis = row_axis(slot);
   if (input.row_present) {
-    require(atomic && !input.frame_present,
-            "row_present requires an atomic input without frame_present.");
+    require(axis && !input.frame_present,
+            "row_present requires a row input without frame_present.");
     auto rows = arrays.read(*input.row_present, "row_present");
     require(rows.scalar_type() == at::kBool, "Expected boolean row_present.");
-    if (batch.row_map.defined()) {
-      require(rows.sizes() == at::IntArrayRef{batch.row_map.numel()},
-              "Expected one row_present flag per packed slot.");
+    const auto& offsets = batch.offsets(slot, *axis);
+    if (offsets.defined()) {
+      const auto total = offsets.const_data_ptr<int64_t>()[batch.frames];
+      require(rows.dim() == 1 && rows.size(0) == total,
+              "Expected one row_present flag per packed row.");
       return batch.padded(rows, 0);
     }
     if (batch.frames == 1 && rows.dim() == 1) {
       rows = rows.unsqueeze(0);
     }
-    require(rows.sizes() == at::IntArrayRef{batch.frames, batch.atoms},
-            "Expected one row_present flag per slot.");
+    const auto width = batch.shape(slot)[1 + *axis];
+    require(rows.sizes() == at::IntArrayRef{batch.frames, width},
+            "Expected one row_present flag per row.");
     return rows;
   }
   if (input.frame_present) {
@@ -357,13 +369,20 @@ at::Tensor condition_mask(Arrays& arrays,
     require(present.scalar_type() == at::kBool &&
                 present.sizes() == at::IntArrayRef{batch.frames},
             "Expected one boolean frame_present flag per frame.");
-    return atomic ? present.unsqueeze(1) : present;
+    if (axis && std::string_view(slot.axes[*axis]) == "atom") {
+      if (batch.slot_offsets.defined() && !batch.row_map.defined()) {
+        return present.repeat_interleave(batch.slot_offsets.diff(), 0,
+                                         batch.begin(batch.frames));
+      }
+      return present.unsqueeze(1);
+    }
+    return present;
   }
   return {};
 }
 
 at::Tensor condition(Arrays& arrays,
-                     const Batch& batch,
+                     Batch& batch,
                      const DP_Quantity& slot,
                      const DP_Input* input,
                      const at::Tensor& fallback,
@@ -384,9 +403,8 @@ at::Tensor condition(Arrays& arrays,
     return defaults;
   }
   auto values = condition_values(arrays, batch, slot, *input);
-  const bool atomic = slot.rank == 2;
-  auto present = condition_mask(arrays, batch, *input, atomic);
-  if (atomic) {
+  auto present = condition_mask(arrays, batch, *input, slot);
+  if (slot.rank && std::string_view(slot.axes[0]) == "atom") {
     if (present.defined() && batch.atoms) {
       if (slots.may_have_padding) {
         present = present.logical_or(slots.padding());
@@ -399,7 +417,7 @@ at::Tensor condition(Arrays& arrays,
     if (defaults.defined()) {
       values = at::where(present.unsqueeze(1), values, defaults);
     } else {
-      require(present.all().item<bool>(), "Missing required frame condition.");
+      require(present.all().item<bool>(), "Missing required condition values.");
     }
   }
   if (slot.fixed_values) {
@@ -430,7 +448,7 @@ at::Tensor condition(Arrays& arrays,
 }
 
 void append_conditions(Arrays& arrays,
-                       const Batch& batch,
+                       Batch& batch,
                        const DP_Session& session,
                        const DP_Call& call,
                        AtomSlots& slots,
@@ -536,35 +554,64 @@ at::Tensor Arrays::write(const DP_Buffer* buffer,
 }
 
 int64_t Batch::begin(int64_t frame) const {
-  return boundaries.defined() ? boundaries.const_data_ptr<int64_t>()[frame]
-                              : frame * atoms;
+  return slot_offsets.defined() ? slot_offsets.const_data_ptr<int64_t>()[frame]
+                                : frame * atoms;
+}
+
+const at::Tensor& Batch::offsets(const DP_Quantity& quantity,
+                                 int64_t axis) const {
+  return std::string_view(quantity.axes[axis]) == "point" ? point_offsets
+                                                          : slot_offsets;
 }
 
 Batch::Batch(Arrays& arrays,
-             const DP_View* offsets,
+             const DP_Call& call,
+             const DP_EntryInfo& entry,
              const at::Tensor& positions) {
-  if (!offsets) {
+  const auto& input = call.frames;
+  // Snapshot each supplied vector once. A result may outlive both the
+  // input storage and later calls that reuse it with different boundaries.
+  auto read = [&](const DP_View& view, const char* name, bool allow_empty,
+                  int64_t& width) {
+    auto offsets =
+        index_vector(arrays, view, name).clone(at::MemoryFormat::Contiguous);
+    const auto* rows = offsets.const_data_ptr<int64_t>();
+    require(offsets.numel() > 1 && rows[0] == 0,
+            "Frame offsets must start at zero and span at least one frame.");
+    for (int64_t i = 1; i < offsets.numel(); ++i) {
+      require(allow_empty ? rows[i] >= rows[i - 1] : rows[i] > rows[i - 1],
+              "Invalid frame width in offsets.");
+      width = std::max(width, rows[i] - rows[i - 1]);
+    }
+    return offsets;
+  };
+  if (input.slot_offsets) {
+    require(positions.dim() == 2 && positions.size(1) == 3,
+            "Expected packed positions with shape (C,3).");
+    slot_offsets = read(*input.slot_offsets, "slot_offsets",
+                        entry.layout == DP_PADDED && !entry.slot_count, atoms);
+    frames = slot_offsets.numel() - 1;
+    require(begin(frames) == positions.size(0),
+            "Frame offsets must span all atom slots.");
+  } else {
     require(positions.dim() == 3 && positions.size(2) == 3,
             "Expected positions with shape (F,S,3) or (S,3).");
     frames = positions.size(0);
     atoms = positions.size(1);
-    return;
   }
-  require(positions.dim() == 2 && positions.size(1) == 3,
-          "Expected packed positions with shape (C,3).");
-  boundaries = index_vector(arrays, *offsets, "slot_offsets");
-  frames = boundaries.numel() - 1;
-  require(frames > 0 && begin(0) == 0 && begin(frames) == positions.size(0),
-          "Frame offsets must span all atom slots.");
-  atoms = 0;
-  for (int64_t f = 0; f < frames; ++f) {
-    require(begin(f + 1) > begin(f) && begin(f + 1) <= positions.size(0),
-            "Frame offsets must be strictly increasing.");
-    atoms = std::max(atoms, begin(f + 1) - begin(f));
+  require(frames > 0, "Expected at least one frame.");
+  if (input.point_offsets) {
+    require(has_grid(entry), "Point offsets require a grid input.");
+    point_offsets = read(*input.point_offsets, "point_offsets", false, points);
+    require(point_offsets.numel() - 1 == frames,
+            "Point offsets must match the number of frames.");
+  }
+  if (!input.slot_offsets || entry.layout != DP_CANDIDATES) {
+    return;
   }
   require(frames <= INT64_MAX / atoms / 3 / positions.element_size(),
           "Padded position storage overflows.");
-  row_map = boundaries.new_empty({positions.size(0)});
+  row_map = slot_offsets.new_empty({positions.size(0)});
   auto* mapping = row_map.mutable_data_ptr<int64_t>();
   for (int64_t f = 0; f < frames; ++f) {
     std::iota(mapping + begin(f), mapping + begin(f + 1), f * atoms);
@@ -582,20 +629,14 @@ at::Tensor Batch::padded(const at::Tensor& value, int64_t fill) const {
   return padded.unflatten(0, {frames, atoms});
 }
 
-at::Tensor Batch::original_rows(const at::Tensor& padded, int64_t axis) const {
-  // Join frame and atom axes without changing the order of components
-  // preceding the rows, e.g. (F,3,S,3) becomes (3,sum(S_f),3).
-  return padded.movedim(0, axis)
-      .flatten(axis, axis + 1)
-      .index_select(axis, row_map);
-}
-
 std::vector<int64_t> Batch::shape(const DP_Quantity& quantity) const {
   std::vector<int64_t> result{frames};
   for (uint32_t i = 0; i < quantity.rank; ++i) {
     const std::string_view axis(quantity.axes[i]);
     if (axis == "atom") {
       result.push_back(atoms);
+    } else if (axis == "point") {
+      result.push_back(points);
     } else if (axis == "xyz") {
       result.push_back(3);
     } else {
@@ -616,24 +657,27 @@ Inputs::Inputs(Arrays& arrays,
                const DP_Session& session,
                const DP_Call& call,
                at::Tensor positions)
-    : batch(arrays, call.frames.slot_offsets, positions) {
+    : batch(arrays, call, session.entry, positions) {
   const auto& frames = call.frames;
   const auto& entry = session.entry;
-  check_extent(batch.frames, entry.frame_count, entry.frame_min, "frames");
+  if (!batch.grouped()) {
+    check_extent(batch.frames, entry.frame_count, entry.frame_min, "frames");
+  }
+  if (!batch.slot_offsets.defined() || batch.row_map.defined()) {
+    check_extent(batch.atoms, entry.slot_count, entry.slot_min, "atom slots");
+  }
   if (call.partition) {
     const auto& domain = *call.partition;
     require(domain.rank >= 0 && domain.rank < domain.size &&
                 domain.owned_count >= 0 && domain.owned_count <= batch.atoms,
             "Invalid spatial domain rank or owned row count.");
   }
-  check_extent(batch.atoms, entry.slot_count, entry.slot_min, "atom slots");
   check_boundary(arrays, frames, batch.frames, entry.boundary == DP_PERIODIC);
   const auto precision = scalar_type(entry.inputs[0].dtype);
   require(positions.scalar_type() == precision,
           "Expected positions in the entry precision.");
-  auto slots =
-      read_slots(arrays, frames.atom_types, batch,
-                 session.program.info.type_count, call.partition != nullptr);
+  auto slots = read_slots(arrays, frames.atom_types, batch,
+                          session.source_types, call.partition != nullptr);
   positions = batch.padded(positions, 0);
   if (!session.runner.captures_positions(positions)) {
     positions = slots.clear_padding(positions);
@@ -644,21 +688,6 @@ Inputs::Inputs(Arrays& arrays,
   arguments.push_back(std::move(positions));
   arguments.push_back(slots.types);
   const auto& limits = session.program.limits(entry);
-  if (limits.min_atoms || batch.atoms > limits.max_atoms) {
-    // Packed rows and vacant input slots both use the same padding mask.
-    bool valid;
-    if (slots.may_have_padding) {
-      const auto padding = slots.padding().sum(1);
-      valid = padding.ge(batch.atoms - limits.max_atoms)
-                  .logical_and_(padding.le(batch.atoms - limits.min_atoms))
-                  .all()
-                  .item<bool>();
-    } else {
-      valid =
-          batch.atoms >= limits.min_atoms && batch.atoms <= limits.max_atoms;
-    }
-    require(valid, "Real atom count outside the entry's frame limits.");
-  }
   if (frames.cell) {
     arguments.push_back(
         read_cells(arrays, *frames.cell, batch.frames, entry, limits,
@@ -682,6 +711,81 @@ Inputs::Inputs(Arrays& arrays,
     }
   }
   append_conditions(arrays, batch, session, call, slots, arguments);
+  if (!batch.grouped()) {
+    prepare(session, slots);
+  }
+}
+
+Inputs Inputs::group(const DP_Session& session, int64_t first) const {
+  const auto& entry = session.entry;
+  auto width = [](const at::Tensor& offsets, int64_t fallback, int64_t frame) {
+    if (!offsets.defined()) {
+      return fallback;
+    }
+    const auto* rows = offsets.const_data_ptr<int64_t>();
+    return rows[frame + 1] - rows[frame];
+  };
+  const auto atoms = width(batch.slot_offsets, batch.atoms, first);
+  const auto points = width(batch.point_offsets, batch.points, first);
+  int64_t end = first + 1;
+  while (end < batch.frames &&
+         (!entry.frame_count || end - first < entry.frame_count) &&
+         width(batch.slot_offsets, batch.atoms, end) == atoms &&
+         width(batch.point_offsets, batch.points, end) == points) {
+    ++end;
+  }
+  Inputs group;
+  const auto count = end - first;
+  group.batch.frames = count;
+  group.batch.atoms = std::max<int64_t>(1, atoms);
+  group.batch.points = points;
+  check_extent(count, entry.frame_count, entry.frame_min, "frames");
+  check_extent(group.batch.atoms, entry.slot_count, entry.slot_min,
+               "atom slots");
+  group.arguments.reserve(arguments.size());
+  for (size_t i = 0; i < entry.input_count; ++i) {
+    const auto& slot = entry.inputs[i];
+    if (slot.fixed_values) {
+      continue;
+    }
+    const auto& value = arguments[group.arguments.size()];
+    const auto axis = row_axis(slot);
+    if (axis && !atoms && std::string_view(slot.axes[*axis]) == "atom") {
+      // A generated whole-frame program needs at least one slot. The
+      // vacancy carries no source, condition or physical output rows.
+      const int fill = std::string_view(slot.name) == "atom_types" ? -1 : 0;
+      group.arguments.push_back(value.new_full(group.batch.shape(slot), fill));
+    } else if (axis && batch.offsets(slot, *axis).defined()) {
+      const auto* rows = batch.offsets(slot, *axis).const_data_ptr<int64_t>();
+      const auto n = rows[end] - rows[first];
+      group.arguments.push_back(
+          value.narrow(0, rows[first], n).unflatten(0, {count, n / count}));
+    } else {
+      group.arguments.push_back(value.narrow(0, first, count));
+    }
+  }
+  AtomSlots slots{group.arguments[1], true, {}};
+  group.prepare(session, slots);
+  return group;
+}
+
+void Inputs::prepare(const DP_Session& session, AtomSlots& slots) {
+  const auto& limits = session.program.limits(session.entry);
+  if (limits.min_atoms || batch.atoms > limits.max_atoms) {
+    // Packed rows and vacant input slots both use the same padding mask.
+    bool valid;
+    if (slots.may_have_padding) {
+      const auto padding = slots.padding().sum(1);
+      valid = padding.ge(batch.atoms - limits.max_atoms)
+                  .logical_and_(padding.le(batch.atoms - limits.min_atoms))
+                  .all()
+                  .item<bool>();
+    } else {
+      valid =
+          batch.atoms >= limits.min_atoms && batch.atoms <= limits.max_atoms;
+    }
+    require(valid, "Real atom count outside the entry's frame limits.");
+  }
   // Generated programs check exact row-major strides, including on empty
   // and singleton axes where ATen permits other contiguous layouts.
   for (auto& value : arguments) {

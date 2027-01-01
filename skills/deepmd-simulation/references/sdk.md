@@ -13,7 +13,8 @@ Open `deployment/native/README.md` in the example for the build commands
 and a Python comparison. The clients need CMake 3.25.2 or newer and a
 C99 compiler. A C++17 compiler enables the two C++ clients. All three
 link to `DeePMD::c` from `find_package(DeePMD CONFIG REQUIRED)`. Build
-in a new directory after changing SDKs.
+in a new directory after changing SDKs. ABI 10 extends `DP_OutputView`.
+Recompile all clients and plugins against the matching headers.
 
 | Client              | Header              | Input layout                                             |
 | ------------------- | ------------------- | -------------------------------------------------------- |
@@ -48,8 +49,8 @@ process to use `highest` float32 matrix multiplication precision in
 LibTorch and disable CUDA autocast on the calling thread. External BLAS
 calls can depend on the host setting.
 
-In C, check the `DP_Status` after each call. Stop on any status other
-than `DP_OK`. Supply a writable message buffer and its capacity in
+In C, check the `DP_Status` after each call. Only use results from
+successful calls. Supply a writable message buffer and its capacity in
 `DP_Error` for diagnostics. Handle `DP_ABI_MISMATCH` using the status
 itself because the library leaves the error structure untouched.
 The C++ wrapper reports failures as `deepmd::Error`.
@@ -81,6 +82,46 @@ The C++ wrapper reports failures as `deepmd::Error`.
    session with `dp_destroy_session` and the program with `dp_close`.
    Closing a session leaves its outstanding results valid. Closing a
    program leaves its sessions valid.
+
+## Pack atom slots and query points
+
+For each compiled call, `slot_count` gives the fixed width or zero for
+a dynamic width. `slot_min` gives its lower bound. Both count slots,
+including padding. The deployment's `min_frame_size` and `max_frame_size`
+constrain the number of real atoms per frame. A type of `-1` marks a
+vacant slot in a complete frame.
+
+For density, choose a `DP_PADDED` entry declaring `grid`. Pass Cartesian
+positions in Å as the named `grid` input in `DP_Frames.inputs`. Use the
+declared dtype and finite coordinates for every point. Each frame requires
+at least one point. Query points never supply neighboring atoms. Reserve
+the final type index for queries and exclude it from `atom_types`. With no
+`point_offsets`, provide a shared grid of shape `(P, 3)` or a separate
+grid per frame of shape `(F, P, 3)`. Both give density and validity of
+shape `(F, P)`, even when the atom slots are packed.
+
+For CPU `DP_PADDED` entries, pack either row axis independently or both.
+Supply each boundary array as a CPU `DP_INT64` view of length F + 1
+starting at zero and ending at the corresponding total row count.
+Leave unused offset pointers null.
+
+- With `slot_offsets`, concatenate positions, types and atomic conditions
+  in frame order. Use increasing offsets. Adjacent offsets may coincide
+  for a dynamic slot width when the entry accepts zero real atoms.
+- With `point_offsets`, concatenate the grids in frame order. Use strictly
+  increasing offsets. Point values and validity follow these same rows.
+
+For example, `slot_offsets = [0, 2, 5]` and `point_offsets = [0, 1, 5]`
+describe two frames. The second has three slots and four points. Read
+its density and validity at indices 1 through 4 of the five packed rows.
+CPU `DP_CANDIDATES` entries accept only strictly increasing slot offsets.
+CUDA and single-frame `DP_DOMAIN` entries require both pointers to be null.
+
+Each `DP_OutputView` borrows the result's immutable copies of both supplied
+offset arrays. An omitted offset stays null. After production, you can
+rewrite the input offsets for the next submission and still read the
+original boundaries until `dp_release`. The separate `row_map` is null
+for rows in caller order.
 
 ## Supply an external neighbor list
 
@@ -116,6 +157,11 @@ the call and all reads. Shapes and strides count elements, while
 stride pointer means contiguous row-major data. A view returned by
 `dp_get_output` borrows its storage and introduces no wait or copy.
 To retain values after release, copy them first or use your own buffers.
+
+If `dp_submit` rejects an input or buffer, it returns no result and leaves
+the supplied buffers unchanged. For `DP_INSUFFICIENT_CAPACITY`, use
+`DP_Error.required_bytes` to resize the indicated buffer before retrying.
+Keep buffers of any result you still need separate from the next call.
 
 For an entry supporting device streams, supply the producer stream
 with the call. Serialize submissions on the host. Even when you switch

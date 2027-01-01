@@ -54,6 +54,9 @@ def test_native_reports(tmp_path: Path) -> None:
         check(report, registration=inventory, cuda=True)
     with pytest.raises(ValueError, match=r"missing api\.conditions"):
         check(report, registration=inventory, programs=True)
+    registered("api.deviation", "api.program", "api.conditions")
+    with pytest.raises(ValueError, match=r"missing api\.density"):
+        check(report, registration=inventory, programs=True)
     registered("api.deviation", "api.program", "api.deviation_cuda")
     check(report, registration=inventory, cuda=True)
     with pytest.raises(ValueError, match=r"missing runtime.replay"):
