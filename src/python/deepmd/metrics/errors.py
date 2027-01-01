@@ -30,7 +30,6 @@ from deepmd.virial import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Mapping,
     )
 
@@ -318,16 +317,9 @@ def compute_energy_type_metrics(
     *,
     metric_keys: Mapping[str, tuple[str, str]],
     symm_virial: bool = False,
-    detail: Callable[[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None], None]
-    | None = None,
     energy_counts: np.ndarray | None = None,
 ) -> dict[str, MetricTotal]:
-    """Compare named energy outputs for validation and dataset testing.
-
-    Each quantity contributes an absolute sum, a squared sum and its own
-    denominator. The detail writer receives the same projected values
-    with the frame selection and any magnetic site mask, in input order.
-    """
+    """Compare energy observations in a training validation batch."""
     real = test_data["type"] >= 0
     shape = real.shape
     nframes, natoms = shape
@@ -340,18 +332,15 @@ def compute_energy_type_metrics(
         ref: np.ndarray,
         selected: np.ndarray,
         *,
-        sites: np.ndarray | None = None,
-        magnetic: np.ndarray | None = None,
+        valid: np.ndarray | None = None,
         weight: np.ndarray | None = None,
     ) -> None:
         """Select valid frames and sites before subtracting any placeholders."""
         if name not in metric_keys:
             return
-        if detail is not None:
-            detail(name, ref, pred, selected, magnetic)
-        rows = selected if sites is None else (sites & selected[:, None])
-        if magnetic is not None:
-            rows &= magnetic
+        rows = selected
+        if valid is not None:
+            rows = valid & (selected if valid.ndim == 1 else selected[:, None])
         if not rows.any():
             return
         if not rows.all():
@@ -376,11 +365,12 @@ def compute_energy_type_metrics(
             name + "_per_atom",
             pred / divisor,
             ref / divisor,
-            selected & (size > 0),
+            selected,
+            valid=size > 0,
         )
 
     selected = observed_frames(test_data, "energy")
-    if selected.any() or detail is not None:
+    if selected.any():
         # Full validation can restrict the energy sum to a subset of
         # atoms. Dataset tests and frame virials use all real atoms.
         extensive(
@@ -392,22 +382,22 @@ def compute_energy_type_metrics(
         )
 
     selected = observed_frames(test_data, "force")
-    if selected.any() or (detail is not None and "force" in prediction):
+    if selected.any():
         pred = prediction["force"].reshape(*shape, 3)
         ref = test_data["force"].reshape(*shape, 3)
-        record("force", pred, ref, selected, sites=real)
+        record("force", pred, ref, selected, valid=real)
         if "force_weighted" in metric_keys and "atom_pref" in test_data:
             record(
                 "force_weighted",
                 pred,
                 ref,
                 observed_frames(test_data, "force", "atom_pref"),
-                sites=real,
+                valid=real,
                 weight=test_data["atom_pref"].reshape(*shape, 3),
             )
 
     selected = observed_frames(test_data, "force_mag")
-    if "force_magnetic" in metric_keys and (selected.any() or detail is not None):
+    if "force_magnetic" in metric_keys and selected.any():
         if (
             prediction.get("force_mag") is None
             or prediction.get("mask_mag") is None
@@ -422,12 +412,11 @@ def compute_energy_type_metrics(
             prediction["force_mag"].reshape(*shape, 3),
             test_data["force_mag"].reshape(*shape, 3),
             selected,
-            sites=real,
-            magnetic=magnetic,
+            valid=real & magnetic,
         )
 
     selected = observed_frames(test_data, "virial") & has_pbc
-    if selected.any() or (detail is not None and "virial" in prediction):
+    if selected.any():
         pred = np.asarray(prediction["virial"], dtype=np.float64).reshape(-1, 3, 3)
         ref = np.asarray(test_data["virial"], dtype=np.float64).reshape(-1, 3, 3)
         if symm_virial:
@@ -437,13 +426,14 @@ def compute_energy_type_metrics(
         if has_pbc and "box" in test_data:
             cell = np.asarray(test_data["box"], dtype=np.float64).reshape(-1, 3, 3)
             volume = np.abs(np.linalg.det(cell))
-            # Undefined stress retains its position in the detail output.
+            # A zero volume has no defined stress.
             volume = np.where(volume > 0, volume, np.nan)
             record(
                 "stress",
                 stress_from_virial(pred, volume),
                 stress_from_virial(ref, volume),
-                selected & np.isfinite(volume),
+                selected,
+                valid=np.isfinite(volume),
             )
 
     if "atom_energy" in metric_keys and "atom_energy" in prediction:
@@ -457,7 +447,7 @@ def compute_energy_type_metrics(
             prediction["atom_energy"].reshape(shape),
             test_data["atom_ener"].reshape(shape),
             selected,
-            sites=contributing_sites(prediction, real),
+            valid=contributing_sites(prediction, real),
         )
 
     selected = observed_frames(test_data, "hessian")
@@ -472,7 +462,7 @@ def compute_energy_type_metrics(
             prediction["hessian"].reshape(nframes, -1),
             test_data["hessian"].reshape(nframes, -1),
             selected,
-            sites=pairs,
+            valid=pairs,
         )
 
     return errors

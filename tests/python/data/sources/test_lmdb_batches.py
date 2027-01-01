@@ -50,6 +50,8 @@ from ....cases.data.lmdb import (
     water_frame,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_batch_dtype_and_field_order_are_chunk_independent(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "dtype"), nframes=2)

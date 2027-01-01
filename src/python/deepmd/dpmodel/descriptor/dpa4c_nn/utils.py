@@ -57,7 +57,7 @@ def deserialize_projection(target: Any, record: dict | None, name: str) -> Any:
     return loaded
 
 
-def soft_saturate(value: Any, knee: float) -> Any:
+def soft_saturate(value: Any, knee: float | Array) -> Any:
     r"""Map every entry through :math:`x/\sqrt{1+(x/x_0)^2}`.
 
     The map is the identity to first order and bounds its output by the knee
@@ -68,7 +68,7 @@ def soft_saturate(value: Any, knee: float) -> Any:
     value
         Input tensor in any Array API namespace.
     knee
-        Positive saturation ceiling and crossover scale.
+        Positive saturation ceiling as a number or a zero-dimensional array.
 
     Returns
     -------
@@ -76,8 +76,11 @@ def soft_saturate(value: Any, knee: float) -> Any:
         Bounded tensor with the shape and dtype of ``value``.
     """
     xp = array_api_compat.array_namespace(value)
-    knee_scalar = xp.full(
-        (), knee, dtype=value.dtype, device=array_api_compat.device(value)
+    device = array_api_compat.device(value)
+    knee_scalar = (
+        xp.full((), knee, dtype=value.dtype, device=device)
+        if isinstance(knee, (float, int))
+        else xp_asarray_nodetach(xp, knee, dtype=value.dtype, device=device)
     )
     # Rescale by max(|x|, x_0) so squaring stays finite in half precision.
     # Selecting the sign branches directly with ``where`` avoids ``abs`` and

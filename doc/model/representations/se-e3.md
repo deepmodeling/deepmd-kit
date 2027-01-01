@@ -51,7 +51,7 @@ For a shared network across species and one mixed neighbor capacity, use [SE-T w
 
 ## Model compression
 
-To tabulate the scalar embedding of $z_{ijk}$, use `dp freeze --compress` on the checkpoint or `dp compress` on a frozen `.pte` or `.pt2` file.
+To tabulate the scalar embedding of $z_{ijk}$, use `dp freeze --compress` on the source checkpoint.
 Check [which programs use the tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference.
 
 The derivation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

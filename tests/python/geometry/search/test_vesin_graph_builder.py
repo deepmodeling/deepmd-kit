@@ -32,10 +32,12 @@ def _requires_vesin(device: str) -> pytest.MarkDecorator:
 
 
 _DEVICES = [
-    pytest.param(device, marks=_requires_vesin(device)) for device in ("cpu", "cuda")
+    pytest.param("cpu", marks=(pytest.mark.cpu_ci, _requires_vesin("cpu"))),
+    pytest.param("cuda", marks=(pytest.mark.cuda_ci, _requires_vesin("cuda"))),
 ]
 
 
+@pytest.mark.cpu_ci
 @_requires_vesin("cpu")
 def test_vesin_empty_system() -> None:
     coord = torch.zeros((1, 0, 3), dtype=torch.float64)
@@ -112,6 +114,7 @@ def test_cached_search_preserves_earlier_autograd_inputs(device: str) -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_ci
 @_requires_vesin("cpu")
 def test_cached_search_keeps_frames_independent() -> None:
     coord, atype, box = graph_system(True)
@@ -130,6 +133,7 @@ def test_cached_search_keeps_frames_independent() -> None:
 
 
 @pytest.mark.parametrize("return_vectors", [False, True])
+@pytest.mark.cpu_ci
 @_requires_vesin("cpu")
 def test_cached_search_rebuilds_for_cell_contraction(return_vectors: bool) -> None:
     """Cell contraction includes images absent from the previous candidates."""
@@ -257,6 +261,7 @@ def test_cached_search_handles_empty_nonempty_transition(
         torch.testing.assert_close(geometry[order], expected)
 
 
+@pytest.mark.cuda_ci
 @_requires_vesin("cuda")
 def test_independent_device_cell_disables_verlet_skin() -> None:
     """A CUDA cell without a host mirror requires an exact-cutoff search."""

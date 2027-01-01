@@ -56,15 +56,10 @@ directory. It uses energy, force and Hessian labels from the same
 isolated-molecule RHF/STO-3G calculations. See `training/hessian/README.md`
 for the calculation settings and reproduction steps.
 
-```{include} ../../../examples/training/hessian/README.md
----
-start-after: <!-- hessian-single -->
-end-before: <!-- /hessian-single -->
----
-```
+Run the [single-task fit and evaluation](/examples/training/hessian/README.md#supervise-energy-force-and-curvature).
 
-Look for `rmse_h` in `hessian-single.out`. The test frame has 18 atoms.
-Expect $54^2=2916$ data rows in `hessian-single/check.h.out`. Each row
+Look for `rmse_h` in `hessian-single.out`. Each of the nine test frames has 18 atoms.
+Expect $9 \times 54^2 = 26{,}244$ data rows in `hessian-single/check.h.out`. Each row
 contains a reference entry and its prediction. To share a descriptor with a task trained on
 energy and forces alone, see `training/hessian/multitask.json`.
 
@@ -134,20 +129,21 @@ from pathlib import Path
 
 import numpy as np
 
-from deepmd.infer import DeepPot
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 system = Path("datasets/hessian-rhf/H10C5N2O")
 data = system / "set.000"
 types = np.loadtxt(system / "type.raw", dtype=int)
 coord = np.load(data / "coord.npy")[:1]
 cell = np.load(data / "box.npy")[:1]
-with DeepPot("hessian-single/model.ckpt-2.pt") as model:
-    energy, force, virial, hessian = model.eval(coord, cell, types, hessian=True)
-print(hessian.shape)
+frame = AtomicFrames(coord.reshape(1, -1, 3), types, pbc=True, cell=cell.reshape(3, 3))
+with infer.open_session("hessian-single/model.ckpt-2.pt") as session:
+    result = session.predict(frame, outputs=("hessian",))
+print(result["hessian"].shape)
 ```
 
-The final array has shape `(nframes, 3 * natoms, 3 * natoms)`, here
-`(1, 54, 54)`. With `atomic=True` the Hessian still comes last. Padded
-rows and columns are zero. On-demand matrices require a differentiable
-training checkpoint. Frozen `.pt2` and `.pte` models cannot add this
-output at evaluation time.
+The example returns shape `(1, 54, 54)`. Each real atom contributes
+three Cartesian components on both axes. This calculation requires
+a source checkpoint with the necessary second derivatives. A frozen
+program can only provide its declared outputs.

@@ -234,6 +234,7 @@ def test_dpa4_embedding_exclusions_and_padding(dpa4_checkpoint: Path) -> None:
         )
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(
     not graph_compress.op_available(),
     reason="the compressed DPA4C operator is not built",

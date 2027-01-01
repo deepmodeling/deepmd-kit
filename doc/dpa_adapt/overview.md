@@ -11,12 +11,7 @@ HOMO–LUMO gap per molecule in eV. Train a DPA4C Nano source model, then
 inspect the checkpoint. Each of the two steps samples one molecule from
 the training systems `sys_0000` and `sys_0001`.
 
-```{include} ../../examples/training/adaptation/README.md
----
-start-after: <!-- adapt-train -->
-end-before: <!-- /adapt-train -->
----
-```
+[Train the source model](/examples/training/adaptation/README.md#train-a-source-model), then inspect the saved checkpoint.
 
 ```sh
 dp show adapt-source-2.pt --json
@@ -34,12 +29,7 @@ The random forest uses the mean atomic descriptor of each molecule,
 with 70 components. Fit on the next two training molecules and reserve
 `datasets/qm9/gap/test` for the final evaluation.
 
-```{include} ../../examples/training/adaptation/README.md
----
-start-after: <!-- adapt-fit -->
-end-before: <!-- /adapt-fit -->
----
-```
+Run the [random forest example](/examples/training/adaptation/README.md#fit-a-random-forest).
 
 `adapt-gaps.npy` contains three rows and one column, in sorted directory order.
 MAE and RMSE have the units of the labels. R² measures the fraction of

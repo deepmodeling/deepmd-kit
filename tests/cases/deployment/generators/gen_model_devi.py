@@ -23,14 +23,11 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    model_record,
-    prepare_runtime,
+    predict,
 )
 
 
 def main() -> None:
-    prepare_runtime()
-
     config = {
         "type_map": ["O"],
         "descriptor": {
@@ -63,11 +60,14 @@ def main() -> None:
         },
     }
 
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.deploy import (
+        freeze,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
     )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     directory = model_dir(create=True)
@@ -78,32 +78,37 @@ def main() -> None:
         cfg = copy.deepcopy(config)
         cfg["descriptor"]["seed"] = seed
         cfg["fitting_net"].update(seed=seed, neuron=[width] * 3)
-        archive = str(directory / f"model_devi_md{index}.pt2")
-        print(f"Exporting to {archive}")  # noqa: T201
-        export_model_record(archive, model_record(cfg), do_atomic_virial=True)
-        with DeepPot(archive) as dp:
+        archive = directory / f"model_devi_md{index}.pt2"
+        freeze(get_model(cfg), archive)
+        with open_session(archive) as session:
             predictions.append(
-                dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, atomic=True)
+                predict(session, coord, box, atype, fparam=fparam, aparam=aparam)
             )
             override.append(
-                dp.eval(
+                predict(
+                    session,
                     coord,
                     box,
                     atype,
                     fparam=np.array([0.5]),
                     aparam=aparam,
-                    atomic=True,
                 )
             )
 
     def members(values: list) -> dict[str, np.ndarray]:
-        (e, f, _, _, av), (_, f2, _, _, av2) = values
-        return {"e": e, "f": f, "av": av, "f2": f2, "av2": av2}
+        first, second = values
+        return {
+            "e": first["energy"],
+            "f": first["force"],
+            "av": first["atom_virial"],
+            "f2": second["force"],
+            "av2": second["atom_virial"],
+        }
 
-    assert not np.allclose(predictions[1][1], override[1][1])
-    (_, f0, v0, _, _), (_, f1, v1, _, _) = predictions
+    assert not np.allclose(predictions[1]["force"], override[1]["force"])
     statistics, _ = deviation_statistics(
-        np.stack((f0[0], f1[0])), np.stack((v0[0], v1[0]))
+        np.stack([value["force"][0] for value in predictions]),
+        np.stack([value["virial"][0].reshape(9) for value in predictions]),
     )
     write_expected_ref(
         directory / "model_devi.expected",
@@ -111,8 +116,8 @@ def main() -> None:
             "lammps": members(predictions),
             "override": members(override),
             "default": {
-                "expected_md_f": statistics[3:],
-                "expected_md_v": statistics[:3],
+                "expected_md_f": statistics[1:],
+                "expected_md_v": statistics[:1],
             },
         },
         source_script=__file__,

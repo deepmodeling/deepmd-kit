@@ -24,42 +24,15 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-
-      - id: versions
-        run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
-      - name: Set up Python
-        uses: actions/setup-python@v7
         with:
-          python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
-          version: ${{ steps.versions.outputs.UV_VERSION }}
-          enable-cache: true
-
-      - name: Create virtual environment
-        run: uv venv venv
-
-      - name: Activate virtual environment
-        run: echo "VIRTUAL_ENV=$PWD/venv" >> $GITHUB_ENV && echo "$PWD/venv/bin" >> $GITHUB_PATH
-
-      - name: Install base dependencies
-        run: uv pip install --group pin_pytorch --torch-backend cpu
-
-      - name: Build Python package
+          python-version: "3.13"
+      - name: Install the portable development environment
         run: |
-          export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
-          . tools/build/build_parallel.sh
-          uv pip install -e '.[test]' --group pin_pytorch --torch-backend cpu
-
-      - name: Install prek tools
-        run: uv tool install prek
-
-      - name: Install prek hooks
-        run: prek install --install-hooks
-
-      - name: Verify installation
-        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.13,<2.15"
+          python -m pip install --group dev -e '.[test]'
+          python -m pip check
           dp --version
-          python -c 'from deepmd.execution.runtime.cxx_op import has_op; assert has_op("border_op", namespace="deepmd_export")'
+          prek install --install-hooks

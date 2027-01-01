@@ -47,6 +47,8 @@ from ...support.lmdb import (
     phantom_hessians,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_lmdb_batch_cells(tmp_path: Path) -> None:
     """Raw geometry is frame-local while model inputs need a uniform boundary."""

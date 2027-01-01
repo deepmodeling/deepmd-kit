@@ -58,10 +58,16 @@ from deepmd.execution.neighbor.edge_list import (
     image_search_radius,
     order_full_neighbors,
 )
+from deepmd.structures import (
+    stable_id_rows,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.atomic_model.base_atomic_model import (
         BaseAtomicModel,
+    )
+    from deepmd.dpmodel.computation import (
+        RowExchange,
     )
     from deepmd.execution.binding import (
         Evaluator,
@@ -122,22 +128,29 @@ def _full_graph(
 
 
 @dataclass(frozen=True, slots=True)
-class _Candidates:
+class CandidateRows:
+    """Directed source rows and image shifts for one batch or partition."""
+
     offsets: torch.Tensor
     source: torch.Tensor
     shifts: torch.Tensor
     stable_ids: torch.Tensor | None
+    owned: int | None = None
+    first_atom_type: torch.Tensor | None = None
 
-    def _centers(self, nf: int, width: int) -> torch.Tensor:
-        torch._check(
-            self.offsets.shape[0] == nf * width + 1,
-            lambda: "Expected one candidate row per atom slot",
-        )
-        if self.stable_ids is not None and self.stable_ids.shape not in (
-            (nf, width),
-            (nf * width,),
-        ):
-            raise ValueError("Expected one stable atom ID per frame and slot")
+    def checked_centers(self, nf: int, width: int, periodic: bool) -> torch.Tensor:
+        """Validate frame membership and return the flattened center indices."""
+        if not periodic:
+            xp_check_all(self.shifts == 0, "Open frames require zero image shifts")
+        if self.owned is None:
+            torch._check(
+                self.offsets.shape[0] == nf * width + 1,
+                lambda: "Expected one candidate row per atom slot",
+            )
+        else:
+            torch._check(nf == 1, lambda: "A partition requires exactly one frame")
+            torch._check(self.owned >= 0, lambda: "Missing initial candidate offset")
+            torch._check(self.owned <= width, lambda: "More centers than atom slots")
         src = self.source
         xp_check_all(
             (self.offsets[0] == 0)
@@ -160,13 +173,12 @@ class _Candidates:
     ) -> ImageEdges:
         """Attach each candidate to its current image before any cutoff."""
         nf, width = types.shape
-        dst = self._centers(nf, width)
+        dst = self.checked_centers(nf, width, cell is not None)
         # The position gather saves source indices for the force pullback.
         # Inference tensors cannot be saved on the differentiation tape.
         src = self.source.clone() if self.source.is_inference() else self.source
         shifts = self.shifts
         if cell is None:
-            xp_check_all(shifts == 0, "Open frames require zero image shifts")
             centers = positions
         else:
             # R = r + w B. The same candidate joins wrapped endpoints
@@ -176,9 +188,32 @@ class _Candidates:
             centers = (coordinates - wraps @ lattice).to(positions.dtype)
             wraps = wraps.reshape(-1, 3).long()
             shifts = shifts + wraps[src] - wraps[dst]
-        return _images(centers, cell, dst, src, shifts, self.stable_ids)
+        ids = self.stable_ids
+        if ids is not None:
+            ids = stable_id_rows(ids, nf, width)
+        return _images(centers, cell, dst, src, shifts, ids)
 
     def __call__(
+        self,
+        atomic: BaseAtomicModel,
+        positions: torch.Tensor,
+        types: torch.Tensor,
+        cell: torch.Tensor | None,
+        bounded: bool,
+    ) -> NeighborGraph:
+        graph = self._select(atomic, positions, types, cell, bounded)
+        if self.first_atom_type is not None:
+            graph.selection = replace(
+                graph.selection, first_atom_type=self.first_atom_type
+            )
+        if self.owned is not None:
+            # A domain contains exactly one physical frame. Keep that
+            # extent static for the reduction of its energy share.
+            graph.n_node = self.offsets.new_full((1,), types.shape[1])
+            graph.n_local = self.offsets.new_full((1,), self.owned)
+        return graph
+
+    def _select(
         self,
         atomic: BaseAtomicModel,
         positions: torch.Tensor,
@@ -225,7 +260,9 @@ def _bind_candidates(evaluate: Evaluator, candidates: GraphSearch) -> Evaluator:
     computation = evaluate.computation
     neighborhood = partial(computation.neighborhood, candidates=candidates)
     return replace(
-        evaluate, computation=replace(computation, neighborhood=neighborhood)
+        evaluate,
+        computation=replace(computation, neighborhood=neighborhood),
+        kernel=None,
     )
 
 
@@ -252,7 +289,7 @@ def bind_search(evaluate: Evaluator) -> Evaluator:
         VesinNeighborSearch,
     )
 
-    device = evaluate.target
+    device = evaluate.target.device
     search = VesinNeighborSearch(sorted=device.type != "cuda")
     methods: dict[bool, str] = {}
 
@@ -307,14 +344,19 @@ def with_candidates(
     source: torch.Tensor,
     image_shifts: torch.Tensor,
     stable_ids: torch.Tensor | None = None,
+    *,
+    exchange: RowExchange | None = None,
+    first_atom_type: torch.Tensor | None = None,
 ) -> Evaluator:
-    """Bind directed candidate images to one whole-frame calculation.
+    """Bind directed candidate images to one calculation.
 
-    Rows follow the flattened padded atom axis. All indices are int64, with
+    In a partition the offsets describe owned centers, with the copies
+    following those centers on the physical node axis. In complete frames
+    rows follow the flattened padded atom axis. All indices are int64, with
     absolute source slots in the batch. Periodic displacements use the
     unwrapped input positions and shifts in the original lattice basis.
-    Stable atom IDs with shape (frames, slots) or (frames * slots,) break
-    distance ties within a frame. By default the input slots supply those
+    Stable atom IDs with shape (frames, slots), (frames * slots,) or
+    (slots,) for shared rows break distance ties within a frame. By default the input slots supply those
     IDs. The caller must cover every evaluated geometry and supply each
     directed (center, source, image shift) at most once.
     For paired sites, increase the search radius by twice the largest
@@ -324,9 +366,11 @@ def with_candidates(
         raise ValueError("This calculation has no local neighborhood")
     for value in (offsets, source, image_shifts, stable_ids):
         if value is not None and (
-            value.device != evaluate.target or value.dtype != torch.int64
+            value.device != evaluate.target.device or value.dtype != torch.int64
         ):
-            raise ValueError(f"Candidate indices require int64 on {evaluate.target}")
+            raise ValueError(
+                f"Candidate indices require int64 on {evaluate.target.device}"
+            )
     if (
         offsets.ndim != 1
         or source.ndim != 1
@@ -335,9 +379,21 @@ def with_candidates(
         raise ValueError(
             "Expected vectors of offsets and sources, and one 3D shift per edge"
         )
-    return _bind_candidates(
-        evaluate, _Candidates(offsets, source, image_shifts, stable_ids)
+    if exchange is not None:
+        computation = evaluate.computation
+        evaluate = replace(
+            evaluate,
+            computation=replace(
+                computation, compute=partial(computation.compute, exchange=exchange)
+            ),
+        )
+    owned = offsets.shape[0] - 1 if exchange is not None else None
+    rows = CandidateRows(
+        offsets, source, image_shifts, stable_ids, owned, first_atom_type
     )
+    if evaluate.kernel is not None:
+        return replace(evaluate, kernel=partial(evaluate.kernel, candidates=rows))
+    return _bind_candidates(evaluate, rows)
 
 
 @torch.no_grad()

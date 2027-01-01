@@ -124,19 +124,13 @@ def test_precession_matches_energy_gradient(tmp_path: Path, magnitude: float) ->
     )
 
 
-def test_deepspin_matches_dpa4spin(data_file: Path) -> None:
-    """pair_style deepspin stores the outputs dpa4spin does."""
-    with _system(data_file) as lmp:
-        expected = {name: gather(lmp, name, 3) for name in ("c_fmprop", "f")}
-        energy = lmp.get_thermo("pe")
-    assert np.linalg.norm(expected["c_fmprop"]) > 1e-8
-    np.testing.assert_array_equal(expected["c_fmprop"][0], 0.0)
-    with _system(data_file, style="deepspin") as lmp:
-        for name, value in expected.items():
-            np.testing.assert_allclose(
-                gather(lmp, name, 3), value, rtol=1e-10, atol=1e-14
-            )
-        assert lmp.get_thermo("pe") == pytest.approx(energy, rel=1e-12)
+def test_native_moments_require_dpa4spin(data_file: Path) -> None:
+    """The virtual-spin style rejects a native-spin program."""
+    with (
+        pytest.raises(Exception, match="incompatible spin scheme"),
+        _system(data_file, style="deepspin"),
+    ):
+        pass
 
 
 def test_pair_scale_and_repeated_compute(data_file: Path) -> None:
@@ -160,6 +154,14 @@ def test_pair_scale_and_repeated_compute(data_file: Path) -> None:
             assert lmp.get_thermo("pe") == pytest.approx(2.75 * energy, rel=1e-12)
 
 
+def test_nonfinite_spin_response(data_file: Path) -> None:
+    """A finite moment can overflow the model's force calculation."""
+    with _system(data_file) as lmp:
+        lmp.command("set atom 1 spin/atom 1e200 1 0 0")
+        with pytest.raises(Exception, match="Nonfinite DeePMD output force"):
+            lmp.command("run 0")
+
+
 @pytest.mark.parametrize(
     "kokkos",
     [False, pytest.param(True, marks=pytest.mark.kokkos)],
@@ -181,7 +183,7 @@ def test_change_units_after_pair_style(tmp_path: Path, kokkos: bool) -> None:
 
 @pytest.mark.parametrize("style", ["dpa4spin", "deepspin"])
 def test_host_spin_overlay_pressure(style: str) -> None:
-    model = _MODEL
+    model = _MODEL if style == "dpa4spin" else MODEL_DIR / "deeppot_dpa_spin.pt2"
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         assert lmp.has_style("pair", style)
         for command in (

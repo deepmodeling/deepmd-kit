@@ -315,6 +315,7 @@ def test_aligned_block_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
         assert (layer._block_diag_gemm is not None) is TRITON_AVAILABLE
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.usefixtures("triton_device")
 @pytest.mark.parametrize("edges", [0, 7])
@@ -347,6 +348,7 @@ def test_block_gemm_derivatives(edges: int) -> None:
     torch.testing.assert_close(*results, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.usefixtures("triton_device")
 @pytest.mark.parametrize(("training", "channels"), [(False, 32), (True, 8)])
@@ -387,6 +389,7 @@ def test_gated_activation_selects_the_active_mode(
     torch.testing.assert_close(actual, reference, atol=2e-6, rtol=2e-5)
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.usefixtures("triton_device")
 @pytest.mark.parametrize("channels", [32, 96])
@@ -434,6 +437,7 @@ def test_equivariant_rms_projection(
     torch.testing.assert_close(actual, reference, atol=5e-5, rtol=2e-5)
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.usefixtures("triton_device", "native_bf16")
 def test_bfloat16_gate_mixed_derivative() -> None:
@@ -459,6 +463,7 @@ def test_bfloat16_gate_mixed_derivative() -> None:
     torch.testing.assert_close(mixed[0].diagonal()[:2], expected.to(z.dtype))
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("cpu_policy")
 def test_cuda_train_gate_binds_the_value_stream(
     monkeypatch: pytest.MonkeyPatch,
@@ -557,6 +562,7 @@ class TestDPA4TrainPathParity(DPA4Frame):
             },
         }
 
+    @pytest.mark.cuda_ci
     @pytest.mark.parametrize("path", ["triton", "cuda", "cuda-triton"])
     def test_training_step_matches_the_dense_path(
         self, monkeypatch: pytest.MonkeyPatch, path: str
@@ -648,6 +654,7 @@ class TestDPA4TrainPathParity(DPA4Frame):
                 assert torch.count_nonzero(result[name]) > 0, name
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
 def test_native_spin_magnetic_loss_matches_dense(

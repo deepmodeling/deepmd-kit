@@ -2,35 +2,51 @@
 
 ## Resume training
 
-Use a full training checkpoint (`.pt`) and the input that defines the trained model. For a run started with `--use-pretrain-script`, use the resolved target network settings. Keep the architecture, task names and order, parameter sharing, trainability and optimizer settings unchanged. If an older checkpoint lacks sharing information, retain the original `shared_dict` references. Use the same run directory so relative paths still identify the same systems.
+Use a full DeePMD-kit 4 training checkpoint (`.pt`) and the input that
+defines the trained model. When training inherited networks through
+`--use-pretrain-script`, use the resolved target input. Keep the task
+order, shared parameters, trainability and optimizer settings unchanged.
 
-The [water example](training.md) saves a checkpoint after each step. To repeat step 2, restart from step 1 in a separate copy. Training stops if a numbered checkpoint it needs to write already exists.
+In the original run directory, resume the latest saved step with a new
+filename for the resolved input.
 
-```{include} ../../examples/quickstart/README.md
----
-start-after: <!-- water-restart -->
-end-before: <!-- /water-restart -->
----
+```bash
+dp train input.json --restart model.ckpt.pt -o resumed.json
 ```
 
-Check that the log identifies the checkpoint and reports only batch 2. The two step 2 rows should agree on a deterministic CPU run. For an interrupted job, use `--restart model.ckpt.pt` to resume the latest saved step. The target `training.numb_steps` counts the entire run, including completed steps. Restarting at the target leaves no steps to run. Extending the target can change a [learning-rate schedule](learning-rate.md) derived from the total length.
+`training.numb_steps` counts batches over the entire run. If the
+checkpoint has already consumed that many batches, the command exits
+without writing `resumed.json`, appending to the curve or saving a
+checkpoint. A smaller target is an error. When batches remain and
+training display is enabled, check the restart marker in the curve.
 
-A full checkpoint restores the model and optimizer and resumes the learning-rate schedule. It also carries the mixed-precision loss scale and moving average when in use. For [multi-task training](multi-task-training.md), restart all tasks together. Use [fine-tuning](finetuning.md) to take one head into a separate run.
+A skipped update consumes a batch. Only successful updates advance the
+[learning rate](learning-rate.md) and moving average. Extending the
+target can change a schedule derived from the total length.
+
+To repeat the second [water update](training.md) without replacing the
+original results, follow **Replay a water update** in
+`dp skills read deepmd-train references/restart.md`. For
+[multiple tasks](multi-task-training.md), restart all tasks together.
+Use [fine-tuning](finetuning.md) to take one head into a separate run.
 
 ### Continue the sampling sequence
 
-Keep the data, paths, batching, sampling rules, seed and number of processes unchanged. With saved sampling state, training resumes after the last consumed batch. DeePMD checks the recorded settings, including task probabilities, `min_pair_dist`, array copy counts and LMDB frame groups. Older checkpoints may omit some of these settings. Keep the original files even if the paths match. The checks cannot detect every change to coordinates or labels.
+Keep the original data paths and contents, batching, sampling settings,
+seed and process count. The checkpoint restores the random state and
+resumes at the next unconsumed batch, even when prefetch has read
+ahead. The checks on data identity cannot detect every edit to
+coordinates or labels.
 
-- If you move data, change sampling rules or have an incompatible LMDB sampling record, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
-- Changing the number of processes starts fresh sampling streams. The same applies to checkpoints without saved data positions. Batches may repeat.
-- Older checkpoints may lack the per-process random state for stochastic model operations. In that case the next update can differ even with the same batch.
-- Restart needs the optimizer state, its parameter table and the completed step. A frozen descriptor that tracks close contacts also needs the saved contact policy. If any required state is missing, use `--init-model` to start a separate run with compatible weights.
+- To change sampling deliberately, set {ref}`reset_data_progress <training/reset_data_progress>` to `true` for that restart only. This restarts task and data sampling while retaining optimization progress. At the same process count it preserves the model random streams.
+- Changing the number of processes starts fresh sampling streams and can repeat batches. The model, optimizer state, budget and schedule progress carry over.
+- A model-only snapshot lacks the required training state. Use `--init-model` with compatible weights to start a fresh optimization.
 
 ### Keep checkpoints
 
-{ref}`save_ckpt <training/save_ckpt>` names the checkpoint prefix. Use `save_dir` to place numbered files in a separate directory. The latest-checkpoint link and `checkpoint` pointer stay beside the prefix, even with a separate `save_dir`. The default prefix gives `model.ckpt.pt` and `checkpoint` in the working directory. The multi-task example uses `multitask/model.ckpt.pt` and `multitask/checkpoint`. A run ending between `save_freq` intervals also saves its final step.
+{ref}`save_ckpt <training/save_ckpt>` names the checkpoint prefix. Use `save_dir` to place numbered files in a separate directory. The latest-checkpoint link and `checkpoint` pointer stay beside the prefix, even with a separate `save_dir`. The default prefix gives `model.ckpt.pt` and `checkpoint` in the working directory. The multi-task example uses `multitask/model.ckpt.pt` and `multitask/checkpoint`. A run that consumes at least one new batch saves its final step even when periodic saving is disabled.
 
-{ref}`max_ckpt_keep <training/max_ckpt_keep>` sets the number of recent checkpoints to retain from the current invocation. A restart leaves earlier numbered files in place. Keep independent runs in separate directories. Use `ckpt_keep_ratio` to set the retention window as a fraction of the scheduled saves. This overrides both `max_ckpt_keep` and `ema_ckpt_keep`.
+{ref}`max_ckpt_keep <training/max_ckpt_keep>` sets the number of recent checkpoints to retain. On restart, older files still managed by the run can leave the retention window. Keep independent runs in separate directories. Use `ckpt_keep_ratio` to set the retention window as a fraction of the scheduled saves. This overrides both `max_ckpt_keep` and `ema_ckpt_keep`.
 
 For an exponential moving average (EMA) of the parameters, set `training.enable_ema` to `true`. Each successful update retains the fraction `ema_decay` of the preceding average. Evaluate or [freeze](../freeze/freeze.md) the averaged weights from `model_ema.ckpt.pt`. Use the regular `model.ckpt.pt` to resume training with its EMA state.
 
@@ -38,16 +54,16 @@ For an exponential moving average (EMA) of the parameters, set `training.enable_
 
 Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory searches find DeePMD NPY systems and LMDB directories. [Convert HDF5 systems](../data/conversion.md) first and point each partition at its own directory. Check the expanded list at startup before assigning per-system settings.
 
-Choose {ref}`batch_size <training/training_data/batch_size>` for each process. Let $n$ be the number of atoms in a frame. Use a positive integer $N$ for the frame count or atom budget.
+Choose {ref}`batch_size <training/training_data/batch_size>` for each process. Let $n$ be the stored width of a frame, including padding slots. Use a positive integer $N$ for the frame count or slot budget.
 
 | Value            | How the batch is formed                                                                            |
 | ---------------- | -------------------------------------------------------------------------------------------------- |
 | Positive integer | Request this many frames per batch. A list assigns a size to each expanded system in order.        |
-| `"auto:N"`       | Request $\lceil N/n \rceil$ frames. A full batch contains at least $N$ atoms. `"auto"` uses 32.    |
+| `"auto:N"`       | Request $\lceil N/n \rceil$ frames. A full batch contains at least $N$ slots. `"auto"` uses 32.    |
 | `"max:N"`        | Request $\max(1, \lfloor N/n \rfloor)$ frames. A single larger frame forms its own batch.          |
 | `"filter:N"`     | Use `"max:N"` and exclude systems or LMDB frames larger than $N$. Check that training data remain. |
 | `"mixed:N"`      | NPY only. Draw $N$ frames, choosing a system for each frame.                                       |
-| `"mix:N"`        | LMDB only. Pack frames of different sizes up to $N$ atoms. A larger frame forms its own batch.     |
+| `"mix:N"`        | LMDB only. Pack frames of different sizes up to $N$ slots. A larger frame forms its own batch.     |
 
 Keep logs, statistics caches and checkpoints separate from dataset files. Training rejects output paths that refer to these files, even for systems excluded by `"filter:N"`.
 
@@ -57,7 +73,7 @@ For `"mix:N"`, concatenated batches count the sum of the stored frame widths (`f
 
 Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `training.numb_epoch` for a single model or [`training.num_epoch_dict`](multi-task-training.md#allocate-the-training-steps) with `model_dict`, even for one named task. Epoch counts can be fractional.
 
-An epoch sets a nominal step budget. For each NPY system with at least one positive copy count, the budget uses the total stored frame count across all sets. With two frames and a batch size of one, changing `numb_copy` from `[1, 1]` to `[4, 1]` leaves the budget at two steps. Drawing all copies takes five steps. Random sampling can also revisit a frame before it visits every other frame.
+An epoch sets a nominal step budget. For each NPY system with at least one positive copy count, the budget uses the total stored frame count across all sets. Six frames with a batch size of two give three batches, whether stored in one set or split into two sets of three. With two frames and a batch size of one, changing `numb_copy` from `[1, 1]` to `[4, 1]` leaves the budget at two steps. Drawing all copies takes five steps. Random sampling can also revisit a frame before it visits every other frame.
 
 ### Control how often a system contributes
 
@@ -98,7 +114,16 @@ Omit `sys_probs` in any group containing LMDB. With multiple sources in such a g
 
 ### Reuse data statistics
 
-Initialization samples each system and atom count in storage order, up to `model.data_stat_nbatch` nonempty batches per stream. The sample includes any final partial batch within this limit. Group probabilities and prefetching do not determine the sample. If a declared output has no labels in the sample, its statistics can use the first later batch with a valid label without changing the samples for other outputs.
+Initial statistics use at most `model.data_stat_nbatch` nonempty batches
+per NPY system or LMDB group. NPY applies the frame copy counts in
+storage order across sets. LMDB groups by stored width and indexed label
+availability. Internal system IDs do not increase the group budget.
+The sample includes a short last batch within the limit. Computing
+statistics leaves the training cursor unchanged.
+
+If a fitted output has no observations in that sample, its bias can
+use the first later batch with valid observations. This leaves input
+statistics and other outputs unchanged.
 
 Set `training.stat_file` to an HDF5 path ending in `.h5` or `.hdf5`, or to a directory for NumPy files. The default `stat_file_mode` of `"update"` writes missing entries. Use a fresh path when the training data or model settings change. Once the cache is complete, choose `"read"` to let concurrent runs share it. Missing entries then raise an error. For multiple tasks, set these fields under `training.data_dict` for each task and choose separate paths.
 
@@ -115,10 +140,10 @@ To compile validation as well, set `validating.compiled_infer` to `true`. If `tr
 With CUDA operators installed, make the allocated NVIDIA GPU visible. From a fresh example root, run the {download}`DPA4.5 water example <../../examples/quickstart/dpa4.5.json>`.
 
 ```bash
-DEVICE=cuda DP_CUDA_TRAIN=1 dp train quickstart/dpa4.5.json -o dpa4.5.out.json
+DEVICE=cuda DP_CUDA_TRAIN=1 dp train quickstart/dpa4.5.json
 ```
 
-Check the device in the startup log and look for the second step in `dpa4.5.out`. {envvar}`DP_CUDA_TRAIN` enables optimized operators for supported models. It does not select the device or the numerical precision.
+Check the device in the startup log and look for the second step in `lcurve.out`. {envvar}`DP_CUDA_TRAIN` enables optimized operators for supported models. It does not select the device or the numerical precision.
 
 ### Mixed precision
 

@@ -145,6 +145,7 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
         torch.testing.assert_close(loaded(values), module(values))
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(
     env.DEVICE.type != "cuda" or not torch.cuda.is_available(),
     reason="requires CUDA",

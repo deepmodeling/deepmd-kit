@@ -2,50 +2,32 @@ Python API
 ==========
 
 Start with the :doc:`water prediction example <inference/python>`.
-Open a model with :class:`~deepmd.infer.DeepEval` to select the evaluator
-from its recorded output type. Use :class:`~deepmd.infer.DeepPot` directly
-for an energy model. Check the element order with
-:meth:`~deepmd.infer.DeepEval.get_type_map` before passing type indices.
-Use :meth:`~deepmd.infer.DeepEval.predict` for named outputs or
-:meth:`~deepmd.infer.DeepPot.eval` for an ordered tuple.
+Read the selected task, element order and available result names from
+the session. Use the same units, conditions and atom order for a
+checkpoint and a deployment program.
 
 Predictions and features
 ------------------------
 
-.. autoclass:: deepmd.infer.DeepEval
-   :members:
-   :inherited-members:
+.. autofunction:: deepmd.infer.open_session
 
-.. autoclass:: deepmd.infer.DeepPot
-   :members: eval
+.. autoclass:: deepmd.infer.Session
+   :members: prepare, predict, iter_batches, type_embeddings, close
 
-For an ensemble of energy models, use the :doc:`model deviation example <test/model-deviation>`
-to compare predictions on the same frames.
+.. autoclass:: deepmd.structures.AtomicFrames
 
-.. autofunction:: deepmd.evaluation.model_devi.calc_model_devi
+.. autoclass:: deepmd.quantities.ModelOutputs
+   :members: valid
 
-Other observables
------------------
+Use :doc:`model deviation <test/model-deviation>` to compare energy
+models on the same frames. Use :doc:`feature extraction <inference/embedding>`
+to save representations from a source checkpoint.
 
-.. autoclass:: deepmd.infer.DeepTensor
-   :members: eval, eval_full
+.. autofunction:: deepmd.infer.model_deviation
 
-.. autoclass:: deepmd.infer.DeepDOS
-   :members: eval, numb_dos
+.. autofunction:: deepmd.infer.write_model_deviation
 
-.. autoclass:: deepmd.infer.DeepPopulation
-   :members: eval
-
-.. autoclass:: deepmd.infer.DeepDensity
-   :members: eval
-
-For named density outputs, call :meth:`~deepmd.infer.DeepEval.predict` on
-the density model with ``grid`` and optionally ``grid_batch_size``. Request
-``output=("density", "mask")`` to include the point validity mask. See the
-:doc:`grid example <model/outputs/density>` for the point order and units.
-
-.. autoclass:: deepmd.infer.DeepProperty
-   :members: eval, task_dim
+.. autofunction:: deepmd.infer.write_embeddings
 
 Training and evaluation
 -----------------------
@@ -71,16 +53,21 @@ model and labeled systems to ``evaluate_dataset``.
 .. autoclass:: deepmd.train.PublishedCheckpoint
    :members: open
 
-.. autofunction:: deepmd.evaluation.compare.evaluate_dataset
+.. autoclass:: deepmd.infer.DatasetSplit
 
-Models and checkpoints
-----------------------
+.. autofunction:: deepmd.infer.evaluate_dataset
 
-For a multi-task checkpoint, pass the task name or alias as ``head``
-when opening a model. A :doc:`frozen model <freeze/freeze>` contains
-one selected task.
+.. autofunction:: deepmd.infer.iter_predictions
 
-.. autofunction:: deepmd.export.checkpoint.export_checkpoint
+Deployment
+----------
+
+For a named checkpoint, pass a task name or alias as ``task``.
+A :doc:`deployment program <freeze/freeze>` contains one selected task.
+
+.. autofunction:: deepmd.deploy.freeze
+
+.. autofunction:: deepmd.deploy.load
 
 Simulation and data tools
 -------------------------

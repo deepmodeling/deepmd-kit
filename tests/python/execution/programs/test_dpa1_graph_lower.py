@@ -26,9 +26,6 @@ from deepmd.execution.programs.graph import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.export.graph import (
-    trace_graph,
-)
 
 from ....cases.data.periodic import (
     periodic_geometry,
@@ -36,12 +33,12 @@ from ....cases.data.periodic import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
-    graph_example,
-    graph_from_sample,
-)
 from ...support.dpa1_graph import (
     dpa1_graph_model,
+)
+from ...support.tracing import (
+    graph_example,
+    trace_graph,
 )
 from .bounded_graph import (
     _assert_bounded_physics,
@@ -170,8 +167,8 @@ class TestDpa1GraphLower:
             device=torch.device("cpu"),
         )
         traced = trace_graph(model, sample, do_atomic_virial=True)
-        out = traced(*sample.args)
-        ref = graph_from_sample(sample).evaluate(model, {}, do_atomic_virial=True)
+        out = traced(*sample.tensor_args(magnetic=False))
+        ref = sample.evaluate(model, {}, do_atomic_virial=True)
         torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
 
     def test_compiled_attention_hessian(self) -> None:

@@ -46,9 +46,9 @@ For a continuous full-neighborhood cutoff, train with `set_davg_zero` set to `tr
 Specify both explicitly for `se_atten_v2`, which otherwise fits the mean and uses two attention layers.
 For molecular dynamics with attention, check energies and forces on both sides of `rcut` with the neighborhood used in the simulation.
 
-[Freezing](../../freeze/freeze.md) preserves the checkpoint's selection by default.
-The `--lower-kind nlist` option requests a bounded neighborhood where supported.
-It limits the mixed neighbor count to `sel`. A list supplies its sum as a single capacity.
+[Freezing](../../freeze/freeze.md) preserves the checkpoint's selection.
+A bounded neighborhood limits the mixed neighbor count to `sel`.
+A list supplies its sum as a single capacity.
 For smooth attention, vacant slots also enter the softmax denominator. Changing the selection can therefore change predictions even when every neighbor fits.
 In `concat` mode and in `strip` mode without smoothing, a vacant slot uses the type of the first atom in the frame. A nonzero normalization mean can then make the prediction depend on atom order.
 Check energy, force and virial on [identical inputs](../../troubleshooting/model-compatibility.md#reproduce-an-earlier-prediction) after export.
@@ -94,8 +94,8 @@ The invariant width remains `neuron[-1]` times `axis_neuron`, plus `tebd_dim` wh
 [Compression](../../freeze/compress.md) requires `strip` mode and `resnet_dt` set to false.
 It tabulates the type network for any attention depth and the radial network only when `attn_layer` is zero.
 
-With a full neighborhood and zero attention layers, a compressed `.pte` or `.pt2` program looks up the type gates and interpolates the radial table on CPU or GPU.
-Both `float32` and `float64` are supported. Forces and virials use derivatives of the interpolation.
-With a bounded neighborhood or one or more attention layers, the program evaluates the original networks and the archive stores the tables for conversion.
+For an interpolated radial function, forces and virials use derivatives
+of that interpolation. Compare the result against source predictions
+on the target device, including short separations and cutoff crossings.
 
 The attention description adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

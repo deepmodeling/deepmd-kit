@@ -76,6 +76,7 @@ def test_verified_grid_tables(degree: int) -> None:
     torch.testing.assert_close(verified_grid_tables(grid, scalar_only=False), original)
 
 
+@pytest.mark.cuda_ci
 @requires_grid
 @pytest.mark.parametrize(
     ("slots", "width"), [(4, 48), (16, 48), (25, 128), (36, 256), (49, 512)]
@@ -101,6 +102,7 @@ def test_sphere_grid_adjoint(slots: int, width: int) -> None:
         torch.testing.assert_close(a, b.float(), rtol=8e-6, atol=4e-6)
 
 
+@pytest.mark.cuda_ci
 @requires_grid
 @pytest.mark.parametrize(
     ("kmax", "width", "focus", "branches", "fused"),
@@ -158,6 +160,7 @@ def test_grid_dispatch_uses_operand_layout(
     torch.testing.assert_close(grad, reference_grad, rtol=1e-5, atol=3e-6)
 
 
+@pytest.mark.cuda_ci
 @requires_grid
 @pytest.mark.parametrize(
     ("degree", "kmax", "channels", "full"),
@@ -205,6 +208,7 @@ def test_cuda_scalar_readout_preserves_underintegrated_quadrature_layouts(
     torch.testing.assert_close(grid.call_scalar(x), quadrature if full else haar)
 
 
+@pytest.mark.cuda_ci
 @requires_grid
 @pytest.mark.parametrize("autocast", [False, True])
 def test_grid_pair_eval_checks_actual_operand_dtype(

@@ -15,33 +15,22 @@ import pytest
 )
 def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     """The checkpoint preserves the source neighborhood and output definitions."""
-    import torch
-
+    from deepmd import (
+        checkpoint,
+        infer,
+    )
     from deepmd.dpmodel.model.base_model import (
         model_output_kind,
         model_uses_bounded_neighbors,
     )
-    from deepmd.dpmodel.serialization import (
-        model_constants,
-        serialize_model,
-    )
     from deepmd.execution.bindings.factory import (
         get_model,
-    )
-    from deepmd.execution.bindings.records import (
-        deserialize_export_model,
     )
     from deepmd.execution.bindings.state import (
         ModelState,
     )
-    from deepmd.execution.contract import (
-        can_export_selected_graph,
-    )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
-    from deepmd.infer.session.torch import (
-        InferenceSession,
+    from deepmd.structures import (
+        AtomicFrames,
     )
 
     from ...cases.models.dpa1 import (
@@ -66,13 +55,9 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
 
     # Two neighbors compete for the single slot at each center. The head
     # selects the full neighborhood until a bounded record is loaded.
-    coord = torch.tensor(
-        [[[0, 0, 0], [1, 0, 0], [0, 1.5, 0]]], dtype=torch.float64, device=DEVICE
+    frames = AtomicFrames(
+        np.array([[[0.0, 0, 0], [1, 0, 0], [0, 1.5, 0]]]), np.array([[0, 1, 1]])
     )
-    atype = torch.tensor([[0, 1, 1]], device=DEVICE)
-    coords = coord.cpu().numpy()
-    types = atype.cpu().numpy()
-    field = {"ener": "energy", "property": "foo", "population": "population"}[kind]
     model = get_model(config).eval()
     assert not model_uses_bounded_neighbors(model)
     model.min_nbor_dist = 0.5
@@ -81,51 +66,34 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
     model.atomic_model.out_bias[:, 0].fill_(1.25)
     if bounded:
         model.atomic_model.descriptor.select_ranked_neighbors()
-    checkpoint = tmp_path / "model.pt"
+    path = tmp_path / "model.pt"
     state = ModelState(model, config)
     state.record_observed_types({"Default": ["O"]})
-    torch.save(state.state_dict(), checkpoint)
-
-    expected = model(coord, atype, do_atomic_virial=True)
-    recovered = deserialize_export_model(serialize_model(model, config)).eval()
-    assert recovered.get_min_nbor_dist() == model.get_min_nbor_dist()
-    torch.testing.assert_close(recovered(coord, atype)[field], expected[field])
-    observations = {"type_num": 2, "observed_type": ["H", "O"]}
-    with InferenceSession(model) as reference:
-        assert reference.get_observed_types() == observations
-        input_kind = reference.metadata["lower_input_kind"]
-        outputs = reference.eval(coords, None, types, atomic=True)
-    with InferenceSession(str(checkpoint)) as evaluator:
-        restored = evaluator.get_model()
-        script = evaluator.get_model_def_script()
-        assert restored.get_min_nbor_dist() == model.get_min_nbor_dist()
-        assert script["descriptor"] == config["descriptor"]
-        assert can_export_selected_graph(restored)
-        assert model_uses_bounded_neighbors(restored) == bounded
-        assert restored.get_var_name() == model.get_var_name()
-        assert model_output_kind(restored) == kind
-        assert model_constants(restored) == model_constants(model)
-        assert restored.model_output_def().keys() == model.model_output_def().keys()
-        assert (
-            restored.atomic_model.fitting_output_def().keys()
-            == model.atomic_model.fitting_output_def().keys()
-        )
-        actual = restored(coord, atype, do_atomic_virial=True)
-        torch.testing.assert_close(actual, expected)
-
-        assert evaluator.get_observed_types() == observations
-        assert evaluator.metadata["lower_input_kind"] == input_kind
-        assert evaluator.metadata["bounded_neighbors"] == bounded
-        result = evaluator.eval(coords, None, types, atomic=True)
-    assert result.keys() == outputs.keys()
-    for name, value in outputs.items():
+    checkpoint.write(path, state)
+    restored = checkpoint.read(path).restore()
+    assert restored.get_min_nbor_dist() == model.get_min_nbor_dist()
+    assert restored.definition["descriptor"] == config["descriptor"]
+    assert restored.definition["info"]["observed_type"] == ["H", "O"]
+    assert model_uses_bounded_neighbors(restored) == bounded
+    assert model_output_kind(restored) == kind
+    assert restored.output_specs == model.output_specs
+    assert restored.input_specs == model.input_specs
+    names = {
+        "ener": ("energy", "atom_energy", "force", "virial", "atom_virial"),
+        "property": ("foo", "atom_foo"),
+        "population": ("population",),
+    }[kind]
+    with (
+        infer.open_session(model) as reference,
+        infer.open_session(path) as session,
+    ):
+        expected = reference.predict(frames, outputs=names)
+        actual = session.predict(frames, outputs=names)
+    assert actual.keys() == expected.keys() == set(names)
+    for name in names:
+        np.testing.assert_array_equal(actual.valid(name), expected.valid(name))
         np.testing.assert_allclose(
-            result[name],
-            value,
-            rtol=1e-10,
-            atol=1e-10,
-            equal_nan=False,
-            err_msg=name,
+            actual[name], expected[name], rtol=1e-10, atol=1e-10, equal_nan=False
         )
 
 

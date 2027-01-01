@@ -267,11 +267,15 @@ def _make_ragged_batch(
     [
         pytest.param(
             "cpu",
-            marks=pytest.mark.skipif(
-                not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+            marks=(
+                pytest.mark.cpu_ci,
+                pytest.mark.skipif(
+                    not is_nv_available("cpu"),
+                    reason="NVALCHEMI CPU search unavailable",
+                ),
             ),
         ),
-        pytest.param("cuda", marks=_REQUIRES_CUDA_NV),
+        pytest.param("cuda", marks=(pytest.mark.cuda_ci, _REQUIRES_CUDA_NV)),
     ],
 )
 @pytest.mark.parametrize("periodic", [False, True])
@@ -296,6 +300,7 @@ def test_padded_fallback(
     assert_csr_consistent(actual)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize(
@@ -345,6 +350,7 @@ def test_cuda_parity_native_and_matrix_regimes(
     torch.testing.assert_close(actual.n_node, expected.n_node)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 def test_compact_nv_preserves_images_and_empty_frame_offsets() -> None:
@@ -377,6 +383,7 @@ def test_compact_nv_preserves_images_and_empty_frame_offsets() -> None:
             assert graph.source_order.tolist() == [0, 0]
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize("cell_list", [False, True])
@@ -404,6 +411,7 @@ def test_mixed_cutoff_rounding(cell_list: bool) -> None:
     _assert_edge_multiset_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 def test_nonperiodic_cell_list(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -420,6 +428,7 @@ def test_nonperiodic_cell_list(monkeypatch: pytest.MonkeyPatch) -> None:
     _assert_edge_multiset_close(actual, expected, atol=1e-10, rtol=1e-10)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -461,6 +470,7 @@ def test_cuda_large_shift_fp64_wrap_precision(dtype: torch.dtype) -> None:
     torch.testing.assert_close(gb_act, gb_sh, rtol=grad_tol, atol=grad_tol)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize("regime", ["triclinic", "skewed_periodic", "nonperiodic"])
@@ -494,6 +504,7 @@ def test_cuda_pair_exclusion_parity(
         assert not (((t_src == 0) & (t_dst == 1)) | ((t_src == 1) & (t_dst == 0))).any()
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize(
@@ -538,6 +549,7 @@ def test_cuda_grad_parity_coord_and_box(regime: str, dtype: torch.dtype) -> None
         assert torch.all(grads_act[1][n_node == 0] == 0)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize(
@@ -587,6 +599,7 @@ def _strided(t: torch.Tensor | None) -> torch.Tensor | None:
     return None if t is None else _make_noncontiguous(t)[1]
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -641,6 +654,7 @@ def test_strided_graph_and_gradients(
             )
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -699,6 +713,7 @@ def test_strided_native_count_and_fill(
         assert torch.equal(t_nc, t_c)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -761,6 +776,7 @@ def test_strided_matrix_scan_and_decode(
         assert torch.equal(t_nc, t_c)
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @pytest.mark.parametrize(
     ("n_node_vals", "n_atoms", "periodic", "error_bit"),
@@ -795,6 +811,7 @@ def test_cuda_invalid_frame_counts(
     assert int(meta[6]) == 0
 
 
+@pytest.mark.cuda_ci
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 def test_cuda_frame_count_diagnostics() -> None:
@@ -806,3 +823,15 @@ def test_cuda_frame_count_diagnostics() -> None:
             build_ragged_neighbor_graph(
                 "nv", coord, atype, atype.new_tensor(counts), None, 2.5, None
             )
+
+
+@pytest.mark.cuda_ci
+@_REQUIRES_CUDA_OPS
+def test_neighbor_scan_partial_block() -> None:
+    """Preserve all preceding edges and a final count in a partial block."""
+    counts = torch.zeros(4099, device="cuda", dtype=torch.int32)
+    counts[[0, 1023, 1024, 4098]] = counts.new_tensor([1, 2, 3, 4])
+    rows, maximum, total = torch.ops.deepmd.ragged_nv_scan_num_neighbors(counts)
+    assert (maximum, total) == (4, 10)
+    assert rows[0] == 0 and rows[-1] == total
+    torch.testing.assert_close(rows.diff(), counts.long())

@@ -22,7 +22,7 @@ from ....cases.data.columns import (
     write_system,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 def test_preserve_periodic_cells_and_absent_box_fields() -> None:

@@ -65,7 +65,7 @@ of held-out molecules. Set `training.validation_data` to
 `{"systems": ["validation.lmdb"], "batch_size": 1}` and inspect validation
 losses over many batches. Each pass draws fresh masks. Use these losses
 for pretraining evaluation. The pretraining head has no `dp test` or
-`DeepEval` prediction interface.
+energy prediction workflow.
 
 ## Match the descriptor, head and masks
 
@@ -163,7 +163,7 @@ dp test -m gap/model.ckpt-2.pt -s molecule -d gap/check
 ```
 
 The property model reads clean O and H coordinates from `molecule`.
-The first reference value in `gap/check.property.out.0` should be 4.5.
+The first reference value in `gap/check.property.out` should be 4.5.
 Testing on these two training frames checks the data and model wiring.
 Use held-out molecules to assess accuracy.
 

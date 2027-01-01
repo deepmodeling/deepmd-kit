@@ -59,7 +59,7 @@ spin_model = MODEL_DIR / "deeppot_dpa4_spin_chgspin.pt2"
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_pair_deepspin_charge_spin(tmp_path: Path, explicit: bool) -> None:
+def test_pair_dpa4spin_charge_spin(tmp_path: Path, explicit: bool) -> None:
     refs = read_expected_ref(spin_model.with_suffix(".expected"))
     default = refs["lammps_default"]["expected_e"].sum()
     target = refs["lammps_explicit"]["expected_e"].sum()
@@ -70,7 +70,7 @@ def test_pair_deepspin_charge_spin(tmp_path: Path, explicit: bool) -> None:
     write_lmp_data(water.BOX, nio.COORDS[0], nio.ATYPES + 1, data_file, spin=spin)
     options = "charge_spin 1.0 2.0" if explicit else ""
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
-        lmp.commands_list(spin_commands(data_file, spin_model, "deepspin", options))
+        lmp.commands_list(spin_commands(data_file, spin_model, "dpa4spin", options))
         lmp.command("run 0")
         energy = lmp.get_thermo("pe")
         assert energy == pytest.approx(reference["expected_e"].sum(), rel=1e-10)

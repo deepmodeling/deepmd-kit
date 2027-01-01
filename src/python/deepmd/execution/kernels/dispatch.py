@@ -37,6 +37,9 @@ from typing import (
 
 import torch
 
+from deepmd._library import (
+    load,
+)
 from deepmd.device import (
     resolve_device,
 )
@@ -224,17 +227,17 @@ def fused_energy_force_enabled() -> bool:
     return _fused_inference_enabled(2)
 
 
-_torch_only: ContextVar[bool] = ContextVar("torch_only", default=False)
+_operators: ContextVar[tuple[str, ...] | None] = ContextVar("operators", default=None)
 
 
 @contextmanager
-def torch_operators_only() -> Iterator[None]:
-    """Restrict a self-contained tensor program to PyTorch implementations."""
-    token = _torch_only.set(True)
+def torch_operators_only(allowed: tuple[str, ...] = ()) -> Iterator[None]:
+    """Restrict a trace to PyTorch and explicitly bound installed operators."""
+    token = _operators.set(allowed)
     try:
         yield
     finally:
-        _torch_only.reset(token)
+        _operators.reset(token)
 
 
 @torch.compiler.assume_constant_result
@@ -250,7 +253,8 @@ def operator_available(
     compilation resolve the target implementation once per graph. Eager
     requests query the live dispatcher, including later registrations.
     """
-    if _torch_only.get():
+    allowed = _operators.get()
+    if allowed is not None and name not in allowed:
         return False
     target = backend_device_type() if device is None else torch.device(device).type
     # The dedicated graph and training implementations use NVIDIA kernels.
@@ -292,7 +296,7 @@ def bind_operator(
     examples for another device, whose implementation is checked separately
     when binding a task.
     """
-    if not hasattr(torch.ops.deepmd, name):
+    if load() is None or not hasattr(torch.ops.deepmd, name):
         return
     qualified = f"deepmd::{name}"
     torch.library.register_fake(qualified)(fake)

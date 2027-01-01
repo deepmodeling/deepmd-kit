@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Uni-Mol predictions, pretraining objectives and molecular batches."""
 
+import io
 import os
 import tempfile
 import unittest
@@ -10,9 +11,15 @@ from copy import (
 
 import numpy as np
 import torch
+from torch.fx.experimental import _config as symbolic_config
 
+from deepmd import (
+    deploy,
+    infer,
+)
 from deepmd.execution import (
     Request,
+    Target,
     bind,
 )
 from deepmd.execution.bindings.atomic_model import (
@@ -33,17 +40,15 @@ from deepmd.execution.bindings.unimol import (
 from deepmd.execution.descriptors.unimol import (
     DescrptUniMol,
 )
-from deepmd.execution.programs.archive import (
-    load_pte,
+from deepmd.execution.geometry.batch import (
+    build_batch_graph,
 )
 from deepmd.execution.programs.graph import (
+    GraphInputs,
     forward_graph,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
-)
-from deepmd.export.serialization import (
-    export_model_record,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -67,8 +72,9 @@ from ...cases.models.unimol import (
     molecular_inputs,
     reference_weights,
 )
-from ..export.export_helpers import (
-    check_graph_program,
+from ..support.tracing import (
+    graph_shapes,
+    trace_graph,
 )
 
 
@@ -219,7 +225,7 @@ class TestUniMolTorch(unittest.TestCase):
         coord, atype = self.inputs()
         model = self.build_torch_model(coord.shape[1])
         names = ("x_norm", "delta_pair_norm")
-        evaluate = bind(model, Request(names), coord.device)
+        evaluate = bind(model, Request(names), Target(coord.device))
         padded = evaluate(AtomicFrames(coord, atype))
         for i, types in enumerate(atype):
             real = types >= 0
@@ -250,7 +256,9 @@ class TestUniMolTorch(unittest.TestCase):
         source = self.reference(nloc, single_precision_basis=False)
         model = BaseModel.deserialize(source.serialize()).cpu().eval()
         names = tuple(model.output_specs)
-        evaluate = bind(model, Request(names, features=("descriptor",)), coord.device)
+        evaluate = bind(
+            model, Request(names, features=("descriptor",)), Target(coord.device)
+        )
         result = evaluate(AtomicFrames(coord, atype))
         ret = result.outputs
         atomic = (
@@ -352,7 +360,9 @@ class TestUniMolTorch(unittest.TestCase):
         }
         names = tuple(model.output_specs)
         evaluate = bind(
-            model, Request(names, parameter_gradients=names), torch.device("cpu")
+            model,
+            Request(names, parameter_gradients=names),
+            Target(torch.device("cpu")),
         )
         outputs = evaluate(
             AtomicFrames(
@@ -494,26 +504,75 @@ class TestUniMolTorch(unittest.TestCase):
                 )
                 torch.testing.assert_close(flat[name], reference)
 
-    def test_molecular_export(self) -> None:
-        """One program accepts padded batches and both sequence length limits."""
+    def test_molecular_graph_trace(self) -> None:
+        """A single graph accepts both limits of the padded token axis."""
         model = self.build_torch_model(5).to(DEVICE)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "model.pte")
-            export_model_record(path, {"model": model.serialize()})
-            program, records = load_pte(path)
-        loaded = program.module()
         coord, atype = self.inputs()
         coord, atype = coord[:, :5].to(DEVICE), atype[:, :5].to(DEVICE)
         atype[1, 1] = -1
+        # Trace between the two limits so that the distance head pads
+        # the token columns by a symbolic amount, including zero.
+        batch = build_batch_graph(
+            model, "dense", coord[:, :4], atype[:, :4], None, None
+        )
+        sample = GraphInputs.from_graph(
+            batch.graph, batch.atype, n_local=batch.graph.n_node
+        )
+        with symbolic_config.patch(backed_size_oblivious=True), io.BytesIO() as stream:
+            program = torch.export.export(
+                trace_graph(model, sample),
+                sample.tensor_args(magnetic=False),
+                dynamic_shapes=graph_shapes(sample, max_seq_len=5),
+                strict=False,
+                prefer_deferred_runtime_asserts_over_guards=True,
+            )
+            torch.export.save(program, stream)
+            stream.seek(0)
+            loaded = torch.export.load(stream).module()
         for frames, width in ((2, 5), (1, 2)):
             with self.subTest(frames=frames, width=width):
-                check_graph_program(
-                    model,
-                    loaded,
-                    records.metadata,
-                    coord[:frames, :width],
-                    atype[:frames, :width],
+                xyz, types = coord[:frames, :width], atype[:frames, :width]
+                batch = build_batch_graph(model, "dense", xyz, types, None, None)
+                inputs = GraphInputs.from_graph(
+                    batch.graph, batch.atype, n_local=batch.graph.n_node
                 )
+                actual = batch.restore(
+                    loaded(*inputs.tensor_args(magnetic=False)),
+                    model.translated_output_def(),
+                    width,
+                )
+                torch.testing.assert_close(
+                    actual, model(xyz, types), rtol=1e-10, atol=1e-10
+                )
+
+    def test_molecular_export(self) -> None:
+        """Limit the real atom count while preserving padding and frame outputs."""
+        model = self.build_torch_model(5).to(DEVICE)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(directory, "model.pt2")
+        deploy.freeze(model, path)
+        coord, atype = self.inputs()
+        coord = torch.nn.functional.pad(coord[:, :5].to(DEVICE), (0, 0, 0, 1))
+        atype = torch.nn.functional.pad(atype[:, :5].to(DEVICE), (0, 1), value=-1)
+        atype[1, 1] = -1
+        with infer.open_session(path) as session:
+            assert session.type_map == tuple(model.get_type_map())
+            evaluate = session.prepare(outputs=tuple(model.output_specs))
+            for count, width in ((2, 5), (1, 2), (2, 6)):
+                with self.subTest(frames=count, width=width):
+                    xyz, types = coord[:count, :width], atype[:count, :width]
+                    actual = evaluate(AtomicFrames(xyz, types))
+                    expected = model(xyz, types)
+                    real = expected.pop("mask").bool()
+                    for name in ("token_logits", "coord_update", "pair_dist"):
+                        torch.testing.assert_close(actual.valid(name), real)
+                    # Gaussian basis values and norm reductions use float32.
+                    eps = torch.finfo(torch.float32).eps
+                    torch.testing.assert_close(
+                        dict(actual), expected, rtol=eps, atol=eps
+                    )
+            with self.assertRaisesRegex(ValueError, "5 real atoms"):
+                evaluate(AtomicFrames(coord[:1], torch.zeros_like(atype[:1])))
 
     def test_molecular_input_limits(self) -> None:
         """Periodic systems and frames with fewer than two atoms are unsupported."""
@@ -579,7 +638,7 @@ class TestUniMolTorch(unittest.TestCase):
         request = Request(
             ("token_logits", "pair_dist"), parameter_gradients=("token_logits",)
         )
-        evaluate = bind(model, request, coord.device)
+        evaluate = bind(model, request, Target(coord.device))
         ret = evaluate(AtomicFrames(coord, atype))
         assert not ret["pair_dist"].requires_grad
         ret["token_logits"].sum().backward()

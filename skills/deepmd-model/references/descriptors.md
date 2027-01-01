@@ -58,7 +58,7 @@ with open("se.json", "x") as stream:
     json.dump(config, stream, indent=2)
 PY
 dp train se.json -o se.out.json &&
-dp test -m se/model.ckpt-2.pt -s datasets/water/tiny -n 1
+dp test -m se/model.ckpt-2.pt -s datasets/water/tiny
 ```
 
 Check `se.out.json` for the per-type slots, `se.out` for two updates

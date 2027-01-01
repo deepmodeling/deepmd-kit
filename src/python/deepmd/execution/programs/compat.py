@@ -145,6 +145,15 @@ class _DynamicGraphPass(CustomGraphPass):
         ):
             node.meta["should_fallback"] = True
         if self.aoti:
+            # The slice pullback represents an open end by INT64_MAX.
+            # Inductor cannot order this sentinel against an unbounded
+            # product of symbolic dimensions. An omitted end selects the
+            # same interval without requiring a bound on that product.
+            for node in graph.find_nodes(
+                op="call_function", target=torch.ops.aten.slice_scatter.default
+            ):
+                if len(node.args) > 4 and node.args[4] == torch.iinfo(torch.int64).max:
+                    node.update_arg(4, None)
             # The native proxy counts scalar arguments in its generated call
             # but omits the implicit integer scale from the serialized schema.
             # An explicit floating unit preserves the index reduction and ABI.

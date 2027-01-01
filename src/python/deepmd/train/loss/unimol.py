@@ -317,9 +317,15 @@ class UniMolLoss(Loss):
                         supervised_positions[name] = observed
         metrics = {}
 
-        def record(name: str, values: Array, valid: Array | bool = True) -> None:
+        def record(
+            name: str,
+            values: Array,
+            valid: Array | bool = True,
+            *,
+            frame_ids: Array | None = None,
+        ) -> None:
             if report is not None:
-                report.add(name, values, valid)
+                report.add(name, values, valid, frame_ids=frame_ids)
             metrics[name] = observed_mean(values, valid)
 
         if self.masked_token_loss > 0:
@@ -338,12 +344,16 @@ class UniMolLoss(Loss):
                         f"{rows[0].shape[0]} after), got {logits.shape[0]}."
                     )
                 logits = logits[xp.nonzero((selected & active)[atoms])]
-            record("token_loss", _masked_nll(logits, token_target[rows]))
+            record(
+                "token_loss", _masked_nll(logits, token_target[rows]), frame_ids=rows[0]
+            )
         if self.masked_coord_loss > 0:
             coord_pred = model_dict["coord_update"][rows]
             coord_label = label_dict["unimol_coord_target"][rows]
             residual = work_precision(coord_pred) - work_precision(coord_label)
-            record("coord_loss", smooth_l1_error(residual, self.beta))
+            record(
+                "coord_loss", smooth_l1_error(residual, self.beta), frame_ids=rows[0]
+            )
         if self.masked_dist_loss > 0:
             # Each selected atom contributes its entire unpadded row,
             # including the diagonal and both virtual token columns.
@@ -383,7 +393,13 @@ class UniMolLoss(Loss):
             pairs = xp.nonzero(columns)
             dist_label = (work_precision(distances[pairs]) - DIST_MEAN) / DIST_STD
             residual = work_precision(prediction[..., :ncol][rows][pairs]) - dist_label
-            record("dist_loss", smooth_l1_error(residual, self.beta))
+            record(
+                "dist_loss",
+                smooth_l1_error(residual, self.beta),
+                frame_ids=rows[0][pairs[0]]
+                if report is not None and report.selection is not None
+                else None,
+            )
         for key, name in (
             ("x_norm", "x_norm_loss"),
             ("delta_pair_norm", "delta_pair_norm_loss"),

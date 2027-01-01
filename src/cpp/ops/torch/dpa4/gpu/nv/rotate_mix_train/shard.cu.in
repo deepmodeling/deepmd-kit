@@ -1,9 +1,0 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
-//
-// CMake selects one degree, rank and scalar type from the training grid.
-
-#define DPA4_DEGREE @_degree@
-#define DPA4_RANK @_rank@
-#define DPA4_TYPE @_type@
-
-#include "dpa4/gpu/nv/rotate_mix_train/instantiate.cuh"

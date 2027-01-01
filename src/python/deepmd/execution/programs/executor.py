@@ -31,7 +31,7 @@ from deepmd.execution.programs.compiler import (
     GraphCompiler,
     has_differentiable_input,
     input_signature,
-    pme_mesh_regime,
+    pme_mesh_regimes,
     retain_saved_tensors,
     slot_values,
     trace_precision,
@@ -81,7 +81,7 @@ class _TraceKey(NamedTuple):
     destination_sorted: bool
     input_precision: torch.dtype | None = None
     topologies: tuple[str, ...] = ()
-    mesh_regime: str | None = None
+    mesh_regimes: tuple[str, ...] = ()
     num_probes: int = 0
 
 
@@ -204,7 +204,7 @@ class ModelExecutor:
                 else None,
                 input_precision=input_precision,
                 topologies=tuple(topologies),
-                mesh_regime=pme_mesh_regime(topologies),
+                mesh_regimes=pme_mesh_regimes(topologies),
                 num_probes=0 if probes is None else probes.shape[-1],
             )
             compiled_lower = self._graphs.get(key)
@@ -231,7 +231,7 @@ class ModelExecutor:
                     input_precision=input_precision,
                     compute_hessian=hessian_layout is not None,
                     topology_names=key.topologies,
-                    mesh_regime=key.mesh_regime,
+                    mesh_regimes=key.mesh_regimes,
                     slots=self._slots,
                     joint=use_joint,
                 )

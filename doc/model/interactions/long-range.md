@@ -8,10 +8,10 @@ Run the {download}`periodic water input <../../../examples/training/long_range/i
 
 ```bash
 dp train training/long_range/input.json &&
-dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation -n 1
+dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation
 ```
 
-Check the `model.long_range` section of `out.json` and the energy and force errors on the test frame. To compare against a sum of Gaussians, replace the entire `model.long_range.kernel` object with `{"type": "sog"}` and train in a separate directory. For a physical assessment, compare against a local model across cell sizes or fragment separations absent from the fit.
+Check the `model.long_range` section of `out.json` and the energy and force errors on all 80 validation frames. To compare against a sum of Gaussians, replace the entire `model.long_range.kernel` object with `{"type": "sog"}` and train in a separate directory. For a physical assessment, compare against a local model across cell sizes or fragment separations absent from the fit.
 
 ## Choose the interaction
 
@@ -76,15 +76,21 @@ Choose {ref}`k_grid_mode <model[standard]/long_range[latent_charge]/k_grid_mode>
 | `ragged` | Enumerate reciprocal vectors within the cutoff for each frame. This provides a direct reference for a mesh convergence check.                                                                                                                      |
 | `fixed`  | Share an integer grid across the batch. The training statistics set the bounds unless `k_grid_bounds` gives three nonnegative integers, at least one positive. A warning indicates a cell needs vectors outside the grid and its sum is truncated. |
 
-When frames share a PME mesh, the longest lattice vector in each direction across the batch sets the resolution in that direction.
-Grouping a small cell with a larger one can refine the small cell's mesh and change its energy, forces and virial.
-Check the same frame alone and in a mixed batch with identical weights. Reduce `pme_spacing` if the differences exceed your accuracy requirements.
+PME chooses the mesh for each frame from its own global cell and the
+spacing limit. Check the energy, forces and virial for the same frame
+alone and in a batch with a larger cell. With identical inputs and
+weights, both evaluations should agree within numerical precision.
+To check mesh convergence, decrease `pme_spacing` on representative
+cells and compare with the direct `ragged` sum.
 
-Frozen models use PME for periodic frames, even after `fixed` or `ragged` training. Compare the exported energies, forces and virials with the checkpoint.
+[Freezing](../../freeze/freeze.md) preserves the source summation method.
+To convert an explicit periodic sum to PME, request `--periodic pme`.
+Check that approximation separately from descriptor compression by
+comparing the same checkpoint and frames with each change in isolation.
 
 ## Training and inference
 
-Use the [energy loss](../outputs/energy.md). For periodic models with the PME mesh, [training compilation](../../train/training-advanced.md#compile-training) is optional on CPU. [Freeze](../../freeze/freeze.md) to `.pte` or `.pt2` for prediction. DPA4C compression tabulates the descriptor and retains the charge network.
+Use the [energy loss](../outputs/energy.md). For periodic models with the PME mesh, [training compilation](../../train/training-advanced.md#compile-training) is optional on CPU. Use `.pt` directly for prediction and freeze to `.pt2` for deployment. DPA4C compression tabulates the descriptor and retains the charge network.
 
 ### Compatible combinations
 
@@ -94,16 +100,15 @@ Use the [energy loss](../outputs/energy.md). For periodic models with the PME me
 
 ### CUDA deployment
 
-For a multi-rank simulation or a periodic `deepmd/kk` run, export a [compressed DPA4C model](../representations/dpa4c.md#model-compression) to `.pt2` on CUDA. Keep `--lower-kind auto`, `DP_AMP_INFER=0` and `DP_TF32_INFER=0`. The CUDA long-range operator supports LES and SOG with up to 32 Gaussians, B-spline orders up to 12, no pair exclusions and no frame or atomic parameters in the charge network.
-
-With a bridge or multiple blocks, use one charge channel. Both `fitting_net` and `long_range.charge_net` must meet the [fused network requirements](../representations/dpa4c.md#check-whether-the-model-can-be-compressed).
-
-A single block without bridging can use up to eight charge channels and run the networks separately from the descriptor. The separate energy network must not require frame or atomic parameters, active experts or an additional vacuum descriptor.
-
-After export, run `dp show model.pt2 deployment` with your archive name. Check that `lower_input_kind` is `dpa_canonical` and `canonical_has_long_range` is true. If the model cannot meet these requirements, export without compression and run on one rank.
+Select a CUDA device for freezing and compare energy, forces and
+virial with the source for the same cells and states. Device support
+for [compression](../../freeze/compress.md) and the availability of
+periodic long-range calculations are separate requirements.
 
 ### LAMMPS
 
 Use the [LAMMPS interface](../../third-party/lammps-command.md) with a `.pt2` archive. Set all three boundaries to periodic for a cell, or use only nonperiodic boundaries for the direct sum. Mixed periodic and nonperiodic directions are unsupported. Enable the atom map with `atom_modify map yes` so periodic images can be associated with their owners. A model carrying this interaction already includes the long-range energy. Adding a separate electrostatic solver for the same charges would count it twice.
 
-Without the CUDA long-range operator, use a single MPI rank and the host `deepmd` pair style for periodic systems. With that operator and MPI support, each rank gathers the system's positions and charges and evaluates its share of the interaction. For model deviation with a long-range term, include it in every model for nonperiodic `deepmd` runs and all `deepmd/kk` runs.
+Verify the program's candidate or domain entry and its exchange
+requirements at the intended rank count. Compare with a complete
+single-rank calculation before running dynamics.

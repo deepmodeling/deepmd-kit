@@ -9,6 +9,9 @@ import math
 import shutil
 import tempfile
 import warnings
+from contextlib import (
+    nullcontext,
+)
 from dataclasses import (
     dataclass,
 )
@@ -19,6 +22,9 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from deepmd import (
+    _library,
+)
 from deepmd.deploy.package import (
     Entry,
     Manifest,
@@ -36,53 +42,122 @@ from deepmd.quantities import (
 from deepmd.structures import (
     AtomicFrames,
     FrameRequirements,
+    condition_shape,
+    original_first_types,
+    stable_id_rows,
 )
 
 if TYPE_CHECKING:
-    from torch._inductor.package import (
-        AOTICompiledModel,
+    from collections.abc import (
+        Callable,
     )
 
     from deepmd.execution import (
         Request,
+        Target,
+    )
+    from deepmd.execution.exchange import (
+        Partition,
+    )
+    from deepmd.quantities import (
+        QuantitySpec,
+    )
+
+
+def _covers(entry: Entry, other: Entry) -> bool:
+    """Accept every shape supported by another entry on the same layout."""
+    return (
+        entry.frame_count in (0, other.frame_count)
+        and entry.atom_count in (0, other.atom_count)
+        and entry.edge_count in (0, other.edge_count)
+        and entry.min_frame_size <= other.min_frame_size
+        and (
+            entry.max_frame_size is None
+            or (
+                other.max_frame_size is not None
+                and entry.max_frame_size >= other.max_frame_size
+            )
+        )
     )
 
 
 def select_entries(
-    info: Manifest, request: Request, target: torch.device, layout: str
+    info: Manifest, request: Request, target: Target
 ) -> tuple[Entry, ...]:
-    """Choose the first joint entry per boundary before consulting any bindings."""
+    """Prefer fewer required inputs and broader sizes, breaking ties in file order."""
     if request.features or request.parameter_gradients or request.feature_gradients:
         raise ValueError(
             "Feature extraction and parameter gradients require a .pt source"
         )
-    if layout not in ("padded", "candidates"):
-        raise ValueError(f"Python tensor evaluation does not support {layout!r}")
+    layout = target.layout
     requested = set(request.outputs)
     selected = {}
+    missing_native = False
     for entry in info.entries:
         if (
             entry.layout == layout
-            and entry.device == target.type
+            and entry.device == target.device.type
             and requested <= entry.output_specs.keys()
         ):
+            if entry.operators and _library.installed() is None:
+                missing_native = True
+                continue
             required = frozenset(
                 slot.name
                 for slot in entry.conditions
                 if slot.default_values is None and slot.fixed_values is None
             )
             current = selected.get(entry.boundary)
-            if current is None or required < current[0]:
+            if (
+                current is None
+                or required < current[0]
+                or (
+                    required == current[0]
+                    and _covers(entry, current[1])
+                    and not _covers(current[1], entry)
+                )
+            ):
                 selected[entry.boundary] = (required, entry)
     if not selected:
+        if missing_native:
+            raise RuntimeError(
+                f"Deployment {info.identity} requires the native DeePMD library for {request.outputs}"
+            )
         raise ValueError(
             f"No joint deployment entry for {request.outputs} with {layout} on {target}"
         )
     return tuple(entry for _, entry in selected.values())
 
 
-def _bind(package: Package, entry: Entry, target: torch.device) -> AOTICompiledModel:
-    """Stage only the selected member for the path-based AOTInductor loader."""
+def _runner(
+    package: Package, entry: Entry, target: torch.device
+) -> Callable[..., dict[str, torch.Tensor]]:
+    key = (entry.entry_id, target)
+    with package.binding_lock:
+        if key not in package.bindings:
+            package.bindings[key] = _bind(package, entry, target)
+        return package.bindings[key]
+
+
+def _bind(
+    package: Package, entry: Entry, target: torch.device
+) -> Callable[..., dict[str, torch.Tensor]]:
+    """Load only the selected installed function or generated program."""
+    if entry.layout == "domain":
+        # AOTI resolves layer transfers while loading the program.
+        import deepmd.execution.programs.domain  # noqa: F401
+
+    if entry.operators:
+        return package.native_program().bind(entry, target)
+
+    installed = TORCH_VERSION.public
+    if entry.torch_version != installed:
+        raise ValueError(
+            f"{entry.entry_id} requires PyTorch {entry.torch_version}, got {installed}"
+        )
+    names = [slot.name for slot in entry.outputs]
+    names.extend(slot.validity for slot in entry.outputs if slot.validity)
+    names.extend(slot.contributors for slot in entry.outputs if slot.contributors)
     from torch._inductor.package import (
         AOTICompiledModel,
     )
@@ -90,14 +165,9 @@ def _bind(package: Package, entry: Entry, target: torch.device) -> AOTICompiledM
         treespec_loads,
     )
 
-    installed = TORCH_VERSION.public
-    if entry.torch_version != installed:
-        raise ValueError(
-            f"{entry.entry_id} requires PyTorch {entry.torch_version}, got {installed}"
-        )
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "program.pt2"
-        with package.open_program(entry) as source, path.open("wb") as output:
+        with package.open_member(entry.program) as source, path.open("wb") as output:
             shutil.copyfileobj(source, output, length=1 << 20)
         device = target.index if target.index is not None else -1
         loader = torch._C._aoti.AOTIModelPackageLoader(
@@ -115,9 +185,6 @@ def _bind(package: Package, entry: Entry, target: torch.device) -> AOTICompiledM
                 f"{entry.program} does not target CUDA capability {capability}"
             )
     inputs, outputs = map(treespec_loads, loader.get_call_spec())
-    names = [slot.name for slot in entry.outputs]
-    names.extend(slot.validity for slot in entry.outputs if slot.validity)
-    names.extend(slot.contributors for slot in entry.outputs if slot.contributors)
     result = outputs.unflatten(range(outputs.num_leaves))
     if (
         inputs.unflatten(range(inputs.num_leaves))
@@ -139,17 +206,9 @@ def _condition(
     known = slot.fixed_values or slot.default_values
     dtype = getattr(torch, slot.dtype)
     observed = frames.conditions.get(name)
-    extents = {"atom": types.shape[1], "xyz": 3}
-    if name == "grid":
-        if (
-            observed is None
-            or observed.values.ndim not in (2, 3)
-            or observed.values.shape[-2] == 0
-        ):
-            raise ValueError("Expected at least one grid point per frame")
-        extents["point"] = observed.values.shape[-2]
-    tail = tuple(extents.get(axis, axis) for axis in slot.axes)
-    shape = (frames.nframes, *tail)
+    shape = condition_shape(frames, name, slot.quantity)
+    if name == "grid" and shape[1] == 0:
+        raise ValueError("Expected at least one grid point per frame")
     if observed is None:
         if known is None:
             raise ValueError(f"Missing required deployment input {name}")
@@ -161,10 +220,6 @@ def _condition(
         raise ValueError(f"Expected {name} as a tensor on {types.device}")
     if values.dtype == torch.bool or values.is_complex():
         raise ValueError(f"Expected real-valued {name}, got {values.dtype}")
-    if values.shape not in (shape, tail, (1, *tail)):
-        raise ValueError(
-            f"Expected {name} with shape {tail} or {shape}, got {values.shape}"
-        )
     values = values.expand(shape)
     present = observed.frame_present
     if observed.row_present is not None:
@@ -207,6 +262,28 @@ def _condition(
     return values
 
 
+def _program_input(value: torch.Tensor) -> torch.Tensor:
+    """Match AOTI's dense strides, including singleton and empty axes.
+
+    PyTorch accepts any stride on a dimension with one element and on
+    tensors with no elements. A contiguous view can therefore still have
+    a zero stride from broadcasting. Only these axes need a metadata change.
+    """
+    if not value.is_contiguous():
+        return value.contiguous()
+    if min(value.shape, default=2) > 1:
+        return value
+    size = 1
+    strides = []
+    for extent in reversed(value.shape):
+        strides.append(size)
+        size *= max(1, extent)
+    strides.reverse()
+    if value.stride() == tuple(strides):
+        return value
+    return value.as_strided(value.shape, strides)
+
+
 def _neighbors(
     entry: Entry,
     types: torch.Tensor,
@@ -230,46 +307,79 @@ def _neighbors(
     if (
         source.ndim != 1
         or shifts.shape != (count, 3)
-        or offsets.shape != (types.numel() + 1,)
+        or offsets.ndim != 1
+        or (entry.layout != "domain" and len(offsets) != types.numel() + 1)
+        or not 1 <= len(offsets) <= types.numel() + 1
         or entry.edge_count not in (0, count)
     ):
         raise ValueError(
             "Candidate dimensions do not match the frame slots and edge count"
         )
-    if (
-        offsets[0] != 0
-        or offsets[-1] != count
-        or not torch.all(offsets[1:] >= offsets[:-1])
-    ):
-        raise ValueError("Candidate offsets must increase from zero to the edge count")
-    if entry.boundary == "open" and torch.any(shifts != 0):
-        raise ValueError("Open boundaries require zero image shifts")
     width = types.shape[1]
-    # The row offsets delimit consecutive physical frames. Global index
-    # bounds alone would allow a source to leak into the adjacent frame.
-    frame = torch.searchsorted(
-        offsets[width::width].contiguous(),
-        torch.arange(count, dtype=torch.int64, device=types.device),
-        right=True,
-    )
-    if torch.any(source // width != frame):
-        raise ValueError("Candidate sources must belong to the center's frame")
+    if not entry.operators or types.is_cuda:
+        # The SDK validates host indices itself. On CUDA the producer must
+        # check the complete CSR before the first indirect read.
+        valid = (
+            (offsets[0] == 0)
+            & (offsets[-1] == count)
+            & torch.all(offsets[1:] >= offsets[:-1])
+        )
+        if not valid:
+            raise ValueError(
+                "Candidate offsets must increase from zero to the edge count"
+            )
+        if entry.boundary == "open" and torch.any(shifts != 0):
+            raise ValueError("Open boundaries require zero image shifts")
+        if entry.layout == "domain":
+            if torch.any((source < 0) | (source >= width)):
+                raise ValueError("Domain source index outside the partition")
+        elif count:
+            if not width:
+                raise ValueError("Candidate edges require nonempty frames")
+            # Consecutive frame boundaries prevent an in-range source from
+            # referring to a different physical frame.
+            frame = torch.searchsorted(
+                offsets[width::width].contiguous(),
+                torch.arange(count, dtype=torch.int64, device=types.device),
+                right=True,
+            )
+            if torch.any(source // width != frame):
+                raise ValueError("Candidate sources must belong to the center's frame")
     if not any(slot.name == "stable_ids" for slot in entry.inputs):
         if stable_ids is not None:
             raise ValueError("This entry does not consume stable_ids")
         return offsets, source, shifts
     if stable_ids is None:
+        if entry.layout == "domain":
+            raise ValueError("Ranked domain neighbors require stable atom IDs")
         stable_ids = torch.arange(width, dtype=torch.int64, device=types.device)
-    if stable_ids.shape not in (types.shape, (width,)):
-        raise ValueError("Expected a stable identifier per atom slot")
-    return offsets, source, shifts, stable_ids.expand_as(types)
+    return offsets, source, shifts, stable_id_rows(stable_ids, types.shape[0], width)
+
+
+def _vacant_inputs(entry: Entry, args: list[torch.Tensor], nf: int) -> None:
+    """Represent a zero-width batch with one vacant slot per frame.
+
+    The generated atom axis starts at one. Omitted physical rows carry no
+    conditions or edges, while frame-level conditions and outputs remain
+    those of the actual calculation.
+    """
+    for i, (slot, arg) in enumerate(zip(entry.arguments, args, strict=True)):
+        if slot.name == "offsets":
+            args[i] = arg.new_zeros(nf + 1)
+        elif "atom" in slot.axes:
+            fill = -1 if slot.name == "atom_types" else 0
+            args[i] = arg.new_full((nf, 1, *arg.shape[2:]), fill)
 
 
 def _check_cells(info: Manifest, cells: torch.Tensor) -> None:
     """Validate the cell before image enumeration and report fixed-grid truncation."""
+    from deepmd.dpmodel.neighbor.region import (
+        cell_volume,
+    )
+
     cells = cells.double()
-    volume = torch.linalg.det(cells).abs()
-    if not torch.isfinite(cells).all() or torch.any(volume == 0):
+    volume = cell_volume(cells)
+    if not torch.all(torch.isfinite(volume) & (volume > 0)):
         raise ValueError("Periodic frames require finite, invertible cells")
     if not info.periodic:
         return
@@ -322,8 +432,22 @@ class Evaluator:
         return FrameRequirements(conditions=conditions, precision=precision)
 
     @property
-    def input_specs(self) -> dict[str, FrameRequirements]:
-        return {"frames": self.frame_requirements}
+    def input_specs(
+        self,
+    ) -> dict[str, FrameRequirements | QuantitySpec | type[Partition]]:
+        """Declare both frame columns and separately supplied neighbor tensors."""
+        inputs: dict[str, FrameRequirements | QuantitySpec | type[Partition]] = {
+            "frames": self.frame_requirements
+        }
+        for entry in self._entries.values():
+            inputs.update((slot.name, slot.quantity) for slot in entry.neighbor_inputs)
+            if entry.layout == "domain":
+                from deepmd.execution.exchange import (
+                    Partition,
+                )
+
+                inputs["partition"] = Partition
+        return inputs
 
     def __call__(
         self,
@@ -333,10 +457,18 @@ class Evaluator:
         source: torch.Tensor | None = None,
         image_shifts: torch.Tensor | None = None,
         stable_ids: torch.Tensor | None = None,
+        partition: Partition | None = None,
     ) -> ModelOutputs:
-        """Evaluate a padded batch with one boundary and preserve its atom order."""
+        """Evaluate complete frames or a domain in owned-then-copy order.
+
+        A partition supplies the row transfers and frame sum for one frame.
+        Offsets describe owned centers only. Each rank executes the entry's
+        full transfer sequence regardless of the locally selected outputs.
+        """
         entry = self.entry(frames.pbc)
         info = self.package.info
+        if (entry.layout == "domain") != (partition is not None):
+            raise ValueError("Supply a partition exactly for domain execution")
         if frames.slot_offsets is not None or frames.point_offsets is not None:
             raise ValueError("Expected padded frames")
         unknown = frames.conditions.keys() - {slot.name for slot in entry.conditions}
@@ -346,12 +478,24 @@ class Evaluator:
             raise ValueError(f"Expected deployment type order {info.type_map}")
         nf = frames.nframes
         n = frames.positions.shape[-2]
-        if n == 0 or entry.frame_count not in (0, nf) or entry.atom_count not in (0, n):
+        if entry.frame_count not in (0, nf) or entry.atom_count not in (0, n):
             raise ValueError(
                 f"{entry.entry_id} cannot evaluate {nf} frames of {n} slots"
             )
         positions = frames.positions.reshape(nf, n, 3)
         types = frames.atom_types.expand(nf, n)
+        if entry.min_frame_size or entry.max_frame_size is not None:
+            counts = (types >= 0).sum(-1)
+            if torch.any(counts < entry.min_frame_size):
+                raise ValueError(
+                    f"Each frame requires at least {entry.min_frame_size} real atoms"
+                )
+            if entry.max_frame_size is not None and torch.any(
+                counts > entry.max_frame_size
+            ):
+                raise ValueError(
+                    f"Each frame accepts at most {entry.max_frame_size} real atoms"
+                )
         if types.dtype not in (torch.int64, torch.int32):
             raise ValueError("Expected integer atom types")
         args = [positions, types.to(torch.int64)]
@@ -359,40 +503,64 @@ class Evaluator:
             args.append(frames.cell.expand(nf, 3, 3))
         args.extend(_neighbors(entry, types, offsets, source, image_shifts, stable_ids))
         for slot in entry.conditions:
-            value = _condition(slot, frames, types)
+            if slot.name == "first_atom_type":
+                value = original_first_types(
+                    frames, stable_ids, len(info.type_map), layout=entry.layout
+                )
+            else:
+                value = _condition(slot, frames, types)
             if value is not None:
                 args.append(value)
         for slot, arg in zip(entry.arguments, args, strict=True):
             if arg.device != self.target or str(arg.dtype) != f"torch.{slot.dtype}":
                 raise ValueError(f"{slot.name} requires {slot.dtype} on {self.target}")
         reserved = int("grid" in frames.conditions)
-        if torch.any((types < -1) | (types >= len(info.type_map) - reserved)):
-            raise ValueError("Atom type index outside the deployment type map")
-        if not torch.all(torch.isfinite(positions).all(dim=-1) | (types == -1)):
-            raise ValueError("Real atoms require finite positions")
-        if frames.pbc:
+        # The SDK validates complete CPU frames while borrowing their storage.
+        # Device producers own these checks before submitting any device work.
+        if not entry.operators or positions.is_cuda:
+            if torch.any((types < -1) | (types >= len(info.type_map) - reserved)):
+                raise ValueError("Atom type index outside the deployment type map")
+            if not torch.all(torch.isfinite(positions).all(dim=-1) | (types == -1)):
+                raise ValueError("Real atoms require finite positions")
+        if frames.pbc and (not entry.operators or positions.is_cuda or info.periodic):
             _check_cells(info, frames.cell)
-        key = (entry.entry_id, self.target)
-        bindings = self.package.bindings
-        with torch.cuda.device_of(positions):
-            if key not in bindings:
-                bindings[key] = _bind(self.package, entry, self.target)
-            values = bindings[key](*(arg.contiguous() for arg in args))
-        extents = {"atom": n, "xyz": 3}
-        if reserved:
-            extents["point"] = frames.conditions["grid"].values.shape[-2]
+        scope = nullcontext()
+        if partition is not None:
+            from deepmd.execution.programs.domain import (
+                transport,
+            )
+
+            owned = len(offsets) - 1
+            scope = transport(partition, owned, n)
+        elif n == 0:
+            _vacant_inputs(entry, args, nf)
+        with torch.cuda.device_of(positions), scope:
+            run = _runner(self.package, entry, self.target)
+            if entry.operators:
+                values = run(args, self.outputs)
+            else:
+                values = run(*(_program_input(arg) for arg in args))
+        if n == 0 and partition is None:
+            values = dict(values)
+            for slot in entry.outputs:
+                if slot.name not in values:
+                    continue
+                if "atom" in slot.axes:
+                    values[slot.name] = values[slot.name].narrow(
+                        1 + slot.axes.index("atom"), 0, 0
+                    )
+                    if slot.validity:
+                        values[slot.validity] = values[slot.validity][:, :0]
+                if slot.contributors:
+                    values[slot.contributors] = values[slot.contributors][:, :0]
+        points = frames.conditions["grid"].values.shape[-2] if reserved else None
         validity = {}
         contributions = {}
         for slot in entry.outputs:
-            if slot.name not in self.outputs:
+            if slot.name not in self.outputs and partition is None:
                 continue
-            shape = (
-                nf,
-                *(
-                    len(axis) if isinstance(axis, tuple) else extents.get(axis, axis)
-                    for axis in slot.axes
-                ),
-            )
+            atoms = n if partition is None or slot.name in entry.exchange else owned
+            shape = slot.shape(nf, atoms, points)
             value = values[slot.name]
             if (
                 value.device != self.target
@@ -421,7 +589,21 @@ class Evaluator:
                     )
                 validity[slot.name] = mask
             elif "atom" in slot.axes and slot.quantity.row_axis is not None:
-                validity[slot.name] = types >= 0
+                validity[slot.name] = types[:, :atoms] >= 0
+        if partition is not None:
+            from deepmd.execution.exchange import (
+                return_outputs,
+            )
+
+            shares = ModelOutputs(
+                {slot.name: values[slot.name] for slot in entry.outputs},
+                entry.output_specs,
+                validity,
+            )
+            values = return_outputs(shares, entry.exchange, owned, partition)
+            validity = {
+                name: values.valid(name) for name in self.outputs if name in validity
+            }
         return ModelOutputs(
             {name: values[name] for name in self.outputs},
             entry.output_specs,
@@ -434,9 +616,8 @@ def load(
     source: str | Path | Package,
     *,
     request: Request,
-    target: torch.device,
+    target: Target,
     expected: str | None = None,
-    layout: str = "padded",
 ) -> Evaluator:
     """Load the programs serving a single joint request from a trusted archive."""
     package = source if isinstance(source, Package) else open_package(source)
@@ -444,8 +625,8 @@ def load(
         raise ValueError(
             f"Expected deployment {expected!r}, got {package.info.identity!r}"
         )
-    entries = select_entries(package.info, request, target, layout)
-    return bind_entries(package, entries, request.outputs, target)
+    entries = select_entries(package.info, request, target)
+    return bind_entries(package, entries, request.outputs, target.device)
 
 
 def bind_entries(
@@ -455,8 +636,12 @@ def bind_entries(
     target: torch.device,
 ) -> Evaluator:
     """Bind exact entries after selection or for individual publication checks."""
-    if target.type == "cuda" and target.index is None:
-        target = torch.device("cuda", torch.cuda.current_device())
+    # A rank-local loader failure must precede the host's group agreement.
+    # Complete frames can still load each boundary on first use.
+    for entry in entries:
+        if entry.layout == "domain":
+            with torch.cuda.device(target) if target.type == "cuda" else nullcontext():
+                _runner(package, entry, target)
     return Evaluator(
         package,
         target,

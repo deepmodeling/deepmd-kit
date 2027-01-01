@@ -30,69 +30,99 @@ their original `model_dict` order.
 
 If initialization or fine-tuning inherited networks with
 `--use-pretrain-script`, use the resolved target input (for example,
-`out.json`) in place of `input.json` below. The restart command needs the
-inherited architecture in place of empty network objects. Current
-checkpoints can restore shared links. For older checkpoints that lack these links,
-restore the original sharing references with the resolved settings.
+`out.json`) in place of `input.json`. It contains the inherited
+architecture. Choose an unused filename for the resolved restart input.
 
 ```bash
 dp train input.json --restart model.ckpt.pt -o resumed.json
 ```
 
-The default link points to the latest saved step. Use a numbered file
-to choose a specific step. To repeat earlier steps, use a separate
-copy of the input and data. Training stops if a numbered checkpoint
-it needs to write already exists. Keep each checkpoint together with
-its link and pointer in the original directory.
+The default name `model.ckpt.pt` selects the latest saved step. A
+numbered checkpoint selects a particular step. A later row left in
+a log cannot advance the checkpoint. When batches remain and training
+display is enabled, check the restart marker in the curve.
 
-Confirm that the log names the intended checkpoint. If it completed
-step 600 and `training.numb_steps` is 1,000, the next batch is 601 and
-400 batches remain. A display interval can hide the first resumed batch.
-A target equal to the saved step leaves no work. Increasing the target
-can change rate decay, warmup and mixed-precision boundaries calculated
-from the total length.
+`training.numb_steps` counts batches consumed over the entire run.
+After 600 batches with a target of 1,000, 400 remain. The next batch is
+601 even if prefetch has already read it. With seven successful updates
+in eight batches, the ninth batch starts at learning-rate index 7.
+Only successful updates advance the schedule and the exponential moving
+average (EMA). Extending the target can change the decay, warmup and
+mixed-precision boundaries.
 
-The full checkpoint restores weights and buffers, optimizer, schedule
-position and applicable loss scaling and moving averages. Current
-checkpoints record sampling positions and random streams for the
-next batch. For a reproducibility check, use **Resume from
-step 1** in `water/quickstart/README.md` from `dp skills example water`.
-Compare the rate and errors with the uninterrupted row, then compare
-saved predictions on identical frames.
+A target equal to the number of batches already consumed leaves no
+work. The command succeeds without writing `resumed.json`, appending
+a restart marker or saving another checkpoint. The Python result
+retains the cumulative counts and has `final_checkpoint=None`.
+A target below the consumed count is an error.
+
+## Replay a water update
+
+Start in the original `water/` directory after training the DPA4C Nano
+example with `dp skills read deepmd-train`. The same check works in
+`water/finetune` after `dp skills read deepmd-finetune`. Use the
+`out.json` and numbered checkpoint from the run you want to check.
+Keep the original data paths. Copying the data into another directory
+changes the source recorded by the sampler.
+
+Run this block once in a directory without a `replay/` entry. It sends
+only the replay outputs to that directory.
+
+```bash
+mkdir replay &&
+python - <<'PY' &&
+import json
+from pathlib import Path
+
+cfg = json.loads(Path("out.json").read_text())
+cfg["training"].update(disp_file="replay/lcurve.out", save_ckpt="replay/model.ckpt")
+with Path("replay/input.json").open("x") as stream:
+    json.dump(cfg, stream, indent=2)
+PY
+DEVICE=cpu dp train replay/input.json -o replay/out.json --restart model.ckpt-1.pt &&
+cat replay/lcurve.out
+```
+
+Check for a restart at batch 1 and a single new row for batch 2.
+Compare its learning rate and errors with step 2 of `lcurve.out`.
+Compare `replay/model.ckpt-2.pt` and `model.ckpt-2.pt` on the same
+frames. Use the same device and precision. A deterministic replay
+should reproduce the update.
 
 ## Resolve a restart failure
 
-- **Missing optimizer, parameter table or step.** Resume from a full
-  checkpoint such as `model.ckpt.pt`. The exponential moving average
-  (EMA) snapshot `model_ema.ckpt.pt` contains only averaged weights.
-  A frozen descriptor with a close-contact history needs its saved
-  contact policy. If restart information is missing, use `--init-model`
-  to start a separate optimization.
-- **Task, parameter or element mismatch.** Compare the resolved network
-  settings, element order and shared components with the original run.
-  To extract one task, use `--finetune` or `dp freeze` with `--task`.
-- **Different data order.** Restore system paths, file
-  contents, seeds and sampling rules. Changing the number of processes
-  restarts the sampling streams. Older checkpoints without saved
-  positions can also repeat batches. If model random states are missing,
-  stochastic operations can give a different update on the same batch.
-- **Changed sampling or an incompatible LMDB sampling record.** Set
-  `training.reset_data_progress` to `true` for that restart only.
-  This retains the optimizer and step but restarts data and task
-  sampling across all tasks. Remove the setting for later restarts.
-  It cannot make incompatible parameters loadable.
+- **Missing state.** Use a full v4 training checkpoint. A v3 source
+  file, a model-only checkpoint or an EMA snapshot cannot resume
+  optimization. Start a separate run with `--init-model` for compatible
+  weights or `--finetune` to transfer selected components.
+- **Task, parameter or element mismatch.** Check task order, shared
+  networks, element order and trainability against the resolved input.
+  To take a single head into another run, use `--finetune` with `--task`.
+- **Data mismatch.** Check the original paths, array copy counts, frame
+  groups, seeds and sampling settings. The checks cannot detect every
+  change to coordinates or labels. If you deliberately change sampling,
+  set `training.reset_data_progress` to `true` for that restart only.
+  At the same process count this resets sampling for every task while
+  restoring the model random streams.
+- **Different process count.** Training retains the model, optimizer,
+  budget and schedule progress. It starts fresh task and data sampling
+  streams and warns that batches can repeat.
+- **Checkpoint already exists.** A scheduled numbered file blocks a
+  replay at the same destination. Keep the existing results. Use new
+  output paths as in the water check above.
 
 ## Keep the right files
 
 `training.save_ckpt` sets the prefix, by default `model.ckpt`.
-A positive `save_freq` sets the interval in steps. Training also saves
-the last step when it falls between intervals. With a separate
+A positive `save_freq` sets the interval in consumed batches. A run that
+consumes at least one new batch also saves the last step, even with periodic
+saving disabled. With a separate
 `save_dir`, numbered files move there and the latest link and
 `checkpoint` pointer stay beside the prefix. Archive the actual
 numbered checkpoint with the input and data record.
 
-`max_ckpt_keep` retains recent checkpoints from the current invocation,
-five by default. A restart leaves earlier numbered files in place.
+`max_ckpt_keep` retains recent checkpoints, five by default. On restart,
+older files still managed by this run can leave the retention window.
 `ckpt_keep_ratio` sets the retention window to a fraction of scheduled
 saves, rounded up, overriding `max_ckpt_keep` and `ema_ckpt_keep`.
 Keep independent copies of milestones you want to retain indefinitely.
@@ -105,8 +135,8 @@ of the preceding average. With the default checkpoint prefix, evaluate
 on the same validation data as the ordinary weights.
 
 ```bash
-dp test -m model.ckpt.pt --valid-data input.json -n 0
-dp test -m model_ema.ckpt.pt --valid-data input.json -n 0
+dp test -m model.ckpt.pt --valid-data input.json
+dp test -m model_ema.ckpt.pt --valid-data input.json
 ```
 
 For full validation of averaged weights, also enable

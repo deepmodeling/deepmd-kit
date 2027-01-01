@@ -312,7 +312,7 @@ def propose_validations[Batch](
     totals = None
     for validator in validators:
         result = None
-        with validator.stage("during evaluation") as selection:
+        with validator.stage(f"during evaluation at batch {step}") as selection:
             if validator.rank == 0:
                 if totals is None:
                     totals = _validation_totals(validators)

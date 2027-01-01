@@ -1,0 +1,24 @@
+[portable]
+python = ">=3.13"
+platform = "any"
+channel = "pypi"
+
+[cu126]
+python = "3.13"
+platform = "linux_x86_64"
+channel = "github"
+torch = "2.13.0+cu126"
+torch_index = "https://download.pytorch.org/whl/cu126"
+cuda = "12.6"
+architectures = [70, 75, 80, 86, 89, 90]
+kernels = ["neighbor_search", "prediction", "force_training"]
+
+[cu130]
+python = "3.13"
+platform = "linux_x86_64"
+channel = "github"
+torch = "2.13.0+cu130"
+torch_index = "https://download.pytorch.org/whl/cu130"
+cuda = "13.0"
+architectures = [75, 80, 86, 89, 90, 100, 120]
+kernels = ["neighbor_search", "prediction", "force_training"]

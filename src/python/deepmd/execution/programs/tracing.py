@@ -289,7 +289,7 @@ def model_program(
     probes: torch.Tensor | None = None,
     mat_draws: tuple[torch.Tensor | None, ...] | None = None,
     compute_hessian: bool = False,
-    mesh_regime: str | None = None,
+    mesh_regimes: tuple[str, ...] = (),
     input_precision: torch.dtype | None = None,
 ) -> TensorProgram:
     """Prepare a live model with independent frame, node and edge axes.
@@ -316,8 +316,8 @@ def model_program(
         Per-frame merge-aware training draws in learned-term order.
     compute_hessian
         Whether to vectorize the traced pullback over the Cartesian basis.
-    mesh_regime
-        PME regime determining the shape of the synthetic mesh.
+    mesh_regimes
+        PME regime of each grid group in the trace.
     input_precision
         Original coordinate precision for models that restore output dtypes.
     """
@@ -347,7 +347,7 @@ def model_program(
         topology_names=topology_names,
         task_state=state,
         num_probes=probe_count,
-        mesh_regime=mesh_regime,
+        mesh_regimes=mesh_regimes,
     )
     limit = selection.limit if selection is not None else None
     counts = None
@@ -387,7 +387,9 @@ def model_program(
             molecular=molecular,
             destination_sorted=sorted_edges,
         )
-        topologies = unflatten_topologies(topology_names, values[arguments.topologies])
+        topologies = unflatten_topologies(
+            topology_names, values[arguments.topologies], mesh_groups=len(mesh_regimes)
+        )
         probes = (
             values[arguments.direction_arg]
             if arguments.direction_arg is not None

@@ -54,24 +54,31 @@ searches = pytest.mark.parametrize(
         pytest.param(
             cell_graph_builder.build_neighbor_graph_cell,
             "cpu",
-            marks=requires_cell,
+            marks=(pytest.mark.native_cpu_ci, requires_cell),
             id="cell",
         ),
         pytest.param(
             vesin_graph_builder.build_neighbor_graph_vesin,
             "cpu",
-            marks=pytest.mark.skipif(
-                not is_vesin_torch_available(), reason="Vesin is unavailable"
+            marks=(
+                pytest.mark.cpu_ci,
+                pytest.mark.skipif(
+                    not is_vesin_torch_available(), reason="Vesin is unavailable"
+                ),
             ),
             id="vesin",
         ),
         pytest.param(
-            nv_graph_builder.build_neighbor_graph_nv, "cuda", marks=requires_nv, id="nv"
+            nv_graph_builder.build_neighbor_graph_nv,
+            "cuda",
+            marks=(pytest.mark.cuda_ci, requires_nv),
+            id="nv",
         ),
     ],
 )
 
 
+@pytest.mark.native_cpu_ci
 @requires_cell
 def test_cell_pair_identity() -> None:
     """Only the unshifted image of the same atom is a self pair."""
@@ -127,6 +134,7 @@ def test_cell_pair_identity() -> None:
         assert not graph.edge_vec.any()
 
 
+@pytest.mark.native_cpu_ci
 @requires_cell
 def test_cell_cutoff_preserves_cartesian_endpoints_across_frames() -> None:
     """The endpoint difference rounds to 12 before subtracting a cell of 10."""
@@ -271,3 +279,31 @@ def test_flattened_frames(build: Callable[..., NeighborGraph], device: str) -> N
     ng = build(coord, atype, box, 2.0)
     torch.testing.assert_close(ng.n_node, ng_ref.n_node)
     assert edge_multiset(ng) == edge_multiset(ng_ref)
+
+
+@pytest.mark.native_cpu_ci
+@requires_cell
+def test_cell_projection_and_image_limits() -> None:
+    """A skew-cell projection loses precision near a search-bin boundary."""
+    xyz = torch.tensor(
+        [
+            [233.97421356237317, 231.1457864376269, 2],
+            [234.68132034355969, 230.43867965644034, 2],
+        ],
+        dtype=torch.float64,
+    )
+    cell = xyz.new_tensor(
+        [[174.53553390593282, 167.46446609406718, 0], [171, 171, 0], [0, 0, 5.1]]
+    )
+    search = cell_graph_builder.cell_search_ijs
+    centers, sources, images = search(xyz, cell, np.nextafter(1.0, 2.0))
+    assert centers.tolist() == [0, 1] and sources.tolist() == [1, 0]
+    assert images.count_nonzero() == 0
+
+    # Bound the image search before enumerating any bin or allocating edges.
+    axis = torch.eye(3, dtype=xyz.dtype)
+    with pytest.raises(RuntimeError, match="image range exceeds int32"):
+        search(xyz, axis, 2**31)
+    distant = xyz.new_tensor([[2**62, 0, 0], [-(2**62), 0, 0]])
+    with pytest.raises(RuntimeError, match="image differences exceed int64"):
+        search(distant, axis, 1.0)

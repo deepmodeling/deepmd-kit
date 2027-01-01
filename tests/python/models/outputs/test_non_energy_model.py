@@ -1,9 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Graph execution and export of non-energy outputs."""
 
+from pathlib import (
+    Path,
+)
+
 import pytest
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -27,12 +36,12 @@ from deepmd.execution.programs.samples import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 
 from ....cases.seed import (
     GLOBAL_SEED,
-)
-from ...export.export_helpers import (
-    check_graph_export,
 )
 
 
@@ -155,7 +164,9 @@ class TestNonEnergyModel:
         assert single[atom].shape[:2] == (2, 1)
         torch.testing.assert_close(single[atom][:, 0].double(), single[frame].double())
 
-    def test_graph_export(self, fitting: dict, keys: tuple[str, str]) -> None:
+    def test_graph_export(
+        self, fitting: dict, keys: tuple[str, str], tmp_path: Path
+    ) -> None:
         atom, frame = keys
         model = (
             get_model(
@@ -177,9 +188,22 @@ class TestNonEnergyModel:
         coord, atype, box = sample_geometry(
             model, nframes=2, nloc=5, dtype=torch.float64, device=DEVICE
         )
-        check_graph_export(
-            model, coord, atype, box, output_keys=(atom, frame), do_atomic_virial=True
-        )
+        direct = model(coord, atype, box, do_atomic_virial=True)
+        expected = {name: direct[name] for name in keys}
+        if frame == "global_dipole":
+            expected["dipole_force"] = direct["force"].transpose(1, 2)
+            expected["dipole_virial"] = direct["virial"].unflatten(-1, (3, 3))
+            expected["dipole_atom_virial"] = (
+                direct["atom_virial"].transpose(1, 2).unflatten(-1, (3, 3))
+            )
+        path = tmp_path / f"{frame}.pt2"
+        request = execution.Request(outputs=tuple(expected))
+        deploy.freeze(model, path, entries=((request, execution.Target(DEVICE)),))
+        frames = AtomicFrames(coord, atype, pbc=True, cell=box.reshape(-1, 3, 3))
+        with infer.open_session(path) as session:
+            actual = session.prepare(outputs=request.outputs)(frames)
+        torch.testing.assert_close(actual.valid(atom), direct["mask"].bool())
+        torch.testing.assert_close(dict(actual), expected, rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("compact", [True, False], ids=["sum", "conditioned-mean"])

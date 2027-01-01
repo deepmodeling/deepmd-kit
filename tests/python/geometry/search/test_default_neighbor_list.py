@@ -40,17 +40,20 @@ def _arrays(array: np.ndarray, backend: str) -> Any:
 @pytest.mark.parametrize(
     ("backend", "periodic"),
     [
-        ("numpy", False),
-        ("numpy", True),
-        ("strict", False),
-        ("strict", True),
-        ("cpu", False),
-        ("cpu", True),
+        pytest.param("numpy", False, marks=pytest.mark.cpu_ci),
+        pytest.param("numpy", True, marks=pytest.mark.cpu_ci),
+        pytest.param("strict", False, marks=pytest.mark.cpu_ci),
+        pytest.param("strict", True, marks=pytest.mark.cpu_ci),
+        pytest.param("cpu", False, marks=pytest.mark.cpu_ci),
+        pytest.param("cpu", True, marks=pytest.mark.cpu_ci),
         pytest.param(
             "cuda",
             True,
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="CUDA is required"
+            marks=(
+                pytest.mark.cuda_ci,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available(), reason="CUDA is required"
+                ),
             ),
         ),
     ],
@@ -98,6 +101,7 @@ def test_cell_list_matches_dense(
     np.testing.assert_array_equal(to_numpy_array(actual), reference)
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("backend", ["numpy", "cpu"])
 def test_periodic_tie_at_the_mixed_limit(
     monkeypatch: pytest.MonkeyPatch, backend: str
@@ -129,6 +133,7 @@ def test_periodic_tie_at_the_mixed_limit(
         assert torch.autograd.grad(cell[0].sum(), coord)[0].any()
 
 
+@pytest.mark.cpu_ci
 def test_padded_selection_orders_rows_and_pads() -> None:
     """Row-wise selection preserves distance/index order and empty slots."""
     center = np.asarray([0, 0, 0, 1, 1], dtype=np.int64)
@@ -146,6 +151,7 @@ def test_padded_selection_orders_rows_and_pads() -> None:
     )
 
 
+@pytest.mark.cpu_ci
 def test_padded_selection_rejects_excessive_imbalance() -> None:
     """A single wide row falls back before allocating a mostly empty matrix."""
     center = np.asarray([0] * 9 + [1], dtype=np.int64)
@@ -159,6 +165,7 @@ def test_padded_selection_rejects_excessive_imbalance() -> None:
     )
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("backend", ["numpy", "strict", "cpu"])
 def test_translated_virtual_neighbor_and_empty_slots(backend: str) -> None:
     """At 2**26 in float32, adding twice the cutoff leaves coordinates unchanged."""

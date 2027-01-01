@@ -183,7 +183,8 @@ class PairExclusions(NativeOP):
         indices = xp_type_indices(atype)
         return xp.where(indices < 0, self.ntypes, indices)
 
-    def _lookup(self, center: Array, neighbor: Array) -> Array:
+    def type_keep_mask(self, center: Array, neighbor: Array) -> Array:
+        """Return the int32 keep mask for broadcastable nonnegative type indices."""
         xp = array_api_compat.array_namespace(center)
         index = center * (self.ntypes + 1) + neighbor
         table = xp_asarray_nodetach(
@@ -234,7 +235,7 @@ class PairExclusions(NativeOP):
         nlist_for_gather = xp.reshape(nlist_for_type, (nf, nloc * nnei))
         type_j = xp_take_along_axis(ae, nlist_for_gather, axis=1)
         type_j = xp.reshape(type_j, (nf, nloc, nnei))
-        return self._lookup(type_i[:, :, None], type_j)
+        return self.type_keep_mask(type_i[:, :, None], type_j)
 
     def edge_keep_mask(self, edge_index: Array, atype: Array) -> Array:
         """Return the type-pair keep mask for graph edges.
@@ -263,7 +264,7 @@ class PairExclusions(NativeOP):
         atype = self._type_indices(atype)
         src_t = xp.take(atype, edge_index[0, :], axis=0)
         dst_t = xp.take(atype, edge_index[1, :], axis=0)
-        return self._lookup(dst_t, src_t)
+        return self.type_keep_mask(dst_t, src_t)
 
     def __contains__(self, item: tuple[int, int]) -> bool:
         return item in self._exclude_types

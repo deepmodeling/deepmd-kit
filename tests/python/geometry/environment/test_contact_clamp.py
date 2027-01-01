@@ -24,6 +24,10 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
 
+from ...support.devices import (
+    DEVICES,
+)
+
 if TYPE_CHECKING:
     from deepmd.execution.neighbor.contact_clamp import ContactClamp as TorchClamp
 
@@ -449,7 +453,7 @@ class TestTorchClamp:
         np.testing.assert_array_equal(clamp.contacts.numpy(), reference.contacts)
         np.testing.assert_array_equal(clamp.edges.numpy(), reference.edges)
 
-    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    @pytest.mark.parametrize("device", DEVICES)
     def test_contact_bin_boundary_and_restored_slots(self, device: str) -> None:
         """A represented boundary gives equal bins but cannot erase a restored slot."""
         import torch
@@ -478,7 +482,7 @@ class TestTorchClamp:
         torch.testing.assert_close(merged[0, 0], values, rtol=0, atol=0)
         assert clamp.edges[0, 0] == distances[1]
 
-    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize("graph", [False, True])
     def test_smaller_contact_displaces_independent_saved_slots(
         self, device: str, graph: bool
@@ -519,6 +523,7 @@ class TestTorchClamp:
             merged = clamp.merged(torch.stack([clamp.contacts, clamp.contacts]))
             torch.testing.assert_close(merged, clamp.contacts, rtol=0, atol=0)
 
+    @pytest.mark.cuda_ci
     @pytest.mark.parametrize("support", [1, 3, 8])
     def test_cuda_distinct_frame_minima(self, support: int) -> None:
         """Repeated frames, reversed pairs and bin boundaries agree exactly."""
@@ -550,6 +555,7 @@ class TestTorchClamp:
                 clamp.edges, clamp.edges_of(reference), rtol=0, atol=0
             )
 
+    @pytest.mark.cuda_ci
     @pytest.mark.parametrize("precision", ["float32", "float64"])
     def test_cuda_graph_contacts(self, precision: str) -> None:
         """Graph gathers and norm rounding preserve the recorded bins."""

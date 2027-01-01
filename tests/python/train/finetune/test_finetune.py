@@ -621,7 +621,9 @@ class TestFinetuneComposition(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.data_dir = WATER_TRAIN
 
-    def _transfer(self, original: dict, target: dict, branch: str = "") -> Trainer:
+    def _transfer(
+        self, original: dict, target: dict, branch: str | None = None
+    ) -> Trainer:
         """Train one source and initialize a target with the requested composition."""
         initial = _make_config(self.data_dir, original)
         initial["training"]["save_ckpt"] = "source/model.ckpt"
@@ -633,7 +635,7 @@ class TestFinetuneComposition(unittest.TestCase):
             # A force-only fit has no energy labels to remove a transferred offset.
             source.model_state["model.Default.atomic_model.out_bias"].fill_(7.0)
             inputs["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
-        config, bindings = resolve_training(inputs, source, model_branch=branch)
+        config, bindings = resolve_training(inputs, source, source_task=branch)
         tuned = Trainer(config, bindings)
         self.addCleanup(tuned.close)
         _check_transfer(
@@ -766,7 +768,7 @@ class TestFinetuneComposition(unittest.TestCase):
     def _finetune_across_bridging(
         self,
         source_bridged: bool,
-        model_branch: str = "",
+        source_task: str | None = None,
     ) -> None:
         """Transfer the learned networks and preserve the target contact policy."""
         plain = {
@@ -784,9 +786,9 @@ class TestFinetuneComposition(unittest.TestCase):
         }
         bridged = {**deepcopy(plain), "bridging_method": "zbl"}
         source, target = (bridged, plain) if source_bridged else (plain, bridged)
-        tuned = self._transfer(source, target, model_branch)
+        tuned = self._transfer(source, target, source_task)
         ft_state = tuned.wrapper.state_dict()
-        if model_branch == "RANDOM":
+        if source_task == "RANDOM":
             self.assertFalse(
                 bool(ft_state["model.Default.atomic_model.out_bias"].any())
             )
@@ -819,7 +821,7 @@ class TestFinetuneComposition(unittest.TestCase):
 
     def test_finetune_random_fitting_into_bridged(self) -> None:
         """A RANDOM fitting of a bridged target takes the plain descriptor."""
-        self._finetune_across_bridging(source_bridged=False, model_branch="RANDOM")
+        self._finetune_across_bridging(source_bridged=False, source_task="RANDOM")
 
     @staticmethod
     def _long_range_model() -> dict:

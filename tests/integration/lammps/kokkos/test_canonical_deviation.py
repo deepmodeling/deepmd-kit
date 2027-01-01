@@ -80,7 +80,9 @@ def _reference_row(single: list[dict], style: str) -> np.ndarray:
     """Compute the expected deviations from the two isolated models."""
     magnetic = None
     if _STYLES[style] == "spin":
+        assert single[0]["magnetic_sites"] == single[1]["magnetic_sites"]
         magnetic = np.array([model["magnetic_force"] for model in single])
+        magnetic = magnetic[:, single[0]["magnetic_sites"]]
     return deviation_row(
         np.array([model["force"] for model in single]),
         np.array([model["virial"] for model in single]),
@@ -92,7 +94,7 @@ def _check_single_point(result: dict, style: str) -> None:
     """Only the first member drives the simulation, while both contribute to deviation."""
     single = result["single"]
     expected = _reference_row(single, style)
-    assert np.max(expected[3:6]) > 1e-3, "the fixtures must disagree"
+    assert np.max(expected[1:4]) > 1e-3, "the fixtures must disagree"
     ensemble = result["ensemble"]
     if _STYLES[style] == "spin":
         magnetic = np.array([model["magnetic_force"] for model in single])

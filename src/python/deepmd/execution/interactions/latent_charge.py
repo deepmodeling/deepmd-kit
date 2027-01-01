@@ -49,6 +49,8 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
 
     def topology_params(self) -> dict[str, dict[str, Any]]:
         """Reuse the host grid parameters while the kernel and bounds are unchanged."""
+        if self.periodic_geometry is not None:
+            return {self._reciprocal_topology(): {"builder": self.periodic_geometry}}
         bounds = self.k_grid_bounds
         if (
             not self.periodic

@@ -44,19 +44,14 @@ by each frame's atom count, while the global objective uses total spectra.
 ## Check a silicon spectrum
 
 Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
-example checks one training frame. The spectral units and energy grid
+example checks all 11 training frames. The spectral units and energy grid
 are unspecified, so compare by bin index only. Use a separate system
 to measure generalization.
 
-```{include} ../../../examples/properties/dos/README.md
----
-start-after: <!-- dos -->
-end-before: <!-- /dos -->
----
-```
+Follow the [silicon DOS example](/examples/properties/dos/README.md).
 
-`dp test` requires `dos.npy`. Adding `-a` also requires `atom_dos.npy`.
-The first frame has 32 atoms and 250 bins. Expect 250 data rows in
-`dos/check.dos.out.0` and 8,000 in `dos/check.ados.out.0`. Each row pairs the
-reference value with its prediction. For frame DOS errors per atom,
+For the atomic comparison, `-a` requires `atom_dos.npy`.
+Each frame has 32 atoms and 250 bins. Expect 11 rows in
+`dos/check.dos.out` and 352 in `dos/check.ados.out`. Each row pairs the
+250 reference values with their predictions. For frame DOS errors per atom,
 `dp test` divides by the frame's total number of real atoms.

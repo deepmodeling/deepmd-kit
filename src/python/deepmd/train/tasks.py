@@ -68,6 +68,9 @@ if TYPE_CHECKING:
     from deepmd.config.multi_task import (
         SharedGroup,
     )
+    from deepmd.data.batch import (
+        FrameSelection,
+    )
     from deepmd.data.fields import (
         DataRequirementItem,
     )
@@ -163,14 +166,13 @@ class TrainingTask:
         )
 
     def frame_location(
-        self, batch: dict[str, Any], row: int | None, *, training: bool
+        self, selection: FrameSelection | None, row: int | None, *, training: bool
     ) -> str:
         """Identify the original source occurrence and frame of a failed comparison."""
         import torch.distributed as dist
 
         rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
         context = f"Rank {rank}, task {self.key!r}"
-        selection = getattr(batch, "selection", None)
         if row is None:
             return f"{context}, batch reduction"
         if selection is None:
@@ -187,8 +189,30 @@ class TrainingTask:
         try:
             self.loss.validate_batch(batch)
         except InvalidFrameError as error:
-            location = self.frame_location(batch, error.frame, training=training)
+            location = self.frame_location(
+                getattr(batch, "selection", None), error.frame, training=training
+            )
             raise ValueError(f"{location}. {error}") from error
+
+
+def failing_frame(nframes: int, fails: Callable[[int, int], bool]) -> int | None:
+    """Bisect a failed comparison, retaining its original masks and predictions.
+
+    A nonfinite sum can originate in a single frame or in the reduction
+    itself. Report a frame only when its individual comparison also fails.
+    """
+    if nframes == 1:
+        return 0
+    start, end = 0, nframes
+    while start < end:
+        stop = start + (end - start + 1) // 2
+        if not fails(start, stop):
+            start = stop
+        elif stop == start + 1:
+            return start
+        else:
+            end = stop
+    return None
 
 
 def training_readers(tasks: Mapping[str, TrainingTask]) -> dict[str, Any]:

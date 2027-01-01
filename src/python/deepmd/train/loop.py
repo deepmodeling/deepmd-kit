@@ -147,6 +147,7 @@ from deepmd.train.reporting.metrics import (
     MetricResults,
     RankMetrics,
     TrainingMetricAccumulator,
+    check_sampled_metrics,
     metric_description,
     metric_values,
     step_metrics,
@@ -1520,12 +1521,15 @@ class Trainer:
         self,
         task: TrainingTask,
         learning_rate: float,
+        *,
+        step: int | None = None,
     ) -> MetricResults | None:
         """Evaluate validation diagnostics and effective counts for one task."""
         if task.validation_data is None:
             return None
 
         metrics = WeightedMetrics()
+        windows = []
         for _ii in range(task.valid_numb_batch):
             val_input, val_label = self.next_batch(is_train=False, task_key=task.key)
             loss, _, diagnostics, _ = self.wrapper(
@@ -1537,9 +1541,12 @@ class Trainer:
             )
             assert diagnostics is not None
             metrics.merge(diagnostics.totals)
+            if diagnostics.peaks:
+                windows.append((diagnostics.selection, diagnostics.peaks))
             del loss, diagnostics, val_input, val_label
         valid_results = metrics.result()
         task.loss.finish_validation(valid_results)
+        check_sampled_metrics(task, valid_results, windows, step=step)
         return valid_results
 
     def _run_steps(self) -> tuple[int, PublishedCheckpoint | None]:
@@ -1649,7 +1656,8 @@ class Trainer:
 
         # Validation covers every configured task, including those with no
         # successful optimizer update in the training window.
-        for key, results in self._validation_metrics(step_result.learning_rate).items():
+        validation = self._validation_metrics(step_result.learning_rate, step=step)
+        for key, results in validation.items():
             valid[key] = (
                 None
                 if results is None
@@ -1664,7 +1672,7 @@ class Trainer:
         return train, valid
 
     def _validation_metrics(
-        self, learning_rate: float
+        self, learning_rate: float, *, step: int | None = None
     ) -> dict[str, MetricResults | None]:
         """Evaluate sampled validation without advancing shared training readers."""
         validation = {
@@ -1684,7 +1692,7 @@ class Trainer:
         try:
             with preserve_training_streams(shared):
                 return {
-                    key: self.evaluate_validation(task, learning_rate)
+                    key: self.evaluate_validation(task, learning_rate, step=step)
                     for key, task in self.tasks.items()
                 }
         finally:

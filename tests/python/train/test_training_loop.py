@@ -430,6 +430,70 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
     assert not (tmp_path / "invalid" / "model.ckpt-1.pt").exists()
 
 
+@pytest.mark.parametrize("full", [False, True], ids=["sampled", "full"])
+def test_validation_identifies_the_observed_source_frame(
+    tmp_path: Path, training_config: dict[str, Any], full: bool
+) -> None:
+    """Diagnostic rows survive sampling, atom-count groups and masked placeholders."""
+    database = tmp_path / "valid.lmdb"
+    sizes = [3, 4, 3, 4, 3, 4]
+    rows = [training_frame(size, i) for i, size in enumerate(sizes)]
+    for i in (0, 4):
+        rows[i]["forces"] = training_array(np.full((sizes[i], 3), np.nan))
+    rows[0]["find_force"] = 0
+    write_mixed_lmdb(database, sizes, rows)
+    training = training_config["training"]
+    training.update(numb_steps=1, disp_training=not full, disp_freq=1)
+    systems = [str(database)]
+    if full:
+        systems.insert(0, str(tmp_path / "data"))
+        training_config["validating"].update(
+            full_validation=True, validation_freq=1, full_val_start=0.0
+        )
+    training["validation_data"].update(systems=systems, batch_size=1, numb_btch=6)
+    with (
+        closing(Trainer(training_config)) as trainer,
+        pytest.raises(RuntimeError) as err,
+    ):
+        trainer.run()
+    message = str(err.value)
+    assert (
+        f"Rank 0, task 'Default', source {int(full)} ({database}), frame 4" in message
+    )
+    assert "MAE_F" in message if full else "RMSE_F" in message
+    assert not list(tmp_path.glob("*.pt"))
+
+
+def test_omitted_property_metrics_still_validate_observations(
+    tmp_path: Path, training_config: dict[str, Any]
+) -> None:
+    """A hidden column cannot turn an observed invalid value into a missing label."""
+    for directory in (tmp_path / "data").glob("set.*"):
+        np.save(directory / "gap.npy", np.arange(2, dtype=np.float64))
+    rows = [training_frame(3, i) for i in range(2)]
+    for row in rows:
+        row["gap"] = training_array(np.array([np.nan]))
+    rows[0]["frame_mask"] = 0
+    write_mixed_lmdb("gap.lmdb", [3, 3], rows)
+    model = se_a_water_model()
+    model["fitting_net"] = {
+        "type": "property",
+        "property_name": "gap",
+        "neuron": [4],
+    }
+    training_config["model"] = normalize_model(model)
+    training_config["loss"] = {"type": "property", "metric": []}
+    training = training_config["training"]
+    training.update(numb_steps=1, disp_freq=1)
+    training["validation_data"].update(systems=["gap.lmdb"], batch_size=2)
+    with (
+        closing(Trainer(training_config)) as trainer,
+        pytest.raises(RuntimeError, match=r"gap.lmdb\), frame 1, gap"),
+    ):
+        trainer.run()
+    assert not list(tmp_path.glob("*.pt"))
+
+
 def test_progress_after_losses_and_final_checkpoint(
     training_config: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -23,7 +23,9 @@ from deepmd.execution.kernels.dpa4c.tables import (
 from .support import (
     _CLAMP,
     _CPU,
+    _CPU_MARKS,
     _GPU,
+    _GPU_MARKS,
     _arguments,
     _build_descriptor,
     _build_graph,
@@ -38,20 +40,20 @@ from .support import (
 @pytest.mark.parametrize(
     ("device", "channels", "lmax", "modes", "canonical", "clamped"),
     [
-        pytest.param("cpu", 8, 2, 0, False, False, marks=_CPU),
-        pytest.param("cpu", 16, 2, 0, True, False, marks=_CPU),
-        pytest.param("cpu", 32, 2, 0, False, False, marks=_CPU),
-        pytest.param("cpu", 32, 2, 4, True, False, marks=_CPU),
-        pytest.param("cpu", 32, 3, 2, True, True, marks=_CPU),
-        pytest.param("cpu", 32, 3, 2, False, True, marks=_CPU),
-        pytest.param("cpu", 32, 4, 8, True, False, marks=_CPU),
-        pytest.param("cpu", 64, 2, 0, True, False, marks=_CPU),
-        pytest.param("cpu", 128, 2, 0, False, False, marks=_CPU),
-        pytest.param("cuda", 8, 2, 0, False, False, marks=_GPU),
-        pytest.param("cuda", 16, 2, 0, True, False, marks=_GPU),
-        pytest.param("cuda", 32, 2, 0, False, False, marks=_GPU),
-        pytest.param("cuda", 64, 2, 0, True, False, marks=_GPU),
-        pytest.param("cuda", 128, 2, 0, True, False, marks=_GPU),
+        pytest.param("cpu", 8, 2, 0, False, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 16, 2, 0, True, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 32, 2, 0, False, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 32, 2, 4, True, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 32, 3, 2, True, True, marks=_CPU_MARKS),
+        pytest.param("cpu", 32, 3, 2, False, True, marks=_CPU_MARKS),
+        pytest.param("cpu", 32, 4, 8, True, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 64, 2, 0, True, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 128, 2, 0, False, False, marks=_CPU_MARKS),
+        pytest.param("cuda", 8, 2, 0, False, False, marks=_GPU_MARKS),
+        pytest.param("cuda", 16, 2, 0, True, False, marks=_GPU_MARKS),
+        pytest.param("cuda", 32, 2, 0, False, False, marks=_GPU_MARKS),
+        pytest.param("cuda", 64, 2, 0, True, False, marks=_GPU_MARKS),
+        pytest.param("cuda", 128, 2, 0, True, False, marks=_GPU_MARKS),
     ],
 )
 def test_forward_backward_parity(
@@ -113,6 +115,7 @@ def test_forward_backward_parity(
     torch.testing.assert_close(gradient, expected, atol=atol, rtol=rtol)
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_compiled_backward_flattens_strided_edges() -> None:
     """The compiled graph may view the returned edge cotangent as a flat buffer."""
@@ -131,6 +134,7 @@ def test_compiled_backward_flattens_strided_edges() -> None:
     torch.testing.assert_close(compiled(edge), flatten(graph.edge_vec))
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_uncovered_edge_slots_have_zero_gradient() -> None:
     """Trailing slots outside every CSR row contribute no values or gradients."""
@@ -163,6 +167,7 @@ def _mask_all_edges(graph: NeighborGraph, nodes: int) -> NeighborGraph:
     return attach_edge_csr(masked, nodes, canonicalize=graph.destination_sorted)
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
     """Isolated nodes have the zero-moment readout and no edge gradients."""
@@ -187,6 +192,7 @@ def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
     torch.testing.assert_close(state[:, 1], torch.full_like(state[:, 1], 0.5))
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.usefixtures("deterministic_reductions")
 def test_wide_backward_is_deterministic() -> None:
@@ -203,6 +209,7 @@ def test_wide_backward_is_deterministic() -> None:
     torch.testing.assert_close(first, second, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(("channels", "lmax", "clamp"), [(8, 2, {}), (128, 3, _CLAMP)])
 def test_compressed_matches_uncompressed_descriptor(
@@ -257,7 +264,10 @@ def _pair_graph(edge_vec: torch.Tensor, *, sorted_rows: bool = False) -> Neighbo
 
 @pytest.mark.parametrize(
     ("device", "channels", "lmax"),
-    [pytest.param("cpu", 32, 4, marks=_CPU), pytest.param("cuda", 64, 3, marks=_GPU)],
+    [
+        pytest.param("cpu", 32, 4, marks=_CPU_MARKS),
+        pytest.param("cuda", 64, 3, marks=_GPU_MARKS),
+    ],
 )
 def test_regularized_direction(device: str, channels: int, lmax: int) -> None:
     """The direction shrinks at contact, including in the angular derivative."""
@@ -278,6 +288,7 @@ def test_regularized_direction(device: str, channels: int, lmax: int) -> None:
     torch.testing.assert_close(gradient, expected, atol=8e-6, rtol=1e-4)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(("channels", "lmax"), [(8, 2), (128, 3)])
 def test_compressed_cutoff_matches_removed_topology(channels: int, lmax: int) -> None:
@@ -323,10 +334,10 @@ def test_compressed_cutoff_matches_removed_topology(channels: int, lmax: int) ->
 @pytest.mark.parametrize(
     ("device", "channels", "sorted_rows"),
     [
-        pytest.param("cpu", 32, False, marks=_CPU),
-        pytest.param("cpu", 32, True, marks=_CPU),
-        pytest.param("cuda", 8, False, marks=_GPU),
-        pytest.param("cuda", 64, True, marks=_GPU),
+        pytest.param("cpu", 32, False, marks=_CPU_MARKS),
+        pytest.param("cpu", 32, True, marks=_CPU_MARKS),
+        pytest.param("cuda", 8, False, marks=_GPU_MARKS),
+        pytest.param("cuda", 64, True, marks=_GPU_MARKS),
     ],
 )
 def test_in_row_mask_matches_removed_edge(
@@ -379,10 +390,10 @@ def test_in_row_mask_matches_removed_edge(
 @pytest.mark.parametrize(
     ("device", "channels", "lmax", "canonical"),
     [
-        pytest.param("cpu", 64, 2, True, marks=_CPU),
-        pytest.param("cuda", 8, 2, False, marks=_GPU),
-        pytest.param("cuda", 64, 2, True, marks=_GPU),
-        pytest.param("cuda", 128, 3, False, marks=_GPU),
+        pytest.param("cpu", 64, 2, True, marks=_CPU_MARKS),
+        pytest.param("cuda", 8, 2, False, marks=_GPU_MARKS),
+        pytest.param("cuda", 64, 2, True, marks=_GPU_MARKS),
+        pytest.param("cuda", 128, 3, False, marks=_GPU_MARKS),
     ],
 )
 def test_frozen_edge_does_not_read_its_length(
@@ -443,13 +454,13 @@ def test_frozen_edge_does_not_read_its_length(
 @pytest.mark.parametrize(
     ("device", "channels", "lmax", "radial_modes", "canonical", "clamped", "mode"),
     [
-        pytest.param("cpu", 32, 2, 0, False, True, "zbl", marks=_CPU),
-        pytest.param("cpu", 32, 2, 0, True, False, "nlh", marks=_CPU),
-        pytest.param("cuda", 8, 2, 0, False, True, "zbl", marks=_GPU),
-        pytest.param("cuda", 8, 2, 0, True, False, "nlh", marks=_GPU),
-        pytest.param("cuda", 32, 4, 2, True, True, "zbl", marks=_GPU),
-        pytest.param("cuda", 128, 3, 4, False, True, "nlh", marks=_GPU),
-        pytest.param("cuda", 128, 3, 4, True, False, "zbl", marks=_GPU),
+        pytest.param("cpu", 32, 2, 0, False, True, "zbl", marks=_CPU_MARKS),
+        pytest.param("cpu", 32, 2, 0, True, False, "nlh", marks=_CPU_MARKS),
+        pytest.param("cuda", 8, 2, 0, False, True, "zbl", marks=_GPU_MARKS),
+        pytest.param("cuda", 8, 2, 0, True, False, "nlh", marks=_GPU_MARKS),
+        pytest.param("cuda", 32, 4, 2, True, True, "zbl", marks=_GPU_MARKS),
+        pytest.param("cuda", 128, 3, 4, False, True, "nlh", marks=_GPU_MARKS),
+        pytest.param("cuda", 128, 3, 4, True, False, "zbl", marks=_GPU_MARKS),
     ],
 )
 def test_pair_potential_matches_the_portable_term(
@@ -554,6 +565,7 @@ def test_pair_potential_matches_the_portable_term(
     )
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(("channels", "bridged"), [(8, False), (32, True)])
 @pytest.mark.parametrize("sorted_rows", [False, True])
@@ -577,6 +589,7 @@ def test_padding_type_edge_has_zero_gradient(
     assert torch.count_nonzero(gradient) == 0
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_int32_edge_indices() -> None:
     descriptor = _build_descriptor(8)
@@ -600,6 +613,7 @@ def test_int32_edge_indices() -> None:
     torch.testing.assert_close(evaluate(graph32), evaluate(graph))
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_canonical_table_lookup_clamps_far_edges() -> None:
     """Destination-sorted graphs clamp distances beyond table_max without NaN."""

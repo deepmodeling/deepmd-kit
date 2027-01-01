@@ -253,20 +253,19 @@ class UniMolPretrainFitting(BaseFitting):
         if self.dist_head is not None and (outputs is None or "pair_dist" in outputs):
             dist = self.dist_head(feature("pair_rep"))[:, 1 : nloc + 1, :]
             width = self.max_atoms + 2
-            if dist.shape[-1] > width:
-                # Vacant input slots follow EOS in the compact token sequence.
+            # The head limits the real tokens before EOS. Vacancies after
+            # EOS can extend the input axis beyond the fixed output width.
+            if not isinstance(nt, int) or nt > width:
                 xp_check_all(
                     backbone["n_real"] <= self.max_atoms,
                     f"Distance prediction requires at most {self.max_atoms} real atoms.",
                 )
-                dist = dist[..., :width]
-            elif dist.shape[-1] < width:
-                pad = xp.zeros(
-                    (nf, nloc, width - dist.shape[-1]),
-                    dtype=dist.dtype,
-                    device=array_api_compat.device(dist),
-                )
-                dist = xp.concat([dist, pad], axis=-1)
+            columns = xp.arange(
+                width, dtype=xp.int64, device=array_api_compat.device(dist)
+            )
+            keep = columns < nt
+            selected = xp.take(dist, xp.where(keep, columns, 0), axis=-1)
+            dist = xp.where(keep, selected, 0.0)
             out["pair_dist"] = dist
         return {
             kk: safe_cast_array(vv, self.precision, "global") for kk, vv in out.items()

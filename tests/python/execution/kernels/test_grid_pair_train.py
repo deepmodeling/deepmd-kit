@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     )
 
 pytestmark = [
+    pytest.mark.cuda_ci,
     pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is unavailable"),
 ]
 requires_cuda = pytest.mark.usefixtures("triton_device")

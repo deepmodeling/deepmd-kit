@@ -5,10 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import logging
-from contextlib import (
-    ExitStack,
-)
 from pathlib import (
     Path,
 )
@@ -27,155 +23,44 @@ from .arguments import (
 if TYPE_CHECKING:
     import argparse
 
-    from deepmd.data.paths import (
-        DatasetFormat,
-    )
-    from deepmd.options import (
-        CheckpointHead,
-    )
-
-log = logging.getLogger(__name__)
-
-
-def _systems(
-    system: str,
-    datafile: str | None = None,
-    *,
-    formats: tuple[DatasetFormat, ...] = ("deepmd",),
-) -> list[str]:
-    """Preserve listed system order or discover systems in supported formats."""
-    from deepmd.data.paths import (
-        expand_sys_str,
-        is_lmdb,
-        read_system_list,
-    )
-
-    if datafile is not None:
-        systems = read_system_list(datafile)
-        for path in systems:
-            if "lmdb" not in formats and is_lmdb(path):
-                raise ValueError(
-                    f"Expected an NPY system in {datafile!r}, got LMDB {path!r}."
-                )
-        return systems
-    systems = expand_sys_str(system, formats=formats)
-    if not systems:
-        raise RuntimeError(f"No supported systems found under {system!r}.")
-    return systems
-
-
-def _configured_systems(
-    source: str,
-    kind: str,
-    head: str | None,
-    data_task: str | None,
-) -> tuple[list[str], CheckpointHead]:
-    """Resolve relative paths from the working directory used for training."""
-    from deepmd.config.multi_task import (
-        task_models,
-    )
-    from deepmd.data.sources import (
-        DataSelection,
-    )
-    from deepmd.options import (
-        read_json,
-        resolve_task,
-    )
-
-    config = read_json(source)
-    training = config.get("training", {})
-    model_head: CheckpointHead = head
-    selected = None
-    if "data_dict" in training:
-        branches = task_models(config["model"])
-        requested = data_task if data_task is not None else head
-        selected = resolve_task(branches, requested)
-        training = training["data_dict"].get(selected.name, {})
-        if data_task is None:
-            model_head = selected
-    elif data_task is not None:
-        raise ValueError("--data-task requires a multi-task data configuration.")
-    key = f"{kind}_data"
-    params = training.get(key)
-    if params is None:
-        task = f" for task {selected.name!r}" if selected is not None else ""
-        raise RuntimeError(f"No {key} configuration{task} in {source!r}.")
-    return DataSelection(params).systems, model_head
-
 
 def _test(args: argparse.Namespace) -> None:
-    from deepmd import (
-        sampling_rng,
-    )
-    from deepmd.data.paths import (
-        system_files,
-    )
-    from deepmd.evaluation.compare import (
+    from deepmd.infer import (
+        DatasetSplit,
         evaluate_dataset,
     )
-    from deepmd.evaluation.dataset import (
-        DetailFiles,
-    )
-    from deepmd.files import (
-        check_output_paths,
-    )
 
-    model_head: CheckpointHead = args.head
-    if args.train_json is not None or args.valid_json is not None:
-        training = args.train_json is not None
-        systems, model_head = _configured_systems(
-            args.train_json if training else args.valid_json,
-            "training" if training else "validation",
-            args.head,
-            args.data_task,
-        )
-    elif args.data_task is not None:
-        raise ValueError("--data-task requires --train-data or --valid-data.")
+    if args.train_json is not None:
+        sources = DatasetSplit(args.train_json, "training")
+    elif args.valid_json is not None:
+        sources = DatasetSplit(args.valid_json, "validation")
+    elif args.datafile is not None:
+        sources = Path(args.datafile)
+        if not sources.is_file():
+            raise FileNotFoundError(f"Expected a system list at {sources}.")
     else:
-        systems = _systems(args.system, args.datafile, formats=("deepmd", "lmdb"))
-    config = args.train_json or args.valid_json
-    manifests = [Path(path) for path in (config, args.datafile) if path is not None]
-    with deferred_logging(args, manifests) as logs:
-        if logs:
-            check_output_paths(logs, system_files(systems, outputs=logs))
-        if config is not None:
-            log.info(
-                "Reading system paths from %s without training batch-size filters.",
-                config,
-            )
-        if args.rand_seed is not None:
-            sampling_rng.seed(args.rand_seed % (2**32))
-        details = (
-            DetailFiles(Path(args.detail_file), tuple(manifests))
-            if args.detail_file is not None
-            else None
-        )
+        sources = [args.system]
+    with deferred_logging(args, (args.train_json, args.valid_json, args.datafile)):
         evaluate_dataset(
             args.model,
-            systems,
-            head=model_head,
+            sources,
+            task=args.task,
+            data_task=args.data_task,
             atomic=args.atomic,
             symm_virial=args.symm_virial,
-            shuffle_test=args.shuffle_test,
-            numb_test=args.numb_test,
-            detail_file=details,
+            detail_file=args.detail_file,
         )
 
 
 def _deviation(args: argparse.Namespace) -> None:
-    from deepmd.evaluation.model_devi import (
-        make_model_devi,
-    )
     from deepmd.infer import (
-        DeepPot,
+        write_model_deviation,
     )
 
-    systems = _systems(args.system)
-    with deferred_logging(args, ()), ExitStack() as stack:
-        models = [stack.enter_context(DeepPot(path)) for path in args.models]
-        make_model_devi(
-            models=models,
-            systems=systems,
+    with deferred_logging(args, ()):
+        write_model_deviation(
+            models=args.models,
+            systems=[args.system],
             output=args.output,
             frequency=args.frequency,
             real_error=args.real_error,
@@ -220,16 +105,15 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         commands,
         "test",
         _test,
-        "Compare predictions with available labels across systems.",
-        example="dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1",
+        "Predict every frame in source order and compare available labels.",
+        example="dp test -m model.ckpt-2.pt -s datasets/water/tiny",
     )
     test.add_argument(
         "-m",
         "--model",
         default="frozen_model",
-        help="Checkpoint (.pt), frozen archive (.pte or .pt2) or unambiguous "
-        "model prefix. Defaults to %(default)s. The model must provide "
-        "the outputs corresponding to the selected labels.",
+        help="Checkpoint (.pt), deployment program (.pt2) or unambiguous model "
+        "prefix. Defaults to %(default)s.",
     )
     data = data_options(test)
     data.add_argument(
@@ -237,16 +121,16 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         dest="train_json",
         metavar="INPUT",
         help="Read training system paths from a JSON input, relative to "
-        "the working directory. Training batch-size filters do not apply.",
+        "the launch directory. Training filters and copy counts do not apply.",
     )
     data.add_argument(
         "--valid-data",
         dest="valid_json",
         metavar="INPUT",
         help="Read validation system paths from a JSON input, relative to "
-        "the working directory. Training batch-size filters do not apply.",
+        "the launch directory. Training filters and copy counts do not apply.",
     )
-    task_option(test)
+    task_option(test, dest="task")
     test.add_argument(
         "--data-task",
         metavar="NAME",
@@ -254,23 +138,10 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "By default, --task selects both the model and the data.",
     )
     test.add_argument(
-        "-n",
-        "--numb-test",
-        default=0,
-        type=int,
-        help="Zero selects all frames (default). A positive limit applies per "
-        "system or, in LMDB, per group of frames with the same number of "
-        "atom slots, including padding.",
-    )
-    test.add_argument(
-        "--shuffle-test", action="store_true", help="Shuffle frames before selection."
-    )
-    test.add_argument("-r", "--rand-seed", type=int, help="Seed for frame sampling.")
-    test.add_argument(
         "-d",
         "--detail-file",
-        help="Write references and predictions. Use a prefix without an extension. "
-        "Both run.A and run.B produce run.e.out for energy.",
+        help="Append quantity suffixes to this prefix for references and "
+        "predictions. For example, run.A produces run.A.e.out for energy.",
     )
     test.add_argument(
         "-a",
@@ -325,7 +196,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--models",
         default=["graph.000", "graph.001", "graph.002", "graph.003"],
         nargs="+",
-        help="Model files or prefixes with the same type map. Defaults to %(default)s.",
+        help="Compatible potential files or prefixes. Defaults to %(default)s.",
     )
     system_option(devi)
     devi.add_argument(
@@ -357,7 +228,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     devi.add_argument(
         "--relative_v",
         type=float,
-        help="Divide virial deviations by the per-atom virial norm plus this "
+        help="Divide the RMS Frobenius deviation by the per-atom virial norm plus this "
         "finite positive level in eV per atom.",
     )
 

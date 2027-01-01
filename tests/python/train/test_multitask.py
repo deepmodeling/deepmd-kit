@@ -484,44 +484,55 @@ class TestMultiTaskDPA3ShareFit(MultiTaskTrainTest, unittest.TestCase):
     share_fitting = True
 
     def test_freeze_head(self) -> None:
-        """Export a trained head and reject missing or invalid head selections."""
-        from deepmd.export.checkpoint import (
-            export_checkpoint,
+        """Freezing the second case preserves its code in the shared fitting net."""
+        from deepmd import (
+            deploy,
+            execution,
+            infer,
         )
-        from deepmd.export.serialization import (
-            serialize_from_file,
-        )
-        from deepmd.infer import (
-            DeepPot,
+        from deepmd.structures import (
+            AtomicFrames,
         )
 
-        checkpoint = self.checkpoint
-        output = "frozen_model_2.pte"
-        export_checkpoint(model=checkpoint, output=output, head="model_2")
-        data = serialize_from_file(output)
-        self.assertEqual(data["model_def_script"]["task"], "model_2")
-        coords = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]]])
-        types = [0, 1, 1]
-        x = torch.as_tensor(coords, device=DEVICE)
-        t = torch.tensor([types], device=DEVICE)
-        first, second = (
-            deepcopy(self.models[key]).eval()(x, t) for key in ("model_1", "model_2")
+        output = Path("frozen.pt2")
+        with self.assertRaisesRegex(ValueError, "model_1.*model_2"):
+            deploy.freeze(self.checkpoint, output)
+        with self.assertRaisesRegex(ValueError, "nonexistent.*model_1.*model_2"):
+            deploy.freeze(self.checkpoint, output, task="nonexistent")
+        self.assertFalse(output.exists())
+
+        frames = AtomicFrames(
+            np.array([[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]]),
+            np.array([0, 1, 1]),
+            type_map=tuple(self.models["model_2"].get_type_map()),
         )
-        assert not torch.allclose(first["force"], second["force"])
-        with DeepPot(output) as deployed:
-            actual = deployed.eval(coords, None, types)
-        for key, result in zip(("energy", "force", "virial"), actual, strict=True):
+        names = ("energy", "force", "virial")
+        with (
+            infer.open_session(self.models["model_1"], device="cpu") as first,
+            infer.open_session(self.models["model_2"], device="cpu") as second,
+        ):
+            expected = second.predict(frames, outputs=names)
+            other = first.predict(frames, outputs=("force",))
+            assert not np.allclose(other["force"], expected["force"])
+
+        artifact = deploy.freeze(
+            self.checkpoint,
+            output,
+            task="model_2",
+            entries=(
+                (
+                    execution.Request(outputs=names),
+                    execution.Target(torch.device("cpu")),
+                ),
+            ),
+        )
+        with infer.open_session(artifact.path, device="cpu") as deployed:
+            self.assertEqual(deployed.task, "model_2")
+            actual = deployed.predict(frames, outputs=names)
+        for name in names:
             np.testing.assert_allclose(
-                result, second[key].detach().cpu().numpy(), rtol=1e-9, atol=1e-9
+                actual[name], expected[name], rtol=1e-9, atol=1e-9, equal_nan=False
             )
-        with self.assertRaisesRegex(
-            ValueError, r"Select a task from \['model_1', 'model_2'\]"
-        ):
-            export_checkpoint(model=checkpoint, output="frozen.pte", head=None)
-        with self.assertRaisesRegex(
-            ValueError, r"Unknown task 'nonexistent'.*\['model_1', 'model_2'\]"
-        ):
-            export_checkpoint(model=checkpoint, output="frozen.pte", head="nonexistent")
 
 
 @pytest.mark.parametrize(

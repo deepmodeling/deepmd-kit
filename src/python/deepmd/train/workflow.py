@@ -64,15 +64,18 @@ log = logging.getLogger(__name__)
 
 
 def _check_transfer_options(
-    model_branch: str,
+    source_task: str | None,
     use_pretrain_script: bool,
     *,
     initializing: bool,
     finetuning: bool,
 ) -> None:
     """Validate transfer options before opening files or resolving a Python input."""
-    if model_branch and not finetuning:
-        raise ValueError("--task requires --finetune for training.")
+    if source_task is not None:
+        if not finetuning:
+            raise ValueError("--task requires --finetune for training.")
+        if not isinstance(source_task, str) or not source_task.strip():
+            raise ValueError("--task requires a nonempty source task name or alias.")
     if use_pretrain_script and not (initializing or finetuning):
         raise ValueError("--use-pretrain-script requires --init-model or --finetune.")
 
@@ -81,7 +84,7 @@ def resolve_training(
     config: dict[str, Any],
     source: TrainingSource | None = None,
     *,
-    model_branch: str = "",
+    source_task: str | None = None,
     use_pretrain_script: bool = False,
     preserve_descriptor_task: bool = False,
     launch_dir: Path = Path("."),
@@ -94,7 +97,7 @@ def resolve_training(
     """
     mode = source.mode if source is not None else None
     _check_transfer_options(
-        model_branch,
+        source_task,
         use_pretrain_script,
         initializing=mode == "init",
         finetuning=mode == "finetune",
@@ -134,7 +137,7 @@ def resolve_training(
         config["model"], finetune_links = get_finetune_rules(
             source,
             requested,
-            model_branch=model_branch,
+            source_task=source_task,
             change_model_params=use_pretrain_script,
             shared_links=shared_links,
             preserve_descriptor_task=preserve_descriptor_task,
@@ -216,7 +219,7 @@ def run(
     restart: str | Path | TrainingSource | None = None,
     launch_dir: str | Path = ".",
     process_group: ProcessGroup | None = None,
-    model_branch: str = "",
+    source_task: str | None = None,
     use_pretrain_script: bool = False,
     preserve_descriptor_task: bool = False,
     skip_neighbor_stat: bool = False,
@@ -236,10 +239,13 @@ def run(
         remains unchanged.
     process_group : ProcessGroup, optional
         Borrow the caller's initialized default process group.
-    model_branch : str
-        Source task selected for fine-tuning.
+    source_task : str, optional
+        Source task name or alias for fine-tuning a single target.
+        Overrides the target's ``finetune_head``. Named targets specify
+        ``finetune_head`` separately for each task.
     use_pretrain_script : bool
-        Inherit the source definition for initialization or fine-tuning.
+        Inherit the full model definition for initialization. For fine-tuning,
+        inherit the descriptor and any retained readout with its long-range term.
     preserve_descriptor_task : bool
         Retain the selected task's backbone state with a fresh readout.
     skip_neighbor_stat : bool
@@ -260,7 +266,7 @@ def run(
     )
 
     _check_transfer_options(
-        model_branch,
+        source_task,
         use_pretrain_script,
         initializing=init_model is not None,
         finetuning=finetune is not None,
@@ -288,7 +294,7 @@ def run(
     config, bindings = resolve_training(
         config,
         source,
-        model_branch=model_branch,
+        source_task=source_task,
         use_pretrain_script=use_pretrain_script,
         preserve_descriptor_task=preserve_descriptor_task,
         launch_dir=base,

@@ -28,6 +28,9 @@ from deepmd.execution.neighbor.canonical_graph import (
     validate_reciprocal_canonical_graph,
 )
 
+from ...support.devices import (
+    DEVICES,
+)
 from ..search.graph_checks import (
     assert_canonical_edges,
 )
@@ -122,7 +125,7 @@ def test_reciprocity_checks_periodic_images_and_duplicate_counts() -> None:
         validate_reciprocal_canonical_graph(graph)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_periodic_self_images_need_no_host_vector_matching(device: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -139,7 +142,7 @@ def test_periodic_self_images_need_no_host_vector_matching(device: str) -> None:
         validate_reciprocal_canonical_graph(graph)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_only_ambiguous_image_groups_reach_host_matching(device: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -250,7 +253,7 @@ def test_canonical_carrier_requires_a_valid_index_width() -> None:
         validate_canonical_graph_shapes(replace(graph, source=source), 1)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("edge_count", [0, 1, 5])
 def test_pairs_preserve_geometry_and_both_csr_views(
     device: str, edge_count: int
@@ -271,7 +274,7 @@ def test_pairs_preserve_geometry_and_both_csr_views(
     assert_canonical_edges(graph, center, source, vectors[:edge_count])
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("edge_count", [0, 1, 7])
 def test_neighbor_graph_view_spreads_guards_over_the_nodes(
     device: str, edge_count: int

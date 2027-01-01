@@ -1,67 +1,35 @@
 cmake_minimum_required(VERSION 3.25.2)
-project(DeePMD LANGUAGES NONE)
-list(PREPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+file(STRINGS VERSION release LIMIT_COUNT 1)
+string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" version "${release}")
+project(
+  DeePMD
+  VERSION "${version}"
+  LANGUAGES CXX)
+set_property(
+  DIRECTORY
+  APPEND
+  PROPERTY CMAKE_CONFIGURE_DEPENDS VERSION)
 
-include(Sources)
-include(Options)
-include(Install)
-include(Version)
-
-# The pure Python package needs metadata but no compiler or device toolchain.
-set(DP_VARIANT cpu)
-if(NOT BUILD_CPP_IF AND NOT ENABLE_PYTORCH)
-  add_subdirectory(cmake/config)
-  return()
+set(DEEPMD_NATIVE
+    cpu
+    CACHE STRING "Native implementations to build (cpu or nv)")
+set_property(CACHE DEEPMD_NATIVE PROPERTY STRINGS cpu nv)
+if(NOT DEEPMD_NATIVE MATCHES "^(cpu|nv)$")
+  message(
+    FATAL_ERROR "Expected DEEPMD_NATIVE=cpu or nv, got '${DEEPMD_NATIVE}'.")
+endif()
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
 endif()
 
-enable_language(CXX)
-if(ENABLE_IPI OR DEEPMD_INSTALL_SDK)
+include(cmake/Torch.cmake)
+find_package(OpenMP QUIET COMPONENTS CXX)
+add_subdirectory(src/cpp)
+include(cmake/Install.cmake)
+
+option(BUILD_TESTING "Build native tests from the source checkout" OFF)
+if(BUILD_TESTING)
   enable_language(C)
-endif()
-include(Toolchain)
-include(Targets)
-if(ENABLE_PYTORCH)
-  include(PyTorch)
-  include(MPI)
-elseif(NOT DEFINED OP_CXX_ABI)
-  set(OP_CXX_ABI 1)
-endif()
-if(BUILD_TESTING)
   enable_testing()
-endif()
-if(DEEPMD_ENABLE_COVERAGE)
-  add_subdirectory(cmake/coverage_config)
-endif()
-
-if(BUILD_CPP_IF)
-  add_library(deepmd_json INTERFACE)
-  target_include_directories(deepmd_json SYSTEM
-                             INTERFACE "${DEEPMD_CPP_SOURCE_DIR}/third_party")
-endif()
-if(DEEPMD_C_ROOT)
-  include(ImportC)
-else()
-  deepmd_delivery_paths(report_TORCH_LIBRARIES ${TORCH_LIBRARIES})
-  add_subdirectory("${DEEPMD_CPP_SOURCE_DIR}" cpp)
-endif()
-
-if(BUILD_CPP_IF)
-  add_subdirectory("${DEEPMD_INTEGRATIONS_SOURCE_DIR}/lammps"
-                   integrations/lammps)
-  if(ENABLE_IPI OR DEEPMD_INSTALL_SDK)
-    add_subdirectory("${DEEPMD_INTEGRATIONS_SOURCE_DIR}/ipi" integrations/ipi)
-  endif()
-  if(BUILD_NODEJS_IF)
-    add_subdirectory("${DEEPMD_INTEGRATIONS_SOURCE_DIR}/nodejs"
-                     integrations/nodejs)
-  endif()
-endif()
-if(BUILD_PY_IF)
-  add_subdirectory(cmake/config)
-endif()
-if(BUILD_TESTING)
   add_subdirectory(tests)
-endif()
-if(DEEPMD_INSTALL_SDK OR PACKAGE_C)
-  include(Export)
 endif()

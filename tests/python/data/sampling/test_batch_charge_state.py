@@ -24,7 +24,7 @@ from deepmd.dpmodel.charge_state import (
     validate_charge_states,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 #: Conditions that address no table row, with the value each one violates.
 UNADDRESSABLE_STATES = (

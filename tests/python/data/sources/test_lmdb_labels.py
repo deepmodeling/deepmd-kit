@@ -49,6 +49,8 @@ from ...support.lmdb import (
     incomplete_atomic_labels,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_incomplete_atomic_column_in_either_order(tmp_path: Path) -> None:
     path = incomplete_atomic_labels(tmp_path)
@@ -87,7 +89,7 @@ def test_mandatory_fields_require_available_payloads(tmp_path: Path) -> None:
             with pytest.raises(RuntimeError, match=message):
                 reader[index]
 
-    data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
+    data = LmdbTestData(path, type_map=["O", "H"])
     data.add_data_requirements(requirement)
     with pytest.raises(
         RuntimeError, match=r"spin.*frame 0.*mandatory_spin\.lmdb.*field is absent"
@@ -186,7 +188,7 @@ def test_valid_default_does_not_trigger_exact_partition(tmp_path: Path) -> None:
         reader.add_data_requirements(requirements)
         ((_, indices),) = collect_lmdb_sampling_groups(reader)
         np.testing.assert_array_equal(indices, order)
-        data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
+        data = LmdbTestData(path, type_map=["O", "H"])
         data.add_data_requirements(requirements)
         assert len(list(data.iter_test(chunk_atoms=18))) == 1
         for batch in (reader.decode_batch(order), data.get_test_by_indices(order)):
@@ -218,7 +220,7 @@ def test_dynamic_keys_and_repeat(tmp_path: Path) -> None:
             rows.append(np.frombuffer(payload["atom_pref"]["data"]))
         values = np.stack(rows)
     names = ["O", "H"]
-    data = LmdbTestData(path, names, shuffle_test=False)
+    data = LmdbTestData(path, names)
     raw = data.get_test()
     with closing(LmdbDataReader(path, names)) as reader:
         frame = reader[0]
@@ -350,7 +352,7 @@ def test_atomic_labels_share_field_names_and_axes(tmp_path: Path) -> None:
         frame["find_atomic_volume"] = 0.0
         frame["atom_ener"]["shape"] = (6, 1)
         txn.put(key, msgpack.packb(frame, use_bin_type=True))
-    td = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
+    td = LmdbTestData(path, type_map=["O", "H"])
     td.add_data_requirements(
         [
             DataRequirementItem("atom_dipole", 3, atomic=True, must=True),
@@ -426,12 +428,12 @@ def test_stored_availability_projects_active_labels_without_probing(
         reader.add_data_requirements([DataRequirementItem("energy", 1)])
         groups = reader.availability_groups(np.arange(4))
         assert [group.tolist() for group in groups] == [[0, 3], [1], [2]]
-        # Training groups like labels. Validation caps the original frame
-        # order once per atom count, then splits runs by label availability.
+        # Training groups like labels. Validation splits the original
+        # order into runs of compatible observations.
         (view,) = reader.data_systems
-        chunks = list(view.iter_test(chunk_atoms=24, numb_test=2))
-        assert [len(chunk["coord"]) for chunk in chunks] == [1, 1]
-        assert [chunk["find_force"] for chunk in chunks] == [1, 0]
+        chunks = list(view.iter_test(chunk_atoms=24))
+        assert [len(chunk["coord"]) for chunk in chunks] == [1, 1, 1, 1]
+        assert [chunk["find_force"] for chunk in chunks] == [1, 0, 1, 1]
 
 
 def test_stored_signature_encoding() -> None:
@@ -478,5 +480,5 @@ def test_availability_groups_skip_an_empty_group(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "empty"), nframes=2)
     with closing(LmdbDataReader(path, ["O", "H"])) as reader:
         assert reader.availability_groups(np.array([], dtype=np.int64)) == []
-    empty = LmdbTestData(path, ["O", "H"], max_frames=0, shuffle_test=False)
-    assert list(empty.iter_test(chunk_atoms=6)) == []
+    empty = LmdbTestData(path, ["O", "H"])
+    assert list(empty.iter_test(chunk_atoms=6, frame_indices=[])) == []

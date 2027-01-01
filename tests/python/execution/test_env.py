@@ -141,6 +141,7 @@ def test_overlapping_matmul_precision() -> None:
     assert torch.get_float32_matmul_precision() == host
 
 
+@pytest.mark.native_cpu_ci
 def test_has_op_checks_device_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
     from deepmd.execution.runtime import (
         cxx_op,

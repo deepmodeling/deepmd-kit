@@ -232,7 +232,7 @@ def test_kspace_energy_keeps_the_self_term_without_wave_numbers() -> None:
         np.testing.assert_allclose(
             kspace_energy(charge, grid, kernel), expected, rtol=1e-12
         )
-    mesh = build_mesh_grid(box, 0.5, coord)
+    mesh = build_mesh_grid(box, 0.5, coord, n_node)
     frame_id = np.zeros(2, dtype=np.int64)
     np.testing.assert_allclose(
         mesh_energy(charge, mesh, frame_id, kernel, 8), expected, rtol=1e-4
@@ -257,7 +257,7 @@ def test_enumerate_k_grid_bounds() -> None:
 
 
 def test_fixed_k_grid_matches_ragged_enumeration() -> None:
-    """The masked points of the fixed grid are exactly the ragged k points."""
+    """Away from the cutoff, both grids select the same lattice points."""
     box = _cells()
     k_max = 2.0
     bounds = np.max(k_grid_bounds_of_cells(box, k_max), axis=0)
@@ -275,14 +275,6 @@ def test_fixed_k_grid_matches_ragged_enumeration() -> None:
     # The smaller cell masks more points of the shared grid.
     assert fixed.mask[0].sum() < fixed.mask[1].sum()
     np.testing.assert_allclose(fixed.volume, np.abs(np.linalg.det(box)), rtol=1e-12)
-
-    # On a skew lattice a wave vector can lie within one ulp of the sphere.
-    cell = np.array([[[5.0, 1, 1], [1, 6, 1], [1, 2, 7]]])
-    radius = 3.5134580116950636
-    args = (radius, np.zeros((1, 3)), np.array([1]))
-    sphere = build_k_grid(cell, *args)
-    static = build_fixed_k_grid(cell, k_grid_bounds_of_cells(cell, radius)[0], *args)
-    np.testing.assert_array_equal(sphere.vec[sphere.mask], static.vec[static.mask])
 
     # The first excluded plane is outside the cutoff, even though a ceiling
     # on the continuous bound gives four.
@@ -304,6 +296,26 @@ def test_fixed_k_grid_matches_ragged_enumeration() -> None:
     assert bigger.mask.sum() > fixed.mask.sum()
     with pytest.warns(UserWarning, match="truncated"):
         build_fixed_k_grid(box, bounds, k_max * 2.0, np.zeros((9, 3)), n_node)
+
+
+def test_wave_vectors_on_cutoff_sphere() -> None:
+    """Each lattice contraction selects its own modes at a rounding boundary."""
+    cell = np.array([[[5.0, 1, 1], [1, 6, 1], [1, 2, 7]]])
+    radius = 3.5134580116950636
+    args = (radius, np.zeros((1, 3)), np.array([1]))
+    bounds = k_grid_bounds_of_cells(cell, radius)[0]
+    modes = enumerate_k_grid_bounds(bounds).astype(np.float64)
+    basis = 2 * np.pi * np.linalg.inv(cell)
+    for grid, vectors in (
+        (build_k_grid(cell, *args), modes @ basis[0].T),
+        (
+            build_fixed_k_grid(cell, bounds, *args),
+            np.einsum("jm,fdm->fjd", modes, basis)[0],
+        ),
+    ):
+        expected = modes[np.sum(vectors**2, axis=-1) <= radius**2]
+        selected = grid.vec[grid.mask] @ cell[0].T / (2 * np.pi)
+        np.testing.assert_array_equal(np.rint(selected), expected)
 
 
 def test_grid_configuration() -> None:
@@ -328,7 +340,7 @@ def test_grid_configuration() -> None:
             _long_range(periodic=True, pme_order=order)
     with pytest.raises(ValueError, match="pme_spacing"):
         _long_range(periodic=True, pme_spacing=-1.0)
-    # Explicit grids still deploy on a mesh.
+    # An explicit grid can specify the spacing for conversion to a mesh.
     fixed = _long_range(
         periodic=True, k_grid_mode="fixed", k_grid_bounds=[2, 2, 2], pme_spacing=1.0
     )
@@ -377,6 +389,9 @@ def test_periodic_grid_defaults_and_legacy_record() -> None:
     record = default.serialize()
     assert record["k_grid_mode"] == "pme"
     assert record["pme_order"] == 8
+    assert default.mesh_spacing() == pytest.approx(
+        0.75 * np.pi / default.kernel.kspace_cutoff(default.kspace_tolerance)
+    )
     record.pop("k_grid_mode")
     legacy = LatentChargeLongRange.deserialize(record)
     assert legacy.k_grid_mode == "ragged"
@@ -435,7 +450,7 @@ def test_pme_mesh_grid_build_and_flatten() -> None:
     """The mesh grid packs the cells and the mesh, flags the frames and flattens."""
     coord = np.random.default_rng(1).normal(size=(4, 3))
     atype = np.array([0, 1, 1, 0])
-    box = _cells()
+    box = np.repeat(_cells()[1:], 2, axis=0)
     spacing = 0.66
     params = {PME_MESH: {"spacing": spacing}}
     tops = build_topologies(
@@ -450,7 +465,7 @@ def test_pme_mesh_grid_build_and_flatten() -> None:
     np.testing.assert_array_equal(mesh.box, box)
     assert mesh.mask.shape == (2,) and mesh.mask.all()
     dims = tuple(m.shape[0] for m in (mesh.mode_1, mesh.mode_2, mesh.mode_3))
-    assert dims == mesh_dims_of_cells(box, spacing)
+    assert (dims, dims) == mesh_dims_of_cells(box, spacing)
     # Distinct axis lengths distinguish mode_1, mode_2 and mode_3 during flattening.
     assert len(set(dims)) == 3
     # Each axis lists its integer frequencies in FFT order.
@@ -506,10 +521,13 @@ def test_pme_mesh_dims_resolve_every_cell() -> None:
 
     box = _axis_maxima_cells()
     for spacing in (0.37, 0.5, 1.1):
-        assert mesh_dims_of_cells(box[:0], spacing) == (2, 2, 2)
+        assert mesh_dims_of_cells(box[:0], spacing) == ()
         dims = mesh_dims_of_cells(box, spacing)
-        assert dims == mesh_dims_of_cells(box[::-1], spacing)
-        for size, length in zip(dims, (16, 14, 12), strict=True):
+        assert dims[::-1] == mesh_dims_of_cells(box[::-1], spacing)
+        lengths = np.linalg.norm(box, axis=-1).ravel()
+        for size, length in zip(
+            itertools.chain.from_iterable(dims), lengths, strict=True
+        ):
             assert size % 2 == 0 and size >= length / spacing and smooth(size)
             assert not any(
                 smooth(n) for n in range(2, size, 2) if n >= length / spacing
@@ -529,28 +547,32 @@ def test_pme_energy_converges_to_direct_reference() -> None:
     errors = []
     for spacing in (2.0, None):
         module = _long_range(periodic=True, pme_spacing=spacing)
-        mesh = build_mesh_grid(box, module.mesh_spacing(), coord)
+        mesh = build_mesh_grid(
+            box, module.mesh_spacing(), coord, np.array([len(coord)])
+        )
         energy = mesh_energy(charge, mesh, frame_id, module.kernel, module.pme_order)
         errors.append(abs(energy.sum() - reference))
     assert errors[1] < errors[0]
     assert errors[1] < 1e-6 * abs(reference)
 
 
-def test_pme_mesh_follows_the_cells_of_the_batch() -> None:
-    """The mesh of a batch resolves its cells at the spacing, without statistics."""
-    long_range = _long_range(periodic=True)
-    coord = np.zeros((9, 3))
-    atype = np.zeros(9, dtype=np.int64)
-    spacing = long_range.mesh_spacing()
-    assert spacing == pytest.approx(
-        0.75 * np.pi / long_range.kernel.kspace_cutoff(long_range.kspace_tolerance)
-    )
-    for box, counts in ((_cells()[:1], [9]), (2.0 * _cells(), [4, 5])):
-        topologies = _module_topologies(long_range, coord, np.array(counts), box, atype)
-        mesh = topologies[PME_MESH]
-        dims = tuple(m.shape[0] for m in (mesh.mode_1, mesh.mode_2, mesh.mode_3))
-        assert dims == mesh_dims_of_cells(box, spacing)
-        assert mesh.mask.all()
+def test_pme_self_correction_in_a_mixed_batch() -> None:
+    """A two-point mesh keeps only the self term next to a spectral mesh."""
+    kernel = LESKernel(alpha=1.0)
+    box = np.array([np.diag([length, 8.0, 8.0]) for length in (8.0, 12.0)])
+    frac = np.array([[1, 2, 2], [5, 2, 2]]) / 16.0
+    coord = (frac @ box).reshape(-1, 3)
+    charge = np.array([[1.0], [-1.0]] * 2)
+    frame_id = np.array([0, 0, 1, 1])
+    assert mesh_dims_of_cells(box, 4.5) == ((2, 2, 2), (4, 2, 2))
+    mesh = build_mesh_grid(box, 4.5, coord, np.array([2, 2]))
+    energy = mesh_energy(charge, mesh, frame_id, kernel, 2).reshape(2, 2).sum(-1)
+    # Only the modes ±(1, 0, 0) survive on the second mesh. The two
+    # charges are one grid point apart with linear weights (3/4, 1/4).
+    k2 = (2 * np.pi / 12.0) ** 2
+    spectral = 1.25 * 4 * np.pi * np.exp(-k2 / 4) / (k2 * 12 * 8 * 8)
+    expected = COULOMB_CONSTANT * (np.array([0.0, spectral]) - 2 / np.sqrt(np.pi))
+    np.testing.assert_allclose(energy, expected, rtol=1e-13)
 
 
 def test_pme_round_trip() -> None:

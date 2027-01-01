@@ -507,6 +507,7 @@ def _require_kernels(path: str, training: bool) -> None:
             pytest.skip("Requires CUDA convolution and Wigner runs operators")
 
 
+@pytest.mark.cuda_ci
 @requires_nvidia
 def test_compiled_large_cutoff_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     """A compact training graph grows past the int16 sorting boundary."""
@@ -538,6 +539,7 @@ def test_compiled_large_cutoff_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     assert batch_sizes[-1] == 6000
 
 
+@pytest.mark.cuda_ci
 @requires_nvidia
 @pytest.mark.usefixtures("calibrated_so2_device", "portable_baseline")
 @pytest.mark.parametrize(

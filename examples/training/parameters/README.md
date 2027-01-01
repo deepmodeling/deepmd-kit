@@ -11,15 +11,15 @@ and 0.68938740 eV (8000 K).
 
 [The frame input](frame.json) sets `numb_fparam` to 1 and reads
 `fparam.npy` from each set. Each file stores 100 scalars, one per frame.
-Check the first frame after two training steps.
+Test all three sets after two training steps.
 
 ```sh
 export DEVICE=cpu
 dp train training/parameters/frame.json -o frame.out.json &&
-dp test -m frame/model.ckpt-2.pt -s datasets/electronic_temperature/e3000_i2000 -n 1 -d frame
+dp test -m frame/model.ckpt-2.pt -s datasets/electronic_temperature/e3000_i2000 -d frame
 ```
 
-The two columns in `frame.e.out` give the reference and predicted total
+Check `frame.e.out` for 300 pairs of reference and predicted total
 energies in eV. This check uses training data.
 
 ## Supply one value per atom
@@ -30,11 +30,11 @@ temperature here is uniform across each frame.
 
 ```sh
 dp train training/parameters/atomic.json -o atomic.out.json &&
-dp test -m atomic/model.ckpt-2.pt -s datasets/electronic_temperature/e8000_i2000 -n 1 -d atom
+dp test -m atomic/model.ckpt-2.pt -s datasets/electronic_temperature/e8000_i2000 -d atom
 ```
 
-Check `atomic.out` for step 2 and `atom.f.out` for 54 rows of reference
-and predicted forces in eV/Å.
+Check `atomic.out` for step 2 and `atom.f.out` for 16,200 force vectors
+in eV/Å, 54 per frame.
 
 ## Set the frame value in LAMMPS
 
@@ -51,7 +51,7 @@ lmp -log frame/log.lammps -in deployment/lammps/fparam.in
 [The LAMMPS input](../../deployment/lammps/fparam.in) supplies
 `fparam 0.25852028` for the first frame of `e3000_i2000`. With `units metal`,
 step 0 in `frame/log.lammps` should report 54 atoms and a `PotEng` close to
-the second column of `frame.e.out` (about −160.39 eV on the CPU). To check
+the prediction for frame 0 in `frame.e.out` (about −160.39 eV on the CPU). To check
 the temperature dependence, set `fparam` to `0.68938740` in a copy of the
 input and repeat the calculation with a separate log. At the same
 coordinates, expect about −161.06 eV.

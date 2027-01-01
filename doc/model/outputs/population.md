@@ -62,19 +62,14 @@ channels.
 ## Check the titanium dioxide example
 
 Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
-example checks one training frame. Use an independent system to assess
+example checks all 50 training frames. Use an independent system to assess
 generalization.
 
-```{include} ../../../examples/properties/population/README.md
----
-start-after: <!-- population -->
-end-before: <!-- /population -->
----
-```
+Run the [population fit and test](/examples/properties/population/README.md).
 
 Each row of `population/check.population.out` contains the reference $\alpha$ and
 $\beta$ values followed by the predicted $\alpha$ and $\beta$ values.
-The example includes all 288 atoms.
+The example includes all 288 atoms per frame, giving 14,400 pairs of vectors.
 
 ## Predict populations
 
@@ -86,18 +81,26 @@ from pathlib import Path
 
 import numpy as np
 
-from deepmd.infer import DeepPopulation
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 data = Path("datasets/tio2/set.000")
 types = np.loadtxt(data.parent / "type.raw", dtype=int)
 coord = np.load(data / "coord.npy")[:1]
 cell = np.load(data / "box.npy")[:1]
 aparam = np.load(data / "aparam.npy")[:1, :, None]
-with DeepPopulation("population/model.ckpt-2.pt") as model:
-    (population,) = model.eval(coord, cell, types, aparam=aparam)
-print(population.shape)
+frame = AtomicFrames(
+    coord.reshape(1, -1, 3),
+    types,
+    pbc=True,
+    cell=cell.reshape(3, 3),
+    conditions={"aparam": aparam},
+)
+with infer.open_session("population/model.ckpt-2.pt") as session:
+    result = session.predict(frame, outputs=("population",))
+print(result["population"].shape)
 ```
 
-The returned tuple contains one array of shape `(nframes, natoms, 2)`,
-here `(1, 288, 2)`, in the original atom and channel order. For a model
-without atomic parameters, omit `aparam`.
+The result has shape `(nframes, natoms, 2)`, here `(1, 288, 2)`, in the
+original atom and channel order. For a model without atomic parameters,
+omit `aparam`. Use `result.valid("population")` to select defined rows.

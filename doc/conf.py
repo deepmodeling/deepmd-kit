@@ -8,8 +8,10 @@ from __future__ import (
 import inspect
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import (
     UTC,
     datetime,
@@ -20,11 +22,19 @@ from functools import (
 from pathlib import (
     Path,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import deepmd
 from deepmd.cli.doc import (
     gen_preset_doc,
 )
+
+if TYPE_CHECKING:
+    from sphinx.application import (
+        Sphinx,
+    )
 
 project = "DeePMD-kit"
 author = "DeepModeling"
@@ -54,16 +64,16 @@ bibtex_default_style = "unsrt"
 rst_epilog = f".. |MODEL_PRESETS| replace:: {gen_preset_doc()}"
 autodoc_member_order = "bysource"
 
-breathe_projects_source = {"deepmd": ("../src/cpp/include", ["deepmd"])}
+c_id_attributes = ["DP_API"]
+breathe_projects_source = {
+    "deepmd": ("../src/cpp/include/deepmd", ["c_api.h", "deepmd.hpp"])
+}
 breathe_default_project = "deepmd"
-breathe_domain_by_file_pattern = {"*c_api.h": "c", "*canonical_graph.h": "c"}
+breathe_domain_by_file_pattern = {"*c_api.h": "c"}
 breathe_doxygen_config_options = {
     "STRIP_FROM_PATH": str(Path(__file__).resolve().parents[1] / "src/cpp/include"),
-    # Device shims define identical macros for mutually exclusive runtimes.
-    "EXCLUDE_PATTERNS": "*/gpu_cuda.h */gpu_rocm.h",
     "TYPEDEF_HIDES_STRUCT": "YES",
     "EXTRACT_ALL": "YES",
-    "PREDEFINED": "DEEPMD_USE_CUDA=1",
 }
 
 html_theme = "sphinx_book_theme"
@@ -117,3 +127,56 @@ def linkcode_resolve(domain: str, info: dict[str, str]) -> str | None:
         f"https://github.com/deepmodeling/deepmd-kit/blob/{revision}/src/python/deepmd/"
         f"{path}#L{start}-L{start + len(lines) - 1}"
     )
+
+
+def setup(app: Sphinx) -> None:
+    """Collect the reference and complete operating guides in the build tree."""
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from tools.build.resources import (
+        select,
+    )
+
+    sys.path.pop(0)
+    files = select(root)
+    app.doctreedir.mkdir(parents=True, exist_ok=True)
+    work = tempfile.TemporaryDirectory(prefix="manual-", dir=app.doctreedir)
+    app.connect("build-finished", lambda app, error: work.cleanup())
+    stage = Path(work.name)
+    pages = stage / "doc"
+    shutil.copytree(
+        root / "doc",
+        pages,
+        ignore=shutil.ignore_patterns("_build", "__pycache__"),
+    )
+    for item in ("CITATIONS.bib", "CONTRIBUTING.md", "src", "skills", "examples"):
+        (stage / item).symlink_to(root / item)
+
+    # Keep the source hierarchy so relative links and downloads resolve.
+    for source in files:
+        if source.parts[0] != "skills":
+            continue
+        target = pages / source
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / source, target)
+        if source.name == "SKILL.md":
+            with target.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    "\n```{toctree}\n:glob:\n:maxdepth: 1\n\nreferences/*\n```\n"
+                )
+
+    examples = root / "examples"
+    shutil.copytree(
+        examples,
+        pages / "examples",
+        ignore=shutil.ignore_patterns("datasets", "__pycache__", "*.pt", "*.pt2"),
+    )
+    for target in sorted((pages / "examples").rglob("*.md")):
+        text = target.read_text(encoding="utf-8")
+        if target.relative_to(pages) in files:
+            note = "Available offline with `dp skills example water`."
+        else:
+            note = "Run this example from a matching source checkout."
+        target.write_text(text + f"\n{note}\n", encoding="utf-8")
+
+    app.srcdir = pages

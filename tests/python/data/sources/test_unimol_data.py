@@ -38,6 +38,8 @@ from deepmd.train.loss.unimol_transform import (
     UniMolFrameTransform,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def _write_unimol_lmdb(path: str, molecules: list[dict]) -> None:
     """Write one pickled record per molecule in the upstream layout."""

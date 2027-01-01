@@ -6,7 +6,7 @@ workers used to decode data as well as the threads used for computation.
 ## CPU threads per process
 
 For example, in a fresh copy of the
-[water example](../getting-started/quick_start.rst), use four threads
+[water example](../getting-started/quick_start.md), use four threads
 within an operator and one thread for independent operators.
 
 ```bash

@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Complete installed frame operations and generated scalar readouts."""
+
+from pathlib import (
+    Path,
+)
+from unittest.mock import (
+    patch,
+)
+from zipfile import (
+    ZipFile,
+)
+
+import pytest
+import torch
+
+from deepmd import (
+    _library,
+    deploy,
+    execution,
+)
+from deepmd.deploy.package import (
+    open_package,
+)
+from deepmd.execution import (
+    compilers,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.geometry.candidates import (
+    build_candidates,
+)
+from deepmd.execution.kernels.dispatch import (
+    torch_operators_only,
+)
+from deepmd.execution.runtime.cxx_op import (
+    has_op,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
+
+from ...cases.models.dpa4c import (
+    _compressed_config,
+    activate_blocks,
+)
+from .frames import (
+    ENERGY,
+)
+
+
+@pytest.mark.parametrize(
+    "device_name",
+    [
+        pytest.param("cpu", marks=pytest.mark.native_cpu_ci),
+        pytest.param("cuda:0", marks=pytest.mark.cuda_default_ci),
+    ],
+)
+@pytest.mark.parametrize("learned_timestep", [False, True])
+def test_frame_energy(
+    device_name: str,
+    learned_timestep: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A learned timestep changes the readout, leaving the same descriptor."""
+    device = torch.device(device_name)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        monkeypatch.delenv("DP_CUDA_INFER", raising=False)
+    if not has_op("dpa4c_graph_compress", device, allow_composite=False):
+        pytest.skip(f"requires native operators on {device_name}")
+    target = execution.Target(device)
+    config = _compressed_config()
+    config["fitting_net"]["resnet_dt"] = learned_timestep
+    model = get_model(config).to(device).eval()
+    request = execution.Request(("energy", "force", "virial", "atom_virial"))
+    frames = AtomicFrames(
+        torch.tensor(
+            [[[0, 0, 0], [1.25, 0, 0], [0, 1, 0]]], dtype=torch.float64, device=device
+        ),
+        torch.tensor([0, 1, -1], device=device),
+    )
+    reference = execution.bind(model, request, target)(frames)
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("A complete installed entry must not start generation")
+
+    if not learned_timestep:
+        monkeypatch.setattr(compilers, "compile_program", unexpected)
+        monkeypatch.setattr(torch.export, "export", unexpected)
+        monkeypatch.setattr(torch.jit, "script", unexpected)
+    entries = ((request, target),)
+    candidates = execution.Target(device, "candidates")
+    if device.type == "cuda" and not learned_timestep:
+        entries += ((request, candidates),)
+    artifact = deploy.freeze(
+        model,
+        tmp_path / "model.pt2",
+        entries=entries,
+        compression="required",
+    )
+    with ZipFile(artifact.path) as archive:
+        programs = [key for key in archive.namelist() if "/programs/" in key]
+        assert len(programs) == (2 if learned_timestep else 0)
+    library = _library.load()
+    with open_package(artifact.path) as package:
+        forces = deploy.load(
+            package, request=execution.Request(("force",)), target=target
+        )
+        with patch.object(library, "dp_submit", wraps=library.dp_submit) as submit:
+            retained = forces(frames)["force"][0, :2]
+            submit.assert_called_once()
+    # A slice may outlive the native result's other views and its session.
+    torch.testing.assert_close(
+        retained, reference["force"][0, :2], rtol=1e-5, atol=1e-5
+    )
+    for entry in artifact.info.entries:
+        if learned_timestep:
+            assert entry.operators == (
+                "dpa4c_graph_compress",
+                "dpa4c_graph_compress_backward",
+            )
+        else:
+            assert entry.operators == ("dpa4c_frames",)
+            assert entry.constants == artifact.info.entries[0].constants
+            assert {item.device for item in entry.constants} == {"cpu", device.type}
+    loaded = deploy.load(artifact.path, request=request, target=target)
+    if device.type == "cuda" and not learned_timestep:
+        # Wide frames contain the same pair in distant slots. The thin axis
+        # admits multiple self images. The other axes cross bin boundaries.
+        positions = frames.positions.new_full((2, 8192, 3), torch.nan)
+        types = frames.atom_types.new_full((2, 8192), -1)
+        slots = [1, -1]
+        positions[:, slots] = frames.positions[:, :2]
+        positions[1, -1, 0] = 14.75
+        types[:, slots] = frames.atom_types[:2]
+        box = positions.new_tensor([[16, 0, 0], [2, 18, 0], [0, 0, 1.75]])
+        for cell in (None, box):
+            wide = AtomicFrames(positions, types, pbc=cell is not None, cell=cell)
+            pair = AtomicFrames(
+                positions[:, slots], types[:, slots], pbc=cell is not None, cell=cell
+            )
+            actual, expected = loaded(wide), loaded(pair)
+            for name in request.outputs:
+                value = actual[name]
+                if name in ("force", "atom_virial"):
+                    value = value[:, slots]
+                torch.testing.assert_close(value, expected[name], rtol=1e-5, atol=1e-5)
+
+    result = loaded(frames)
+    for name in request.outputs:
+        torch.testing.assert_close(result.valid(name), reference.valid(name))
+        torch.testing.assert_close(result[name], reference[name], rtol=1e-5, atol=1e-5)
+
+    if len(entries) == 2:
+        external = deploy.load(artifact.path, request=request, target=candidates)
+        # A retained shell may lose every live edge as the positions change.
+        # Rebuilding the empty shell must give the same result.
+        shell = build_candidates(frames, model.get_rcut())
+        isolated = AtomicFrames(frames.positions * 10, frames.atom_types)
+        empty = build_candidates(isolated, model.get_rcut())
+        for batch, (offsets, source, shifts) in (
+            (frames, shell),
+            (isolated, shell),
+            (isolated, empty),
+        ):
+            got = external(batch, offsets=offsets, source=source, image_shifts=shifts)
+            expected = loaded(batch)
+            for name in request.outputs:
+                torch.testing.assert_close(got.valid(name), expected.valid(name))
+                torch.testing.assert_close(
+                    got[name], expected[name], rtol=1e-5, atol=1e-5
+                )
+
+
+@pytest.mark.cuda_default_ci
+def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reused candidate entry reads the current spin, image geometry and masks."""
+    device = torch.device("cuda:0")
+    if not torch.cuda.is_available() or not has_op(
+        "dpa4c_frames", device, allow_composite=False
+    ):
+        pytest.skip("requires the native CUDA frame operator")
+    monkeypatch.delenv("DP_CUDA_INFER", raising=False)
+    config = _compressed_config(32)
+    config["spin"] = {"use_spin": [True, False], "scheme": "native"}
+    config["descriptor"].update(spin_mode="exchange", n_blocks=2, rcut=[3.0, 2.0])
+    model = get_model(config).to(device).eval()
+    with torch.no_grad():
+        model.get_descriptor().spin.spin_gate.fill_(1.0)
+        activate_blocks(model.get_descriptor())
+    request = execution.Request((*ENERGY, "force_mag"))
+    target = execution.Target(device, "candidates")
+    artifact = deploy.freeze(
+        model,
+        tmp_path / "spin.pt2",
+        entries=((request, target),),
+        compression="required",
+    )
+    assert all(entry.operators == ("dpa4c_frames",) for entry in artifact.info.entries)
+    evaluate = deploy.load(artifact.path, request=request, target=target)
+    with torch_operators_only():
+        reference = execution.bind(model, request, execution.Target(device))
+
+    positions = torch.tensor(
+        [[[0.1, 0.2, 0.3], [1.4, 0.3, 0.4], [4.7, 1.1, 0.3], [3.2, 2.5, 0.6]]],
+        dtype=torch.float64,
+        device=device,
+    )
+    types = torch.tensor([[0, 1, 0, 1]], device=device)
+    spin = positions.new_tensor(
+        [[[0.1, 0.2, 0.4], [0.2, -0.5, 0.7], [-0.7, 0.3, 0.4], [0.4, 0.1, 0.3]]]
+    )
+    cell = positions.new_tensor([5.5, 6.0, 7.0]).diag()[None]
+
+    def check() -> torch.Tensor:
+        frames = AtomicFrames(
+            positions, types, cell=cell, pbc=True, conditions={"spin": spin}
+        )
+        offsets, source, shifts = build_candidates(frames, model.get_rcut())
+        actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
+        with torch_operators_only():
+            expected = reference(frames)
+        for name in request.outputs:
+            torch.testing.assert_close(actual.valid(name), expected.valid(name))
+            torch.testing.assert_close(
+                actual[name], expected[name], rtol=1e-5, atol=1e-5
+            )
+        return actual["force_mag"]
+
+    # Stable extents allow capture. The last change removes a magnetic row
+    # and shortens the edge arrays while keeping the same slot capacity.
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        check()
+        first = check()
+        spin.mul_(-0.5)
+        changed = check()
+        assert not torch.allclose(first, changed)
+        cell[:, 0, 0] += 0.4
+        assert not torch.allclose(changed, check())
+        types[0, 1] = 0
+        check()
+        types[0, 0] = -1
+        positions[0, 0] = spin[0, 0] = torch.nan
+        check()

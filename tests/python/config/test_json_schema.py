@@ -29,6 +29,8 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 @pytest.fixture(scope="module")
 def validators() -> dict[bool, Draft202012Validator]:
@@ -371,6 +373,11 @@ def test_task_name_fields(validators: dict[bool, Draft202012Validator]) -> None:
         with pytest.raises(ArgumentKeyError, match=misplaced):
             resolve_training(data)
         del entry[misplaced]
+        field = "model_branch_alias" if multi_task else "task"
+        entry[field] = [" "] if multi_task else ""
+        assert not validator.is_valid(data)
+        with pytest.raises(ArgumentValueError, match=field):
+            resolve_training(data)
         if multi_task:
             entry["model_branch_alias"] = ["random"]
         else:
@@ -379,7 +386,18 @@ def test_task_name_fields(validators: dict[bool, Draft202012Validator]) -> None:
         with pytest.raises(ValueError, match="RANDOM"):
             resolve_training(data)
 
-    for name in ("", "a.b", "RANDOM", "random"):
+        term = {
+            "descriptor": {"type": "se_atten", "sel": 8},
+            "fitting_net": {},
+            misplaced: None if multi_task else [],
+        }
+        entry.clear()
+        entry.update(type="linear_ener", type_map=["O"], models=[term], weights="sum")
+        assert not validator.is_valid(data)
+        with pytest.raises(ArgumentKeyError, match=misplaced):
+            resolve_training(data)
+
+    for name in ("", " ", "a.b", "RANDOM", "random"):
         data = _input(
             {"preset": "dpa4c-nano-v20261111", "model_dict": {name: {}}}, True
         )

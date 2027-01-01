@@ -2,24 +2,22 @@
 """Read workflow guides and copy runnable examples from this installation."""
 
 import argparse
-import shutil
 import sys
-from collections.abc import (
-    Iterator,
-)
 from pathlib import (
     Path,
 )
 
-from deepmd.resources import (
-    resource,
+from deepmd import (
+    resources,
 )
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
     """Register the offline skills commands on the application parser."""
     parser = subparsers.add_parser(
-        "skills", help="Read workflow guides and copy examples offline."
+        "skills",
+        help="Read workflow guides and copy examples offline.",
+        epilog="Run 'dp skills list' or 'dp skills read deepmd-train'.",
     )
     parser.set_defaults(handler=_run)
     actions = parser.add_subparsers(dest="skills_action", required=True)
@@ -44,75 +42,18 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     )
 
 
-def read_skill(name: str, path: str = "SKILL.md") -> str:
-    """Read a public text resource without executing it or following escaping paths."""
-    root = resource("_skills")
-    if not name or name in (".", "..") or any(c in name for c in "/\\\0"):
-        raise ValueError("invalid skill name")
-    parts = path.split("/")
-    if (
-        not path
-        or any(c in path for c in "\\\0:")
-        or any(p in ("", ".", "..") for p in parts)
-    ):
-        raise ValueError("reference path must stay within the skill")
-    skill = (root / name).resolve()
-    if skill.parent != root or not (skill / "SKILL.md").is_file():
-        raise ValueError(f"unknown skill: {name}")
-    target = skill.joinpath(*parts).resolve()
-    if not target.is_relative_to(skill) or not target.is_file():
-        raise ValueError(f"unknown skill reference: {path}")
-    try:
-        return target.read_bytes().decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("skill reference is not UTF-8 text") from exc
-
-
-def list_skills() -> Iterator[tuple[str, str]]:
-    """List the guides bundled with this installation in name order."""
-    import yaml
-
-    root = resource("_skills")
-    for path in sorted(root.glob("*/SKILL.md")):
-        name = path.parent.name
-        text = read_skill(name)
-        front_matter = text.split("---", 2)
-        if len(front_matter) != 3:
-            raise ValueError(f"Missing metadata for guide {name}.")
-        metadata = yaml.safe_load(front_matter[1])
-        yield name, metadata["description"]
-
-
-def _copy_example(name: str) -> str:
-    """Copy the water workflow, excluding local outputs in a source checkout."""
-    source = resource("_examples")
-    destination = Path(name)
-    if source.name == "_examples":
-        shutil.copytree(source, destination)
-    else:
-        # Editable installs share the source distribution's selection.
-        import tomllib
-
-        with (source.parent / "pyproject.toml").open("rb") as stream:
-            build = tomllib.load(stream)["tool"]["scikit-build"]
-        destination.mkdir()
-        for entry in build["sdist"]["include"]:
-            if entry.startswith("/examples/"):
-                relative = entry.removeprefix("/examples/")
-                target = destination / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source / relative, target)
-    return f"See {destination}/quickstart/README.md for instructions.\n"
-
-
 def _run(args: argparse.Namespace) -> None:
     try:
         if args.skills_action == "list":
-            content = "".join(f"{name}  {summary}\n" for name, summary in list_skills())
+            content = "".join(
+                f"dp skills read {name}  # {summary}\n"
+                for name, summary in resources.list_skills()
+            )
         elif args.skills_action == "read":
-            content = read_skill(args.name, args.path)
+            content = resources.read_skill(args.name, args.path)
         else:
-            content = _copy_example(args.name)
+            directory = resources.copy_example(args.name, Path.cwd())
+            content = f"See {directory}/quickstart/README.md for instructions.\n"
     except (ValueError, OSError) as exc:
         sys.stderr.write(f"dp skills: {exc}\n")
         raise SystemExit(2) from exc

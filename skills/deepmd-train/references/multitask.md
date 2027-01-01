@@ -43,13 +43,13 @@ data = train.pop("training_data")
 train["data_dict"] = {name: {"training_data": data} for name in tasks}
 train["model_prob"] = {"water_1": 0.5, "water_2": 0.5}
 train.update(numb_steps=4, save_freq=2, seed=10,
-             disp_file="multitask.out", save_ckpt="multitask/model.ckpt")
+             save_ckpt="model.ckpt")
 with Path("multitask.json").open("x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
-dp train multitask.json -o multitask.out.json &&
-dp show multitask/model.ckpt-4.pt model-branch --json &&
-cat multitask.out
+dp train multitask.json &&
+dp show model.ckpt-4.pt --json &&
+cat lcurve.out
 ```
 
 Expect both task names and their aliases, with checkpoints at steps 2
@@ -69,7 +69,7 @@ with `dp doc-train-input --multi-task --out-type json_schema`. The
 multi-task schema checks each loss, explicit `linear_ener` compositions
 and preset overrides. Run `dp train` to validate shared components,
 references and matching task keys. Inspect the resolved settings in
-`multitask.out.json` before restarting.
+`out.json` before restarting.
 
 - `model.shared_dict` stores named components. Referring to `"elements"`
   reuses settings. Referring to `"environment"` or `"energy"` ties
@@ -82,8 +82,8 @@ references and matching task keys. Inspect the resolved settings in
 - The example shares both networks. Each task has its own energy bias.
   The two-component case embedding gives the shared fitting network
   a distinct one-hot input for each task. For a fresh model use the same
-  `dim_case_embd` on every branch, at least the number of tasks to
-  distinguish all of them. Use zero for no task code.
+  `dim_case_embd` on the tasks sharing a fitting network. Allocate
+  one position per task in that group. Use zero for no task code.
 - For separate fitting networks, replace the `"energy"` reference in
   each branch with a fitting object such as `{"seed": 2}` and
   `{"seed": 3}` respectively and remove the unused shared entry.
@@ -94,11 +94,17 @@ references and matching task keys. Inspect the resolved settings in
 - DPA4.5 and DPA4C use full descriptor sharing, level 0. Descriptors
   supporting partial sharing, including DPA-3, also accept a reference
   such as `"environment:1"` for sharing only the type embedding.
-- To share charge-network and kernel parameters, put the complete
-  long-range definition in `model.shared_dict.charges` and set
-  `"long_range": "charges"` in each task. Conditions and reciprocal grid
-  limits remain local to each task. See
-  `dp skills read deepmd-interactions references/long-range.md`.
+- To share the complete interaction, define it in
+  `model.shared_dict.charges` and set `"long_range": "charges"`
+  in each task. For partial sharing, set `"type": "latent_charge"`
+  inside each task's `long_range` object. Use a name from
+  `model.shared_dict` for `charge_net`, `kernel` or both.
+  For example, `"charge_net": "common"` with separate inline kernel
+  definitions shares the charge network while allowing different
+  kernels. A shared network uses common input statistics. Its task
+  codes follow the tasks that use that network. Input conditions,
+  output biases and reciprocal grids remain task-specific. See
+  `dp skills read deepmd-model references/long-range.md`.
 
 ## Allocate updates
 
@@ -118,34 +124,62 @@ different epoch targets, replace `numb_steps` and `model_prob` with
 Each target times its task's epoch length gives its sampling weight.
 The sum rounded up gives the total step budget.
 
-## Check a head and resume all tasks
+## Test one task on another task's data
+
+Stay in `water/`. The two tasks use the same training data, so testing
+on those paths alone cannot reveal which data task was selected. Make
+a separate JSON file for evaluation. Give each task a different
+one-frame system and keep the training data and input unchanged.
 
 ```bash
-dp test -m multitask/model.ckpt-4.pt --task Water2 --train-data multitask.json --data-task water_1 -n 1
+python - <<'PY' &&
+import json
+from pathlib import Path
+from shutil import copyfile
+
+import numpy as np
+
+source = Path("datasets/water/tiny")
+cfg = json.loads(Path("multitask.json").read_text())
+for index, task in enumerate(("water_1", "water_2")):
+    dest = Path("evaluation") / task
+    block = dest / "set.000"
+    block.mkdir(parents=True)
+    for name in ("type.raw", "type_map.raw"):
+        copyfile(source / name, dest / name)
+    for name in ("coord", "box", "energy", "force"):
+        values = np.load(source / "set.000" / f"{name}.npy")
+        np.save(block / f"{name}.npy", values[index:index + 1])
+    cfg["training"]["data_dict"][task]["training_data"]["systems"] = [str(dest)]
+with Path("evaluation.json").open("x") as stream:
+    json.dump(cfg, stream, indent=2)
+PY
+mkdir cross &&
+DEVICE=cpu dp test -m model.ckpt-4.pt --task Water2 --train-data evaluation.json \
+    --data-task water_1 -d cross/details
 ```
 
-`Water2` selects the `water_2` weights. `--data-task water_1` selects
-the first task's frames independently. Expect one tested frame with
-finite errors. To check which dataset was read, use distinct system
-paths and confirm the reported path. In this example `Default` selects
-`water_1` when the model task is omitted. For meaningful comparisons
-use the matching reference labels for each head.
+`Water2` selects the `water_2` weights and task encoding. Check that the
+reported source is `evaluation/water_1`. The energy and force references
+must match original frame 0, and the predictions must match `water_2`
+on that frame. Run again without `--data-task water_1` and with a fresh
+prefix such as `-d cross/matched`. The source should be `evaluation/water_2`
+with the labels of original frame 1. Both new systems number their only
+frame 0, so check the source path and labels as well as the frame number.
 
-To replay steps 3 and 4, use a new directory under `water/`. Keep
-the original task order, source paths, data contents and shared
-references.
+Omitting `--task` selects `water_1` via `Default` in this example. If the
+same alias resolves to different names in the checkpoint and the JSON,
+the test requires an explicit data selection. For real tasks, verify
+that the model output and reference use compatible definitions and units.
 
-```bash
-(
-    mkdir replay &&
-    cp -R multitask.json datasets replay/ &&
-    cd replay &&
-    dp train multitask.json -o multitask.out.json --restart ../multitask/model.ckpt-2.pt
-)
-```
+## Resume all tasks
 
-Compare `replay/multitask.out` with steps 3 and 4 of the uninterrupted
-run, including which task was sampled. For multiple processes read
-`dp skills read deepmd-train references/distributed.md`.
-For single-head transfer or export, read `dp skills read deepmd-finetune`
+Stay in `water/` and follow **Replay a water update** in
+`dp skills read deepmd-train references/restart.md`. For this four-step
+run, replace `--restart model.ckpt-1.pt` with `--restart model.ckpt-2.pt`.
+Compare `replay/lcurve.out` with steps 3 and 4 of `lcurve.out`, including
+which task supplied each batch.
+
+For multiple processes read `dp skills read deepmd-train references/distributed.md`.
+To take one head into a new run or deployment, read `dp skills read deepmd-finetune`
 or `dp skills read deepmd-freeze`.

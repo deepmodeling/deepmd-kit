@@ -27,6 +27,8 @@ from ...cases.training.config import (
     normalize_model,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def _multi_task_input(model: dict, loss: dict) -> dict:
     tasks = model["model_dict"]

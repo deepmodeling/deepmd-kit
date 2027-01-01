@@ -5,11 +5,12 @@ import os
 
 from .binding import (
     Request,
+    Target,
     bind,
     build_entry,
 )
 
-__all__ = ["Request", "bind", "build_entry"]
+__all__ = ["Request", "Target", "bind", "build_entry"]
 
 # PyTorch reads the native logging threshold during initialization.
 os.environ.setdefault("TORCH_CPP_LOG_LEVEL", "ERROR")

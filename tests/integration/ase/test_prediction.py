@@ -1,168 +1,87 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared energy predictions in ASE and dpdata."""
+"""Physical response of a checkpoint through ASE."""
 
-from pathlib import (
-    Path,
-)
-
-import dpdata
 import numpy as np
 import pytest
 from ase import (
     Atoms,
 )
+from ase.calculators.calculator import (
+    PropertyNotImplementedError,
+)
 from ase.neighborlist import (
     NewPrimitiveNeighborList,
 )
 
-from deepmd.export.serialization import (
-    export_model_record,
-    serialize_from_file,
-)
-from deepmd.infer import (
-    DeepPot,
+from deepmd import (
+    infer,
 )
 from deepmd.integrations.ase import (
     DP,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 
-from ...cases.deployment.case import (
-    Case,
-    Result,
-    get_cases,
+from ...cases.paths import (
+    REFERENCE,
 )
 
 
-def _atoms(case: Case, frame: Result, calculator: DP) -> Atoms:
-    return Atoms(
-        np.array(case.type_map)[frame.atype].tolist(),
-        positions=frame.coord,
-        cell=frame.box,
-        calculator=calculator,
-        info={"fparam": frame.fparam, "aparam": frame.aparam},
-        pbc=frame.box is not None,
+def test_shear_at_fixed_fractional_coordinates() -> None:
+    """Voigt yz stress is the energy response to engineering shear per volume."""
+    atoms = Atoms(
+        "NC",
+        positions=[[1.1, 0.8, 0.5], [0, 0, 0]],
+        cell=[[12, 0, 0], [0.2, 12, 0], [0, 0, 12]],
+        pbc=True,
     )
-
-
-def _dpdata_system(case: Case, frame: Result) -> tuple[dpdata.System, np.ndarray]:
-    """Build a dpdata system with reversed atom names to verify remapping."""
-    types = case.ntypes - 1 - frame.atype
-    cell = (
-        np.zeros((3, 3), dtype=np.float64)
-        if frame.box is None
-        else np.asarray(frame.box, dtype=np.float64).reshape(3, 3)
-    )
-    system = dpdata.System(
-        data={
-            "coords": frame.coord[None, ...],
-            "cells": cell[None, ...],
-            "orig": np.zeros(3),
-            "atom_types": types.copy(),
-            "atom_names": case.type_map[::-1],
-            "atom_numbs": np.bincount(types).tolist(),
-            "nopbc": frame.box is None,
-        }
-    )
-    return system, types
-
-
-def _check_labels(case: Case, frame: Result, potential: DeepPot) -> None:
-    system, types = _dpdata_system(case, frame)
-    system.data["charge"] = np.zeros((1, len(types)))
-    labels = system.predict(potential, driver="dp")
-    for name in ("coords", "cells", "atom_types"):
-        assert not np.shares_memory(labels[name], system[name])
-    for data in (labels, system):
-        assert data["atom_names"] == case.type_map[::-1]
-        np.testing.assert_array_equal(data["atom_types"], types)
-    np.testing.assert_almost_equal(labels["energies"], frame.energy, case.places)
-    np.testing.assert_almost_equal(labels["forces"][0], frame.force, case.places)
-    np.testing.assert_almost_equal(
-        labels["virials"][0], frame.virial.reshape(3, 3), case.places
-    )
-
-
-@pytest.mark.parametrize("key", ["se_e2_a", "fparam_aparam"])
-def test_predict_reference_systems(key: str) -> None:
-    """One predictor handles ASE frames and dpdata's reversed type map."""
-    case = get_cases()[key]
-    neighbors = (
-        NewPrimitiveNeighborList(case.rcut, bothways=True) if key == "se_e2_a" else None
-    )
-    with DeepPot(case.get_model(".pte"), neighbor_list=neighbors) as potential:
-        calculator = DP(potential)
-        assert calculator.dp is potential
-        for frame in case.results:
-            atoms = _atoms(case, frame, calculator)
-            np.testing.assert_almost_equal(
-                atoms.get_potential_energy(), frame.energy[0], case.places
-            )
-            np.testing.assert_almost_equal(atoms.get_forces(), frame.force, case.places)
-            if case.dim_fparam or case.dim_aparam:
-                system, _ = _dpdata_system(case, frame)
-                system.data.update(fparam=frame.fparam[None], aparam=frame.aparam[None])
-                with pytest.raises(ValueError, match=r"DeepPot\.predict.*fparam"):
-                    system.predict(potential, driver="dp")
-            else:
-                _check_labels(case, frame, potential)
-
-
-def test_dpdata_frame_conditions() -> None:
-    """Only the occupied, fixed species participate in the model lookup."""
-    case = get_cases()["se_e2_a"]
-    system, types = _dpdata_system(case, case.results[0])
-    pair = system + system
-    with DeepPot(case.get_model(".pte")) as potential:
-        for field, values in (
-            ("charge_spin", np.array([[0, 1], [1, 2]])),
-            ("charge", 1),
-            ("multiplicity", np.array([1, 2])),
-            ("real_atom_types", np.stack((types, 1 - types))),
-        ):
-            pair.data[field] = values
-            with pytest.raises(ValueError, match=rf"DeepPot\.predict.*{field}"):
-                pair.predict(potential, driver="dp")
-            np.testing.assert_array_equal(pair["atom_types"], types)
-            np.testing.assert_array_equal(pair.data.pop(field), values)
-
-        hydrogen = system.remove_atom_names("O")
-        natoms = hydrogen.get_natoms()
-        expected = potential.predict(
-            hydrogen["coords"], hydrogen["cells"], [1] * natoms, output="energy"
+    path = REFERENCE / "pt_expt" / "hybrid.pt"
+    with infer.open_session(path, device="cpu") as session:
+        atoms.calc = DP(session)
+        expected = session.predict(
+            AtomicFrames(atoms.positions, [1, 0], pbc=True, cell=atoms.cell.array),
+            outputs=("energy", "force", "virial"),
         )
-        labels = hydrogen.predict(potential, driver="dp")
-        for data in (hydrogen, labels):
-            assert data["atom_names"] == ["H"]
-            assert data["atom_numbs"] == [natoms]
-            np.testing.assert_array_equal(data["atom_types"], 0)
-        np.testing.assert_allclose(labels["energies"], expected["energy"].ravel())
+        energy = atoms.get_potential_energy()
+        assert energy == pytest.approx(expected["energy"][0])
+        assert atoms.get_potential_energy(force_consistent=True) == energy
+        assert set(atoms.calc.results) == {"energy", "free_energy"}
+        np.testing.assert_allclose(atoms.get_forces(), expected["force"][0])
+        response = atoms.get_stress()[3] * atoms.get_volume()
+        assert abs(response) > 1e-5
+        assert response == pytest.approx(-expected["virial"][0, 1, 2])
+        cell = atoms.cell.copy()
+        for step in (1e-4, 1e-5):
+            delta = np.zeros((3, 3))
+            delta[1, 2] = delta[2, 1] = step / 2
+            atoms.set_cell(cell @ (np.eye(3) + delta), scale_atoms=True)
+            plus = atoms.get_potential_energy()
+            atoms.set_cell(cell @ (np.eye(3) - delta), scale_atoms=True)
+            minus = atoms.get_potential_energy()
+            assert (plus - minus) / (2 * step) == pytest.approx(response, abs=1e-8)
+        atoms.pbc = [True, True, False]
+        with pytest.raises(ValueError, match="fully periodic"):
+            atoms.get_forces()
+        atoms.pbc = False
+        atoms.cell[:] = 0
+        with pytest.raises(PropertyNotImplementedError):
+            atoms.get_stress()
+        assert np.isfinite(atoms.calc.get_property("virial", atoms)).all()
+        assert "stress" not in atoms.calc.results
 
-        hydrogen["atom_names"][0] = "C"
-        assert labels["atom_names"] == ["H"]
-        with pytest.raises(ValueError, match="Atom type 'C'"):
-            hydrogen.predict(potential, driver="dp")
 
-
-def test_frame_derivatives_without_atomic_virial(tmp_path: Path) -> None:
-    """Both clients can use a frame virial without an atomic decomposition."""
-    case = get_cases()["se_e2_a"]
-    no_av_path = tmp_path / "se_e2_a_no_av.pte"
-    export_model_record(
-        str(no_av_path),
-        serialize_from_file(case.get_model(".pte")),
-        do_atomic_virial=False,
-    )
-    with DeepPot(no_av_path) as potential:
-        calculator = DP(potential)
-        for frame in case.results:
-            _check_labels(case, frame, potential)
-            if frame.box is not None:
-                atoms = _atoms(case, frame, calculator)
-                virial = frame.virial.reshape(3, 3)
-                stress = -0.5 * (virial + virial.T) / atoms.get_volume()
-                np.testing.assert_almost_equal(
-                    atoms.get_stress(voigt=False), stress, case.places
-                )
-                np.testing.assert_almost_equal(
-                    atoms.get_forces(), frame.force, case.places
-                )
+def test_explicit_neighbor_list() -> None:
+    """A short one-way list must cover the whole potential after each rebuild."""
+    path = REFERENCE / "pt_expt" / "hybrid.pt"
+    atoms = Atoms("CN", positions=[[0, 0, 0], [1.25, 0, 0]], cell=[12] * 3, pbc=True)
+    neighbors = NewPrimitiveNeighborList(0.5, bothways=False)
+    with infer.open_session(path, device="cpu") as session:
+        calc = DP(session, neighbor_list=neighbors)
+        for periodic in (True, False):
+            atoms.pbc = periodic
+            atoms.calc = DP(session)
+            expected = atoms.get_forces()
+            atoms.calc = calc
+            np.testing.assert_allclose(atoms.get_forces(), expected, atol=1e-10)
+        assert neighbors.nupdates == 2

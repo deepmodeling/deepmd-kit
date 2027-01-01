@@ -14,7 +14,6 @@ from typing import (
 )
 from unittest.mock import (
     Mock,
-    patch,
 )
 
 import pytest
@@ -59,7 +58,7 @@ from .process import (
     run_in_process,
 )
 
-pytestmark = _GPU
+pytestmark = [pytest.mark.cuda_ci, _GPU]
 
 
 def _route_case(node_count: int) -> tuple[DescrptDPA4C, Any, torch.Tensor]:
@@ -386,9 +385,10 @@ def _route_model(
     return model
 
 
-def _frozen_route_kernels(directory: str) -> None:
+def _compiled_route_kernels(directory: str) -> None:
     """Check the exported table, deployment kernels and all live model outputs."""
     from torch._inductor import (
+        aoti_compile_and_package,
         aoti_load_package,
     )
 
@@ -396,11 +396,8 @@ def _frozen_route_kernels(directory: str) -> None:
         canonical_graph_from_rows,
         canonical_index_bytes,
     )
-    from deepmd.export import (
-        package,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.execution.programs.layout import (
+        CanonicalInputs,
     )
 
     os.environ["DP_CUDA_INFER"] = "2"
@@ -444,26 +441,22 @@ def _frozen_route_kernels(directory: str) -> None:
     default = _default_kernels(
         fitting_operator_arguments(route.fitting_networks[0]), node_count
     )
-    model.to("cpu")
+    named = dict(CanonicalInputs(*inputs).named_tensors())
     for name, table in (
         ("per-layer", _single_route(PER_LAYER)),
         ("rules", []),
     ):
         fitting_routes._ROUTE_TABLES[(workload, key)] = tuple(table)
         archive = os.path.join(directory, f"{name}.pt2")
-        # Inspect the very program compiled for deployment.
-        with patch.object(
-            package, "compile_lower_package", wraps=package.compile_lower_package
-        ) as compile_calls:
-            export_model_record(
-                archive,
-                {"model": model.serialize()},
-                do_atomic_virial=True,
-                lower_kind="dpa_canonical",
-                with_comm=False,
-            )
-        compile_calls.assert_called_once()
-        program = compile_calls.call_args.args[0]
+        traced = model.trace_canonical_graph(
+            named,
+            route=route.prepare_weights(snapshot=True),
+            do_atomic_virial=True,
+            tracing_mode="symbolic",
+            _allow_non_fake_inputs=True,
+        )
+        program = torch.export.export(traced, inputs, strict=False)
+        aoti_compile_and_package(program, package_path=archive)
         # The table is the ``fitting_routes`` argument of the schema; a call
         # that leaves it to its default of no table records none.
         schema = torch.ops.deepmd.dpa4c_canonical_compress_energy_force.default._schema
@@ -484,27 +477,23 @@ def _frozen_route_kernels(directory: str) -> None:
         torch.testing.assert_close(runner(*inputs), reference, rtol=0, atol=0)
 
 
-def test_the_measured_routes_reach_the_frozen_program(tmp_path: pathlib.Path) -> None:
+def test_the_measured_routes_reach_the_compiled_program(tmp_path: pathlib.Path) -> None:
     """AOTInductor must reproduce the model under each recorded route."""
-    run_in_process(_frozen_route_kernels, str(tmp_path))
+    run_in_process(_compiled_route_kernels, str(tmp_path))
 
 
-def test_canonical_freeze_autotune_failure(
+def test_canonical_autotune_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A failed benchmark preserves the default routes without hiding an unsupported fitting."""
-    from deepmd.dpmodel.serialization import (
-        CANONICAL_LOWER_KIND,
+    from deepmd.execution.contract import (
+        CanonicalStatus,
     )
-    from deepmd.execution.runtime import (
-        env,
-    )
-
-    from ...export.export_helpers import (
-        trace_model,
+    from deepmd.execution.kernels.launch.autotune import (
+        run_autotune,
     )
 
-    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
+    device = torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", {})
     tune = Mock(side_effect=RuntimeError("fitting benchmark unavailable"))
     monkeypatch.setattr(fitting_routes, "_tune_network", tune)
@@ -513,21 +502,17 @@ def test_canonical_freeze_autotune_failure(
     with caplog.at_level(
         logging.WARNING, logger="deepmd.execution.kernels.launch.autotune"
     ):
-        traced = trace_model(
-            {"model": model.serialize()}, lower_kind=CANONICAL_LOWER_KIND, aoti=True
-        )
+        route = resolve_canonical_lower(model, device=device)
+        run_autotune(model, device, route)
     tune.assert_called_once()
     assert "graph_fitting_routes" in caplog.text
     assert not fitting_routes._ROUTE_TABLES
-    assert traced.metadata["canonical_evaluator"] == "dpa4c"
+    assert route.evaluator == "dpa4c"
 
     unsupported = _route_model(n_blocks=2, channels=32, resnet_dt=True)
-    with pytest.raises(ValueError, match="resnet_dt"):
-        trace_model(
-            {"model": unsupported.serialize()},
-            lower_kind=CANONICAL_LOWER_KIND,
-            aoti=True,
-        )
+    rejected = resolve_canonical_lower(unsupported, device=device)
+    assert rejected.status is CanonicalStatus.REJECTED
+    assert "resnet_dt" in rejected.reason
     tune.assert_called_once()
 
 

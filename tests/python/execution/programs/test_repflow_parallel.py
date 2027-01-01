@@ -99,8 +99,17 @@ def _descriptor(name: str) -> DescrptDPA2 | DescrptDPA3:
     )
 
 
-@pytest.mark.parametrize("name", ["repformer", "repflow", "repflow-local"])
-@pytest.mark.parametrize("exchange", ["owner", "border"])
+@pytest.mark.parametrize(
+    ("exchange", "name"),
+    [
+        ("owner", "repformer"),
+        ("owner", "repflow"),
+        ("owner", "repflow-local"),
+        pytest.param("border", "repformer", marks=pytest.mark.native_ci),
+        pytest.param("border", "repflow", marks=pytest.mark.native_ci),
+        ("border", "repflow-local"),
+    ],
+)
 def test_halo_exchange(name: str, exchange: str) -> None:
     """Only features follow the owner, each image keeps its own displacement."""
     desc = _descriptor(name).to(DEVICE)
@@ -160,6 +169,7 @@ def test_halo_exchange(name: str, exchange: str) -> None:
     )
 
 
+@pytest.mark.native_cpu_ci
 def test_spin_dpa3_eager_parity() -> None:
     """A physical halo carries both sites as the spin changes at fixed geometry."""
     model = get_model(SPIN_DPA3_DATA).cpu().eval()

@@ -5,17 +5,14 @@ from __future__ import (
     annotations,
 )
 
-import logging
 import math
 import weakref
-from pathlib import (
-    Path,
+from contextlib import (
+    ExitStack,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
-    ClassVar,
-    Literal,
 )
 
 import numpy as np
@@ -23,36 +20,37 @@ from ase.calculators.calculator import (
     Calculator,
     PropertyNotImplementedError,
     all_changes,
-    equal,
+)
+from ase.calculators.singlepoint import (
+    SinglePointCalculator,
+)
+from ase.filters import (
+    Filter,
+)
+from ase.neighborlist import (
+    NewPrimitiveNeighborList,
 )
 from ase.outputs import (
     Properties,
     all_outputs,
 )
 
-try:
-    from ase.filters import (
-        Filter,
-    )
-except ModuleNotFoundError as exc:
-    if exc.name != "ase.filters":
-        raise
-    from ase.constraints import Filter
-
+from deepmd import (
+    infer,
+)
 from deepmd.dpmodel.charge_state import (
     charge_state_values,
 )
-from deepmd.infer import (
-    DeepPot,
-)
 from deepmd.integrations import (
+    POTENTIAL_OUTPUTS,
+    check_potential_outputs,
     check_type_index,
 )
-from deepmd.integrations.single_domain import (
-    open_single_model,
+from deepmd.integrations.freeze import (
+    freeze_potential,
 )
-from deepmd.pretrained import (
-    resolve_model_path,
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.virial import (
     stress_from_virial,
@@ -61,29 +59,38 @@ from deepmd.virial import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
+        Sequence,
+    )
+    from pathlib import (
+        Path,
     )
 
+    import torch
     from ase import (
         Atoms,
     )
-    from ase.neighborlist import (
-        NewPrimitiveNeighborList,
+
+    from deepmd.deploy.freezer import (
+        Artifact,
+    )
+    from deepmd.infer.session import (
+        Prepared,
+    )
+    from deepmd.quantities import (
+        ModelOutputs,
     )
 
 __all__ = ["DP", "SpinFilter"]
 
-log = logging.getLogger(__name__)
-
 _INFO_INPUTS = ("charge_spin", "fparam", "aparam")
-_PROPERTY_OUTPUTS: dict[str, str] = {
+_PROPERTY_OUTPUTS = {
     "energy": "energy",
     "free_energy": "energy",
     "forces": "force",
     "virial": "virial",
     "stress": "virial",
     "magnetic_forces": "force_mag",
-    "magnetic_mask": "mask_mag",
+    "magnetic_mask": "force_mag",
 }
 
 
@@ -103,177 +110,173 @@ def _atomic_parameters(atoms: Atoms) -> np.ndarray | None:
     return values
 
 
-class DP(Calculator):
-    """Evaluate a DeePMD-kit potential on an ASE structure.
+def _conditions(atoms: Atoms) -> dict[str, np.ndarray]:
+    conditions = {}
+    if (value := atoms.info.get("charge_spin")) is not None:
+        conditions["charge_spin"] = charge_state_values(value)
+    if (value := atoms.info.get("fparam")) is not None:
+        conditions["fparam"] = np.asarray(value)
+    if (value := _atomic_parameters(atoms)) is not None:
+        conditions["aparam"] = value
+    return conditions
 
-    The calculator accepts fully periodic or non-periodic structures.
-    Stress is available only for fully periodic structures.
-    Call ``calc.reset()`` after editing live model weights.
+
+class DP(Calculator):
+    """Evaluate a single periodic or open structure using a DeePMD potential.
 
     Supply ``charge_spin`` and ``fparam`` in ``atoms.info``. Use
     ``atoms.set_array("aparam", values)`` for atomic parameters that follow
     atoms when sliced. An ``atoms.info["aparam"]`` entry must already match
-    the current atom order. Spin models take one three-component initial
-    magnetic moment per atom.
+    the current atom order. Spin models take a three-component initial
+    magnetic moment per atom in μB.
 
     Parameters
     ----------
-    model : str, Path or DeepPot
-        Model path or an existing predictor. A predictor
-        retains its selected head, compilation and neighbor settings.
+    model : str, Path, torch.nn.Module or Session
+        Checkpoint, deployed program, selected model or borrowed session.
     label : str, optional
-        calculator label, by default "DP"
+        ASE calculator label.
     type_dict : dict[str, int], optional
-        Map chemical symbols to zero-based model type indices. The default
-        uses the model's element order.
+        Map symbols to zero-based model indices. Defaults to the model type map.
+    task : str, optional
+        Task to select. Named checkpoints require explicit selection for freezing.
+    device : str or torch.device, optional
+        Device for inference and, when requested, freezing.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Optional ASE neighbor list for bounded neighborhoods.
-    head : str or 0, optional
-        Name of a multi-task branch or 0 for the first branch.
-    nlist_backend : str, optional
-        Neighbor search for bounded neighborhoods.
-        The default ``"auto"`` selects an available accelerated search.
-        Explicit choices are ``"native"``, ``"vesin"`` and ``"nv"``.
-    neighbor_graph_method : str, optional
-        Graph search for models with full neighborhoods, by default
-        ``"auto"``. Single-frame CUDA inference prefers Vesin. Explicit
-        choices are ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"`` and ``"nv"``.
+        Dedicated list for Cartesian positions. The calculator updates
+        search coverage and both directions of each pair. The list controls
+        its own skin.
     neighbor_skin : float, optional
-        Additional search radius in ångströms, by default 1.0. Searches
-        that support caching can reuse candidate pairs between steps.
-        Set this value to zero to disable reuse. The model cutoff stays fixed.
+        Extra candidate search radius in Å on supporting targets.
     freeze : bool, optional
-        Export an eligible full-neighborhood ``.pt`` checkpoint to ``.pt2``
-        for single-process inference. The default, False, skips the export
-        step. Other models load directly regardless of this option.
-
-        Each evaluator keeps a private copy for its selected head. The
-        export replaces ``<checkpoint-stem>-ase_single.pt2`` beside the
-        checkpoint without affecting any private copies. For a symbolic
-        link, the link supplies the output directory and stem. The package omits
-        the separate communication program and uses DPA4C compression when
-        supported.
-
-    Examples
-    --------
-    Compute potential energy
-
-    >>> from ase import Atoms
-    >>> from deepmd.integrations.ase import DP
-    >>> water = Atoms(
-    ...     "H2O",
-    ...     positions=[(0.7601, 1.9270, 1), (1.9575, 1, 1), (1, 1, 1)],
-    ... )
-    >>> water.calc = DP(model="model.pt2")
-    >>> print(water.get_potential_energy())
-    >>> print(water.get_forces())
-
-    Run BFGS structure optimization
-
-    >>> from ase.optimize import BFGS
-    >>> dyn = BFGS(water)
-    >>> dyn.run(fmax=1e-6)
-    >>> print(water.get_positions())
+        Generate and use a deployment program from a source model.
+    destination : str or Path, optional
+        Deployment output path. Required for freezing an in-memory source.
+        File sources default to a sibling with the suffix ``-ase_single.pt2``
+        and the selected task name where applicable.
+    dynamic_charge_spin : bool, optional
+        Require the deployed program to accept changing electronic states.
+        This excludes tables fixed to one charge and multiplicity.
+    atoms : ase.Atoms, optional
+        Initial structure to attach to this calculator.
+    directory : str or Path, optional
+        ASE working directory.
     """
 
     name = "DP"
-    implemented_properties: ClassVar[list[str]] = [
-        "energy",
-        "free_energy",
-        "forces",
-        "virial",
-        "stress",
-    ]
 
     def __init__(
         self,
-        model: str | Path | DeepPot,
+        model: str | Path | torch.nn.Module | infer.Session,
         label: str = "DP",
         type_dict: dict[str, int] | None = None,
+        *,
+        task: str | None = None,
+        device: str | torch.device | None = None,
         neighbor_list: NewPrimitiveNeighborList | None = None,
-        head: str | Literal[0] | None = None,
-        nlist_backend: str = "auto",
+        neighbor_skin: float = 0.0,
         freeze: bool = False,
-        neighbor_graph_method: str = "auto",
-        neighbor_skin: float = 1.0,
-        **kwargs: Any,
+        destination: str | Path | None = None,
+        dynamic_charge_spin: bool = False,
+        atoms: Atoms | None = None,
+        directory: str | Path = ".",
     ) -> None:
-        self._repeated_requests: set[str] = set()
-        super().__init__(label=label, **kwargs)
-        if not math.isfinite(neighbor_skin) or neighbor_skin < 0:
-            raise ValueError(
-                f"neighbor_skin must be finite and non-negative, got {neighbor_skin}"
-            )
-        if isinstance(model, (str, Path)):
-            with open_single_model(
-                Path(resolve_model_path(model)),
-                head=head,
-                freeze=freeze,
-                interface="ASE",
-                hint="DP(..., freeze=True)",
-                logger=log,
-                neighbor_list=neighbor_list,
-                nlist_backend=nlist_backend,
-                neighbor_graph_method=neighbor_graph_method,
-                neighbor_skin=neighbor_skin,
-            ) as (potential, archive):
-                self._bind(potential, type_dict)
-                if archive is not None:
-                    weakref.finalize(self.dp.session, archive.directory.cleanup)
-        elif isinstance(model, DeepPot):
-            if (
-                head is not None
-                or freeze
-                or neighbor_list is not None
-                or nlist_backend != "auto"
-                or neighbor_graph_method != "auto"
-                or neighbor_skin != 1.0
-            ):
+        super().__init__(label=label, directory=directory)
+        self.neighbor_list = neighbor_list
+        if neighbor_list is not None:
+            if neighbor_skin or not isinstance(neighbor_list, NewPrimitiveNeighborList):
                 raise ValueError(
-                    "Pass a model path to configure the head, freezing or neighbor "
-                    "search. An existing DeepPot retains its own settings."
+                    "Use an ASE NewPrimitiveNeighborList with its own skin."
+                )
+            if not math.isfinite(neighbor_list.skin) or neighbor_list.skin < 0:
+                raise ValueError(
+                    "The ASE neighbor list requires a finite nonnegative skin."
+                )
+        self._snapshot: Atoms | None = None
+        self._cached_type_dict: dict[str, int] = {}
+        self._cached_numbers: np.ndarray | None = None
+        self._cached_types: np.ndarray | None = None
+        self.artifact: Artifact | None = None
+        if (destination is not None or dynamic_charge_spin) and not freeze:
+            raise ValueError("Deployment options require freeze=True.")
+        if isinstance(model, infer.Session):
+            if task is not None or device is not None or neighbor_skin or freeze:
+                raise ValueError(
+                    "A borrowed session retains its task, device and search."
                 )
             self._bind(model, type_dict)
         else:
-            raise TypeError(
-                f"Expected a model path or DeepPot, got {type(model).__name__}."
-            )
+            with ExitStack() as owned:
+                if freeze:
 
-    def _bind(self, potential: DeepPot, type_dict: dict[str, int] | None) -> None:
-        self.dp = potential
-        available = self.dp.available_outputs
-        self.implemented_properties = [
-            prop for prop, key in _PROPERTY_OUTPUTS.items() if key in available
-        ]
-        # A single pullback supplies both atomic and magnetic forces.
-        self._force_outputs = tuple(
-            key
-            for key in ("energy", "force", "force_mag", "mask_mag")
-            if key in available
+                    def accept(staged: Artifact) -> None:
+                        session = infer.open_session(
+                            staged.path,
+                            expected=staged.identity,
+                            device=device,
+                            neighbor_skin=neighbor_skin,
+                        )
+                        self._bind(owned.enter_context(session), type_dict)
+                        if neighbor_list is None:
+                            session.prepare(outputs=self._outputs)
+                        else:
+                            self._with_neighbors(self._outputs)
+
+                    self.artifact = freeze_potential(
+                        model,
+                        destination,
+                        task=task,
+                        host="ase",
+                        candidates=neighbor_skin > 0 or neighbor_list is not None,
+                        device=device,
+                        accept=accept,
+                        dynamic_charge_spin=dynamic_charge_spin,
+                    )
+                else:
+                    session = infer.open_session(
+                        model, task=task, device=device, neighbor_skin=neighbor_skin
+                    )
+                    self._bind(owned.enter_context(session), type_dict)
+                weakref.finalize(self, owned.pop_all().close)
+        if atoms is not None:
+            atoms.calc = self
+
+    def _bind(self, session: infer.Session, type_dict: dict[str, int] | None) -> None:
+        self._session = session
+        if self.neighbor_list is not None and session.has_virtual_sites:
+            raise ValueError(
+                "Use a model-managed search to cover displaced virtual sites."
+            )
+        self._outputs = tuple(
+            name
+            for name, spec in POTENTIAL_OUTPUTS.items()
+            if session.output_specs.get(name) == spec
         )
-        if type_dict:
-            ntypes = potential.get_ntypes()
-            for index in type_dict.values():
-                check_type_index(index, ntypes)
-            self.type_dict = type_dict
-        else:
-            self.type_dict = {
-                name: i for i, name in enumerate(potential.get_type_map())
-            }
+        if "energy" not in self._outputs:
+            raise ValueError("An ASE potential must provide scalar energies in eV.")
+        self.implemented_properties = [
+            prop for prop, name in _PROPERTY_OUTPUTS.items() if name in self._outputs
+        ]
+        self.type_dict = (
+            {name: index for index, name in enumerate(session.type_map)}
+            if type_dict is None
+            else type_dict.copy()
+        )
+        for value in self.type_dict.values():
+            check_type_index(value, len(session.type_map))
         self.ignored_changes = {"initial_charges"}
-        if not self.dp.has_spin:
+        if "spin" not in session.input_specs:
             self.ignored_changes.add("initial_magmoms")
-        self._snapshot: Atoms | None = None
-        self._cell: np.ndarray | None = None
-        self._volume = 0.0
-        self._cached_numbers: np.ndarray | None = None
-        self._cached_types: np.ndarray | None = None
-        self._cached_type_dict: dict[str, int] = {}
+
+    @property
+    def session(self) -> infer.Session:
+        """The selected task and device for this calculator."""
+        return self._session
 
     def reset(self) -> None:
-        """Clear cached properties and requests observed at fixed geometry."""
+        """Discard committed properties and their physical inputs."""
         super().reset()
-        self._repeated_requests.clear()
+        self._snapshot = None
 
     def _same_type_map(self) -> bool:
         """Distinguish integer indices from equal-valued floats and booleans."""
@@ -286,86 +289,30 @@ class DP(Calculator):
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
-        """Check the type map even when ASE requests the stored structure."""
-        if atoms is None and not self._same_type_map():
+        """Check the map and borrowed weights even for the stored structure."""
+        if atoms is None and (self.session.borrowed or not self._same_type_map()):
             atoms = self.atoms
         return super().get_property(name, atoms, allow_calculation)
 
     def export_properties(self) -> Properties:
-        """Export ASE fields while retaining DeePMD extensions in results."""
-        return Properties(
-            {key: value for key, value in self.results.items() if key in all_outputs}
-        )
+        """Expose ASE properties while retaining DeePMD extensions in results."""
+        return Properties({k: v for k, v in self.results.items() if k in all_outputs})
 
     def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
-        """Compare the physical inputs, including frame and atomic parameters."""
-        previous = self.atoms
-        if previous is None:
+        """Compare geometry, model indices, magnetic moments and conditions."""
+        if self.atoms is None:
             return all_changes.copy()
-        changes = []
-        for name in all_changes:
-            if name in self.ignored_changes:
-                continue
-            if name in ("pbc", "cell"):
-                old, new = getattr(previous, name), getattr(atoms, name)
-            else:
-                old, new = previous.arrays.get(name), atoms.arrays.get(name)
-            if old is new or np.array_equal(old, new):
-                continue
-            if (
-                old is None
-                or new is None
-                or old.shape != new.shape
-                or (
-                    np.size(old)
-                    and abs(
-                        float(np.asarray(old).flat[0]) - float(np.asarray(new).flat[0])
-                    )
-                    > tol
-                )
-                or not equal(old, new, atol=tol)
-            ):
-                changes.append(name)
+        changes = super().check_state(atoms, tol)
         if not self._same_type_map() and "numbers" not in changes:
             changes.append("numbers")
+        previous, current = _conditions(self.atoms), _conditions(atoms)
         for name in _INFO_INPUTS:
-            if name == "aparam":
-                old, new = _atomic_parameters(previous), _atomic_parameters(atoms)
-            else:
-                old, new = previous.info.get(name), atoms.info.get(name)
-            if name == "charge_spin" and old is not None and new is not None:
-                new = charge_state_values(new)
-            if old is not new and not np.array_equal(old, new):
+            if not np.array_equal(previous.get(name), current.get(name)):
                 changes.append(name)
+        # A borrowed model's buffers may change without a version counter.
+        if self.session.borrowed:
+            changes.append("model")
         return changes
-
-    def _store_atoms(self, atoms: Atoms) -> None:
-        """Keep an independent ASE snapshot when get_property clears self.atoms."""
-        saved = self._snapshot
-        if (
-            saved is None
-            or type(saved) is not type(atoms)
-            or len(saved) != len(atoms)
-            or atoms.constraints
-            or saved.constraints
-        ):
-            saved = atoms.copy()
-            self._snapshot = saved
-        elif saved is not atoms:
-            saved.cell[:] = atoms.cell
-            saved.pbc = atoms.pbc
-            saved.set_celldisp(atoms.get_celldisp())
-            saved.info = atoms.info.copy()
-            for key in saved.arrays.keys() - atoms.arrays.keys():
-                del saved.arrays[key]
-            for key, value in atoms.arrays.items():
-                buf = saved.arrays.get(key)
-                if buf is None or buf.shape != value.shape or buf.dtype != value.dtype:
-                    saved.arrays[key] = value.copy()
-                else:
-                    np.copyto(buf, value)
-        self._copy_parameters(saved)
-        self.atoms = saved
 
     @staticmethod
     def _copy_parameters(atoms: Atoms) -> None:
@@ -380,158 +327,171 @@ class DP(Calculator):
         self._copy_parameters(atoms)
         return atoms
 
-    def calculate(
-        self,
-        atoms: Atoms | None = None,
-        properties: list[str] = ["energy", "forces", "virial"],
-        system_changes: list[str] = all_changes,
-    ) -> None:
-        """Evaluate one structure and cache the requested ASE properties.
-
-        Parameters
-        ----------
-        atoms : Atoms, optional
-            atoms object to run the calculation on, by default None
-        properties : list[str], optional
-            Energy alone skips derivatives on a live model. A force request
-            also caches the energy. Stress and virial need a lattice derivative.
-        system_changes : list[str], optional
-            Changes relative to the previous evaluation. Properties requested
-            successively at fixed geometry are evaluated together on later steps.
-        """
-        # Align self.atoms with the owner of self.results before any failure path
-        # can raise, including when ASE's get_property pre-populates self.atoms.
-        if atoms is not None:
-            if not self.results:
-                self.atoms = None
-            elif self._snapshot is not None:
-                self.atoms = self._snapshot
-
-        unsupported = [
-            name for name in properties if name not in self.implemented_properties
-        ]
-        if unsupported:
-            raise PropertyNotImplementedError(
-                f"{unsupported[0]} property not implemented"
+    def _frames(self, atoms: Atoms, periodic: bool) -> AtomicFrames:
+        if (
+            self._cached_types is None
+            or not self._same_type_map()
+            or not np.array_equal(self._cached_numbers, atoms.numbers)
+        ):
+            for index in self.type_dict.values():
+                check_type_index(index, len(self.session.type_map))
+            types = np.fromiter(
+                (self.type_dict[name] for name in atoms.get_chemical_symbols()),
+                dtype=np.int64,
+                count=len(atoms),
             )
-
-        target = self.atoms if atoms is None else atoms
-        if target is None:
-            raise ValueError("Supply atoms before requesting calculator properties.")
-        pbc = target.pbc
-        periodic_axes = np.count_nonzero(pbc)
-        if periodic_axes not in (0, 3):
-            raise ValueError(
-                "The ASE calculator requires a fully periodic or non-periodic "
-                f"structure, got pbc={pbc.tolist()}."
-            )
-        if not periodic_axes and "stress" in properties:
-            raise PropertyNotImplementedError(
-                "Stress is only available for fully periodic structures."
-            )
-
-        spin = None
-        if self.dp.has_spin:
-            moments = target.get_initial_magnetic_moments()
-            if moments.shape != (len(target), 3):
+        else:
+            types = self._cached_types
+        conditions = _conditions(atoms)
+        if "spin" in self.session.input_specs:
+            moments = atoms.get_initial_magnetic_moments()
+            if moments.shape != (len(atoms), 3):
                 raise ValueError(
                     "Set one three-component initial magnetic moment per atom."
                 )
-            spin = moments[None, ...]
-
-        coord = target.positions.reshape(1, -1)
-        if not periodic_axes:
-            cell = None
-            volume = 0.0
-        elif self._cell is not None and np.array_equal(self._cell, target.cell.array):
-            cell = self._cell
-            volume = self._volume
-        else:
-            volume = 0.0
-            cell = target.cell.array.copy()
-
-        numbers = target.numbers
-        if (
-            self._cached_types is not None
-            and np.array_equal(numbers, self._cached_numbers)
-            and self._same_type_map()
-        ):
-            atype = self._cached_types
-        else:
-            ntypes = self.dp.get_ntypes()
-            for index in self.type_dict.values():
-                check_type_index(index, ntypes)
-            atype = np.fromiter(
-                (self.type_dict[symbol] for symbol in target.get_chemical_symbols()),
-                dtype=np.int32,
-                count=len(numbers),
-            )
-
-        # ASE asks for one property at a time. Optimizers often request
-        # forces after energy, or stress after forces, at the same geometry.
-        # Keep these requests together on subsequent steps until reset.
-        requested = self._repeated_requests.union(properties)
-        if not periodic_axes:
-            requested.discard("stress")
-        if requested <= {"energy", "free_energy", "magnetic_mask"}:
-            output = (
-                ("energy", "mask_mag") if "magnetic_mask" in requested else ("energy",)
-            )
-        elif "stress" in requested or "virial" in requested:
-            output = (*self._force_outputs, "virial")
-            if cell is not None and not volume:
-                volume = target.get_volume()
-                if not math.isfinite(volume) or volume <= 0:
-                    raise ValueError("Stress requires a finite, nonzero cell volume.")
-        else:
-            output = self._force_outputs
-        outputs = self.dp.predict(
-            coords=coord,
-            cells=cell,
-            atom_types=atype,
-            output=output,
-            charge_spin=target.info.get("charge_spin"),
-            fparam=target.info.get("fparam"),
-            aparam=_atomic_parameters(target),
-            spin=spin,
+            conditions["spin"] = moments
+        return AtomicFrames(
+            atoms.positions,
+            types,
+            type_map=self.session.type_map,
+            cell=atoms.cell.array if periodic else None,
+            pbc=periodic,
+            conditions=conditions,
         )
 
-        energy = outputs["energy"][0, 0]
-        results: dict[str, Any] = {
-            "energy": energy,
-            # ASE uses free_energy for force-consistent optimization.
-            "free_energy": energy,
-        }
-        if "force" in outputs:
-            results["forces"] = outputs["force"][0]
-        if "force_mag" in outputs:
-            results["magnetic_forces"] = outputs["force_mag"][0]
-        if "mask_mag" in outputs:
-            results["magnetic_mask"] = outputs["mask_mag"].reshape(-1).astype(bool)
-        if "virial" in outputs:
-            virial = outputs["virial"][0].reshape(3, 3)
-            results["virial"] = virial
-            if cell is not None:
-                stress = stress_from_virial(symmetric_part(virial), volume)
-                results["stress"] = stress.flat[[0, 4, 8, 5, 2, 1]]
+    def _with_neighbors(self, outputs: tuple[str, ...]) -> Prepared:
+        from deepmd.execution import (
+            Target,
+        )
 
-        if not system_changes and self.results:
-            self._repeated_requests.update(properties)
-        self._cell = cell
-        self._volume = volume
-        if atype is not self._cached_types:
-            self._cached_types = atype
-            self._cached_numbers = numbers.copy()
+        return self.session.prepare(
+            outputs=outputs, target=Target(self.session.device, "candidates")
+        )
+
+    def _predict(self, frames: AtomicFrames, names: tuple[str, ...]) -> ModelOutputs:
+        if self.neighbor_list is None:
+            return self.session.predict(frames, outputs=names)
+
+        import torch
+
+        from deepmd.device import (
+            host_tensor,
+        )
+        from deepmd.dpmodel.neighbor.graph.ase_builder import (
+            ase_candidates,
+        )
+        from deepmd.infer.arrays import (
+            HostResults,
+            bind_frames,
+            device_frames,
+        )
+
+        session = self.session
+        evaluate = self._with_neighbors(names)
+        unknown = frames.conditions.keys() - session.input_specs.keys()
+        if unknown:
+            raise ValueError(f"Unknown model conditions {sorted(unknown)}")
+        frames = bind_frames(
+            frames,
+            session.type_map,
+            evaluate.frame_requirements,
+            session.default_values.get,
+        )
+        precision = np.float64 if session.precision == torch.float64 else np.float32
+        centers, sources, _, shifts, _ = ase_candidates(
+            self.neighbor_list,
+            frames.positions.astype(precision, copy=False),
+            frames.atom_types,
+            None if frames.cell is None else frames.cell.astype(precision, copy=False),
+            session.cutoff,
+        )
+        counts = np.bincount(centers, minlength=len(frames.positions))
+        offsets = np.r_[0, counts.cumsum()]
+        result = evaluate(
+            device_frames(
+                frames,
+                frames.pbc,
+                session.device,
+                session.precision,
+                evaluate.frame_requirements.conditions,
+            ),
+            offsets=host_tensor(offsets, device=session.device, dtype=torch.int64),
+            source=host_tensor(sources, device=session.device, dtype=torch.int64),
+            image_shifts=host_tensor(shifts, device=session.device, dtype=torch.int64),
+        )
+        host = HostResults(frames)
+        host.put(slice(0, 1), result)
+        return host.result()
+
+    def calculate(
+        self,
+        atoms: Atoms | None = None,
+        properties: Sequence[str] = ("energy", "forces", "virial"),
+        system_changes: Sequence[str] = all_changes,
+    ) -> None:
+        """Evaluate and commit a complete set of properties for one structure."""
+        # ASE can prepopulate self.atoms before a missing property is evaluated.
+        # Until the whole request succeeds, keep the owner of the current results.
+        self.atoms = self._snapshot if self.results else None
+        target = self.atoms if atoms is None else atoms
+        if target is None:
+            raise ValueError("Supply atoms before requesting calculator properties.")
+        for name in properties:
+            if name not in self.implemented_properties:
+                raise PropertyNotImplementedError(f"{name} property not implemented")
+        periodic = bool(target.pbc.all())
+        if not periodic and target.pbc.any():
+            raise ValueError("ASE requires a fully periodic or non-periodic structure.")
+        if not periodic and "stress" in properties:
+            raise PropertyNotImplementedError(
+                "Stress requires a fully periodic structure."
+            )
+
+        frames = self._frames(target, periodic)
+        required = {_PROPERTY_OUTPUTS[prop] for prop in properties}
+        names = tuple(name for name in self._outputs if name in required)
+        result = self._predict(frames, names)
+        check_potential_outputs(result, names)
+        values = _properties(result, target)
+        if not system_changes and not self.session.borrowed:
+            values = self.results | values
+        snapshot = target.copy()
+        self._copy_parameters(snapshot)
+        if frames.atom_types is not self._cached_types:
+            self._cached_types = frames.atom_types
+            self._cached_numbers = target.numbers.copy()
             self._cached_type_dict = self.type_dict.copy()
-        self._store_atoms(target)
-        self.results = results
+        self.atoms = self._snapshot = snapshot
+        self.results = values
+
+
+def _properties(result: ModelOutputs, atoms: Atoms) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    if "energy" in result:
+        values["energy"] = values["free_energy"] = result["energy"][0]
+    if "force" in result:
+        values["forces"] = result["force"][0]
+    if "force_mag" in result:
+        mask = result.valid("force_mag")[0]
+        values["magnetic_mask"] = mask
+        values["magnetic_forces"] = np.where(mask[:, None], result["force_mag"][0], 0)
+    if "virial" in result:
+        virial = result["virial"][0]
+        values["virial"] = virial
+        if atoms.pbc.all():
+            volume = atoms.get_volume()
+            if not math.isfinite(volume) or volume <= 0:
+                raise ValueError("Stress requires a finite, nonzero cell volume.")
+            stress = stress_from_virial(symmetric_part(virial), volume)
+            values["stress"] = stress.flat[[0, 4, 8, 5, 2, 1]]
+    return values
 
 
 class SpinFilter(Filter):
     """Relax magnetic moments and optionally atomic positions at fixed cell.
 
     In joint mode, fmax bounds both maximum vector norms: atomic force in
-    eV/angstrom and magnetic force in eV per model spin unit. Rebuild the
+    eV/angstrom and magnetic force in eV/μB. Rebuild the
     filter and optimizer whenever the set of magnetic atoms changes.
     """
 
@@ -555,36 +515,37 @@ class SpinFilter(Filter):
     def __len__(self) -> int:
         return self._ncoords + super().__len__()
 
-    def _pack(
-        self,
-        get_atomic: Callable[..., np.ndarray],
-        magnetic: np.ndarray,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        if self._ncoords:
-            return np.concatenate((get_atomic(**kwargs), magnetic))
-        return magnetic
-
-    def _check_active_atoms(self) -> None:
+    def _active_results(self) -> dict[str, Any]:
+        """Read one calculation for the active rows and both force arrays."""
         if not np.array_equal(self.atoms.numbers, self._numbers):
             raise ValueError(
                 "The atomic order changed. Rebuild the SpinFilter and optimizer."
             )
         if not np.array_equal(self.atoms.cell, self._cell):
             raise ValueError("The cell changed. Rebuild the SpinFilter and optimizer.")
-        mask = self.atoms.calc.get_property("magnetic_mask", self.atoms)
+        calc = self.atoms.calc
+        names = ("magnetic_mask", "magnetic_forces")
+        if self._ncoords:
+            names += ("forces",)
+        if calc.calculation_required(self.atoms, names):
+            calc.calculate(self.atoms, properties=names)
+        mask = calc.results["magnetic_mask"]
         if not np.array_equal(mask, self.index):
             raise ValueError(
                 "The magnetic atoms changed. Rebuild the SpinFilter and optimizer."
             )
 
+        return calc.results
+
     def get_positions(self) -> np.ndarray:
-        self._check_active_atoms()
+        self._active_results()
         moments = self.atoms.get_initial_magnetic_moments()[self.index]
-        return self._pack(self.atoms.get_positions, moments)
+        if self._ncoords:
+            return np.concatenate((self.atoms.get_positions(), moments))
+        return moments
 
     def set_positions(self, positions: np.ndarray, **kwargs: Any) -> None:
-        self._check_active_atoms()
+        self._active_results()
         if self._ncoords:
             self.atoms.set_positions(positions[: self._ncoords], **kwargs)
         moments = self.atoms.get_initial_magnetic_moments()
@@ -593,7 +554,16 @@ class SpinFilter(Filter):
 
     positions = property(get_positions, set_positions)
 
-    def get_forces(self, **kwargs: Any) -> np.ndarray:
-        self._check_active_atoms()
-        magnetic = self.atoms.calc.get_property("magnetic_forces", self.atoms)
-        return self._pack(self.atoms.get_forces, magnetic[self.index], **kwargs)
+    def get_forces(self, apply_constraint: bool = True, md: bool = False) -> np.ndarray:
+        results = self._active_results()
+        magnetic = results["magnetic_forces"][self.index]
+        if not self._ncoords:
+            return magnetic
+        forces = results["forces"]
+        if self.atoms.constraints and apply_constraint:
+            # ASE applies position constraints to a force snapshot. Asking the
+            # live calculator again could mix two evaluations of borrowed weights.
+            snapshot = self.atoms.copy()
+            snapshot.calc = SinglePointCalculator(snapshot, forces=forces)
+            forces = snapshot.get_forces(md=md)
+        return np.concatenate((forces, magnetic))

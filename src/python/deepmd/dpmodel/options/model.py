@@ -271,6 +271,8 @@ def _model_fields(*, multi_task: bool) -> list[Argument]:
             "finetune_head",
             str,
             optional=True,
+            extra_check=lambda name: bool(name.strip()),
+            extra_check_errmsg="Expected a nonempty source task name or alias.",
             doc=(
                 "Set the source for each multi-task fine-tuning branch. When omitted, "
                 "a same-name task retains its fitting head and bias. Other tasks use "
@@ -284,6 +286,8 @@ def _model_fields(*, multi_task: bool) -> list[Argument]:
             list[str],
             optional=True,
             default=defaults["model_branch_alias"],
+            extra_check=lambda aliases: all(name.strip() for name in aliases),
+            extra_check_errmsg="Expected nonempty task aliases.",
             doc=(
                 "Alternative names for this task. Exact matches take precedence. "
                 "Case-insensitive matches must select a single task. "
@@ -296,6 +300,8 @@ def _model_fields(*, multi_task: bool) -> list[Argument]:
             str,
             optional=True,
             default=defaults["task"],
+            extra_check=lambda name: name is None or bool(name.strip()),
+            extra_check_errmsg="Expected a nonempty task name.",
             doc=(
                 "Name of the single-task source for fine-tuning. "
                 "The name ``Default`` also selects this model. "

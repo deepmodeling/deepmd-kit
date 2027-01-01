@@ -1,0 +1,19 @@
+@PACKAGE_INIT@
+
+block()
+  file(REAL_PATH "${PACKAGE_PREFIX_DIR}" prefix)
+  if(TARGET DeePMD::c)
+    get_target_property(previous DeePMD::c DEEPMD_PREFIX)
+    if(NOT previous STREQUAL prefix)
+      message(FATAL_ERROR "DeePMD::c already uses ${previous}, cannot select ${prefix}.")
+    endif()
+  else()
+    file(READ "${prefix}/share/deepmd/native.json" record)
+    string(JSON build_id GET "${record}" build_id)
+    include("${CMAKE_CURRENT_LIST_DIR}/DeePMDTargets.cmake")
+    set_target_properties(DeePMD::c PROPERTIES
+      DEEPMD_PREFIX "${prefix}"
+      INTERFACE_COMPILE_DEFINITIONS "DP_BUILD_ID=\"${build_id}\"")
+  endif()
+endblock()
+check_required_components(DeePMD)

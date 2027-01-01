@@ -111,6 +111,19 @@ class TypeEmbeddingBlock(DescriptorBlock):
 
     _pair_exclusions_cls = PairExclusions
     _table_context = staticmethod(nullcontext)
+    _vacancy_channels = slice(None)
+
+    def uses_first_atom_type(self) -> bool:
+        """Whether a mixed vacancy reads a type with a nonzero coefficient.
+
+        Smooth strip gates vanish at a vacant slot. When every relevant
+        mean vanishes the normalized zero geometry contributes nothing.
+        Resolve this once with the selected statistics before evaluation.
+        """
+        if self.ntypes == 1 or (self.tebd_input_mode == "strip" and self.smooth):
+            return False
+        xp = array_api_compat.array_namespace(self.mean)
+        return bool(xp.any(self.mean[..., self._vacancy_channels] != 0))
 
     def _init_environment(
         self,
@@ -305,7 +318,15 @@ def vacant_neighbor_types(graph: NeighborGraph, atype: Array, owner: Array) -> A
         return xp.full_like(owner, graph.selection.vacant_type, dtype=atype.dtype)
     offsets = xp.cumulative_sum(graph.n_node, include_initial=True)
     frames = xp.searchsorted(offsets[1:-1], owner, side="right")
-    return xp_take_rows(atype, xp_take_rows(offsets, frames))
+    first = xp_take_rows(offsets, frames)
+    if graph.selection is not None and graph.selection.first_atom_type is not None:
+        # Isolated reference frames follow the physical frames. Each one
+        # keeps its own element even when the domain has no physical rows.
+        supplied = xp.astype(graph.selection.first_atom_type, atype.dtype, copy=False)
+        count = supplied.shape[0]
+        indices = xp.where(frames < count, frames, first + count)
+        return xp_take_rows(xp.concat((supplied, atype)), indices)
+    return xp_take_rows(atype, first)
 
 
 def refresh_type_table(descriptor: Any, block: TypeEmbeddingBlock) -> None:

@@ -1,47 +1,42 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Offline access to packaged guides, data and runnable examples."""
+"""Offline access to installed guides and runnable examples."""
 
+import json
 import os
-import re
 import shutil
 import subprocess
 import sys
+from importlib.metadata import (
+    PathDistribution,
+)
 from pathlib import (
     Path,
 )
+from typing import (
+    BinaryIO,
+)
 
-import numpy as np
 import pytest
 
 from deepmd import (
     resources,
 )
-from deepmd.cli import (
-    skills,
-)
 from deepmd.cli.main import (
     main,
-)
-from tools.build_backend.config import (
-    read_pyproject,
-)
-
-from ...cases.paths import (
-    REPO_ROOT,
 )
 
 pytestmark = pytest.mark.cpu_ci
 
 
 def test_read_offline(tmp_path: Path) -> None:
-    """Reading an installed guide needs neither a runtime nor a home cache."""
+    """The CLI uses the installed index without a runtime or a home cache."""
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import sys; from deepmd.cli.main import main; "
             "main(['skills', 'list']); main(['skills', 'read', 'deepmd-train']); "
-            "assert 'torch' not in sys.modules",
+            "assert 'torch' not in sys.modules and 'yaml' not in sys.modules",
         ],
         cwd=tmp_path,
         env={**os.environ, "HOME": str(tmp_path)},
@@ -49,181 +44,107 @@ def test_read_offline(tmp_path: Path) -> None:
         text=True,
         check=True,
     )
-    guide = (REPO_ROOT / "skills" / "deepmd-train" / "SKILL.md").read_text(
+    guide = resources.resource("_skills/deepmd-train/SKILL.md").read_text(
         encoding="utf-8"
     )
     assert result.stdout.endswith(guide)
-    listing = dict(
-        line.split(maxsplit=1)
-        for line in result.stdout.removesuffix(guide).splitlines()
-    )
-    assert listing["deepmd-train"]
-    assert listing["deepmd-freeze"]
+    lines = result.stdout.removesuffix(guide).splitlines()
+    assert lines == sorted(lines)
+    assert any(line.startswith("dp skills read deepmd-train  ") for line in lines)
     assert not list(tmp_path.iterdir())
 
 
-def test_resource_locations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
-) -> None:
-    """The installed guide takes precedence over a source checkout."""
-    package = tmp_path / "src" / "python" / "deepmd"
-    package.mkdir(parents=True)
-    monkeypatch.setattr(resources, "__file__", str(package / "skills.py"))
-    (tmp_path / "pyproject.toml").touch()
-    for action in (["list"], ["read", "deepmd-train"], ["example", "water"]):
-        with pytest.raises(SystemExit) as error:
-            main(["skills", *action])
-        assert error.value.code == 2
-        captured = capsys.readouterr()
-        assert not captured.out
-        assert "installation or source checkout" in captured.err
-        assert "Traceback" not in captured.err
+@pytest.fixture
+def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    metadata = tmp_path / "deepmd_kit-4.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: deepmd-kit\nVersion: 4.0\n")
+    monkeypatch.setattr(
+        resources, "distribution", lambda name: PathDistribution(metadata)
+    )
+    package = tmp_path / "deepmd"
+    guide = package / "_skills/guide"
+    guide.mkdir(parents=True)
+    index = {
+        "guides": {
+            "guide": {
+                "description": "Read this.",
+                "files": ["SKILL.md", "references/page.md"],
+            }
+        },
+        "examples": {"water": ["quickstart/README.md", "data/sample"]},
+    }
+    (guide.parent / "index.json").write_text(json.dumps(index))
+    return package
 
-    for root, text in ((tmp_path / "skills", "source"), (package / "_skills", "wheel")):
-        guide = root / "guide"
-        guide.mkdir(parents=True)
-        (guide / "SKILL.md").write_text(text)
-        assert skills.read_skill("guide") == text
 
-
-def test_reference_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reference_paths(package: Path) -> None:
+    """A listed guide is discoverable even if one of its pages is missing."""
+    assert list(resources.list_skills()) == [("guide", "Read this.")]
+    with pytest.raises(ValueError, match=r"4\.0.*SKILL\.md"):
+        resources.read_skill("guide")
+    guide = package / "_skills/guide"
+    (guide / "SKILL.md").write_text("installed")
+    (guide / "private").write_text("unlisted")
+    assert resources.read_skill("guide") == "installed"
     for name, path in (
-        ("../deepmd-train", "SKILL.md"),
-        ("missing", "SKILL.md"),
-        ("deepmd-train", "../README.md"),
-        ("deepmd-train", "/etc/passwd"),
-        ("deepmd-train", "..\\README.md"),
-        ("deepmd-train", "C:/file"),
-        ("deepmd-train", "SKILL.md\0"),
+        ("../guide", "SKILL.md"),
+        ("guide", "private"),
+        ("guide", "references/../SKILL.md"),
+        ("guide", str(guide / "SKILL.md")),
+        ("guide", "references\\page.md"),
     ):
         with pytest.raises(ValueError):
-            skills.read_skill(name, path)
-
-    package = tmp_path / "package"
-    guide = package / "_skills" / "guide"
-    guide.mkdir(parents=True)
-    (guide / "SKILL.md").write_text("guide")
-    private = tmp_path / "private.txt"
-    private.write_text("outside")
-    alias = tmp_path / "alias"
-    alias.symlink_to(package, target_is_directory=True)
-    monkeypatch.setattr(resources, "__file__", str(alias / "skills.py"))
-    assert skills.read_skill("guide") == "guide"
-    (guide / "escape.md").symlink_to(private)
-    with pytest.raises(ValueError):
-        skills.read_skill("guide", "escape.md")
+            resources.read_skill(name, path)
+    (guide / "references").mkdir()
+    (guide / "references/page.md").symlink_to(guide.parent / "index.json")
+    with pytest.raises(ValueError, match=r"page\.md"):
+        resources.read_skill("guide", "references/page.md")
 
 
 def test_water_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The offline copy contains the water workflows and preserves user changes."""
+    """The installed water workflow is independent of the original files."""
     monkeypatch.chdir(tmp_path)
     main(["skills", "example", "water"])
-    source = REPO_ROOT / "examples"
-    includes = read_pyproject()["tool"]["scikit-build"]["sdist"]["include"]
-    expected = {
-        name.removeprefix("/examples/")
-        for name in includes
-        if name.startswith("/examples/")
-    }
     water = Path("water")
-    files = [p for p in water.rglob("*") if p.is_file()]
-    assert {p.relative_to(water).as_posix() for p in files} == expected
-    for path in files:
-        assert path.read_bytes() == (source / path.relative_to(water)).read_bytes()
+    index = json.loads(resources.resource("_skills/index.json").read_bytes())
+    files = {p.relative_to(water).as_posix() for p in water.rglob("*") if p.is_file()}
+    assert files == set(index["examples"]["water"])
+    for name in files:
+        assert (water / name).read_bytes() == resources.resource(
+            f"_examples/{name}"
+        ).read_bytes()
     guide = water / "quickstart/README.md"
     guide.write_text("user notes")
     with pytest.raises(SystemExit) as error:
         main(["skills", "example", "water"])
     assert error.value.code == 2
     assert guide.read_text() == "user notes"
-
-
-def test_water_restart_and_details(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The installed workflow preserves predictions across restart and export."""
-    from deepmd.infer import (
-        DeepPot,
+    assert (
+        resources.resource("_examples/quickstart/README.md").read_text() != "user notes"
     )
 
-    # Each CLI invocation owns its logging handlers and random streams.
-    def dp(*args: str) -> None:
-        subprocess.run([sys.executable, "-m", "deepmd", *args], check=True)
 
-    monkeypatch.chdir(tmp_path)
-    dp("skills", "example", "water")
-    monkeypatch.chdir("water")
-    train = ["train", "quickstart/dpa4c.json"]
-    dp(*train)
-    curve = np.loadtxt("lcurve.out")
-    np.testing.assert_array_equal(curve[:, 0], [1, 2])
-    assert np.isfinite(curve).all()
-    # Replay into a fresh example, keeping a curve with a later row to
-    # verify that the checkpoint alone determines where training resumes.
-    original_run = Path.cwd()
-    replay = tmp_path / "replay"
-    replay.mkdir()
-    monkeypatch.chdir(replay)
-    dp("skills", "example", "water")
-    monkeypatch.chdir("water")
-    shutil.copyfile(original_run / "model.ckpt-2.pt", "selected.pt")
-    shutil.copyfile(original_run / "lcurve.out", "lcurve.out")
-    dp(*train, "--restart", str(original_run / "model.ckpt-1.pt"))
-    resumed_curve = np.loadtxt("lcurve.out")
-    np.testing.assert_array_equal(resumed_curve[:, 0], [1, 2, 2])
-    np.testing.assert_allclose(resumed_curve[-1], curve[-1])
-    assert Path("model.ckpt-2.pt").is_file()
+def test_incomplete_example(package: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject an incomplete source before creating any destination entries."""
+    parent = package.parent
+    water = parent / "water"
+    source = package / "_examples"
+    (source / "quickstart").mkdir(parents=True)
+    (source / "quickstart/README.md").write_text("example")
+    with pytest.raises(ValueError, match="sample"):
+        resources.copy_example("water", parent)
+    assert not water.exists()
+    (source / "data").mkdir()
+    (source / "data/sample").write_text("water")
 
-    # Each frame must reach the same detail file even across chunk boundaries.
-    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "192")
-    guide = skills.read_skill(
-        "deepmd-python-inference", "references/held-out-evaluation.md"
-    )
-    blocks = re.findall(
-        r"<!-- held-out-test -->\s*```bash\n(.*?)```\s*<!-- /held-out-test -->",
-        guide,
-        re.DOTALL,
-    )
-    assert len(blocks) == 1
-    command = blocks[0]
-    assert "selected.pt" in command and "held_out/system_000" in command
-    assert command.count("dp test") == 1
-    command = command.replace("dp test", '"$1" -m deepmd test')
-    system = Path("held_out/system_000")
-    data = Path("datasets/water/tiny")
-    shutil.copytree(data, system)
-    shell = ["bash", "-eu", "-c", command, "test", sys.executable]
-    subprocess.run(shell, check=True)
-    assert subprocess.run(shell, check=False).returncode != 0
+    def fail_copy(reader: BinaryIO, writer: BinaryIO) -> None:
+        writer.write(reader.read(1))
+        (water / "user.txt").write_text("keep")
+        raise OSError("disk full")
 
-    # A distinct second system detects collisions between detail prefixes.
-    labels = system / "set.000" / "energy.npy"
-    second = np.load(labels) + 1
-    np.save(labels, second)
-    details = Path("details/selected")
-    prefix = str(details / "system_001")
-    dp("test", "-m", "model.ckpt-2.pt", "-s", str(system), "-d", prefix)
-    original = np.loadtxt(details / "system_000.e.out")
-    resumed = np.loadtxt(details / "system_001.e.out")
-    np.testing.assert_allclose(original[:, 0], np.load(data / "set.000/energy.npy"))
-    np.testing.assert_allclose(resumed[:, 0], second)
-    np.testing.assert_allclose(original[:, 1], resumed[:, 1])
-    forces = np.loadtxt(details / "system_000.f.out")
-    assert forces.shape == (2 * 192, 6)
-    np.testing.assert_allclose(forces, np.loadtxt(details / "system_001.f.out"))
-
-    dp("freeze", "-c", "model.ckpt-2.pt", "-o", "model.pt2")
-    dp("test", "-m", "model.pt2", "-s", str(data), "-n", "1")
-    coord = np.load(data / "set.000/coord.npy")[:1]
-    box = np.load(data / "set.000/box.npy")[:1]
-    types = np.loadtxt(data / "type.raw", dtype=int)
-    with DeepPot("model.ckpt-2.pt") as checkpoint, DeepPot("model.pt2") as archive:
-        assert archive.get_type_map() == checkpoint.get_type_map() == ["O", "H"]
-        reference = checkpoint.eval(coord, box, types)
-        prediction = archive.eval(coord, box, types)
-    # The Nano network runs in single precision. The virial accumulates
-    # distance-weighted force contributions over the periodic cell.
-    for actual, expected, atol in zip(
-        prediction, reference, (1e-4, 1e-5, 1e-4), strict=True
-    ):
-        np.testing.assert_allclose(actual, expected, rtol=0, atol=atol, equal_nan=False)
+    monkeypatch.setattr(shutil, "copyfileobj", fail_copy)
+    with pytest.raises(OSError, match=r"README\.md.*disk full"):
+        resources.copy_example("water", parent)
+    assert list(water.iterdir()) == [water / "user.txt"]
+    assert (water / "user.txt").read_text() == "keep"

@@ -25,6 +25,7 @@ from deepmd.quantities import (
 )
 from deepmd.structures import (
     AtomicFrames,
+    condition_shape,
     remap_atom_types,
 )
 
@@ -60,41 +61,39 @@ def _condition(
     if values.dtype.kind not in kinds:
         raise ValueError(f"Expected numeric {name}, got {values.dtype}")
     mask = observed.frame_present
-    sizes = {"xyz": 3, "atom": frames.positions.shape[-2]}
-    if "point" in spec.axes:
-        sizes["point"] = values.shape[-2]
-    tail = tuple(sizes.get(axis, axis) for axis in spec.axes)
-    offsets = frames.slot_offsets if "atom" in spec.axes else frames.point_offsets
-    packed = offsets is not None and spec.row_axis is not None
-    shape = tail if packed else (frames.nframes, *tail)
-    accepted = {shape, tail}
-    if name == "aparam":
-        accepted.update({(tail[-1],), (1, tail[-1])})
-    if not packed and name != "grid":
-        accepted.add((1, *tail))
-    if values.ndim == 0 and tail == (1,):
-        accepted.add(())
-    if values.shape not in accepted:
-        raise ValueError(
-            f"Expected {name} with shape {shape} or shared rows, got {values.shape}"
-        )
+    shape = condition_shape(frames, name, spec)
     values = np.broadcast_to(values, shape)
+    packed = len(shape) == len(spec.axes)
+    offsets = frames.slot_offsets if "atom" in spec.axes else frames.point_offsets
     if mask is not None and packed:
         mask = np.repeat(mask, np.diff(offsets))
-    if observed.row_present is not None:
-        mask = observed.row_present
-        if "atom" in spec.axes:
-            mask = mask | (frames.atom_types < 0)
+    mask_shape = (frames.nframes,) + (1,) * len(spec.axes)
+    if spec.row_axis is not None:
+        # A row mask is ordered by frame and row, independent of the
+        # position of the row axis in the condition's value tensor.
+        row = spec.row_axis + int(not packed)
+        row_shape = tuple(
+            n if axis == row or (axis == 0 and not packed) else 1
+            for axis, n in enumerate(shape)
+        )
+        if packed or observed.row_present is not None:
+            mask_shape = row_shape
+        if observed.row_present is not None:
+            mask = observed.row_present
+            if "atom" in spec.axes:
+                mask = mask | (frames.atom_types < 0)
     if mask is not None and not mask.all():
         default = default_value(name)
         if default is None:
             raise ValueError(
                 f"Missing {name} for some input rows and no default is defined"
             )
-        present = mask.reshape(mask.shape + (1,) * (values.ndim - mask.ndim))
+        present = mask.reshape(mask_shape)
         values = np.where(present, values, default)
     if "atom" in spec.axes:
-        values = np.where((frames.atom_types >= 0)[..., None], values, 0)
+        slots = (shape[row],) if packed else (frames.nframes, shape[row])
+        valid = np.broadcast_to(frames.atom_types >= 0, slots)
+        values = np.where(valid.reshape(row_shape), values, 0)
     if name == "charge_spin":
         from deepmd.dpmodel.charge_state import (
             validate_charge_states,
@@ -120,6 +119,7 @@ def bind_frames(
     types = remap_atom_types(
         frames.atom_types, frames.type_map, type_map, slot_offsets=frames.slot_offsets
     )
+    points = frames.check_condition_rows(requirements.conditions)
     conditions = {
         name: _condition(frames, name, spec, observed, default_value)
         for name, spec in requirements.conditions.items()
@@ -130,7 +130,7 @@ def bind_frames(
         atom_types=types,
         type_map=type_map,
         conditions=conditions,
-        point_offsets=frames.point_offsets if "grid" in conditions else None,
+        point_offsets=frames.point_offsets if points is not None else None,
     )
 
 
@@ -164,6 +164,7 @@ def device_frames(
     periodic: bool,
     device: torch.device,
     precision: torch.dtype,
+    specs: Mapping[str, QuantitySpec],
 ) -> AtomicFrames:
     """Transfer one rectangular group while preserving shared types and cells."""
     nf = frames.nframes
@@ -179,10 +180,18 @@ def device_frames(
     conditions = {}
     for name, observed in frames.conditions.items():
         values = tensor(observed.values)
-        if (name == "grid" and frames.point_offsets is not None) or (
-            name in ("aparam", "spin") and frames.slot_offsets is not None
-        ):
-            values = values.reshape(nf, -1, *values.shape[1:])
+        spec = specs[name]
+        row = spec.row_axis
+        if row is not None:
+            offsets = (
+                frames.point_offsets
+                if spec.axes[row] == "point"
+                else frames.slot_offsets
+            )
+            if offsets is not None:
+                # Restore the leading frame dimension independently of the
+                # component axes before the packed atom or point axis.
+                values = values.unflatten(row, (nf, -1)).movedim(row, 0)
         conditions[name] = values
     return AtomicFrames(
         positions=positions,

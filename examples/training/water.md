@@ -12,7 +12,7 @@ For example, fit a DPA4C model with periodic long-range electrostatics.
 
 ```sh
 dp train training/long_range/input.json -o long_range.out.json &&
-dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation -n 1
+dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation
 ```
 
 Check that `long_range.out` reaches step 2 and the test reports finite energy
@@ -40,7 +40,7 @@ keeps the initial thresholds.
 In the `zbl` example, all separations in the two training frames and the
 first validation frame exceed 0.8 Å. To exercise the switch, compare
 the O–H force at 0.65 Å with a central energy difference as shown in
-the [pair potential guide](../../doc/model/interactions/pairtab.md#interpolation-with-a-short-range-pairwise-potential).
+the pair potential section of `dp skills read deepmd-model references/short-range.md`.
 Repeat at 0.4 Å, where only the table contributes
 to the force. The hydrogen force along the bond should equal the negative
 slope of the O–H table, about 314.70 eV/Å.
@@ -66,12 +66,12 @@ without the table and add D3 once in LAMMPS, for example with the
 The [DPA4.5 mixture of experts](experts/input.json) shares a descriptor
 and a fitting network across two tasks. Both networks use experts.
 The first task trains on `datasets/water/train/0` and `train/1`, and
-the second on `train/2`. Evaluate both on the same validation frame.
+the second on `train/2`. Evaluate both on the same 80 validation frames.
 
 ```sh
 dp train training/experts/input.json -o experts.out.json &&
-dp test -m experts/model.ckpt-4.pt --task water_1 -s datasets/water/validation -n 1 &&
-dp test -m experts/model.ckpt-4.pt --task water_2 -s datasets/water/validation -n 1
+dp test -m experts/model.ckpt-4.pt --task water_1 -s datasets/water/validation &&
+dp test -m experts/model.ckpt-4.pt --task water_2 -s datasets/water/validation
 ```
 
 Each of the four updates samples one task. In `experts.out`, the sampled
@@ -84,7 +84,7 @@ Merge `water_1` at its default charge and spin multiplicity. The option
 
 ```sh
 dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements all -o experts/water_1.pt &&
-dp test -m experts/water_1.pt -s datasets/water/validation -n 1
+dp test -m experts/water_1.pt -s datasets/water/validation
 ```
 
 Compare the errors with those for `water_1` before merging. They should

@@ -10,7 +10,6 @@ from deepmd.cli import (
     doc,
     evaluate,
     export,
-    gui,
     pretrained,
     show,
     skills,
@@ -44,7 +43,6 @@ def main_parser() -> argparse.ArgumentParser:
     evaluate.add_commands(commands)
     show.add_command(commands)
     doc.add_command(commands)
-    gui.add_command(commands)
     skills.add_parser(commands)
     pretrained.add_command(commands)
     return parser

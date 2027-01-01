@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Geometry and parameter derivatives of an energy model and its exported outputs."""
 
+from pathlib import (
+    Path,
+)
+
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -15,6 +24,9 @@ from deepmd.execution.heads import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 
 from ...cases.data.periodic import (
     periodic_geometry,
@@ -22,8 +34,9 @@ from ...cases.data.periodic import (
 from ...cases.seed import (
     GLOBAL_SEED,
 )
-from ..export.export_helpers import (
-    check_graph_export,
+from .deployment import (
+    ENERGY_OUTPUTS,
+    assert_energy_response,
 )
 
 
@@ -160,7 +173,7 @@ def test_atomic_virial_origin_and_parameter_gradients() -> None:
     torch.testing.assert_close(projected, derivative, rtol=1e-6, atol=1e-7)
 
 
-def test_graph_export() -> None:
+def test_graph_export(tmp_path: Path) -> None:
     """Frame and atom parameters vary independently on identical geometries."""
     model = _model(numb_fparam=2, numb_aparam=3)
     coord, types, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
@@ -168,18 +181,28 @@ def test_graph_export() -> None:
     site = coord.new_zeros((4, types.shape[1], 3))
     frame[1::2] = 1.0
     site[2:] = 1.0
-    program, inputs = check_graph_export(
-        model,
+    frames = AtomicFrames(
         coord.repeat(4, 1, 1),
         types.repeat(4, 1),
-        cell.reshape(1, 9).repeat(4, 1),
+        pbc=True,
+        cell=cell.repeat(4, 1, 1),
+        conditions={"fparam": frame, "aparam": site},
+    )
+    path = tmp_path / "conditioned.pt2"
+    request = execution.Request(outputs=ENERGY_OUTPUTS)
+    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    with infer.open_session(path) as session:
+        result = session.prepare(outputs=ENERGY_OUTPUTS)(frames)
+    expected = model(
+        frames.positions,
+        frames.atom_types,
+        frames.cell,
         fparam=frame,
         aparam=site,
         do_atomic_virial=True,
-        output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
     )
-    result = program(*inputs.args)
-    atom_energy = result["atom_energy"].reshape(4, types.shape[1], 1)
+    assert_energy_response(result, expected)
+    atom_energy = result["atom_energy"]
     energy = result["energy"]
     torch.testing.assert_close(energy, atom_energy.sum(dim=1), rtol=1e-10, atol=1e-10)
     for index in range(4):
@@ -192,7 +215,7 @@ def test_graph_export() -> None:
             request=frozenset({"atom_energy"}),
         )
         torch.testing.assert_close(
-            atom_energy[index], single["atom_energy"][0], rtol=1e-10, atol=1e-10
+            atom_energy[index], single["atom_energy"][0, :, 0], rtol=1e-10, atol=1e-10
         )
     for first, second in ((0, 1), (0, 2), (0, 3), (1, 3), (2, 3)):
         assert not torch.allclose(energy[first], energy[second])

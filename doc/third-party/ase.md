@@ -35,8 +35,7 @@ print(atoms.get_stress(voigt=False))
 Expect `H128O64` and three periodic axes. Compare the total potential
 energy in eV, all force components in eV/Å and the virial in eV with
 [Python inference](../inference/python.md) (for an automated assertion
-check against a saved reference file, see `dp skills read deepmd-simulation`
-and `dp skills read deepmd-simulation references/ase.md`). Forces have shape
+check against the source checkpoint, see `dp skills read deepmd-simulation references/ase.md`). Forces have shape
 `(N, 3)` in ASE atom order. The calculator maps chemical symbols to zero-based
 model types. For custom type names, supply `type_dict` explicitly,
 for example `DP(model="model.pt2", type_dict={"O": 0, "H": 1})`.
@@ -51,39 +50,27 @@ Partial periodicity is unsupported.
 
 Use a [frozen model](../freeze/freeze.md) on its target device, or pass a
 training checkpoint such as `DP(model="model.ckpt-2.pt")`. Select a
-multi-task checkpoint's branch with `head`. An existing `DeepPot` instance
-can be passed as `DP(model=potential)`. It retains its head and neighbor
-settings. Keep it open while the calculator is in use.
+named checkpoint's task with `task=`. To borrow an open prediction
+session pass `DP(model=session)`. Keep the session open while the
+calculator uses it. Its task, device and neighbor search are already set.
 
 ### Freeze a PyTorch checkpoint
 
-For an eligible energy checkpoint with a full neighborhood,
-`DP(model="job/multi.pt", head="water", freeze=True)` compiles the chosen
-head for one process. It writes `job/multi-ase_single.pt2` even if
-`job/multi.pt` is a symbolic link to a checkpoint elsewhere.
-Loading the exported file directly avoids recompiling.
-
-Another export replaces that file, even for a different head. Existing
-calculators keep their original selection. Export fails if the input,
-output or active log paths refer to the same file, including through
-hard links or symbolic links.
-
-Eligible DPA4C models use compression automatically. Check the log for
-the output path and any reason for using an uncompressed model. The default
-`freeze=False` loads the checkpoint directly. Frozen inputs, bounded
-neighborhoods, active expert routers and external neighbor lists skip
-automatic export. When passing an existing `DeepPot`, omit `freeze=True`.
+Use `DP(model="job/multi.pt", task="water", freeze=True, destination="water.pt2")`
+to select a named task and save a program at a fresh destination.
+With a file source, omitting the destination writes a sibling file such as
+`job/multi-ase_single.water.pt2`. An in-memory model needs an explicit
+destination. For a saved program, load the `.pt2` file directly.
+Compare the exported energy, forces and virial with the source
+checkpoint on representative frames.
 
 ### Choose a neighbor search
 
-Start with `auto`. On a trajectory, the default `neighbor_skin=1.0` Å
-allows reuse of candidate neighbors where supported. Interactions still
-use the model cutoff. Set `neighbor_skin=0.0` for unrelated structures.
-
-Use `nlist_backend` for bounded neighborhoods and `neighbor_graph_method`
-for full neighborhoods. See the [Python search options](../inference/python.md#choosing-a-neighbor-search)
-for available methods and dependencies. For batched dynamics with full
-neighborhoods, see [NVALCHEMI](nvalchemi.md).
+Set `neighbor_skin` to a positive width in Å to allow candidate reuse
+on supporting targets. The default of zero disables reuse. The model
+cutoff remains fixed. See [Python prediction](../inference/python.md#choosing-a-neighbor-search)
+for memory and batching choices and [NVALCHEMI](nvalchemi.md)
+for batched dynamics.
 
 ## Run two NVE steps
 
@@ -188,10 +175,11 @@ to the training data.
 | `atoms.info["fparam"]`      | One vector per frame               | `[1.0, 2.0]` for two parameters                   |
 | `atoms.info["aparam"]`      | One row per atom                   | `np.full((len(atoms), 1), 0.1)` for one parameter |
 
-For fixed charge tables, omit `atoms.info["charge_spin"]` and use the
-stored state. Even an explicit matching value is unsupported.
+For fixed charge tables, any explicit charge and multiplicity must match
+the stored state.
 
-ASE keeps `info` unchanged when selecting or reordering atoms. For
+Use `atoms.set_array("aparam", values)` to carry atomic parameters
+through selections. ASE keeps `info` unchanged when reordering atoms. For
 `subset = atoms[indices]`, set
 `subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`
 before evaluating the subset. Even a permutation that preserves the

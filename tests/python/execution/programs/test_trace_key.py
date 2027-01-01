@@ -278,12 +278,14 @@ def test_composite_spin_request() -> None:
     for config in (branch, composite):
         model = get_model({**config, "spin": spin}).cpu().train()
         evaluate = execution.bind(
-            model, request, positions.device, graph_method="dense"
+            model, request, execution.Target(positions.device), graph_method="dense"
         )
         assert evaluate(frames).valid("force_mag").tolist() == [[True, False]]
     plain = get_model(composite).cpu().train()
     with pytest.raises(ValueError, match="force_mag"):
-        execution.bind(plain, request, positions.device, graph_method="dense")
+        execution.bind(
+            plain, request, execution.Target(positions.device), graph_method="dense"
+        )
 
 
 def test_composition_trace_preserves_coefficients_and_hooks() -> None:

@@ -7,13 +7,9 @@ is required.
 
 ## Train a source model
 
-<!-- adapt-train -->
-
 ```bash
 dp train training/adaptation/input.json -o adapt-source.out.json
 ```
-
-<!-- /adapt-train -->
 
 The source model samples one molecule per step from `sys_0000` and
 `sys_0001` under `datasets/qm9/gap/train`. After two steps it writes
@@ -26,16 +22,12 @@ covers the symbols in `type_map.raw`.
 
 For a multi-task source, pass `--model-branch NAME` to `dpa-adapt fit`.
 
-<!-- adapt-fit -->
-
 ```bash
 dpa-adapt fit --pretrained adapt-source-2.pt --predictor rf \
     --train-data 'datasets/qm9/gap/train/sys_000[23]' --target-key gap --output adapt-gap.pth &&
 dpa-adapt predict --model adapt-gap.pth --data 'datasets/qm9/gap/test/*' --output adapt-gaps.npy &&
 dpa-adapt evaluate --model adapt-gap.pth --data 'datasets/qm9/gap/test/*'
 ```
-
-<!-- /adapt-fit -->
 
 The regressor uses the mean descriptor of each molecule. The bundle
 `adapt-gap.pth` records the absolute path and SHA-256 digest of
@@ -52,13 +44,14 @@ same three molecules.
 dpa-adapt fit --strategy frozen_head --pretrained adapt-source-2.pt \
     --train-data 'datasets/qm9/gap/train/sys_000[23]' --valid-data datasets/qm9/gap/train/sys_0004 \
     --target-key gap --batch-size 1 --max-steps 2 --output-dir adapt-head &&
-dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test -n 0 &&
+dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test &&
 python training/adaptation/check.py
 ```
 
 Both fits use the same two adaptation molecules. The neural model uses a
-separate validation molecule. Use a new output directory when changing the
-training inputs because a completed run is reused.
+separate validation molecule. Use a fresh directory for each fit.
+Check `adapt-head/result.json` for the final checkpoint. To predict or
+evaluate again, open the saved run with `dpa_adapt.NeuralTask.load("adapt-head")`.
 
 `check.py` verifies the saved prediction order by predicting one molecule
 at a time. It recomputes the forest MAE and RMSE from the stored labels

@@ -1,4 +1,4 @@
-name: CI
+name: Validate and release DeePMD-kit
 
 on:
   push:
@@ -7,243 +7,263 @@ on:
       - "copilot/**"
       - "dependabot/**"
       - "pre-commit-ci-update-config"
-    tags:
-      - "v*"
+  workflow_call:
+    outputs:
+      approval:
+        description: Qualified distributions and file digests for this release
+        value: ${{ jobs.verify.outputs.approval }}
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name || 'changes' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions: {}
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   plan:
-    name: Select checks
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
+    if: github.event.action != 'labeled' || github.event.label.name == 'Test CUDA'
+    name: Select checks for the candidate revision
+    runs-on: ubuntu-24.04
     outputs:
-      full: ${{ steps.plan.outputs.full }}
-      cuda: ${{ steps.plan.outputs.cuda }}
+      checks: ${{ steps.select.outputs.checks }}
+      development: ${{ steps.select.outputs.development }}
+      cuda_targets: ${{ steps.select.outputs.cuda_targets }}
+      digest: ${{ steps.select.outputs.digest }}
+      release: ${{ steps.select.outputs.release }}
+      portable_sdk: ${{ steps.select.outputs.portable_sdk }}
+      plan_artifact: plan-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 64
           persist-credentials: false
-      - name: Select the validation suites
-        id: plan
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          GPU_EVENT: ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'workflow_dispatch' }}
-        run: |
-          selection=$(python3 tools/ci/changes.py "$BASE" "$GITHUB_SHA")
-          cuda=false
-          if [[ $selection == full=true && $GPU_EVENT == true ]]; then cuda=true; fi
-          printf '%s\ncuda=%s\n' "$selection" "$cuda" >> "$GITHUB_OUTPUT"
-          echo "Candidate $GITHUB_SHA, $selection, cuda=$cuda" >> "$GITHUB_STEP_SUMMARY"
-
-  python:
-    name: Python
-    needs: plan
-    if: &full needs.plan.outputs.full == 'true'
-    permissions: &tests
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/python.yml
-
-  native:
-    name: Native
-    needs: plan
-    if: *full
-    permissions: *tests
-    uses: ./.github/workflows/native.yml
-
-  sdk:
-    name: SDK
-    needs: plan
-    if: *full
-    permissions:
-      contents: read
-    uses: ./.github/workflows/sdk.yml
-
-  library:
-    name: C package
-    needs: plan
-    if: *full
-    permissions:
-      contents: read
-    uses: ./.github/workflows/package_c.yml
-
-  wheels:
-    name: Wheels
-    needs: plan
-    if: *full
-    permissions:
-      contents: read
-    uses: ./.github/workflows/wheels.yml
-
-  manual_cuda:
-    name: CUDA
-    needs: plan
-    if: needs.plan.outputs.cuda == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/cuda.yml
-
-  validation:
-    name: Validation summary
-    needs: [plan, python, native, sdk, library, wheels, manual_cuda]
-    runs-on: ubuntu-slim
-    if: always()
-    steps:
-      - name: Check each result against the selection
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        shell: python3 {0}
-        run: |
-          import json
-          import os
-
-          results = json.loads(os.environ["RESULTS"])
-          plan = results.pop("plan")
-          if plan["result"] != "success":
-              raise SystemExit(f"Check selection failed ({plan['result']})")
-          failed = []
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print(f"Candidate {os.environ['GITHUB_SHA']}\n", file=summary)
-              for job, result in results.items():
-                  required = plan["outputs"]["cuda" if job == "manual_cuda" else "full"]
-                  status = result["result"]
-                  print(f"- {job} — selected={required}, status={status}", file=summary)
-                  if (required, status) not in {("true", "success"), ("false", "skipped")}:
-                      failed.append(f"{job} ({status})")
-          if failed:
-              raise SystemExit("Unexpected results for " + ", ".join(failed))
-
-  image:
-    name: Container image
-    needs: [plan, validation]
-    if: >-
-      needs.plan.outputs.full == 'true' && needs.validation.result == 'success' &&
-      !cancelled()
-    permissions:
-      contents: read
-      packages: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: insightsengineering/disk-space-reclaimer@v1
+      - &python
+        uses: actions/setup-python@v7
         with:
-          tools-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
-          docker-images: true
-      - uses: actions/checkout@v7
+          python-version: "3.13"
+      - name: Select consumers and record the source tree
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          REQUEST_LABEL: ${{ github.event.label.name }}
+          CPU_TEST_SLOTS: ${{ vars.CPU_TEST_SLOTS }}
+          GPU_TEST_SLOTS: ${{ vars.GPU_TEST_SLOTS }}
+        run: python -m tools.ci.plan "$BASE" --output plan.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: plan.json
+          if-no-files-found: error
+
+  check_sources:
+    name: Check Python sources and build metadata
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).check_sources
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - id: versions
-        run: |
-          . tools/build/versions.env
-          cat tools/build/versions.env >> "$GITHUB_ENV"
-          echo "abi=${PYTHON_VERSION/./}" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v8
-        with:
-          path: build/docker/dist
-          name: dist-cp${{ steps.versions.outputs.abi }}-manylinux_x86_64-cuda
-      - name: Log in to the Container registry
-        if: &push-image ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - *python
+      - run: python -m compileall -q src/python tests tools
+      - run: python -m pip install validate-pyproject && validate-pyproject pyproject.toml
 
-      - name: Extract metadata (tags, labels) for Docker
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/deepmodeling/deepmd-kit
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v7
-        with:
-          context: build/docker
-          file: tools/release/docker/Dockerfile
-          push: *push-image
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            CUDA_VERSION=${{ env.CUDA_VERSION }}
-            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
-            UV_VERSION=${{ env.UV_VERSION }}
-
-  release_c:
-    name: Publish C archive
-    needs: [library, image]
-    if: &release-tag >-
-      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-      needs.image.result == 'success' && !failure() && !cancelled()
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  build_docs:
+    name: Build the reference and check documentation links
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).build_docs
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.library.outputs.artifact_id }}
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: libdeepmd_c.tar.gz
-          fail_on_unmatched_files: true
+      - *checkout
+      - *python
+      - run: sudo apt-get update && sudo apt-get install -y doxygen
+      - run: python -m pip install --group docs -e .
+      - run: python -m sphinx -W --keep-going -b html doc build/html
+      - run: python -m sphinx -W --keep-going -b linkcheck doc build/links
 
-  upload_pypi:
-    name: Publish Python distributions
-    needs: image
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    if: *release-tag
+  build_sdist:
+    name: Build and check the source distribution
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).build_sdist
+    runs-on: ubuntu-24.04
+    outputs:
+      sdist_artifact: package-${{ github.run_id }}-${{ github.run_attempt }}-sdist
     steps:
-      - uses: actions/download-artifact@v8
+      - *checkout
+      - *python
+      - run: python -m tools.ci.build sdist
+      - uses: actions/upload-artifact@v7
         with:
-          pattern: dist-*
+          name: package-${{ github.run_id }}-${{ github.run_attempt }}-sdist
           path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
+          if-no-files-found: error
 
-  deploy_pypi_index:
-    name: Publish development package index
-    needs: image
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
-      github.repository_owner == 'deepmodeling' &&
-      needs.image.result == 'success' && !failure() && !cancelled()
+  test_source:
+    name: Train and predict from source · Linux ARM64
+    needs: [plan, build_sdist]
+    if: fromJSON(needs.plan.outputs.checks).test_source
+    runs-on: ubuntu-24.04-arm
+    env:
+      TARGET: portable
+      DEVICE: cpu
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      DP_INTRA_OP_PARALLELISM_THREADS: "1"
+      DP_INTER_OP_PARALLELISM_THREADS: "1"
     steps:
+      - *checkout
+      - *python
       - uses: actions/download-artifact@v8
         with:
-          path: dist/packages
-          pattern: dist-*
-          merge-multiple: true
-      - name: Generate the package index
-        run: |
-          ls dist/packages > package_list.txt
-          pipx run dumb-pypi --output-dir dist --packages-url ../../packages --package-list package_list.txt --title "DeePMD-kit Development Builds"
-      - uses: actions/upload-pages-artifact@v5
+          name: ${{ needs.plan.outputs.plan_artifact }}
+      - uses: actions/download-artifact@v8
         with:
-          path: dist
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
+          name: ${{ needs.build_sdist.outputs.sdist_artifact }}
+          path: source
+      - run: python -m pip install --no-cache-dir source/*.tar.gz
+      - run: mkdir evidence && python -I tools/ci/verify_runtime.py portable evidence/source.json
+      - run: python tests/integration/packaging/check_water.py
+      - uses: ./.github/actions/record
+        with:
+          consumer: source-arm64
+
+  test_leaks:
+    name: Test the CPU runtime with LeakSanitizer
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).test_leaks
+    runs-on: ubuntu-22.04
+    steps:
+      - *checkout
+      - *python
+      - name: Compile an instrumented CPU runtime
+        env:
+          CFLAGS: -fsanitize=leak
+          CXXFLAGS: -fsanitize=leak
+        run: |
+          . tools/build/build_parallel.sh
+          python -m pip install "cmake>=3.25.2"
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.13,<2.15"
+          torch=$(python -c 'import torch; print(torch.__path__[0])')
+          cmake -S . -B build/native -DTorch_DIR="$torch/share/cmake/Torch" -DDEEPMD_NATIVE=cpu -DBUILD_TESTING=ON
+          cmake --build build/native
+      - run: tools/ci/test_cc_local.sh build/native
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: leaks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/native/reports
+          if-no-files-found: error
+
+  validate_portable:
+    name: Validate portable wheel
+    needs: [plan, build_sdist]
+    if: fromJSON(needs.plan.outputs.checks).validate_portable
+    uses: ./.github/workflows/target.yml
+    with:
+      target: portable
+      build_sdk: ${{ fromJSON(needs.plan.outputs.portable_sdk) }}
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+      sdist_artifact: ${{ needs.build_sdist.outputs.sdist_artifact }}
+
+  validate_development:
+    name: Test ${{ matrix.target }} source build
+    needs: plan
+    if: needs.plan.outputs.development != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.development) }}
+    uses: ./.github/workflows/target.yml
+    with:
+      target: ${{ matrix.target }}
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+      development: true
+
+  validate_cuda:
+    name: Validate ${{ matrix.target }} wheel
+    needs: plan
+    if: needs.plan.outputs.cuda_targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.cuda_targets) }}
+    uses: ./.github/workflows/target.yml
+    with:
+      target: ${{ matrix.target }}
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+
+  verify:
+    name: Verify all selected jobs, files and test results
+    if: always() && needs.plan.result != 'skipped'
+    needs:
+      [
+        plan,
+        check_sources,
+        build_docs,
+        build_sdist,
+        test_source,
+        test_leaks,
+        validate_portable,
+        validate_cuda,
+        validate_development,
+      ]
+    runs-on: ubuntu-24.04
+    outputs:
+      approval: ${{ steps.audit.outputs.approval }}
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/download-artifact@v8
+        if: needs.plan.result == 'success'
+        with:
+          name: ${{ needs.plan.outputs.plan_artifact }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: packages
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: build-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: builds
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: evidence-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: evidence
+      - name: Read job and queue timings for this attempt
+        if: needs.plan.result == 'success' && fromJSON(needs.plan.outputs.checks).validate_portable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > jobs.json
+      - name: Reconcile each assignment with completed cases
+        id: audit
+        if: always()
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
+        run: python -m tools.ci.gate --plan plan.json
+      - name: Map installed coverage to source files by target
+        if: fromJSON(needs.plan.outputs.checks).validate_portable
+        run: |
+          python -m pip install coverage
+          tools/ci/coverage.sh
+      - uses: actions/upload-artifact@v7
+        if: fromJSON(needs.plan.outputs.checks).validate_portable
+        with:
+          name: analysis-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            coverage
+            jobs.json
+          if-no-files-found: error
+      - uses: actions/cache/save@v6.1.0
+        if: needs.plan.outputs.release != 'true' && fromJSON(needs.plan.outputs.checks).validate_portable
+        with:
+          path: history
+          key: timings-${{ github.run_id }}-${{ github.run_attempt }}

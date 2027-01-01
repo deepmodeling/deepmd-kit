@@ -7,7 +7,6 @@ are optional.
 """
 
 import json
-import tempfile
 from functools import (
     lru_cache,
 )
@@ -24,11 +23,6 @@ from ..paths import (
 from .expected import (
     inference_reference,
 )
-from .generators.gen_common import (
-    export_fixture,
-)
-
-tempdir = tempfile.TemporaryDirectory(prefix="deepmd_test_models_")
 
 
 class Result:
@@ -129,15 +123,6 @@ class Case:
         self.dim_fparam = config["dim_fparam"]
         self.dim_aparam = config["dim_aparam"]
         self.model_def_script = config.get("model_def_script")
-
-    @lru_cache
-    def get_model(self, suffix: str) -> str:
-        """Save the fixture once per format and return its temporary path."""
-        out_file = str(Path(tempdir.name) / f"{self.key}{suffix}")
-        if suffix not in (".pte", ".pt2"):
-            raise ValueError(f"Unsupported inference fixture format {suffix!r}")
-        export_fixture(self.filename, out_file)
-        return out_file
 
 
 @lru_cache

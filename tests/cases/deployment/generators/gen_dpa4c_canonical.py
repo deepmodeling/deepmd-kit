@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate the .pt2 test models of the compact canonical lower.
+"""CUDA full-neighborhood DPA4 and compressed DPA4C lattice fixtures.
 
-The host entry points construct the compact graph from coordinates.
-LAMMPS with Kokkos supplies the graph and output buffers on the model's
-device through ``compute_canonical_graph_gpu``. The DeepPot and DeepSpin
-cases in ``dpa4c_canonical_test_common.h`` compare both entry points and
-check the host outputs against the references generated here.
-
-Compressed single-block DPA4C models exercise graph replay without halos
-and the table rebuild triggered by ``set_charge_spin``. Two-block DPA4C
-models use the same fused kernels with halo exchange and no conditioning.
-The two-block DPA4 models read the charge and spin condition directly and
-exchange halo features through the border plan. All fixtures require the
-single-precision CUDA kernels.
+The single-block DPA4C programs bind one charge state at compression.
+DPA4 reads the state at evaluation. Multi-block models require actual
+domain programs to exercise inter-layer exchanges.
 """
 
 from __future__ import (
@@ -42,8 +33,8 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    archive_entries,
-    prepare_runtime,
+    predict,
+    require_domain,
 )
 
 # Small fp32 DPA4C with the width set by the block count.
@@ -187,52 +178,16 @@ def _build_model(
                         generator=generator,
                     )
                 )
-    descriptor.enable_compression(1.4, table_stride_1=0.01)
+    model.min_nbor_dist = 1.4
     return model
 
 
-def _check_metadata(
-    pt2_path: Path,
-    spin: bool,
-    n_blocks: int,
-    charge_conditioned: bool,
-    evaluator: str,
+def _write_ref(
+    archive: Path, spin: bool, charge_conditioned: bool, fixed: bool
 ) -> None:
-    """Check the canonical ABI, halo capability and the charge-state route."""
-    md, names = archive_entries(pt2_path)
-    assert md["lower_input_kind"] == "dpa_canonical"
-    assert md["canonical_evaluator"] == evaluator
-    # Only the fused operators of several DPA4C blocks read reverse edges.
-    assert md["canonical_requires_reciprocal"] is (
-        evaluator == "dpa4c" and n_blocks > 1
-    )
-    assert md["do_atomic_virial"] is True
-    assert md["has_message_passing"] is (n_blocks > 1)
-    assert md["has_comm_artifact"] is False
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
-    # The fused DPA4C operators take no condition per call; the state is
-    # frozen into their tables, which ``set_charge_spin`` rebuilds. The graph
-    # forward of DPA4 reads the condition as an input instead. Without either
-    # route a runtime charge state cannot be served, and the C++ cases built
-    # on it would not reach the replay.
-    if charge_conditioned and evaluator == "dpa4c":
-        assert md.get("charge_state_constants"), (
-            "the archive carries no charge-state rebuild"
-        )
-        assert "model/data/deepmd/charge_state.pt2" in names
-    if charge_conditioned and evaluator == "graph":
-        assert md["dim_chg_spin"] == 2
-        assert not md.get("charge_state_constants")
-    if spin:
-        # The native-spin device entry point returns magnetic forces.
-        assert md["spin_scheme"] == "native"
-        assert "force_mag" in md["output_keys"]
-
-
-def _write_ref(archive: Path, spin: bool, charge_conditioned: bool) -> None:
-    """Check an omitted state against the explicit default before changing state."""
+    """Check an omitted state against its default and exercise dynamic inputs."""
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     system = {"coord": _COORDS[0], "atype": _ATYPES, "box": _CELL[0]}
@@ -240,73 +195,71 @@ def _write_ref(archive: Path, spin: bool, charge_conditioned: bool) -> None:
         system["spin"] = _SPINS[0]
     sections = {"system": system}
     inputs = {"spin": _SPINS} if spin else {}
-    states = {"default_state": None}
-    if charge_conditioned:
-        states["other_state"] = _OTHER_CHG_SPIN
-    energies = {}
-    with DeepPot(str(archive)) as dp:
-        assert dp.has_spin is spin
-        for name, state in states.items():
-            result = dp.eval(
-                _COORDS, _CELL, _ATYPES, atomic=True, charge_spin=state, **inputs
+    with open_session(archive) as session:
+        default = predict(session, _COORDS, _CELL, _ATYPES, **inputs)
+        sections["default_state"] = energy_reference(default)
+        if spin:
+            magnetic = default["force_mag"][0]
+            assert np.abs(magnetic[_ATYPES == 0]).max() > 1e-6
+            assert np.abs(magnetic[_ATYPES == 1]).max() == 0.0
+        if charge_conditioned:
+            explicit = predict(
+                session,
+                _COORDS,
+                _CELL,
+                _ATYPES,
+                charge_spin=_DEFAULT_CHG_SPIN,
+                **inputs,
             )
-            e, f, v, ae, av = result[:5]
-            assert np.isfinite(e).all() and np.isfinite(f).all()
-            energies[name] = float(e[0, 0])
-            sections[name] = energy_reference(ae, f, v, av)
-            if spin:
-                magnetic = result[5][0].reshape(_NATOMS, 3)
-                assert np.abs(magnetic[_ATYPES == 0]).max() > 1e-6
-                assert np.abs(magnetic[_ATYPES == 1]).max() == 0.0
-                sections[name]["expected_fm"] = magnetic
-            if charge_conditioned and state is None:
-                explicit = dp.eval(
-                    _COORDS,
-                    _CELL,
-                    _ATYPES,
-                    atomic=True,
-                    charge_spin=_DEFAULT_CHG_SPIN,
-                    **inputs,
+            for key, value in default.items():
+                np.testing.assert_allclose(
+                    explicit[key],
+                    value,
+                    rtol=0,
+                    atol=1e-5 * np.max(np.abs(value)),
+                    equal_nan=False,
                 )
-                for actual, expected in zip(result, explicit, strict=True):
-                    np.testing.assert_allclose(
-                        actual,
-                        expected,
-                        rtol=0,
-                        atol=1e-5 * np.max(np.abs(expected)),
-                        equal_nan=False,
-                    )
-
-    if charge_conditioned:
-        assert abs(energies["other_state"] - energies["default_state"]) > 1e-4
+        if charge_conditioned and not fixed:
+            other = predict(
+                session, _COORDS, _CELL, _ATYPES, charge_spin=_OTHER_CHG_SPIN, **inputs
+            )
+            assert abs((other["energy"] - default["energy"]).item()) > 1e-4
+            sections["other_state"] = energy_reference(other)
     write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.deploy import (
+        freeze,
+    )
+    from deepmd.device import (
+        resolve_device,
     )
 
+    if resolve_device().type != "cuda":
+        raise ValueError("The Kokkos lattice programs require a CUDA device")
     directory = model_dir(create=True)
     for family, n_blocks, conditioned in _CASES:
-        evaluator = "dpa4c" if family == "dpa4c" else "graph"
+        compressed = family == "dpa4c"
         for spin in (False, True):
             stem = f"deeppot_{family}_canonical" + ("_spin" if spin else "")
-            if family == "dpa4c" and n_blocks > 1:
+            if compressed and n_blocks > 1:
                 stem += "_multiblock"
             archive = directory / f"{stem}.pt2"
             model = _build_model(family, spin, n_blocks, conditioned)
-            print(f"Exporting to {archive}")  # noqa: T201
-            export_model_record(
-                str(archive),
-                {"model": model.serialize()},
-                lower_kind="dpa_canonical",
-                do_atomic_virial=True,
-            )
-            _check_metadata(archive, spin, n_blocks, conditioned, evaluator)
-            _write_ref(archive, spin, conditioned)
+            info = freeze(
+                model,
+                archive,
+                compression="required" if compressed else "off",
+                accept=require_domain if n_blocks > 1 else None,
+            ).info
+            assert not info.bounded_neighbors
+            assert info.spin_scheme == ("native" if spin else None)
+            assert bool(info.compression) == compressed
+            assert all(entry.device == "cuda" for entry in info.entries)
+            if conditioned and compressed:
+                assert info.compression["charge_spin"] == (0, 1)
+            _write_ref(archive, spin, conditioned, compressed)
 
 
 if __name__ == "__main__":

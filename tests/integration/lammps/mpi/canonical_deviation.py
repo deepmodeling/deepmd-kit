@@ -97,10 +97,13 @@ class _Session:
             # The pair style stores |m|/hbar times -dE/dS, whereas the
             # deviation is that of -dE/dS, the output of the models.
             moment = gather(lmp, "c_moment", 1)[:, 0]
-            assert np.all(moment > 0), "every atom of the fixture is magnetic"
+            assert np.all(moment > 0), "the fixture supplies nonzero moments"
             magnetic = gather(lmp, "c_fmprop", 3)
             gradient = magnetic * (HBAR_METAL / moment)[:, None]
             result["magnetic_force"] = gradient.tolist()
+            result["magnetic_sites"] = (
+                np.asarray(lmp.gather_atoms("type", 0, 1)) == 1
+            ).tolist()
         return result
 
     def single(self, model: Path, data: Path) -> dict:

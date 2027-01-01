@@ -52,6 +52,8 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_amp_schedule() -> None:
     argument = training_args()

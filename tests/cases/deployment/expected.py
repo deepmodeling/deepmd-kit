@@ -2,6 +2,9 @@
 """Reference observables and sidecar files for the native deployment tests."""
 
 import json
+from collections.abc import (
+    Mapping,
+)
 from functools import (
     cache,
 )
@@ -17,33 +20,25 @@ from ..paths import (
 )
 
 
-def atomic_reference(
-    energy: np.ndarray, force: np.ndarray, virial: np.ndarray
-) -> dict[str, np.ndarray]:
+def atomic_reference(values: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Store site energies, forces and site virials of one frame."""
     return {
-        "expected_e": energy[0, :, 0],
-        "expected_f": force[0],
-        "expected_v": virial[0],
+        "expected_e": values["atom_energy"][0],
+        "expected_f": values["force"][0],
+        "expected_v": values["atom_virial"][0],
     }
 
 
-def energy_reference(
-    energy: np.ndarray,
-    force: np.ndarray,
-    virial: np.ndarray,
-    atomic_virial: np.ndarray,
-    force_mag: np.ndarray | None = None,
-) -> dict[str, np.ndarray]:
+def energy_reference(values: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Return distinct total and site virials with optional magnetic forces."""
     result = {
-        "expected_e": energy[0, :, 0],
-        "expected_f": force[0],
-        "expected_tot_v": virial[0],
-        "expected_atom_v": atomic_virial[0],
+        "expected_e": values["atom_energy"][0],
+        "expected_f": values["force"][0],
+        "expected_tot_v": values["virial"][0],
+        "expected_atom_v": values["atom_virial"][0],
     }
-    if force_mag is not None:
-        result["expected_fm"] = force_mag[0]
+    if "force_mag" in values:
+        result["expected_fm"] = values["force_mag"][0]
     return result
 
 

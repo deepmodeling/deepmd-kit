@@ -79,7 +79,7 @@ _DEFAULT_COEFFICIENTS = series_coefficients(5)
 
 def c3_envelope(
     distance: Array,
-    rcut: float,
+    rcut: float | Array,
     coefficients: tuple[float, ...] = _DEFAULT_COEFFICIENTS,
 ) -> Array:
     """Evaluate the C³ cutoff envelope in the input distance dtype.

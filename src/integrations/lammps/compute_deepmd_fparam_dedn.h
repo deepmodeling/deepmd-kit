@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#ifdef COMPUTE_CLASS
-// clang-format off
-ComputeStyle(deepmd/fparam/dedn, ComputeDeepmdFparamDedn)
-// clang-format on
-#else
-
 #ifndef LMP_COMPUTE_DEEPMD_FPARAM_DEDN_H
 #define LMP_COMPUTE_DEEPMD_FPARAM_DEDN_H
 
@@ -12,7 +6,7 @@ ComputeStyle(deepmd/fparam/dedn, ComputeDeepmdFparamDedn)
 #include "parameter_source.h"
 
 namespace LAMMPS_NS {
-class PairDeepMD;
+class PairDeepMDHost;
 
 class ComputeDeepmdFparamDedn : public Compute {
  public:
@@ -23,11 +17,10 @@ class ComputeDeepmdFparamDedn : public Compute {
  private:
   ParameterReference source;
   double delta = 1.0e-6;
-  PairDeepMD* pair = nullptr;
+  PairDeepMDHost* pair = nullptr;
   bool evaluating = false;
 };
 
 }  // namespace LAMMPS_NS
 
-#endif
 #endif

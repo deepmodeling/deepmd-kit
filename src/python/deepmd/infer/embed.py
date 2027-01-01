@@ -35,7 +35,7 @@ from deepmd.files import (
 from deepmd.infer.batching import (
     windows,
 )
-from deepmd.infer.prediction import (
+from deepmd.infer.session import (
     Session,
     open_session,
 )

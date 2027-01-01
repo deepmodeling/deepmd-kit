@@ -44,9 +44,6 @@ from deepmd.data.fields import (
 from deepmd.data.group import (
     GroupedDataSystem,
 )
-from deepmd.data.paths import (
-    is_lmdb,
-)
 from deepmd.data.sampling import (
     data_child_seeds,
 )
@@ -246,57 +243,6 @@ class DataSelection:
                         reader.add_data_requirements([margin])
                     sources.append(reader)
         return NeighborStatData(sources, training)
-
-
-def iter_test_systems(
-    source: "str | DeepmdDataSystem | GroupedDataSystem | LmdbDataSystem | TestSystem",
-    *,
-    type_map: list[str] | None = None,
-    shuffle_test: bool = False,
-    numb_test: float = float("inf"),
-) -> Iterator[tuple["TestSystem", str]]:
-    """Yield rectangular test readers and their display names.
-
-    A path opens one dataset in source atom order. Each distinct atom count
-    in an LMDB has its own frame limit and display name. Open validation
-    sources retain the frame selection and requirements bound at setup.
-    """
-    if not isinstance(source, str):
-        systems = getattr(source, "data_systems", (source,))
-        if not systems:
-            raise RuntimeError(f"No test systems found in {source}.")
-        for system in systems:
-            if type_map:
-                check_type_map_consistency([type_map, system.get_type_map()])
-            yield system, system.source_name
-        return
-
-    if not is_lmdb(source):
-        yield (
-            DeepmdData(
-                source, shuffle_test=shuffle_test, type_map=type_map, sort_atoms=False
-            ),
-            source,
-        )
-        return
-
-    from deepmd.data.lmdb.validation import (
-        LmdbTestData,
-        LmdbTestDataNlocView,
-    )
-
-    data = LmdbTestData(
-        source, type_map=type_map, shuffle_test=shuffle_test, max_frames=numb_test
-    )
-    groups = data.nloc_groups
-    if not groups:
-        raise RuntimeError(f"No test frames found in system {source}.")
-    if len(groups) > 1:
-        sizes = {n: len(indices) for n, indices in sorted(groups.items())}
-        log.info("# mixed-nloc LMDB: testing %d groups: %s", len(groups), sizes)
-    for nloc in sorted(groups):
-        view = LmdbTestDataNlocView(data, nloc)
-        yield view, view.source_name
 
 
 @dataclass

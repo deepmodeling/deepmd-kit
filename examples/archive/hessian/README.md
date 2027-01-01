@@ -1,6 +1,6 @@
 # Archived Hessian labels
 
-Use the [RHF systems](../../datasets/hessian-rhf/) for the
+Use the RHF systems in `examples/datasets/hessian-rhf/` for the
 [Hessian example](../../training/hessian/README.md). The original forces
 and Hessians in this archive fail the rotational consistency check for
 isolated molecules. Their calculation settings and sign conventions are

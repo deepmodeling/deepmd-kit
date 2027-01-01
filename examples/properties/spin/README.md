@@ -18,14 +18,10 @@ For calculations without spin–orbit coupling, use `native:nonsoc`.
 The example uses double precision to resolve small residual forces in
 symmetric cells.
 
-<!-- spin-native -->
-
 ```bash
 dp train properties/spin/native.json -o spin-native.out.json &&
-dp test -m spin-native/model.ckpt-2.pt -s datasets/nio/validation -n 1 -d spin-native/check
+dp test -m spin-native/model.ckpt-2.pt -s datasets/nio/validation -d spin-native/check
 ```
-
-<!-- /spin-native -->
 
 ## Virtual sites
 
@@ -34,13 +30,14 @@ moment by 0.314 Å per μB. The dataset stores only the physical atoms.
 
 ```bash
 dp train properties/spin/virtual.json -o spin-virtual.out.json &&
-dp test -m spin-virtual/model.ckpt-2.pt -s datasets/nio/validation -n 1 -d spin-virtual/check
+dp test -m spin-virtual/model.ckpt-2.pt -s datasets/nio/validation -d spin-virtual/check
 ```
 
-In `spin-native/` or `spin-virtual/`, `check.fr.out` gives the forces on
-all 32 atoms in eV/Å. The 16 rows in `check.fm.out` give the magnetic
-forces on nickel sites in eV/μB. Each row lists the reference x, y and z
-components followed by the predictions in the same order.
+Both tests cover 31 validation frames. In `spin-native/` or `spin-virtual/`,
+check `check.fr.out` for 992 spatial force vectors in eV/Å (32 per frame)
+and `check.fm.out` for 992 rows with 496 comparable magnetic force
+vectors in eV/μB (16 nickel sites per frame). Select `compared=1`.
+Compare the reference and prediction in x, y, z order.
 
 To evaluate a different NiO cell, continue with the
 [LAMMPS single-point examples](../../deployment/lammps/spin/README.md).

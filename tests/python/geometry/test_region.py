@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
-import pytest
+import torch
 
 from deepmd.dpmodel.neighbor.region import (
+    cell_volume,
     image_bounds,
     inter2phys,
     normalize_coord,
+    phys2inter,
     to_face_distance,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 
@@ -29,7 +34,6 @@ def test_batched_lattices() -> None:
 
 def test_parallel_shift_preserves_skew_face() -> None:
     """The lattice vector 4a + c lies on the second cell face."""
-    torch = pytest.importorskip("torch")
     cell = np.array([[26.0, 2, -3], [1, 23, 0], [1, -8, 12]])
     points = np.array([[2.0, 23 - 2**-44, 0], [2.0, 0, 0]])
     shifts = np.arange(-4, 5)[:, None, None] * (4 * cell[0] + cell[2])
@@ -54,10 +58,24 @@ def test_point_just_inside_a_cell_face() -> None:
 
 
 def test_image_derivative_ignores_unread_positions() -> None:
-    torch = pytest.importorskip("torch")
     coord = torch.tensor([[4.0, 0.0, 0.0], [torch.nan, 0.0, 0.0]])
     cell = (3 * torch.eye(3)).requires_grad_()
     wrapped = normalize_coord(coord, cell)
     assert torch.isnan(wrapped[1, 0])
     (gradient,) = torch.autograd.grad(wrapped[0].square().sum(), cell)
     torch.testing.assert_close(gradient, torch.diag(torch.tensor([-2.0, 0.0, 0.0])))
+
+
+def test_skew_image_coordinates() -> None:
+    """Both lattice orientations preserve the owner of a distant image."""
+    box = torch.tensor(
+        [[3, 0.25, 0.5], [0.5, 4, 1], [0, 1, 5]], dtype=torch.float64, device=DEVICE
+    )
+    cells = torch.stack((box, box.flip(0)))
+    fractional = box.new_tensor([[0.25, 0.5, 0.125], [0.5, 0.75, 0.25]])
+    shifts = box.new_tensor([[10, -11, 12], [-10, 11, -12]])
+    images = (fractional + shifts) @ cells
+    primary = normalize_coord(images, cells)
+    torch.testing.assert_close(cell_volume(cells), box.new_full((2,), 56.625))
+    torch.testing.assert_close(primary, fractional @ cells, rtol=0, atol=1e-12)
+    torch.testing.assert_close(phys2inter(primary, cells), fractional.expand(2, -1, -1))

@@ -82,7 +82,7 @@ class NeuralModel:
             record["width"],
         )
 
-    def _restore(self) -> tuple[BaseModel, dict]:
+    def _restore(self) -> BaseModel:
         with self.checkpoint.open() as stream:
             source = checkpoint.read(stream)
         name = source.tasks.resolve(self.task, require_explicit=True)
@@ -95,21 +95,15 @@ class NeuralModel:
                 f"Expected {self.output!r} of width {self.width} "
                 f"in {self.checkpoint.path} for task {self.task!r}."
             )
-        return model, source.tasks.definition(name)
+        return model
 
     def freeze(self, destination: str | Path = "frozen_model.pt2") -> Path | None:
         """Freeze the selected downstream task on rank zero."""
         if not is_writer():
             return None
 
-        from deepmd.execution.bindings.records import (
-            serialize_model,
-        )
-        from deepmd.export import (
-            with_default_suffix,
-        )
-        from deepmd.export.serialization import (
-            export_model_record,
+        from deepmd import (
+            deploy,
         )
         from deepmd.files import (
             check_output_paths,
@@ -118,17 +112,14 @@ class NeuralModel:
             log_destinations,
         )
 
-        path = Path(with_default_suffix(str(destination), ".pt2")).absolute()
-        if path.suffix != ".pt2":
-            raise ValueError(f"Expected a .pt2 destination, got {path}.")
+        path = Path(destination).absolute()
+        if not path.suffix or path.suffix[1:].isdecimal():
+            path = Path(f"{path}.pt2")
         check_output_paths(
             [path, *log_destinations()],
             [self.checkpoint.path, self.checkpoint.path.parent / RESULT_FILE],
         )
-        model, params = self._restore()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        export_model_record(str(path), serialize_model(model, params))
-        return path
+        return deploy.freeze(self._restore(), path, task=self.task).path
 
     def predict(self, data: str | list[str]) -> np.ndarray:
         """Return frame predictions in request order without reading labels."""
@@ -148,14 +139,13 @@ class NeuralModel:
         self, data: str | list[str], *, references: bool, include_arrays: bool
     ) -> DotDict:
         systems = data_selection(data, "test_data").systems
-        model, _ = self._restore()
         result = DotDict(n_frames=0, n_systems=len(systems))
         predictions, labels, comparable = [], [], []
         variance = Variance()
         absolute = 0.0
         # Discovery has already expanded nested directories in request order.
         with (
-            infer.open_session(model) as session,
+            infer.open_session(self._restore()) as session,
             Dataset(tuple(Path(path) for path in systems)) as dataset,
         ):
             if references:

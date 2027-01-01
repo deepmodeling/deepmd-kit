@@ -40,7 +40,7 @@ with open("dpa3.json", "x") as stream:
     json.dump(config, stream, indent=2)
 PY
 dp train dpa3.json -o dpa3.out.json &&
-dp test -m dpa3/model.ckpt-2.pt -s datasets/water/tiny -n 1
+dp test -m dpa3/model.ckpt-2.pt -s datasets/water/tiny
 ```
 
 Expect maximum counts 13 and 9, respectively, on these frames. Verify

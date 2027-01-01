@@ -49,7 +49,7 @@ with open("transfer.json", "x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
 dp train transfer.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o transfer.out.json &&
-dp test -m transfer/model.ckpt-2.pt -s datasets/water/tiny -n 0
+dp test -m transfer/model.ckpt-2.pt -s datasets/water/tiny
 ```
 
 Verify `transfer.out.json` contains the DPA-3 network and `transfer.out`
@@ -93,8 +93,8 @@ with open("joint.json", "x") as stream:
 PY
 dp train joint.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o joint.out.json &&
 dp show joint/model.ckpt-4.pt model-branch --json &&
-dp test -m joint/model.ckpt-4.pt --task Default -s datasets/water/tiny -n 0 &&
-dp test -m joint/model.ckpt-4.pt --task target -s datasets/water/tiny -n 0
+dp test -m joint/model.ckpt-4.pt --task Default -s datasets/water/tiny &&
+dp test -m joint/model.ckpt-4.pt --task target -s datasets/water/tiny
 ```
 
 The keys in `model.model_dict`, `loss_dict` and `training.data_dict`
@@ -127,8 +127,8 @@ To check the selected task in Python, export it from the joint model
 in `selected/`. DPA-3 does not support table compression.
 
 ```bash
-dp freeze -c ../joint/model.ckpt-4.pt --task target -o target.pte &&
-dp test -m target.pte -s datasets/water/tiny -n 0
+dp freeze -c ../joint/model.ckpt-4.pt --task target -o target.pt2 &&
+dp test -m target.pt2 -s datasets/water/tiny
 ```
 
 Compare with the `target` checkpoint test above. The archive contains

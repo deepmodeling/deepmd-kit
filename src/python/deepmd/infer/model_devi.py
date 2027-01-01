@@ -227,15 +227,15 @@ def write_model_deviation(
     from deepmd.data import (
         open_dataset,
     )
-    from deepmd.evaluation.dataset import (
-        staged_results,
-    )
     from deepmd.infer import (
         Session,
         open_session,
     )
     from deepmd.infer.batching import (
         windows,
+    )
+    from deepmd.infer.publication import (
+        staged_results,
     )
 
     if (

@@ -13,6 +13,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    checkpoint,
+)
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
 )
@@ -21,6 +24,9 @@ from deepmd.dpmodel.elements.prior import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
+)
+from deepmd.execution.bindings.state import (
+    ModelState,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
@@ -32,9 +38,6 @@ from deepmd.execution.descriptors.type_tables import (
     ElementPrior,
     SeZMTypeEmbedding,
 )
-from deepmd.infer import (
-    DeepPot,
-)
 
 from .....cases.models.dpa4 import (
     jitter_zero_arrays,
@@ -42,9 +45,6 @@ from .....cases.models.dpa4 import (
 from .....cases.models.dpa4_descriptor import (
     descriptor_cluster,
     preset_descriptor_options,
-)
-from .....cases.training.checkpoints import (
-    _save_pt_checkpoint,
 )
 from ....support.dpa4_kernels import portable_baseline  # noqa: F401
 
@@ -252,11 +252,10 @@ def test_pretrained_element_subset(
     restored = type(model).deserialize(model.serialize()).cpu().eval()
     # The selected task must recover the recorded prior before binding its weights.
     path = tmp_path / "elements.pt"
-    _save_pt_checkpoint(
-        {"elements": restored}, {"model_dict": {"elements": params}}, path
+    checkpoint.write(
+        path, ModelState({"elements": restored}, {"model_dict": {"elements": params}})
     )
-    with DeepPot(path, head="elements", device="cpu") as selected:
-        saved = selected.get_model().state_dict()
+    saved = checkpoint.read(path).restore("elements").state_dict()
     # A loaded mask determines both type selection and the next portable record.
     restored.atomic_model.reinit_pair_exclude([(1, 2)])
     restored.get_descriptor().reinit_exclude([])

@@ -32,6 +32,8 @@ from ....cases.data.lmdb import (
     write_training_lmdb,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 @pytest.mark.usefixtures("preserve_data_rng")
 class TestLmdbDatasetGroups(unittest.TestCase):

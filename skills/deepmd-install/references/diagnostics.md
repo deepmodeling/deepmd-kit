@@ -1,177 +1,116 @@
-# Locate the first failing installation check
+# Diagnose installation problems
 
-Keep the first complete error, including any earlier loader exception.
-Repeat the smallest failing operation in the actual job environment
-after changing one condition. Record the package and device used and
-which checks succeeded.
+Run these checks in the job environment, including the container or
+scheduler allocation. Start outside the checkout. Keep the first
+complete error and change one condition at a time. Repeat the failing
+calculation to verify a fix.
 
-## The CLI and import disagree
+## The command and import disagree
 
-```bash
+```sh
 command -v dp
 dp --version
-python --version
-python -m pip --version
+python -m deepmd --version
+python -m pip check
 python -m pip show deepmd-kit torch
-python -c 'import sys, deepmd; print(sys.executable, sys.prefix, deepmd.__file__)'
+python -c 'import sys, deepmd; print(sys.executable, sys.version, deepmd.__file__)'
 ```
 
-Check the versions in `dp skills read deepmd-install`. Compare the executable,
-installation prefix and import location. A wheel should import from the
-selected environment. An editable install points into its source
-directory. If paths disagree, check shell activation,
-`PATH`, `PYTHONPATH` and editable installs before reinstalling. Repeat
-outside a checkout. For a missing wheel or incomplete mirror see
-`dp skills read deepmd-install references/packages.md`.
+On PowerShell, use `Get-Command dp` for the first line. The interpreter
+and `dp` should belong to the same environment. A wheel should import
+from that environment. An editable installation imports Python from its
+checkout and reads guides from the installation. Check activation,
+`PATH`, `PYTHONPATH` and editable installs if the locations disagree.
 
-## The requested device is unavailable
+## Check PyTorch and the native build
 
-Test PyTorch separately. Change `cpu` to the intended device, for example
-`cuda:0`, in the job shell.
+Run this Python code in the same interpreter. It shows the distribution
+versions used by pip and the actual runtime build.
 
-```bash
-export DEVICE=cpu
-python - <<'PY'
+```python
+from importlib.metadata import distribution
+
+import torch
+
+dist = distribution("deepmd-kit")
+print(dist.version, distribution("torch").version)
+print(torch.__file__, torch.__version__, torch.version.cuda)
+print("C++ ABI", torch.compiled_with_cxx11_abi())
+record = dist.locate_file("deepmd/lib/native.json")
+if record.is_file():
+    print(record, record.read_text(encoding="utf-8"))
+```
+
+A general installation has no native build record. For a native wheel,
+check the build ID, PyTorch patch and local version suffix, CUDA and
+C++ ABI against the selected runtime. For an SDK, inspect
+`$SDK/share/deepmd/native.json`. A package version alone cannot establish
+which shared library a running process loaded. Rebuild the client in a
+fresh directory when switching SDKs. If an explicitly required kernel
+is missing, check `dp skills read deepmd-install references/packages.md`
+for a matching wheel or use `dp skills read deepmd-install references/source.md`
+to compile it.
+
+## Check the requested device, precision and threads
+
+For a CPU test set `DEVICE=cpu`. To limit each process to one thread
+for OpenMP and PyTorch intra-op and inter-op work, set the following
+before starting Python.
+
+```sh
+export DEVICE=cpu OMP_NUM_THREADS=1
+export DP_INTRA_OP_PARALLELISM_THREADS=1 DP_INTER_OP_PARALLELISM_THREADS=1
+```
+
+For a GPU test, use `export DEVICE=cuda:0` for the first visible GPU.
+Check `CUDA_VISIBLE_DEVICES`, the assigned devices and the driver with
+`nvidia-smi`. Test the requested dtype on the intended device. This
+example uses single precision.
+
+```python
 import os
+
 import torch
 
-print(torch.__version__, torch.__file__)
-print("CUDA", torch.version.cuda, "HIP", torch.version.hip)
-print("Visible GPUs", torch.cuda.device_count())
-x = torch.ones(2, device=os.environ["DEVICE"])
-print(x.device, x.sum().item())
+x = torch.ones(2, device=os.environ["DEVICE"], dtype=torch.float32)
+print(x.device, x.dtype, x.sum().item())
 if x.is_cuda:
-    print(torch.cuda.get_device_name(x.device))
-PY
+    print(
+        torch.cuda.get_device_name(x.device), torch.cuda.get_device_capability(x.device)
+    )
+    print(torch.cuda.get_arch_list())
 ```
 
-Expect 2.0 on the requested device. For NVIDIA look for a CUDA version,
-for AMD a HIP version. If the build matches but the count is zero,
-check the driver, job allocation, container device access and
-`CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES`. The index counts from
-zero among visible devices. Check `Computing Device` during training,
-then verify operator registration below.
-
-If GPU computation works but export cannot find `cuda.h`, verify the
-local toolkit and headers visible to the compiler. Compare
-`"$CUDA_HOME/bin/nvcc" --version` with `torch.version.cuda` and check that
-the compiler targets the intended GPU architecture.
-
-## Verify native operators and CUDA registration
-
-Inspect the installed build, compare its PyTorch release and Linux C++
-standard library ABI flag with the running package, and query actual
-PyTorch dispatcher registration for CUDA custom operators.
-
-```bash
-python - <<'PY'
-from deepmd.build_info import GLOBAL_CONFIG, SHARED_LIB_DIR
-import torch
-
-print("Directory", SHARED_LIB_DIR)
-for key in (
-    "dp_variant", "pt_device", "enable_pytorch", "cuda_version",
-    "pt_version", "pt_cxx11_abi_flag", "lammps_version"
-):
-    print(key, GLOBAL_CONFIG.get(key))
-print("PyTorch", torch.__version__, torch.__file__, int(torch.compiled_with_cxx11_abi()))
-
-from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP, has_op
-
-print("Operators loaded", ENABLE_CUSTOMIZED_OP)
-print("nv_matrix_to_canonical_into", "CPU", has_op("nv_matrix_to_canonical_into", "cpu"))
-for op in (
-    "nv_matrix_to_canonical_into",
-    "dpa4c_canonical_compress",
-    "dpa4c_canonical_compress_energy_force",
-    "dpa4c_canonical_compress_long_range_energy_force",
-):
-    print(op, "CUDA", has_op(op, "cuda", allow_composite=False))
-PY
-```
-
-If `enable_pytorch` is 0 or `ENABLE_CUSTOMIZED_OP` is `False`, install a
-wheel with native operators or rebuild with `DP_ENABLE_PYTORCH=1`. See
-`dp skills read deepmd-install references/packages.md`.
-
-The default Linux x86-64 wheel reports `dp_variant cuda` for the
-standalone libraries and `pt_device cpu` for PyTorch operators. With
-CUDA PyTorch, the GPU tensor test can pass while a required
-operator reports `CUDA False`. In that case rebuild with
-`DP_VARIANT=cuda` against matching CUDA PyTorch.
-
-The registration check also works without a visible GPU. To confirm
-execution on the selected GPU, follow
-`dp skills read deepmd-freeze references/gpu.md`.
-
-Compare the PyTorch release before any local suffix such as `+cu130` and
-check the ABI flag (`pt_cxx11_abi_flag`). A version or ABI mismatch calls
-for a compatible wheel or a rebuild against the active PyTorch. When the
-versions and ABI agree but loading `libdeepmd_op_pt.so` fails, inspect
-the first unresolved library or symbol.
-
-On Linux, check dependencies with the active PyTorch libraries available.
-On macOS use `otool -L` on the installed library.
-
-```bash
-dp_lib=$(python -c 'from deepmd.build_info import SHARED_LIB_DIR; print(SHARED_LIB_DIR)')
-torch_lib=$(python -c 'import torch; print(torch.__path__[0] + "/lib")')
-LD_LIBRARY_PATH="$torch_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$dp_lib/libdeepmd_op_pt.so"
-```
-
-On Linux, release wheels preload MPICH from the Python package. If only
-`ldd` reports a missing MPI library, check the library loaded by the
-Python process before changing the environment.
-
-A missing dependency such as `libmpi.so.40` can prevent even
-single-process training in a locally built MPI wheel. Python dependency
-checks cannot detect this. Load the same MPI environment used at build
-time, or select a build for the site's MPI. The `mpi` extra supplies
-Python bindings. It cannot replace a missing native MPI library.
-
-For example, if the local build used Open MPI, check its active compiler
-wrapper. For a single reported library directory, expose it in the job
-shell and repeat the failing command.
-
-```bash
-command -v mpicxx
-mpicxx --showme:libdirs
-```
-
-Set `mpi_lib` to the verified library directory, then run
-
-```bash
-export LD_LIBRARY_PATH="$mpi_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-```
-
-If the wheel declares MPICH as a dependency, use the matching MPICH
-installation and launcher. Mixing MPI implementations within a process
-can cause symbol errors or failures when ranks communicate.
+Expect 2.0 on the selected device. This tests PyTorch access only.
+Run the requested model and check the actual device, precision, outputs
+and, for training, a successful update. To establish use of a specialized
+kernel, trace the relevant step on the target GPU and compare the
+executed operations with those required by the model. A wheel tag,
+successful import or visible GPU alone cannot establish kernel execution.
+For compilation errors also check the selected toolchain and headers.
 
 ## Confirm the libraries actually loaded
 
-For a Linux system with glibc, trace one prediction from the copied
-`water/` directory after training. Use a fresh directory for traces.
+On glibc Linux, run this from a trained copy of the water example.
+It creates a fresh directory for loader traces.
 
-```bash
+```sh
 trace=$(mktemp -d)
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$trace/loader" \
-    dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+    dp test -m model.ckpt-2.pt -s datasets/water/tiny
 grep -E 'calling init: .*(libdeepmd|libtorch|libmpi|dpplugin)' "$trace"/loader.*
 ```
 
-Read the initialized paths. Library search attempts alone do not show
-which file loaded. If an unexpected SDK or PyTorch installation appears,
-check the launcher and job library paths and restart with a consistent
-set of libraries.
+Inspect initialized paths. Search attempts can include many unused
+files. A general Python calculation need not load `libdeepmd`.
+For a native failure, run `ldd "$SDK/lib/libdeepmd.so"` and check for
+missing dependencies or libraries from another installation. Compare
+with `dp skills read deepmd-install references/native.md`.
 
-For an MPI simulation, compare `command -v mpiexec`, `mpiexec --version`
-and the loaded `libmpi` with the host build. If mpi4py is used, also run
-`python -c 'from mpi4py import MPI; print(MPI.Get_library_version())'`.
-For LAMMPS, trace `lmp -in deployment/lammps/in.lammps` after preparing
-`model.pt2` and look for the plugin, model runtime and operator library
-in the same trace. To check the libraries for the actual job, follow
-`dp skills read lammps-deepmd references/model-deployment.md`.
-If the pair style loads but opening the model fails,
-check the same archive in Python on its target device and inspect the
-runtime dependencies with `dp skills read deepmd-install references/native.md`.
+For LAMMPS, trace the actual executable with the same plugin and input.
+Check the loaded plugin, SDK, LibTorch and, in MPI jobs, the MPI runtime.
+Use the same MPI implementation for the launcher, host and plugin.
+If styles are missing, check the host's PLUGIN package, the plugin load
+path and the first error from explicit loading. If a style loads but the
+program fails, verify the `.pt2` device, precision, layout and requested
+outputs. See `dp skills read deepmd-install references/lammps.md`.

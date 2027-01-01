@@ -25,12 +25,6 @@ from deepmd.execution.programs.graph import (
 from deepmd.execution.runtime.communication import (
     BorderPlan,
 )
-from deepmd.export.graph import (
-    trace_graph,
-)
-from deepmd.export.inputs import (
-    graph_inputs,
-)
 
 from ....cases.data.exchange import (
     _self_comm_dict,
@@ -39,6 +33,11 @@ from ...support.bridged import (
     _bridged_model,
     _dpa4c_model,
 )
+from ...support.tracing import (
+    trace_graph,
+)
+
+pytestmark = pytest.mark.native_cpu_ci
 
 _BOX = np.eye(3).reshape(1, 3, 3) * 6.0
 _RCUT = 4.0
@@ -175,17 +174,13 @@ def test_bridged_spin_exchange() -> None:
             owner,
         )
         graph = attach_edge_csr(images.graph, len(owner), canonicalize=True)
-        inputs = graph_inputs(
-            images._replace(graph=graph),
-            border={
-                "communicator": plan.communicator,
-                "halo_send": plan.send_nodes,
-                "halo_swaps": plan.swaps,
-            },
-        )
+        inputs = images._replace(graph=graph)
         if traced is None:
-            traced = trace_graph(model, inputs, do_atomic_virial=True)
-        _check_outputs(reference, traced(*inputs.args), owner)
+            traced = trace_graph(model, inputs, do_atomic_virial=True, border=plan)
+        result = traced(
+            *inputs.tensor_args(), plan.send_nodes, plan.swaps, plan.communicator
+        )
+        _check_outputs(reference, result, owner)
 
 
 @pytest.mark.parametrize(

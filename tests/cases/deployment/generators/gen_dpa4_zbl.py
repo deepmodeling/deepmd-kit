@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate a DPA4 graph archive with analytical ZBL bridging.
 
-The learned term exchanges ghost features through the embedded communication
-program. A close Ni-Ni pair activates the repulsion and contact clamp. The
+A close Ni-Ni pair activates the repulsion and contact clamp. The
 reference file includes a six-atom periodic cell and isolated cluster for
 C++ and a larger cell for LAMMPS.
 """
@@ -27,9 +26,9 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    archive_entries,
     model_record,
-    prepare_runtime,
+    predict,
+    source_model,
 )
 
 ZBL_CONFIG = {**nio_model_config(), "bridging_method": "ZBL"}
@@ -44,11 +43,8 @@ def gas_phase_energy(record: dict) -> float:
         EnergyModel,
         NativeSpinEnergyModel,
     )
-    from deepmd.execution.bindings.records import (
-        deserialize_export_model,
-    )
 
-    model = deserialize_export_model(record).cpu().eval()
+    model = source_model(record).cpu()
     learned = model.atomic_model.models[0]
     inputs = (
         torch.from_numpy(nio.ZBL_COORDS),
@@ -73,39 +69,34 @@ def gas_phase_energy(record: dict) -> float:
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.deploy import (
+        freeze,
     )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     archive = model_dir(create=True) / "deeppot_dpa4_zbl_graph.pt2"
     data = model_record(ZBL_CONFIG, jitter_seed=_JITTER_SEED)
-    print(f"Exporting to {archive}")  # noqa: T201
-    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
-    md, names = archive_entries(archive)
-    assert md["type_map"] == ZBL_CONFIG["type_map"]
-    assert md["lower_input_kind"] == "graph"
-    assert md["has_comm_artifact"] is True
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
-
+    freeze(source_model(data), archive)
     sections = {"system": nio.system(nio.ZBL_COORDS, spin=False)}
-    with DeepPot(str(archive)) as dp:
+    with open_session(archive) as session:
         for name, cell in (("pbc", nio.CELL), ("nopbc", None)):
-            e, f, v, ae, av = dp.eval(nio.ZBL_COORDS, cell, nio.ATYPES, atomic=True)
-            assert np.isfinite(e).all(), f"{name}: non-finite energy"
-            assert np.isfinite(f).all(), f"{name}: non-finite force"
-            assert np.max(np.abs(f)) > 1e-3, (
+            values = predict(session, nio.ZBL_COORDS, cell, nio.ATYPES)
+            assert np.isfinite(values["energy"]).all()
+            assert np.isfinite(values["force"]).all()
+            assert np.max(np.abs(values["force"])) > 1e-3, (
                 "Expected a nonzero force for the close Ni-Ni pair."
             )
-            sections[name] = energy_reference(ae, f, v, av)
+            sections[name] = energy_reference(values)
         # The larger LAMMPS cell keeps images outside the ghost cutoff.
-        box = (np.eye(3) * 13.0).reshape(1, 9)
-        e, f, _, ae, av = dp.eval(nio.ZBL_COORDS, box, nio.ATYPES, atomic=True)
-        sections["lammps"] = {"e": e, "f": f, "ae": ae, "av": av}
+        values = predict(session, nio.ZBL_COORDS, np.eye(3) * 13.0, nio.ATYPES)
+        sections["lammps"] = {
+            "e": values["energy"],
+            "f": values["force"],
+            "ae": values["atom_energy"],
+            "av": values["atom_virial"],
+        }
     np.testing.assert_allclose(
         np.sum(sections["nopbc"]["expected_e"]),
         gas_phase_energy(data),

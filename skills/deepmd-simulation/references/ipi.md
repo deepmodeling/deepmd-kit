@@ -5,15 +5,16 @@ forces and virial over a socket. Install the server in the environment
 that runs it and check the client in the environment that runs the model.
 
 ```sh
-python -m pip install ipi
+python -m pip install 'ipi>=3.3.0'
 command -v i-pi
 command -v dp_ipi
 dp_ipi
 ```
 
-Expect a usage message requesting `input.json`. If the wheel lacks the
-client, see `dp skills read deepmd-install references/native.md`. With a
-native SDK, use `"$deepmd_root/bin/dp_ipi"` in place of `dp_ipi`.
+Expect a usage message requesting `input.json`. Build the client
+separately against the installed SDK as described in
+`dp skills read deepmd-install references/native.md`. Add the client
+installation's `bin` directory to `PATH`.
 
 ## Start the server, then the client
 
@@ -53,24 +54,31 @@ forces. Virials use Hartree. The client performs the conversions.
 ## Adapt the inputs
 
 Start with copies of the supplied XML, XYZ and JSON. Resolve paths from
-each process's working directory. Keep all keys in the JSON.
+each process's working directory.
 
-| Key                | Value to supply                                                                                                                                    |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `graph_file`       | A `.pt2` energy model compiled for the client device, usable with coordinates, types and cell alone                                                |
-| `coord_file`       | XYZ with a positive integer atom count alone on line 1, a comment on line 2, then one `name x y z` row per atom in server order                    |
-| `atom_type`        | Map each XYZ name to its zero-based model index, e.g. `{"O": 0, "H": 1}` for `["O", "H"]`                                                          |
-| `use_unix`, `host` | For a local socket use `true` and the XML `<address>`. Choose a distinct name for each concurrent simulation.                                      |
-| `port`             | Required integer, ignored for Unix sockets. For TCP use the XML port (1–65535), `mode="inet"`, `use_unix` false and the server hostname as `host`. |
-| `verbose`          | Set to `true` to trace requests and the client energy in eV.                                                                                       |
+| Key                | Value to supply                                                                                                                               |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `graph_file`       | A `.pt2` with a periodic CPU entry that needs only positions, atom types and cell                                                             |
+| `coord_file`       | XYZ with a positive integer atom count alone on line 1, a comment on line 2, then one `name x y z` row per atom in server order               |
+| `atom_type`        | Map each XYZ name to its zero-based model index, e.g. `{"O": 0, "H": 1}` for `["O", "H"]`                                                     |
+| `use_unix`, `host` | For a local socket use `true` and the XML `<address>`. Choose a distinct name for each concurrent simulation.                                 |
+| `port`             | Optional and ignored for Unix sockets. For TCP use the XML port (1–65535), `mode="inet"`, `use_unix` false and the server hostname as `host`. |
+| `verbose`          | Set to `true` to trace requests and the client energy in eV. Defaults to `false`.                                                             |
+
+Check the entry's tensor types. Positions, cell, energy, forces and virial
+must use `float64` and atom types must use `int64`. The model weights can
+use a different precision. The server supplies no other conditions. Check
+that the program declares a default or fixed value for each additional
+input and that those values apply to the entire run.
 
 The XYZ reader also accepts six or nine fields after the name. The
 client uses the names from this file. The server sends the positions
 and cell for each force request. The client always evaluates a periodic
-cell. It checks atom counts and type
-index ranges, but an incorrect permutation of names can still assign
-forces to the wrong elements. If the server waits indefinitely, inspect
-the client error, socket name and mode, then check the model and paths.
+cell. It checks atom counts and type index ranges, but an incorrect
+permutation of names can still assign forces to the wrong elements.
+If the server waits indefinitely, inspect the client error, socket name
+and mode, then check the model and paths.
+
 For a multi-bead run, set the bead count in the XML and launch several
-clients with identical weights and atom order on the same socket. Assign
-each GPU client its intended visible device before launch.
+clients with identical weights and atom order on the same socket.
+The server assigns beads to clients.

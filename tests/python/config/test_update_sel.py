@@ -35,6 +35,8 @@ from deepmd.train.input import (
     normalize,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_hybrid_selection_keeps_each_blocks_policy(
     tmp_path: Path,

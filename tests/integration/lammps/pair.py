@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""LAMMPS setup and comparisons in the public DeepPot output convention."""
+"""LAMMPS setup and comparisons in the model output convention."""
 
 from __future__ import (
     annotations,
@@ -76,7 +76,7 @@ WATER_UNITS = {
     "si": (constants.ener_metal2si, constants.force_metal2si),
 }
 
-# DeepPot row-major indices in LAMMPS centroid/stress/atom column order.
+# Model row-major indices in LAMMPS centroid/stress/atom column order.
 CENTROID_ORDER = (0, 4, 8, 3, 6, 7, 1, 2, 5)
 CENTROID_COMMANDS = [
     "compute v all centroid/stress/atom NULL pair",
@@ -180,12 +180,14 @@ def deviation_option(units: str, mode: str) -> str:
     }[mode]
 
 
-def read_deviation(output: Path, units: str) -> np.ndarray:
-    """Restore even relative deviation columns to model units before comparison."""
+def read_deviation(output: Path, units: str, mode: str) -> np.ndarray:
+    """Convert absolute columns to model units and retain dimensionless ratios."""
     energy, force = WATER_UNITS[units]
     values = np.loadtxt(output)[1:]
-    values[:3] /= energy
-    values[3:] /= force
+    if mode != "relative_v":
+        values[0] /= energy
+    if mode != "relative":
+        values[1:] /= force
     return values
 
 

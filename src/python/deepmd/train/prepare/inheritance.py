@@ -98,7 +98,7 @@ def _inherited_heads(
     targets: Mapping[str, dict[str, Any]],
     *,
     multitask: bool,
-    model_branch: str,
+    source_task: str | None,
 ) -> dict[str, str]:
     """Resolve retained readouts by task identity, leaving new ones unassigned."""
     directory = TaskDirectory(source.model_params)
@@ -113,17 +113,25 @@ def _inherited_heads(
     heads = {}
     for key, target in targets.items():
         resolve_task_options(target)
-        requested = model_branch or target.get("finetune_head")
-        if requested is not None and (not isinstance(requested, str) or not requested):
+        if source_task is not None:
+            target["finetune_head"] = source_task
+        requested = target.get("finetune_head")
+        if requested is not None and (
+            not isinstance(requested, str) or not requested.strip()
+        ):
             raise ValueError(
                 f"Task {key!r} requires a nonempty finetune_head string, got {requested!r}."
             )
-        if requested == RANDOM_HEAD:
+        if is_reserved_task(requested):
             aliases = names if branches is None else task_aliases(branches)
             if any(map(is_reserved_task, aliases)):
                 raise ValueError(
                     "RANDOM is both a source task or alias and a request for a fresh "
                     "fitting. Select the intended source by its unambiguous task name."
+                )
+            if requested != RANDOM_HEAD:
+                raise ValueError(
+                    f"Use {RANDOM_HEAD!r} for a fresh fitting, got {requested!r}."
                 )
             continue
         if requested is None:
@@ -160,7 +168,7 @@ def _shared_inheritance(
 def get_finetune_rules(
     source: TrainingSource,
     model_config: dict[str, Any],
-    model_branch: str = "",
+    source_task: str | None = None,
     change_model_params: bool = True,
     *,
     shared_links: Mapping[str, SharedGroup] | None = None,
@@ -168,10 +176,10 @@ def get_finetune_rules(
 ) -> tuple[dict[str, Any], dict[str, FinetuneRuleItem]]:
     """Resolve source tasks and shared networks before projecting any definitions."""
     multitask = "model_dict" in model_config
-    if multitask and model_branch:
+    if multitask and source_task is not None:
         raise ValueError(
-            "Multi-task fine-tuning does not support command-line branch "
-            "selection. Define 'finetune_head' in each model branch."
+            "Multi-task fine-tuning requires a source per target. "
+            "Omit --task and set finetune_head in each model_dict entry as needed."
         )
 
     # Each task owns its inherited defaults, even when input dictionaries
@@ -183,7 +191,7 @@ def get_finetune_rules(
         ).items()
     }
     heads = _inherited_heads(
-        source, targets, multitask=multitask, model_branch=model_branch
+        source, targets, multitask=multitask, source_task=source_task
     )
     owners = _shared_inheritance(shared_links, heads)
     if not source.task_params:
@@ -339,7 +347,7 @@ def _format_descriptor_differences(
 def warn_descriptor_config_differences(
     input_descriptor: Mapping[str, Any],
     pretrained_descriptor: Mapping[str, Any],
-    model_branch: str = DEFAULT_TASK_KEY,
+    source_task: str = DEFAULT_TASK_KEY,
 ) -> None:
     """Warn when ``--use-pretrain-script`` overwrites descriptor config."""
     # A partial override has no defaults of its own. Only explicit fields
@@ -359,7 +367,7 @@ def warn_descriptor_config_differences(
         return
     log.warning(
         "Pretrained branch %r will override the following descriptor settings.\n%s",
-        model_branch,
+        source_task,
         _format_descriptor_differences(differences, overwrite=True),
     )
 
@@ -367,7 +375,7 @@ def warn_descriptor_config_differences(
 def warn_configuration_mismatch_during_finetune(
     input_descriptor: Mapping[str, Any],
     pretrained_descriptor: Mapping[str, Any],
-    model_branch: str = DEFAULT_TASK_KEY,
+    source_task: str = DEFAULT_TASK_KEY,
     *,
     indices: list[int] | None = None,
     inherited: bool = False,
@@ -390,7 +398,7 @@ def warn_configuration_mismatch_during_finetune(
     log.warning(
         "These descriptor settings differ from pretrained branch %r. "
         "Incompatible weights may be skipped, reinitialized or rejected.\n%s",
-        model_branch,
+        source_task,
         _format_descriptor_differences(differences, overwrite=False),
     )
 
@@ -533,7 +541,7 @@ class FinetuneRuleItem:
 
     source_types: list[str]
     type_map: list[str]
-    model_branch: str = DEFAULT_TASK_KEY
+    source_task: str = DEFAULT_TASK_KEY
     random_fitting: bool = False
     resuming: bool = False
     convert_to_native_spin: bool = False
@@ -560,7 +568,7 @@ class FinetuneRuleItem:
             warn_configuration_mismatch_during_finetune(
                 dest["descriptor"],
                 source["descriptor"],
-                self.model_branch,
+                self.source_task,
                 indices=self._descriptor_mapping(source, dest),
                 inherited=self.inherit_descriptor,
                 path=path,
@@ -692,11 +700,15 @@ def inherit_task(
     preserve_descriptor_task: bool,
 ) -> FinetuneRuleItem:
     """Apply the selected head's settings to an independently owned target."""
+    if not target.get("type_map"):
+        raise ValueError(
+            f"Fine-tuning target {task!r} requires a nonempty type_map or a model preset."
+        )
     convert = _validate_native_spin_finetune(target, source)
     rule = FinetuneRuleItem(
         source_types=source["type_map"],
         type_map=target["type_map"],
-        model_branch=head,
+        source_task=head,
         random_fitting=random_fitting,
         resuming=resuming and not convert,
         convert_to_native_spin=convert,
@@ -779,7 +791,7 @@ def _inherit_networks(
         )
         if region == "descriptor" and overrides:
             warn_descriptor_config_differences(
-                overrides, target[region], rule.model_branch
+                overrides, target[region], rule.source_task
             )
     if not rule.random_fitting and "long_range" in source:
         # The long-range module accompanies the fitting and takes the
@@ -791,7 +803,7 @@ def _inherit_networks(
         if requested != inherited:
             raise ValueError(
                 f"Requested long_range.kernel.type={requested!r} conflicts with "
-                f"{inherited!r} from pretrained task {rule.model_branch!r}. "
+                f"{inherited!r} from pretrained task {rule.source_task!r}. "
                 "Omit --use-pretrain-script to fine-tune with the target kernel."
             )
         for part in ("charge_net", "kernel"):

@@ -109,9 +109,9 @@ def pack_molecules(
         raise ValueError(
             f"A molecular frame needs at least {min_frame_size} real atoms."
         )
-    if max_frame_size is not None and width > max_frame_size:
+    if max_frame_size is not None and xp.any(n_node > max_frame_size):
         raise ValueError(
-            f"Frame width {width} exceeds the molecular limit of {max_frame_size} atoms."
+            f"A molecular frame needs at most {max_frame_size} real atoms."
         )
     if index is None:
         mask = xp.arange(width, dtype=xp.int64, device=device) < n_node[:, None]

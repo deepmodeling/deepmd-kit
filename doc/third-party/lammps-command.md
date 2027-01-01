@@ -37,14 +37,13 @@ and `PotEng` in eV matching the
 Setting `tag` writes `cpu.dump` sorted by atom ID, with the final three
 columns giving forces in eV/Å.
 
-Extract and run the packaged comparison script to check the cell, atom IDs,
+Run the packaged comparison script to check the cell, atom IDs,
 types, coordinates, total energy, all 576 force components and the six
 global pressure-derived virial components in `cpu.log` and `cpu.dump`
-against `DeepPot("model.pt2")`:
+against the Python prediction from `model.pt2`.
 
 ```bash
-dp skills read lammps-deepmd assets/check_water.py > check_water.py
-python check_water.py model.pt2 cpu
+python -m deployment.lammps.check_water model.pt2 cpu
 ```
 
 Single-precision evaluation can change the last digits. For larger
@@ -65,12 +64,7 @@ physical unit systems. Reduced `lj` units are unsupported.
 | `real`  | Å      | kcal/mol | kcal/(mol Å) | fs   | atm      |
 | `si`    | m      | J        | N            | s    | Pa       |
 
-```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
----
-start-after: <!-- global-virial -->
-end-before: <!-- /global-virial -->
----
-```
+Use the [pressure and virial conversion](/skills/deepmd-lammps/references/commands-and-workflow.md#compare-physical-quantities) to compare the six global pressure components with the model virial.
 
 ASE stress uses the opposite sign to pressure.
 
@@ -117,6 +111,28 @@ A model with a long-range term requires either three periodic axes or
 none, matching the model's boundary conditions. If one model includes a long-range term, include it in
 every member for nonperiodic systems and for all `deepmd/kk` runs.
 
+### Preserve the first atom for order-dependent checkpoints
+
+Some bounded descriptors use the type at the first physical slot when
+filling vacant neighbor slots. Inspect `dp show model.pt2 deployment --json`
+for the selected entry's inputs. If an entry requires `first_atom_type`,
+set `first_atom_id` to the persistent LAMMPS ID of that atom. Select it
+from the original physical frame order after omitting `NULL` types.
+
+For example, suppose the original order is carbon followed by nitrogen,
+with IDs 3 and 2. A third species is handled by another potential.
+Use the following mapping for the DeePMD contribution.
+
+```lammps
+pair_style deepmd model.pt2 first_atom_id 3
+pair_coeff * * NULL N C
+```
+
+Keep atom IDs enabled. Exactly one rank must own atom 3 at each step.
+Use its original ID even after sorting or migration. Both the host and
+Kokkos styles resolve its current type and map it into model order.
+Omit `first_atom_id` when no active model declares this input.
+
 ### Supply frame and atom parameters
 
 Choose a single source for each required input. Supply values in the
@@ -130,12 +146,7 @@ pair_style deepmd temperature.pt2 fparam_from_compute bath
 pair_coeff * * O H
 ```
 
-```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
----
-start-after: <!-- parameter-sources -->
-end-before: <!-- /parameter-sources -->
----
-```
+See the [parameter sources and timing rules](/skills/deepmd-lammps/references/commands-and-workflow.md#supply-extra-inputs) for per-frame and per-atom values.
 
 The [Be frame model](../../examples/training/parameters/frame.json)
 expects $k_B T_e$ in eV. For a uniform electronic temperature of 3000 K,
@@ -169,33 +180,17 @@ Read `devi.out` at multiples of 10 steps. The defaults are
 `out_file model_devi.out` and `out_freq 100`. Set `out_freq 0` to disable
 reporting.
 
-```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
----
-start-after: <!-- deviation-restart -->
-end-before: <!-- /deviation-restart -->
----
-```
+Check [model deviation output and restart behavior](/skills/deepmd-lammps/references/commands-and-workflow.md#monitor-disagreement-during-dynamics) before appending to a previous run.
 
-The columns after `step` give the following statistics.
+The column after `step` gives `devi_v` or `relative_devi_v`.
+The spatial force columns (`f` or `fr`) give the maximum, minimum and
+mean over valid sites. For spin models the magnetic columns (`fm`)
+give these three statistics over magnetic sites. With `atomic`, each
+atom ID has a spatial force column in increasing ID order. Check the
+header for units, ensemble size and normalization levels.
 
-| Suffix      | Quantity and reduction                                                                                                                                                               |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `v`         | For each of nine components of the global virial divided by atom count, take the standard deviation across models. Report the maximum, minimum and root mean square over components. |
-| `f` or `fr` | For each atom, take the root mean square distance of the predicted force vectors from their ensemble mean. Report the maximum, minimum and arithmetic mean over atoms.               |
-| `fm`        | Apply the force statistics to magnetic forces before LAMMPS spin scaling. Include every atom, even nonmagnetic sites.                                                                |
-
-`atomic` requires atom IDs and appends one spatial force deviation per
-atom in increasing ID order. Pair scaling in a hybrid potential does not scale the
-reported deviations.
-
-In `metal` units, `relative L` divides each force deviation by the norm
-of its ensemble-mean vector plus $L$. For spin models this also applies
-to magnetic forces. `relative_v L` divides each virial deviation by the
-absolute mean of the corresponding component plus $L$. Supply levels in the active force
-and energy units, respectively. LAMMPS applies the output unit factors
-even to relative deviations. Compare thresholds in the same unit style.
-The [command-line calculation](../test/model-deviation.md#relative-model-deviation)
-uses one norm for the whole virial tensor, so choose its thresholds separately.
+See the [model deviation equations](../test/model-deviation.md#relative-model-deviation)
+for a numerical example and the corresponding offline calculation.
 
 ## pair_style `deepspin`
 
@@ -249,8 +244,6 @@ The example uses `atom_modify map array`.
 ```{literalinclude} ../../examples/deployment/lammps/spin/in.native
 ---
 language: lammps
-start-at: units
-end-at: pair_coeff
 ---
 ```
 
@@ -269,32 +262,20 @@ names beginning with `spin` and omits the DeePMD-kit contribution.
 
 ## Run on multiple ranks or CUDA devices
 
-For MPI, keep the communication program when [freezing](../freeze/freeze.md)
-and start with `comm_style brick`. Kokkos models with a compact graph
-and no exchange of ghost features can also use `comm_style tiled`.
-Each rank uses at most one GPU. Start with
-the default Newton and neighbor-list settings. Check forces as well as
-energy against one rank before changing the decomposition.
+Use `dp show model.pt2 deployment --json` to check every model.
+For one rank the pair style needs a `candidates` entry accepting
+external neighbors. For multiple ranks it needs a `domain` entry
+supporting the required exchanges. Start with `comm_style brick`
+and the default Newton settings. Check energy, per-ID forces and
+virial against one rank before changing the decomposition.
 See [parallel job settings](../troubleshooting/howtoset_num_nodes.md)
 for rank and thread placement.
 
-For a [Kokkos-enabled installation](../install/install-lammps.md#kokkos-pair-styles),
-freeze on CUDA and enable an atom map before `read_data`. Keep
-`--lower-kind` at `auto` for styles requiring a compact graph. Check
-the model and target before export.
-
-- `deepmd/kk` requires full neighborhoods. Use `deepmd` for bounded
-  neighborhoods. Ensemble members must agree on cutoff, graph format,
-  edge-vector precision and the presence of long-range interactions.
-  For `fparam` or `aparam`, use a standard `graph` export. The compact
-  `dpa_canonical` layout accepts neither parameter.
-  Long-range models require a compact graph for periodic systems or
-  multiple ranks. With a noncompact long-range package, use one rank
-  and select `deepmd` for periodic systems.
-- `dpa4spin/kk` requires the SPIN package and a compact graph
-  for every model. Use single-precision DPA4 or compressed DPA4C
-  without frame or atom parameters. All cutoffs must agree. Add
-  `--compress` only for a [compatible DPA4C spin model](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed).
+Use a CPU program for the host styles. For a
+[Kokkos-enabled installation](../install/install-lammps.md#kokkos-pair-styles),
+freeze on CUDA and check that the pair style and program agree on the
+device, conditions and outputs. Enable an atom map before `read_data`.
+Use the SPIN package for `dpa4spin/kk`.
 
 In the water example directory, export a separate [compressed CUDA
 package](../model/representations/dpa4c.md#model-compression) for the
@@ -305,15 +286,10 @@ export DEVICE=cuda:0
 dp freeze -c model.ckpt-2.pt --compress -o water-gpu.pt2
 ```
 
-```{include} ../../skills/lammps-deepmd/references/gpu.md
----
-start-after: <!-- kk-device -->
-end-before: <!-- /kk-device -->
----
-```
+Follow the [single-rank Kokkos check](/skills/deepmd-lammps/references/gpu.md#check-one-rank) in the same shell.
 
-Run `python check_water.py water-gpu.pt2 kk` in the same shell to compare
-`kk.log` and `kk.dump` against `DeepPot("water-gpu.pt2")` on the same GPU.
+The comparison with `python -m deployment.lammps.check_water water-gpu.pt2 kk` checks
+`kk.log` and `kk.dump` against the Python prediction from `water-gpu.pt2` on the same GPU.
 
 ## compute `deepmd/fparam/dedn`
 
@@ -397,14 +373,9 @@ thermo_style custom step temp pe etotal c_flux[1] c_flux[2] c_flux[3]
 
 In the heat-flux example above, `virial` includes all non-kinetic
 contributions; use `pair` to isolate the pair style when verifying
-against `DeepPot`.
+against Python predictions.
 
-```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
----
-start-after: <!-- atomic-virial -->
-end-before: <!-- /atomic-virial -->
----
-```
+Check [centroid stress and the component order](/skills/deepmd-lammps/references/commands-and-workflow.md#compare-physical-quantities) against all nine components of the per-atom virial.
 
 [`compute heat/flux`](https://docs.lammps.org/compute_heat_flux.html)
 returns the three components of the total energy current followed by its

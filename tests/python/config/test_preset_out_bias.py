@@ -23,6 +23,8 @@ from deepmd.dpmodel.elements.output_bias import (
     check_preset_out_bias,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 class TestNormalizePresetOutBias(unittest.TestCase):
     def setUp(self) -> None:

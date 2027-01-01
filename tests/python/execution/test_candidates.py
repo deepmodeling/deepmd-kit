@@ -6,11 +6,11 @@ import pytest
 import torch
 
 from deepmd import (
+    checkpoint,
     execution,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_checkpoint_head,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -34,8 +34,7 @@ from ...cases.paths import (
 def test_periodic_candidates() -> None:
     """A shared search preserves image ties, vacancies and the hybrid cutoff."""
     path = REFERENCE / "pt_expt" / "trained.pt"
-    model, _, _ = restore_checkpoint_head(str(path))
-    model.cpu()
+    model = checkpoint.read(path).restore().cpu().eval()
     with np.load(path.with_suffix(".npz")) as ref:
         positions = torch.tensor(ref["coord"])
         cell = torch.tensor(ref["box"]).reshape(-1, 3, 3)
@@ -44,7 +43,7 @@ def test_periodic_candidates() -> None:
     positions[:, 1] += cell[:, 0]
     frames = AtomicFrames(positions, types, pbc=True, cell=cell)
     evaluate = execution.bind(
-        model, execution.Request(tuple(expected)), positions.device
+        model, execution.Request(tuple(expected)), execution.Target(positions.device)
     )
     with torch.inference_mode():
         offsets, source, shifts = build_candidates(frames, 7.0)
@@ -72,7 +71,9 @@ def test_periodic_candidates() -> None:
 def test_full_search_inclusive_cutoff() -> None:
     """Keep exactly the two self images on the x faces across batch sizes."""
     model = get_model(_config()).to(DEVICE).eval()
-    evaluate = execution.bind(model, execution.Request(("force",)), DEVICE)
+    evaluate = execution.bind(
+        model, execution.Request(("force",)), execution.Target(DEVICE)
+    )
     cutoff = model.get_rcut()
     lengths = [cutoff, np.nextafter(cutoff, np.inf), 2 * cutoff]
     cell = torch.diag(torch.tensor(lengths, dtype=torch.float64, device=DEVICE))
@@ -91,7 +92,9 @@ def test_full_search_inclusive_cutoff() -> None:
 def test_periodic_cutoff_rounds_at_the_source_image(dtype: torch.dtype) -> None:
     """Adding the shift to the source can round only one direction onto the cutoff."""
     model = get_model(_config()).to(DEVICE).eval()
-    evaluate = execution.bind(model, execution.Request(("force",)), DEVICE)
+    evaluate = execution.bind(
+        model, execution.Request(("force",)), execution.Target(DEVICE)
+    )
     for count, length, steps in ((1, 10.0, 1), (2, 1024.0, 128)):
         # The error of the image sum scales with the cell, even at fixed cutoff.
         right = 2.0 + steps * 2.0 * torch.finfo(dtype).eps

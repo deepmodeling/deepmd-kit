@@ -70,15 +70,18 @@ After training, check an isolated O–H pair in double precision from the same d
 
 ```python
 import numpy as np
-from deepmd.infer import DeepPot
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 r = 0.65
 h = 1e-5
 coords = np.zeros((3, 2, 3))
 coords[:, 1, 0] = [r - h, r, r + h]
-with DeepPot("zbl/model.ckpt-2.pt") as model:
-    energy, force, _ = model.eval(coords, None, np.array([0, 1]))
-force_fd = (energy[0, 0] - energy[2, 0]) / (2 * h)
+frames = AtomicFrames(coords, [0, 1], type_map=("O", "H"))
+with infer.open_session("zbl/model.ckpt-2.pt") as session:
+    result = session.predict(frames, outputs=("energy", "force"))
+    energy, force = result["energy"], result["force"]
+force_fd = (energy[0] - energy[2]) / (2 * h)
 np.testing.assert_allclose(force[1, 1, 0], force_fd, rtol=1e-6, atol=1e-6)
 ```
 

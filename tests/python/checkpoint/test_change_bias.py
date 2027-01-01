@@ -33,7 +33,10 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.infer import (
-    DeepPot,
+    open_session,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.loop import (
     Trainer,
@@ -86,6 +89,18 @@ def _water_config() -> dict:
     return config
 
 
+def _water_frames(system: Path = _WATER, **conditions: np.ndarray) -> AtomicFrames:
+    data = system / "set.000"
+    types = np.loadtxt(system / "type.raw", dtype=int)
+    return AtomicFrames(
+        np.load(data / "coord.npy").reshape(-1, len(types), 3),
+        types,
+        pbc=True,
+        cell=np.load(data / "box.npy").reshape(-1, 3, 3),
+        conditions=conditions,
+    )
+
+
 def _train(config: dict, directory: str) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.chdir(directory)
@@ -129,13 +144,11 @@ class TestChangeBias(unittest.TestCase):
     def test_change_bias_with_data(self) -> None:
         """Refit the stored offsets to the energy residuals of both frames."""
         data = _WATER
-        types = np.loadtxt(data / "type.raw", dtype=int)
-        coords = np.load(data / "set.000" / "coord.npy")
-        boxes = np.load(data / "set.000" / "box.npy")
-        labels = np.load(data / "set.000" / "energy.npy").reshape(-1, 1)
-        with DeepPot(self.model_path) as potential:
-            energies = potential.eval(coords, boxes, types)[0]
-        counts = np.tile(np.bincount(types), (len(labels), 1))
+        frames = _water_frames()
+        labels = np.load(data / "set.000" / "energy.npy").reshape(-1)
+        with open_session(self.model_path) as session:
+            energies = session.predict(frames, outputs=("energy",))["energy"]
+        counts = np.tile(np.bincount(frames.atom_types), (len(labels), 1))
         shift, *_ = np.linalg.lstsq(counts, labels - energies, rcond=None)
         expected = self.original_bias + shift.reshape(self.original_bias.shape)
         self.assertFalse(np.allclose(expected, self.original_bias))
@@ -232,16 +245,22 @@ class TestChangeBias(unittest.TestCase):
         expected_bias = np.array(user_bias).reshape(updated_bias.shape)
         np.testing.assert_allclose(updated_bias, expected_bias)
 
-        coords = np.load(_WATER / "set.000" / "coord.npy")
-        boxes = np.load(_WATER / "set.000" / "box.npy")
-        types = np.loadtxt(_WATER / "type.raw", dtype=int)
-        with DeepPot(self.model_path) as source, DeepPot(output_path) as edited:
-            energy, force, virial = source.eval(coords, boxes, types)
-            adjusted, new_force, new_virial = edited.eval(coords, boxes, types)
-        shift = (expected_bias - self.original_bias).ravel()[types].sum()
-        np.testing.assert_allclose(adjusted, energy + shift, rtol=1e-12, atol=1e-10)
-        np.testing.assert_allclose(new_force, force, rtol=1e-12, atol=1e-10)
-        np.testing.assert_allclose(new_virial, virial, rtol=1e-12, atol=1e-10)
+        frames = _water_frames()
+        outputs = ("energy", "force", "virial")
+        with (
+            open_session(self.model_path) as source,
+            open_session(output_path) as edited,
+        ):
+            initial = source.predict(frames, outputs=outputs)
+            adjusted = edited.predict(frames, outputs=outputs)
+        shift = (expected_bias - self.original_bias).ravel()[frames.atom_types].sum()
+        np.testing.assert_allclose(
+            adjusted["energy"], initial["energy"] + shift, rtol=1e-12, atol=1e-10
+        )
+        for name in ("force", "virial"):
+            np.testing.assert_allclose(
+                adjusted[name], initial[name], rtol=1e-12, atol=1e-10
+            )
 
     def test_change_bias_rejects_frozen_output(self) -> None:
         for suffix in (".pte", ".pt2", ".dp", ".yaml"):
@@ -363,13 +382,10 @@ def test_set_bias_saves_calibrated_grid(tmp_path: Path) -> None:
     calibrated = updated.restore("one")
     assert torch.all(calibrated.atomic_model.long_range.k_grid_bounds > 0)
     assert not updated.state["model.two.atomic_model.long_range.k_grid_bounds"].any()
-    with DeepPot(str(output), head="one") as model:
-        energy, force, virial = model.eval(
-            np.load(_WATER / "set.000" / "coord.npy")[:1],
-            np.load(_WATER / "set.000" / "box.npy")[:1],
-            np.loadtxt(_WATER / "type.raw", dtype=int),
-        )
-    assert all(np.isfinite(value).all() for value in (energy, force, virial))
+    with open_session(output, task="one") as session:
+        frames = _water_frames().take(slice(0, 1))
+        result = session.predict(frames, outputs=("energy", "force", "virial"))
+    assert all(np.isfinite(value).all() for value in result.values())
 
 
 def test_physical_spin_bias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -493,7 +509,7 @@ def test_spin_fitting_statistics(
     calibrated = _load_model(str(tmp_path / "spin_updated.pt"))
     options["training"]["training_data"]["systems"] = [data]
     source = TrainingSource.load(finetune_model=str(model_path))
-    trainer = Trainer(*resolve_training(options, source, model_branch="RANDOM"))
+    trainer = Trainer(*resolve_training(options, source, source_task="RANDOM"))
     sites = [2.0, 4.0, 0.0, 0.0]
     try:
         for model in (calibrated, trainer.tasks["Default"].model):
@@ -582,19 +598,14 @@ class TestChangeBiasMultiTask(unittest.TestCase):
         data = calibration / "set.000"
         fparam = np.array([[2.0], [6.0]])
         np.save(data / "fparam.npy", fparam)
-        types = np.loadtxt(calibration / "type.raw", dtype=int)
-        labels = np.load(data / "energy.npy").reshape(-1, 1)
-        with DeepPot(self.model_path, head="model_2") as potential:
-            energies = potential.eval(
-                np.load(data / "coord.npy"),
-                np.load(data / "box.npy"),
-                types,
-                fparam=fparam,
-            )[0]
+        frames = _water_frames(calibration, fparam=fparam)
+        labels = np.load(data / "energy.npy").reshape(-1)
+        with open_session(self.model_path, task="model_2") as session:
+            energies = session.predict(frames, outputs=("energy",))["energy"]
 
         # Both frames have the same composition. The minimum-norm solution
         # lies along its count vector and reproduces the mean target.
-        counts = np.bincount(types)
+        counts = np.bincount(frames.atom_types)
         direction = counts / (counts @ counts)
         bias_key = "model.model_2.atomic_model.out_bias"
         original = to_numpy_array(self.state[bias_key]).ravel()

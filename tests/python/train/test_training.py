@@ -34,9 +34,6 @@ from deepmd.execution.bindings.state import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.infer.session.torch import (
-    InferenceSession,
-)
 from deepmd.metrics.reduction import (
     MetricTotal,
 )
@@ -224,18 +221,14 @@ def test_property_resume_with_omitted_distinguish_types(
     trainer.save_checkpoint(trainer.start_step)
     trainer.close()
     checkpoint_path = tmp_path / "model.ckpt.pt"
-    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    extra_state = saved["model"]["_extra_state"]
+    saved = read(checkpoint_path)
+    extra_state = saved.state["_extra_state"]
     assert extra_state["model_params"]["fitting_net"]["distinguish_types"] is True
     assert extra_state["train_infos"] == expected_train_infos
 
-    # Use the inference loader, which reconstructs the model from saved metadata.
-    loaded = InferenceSession(
-        str(checkpoint_path),
-        auto_batch_size=False,
-    )
-    assert loaded.get_model().atomic_model.fitting_net.get_distinguish_types() is True
-    torch.testing.assert_close(loaded.get_model().state_dict(), trained.state_dict())
+    restored = saved.restore().to(DEVICE)
+    assert restored.get_fitting_net().get_distinguish_types() is True
+    torch.testing.assert_close(restored.state_dict(), trained.state_dict())
     original = torch.load(stored_path, map_location="cpu", weights_only=True)
     assert (
         "distinguish_types"

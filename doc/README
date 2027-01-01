@@ -3,8 +3,7 @@ Build the documentation
 Use a separate environment with Python 3.13 and pip 25.1+. Make sure
 Doxygen and Make are on PATH. Run these commands from the repository root.
 
-    python -m pip install --group docs
-    DP_ENABLE_PYTORCH=0 python -m pip install --no-deps .
+    python -m pip install --group docs -e .
     make -C doc html
 
 Open build/doc/html/index.html. To check external links, run

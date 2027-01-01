@@ -116,16 +116,17 @@ def test_full_and_bounded_graph(lammps: Lammps, water_data: dict[str, Path]) -> 
 
 
 @pytest.mark.parametrize("stem", ["dpa3", "dpa3_mpi", "dpa4_graph"])
-def test_periodic_images_require_map(
+def test_periodic_images_without_host_map(
     lammps: Lammps, water_data: dict[str, Path], stem: str
 ) -> None:
-    """The single-rank program needs owners even when an MPI program is present."""
+    """Resolve periodic images by tag when LAMMPS has no local atom map."""
     model = MODEL_DIR / f"deeppot_{stem}.pt2"
     lammps.commands_list(atomic_lammps_commands(water_data["metal"]))
     lammps.command(f"pair_style deepmd {model}")
     lammps.command("pair_coeff * *")
-    with pytest.raises(Exception, match="atom_modify map yes"):
-        lammps.command("run 0")
+    lammps.command("run 0")
+    path = MODEL_DIR / f"deeppot_{stem.removesuffix('_mpi')}.expected"
+    check_water_outputs(lammps, read_expected_ref(path)["pbc"], "metal", centroid=False)
 
 
 def test_hybrid_preserves_cross_interactions(lammps: Lammps) -> None:

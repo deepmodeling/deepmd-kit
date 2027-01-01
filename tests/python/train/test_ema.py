@@ -47,11 +47,14 @@ def test_update_groups_by_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "device",
     [
-        "cpu",
+        pytest.param("cpu", marks=pytest.mark.cpu_ci),
         pytest.param(
             "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="CUDA unavailable"
+            marks=(
+                pytest.mark.cuda_ci,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available(), reason="CUDA unavailable"
+                ),
             ),
         ),
     ],

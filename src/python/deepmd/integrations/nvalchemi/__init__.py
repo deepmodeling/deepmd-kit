@@ -8,7 +8,7 @@ from deepmd.execution.neighbor.nvalchemi.runtime import (
 # Importing the toolkit initializes Warp.
 configure_warp_quiet()
 try:
-    from .wrapper import (
+    from .model import (
         DeePMDModelWrapper,
     )
 except ModuleNotFoundError as exc:

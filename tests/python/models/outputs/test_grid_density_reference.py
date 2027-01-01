@@ -20,15 +20,9 @@ from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
 )
-from deepmd.evaluation.compare import (
-    evaluate_dataset,
-)
-from deepmd.export.checkpoint import (
-    export_checkpoint,
-)
 from deepmd.infer import (
-    DeepDensity,
-    DeepEval,
+    Session,
+    evaluate_dataset,
     open_session,
 )
 from deepmd.structures import (
@@ -50,9 +44,6 @@ from ....cases.paths import (
 from ....cases.reference.weights import (
     reference_model,
     reference_parameters,
-)
-from ....cases.training.checkpoints import (
-    _save_pt_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -236,13 +227,15 @@ def test_partial_grid_mask() -> None:
 
 
 def test_excluded_grid(sample: GridSample, tmp_path: Path) -> None:
-    """An excluded query type contributes neither test errors nor detail rows."""
+    """Excluded query rows retain their identity without contributing to errors."""
     model, _, _ = sample
     model.atomic_model.reinit_atom_exclude([model.get_ntypes() - 1])
-    with DeepEval(model.eval()) as dp:
-        result = evaluate_dataset(dp, _data(), detail_file=tmp_path / "detail")
-        assert not result.metrics
-        assert not list(tmp_path.glob("detail.density.out.*"))
+    result = evaluate_dataset(
+        model.eval(), ROOT / "data", detail_file=tmp_path / "detail"
+    )
+    assert not result.metrics
+    rows = np.genfromtxt(tmp_path / "detail.density.out", names=True, skip_header=2)
+    assert not rows["valid"].any() and not rows["compared"].any()
 
 
 @pytest.mark.parametrize("extension", ["pt", "pt2"])
@@ -250,9 +243,14 @@ def test_excluded_grid(sample: GridSample, tmp_path: Path) -> None:
 def test_density_inference(
     sample: GridSample,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     extension: str,
 ) -> None:
-    """Read source and frozen weights and vary only the query geometry."""
+    """Recover every query after changing its order, count and cell."""
+    from ....cases.training.checkpoints import (
+        _save_pt_checkpoint,
+    )
+
     model, inputs, labels = sample
     coord, box, grid, atype = (
         inputs[k].cpu().numpy() for k in ("coord", "box", "grid", "atype")
@@ -266,60 +264,93 @@ def test_density_inference(
     def check(value: np.ndarray, expected: list | np.ndarray) -> None:
         np.testing.assert_allclose(value, expected, atol=1e-11, rtol=0)
 
-    source = tmp_path / "model.pt"
-    _save_pt_checkpoint(model.eval(), RECORD["model"], source)
-    path = tmp_path / f"model.{extension}"
+    path = tmp_path / "model.pt"
+    _save_pt_checkpoint(model, RECORD["model"], path)
     if extension == "pt2":
-        export_checkpoint(source, str(path))
-    with DeepEval(str(path)) as dp:
-        assert isinstance(dp, DeepDensity)
-        args = (coord, box, atype[0])
-        check(dp.eval(*args, grid), density)
-        # The query points share the input coordinate precision before
-        # promotion to the descriptor precision.
-        single = coord.astype(np.float32)
-        rounded = grid.astype(np.float32)
-        np.testing.assert_array_equal(
-            dp.eval(single, box, atype[0], grid),
-            dp.eval(single, box, atype[0], rounded),
+        from deepmd import (
+            deploy,
         )
-        # The grid has one oxygen slot. In float32 the periodic image
-        # is 0.5 from the origin. Retaining the float64 cell instead
-        # places it just beyond the other oxygen and reverses the rank.
-        atoms = np.array(
-            [[16.8, 0, 0], [0.50000024, 0, 0], [0.25, 0.25, 0]], dtype=np.float32
+
+        path = deploy.freeze(path, path.with_suffix(".pt2")).path
+
+    def predict(
+        session: Session,
+        positions: np.ndarray,
+        types: np.ndarray,
+        cell: np.ndarray | None,
+        queries: np.ndarray,
+    ) -> np.ndarray:
+        frames = AtomicFrames(
+            positions,
+            types,
+            pbc=cell is not None,
+            cell=cell,
+            conditions={"grid": queries},
         )
-        cell = 17.3 * np.eye(3)
-        query = np.zeros((1, 3))
-        np.testing.assert_array_equal(
-            dp.eval(atoms, cell, [0, 0, 1], query),
-            dp.eval(atoms, cell.astype(np.float32), [0, 0, 1], query),
-        )
+        return session.predict(frames, outputs=("density",))["density"]
+
+    xyz = coord.reshape(len(coord), -1, 3)
+    cells = box.reshape(-1, 3, 3)
+    with open_session(path) as session:
+        args = (session, xyz, atype[0], cells)
+        check(predict(*args, grid), density)
         origin = np.zeros((1, 1, 3), dtype=np.int64)
         points = np.array([[0.125, 0.125, 0.125], [0.5, 0.6, 0.25]])
-        expected = dp.eval(origin.astype(np.float64), None, [0], points)
-        assert expected[0, 0] != expected[0, 1]
-        np.testing.assert_array_equal(dp.eval(origin, None, [0], points), expected)
-        check(dp.eval(*args, grid[:, ::-1]), density[:, ::-1])
-        check(dp.eval(*args, positions), at_atoms["density"])
-        check(dp.eval(coord, None, atype[0], grid), EXPECTED["without_box"])
-        check(dp.eval(coord[:1], box[:1], atype[0], grid[0]), density[:1])
-        check(dp.eval(*args, grid[:, repeated]), density[:, repeated])
-        check(
-            dp.eval(*args, grid[:, repeated], grid_batch_size=None),
-            density[:, repeated],
+        expected = predict(
+            session, origin.astype(np.float64), np.array([0]), None, points
         )
-        errors = evaluate_dataset(dp, _data(), detail_file=tmp_path / "detail").metrics
+        assert expected[0, 0] != expected[0, 1]
+        np.testing.assert_array_equal(
+            predict(session, origin, np.array([0]), None, points), expected
+        )
+        check(predict(*args, grid[:, ::-1]), density[:, ::-1])
+        check(predict(*args, positions), at_atoms["density"])
+        check(predict(session, xyz, atype[0], None, grid), EXPECTED["without_box"])
+        check(predict(session, xyz[:1], atype[0], cells[:1], grid[0]), density[:1])
+        check(predict(*args, grid[:, repeated]), density[:, repeated])
+        errors = evaluate_dataset(
+            session, ROOT / "data", detail_file=tmp_path / "detail"
+        ).metrics
         for metric in ("mae", "rmse"):
             error = errors[f"{metric}_density"]
             assert error.weight == density.size
             assert error.value == pytest.approx(
                 EXPECTED["metrics"][f"{metric}_d"], abs=1e-11
             )
+        detail = np.genfromtxt(
+            tmp_path / "detail.density.out", names=True, skip_header=2
+        )
         for frame in range(len(coord)):
-            detail = np.loadtxt(tmp_path / f"detail.density.out.{frame}")
-            check(detail[:, 0], labels[frame].cpu().numpy().reshape(-1))
-            check(detail[:, 1], density[frame])
+            rows = detail[detail["frame"] == frame]
+            np.testing.assert_array_equal(rows["point"], np.arange(len(rows)))
+            check(rows["data_density"], labels[frame].cpu().numpy().reshape(-1))
+            check(rows["pred_density"], density[frame])
+
+    if extension == "pt":
+        # At low interface precision both cell and grid must round with the atoms.
+        # Otherwise an image of the first oxygen overtakes the second at the cutoff.
+        monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+        with open_session(path) as session:
+            atoms = np.array(
+                [[16.8, 0, 0], [0.50000024, 0, 0], [0.25, 0.25, 0]], dtype=np.float32
+            )
+            cell = 17.3 * np.eye(3)
+            query = np.zeros((1, 3))
+            types = np.array([0, 0, 1])
+            np.testing.assert_array_equal(
+                predict(session, atoms, types, cell, query),
+                predict(session, atoms, types, cell.astype(np.float32), query),
+            )
+            np.testing.assert_array_equal(
+                predict(session, xyz.astype(np.float32), atype[0], cells, grid),
+                predict(
+                    session,
+                    xyz.astype(np.float32),
+                    atype[0],
+                    cells,
+                    grid.astype(np.float32),
+                ),
+            )
 
 
 @pytest.mark.parametrize(("explicit", "expected"), [(0.0, 1e-6), (0.1, 0.1)])

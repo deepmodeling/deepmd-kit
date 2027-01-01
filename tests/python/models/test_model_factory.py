@@ -29,11 +29,18 @@ def test_registry_fallback() -> None:
         @BaseModel.register("custom")
         class CustomModel(EnergyModel):
             @classmethod
-            def get_model(cls, data: dict) -> tuple[str, dict]:
-                return "registered", data
+            def get_model(cls, data: dict) -> "CustomModel":
+                return cls(atomic_model_=get_model(data["base"]).atomic_model)
 
-        data = {"type": "custom", "option": 3}
-        assert get_model(data) == ("registered", data)
+        from ...cases.training.config import (
+            se_a_water_model,
+        )
+
+        data = {"type": "custom", "base": se_a_water_model()}
+        model = get_model(data)
+        assert isinstance(model, CustomModel)
+        assert model.definition == data
+        assert any(p.requires_grad for p in model.parameters())
 
 
 @pytest.fixture

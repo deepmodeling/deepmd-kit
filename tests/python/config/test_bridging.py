@@ -37,6 +37,8 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def _flag_config() -> dict:
     return {

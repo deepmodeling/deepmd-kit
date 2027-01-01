@@ -13,7 +13,6 @@ from deepmd import (
     checkpoint,
 )
 from deepmd.infer import (
-    DeepEval,
     open_session,
 )
 from deepmd.structures import (
@@ -223,16 +222,14 @@ def test_frozen_contact_geometry(
     path = trained.checkpoint.path
     coords = np.zeros((2, 3, 3))
     coords[:, 1:, 0] = [[0.23, 2.0], [1.3, 2.8]]
-    with (
-        DeepEval(source_path) as source,
-        DeepEval(path) as fitted,
-    ):
-        before = source.eval_descriptor(coords, None, [0, 1, 1])
-        after = fitted.eval_descriptor(coords, None, [0, 1, 1])
+    frames = AtomicFrames(coords, [0, 1, 1])
+    with open_session(source_path) as source, open_session(path) as fitted:
+        before = source.predict(frames, features=("descriptor",))["descriptor"]
+        after = fitted.predict(frames, features=("descriptor",))["descriptor"]
         if canonical:
-            expected = fitted.predict(coords, None, [0, 1, 1], output="gap")["gap"]
+            expected = fitted.predict(frames, outputs=("gap",))["gap"]
     np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
     if canonical:
-        with DeepEval(trained.freeze(tmp_path / "head.pt2")) as frozen:
-            predicted = frozen.predict(coords, None, [0, 1, 1], output="gap")["gap"]
+        with open_session(trained.freeze(tmp_path / "head.pt2")) as frozen:
+            predicted = frozen.predict(frames, outputs=("gap",))["gap"]
         np.testing.assert_allclose(predicted, expected, rtol=1e-10, atol=1e-12)

@@ -50,29 +50,22 @@ finite values for all components of a labeled tensor, even at zero weight.
 
 Run the dipole example from a fresh copy of `examples/` in the source tree.
 
-```{include} ../../../examples/properties/tensors/README.md
----
-start-after: <!-- dipole -->
-end-before: <!-- /dipole -->
----
-```
+Run the [dipole fit and the two tests](/examples/properties/tensors/README.md#dipoles).
 
-The `-a` test compares the selected sites. Each row of `dipole/sites.out`
-contains the reference components for all 64 oxygen sites followed by
-the predicted components. The frame test writes a single reference vector
-followed by its prediction in `dipole/frame.out`.
+The `-a` test compares all 64 oxygen sites on each of 80 frames in
+`dipole/sites.dipole.out`. Check the total vector against its prediction for
+each of the 80 frames in `dipole/frame.dipole.out`.
 
 For polarizability, replace `dipole` with `polar` in each command,
-including the data and output paths. Expect nine components per tensor.
+including the data and output paths. Expect 60 site-labeled frames, 80 total-labeled frames and nine components per tensor.
 The symmetric model cannot fit an antisymmetric part of the reference
 tensor. Compare opposite off-diagonal entries in your labels.
 
-In Python, open either checkpoint with {py:class}`~deepmd.infer.DeepTensor`.
-Pass the [coordinates, cell and type indices](../../inference/python.md#prepare-your-own-frames)
-to `model.eval(coord, cell, atype)`. By default it returns a tensor for
-every input atom, with zeros at excluded sites. To compare with the
-prediction columns of `dipole/sites.out`, select the oxygen rows and
-flatten them in input order. Set `atomic=False` for frame totals.
+For [Python inference](../../inference/python.md#prepare-your-own-frames),
+use `infer.open_session` and request `dipole` or `polar` for site
+predictions, `global_dipole` or `global_polar` for frame totals.
+Select valid sites with `result.valid(name)` and match them to the
+original slot indices. The polarizability keeps both matrix axes.
 
 For deployment [freeze the model](../../freeze/freeze.md) to `.pt2` and see
 [the native interface](../../inference/cxx.md) or the

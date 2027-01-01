@@ -28,6 +28,9 @@ from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     flatten_topologies,
 )
+from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
+    GroupedMesh,
+)
 from deepmd.execution.runtime.fx import (
     differentiable_graph,
     graph_decompositions,
@@ -183,19 +186,15 @@ def topology_inputs(
     topologies: dict[str, Topology], *, detach_leaves: bool = False
 ) -> tuple[torch.Tensor, ...]:
     """Flatten topology fields, detaching only internal derivative leaves."""
-    if not topologies:
-        return ()
-    if not detach_leaves:
-        return flatten_topologies(topologies)
-    values: list[torch.Tensor] = []
-    for topology in topologies.values():
-        leaves = topology.LEAVES
-        for field in dataclasses.fields(topology):
-            tensor = getattr(topology, field.name)
-            if field.name in leaves and tensor.requires_grad:
-                tensor = tensor.detach()
-            values.append(tensor)
-    return tuple(values)
+    if detach_leaves:
+        topologies = {
+            name: dataclasses.replace(
+                topology,
+                **{key: getattr(topology, key).detach() for key in topology.LEAVES},
+            )
+            for name, topology in topologies.items()
+        }
+    return flatten_topologies(topologies)
 
 
 def has_differentiable_input(
@@ -221,10 +220,12 @@ def has_differentiable_input(
     )
 
 
-def pme_mesh_regime(topologies: dict[str, Topology]) -> str | None:
-    """Return the PME operator regime for tracing, or ``None`` without a mesh."""
+def pme_mesh_regimes(topologies: dict[str, Topology]) -> tuple[str, ...]:
+    """Specialize on the FFT branches, leaving grid sizes and row maps dynamic."""
     mesh = topologies.get(PME_MESH)
-    return None if mesh is None else mesh.regime()
+    if isinstance(mesh, GroupedMesh):
+        return tuple(group.regime() for group in mesh.groups)
+    return () if mesh is None else (mesh.regime(),)
 
 
 class GraphCompiler(Protocol):

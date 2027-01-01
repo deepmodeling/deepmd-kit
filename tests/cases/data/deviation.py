@@ -15,24 +15,17 @@ def vector_deviation(values: np.ndarray, *, relative: bool = False) -> np.ndarra
 def deviation_statistics(
     forces: np.ndarray, virials: np.ndarray, *, mode: str = "absolute"
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return six virial and force statistics and the individual force deviations.
+    """Return the virial norm, force statistics and the individual force deviations.
 
     Forces have shape (models, atoms, 3) and total virials have shape (models, 9).
     Virial deviations are normalized by the number of atoms.
     """
     force = vector_deviation(forces, relative=mode == "relative")
     per_atom = virials / forces.shape[1]
-    tensor = per_atom.std(axis=0)
+    # Frobenius norm of the population standard deviations over all nine
+    # components. The relative denominator uses the mean tensor's norm.
+    virial = np.linalg.norm(per_atom.std(axis=0))
     if mode == "relative_v":
-        tensor /= np.abs(per_atom.mean(axis=0)) + 1.0
-    statistics = np.array(
-        [
-            tensor.max(),
-            tensor.min(),
-            np.sqrt(np.mean(tensor**2)),
-            force.max(),
-            force.min(),
-            force.mean(),
-        ]
-    )
+        virial /= np.linalg.norm(per_atom.mean(axis=0)) + 1.0
+    statistics = np.array([virial, force.max(), force.min(), force.mean()])
     return statistics, force

@@ -102,6 +102,7 @@ def fused_and_autograd(
     )
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(
     not graph_compress.ef_op_available(),
     reason="Requires native DPA4C energy and forces",

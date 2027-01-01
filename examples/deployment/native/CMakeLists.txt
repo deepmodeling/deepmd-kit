@@ -1,22 +1,19 @@
 cmake_minimum_required(VERSION 3.25.2)
-project(infer_water)
+project(infer_water LANGUAGES C)
 
-find_package(DeePMD REQUIRED)
+find_package(DeePMD CONFIG REQUIRED)
 
 add_executable(infer_water_c infer_water.c)
 target_compile_features(infer_water_c PRIVATE c_std_99)
-target_link_libraries(infer_water_c PRIVATE DeePMD::deepmd_c)
+target_link_libraries(infer_water_c PRIVATE DeePMD::c)
 
-# The header-only C++ interface calls the standalone C library.
-add_executable(infer_water_hpp infer_water_hpp.cpp)
-target_compile_features(infer_water_hpp PRIVATE cxx_std_11)
-target_link_libraries(infer_water_hpp PRIVATE DeePMD::deepmd_c)
-
-add_executable(infer_water_nlist infer_water_nlist.cpp)
-target_compile_features(infer_water_nlist PRIVATE cxx_std_11)
-target_link_libraries(infer_water_nlist PRIVATE DeePMD::deepmd_c)
-
-if(TARGET DeePMD::deepmd_cc)
-  add_executable(infer_water_cc infer_water.cpp)
-  target_link_libraries(infer_water_cc PRIVATE DeePMD::deepmd_cc)
+include(CheckLanguage)
+check_language(CXX)
+if(CMAKE_CXX_COMPILER)
+  enable_language(CXX)
+  foreach(client IN ITEMS infer_water_hpp infer_water_nlist)
+    add_executable(${client} ${client}.cpp)
+    target_compile_features(${client} PRIVATE cxx_std_17)
+    target_link_libraries(${client} PRIVATE DeePMD::c)
+  endforeach()
 endif()

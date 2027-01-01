@@ -208,11 +208,14 @@ def test_grid_inversion_projection_matches_group_average(
 @pytest.mark.parametrize(
     "device",
     [
-        "cpu",
+        pytest.param("cpu", marks=pytest.mark.cpu_ci),
         pytest.param(
             "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="CUDA is required"
+            marks=(
+                pytest.mark.cuda_ci,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available(), reason="CUDA is required"
+                ),
             ),
         ),
     ],

@@ -1,22 +1,9 @@
 # Train and check a water potential
 
-Use the [standard installation](../install/easy-install.md). Start in a writable directory without a `water` subdirectory. The example ships with the package and runs offline on a CPU.
-
-```{include} ../../examples/quickstart/README.md
----
-start-after: <!-- water-get -->
-end-before: <!-- /water-get -->
----
-```
-
-Alternatively, start from a fresh copy of `examples/` in a source checkout. Keep the directory containing `quickstart/`, `datasets/` and `deployment/` as the working directory. Training paths are relative to this root. If you have already trained the model here, [resume from step 1](training-advanced.md#resume-training) or check the saved run below.
-
-```{include} ../../examples/quickstart/README.md
----
-start-after: <!-- water-train -->
-end-before: <!-- /water-train -->
----
-```
+With the [standard installation](../install/easy-install.md), follow
+the {ref}`water example <water-example>` through the two CPU updates.
+Keep `water/` as the working directory. The same relative paths work
+from a fresh copy of `examples/` in the source checkout.
 
 ## Check the run
 
@@ -30,33 +17,21 @@ The `dpa4c-nano-v20261111` {ref}`preset <model-presets>` defines a [DPA4C](../mo
 
 In `lcurve.out`, `rmse_e_trn` is the root mean square error in energy per atom in eV. `rmse_f_trn` measures the error in force components in eV/Å. The combined `rmse_trn` depends on the loss weights. The example has no validation set. See [monitoring](tensorboard.md) for validation errors and checkpoint selection.
 
-Check the element order and evaluate the checkpoint on the first training frame.
-
-```{include} ../../examples/quickstart/README.md
----
-start-after: <!-- water-test -->
-end-before: <!-- /water-test -->
----
-```
-
-Look for `['O', 'H']` and compare the energy and force errors with the {ref}`CPU example <water-rmse>`. The learning curve measures training batches before the parameter update. The test uses the saved parameters.
-
-This frame belongs to the training set. Two updates check the workflow only. Use independent configurations to measure accuracy before using a potential for simulation.
+Check for type order O, H and [test the checkpoint](../test/test.md)
+on both training frames. The learning curve measures each batch before
+the update. The independent test reads weights saved after step 2.
+The two values can differ even with identical data and precision.
 
 ## Compare the other inputs
 
-The package includes two more inputs for the same frames. Run each command from the example root. Use `-o` to give each resolved input its own filename. Keep this file distinct from the original input, model weights, logs and other outputs.
-
-```{include} ../../examples/quickstart/README.md
----
-start-after: <!-- water-compare -->
-end-before: <!-- /water-compare -->
----
-```
-
-The explicit DPA4C input lists the descriptor and fitting network settings supplied by the preset. The `model.descriptor`, `model.fitting_net` and `model.type_map` entries in `dpa4c_explicit.out.json` and `out.json` should agree.
-
-The [DPA4.5](../model/representations/dpa4.md) input selects `dpa4.5-nano-v20261111` and keeps the same element order. The two runs write their learning curves to `dpa4c_explicit.out` and `dpa4.5.out` and their checkpoints under `dpa4c_explicit/` and `dpa4.5/`, respectively.
+In the {ref}`water example <water-example>`, run the Nano preset and
+explicit input for [DPA4C](../model/representations/dpa4c.md) and
+[DPA4.5](../model/representations/dpa4.md) in separate copies.
+Each run creates `out.json`, `lcurve.out` and two numbered checkpoints.
+Within each family, compare the resolved `model.type_map`,
+`model.descriptor` and `model.fitting_net`. Compare the two learning
+curves at equal steps and check both frames using the same device and
+precision.
 
 ## Train on your own systems
 

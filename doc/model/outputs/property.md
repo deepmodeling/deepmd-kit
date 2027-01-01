@@ -63,16 +63,9 @@ this value.
 
 ## Check a prediction
 
-Run from a fresh copy of `examples/` in the source tree.
+From a fresh copy of the source `examples/` directory, run the [molecular property example](/examples/properties/bands/README.md).
 
-```{include} ../../../examples/properties/bands/README.md
----
-start-after: <!-- bands -->
-end-before: <!-- /bands -->
----
-```
-
-`bands/check.property.out.0` contains one row per component, with the label
-followed by the prediction. The three rows follow the column order of
-`band_prop.npy`. The test compares the frame values in the original label
-units, including for extensive properties.
+Check the 80 rows in `bands/check.property.out`. Each pairs three labels
+with predictions in the column order of `band_prop.npy`. The test
+compares frame values in the original label units, including for extensive
+properties.

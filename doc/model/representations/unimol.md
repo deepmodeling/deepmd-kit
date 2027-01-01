@@ -20,12 +20,7 @@ In a fresh copy of the source `examples/` directory, keep
 `datasets/qm9/bands` in place. Prepare the two splits once and train
 the two-layer model.
 
-```{include} ../../../examples/training/unimol/README.md
----
-start-after: <!-- unimol -->
-end-before: <!-- /unimol -->
----
-```
+Follow the [molecular pretraining example](/examples/training/unimol/README.md).
 
 The preparation script reads the bundled QM9 coordinates without their
 property labels. It creates `train.lmdb` and `validation.lmdb` under
@@ -47,12 +42,7 @@ supervised model, such as Uni-Mol with a property head.
 Continue in the same example directory to fit and test three molecular
 properties using the original labeled QM9 data.
 
-```{include} ../../../examples/training/unimol/README.md
----
-start-after: <!-- unimol-property -->
-end-before: <!-- /unimol-property -->
----
-```
+Run the [encoder transfer and evaluation](/examples/training/unimol/README.md#transfer-the-encoder-to-a-property-model).
 
 Use `model.finetune_head` set to `RANDOM` to start a fresh property head.
 Keep the encoder architecture and token order. The source embedding

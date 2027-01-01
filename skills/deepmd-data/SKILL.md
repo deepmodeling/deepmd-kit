@@ -61,10 +61,10 @@ For two labeled partitions, put these entries inside `training`.
 }
 ```
 
-Check the reported system paths, atom counts and periodicity on the first run. Keep `data/test` out of both entries. Evaluate it after model selection with `dp test -m model.ckpt-2.pt -s data/test -n 0`, substituting the chosen checkpoint. Confirm the frame count and the presence of each expected metric.
+Check the reported system paths, atom counts and periodicity on the first run. Keep `data/test` out of both entries. Evaluate it after model selection with `dp test -m model.ckpt-2.pt -s data/test`, substituting the chosen checkpoint. Confirm the frame count and the presence of each expected metric.
 
 ```sh
 dp skills read deepmd-model
 dp skills read deepmd-train
-dp skills read deepmd-python-inference
+dp skills read deepmd-predict
 ```

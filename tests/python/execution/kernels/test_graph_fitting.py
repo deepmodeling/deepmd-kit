@@ -57,6 +57,7 @@ def _fitting(
     return fit.eval()
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
 @pytest.mark.usefixtures("tf32_disabled")
 @pytest.mark.parametrize(
@@ -118,6 +119,7 @@ def test_energy_and_descriptor_gradient(
             fit.call_graph(x, atype.float())
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
 def test_silu_negative_tail() -> None:
     """A small negative SiLU must survive the reduction over hidden channels."""
@@ -158,6 +160,7 @@ def test_unsupported_networks_reject_conversion() -> None:
             fitting_operator_arguments(fit)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(
     not is_nvidia(DEVICE) or not has_op("graph_fitting_route_rule", DEVICE),
     reason="Requires CUDA fitting routes",
@@ -232,6 +235,7 @@ def _check_joint(
     torch.testing.assert_close(x, gradient, atol=tolerance, rtol=tolerance)
 
 
+@pytest.mark.native_cpu_ci
 @pytest.mark.skipif(
     backend_device_type() != "cpu" or not op_available(),
     reason="Requires the native CPU fitting operator",
@@ -305,6 +309,7 @@ def test_cpu_fitting_input_contract() -> None:
         evaluate(values[:, :16].contiguous(), atype, bias)
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
 def test_empty_joint_fitting_contract() -> None:
     """A zero-row run still binds the layer chain and one seed per row."""

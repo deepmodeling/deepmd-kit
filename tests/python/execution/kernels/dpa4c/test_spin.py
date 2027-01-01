@@ -27,6 +27,7 @@ from deepmd.execution.kernels.dpa4c.reference import (
 from .support import (
     _CLAMP,
     _GPU,
+    _GPU_MARKS,
     _TYPE_MAP,
     _WIDE_TYPE_MAP,
     _arguments,
@@ -44,7 +45,11 @@ from .support import (
 
 
 @pytest.mark.parametrize(
-    ("device", "channels"), [("cpu", 8), pytest.param("cuda", 32, marks=_GPU)]
+    ("device", "channels"),
+    [
+        pytest.param("cpu", 8, marks=pytest.mark.cpu_ci),
+        pytest.param("cuda", 32, marks=_GPU_MARKS),
+    ],
 )
 @pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
 def test_empty_spin_graph_preserves_feature_axes(
@@ -70,6 +75,7 @@ def test_empty_spin_graph_preserves_feature_axes(
         assert [g.shape for g in gradients] == [(0, 3)] * 3
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     (
@@ -184,6 +190,7 @@ def _check_spin_compression(
         compare()
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
 def test_spin_magnetic_force_splits_into_onsite_and_neighbour(spin_mode: str) -> None:
@@ -215,6 +222,7 @@ def test_spin_magnetic_force_splits_into_onsite_and_neighbour(spin_mode: str) ->
         torch.autograd.grad(value.sum(), spin)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_spin_bond_family_couples_the_kernel_to_the_edge_direction(
     monkeypatch: pytest.MonkeyPatch,
@@ -261,6 +269,7 @@ def test_spin_bond_family_couples_the_kernel_to_the_edge_direction(
     torch.testing.assert_close(covariant, upright, atol=3e-5, rtol=3e-5)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_registered_autograd_refuses_the_magnetic_moment() -> None:
     """A direct operator call cannot silently lose the magnetic force.
@@ -281,6 +290,7 @@ def test_registered_autograd_refuses_the_magnetic_moment() -> None:
         output.sum().backward()
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_exchange_spin_rotates_independently_and_matches_finite_difference(
     monkeypatch: pytest.MonkeyPatch,
@@ -323,6 +333,7 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
     )
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     ("spin_mode", "single_type"), [("orbit", False), ("exchange", True)]

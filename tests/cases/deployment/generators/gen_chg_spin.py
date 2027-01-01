@@ -19,41 +19,46 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    model_record,
-    prepare_runtime,
+    predict,
 )
 
 
 def main() -> None:
-    prepare_runtime()
-
     config = deployment_config()
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
 
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.deploy import (
+        freeze,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
     )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     archive = model_dir(create=True) / "chg_spin.pt2"
-    print(f"Exporting to {archive}")  # noqa: T201
-    export_model_record(str(archive), model_record(config), do_atomic_virial=True)
+    artifact = freeze(get_model(config), archive)
+    assert artifact.info.default_values["charge_spin"] == (0.0, 1.0)
     coord, box, atype = six_atom_inputs()
     sections = {}
     explicit = np.array([[1.0, 2.0]], dtype=np.float64)
-    with DeepPot(str(archive)) as dp:
-        assert dp.get_dim_chg_spin() == 2
+    with open_session(archive) as session:
         for prefix, cell in (("", box), ("nopbc_", None)):
-            for label, kwargs in (
+            for label, conditions in (
                 ("default", {}),
                 ("explicit", {"charge_spin": explicit}),
             ):
                 section = prefix + label
-                e, f, v, ae, av = dp.eval(coord, cell, atype, atomic=True, **kwargs)
-                check_reference("chg_spin", section, energy=e, force=f, virial=v)
-                sections[section] = atomic_reference(ae, f, av)
+                values = predict(session, coord, cell, atype, **conditions)
+                check_reference(
+                    "chg_spin",
+                    section,
+                    energy=values["energy"],
+                    force=values["force"],
+                    virial=values["virial"],
+                )
+                sections[section] = atomic_reference(values)
     write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 

@@ -242,11 +242,6 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
         Each physical image retains its displacement at fixed spin for the
         cell derivative. Halo responses remain on their physical halo rows.
         """
-        if comm_dict is not None and not isinstance(comm_dict, dict):
-            raise ValueError(
-                "Virtual sites require a communication dictionary indexed by "
-                "physical atoms."
-            )
         graph, atype, spin, fparam, aparam, charge_spin = inputs
         # The public count is in physical atoms, whereas the backbone
         # evaluates two sites per physical atom. Its leaf bindings are local.

@@ -3,6 +3,7 @@
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
@@ -11,6 +12,9 @@ from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     build_bounded_graph,
     build_neighbor_graph,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 
@@ -78,3 +82,16 @@ def test_empty_frame_has_no_addressable_guard_node(
         build_neighbor_graph(
             coord, types, box, 4.0, layout=GraphLayout(edge_capacity=2)
         )
+
+
+def test_self_images_at_capacity() -> None:
+    """All six translations of the sole atom fit exactly at the inclusive cutoff."""
+    xyz = torch.zeros((1, 1, 3), device=DEVICE, dtype=torch.float64)
+    types = torch.zeros((1, 1), device=DEVICE, dtype=torch.long)
+    unit = torch.eye(3, device=DEVICE, dtype=xyz.dtype)
+    inputs = xyz, types, unit[None], 1.0
+    graph = build_neighbor_graph(*inputs, layout=GraphLayout(edge_capacity=6))
+    assert graph.edge_mask.all() and graph.edge_index.count_nonzero() == 0
+    assert sorted(graph.edge_vec.tolist()) == sorted(torch.cat((unit, -unit)).tolist())
+    with pytest.raises(ValueError, match="edge overflow"):
+        build_neighbor_graph(*inputs, layout=GraphLayout(edge_capacity=5))

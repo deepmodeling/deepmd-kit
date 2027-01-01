@@ -28,6 +28,8 @@ from .long_range import (
     _canonical_inputs,
 )
 
+pytestmark = [pytest.mark.cuda_ci, REQUIRES_CANONICAL]
+
 # The hidden widths select per-layer or fused kernels for both networks.
 FUSED_LAYOUTS = {
     "per_layer": {"width": 32, "charge": (16, 16, 16), "frames": 2},
@@ -103,7 +105,6 @@ def _check_fitting_layout(
     )
 
 
-@REQUIRES_CANONICAL
 def test_composed_readouts_in_inference_mode() -> None:
     """Both the local residual network and the charge head need feature gradients."""
     config = _fused_config("les", periodic=False)
@@ -131,7 +132,6 @@ def test_composed_readouts_in_inference_mode() -> None:
         _assert_outputs(evaluate(), expected)
 
 
-@REQUIRES_CANONICAL
 @pytest.mark.parametrize(
     ("kernel", "tile", "layout"),
     [
@@ -205,7 +205,6 @@ def test_further_blocks_with_long_range_read_halo_rows(
     _assert_outputs(folded, expected)
 
 
-@REQUIRES_CANONICAL
 @pytest.mark.parametrize(
     ("kernel", "periodic", "layout", "tile"),
     [

@@ -71,6 +71,7 @@ class _EdgeRuns(torch.nn.Module):
         )
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("native_bf16")
 def test_edge_runs_match_the_quaternion_dtype() -> None:
     """Autocast preserves the quaternion precision of packed rotations."""
@@ -84,6 +85,7 @@ def test_edge_runs_match_the_quaternion_dtype() -> None:
         torch.testing.assert_close(actual, model(q), atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 def test_run_table_enters_every_trace_as_a_buffer() -> None:
     """Every fake-tensor trace reads the run table as a convolution buffer.
 
@@ -109,6 +111,7 @@ def test_run_table_enters_every_trace_as_a_buffer() -> None:
 
 
 # One representative per distinct projection, gather, gate and precision path.
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("shape", "backend", "amp", "parity", "two_source"),
     [
@@ -187,6 +190,7 @@ def test_value_path_matches_eager_conditioning(
         )
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("shape", "two_source", "parity"),
     [
@@ -223,14 +227,26 @@ def test_float64_agrees_with_eager_to_reduction_order(
         assert error <= 1e-12, f"{name}: float64 disagreement {error:.3e}"
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
-def test_unsupported_value_dtypes_are_rejected(dtype: torch.dtype) -> None:
+@pytest.mark.parametrize(
+    ("dtype", "has_float64"),
+    [
+        pytest.param(
+            torch.float16, False, id="fp16", marks=pytest.mark.cuda_default_ci
+        ),
+        pytest.param(
+            torch.float64, False, id="fp64", marks=pytest.mark.cuda_default_ci
+        ),
+        pytest.param(torch.float16, True, id="fp16-wide", marks=pytest.mark.cuda_ci),
+    ],
+)
+def test_unsupported_value_dtypes_are_rejected(
+    dtype: torch.dtype, has_float64: bool
+) -> None:
     """The CUDA entry rejects working dtypes absent from the compiled build."""
     if not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
-    has_float64 = float64_available()
-    if dtype is torch.float64 and has_float64:
-        pytest.skip("the build includes float64 kernels")
+    if float64_available() is not has_float64:
+        pytest.skip("The loaded library targets a different set of SO(2) dtypes")
     case = _ValuePathCase(*NARROW, seed=DRAW_SEEDS[0], n_node=8, n_edge=16)
     with pytest.raises(RuntimeError, match=r"x must be .*float32.*bfloat16") as exc:
         case.evaluate(fused=True, dtype=dtype, amp=False, second=False)
@@ -240,6 +256,7 @@ def test_unsupported_value_dtypes_are_rejected(dtype: torch.dtype) -> None:
         assert "DEEPMD_ENABLE_DPA4_FP64=ON" in str(exc.value)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     "shape", [NARROW, DEGREEWISE], ids=["ranked_competition", "degreewise"]
 )
@@ -260,6 +277,7 @@ def test_zero_edge_matches_eager_through_second_order(
         torch.testing.assert_close(got, truth, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("native_bf16")
 def test_parity_preserves_small_batch_bfloat16_curvature() -> None:
     """Zero-block skipping matches the dense evaluation under small-batch AMP rounding."""
@@ -284,6 +302,7 @@ def test_parity_preserves_small_batch_bfloat16_curvature() -> None:
             assert difference / scale <= torch.finfo(torch.bfloat16).eps, name
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("triton_device")
 def test_parity_stack_compiles_force_loss() -> None:
     """Compact weight-gradient layouts survive a compiled second derivative."""
@@ -332,6 +351,7 @@ def test_parity_stack_compiles_force_loss() -> None:
         torch.testing.assert_close(observed, reference, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("native_bf16")
 @pytest.mark.parametrize("channels", [32, 64])
 def test_bfloat16_projection_and_reduction_boundaries(channels: int) -> None:
@@ -422,6 +442,7 @@ def test_bfloat16_projection_and_reduction_boundaries(channels: int) -> None:
     assert db[0, 1] == hb[0, 1] == hg[0, 0, 4, 4] == 1
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("native_bf16")
 @pytest.mark.parametrize("channels", [32, 64])
 @pytest.mark.parametrize(
@@ -496,6 +517,7 @@ def test_bfloat16_residual_and_competition_gradients(
     torch.testing.assert_close(mixed, -256 * expected)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.usefixtures("native_bf16")
 @pytest.mark.parametrize("channels", [32, 64])
 def test_bfloat16_competition_cancellation(channels: int) -> None:

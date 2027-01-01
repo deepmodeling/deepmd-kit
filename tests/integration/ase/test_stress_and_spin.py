@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Regression tests for the ASE calculator adapter."""
+"""ASE stress conventions and independent magnetic degrees of freedom."""
 
 from unittest.mock import (
     Mock,
@@ -21,53 +21,47 @@ from ase.optimize import (
 )
 
 from deepmd.infer import (
-    DeepPot,
+    Session,
 )
 from deepmd.integrations.ase import (
     DP,
     SpinFilter,
 )
+from deepmd.quantities import (
+    ENERGY,
+    FORCE,
+    MAGNETIC_FORCE,
+    VIRIAL,
+    ModelOutputs,
+    QuantitySpec,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
 
 
-def test_stress_symmetrizes_flat_virial() -> None:
+def test_stress_symmetrizes_virial() -> None:
     """An asymmetric input distinguishes every off-diagonal Voigt component."""
-    model = Mock(
-        spec=DeepPot,
-        has_spin=False,
-        available_outputs=frozenset({"energy", "force", "virial"}),
+    session = Mock(
+        spec=Session,
+        borrowed=False,
+        type_map=("H",),
+        input_specs={},
+        output_specs={"energy": ENERGY, "force": FORCE, "virial": VIRIAL},
     )
-    model.get_type_map.return_value = ["H"]
-    model.get_ntypes.return_value = 1
-    virial = np.array([[1.0, 2.0, 3.0, 6.0, 5.0, 4.0, 9.0, 2.0, 7.0]])
-    model.predict.return_value = {
-        "energy": np.array([[0.0]]),
-        "force": np.zeros((1, 1, 3)),
-        "virial": virial,
-    }
-
-    calculator = DP(model)
-
-    atoms = Atoms(
-        "H",
-        positions=[[0.0, 0.0, 0.0]],
-        cell=[2.0, 2.0, 2.5],
-        pbc=True,
-        calculator=calculator,
+    virial = np.array([[[1.0, 2.0, 3.0], [6.0, 5.0, 4.0], [9.0, 2.0, 7.0]]])
+    session.predict.return_value = ModelOutputs(
+        {"virial": virial},
+        session.output_specs,
     )
-
-    np.testing.assert_allclose(
-        atoms.get_stress(voigt=True),
-        [-0.1, -0.5, -0.7, -0.3, -0.6, -0.4],
-    )
-    properties = atoms.get_properties(["energy", "forces", "stress"])
-    np.testing.assert_array_equal(properties["stress"], atoms.get_stress())
-    np.testing.assert_array_equal(properties["forces"], atoms.get_forces())
-    assert properties["energy"] == atoms.get_potential_energy()
-    # Symmetrizing stress must not discard diagnostic information from the
-    # model: callers requesting the virial still receive the original tensor.
-    np.testing.assert_array_equal(calculator.results["virial"], virial.reshape(3, 3))
-    atoms.set_cell([[2, 2, 0], [2, 2, 0], [0, 0, 3]])
-    with pytest.raises(ValueError, match="finite, nonzero cell volume"):
+    atoms = Atoms("H", cell=[2.0, 2.0, 2.5], pbc=True, calculator=DP(session))
+    np.testing.assert_allclose(atoms.get_stress(), [-0.1, -0.5, -0.7, -0.3, -0.6, -0.4])
+    assert session.predict.call_args.kwargs["outputs"] == ("virial",)
+    np.testing.assert_array_equal(atoms.calc.get_property("virial", atoms), virial[0])
+    atoms.cell[0, 0] *= 2
+    assert atoms.get_stress()[3] == pytest.approx(-0.15)
+    atoms.cell[0, 0] = 0
+    with pytest.raises(ValueError, match="cell"):
         atoms.get_stress()
 
 
@@ -75,6 +69,7 @@ def test_stress_symmetrizes_flat_virial() -> None:
     ("relax_positions", "fix_fe"), [(False, False), (True, False), (True, True)]
 )
 def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
+    """Only the magnetic rows and unconstrained positions can relax."""
     atoms = Atoms(
         "OFeO",
         positions=[[0.2, 0, 0], [0.5, 0, 0], [0.8, 0, 0]],
@@ -84,44 +79,51 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
     if fix_fe:
         atoms.set_constraint(FixAtoms(indices=[1]))
     initial_positions = atoms.positions.copy()
-    initial_moments = np.array([[0.4, -0.2, 0.1], [0.3, 0.5, 0.2], [-0.3, 0, 0]])
+    initial_moments = np.array([[0.4, -0.2, 0.1], [0, 0, 0], [-0.3, 0, 0]])
     target = np.array([0.1, 0.2, 0.6])
     atoms.set_initial_magnetic_moments(initial_moments)
-
-    def evaluate(
-        *,
-        coords: np.ndarray,
-        spin: np.ndarray,
-        atom_types: np.ndarray,
-        output: tuple[str, ...],
-        **kwargs: object,
-    ) -> dict[str, np.ndarray]:
-        positions = coords.reshape(1, 3, 3)
-        mask = (atom_types == 0).reshape(1, -1, 1)
-        delta = (spin - target) * mask
-        energy = (np.sum(positions**2) + np.sum(delta**2)) / 2
-        values = {
-            "energy": np.array([[energy]]),
-            "force": -positions,
-            "force_mag": -delta,
-            "mask_mag": mask,
-        }
-        return {key: values[key] for key in output}
-
-    model = Mock(
-        spec=DeepPot,
-        has_spin=True,
-        available_outputs=frozenset({"energy", "force", "force_mag", "mask_mag"}),
+    session = Mock(
+        spec=Session,
+        borrowed=False,
+        type_map=("Fe", "O"),
+        input_specs={"spin": QuantitySpec(("atom", "xyz"), "μB")},
+        output_specs={"energy": ENERGY, "force": FORCE, "force_mag": MAGNETIC_FORCE},
     )
-    model.predict.side_effect = evaluate
-    model.get_ntypes.return_value = 2
-    atoms.calc = DP(model, type_dict={"Fe": 0, "O": 1})
+
+    def evaluate(frames: AtomicFrames, *, outputs: tuple[str, ...]) -> ModelOutputs:
+        positions = frames.positions
+        mask = frames.atom_types == 0
+        delta = frames.conditions["spin"].values - target
+        energy = (np.sum(positions**2) + np.sum(delta[mask] ** 2)) / 2
+        values = {
+            "energy": np.array([energy]),
+            "force": -positions[None],
+            "force_mag": -delta[None],
+        }
+        valid = {"force_mag": mask[None]} if "force_mag" in outputs else {}
+        return ModelOutputs(
+            {key: values[key] for key in outputs}, session.output_specs, valid
+        )
+
+    session.predict.side_effect = evaluate
+    atoms.calc = DP(session)
     properties = atoms.get_properties(["energy", "forces"])
     np.testing.assert_array_equal(properties["forces"], atoms.calc.results["forces"])
-    assert "magnetic_forces" in atoms.calc.results
+    assert "magnetic_forces" not in atoms.calc.results
+    magnetic = atoms.calc.get_property("magnetic_forces", atoms)
+    np.testing.assert_array_equal(magnetic[[0, 2]], 0)
     system = SpinFilter(atoms, relax_positions=relax_positions)
+    if fix_fe:
+        session.borrowed = True
+        session.predict.reset_mock()
+        np.testing.assert_array_equal(system.get_forces()[1], 0)
+        session.predict.assert_called_once()
     assert BFGS(system, logfile=None).run(fmax=1e-6, steps=100)
-
+    if relax_positions:
+        assert any(
+            call.kwargs["outputs"] == ("force", "force_mag")
+            for call in session.predict.call_args_list
+        )
     moments = atoms.get_initial_magnetic_moments()
     np.testing.assert_allclose(moments[1], target, atol=1e-6)
     np.testing.assert_array_equal(moments[[0, 2]], initial_moments[[0, 2]])
@@ -144,34 +146,26 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
     np.testing.assert_array_equal(atoms.get_initial_magnetic_moments(), moments)
 
 
-def test_spin_energy_and_mask_without_derivatives() -> None:
-    """A predictor with no derivatives cannot supply forces for relaxation."""
-    model = Mock(
-        spec=DeepPot,
-        has_spin=True,
-        available_outputs=frozenset({"energy", "mask_mag"}),
+def test_spin_requires_vectors_and_applicable_rows() -> None:
+    session = Mock(
+        spec=Session,
+        borrowed=False,
+        type_map=("Fe",),
+        input_specs={"spin": QuantitySpec(("atom", "xyz"), "μB")},
+        output_specs={"energy": ENERGY, "force_mag": MAGNETIC_FORCE},
     )
-    model.get_type_map.return_value = ["Fe", "O"]
-    model.get_ntypes.return_value = 2
-    model.predict.return_value = {
-        "energy": np.array([[1.25]]),
-        "mask_mag": np.array([[[1], [0]]]),
-    }
-    calc = DP(model)
-    atoms = Atoms("FeO", positions=[[0, 0, 0], [1, 0, 0]], calculator=calc)
-    atoms.set_initial_magnetic_moments([[0.1, 0.2, 0.3], [0.0, 0.0, 0.0]])
-    assert calc.implemented_properties == ["energy", "free_energy", "magnetic_mask"]
-    for prop in ("forces", "virial", "stress", "magnetic_forces"):
-        with pytest.raises(PropertyNotImplementedError):
-            calc.get_property(prop, atoms)
-    with pytest.raises(PropertyNotImplementedError):
-        calc.calculate(atoms, properties=["energy", "forces", "virial"])
-    model.predict.assert_not_called()
-    assert atoms.get_potential_energy() == 1.25
-    assert atoms.get_potential_energy(force_consistent=True) == 1.25
-    np.testing.assert_array_equal(
-        calc.get_property("magnetic_mask", atoms), [True, False]
+    atoms = Atoms("Fe", magmoms=[1.0], calculator=DP(session))
+    with pytest.raises(ValueError, match="three-component"):
+        atoms.get_potential_energy()
+    session.predict.assert_not_called()
+    atoms.set_initial_magnetic_moments(None)
+    atoms.set_initial_magnetic_moments([[1.0, 0, 0]])
+    session.predict.return_value = ModelOutputs(
+        {"energy": np.zeros(1), "force_mag": np.zeros((1, 1, 3))},
+        session.output_specs,
+        {"force_mag": np.array([[False]])},
     )
-    assert set(calc.results) == {"energy", "free_energy", "magnetic_mask"}
-    with pytest.raises(ValueError, match="SpinFilter"):
+    with pytest.raises(ValueError, match="no atoms"):
         SpinFilter(atoms)
+    with pytest.raises(PropertyNotImplementedError):
+        atoms.get_forces()

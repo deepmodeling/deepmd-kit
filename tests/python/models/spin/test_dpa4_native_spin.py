@@ -2,6 +2,9 @@
 """DPA4 native-spin predictions, spatial symmetries and magnetic derivatives."""
 
 import copy
+from pathlib import (
+    Path,
+)
 from unittest.mock import (
     Mock,
 )
@@ -10,6 +13,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -17,12 +25,9 @@ from deepmd.execution.bindings.models import (
     BaseModel,
     NativeSpinEnergyModel,
 )
-from deepmd.execution.programs.metadata import (
-    program_metadata,
-)
 from deepmd.execution.runtime import env as _env
-from deepmd.export.graph import (
-    trace_graph,
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.update.hybrid_muon import (
     parameter_roles,
@@ -41,16 +46,16 @@ from ....cases.models.native_spin import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
-    graph_example,
-    graph_from_sample,
-)
 from ...support.dpa4_parity import (
     check_inversion,
     perturb_parameters,
 )
 from ...support.model_checks import (
     _finite_difference,
+)
+from ...support.tracing import (
+    graph_example,
+    trace_graph,
 )
 
 
@@ -318,13 +323,13 @@ def test_charge_and_moments() -> None:
         device=torch.device("cpu"),
         spin=0.1 + torch.rand(14, 3, dtype=torch.float64, generator=generator),
     )
-    charge_spin = sample.named()["charge_spin"]
+    charge_spin = sample.charge_spin
     charge_spin.copy_(states[:2])
     traced = trace_graph(model, sample)
 
     def replay() -> dict[str, torch.Tensor]:
-        result = traced(*sample.args)
-        ref = graph_from_sample(sample).evaluate(model, {}, internal=True)
+        result = traced(*sample.tensor_args())
+        ref = sample.evaluate(model, {}, internal=True)
         torch.testing.assert_close(
             result["energy"], ref["energy_redu"], rtol=1e-12, atol=1e-12
         )
@@ -344,7 +349,7 @@ def test_charge_and_moments() -> None:
     assert (result["energy"][1] - other["energy"][1]).abs() > 1e-10
 
 
-def test_spin_pair_exclusions() -> None:
+def test_spin_pair_exclusions(tmp_path: Path) -> None:
     """Model exclusions affect the physical graph and are preserved for the host."""
     config = {**NATIVE_SPIN_CONFIG, "pair_exclude_types": [[0, 1]]}
     excluded = build_response_model(config, 11, _env.DEVICE)
@@ -353,15 +358,27 @@ def test_spin_pair_exclusions() -> None:
     record["pair_exclude_types"] = []
     baseline = BaseModel.deserialize(record).to(_env.DEVICE).eval()
     coord, atype, spin, box = _spin_frame()
-    for model, pairs in ((excluded, [[0, 1]]), (baseline, [])):
+    frames = AtomicFrames(
+        coord, atype, pbc=True, cell=box.reshape(1, 3, 3), conditions={"spin": spin}
+    )
+    request = execution.Request(outputs=("energy",))
+    energies = []
+    for name, model in (("excluded", excluded), ("all", baseline)):
         assert not model.atomic_model.descriptor.exclude_types
-        meta = program_metadata(model)
-        assert meta["spin_scheme"] == "native"
-        assert "virtual_scale" not in meta
-        assert meta["pair_exclude_types"] == pairs
-    e_excl = excluded(coord, atype, spin, box=box)["energy"]
-    e_base = baseline(coord, atype, spin, box=box)["energy"]
-    assert (e_excl - e_base).abs().max() > 1e-6
+        reference = model(coord, atype, spin, box=box)["energy"]
+        path = tmp_path / f"{name}.pt2"
+        artifact = deploy.freeze(
+            model, path, entries=((request, execution.Target(_env.DEVICE)),)
+        )
+        assert artifact.info.spin_scheme == "native"
+        assert artifact.info.virtual_scale is None
+        with infer.open_session(path) as session:
+            result = session.prepare(outputs=request.outputs)(frames)
+        torch.testing.assert_close(
+            result["energy"], reference.squeeze(-1), rtol=1e-10, atol=1e-10
+        )
+        energies.append(result["energy"])
+    assert (energies[0] - energies[1]).abs().max() > 1e-6
 
 
 @pytest.mark.parametrize("spin_mode", ["exchange", "orbit"])

@@ -105,17 +105,17 @@ class SetSelection:
         return sets, order - self.boundaries[sets]
 
     def batches(
-        self, natoms: int, chunk_atoms: int, numb_test: float, hessian_output: bool
+        self, natoms: int, chunk_atoms: int, hessian_output: bool
     ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        """Split the selected prefix into bounded runs of uniform availability."""
-        count = min(len(self), int(numb_test)) if np.isfinite(numb_test) else len(self)
+        """Split the selection into bounded runs of uniform availability."""
+        count = len(self)
         if count <= 0:
             return
         if self.shuffled is None:
             # Availability can change only between nonempty sets.
             sets = np.flatnonzero(np.diff(self.boundaries))
         else:
-            sets = self.shuffled[0][:count]
+            sets = self.shuffled[0]
         changes = np.zeros(len(sets) - 1, dtype=bool)
         for flags in self.flags:
             if np.any(flags != flags[0]):
@@ -125,9 +125,7 @@ class SetSelection:
         for end in np.append(np.flatnonzero(changes) + 1, len(sets)):
             source = sets[first]
             stop = (
-                end
-                if self.shuffled is not None
-                else min(count, self.boundaries[sets[end - 1] + 1])
+                end if self.shuffled is not None else self.boundaries[sets[end - 1] + 1]
             )
             step = frames_per_test_chunk(
                 chunk_atoms,
@@ -137,6 +135,4 @@ class SetSelection:
             )
             for begin in range(start, stop, step):
                 yield self.rows(begin, min(begin + step, stop))
-            if stop == count:
-                break
             start, first = stop, end

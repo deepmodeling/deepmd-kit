@@ -18,6 +18,8 @@ from deepmd.train.input import (
     normalize,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def _spin_dpa1_config() -> dict:
     return {

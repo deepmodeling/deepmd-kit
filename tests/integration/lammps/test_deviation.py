@@ -15,9 +15,6 @@ from ...cases.data import (
 from ...cases.deployment.expected import (
     read_expected_ref,
 )
-from ...cases.deployment.generators.gen_common import (
-    derive_pair_exclude_pt2,
-)
 from . import (
     constants,
 )
@@ -107,15 +104,14 @@ def test_pair_deepmd_model_devi(
             )
 
     expected = deviation_row(forces, atomic.sum(axis=1), mode=mode)
-    assert read_deviation(output, units) == pytest.approx(expected)
+    assert read_deviation(output, units, mode) == pytest.approx(expected)
 
 
 @pytest.mark.mpi
 def test_nonfinite_secondary_model(tmp_path: Path) -> None:
     """A coincident pair reaches only the second model. The other rank is empty."""
     model = MODEL_DIR / "deeppot_sea.pt2"
-    driver = tmp_path / "masked.pt2"
-    derive_pair_exclude_pt2(model, driver, [[0, 0]])
+    driver = MODEL_DIR / "deeppot_sea_pairexcl.pt2"
     run_lmp(
         tmp_path,
         [
@@ -146,7 +142,14 @@ def test_membership_between_deviation_samples(
 ) -> None:
     """A membership swap on an unsampled step invalidates every cached list."""
     spin = pair_style != "deepmd"
-    model = MODEL_DIR / ("deeppot_dpa4c_spin_lmp.pt2" if spin else "deeppot_sea.pt2")
+    model = (
+        MODEL_DIR
+        / {
+            "deepmd": "deeppot_sea.pt2",
+            "deepspin": "deeppot_dpa_spin.pt2",
+            "dpa4spin": "deeppot_dpa4c_spin_lmp.pt2",
+        }[pair_style]
+    )
     assert model.is_file(), model
     # The second rank owns neither an atom nor a ghost. Swapping equally
     # many members keeps the model extent fixed but changes its edges.

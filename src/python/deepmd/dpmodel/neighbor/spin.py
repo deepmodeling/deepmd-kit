@@ -300,6 +300,14 @@ def _candidate_neighbors(
     distance = xp.linalg.vector_norm(source - sites[dst_site], axis=-1)
 
     inside = xp.nonzero(distance <= rcut)[0]
+    # Each retained pair needs a Cartesian vector. Bound this compact axis
+    # independently of the sum of the expanded candidate capacities.
+    if not isinstance(inside.shape[0], int) and array_api_compat.is_torch_array(inside):
+        import torch
+
+        torch._constrain_as_size(
+            inside.shape[0], min=0, max=torch.iinfo(torch.int64).max // 3
+        )
     # A translated halo row already includes the source image. Both sites
     # of an owner share that image even when the offset crosses a cell face.
     shifts = candidates.image_shifts

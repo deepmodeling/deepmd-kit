@@ -10,6 +10,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
@@ -28,9 +33,6 @@ from deepmd.execution.bindings.models import (
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
-)
-from deepmd.execution.programs.metadata import (
-    program_metadata,
 )
 
 from ....cases.models.bridging import (
@@ -97,9 +99,6 @@ def test_incomplete_contact_record(tmp_path: Path) -> None:
     from deepmd.execution.bindings.state import (
         ModelState,
     )
-    from deepmd.infer import (
-        DeepPot,
-    )
 
     config = copy.deepcopy(ZBL_CONFIG)
     del config["bridging_clamp"], config["bridging_truncation"]
@@ -111,7 +110,7 @@ def test_incomplete_contact_record(tmp_path: Path) -> None:
         key = next(k for k in state if k.endswith(f".contact_clamp.{field}"))
         torch.save({"model": {k: v for k, v in state.items() if k != key}}, checkpoint)
         with pytest.raises(ValueError, match=rf"missing .*contact_clamp\.{field}"):
-            DeepPot(str(checkpoint))
+            infer.open_session(checkpoint)
 
 
 class TestZBLBridgingTorch:
@@ -474,10 +473,15 @@ def test_property_contact_geometry(preset: str) -> None:
     assert not torch.allclose(unbridged[0], unbridged[1])
 
 
-def test_bridged_metadata_carries_charge_spin_dim() -> None:
+def test_bridged_metadata_carries_charge_spin_dim(tmp_path: Path) -> None:
     """The bridged archive declares the charge-spin input of its learned child."""
     config = copy.deepcopy(ZBL_CONFIG)
     config["descriptor"]["add_chg_spin_ebd"] = True
     model = get_model(config).to(torch.device("cpu")).eval()
-    meta = program_metadata(model)
-    assert meta["dim_chg_spin"] == 2
+    path = tmp_path / "bridged.pt2"
+    request = execution.Request(outputs=("energy",))
+    deploy.freeze(
+        model, path, entries=((request, execution.Target(torch.device("cpu"))),)
+    )
+    with infer.open_session(path, device="cpu") as session:
+        assert session.input_specs["charge_spin"].axes == (2,)

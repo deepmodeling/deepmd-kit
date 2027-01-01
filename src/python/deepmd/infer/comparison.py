@@ -13,6 +13,9 @@ from dataclasses import (
     dataclass,
     replace,
 )
+from operator import (
+    itemgetter,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -28,6 +31,7 @@ from deepmd.metrics.reduction import (
 from deepmd.quantities import (
     ModelOutputs,
     ObservedValues,
+    component_size,
 )
 from deepmd.virial import (
     stress_from_virial,
@@ -37,6 +41,7 @@ from deepmd.virial import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
     from pathlib import (
         Path,
@@ -48,7 +53,7 @@ if TYPE_CHECKING:
     from deepmd.infer.details import (
         Details,
     )
-    from deepmd.infer.prediction import (
+    from deepmd.infer.session import (
         Session,
     )
     from deepmd.infer.test import (
@@ -177,18 +182,53 @@ def _project(
     reference: ObservedValues | None,
     transform: Callable[[np.ndarray], np.ndarray],
     *,
-    unit: str | None = None,
+    spec: QuantitySpec | None = None,
 ) -> tuple[ModelOutputs, ObservedValues | None]:
     """Apply one projection to both arrays, retaining independent presence flags."""
-    spec = result.specs[name]
     transformed = ModelOutputs(
         {name: transform(result[name])},
-        {name: spec if unit is None else replace(spec, unit=unit)},
+        {name: result.specs[name] if spec is None else spec},
         {name: result.valid(name)},
+        slot_offsets=result.slot_offsets,
+        point_offsets=result.point_offsets,
     )
     if reference is not None:
         reference = replace(reference, values=transform(reference.values))
     return transformed, reference
+
+
+def _measurement_columns(
+    result: ModelOutputs, name: str, reference: ObservedValues
+) -> Iterator[tuple[str, ModelOutputs, ObservedValues]]:
+    """Separate channels with individually declared units before reduction."""
+    spec = result.specs[name]
+    if not isinstance(spec.unit, tuple):
+        yield "", result, reference
+        return
+    # Channel units describe the last component axis, excluding atom and
+    # point rows. Keep the row axis intact in both the values and masks.
+    axis = len(spec.axes) - 1
+    if axis == spec.row_axis:
+        axis -= 1
+    if axis < 0:
+        raise ValueError(f"Missing channel axis for units of {name!r}")
+    channels = spec.axes[axis]
+    size = component_size(channels)
+    labels = channels if isinstance(channels, tuple) else range(size)
+    if size != len(spec.unit) or len(set(labels)) != size:
+        raise ValueError(f"Expected one distinct channel per unit of {name!r}")
+    position = axis + int(result.row_offsets(name) is None)
+    axes = spec.axes[:axis] + spec.axes[axis + 1 :]
+    for i, (label, unit) in enumerate(zip(labels, spec.unit, strict=True)):
+        column = (slice(None),) * position + (i,)
+        values, target = _project(
+            result,
+            name,
+            reference,
+            itemgetter(column),
+            spec=replace(spec, axes=axes, unit=unit),
+        )
+        yield f"[{label}]", values, target
 
 
 class Report:
@@ -242,25 +282,27 @@ class Report:
     ) -> None:
         if reference is None:
             return
-        stat = output_errors(
-            result, name, reference, eligible, weights=weights, divisor=divisor
-        )
-        if not stat.weight:
-            return
         suffix = "_" + measure.token if measure.token else ""
         if measure.quantity is not None:
             suffix += f".{measure.quantity}"
-        totals = stat.totals(f"mae{suffix}", f"rmse{suffix}")
-        if rms_only:
-            del totals[f"mae{suffix}"]
-        for key in totals:
-            title = measure.label.format(key.split("_")[0].upper())
-            if measure.quantity is not None:
-                title += f" ({measure.quantity})"
-            self.labels[key] = title, result.specs[name].unit
-        self.source.merge(totals)
-        if measure.pooled:
-            self.pooled.merge(totals)
+        for channel, values, target in _measurement_columns(result, name, reference):
+            stat = output_errors(
+                values, name, target, eligible, weights=weights, divisor=divisor
+            )
+            if not stat.weight:
+                continue
+            key = suffix + channel
+            totals = stat.totals(f"mae{key}", f"rmse{key}")
+            if rms_only:
+                del totals[f"mae{key}"]
+            for metric in totals:
+                title = measure.label.format(metric.split("_")[0].upper())
+                if measure.quantity is not None or channel:
+                    title += f" ({name}{channel})"
+                self.labels[metric] = title, values.specs[name].unit
+            self.source.merge(totals)
+            if measure.pooled:
+                self.pooled.merge(totals)
 
     def record(
         self,
@@ -343,7 +385,7 @@ class Report:
                     name,
                     reference,
                     lambda x: stress_from_virial(x, volume),
-                    unit="eV/Å³",
+                    spec=replace(spec, unit="eV/Å³"),
                 )
                 self._record(_STRESS, stress, name, ref, eligible)
                 if details is not None:

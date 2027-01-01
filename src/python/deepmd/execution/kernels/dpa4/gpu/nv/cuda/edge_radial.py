@@ -2,7 +2,7 @@
 """Bindings for the fused DPA4 / SeZM cutoff envelope and radial basis.
 
 The CUDA operator ``deepmd::dpa4_edge_radial`` (see
-``cpp/ops/torch/dpa4/gpu/nv/edge_radial.cu``) evaluates both quantities the edge cache
+``src/cpp/ops/device/nv/dpa4/edge_radial.cu``) evaluates both quantities the edge cache
 derives from the pair distance::
 
     env[e] = keep[e] * E_p1(r)
@@ -53,7 +53,7 @@ BESSEL = 0
 GAUSSIAN = 1
 
 # Longest Horner series the operator stages, mirroring ``kMaxSeries`` in
-# ``cpp/ops/torch/dpa4/gpu/nv/edge_radial.cu``.
+# ``src/cpp/ops/device/nv/dpa4/edge_radial.cu``.
 _MAX_SERIES = 16
 
 

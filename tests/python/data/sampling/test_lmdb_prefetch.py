@@ -49,6 +49,8 @@ from ....cases.data.lmdb import (
     _create_lmdb,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 @pytest.fixture
 def reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LmdbDataReader]:

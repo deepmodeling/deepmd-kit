@@ -14,7 +14,7 @@ from deepmd.data.progress import (
     restore_training_data_progress,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 class _Source:

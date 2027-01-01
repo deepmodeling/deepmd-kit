@@ -2,7 +2,7 @@
 """Bindings for the fused DPA4 / SeZM grid pair product.
 
 The CUDA operator ``deepmd::dpa4_grid_pair`` (see
-``cpp/ops/torch/dpa4/gpu/nv/grid_pair.cu``) evaluates
+``src/cpp/ops/device/nv/dpa4/grid_pair.cu``) evaluates
 ``from_grid(to_grid(left) * to_grid(right))`` without materializing the grid
 field. That expression is the core of every grid operator of the model: the
 parameter-free node product, the polynomial grid MLP, and the branch mixer at a

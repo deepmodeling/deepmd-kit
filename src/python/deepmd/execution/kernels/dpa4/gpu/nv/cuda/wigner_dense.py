@@ -2,7 +2,7 @@
 """Bindings for the fused DPA4 / SeZM dense Wigner-D build.
 
 The CUDA operator ``deepmd::dpa4_wigner_dense`` (see
-``cpp/ops/torch/dpa4/gpu/nv/wigner_dense.cu``) turns edge quaternions into the packed
+``src/cpp/ops/device/nv/dpa4/wigner_dense.cu``) turns edge quaternions into the packed
 block-diagonal pair ``(D_full, Dt_full)`` in one kernel. Every element of the
 packed matrix is a homogeneous polynomial of degree ``2 l`` in the unit
 quaternion. The kernel evaluates the reference coefficients in registers

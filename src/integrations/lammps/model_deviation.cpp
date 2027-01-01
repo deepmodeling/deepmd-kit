@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "model_deviation.h"
 
+#include <deepmd/c_api.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -19,9 +24,10 @@
 #include "comm.h"
 #include "compute_deeptensor_atom.h"
 #include "error.h"
+#include "frame.h"
 #include "lammps.h"
-#include "model_common.h"
 #include "modify.h"
+#include "universe.h"
 #include "update.h"
 #include "utils.h"
 
@@ -65,14 +71,54 @@ void report_io(LAMMPS* lmp, Operation operation) {
 // Width of a column of the output file.
 constexpr int kColumn = 18;
 
-// A zero denominator invalidates the entire report. All ranks finish their
-// reductions before diagnosing it, even if a single atom has zero mean force.
-double relative_deviation(double value, double divisor, int& undefined) {
-  if (divisor == 0.) {
-    undefined = 1;
-    return 0.;
+constexpr DP_Device cpu{DP_CPU, 0};
+
+constexpr double missing = std::numeric_limits<double>::quiet_NaN();
+
+// A version mismatch leaves DP_Error untouched. Every failed call needs a
+// nonempty diagnostic so all ranks reject the same step.
+bool compare_members(const DP_Comparison& comparison,
+                     const DP_Destination& result,
+                     char (&diagnostic)[256]) {
+  DP_Error details{diagnostic, sizeof diagnostic, 0, 0};
+  const auto status =
+      dp_deviation(DP_ABI_VERSION, &comparison, &result, &details);
+  if (status != DP_OK && !diagnostic[0]) {
+    std::snprintf(diagnostic, sizeof diagnostic,
+                  "dp_deviation failed with status %d",
+                  static_cast<int>(status));
   }
-  return value / divisor;
+  return status == DP_OK;
+}
+
+std::optional<double> model_level(std::optional<double> level, double unit) {
+  if (level) {
+    *level /= unit;
+  }
+  return level;
+}
+
+// A log may be redirected or opened through another hard link. Compare
+// the open file identities while the prospective report is still intact.
+void protect_streams(const std::string& output, LAMMPS* lmp) {
+  struct stat target;
+  if (stat(output.c_str(), &target) != 0) {
+    throw std::runtime_error("Cannot inspect model deviation output " + output);
+  }
+  for (FILE* stream : {lmp->logfile, lmp->screen, lmp->universe->ulogfile,
+                       lmp->universe->uscreen}) {
+    if (!stream) {
+      continue;
+    }
+    struct stat active;
+    if (fstat(fileno(stream), &active) != 0) {
+      throw std::runtime_error("Cannot inspect active LAMMPS output streams.");
+    }
+    if (active.st_dev == target.st_dev && active.st_ino == target.st_ino) {
+      throw std::runtime_error("Model deviation output " + output +
+                               " refers to an active LAMMPS output stream.");
+    }
+  }
 }
 
 void protect_input_paths(const std::string& output,
@@ -128,6 +174,13 @@ void ModelDeviation::setup(Options options_,
   });
 }
 
+void ModelDeviation::select_types(const std::vector<int>& mapping) {
+  force_types.resize(mapping.size());
+  for (std::size_t i = 0; i < mapping.size(); ++i) {
+    force_types[i] = mapping[i] >= 0;
+  }
+}
+
 // Validate every report against every active model, including pair substyles
 // without reports and standalone model computes. No file may be truncated
 // until all names have been checked.
@@ -152,6 +205,20 @@ void ModelDeviation::check_paths(
     const bool exists = fs::exists(output);
     if (exists) {
       protect_input_paths(output, models);
+      protect_streams(output, lmp);
+      if (report->append && fs::file_size(output)) {
+        std::ifstream file(output);
+        std::string line;
+        if (!std::getline(file, line) || line != report->header()) {
+          throw std::runtime_error("Incompatible model deviation header in " +
+                                   output);
+        }
+        file.seekg(-1, std::ios::end);
+        if (file.get() != '\n') {
+          throw std::runtime_error("Incomplete model deviation row in " +
+                                   output);
+        }
+      }
     }
     const auto target = exists ? fs::path(output) : creation_path(output);
     for (const auto& other : outputs) {
@@ -167,9 +234,6 @@ void ModelDeviation::check_paths(
 
 void ModelDeviation::open_reports(const std::vector<ModelDeviation*>& group) {
   report_io(lmp, [&] {
-    if (fp.is_open()) {
-      return;
-    }
     check_paths(group);
     for (auto* report : group) {
       if (report->enabled() && !report->fp.is_open()) {
@@ -179,10 +243,41 @@ void ModelDeviation::open_reports(const std::vector<ModelDeviation*>& group) {
   });
 }
 
+std::string ModelDeviation::header() const {
+  std::ostringstream line;
+  line << "# step " << (options.relative_v ? "relative_devi_v" : "devi_v");
+  const auto add_field = [&](const char* name, bool relative) {
+    for (const char* statistic : {"max", "min", "avg"}) {
+      line << " " << statistic << (relative ? "_relative_devi_" : "_devi_")
+           << name;
+    }
+  };
+  add_field(magnetic ? "fr" : "f", options.relative.has_value());
+  if (magnetic) {
+    add_field("fm", options.relative_mag.has_value());
+  }
+  if (options.atomic) {
+    line << " atm_devi_f(N)";
+  }
+  line << " | units=" << update->unit_style << " members=" << nmodels
+       << " virial=frobenius/atom" << std::setprecision(17);
+  if (options.relative_v) {
+    line << " relative_v=" << *options.relative_v;
+  }
+  if (options.relative) {
+    line << " relative=" << *options.relative;
+  }
+  if (options.relative_mag) {
+    line << " relative_mag=" << *options.relative_mag;
+  }
+  return line.str();
+}
+
 void ModelDeviation::open_file() {
   if (lmp->citeme) {
     cite_deepmd(lmp->citeme, "Zhang_PhysRevMater_2019_v3_p23804");
-    if (options.atomic || options.relative || options.relative_v) {
+    if (options.atomic || options.relative || options.relative_v ||
+        options.relative_mag) {
       cite_deepmd(lmp->citeme, "Zeng_EnergyFuels_2021_v35_p762");
     }
   }
@@ -192,27 +287,10 @@ void ModelDeviation::open_file() {
                              options.out_file);
   }
   fp << std::scientific;
-  if (append) {
-    return;
+  if (!append || !fs::file_size(options.out_file)) {
+    fp << header();
+    finish_row();
   }
-  // A spin model reports the deviation of the force on the atom ("fr") and
-  // of the magnetic force ("fm").
-  std::vector<std::string> quantities = {"v", magnetic ? "fr" : "f"};
-  if (magnetic) {
-    quantities.push_back("fm");
-  }
-  fp << "#" << std::setw(12 - 1) << "step";
-  for (const std::string& quantity : quantities) {
-    for (const char* statistic : {"max", "min", "avg"}) {
-      fp << std::setw(kColumn + 1)
-         << std::string(statistic) + "_devi_" + quantity;
-    }
-  }
-  if (options.atomic) {
-    // The atom count is not known when the header is written.
-    fp << std::setw(kColumn + 1) << "atm_devi_f(N)";
-  }
-  finish_row();
 }
 
 void ModelDeviation::finish_row() {
@@ -229,10 +307,16 @@ bool ModelDeviation::due() const {
 void ModelDeviation::store(int model,
                            const std::vector<double>& force,
                            const std::vector<double>& virial,
-                           const std::vector<double>& force_mag) {
+                           const std::vector<double>& force_mag,
+                           const std::vector<uint8_t>& magnetic_valid) {
   const std::size_t nall = force.size() / 3;
   if (model == 0) {
     rows_.resize(nall * width());
+    magnetic_rows = magnetic_valid;
+  } else if (magnetic_rows != magnetic_valid) {
+    throw deepmd::Error(
+        DP_INVALID_PROGRAM,
+        "Incompatible magnetic force validity across ensemble members.");
   }
   for (std::size_t ii = 0; ii < nall; ++ii) {
     double* row = rows_.data() + ii * width() + model * model_width();
@@ -243,95 +327,10 @@ void ModelDeviation::store(int model,
       }
     }
   }
-  store_virial(model, virial);
-}
-
-void ModelDeviation::store_virial(int model,
-                                  const std::vector<double>& virial) {
   std::copy_n(virial.begin(), 9, virials.begin() + 9 * model);
 }
 
-void ModelDeviation::driving_forces(std::vector<double>& force,
-                                    std::vector<double>& force_mag) const {
-  for (std::size_t i = 0; i < static_cast<std::size_t>(atom->nlocal); ++i) {
-    const double* row = rows_.data() + i * width();
-    std::copy_n(row, 3, force.data() + 3 * i);
-    if (magnetic) {
-      std::copy_n(row + 3, 3, force_mag.data() + 3 * i);
-    }
-  }
-}
-
-// The deviation of a three-vector is the RMS distance from its mean over
-// models. Relative deviations divide by the norm of that mean plus the level.
-std::array<double, 3> ModelDeviation::force_statistics(
-    int offset,
-    double level,
-    int& undefined,
-    std::vector<double>* atomic) const {
-  // An empty rank contributes no extremum and zero to the sum.
-  std::array<double, 3> stats = {0.0, std::numeric_limits<double>::max(), 0.0};
-  if (atomic) {
-    atomic->resize(atom->nlocal);
-  }
-  for (std::size_t i = 0; i < static_cast<std::size_t>(atom->nlocal); ++i) {
-    const double* row = rows_.data() + i * width() + offset;
-    double average[3] = {};
-    for (int model = 0; model < nmodels; ++model) {
-      for (int d = 0; d < 3; ++d) {
-        average[d] += row[model * model_width() + d] / nmodels;
-      }
-    }
-    double variance = 0.0;
-    for (int model = 0; model < nmodels; ++model) {
-      for (int d = 0; d < 3; ++d) {
-        const double diff = row[model * model_width() + d] - average[d];
-        variance += diff * diff;
-      }
-    }
-    double deviation = std::sqrt(variance / nmodels);
-    if (options.relative) {
-      const double norm = std::hypot(average[0], average[1], average[2]);
-      deviation = relative_deviation(deviation, norm + level, undefined);
-    }
-    if (atomic) {
-      (*atomic)[i] = deviation;
-    }
-    stats[0] = std::max(stats[0], deviation);
-    stats[1] = std::min(stats[1], deviation);
-    stats[2] += deviation;
-  }
-  return stats;
-}
-
-std::array<double, 3> ModelDeviation::virial_statistics(
-    const std::vector<double>& values, double level, int& undefined) const {
-  std::array<double, 3> stats = {0.0, std::numeric_limits<double>::max(), 0.0};
-  for (int i = 0; i < 9; ++i) {
-    double average = 0.0;
-    for (int model = 0; model < nmodels; ++model) {
-      average += values[9 * model + i] / nmodels;
-    }
-    double variance = 0.0;
-    for (int model = 0; model < nmodels; ++model) {
-      const double diff = values[9 * model + i] - average;
-      variance += diff * diff;
-    }
-    double deviation = std::sqrt(variance / nmodels);
-    if (options.relative_v) {
-      deviation =
-          relative_deviation(deviation, std::abs(average) + level, undefined);
-    }
-    stats[0] = std::max(stats[0], deviation);
-    stats[1] = std::min(stats[1], deviation);
-    stats[2] += deviation * deviation;
-  }
-  stats[2] = std::sqrt(stats[2] / 9);
-  return stats;
-}
-
-void ModelDeviation::write_atoms(std::vector<double>& local,
-                                 double force_unit) {
+void ModelDeviation::gather_atoms(std::vector<double>& local) {
 #ifdef LMP_KOKKOS
   if (atomKK) {
     atomKK->sync(Host, TAG_MASK);
@@ -368,91 +367,180 @@ void ModelDeviation::write_atoms(std::vector<double>& local,
     std::iota(order.begin(), order.end(), bigint{0});
     std::sort(order.begin(), order.end(),
               [&](bigint a, bigint b) { return tags[a] < tags[b]; });
-    for (const bigint i : order) {
-      fp << " " << std::setw(kColumn) << deviation[i] * force_unit;
-    }
+    local.resize(order.size());
+    std::transform(order.begin(), order.end(), local.begin(),
+                   [&](bigint i) { return deviation[i]; });
   }
 }
 
-void ModelDeviation::write(double ener_unit, double force_unit) {
-  const bigint natoms = atom->natoms;
-  if (!natoms) {
-    error->all(FLERR, "Model deviation requires at least one atom");
+struct ModelDeviation::ForceStatistics {
+  double maximum = 0.;
+  double minimum = std::numeric_limits<double>::infinity();
+  double sum = 0.;
+  bigint count = 0;
+
+  void write(std::ofstream& file, double unit) const {
+    const double mean = count ? sum / count : missing;
+    for (double value : {maximum, minimum, mean}) {
+      file << " " << std::setw(kColumn) << (count ? value * unit : missing);
+    }
   }
+};
+
+// Each member borrows three adjacent components of a fully returned row.
+// Magnetic and spatial forces have independent units and valid sites.
+ModelDeviation::ForceStatistics ModelDeviation::force_statistics(
+    bool moment,
+    std::optional<double> level,
+    std::vector<double>& values,
+    char (&diagnostic)[256]) const {
+  const int64_t nlocal = atom->nlocal;
+  const int64_t shape[] = {nlocal, 3};
+  const int64_t strides[] = {width(), 1};
+  std::vector<DP_View> members(nmodels);
+  std::vector<uint8_t> mask(nlocal), valid(nlocal);
+  const DP_Layout flags{cpu, DP_BOOL, 1, shape, nullptr, mask.size()};
+  const DP_View selection{mask.data(), flags};
+  const DP_Destination output{
+      {values.data(),
+       {cpu, DP_FLOAT64, 1, shape, nullptr, values.size() * sizeof(double)}},
+      {valid.data(), flags},
+      nullptr};
+
+  for (int64_t i = 0; i < nlocal; ++i) {
+    mask[i] = moment ? magnetic_rows[i] : force_types[atom->type[i] - 1];
+  }
+  for (int m = 0; m < nmodels; ++m) {
+    const auto start = nlocal ? m * model_width() + (moment ? 3 : 0) : 0;
+    members[m] = {nlocal ? rows_.data() + start : nullptr,
+                  {cpu, DP_FLOAT64, 2, shape, strides,
+                   (rows_.size() - start) * sizeof(double)}};
+  }
+  const DP_Comparison comparison{moment ? "force_mag" : "force",
+                                 members.data(),
+                                 members.size(),
+                                 &selection,
+                                 nullptr,
+                                 level ? &*level : nullptr,
+                                 nullptr};
+  ForceStatistics stats;
+  if (!compare_members(comparison, output, diagnostic)) {
+    return stats;
+  }
+  for (int64_t i = 0; i < nlocal; ++i) {
+    if (!valid[i]) {
+      values[i] = missing;
+      continue;
+    }
+    stats.maximum = std::max(stats.maximum, values[i]);
+    stats.minimum = std::min(stats.minimum, values[i]);
+    stats.sum += values[i];
+    ++stats.count;
+  }
+  return stats;
+}
+
+double ModelDeviation::virial_deviation(int64_t atoms,
+                                        double energy_unit) const {
+  std::vector<DP_View> members(nmodels);
+  char diagnostic[256]{};
+  const int64_t tensor[] = {1, 3, 3};
+  const DP_View counts{&atoms,
+                       {cpu, DP_INT64, 1, tensor, nullptr, sizeof atoms}};
+  for (int m = 0; m < nmodels; ++m) {
+    members[m] = {virials.data() + 9 * m,
+                  {cpu, DP_FLOAT64, 3, tensor, nullptr, 9 * sizeof(double)}};
+  }
+  const auto level = model_level(options.relative_v, energy_unit);
+  const DP_Comparison comparison{"virial",       members.data(),
+                                 members.size(), nullptr,
+                                 &counts,        level ? &*level : nullptr,
+                                 nullptr};
+  double virial;
+  uint8_t present;
+  const DP_Destination result{
+      {&virial, {cpu, DP_FLOAT64, 1, tensor, nullptr, sizeof virial}},
+      {&present, {cpu, DP_BOOL, 1, tensor, nullptr, sizeof present}},
+      nullptr};
+  if (!compare_members(comparison, result, diagnostic)) {
+    throw std::runtime_error(diagnostic);
+  }
+  return present ? virial * (level ? 1. : energy_unit) : missing;
+}
+
+void ModelDeviation::write(double ener_unit, double force_unit) {
   if (options.atomic && !atom->tag_enable) {
     error->all(FLERR, "Atomic model deviation requires atom IDs");
   }
-  const double force_level = options.relative.value_or(0.) / force_unit;
-  int undefined = 0;
-  std::vector<double> force_deviation;
-  auto force_stats = force_statistics(
-      0, force_level, undefined, options.atomic ? &force_deviation : nullptr);
-  std::array<double, 3> magnetic_stats{};
+#ifdef LMP_KOKKOS
+  if (atomKK) {
+    atomKK->sync(Host, TYPE_MASK);
+  }
+#endif
+  // Compare spatial forces last so optional per-site output reuses the
+  // same buffer as the magnetic reduction.
+  std::vector<double> values(atom->nlocal);
+  char diagnostic[256]{};
+  ForceStatistics force, spin;
   if (magnetic) {
-    magnetic_stats = force_statistics(3, force_level, undefined, nullptr);
+    spin = force_statistics(true, model_level(options.relative_mag, ener_unit),
+                            values, diagnostic);
+  }
+  if (!diagnostic[0]) {
+    force = force_statistics(false, model_level(options.relative, force_unit),
+                             values, diagnostic);
   }
 
-  // Every rank must detect an invalid report before the optional atom gather.
-  // Combine the spatial and magnetic statistics for each reduction.
-  const double count = static_cast<double>(natoms);
-  for (double& value : virials) {
-    value /= count;
-  }
+  // All ranks, including empty ones, reach the same collectives before
+  // rejecting a failed member or gathering individual deviations.
   if (comm->nprocs > 1) {
-    // max(-x) = -min(x), so both extrema and the zero-denominator
-    // flag travel in one reduction. Nonnegative sums retain NaNs.
-    double limits[] = {static_cast<double>(undefined), force_stats[0],
-                       -force_stats[1], magnetic_stats[0], -magnetic_stats[1]};
-    double sums[] = {force_stats[2], magnetic_stats[2]};
+    double limits[] = {diagnostic[0] ? static_cast<double>(comm->me) : -1.,
+                       force.maximum, -force.minimum, spin.maximum,
+                       -spin.minimum};
     MPI_Allreduce(MPI_IN_PLACE, limits, magnetic ? 5 : 3, MPI_DOUBLE, MPI_MAX,
                   world);
+    if (limits[0] >= 0) {
+      MPI_Bcast(diagnostic, sizeof diagnostic, MPI_CHAR,
+                static_cast<int>(limits[0]), world);
+    }
+    double sums[] = {force.sum, spin.sum};
+    bigint counts[] = {force.count, spin.count};
     MPI_Allreduce(MPI_IN_PLACE, sums, magnetic ? 2 : 1, MPI_DOUBLE, MPI_SUM,
                   world);
+    MPI_Allreduce(MPI_IN_PLACE, counts, magnetic ? 2 : 1, MPI_LMP_BIGINT,
+                  MPI_SUM, world);
+    force = {limits[1], -limits[2], sums[0], counts[0]};
+    spin = {limits[3], -limits[4], sums[1], counts[1]};
     MPI_Allreduce(MPI_IN_PLACE, virials.data(),
                   static_cast<int>(virials.size()), MPI_DOUBLE, MPI_SUM, world);
-    undefined = limits[0] != 0.;
-    force_stats = {limits[1], -limits[2], sums[0]};
-    magnetic_stats = {limits[3], -limits[4], sums[1]};
   }
-  force_stats[2] /= count;
-  magnetic_stats[2] /= count;
-  const double level = options.relative_v.value_or(0.) / ener_unit;
-  const auto virial_stats = virial_statistics(virials, level, undefined);
+  if (diagnostic[0]) {
+    error->all(FLERR, "Model deviation at step {}: {}", update->ntimestep,
+               diagnostic);
+  }
 
-  // A NaN may leave both extrema unchanged, but propagates through the
-  // nonnegative sum or sum of squares. Validate before emitting any column.
-  const auto check = [&](const auto& stats, const char* quantity) {
-    if (!std::isfinite(stats[2])) {
-      error->all(FLERR, "Non-finite {} deviation at step {}", quantity,
-                 update->ntimestep);
-    }
-  };
-  check(force_stats, "force");
-  if (magnetic) {
-    check(magnetic_stats, "magnetic force");
-  }
-  check(virial_stats, "virial");
-  if (undefined) {
-    error->all(FLERR,
-               "Zero denominator in relative model deviation. Specify a "
-               "positive relative or relative_v level.");
-  }
-  if (comm->me == 0) {
-    fp << std::setw(12) << update->ntimestep;
-    const auto write_stats = [&](const auto& stats, double unit) {
-      for (const double value : stats) {
-        fp << " " << std::setw(kColumn) << value * unit;
-      }
-    };
-    write_stats(virial_stats, ener_unit);
-    write_stats(force_stats, force_unit);
-    if (magnetic) {
-      // The magnetic force is an energy per unit of the moment.
-      write_stats(magnetic_stats, ener_unit);
-    }
-  }
+  // Gather and validate the entire row before writing any of its columns.
   if (options.atomic) {
-    write_atoms(force_deviation, force_unit);
+    gather_atoms(values);
   }
-  report_io(lmp, [&] { finish_row(); });
+  // Only the writer compares the complete per-model frame tensors.
+  const double force_scale = options.relative ? 1. : force_unit;
+  report_io(lmp, [&] {
+    const double virial = virial_deviation(force.count, ener_unit);
+    if (!std::isfinite(force.sum) || !std::isfinite(spin.sum)) {
+      throw std::runtime_error("Non-finite force deviation sum");
+    }
+    fp << std::setw(12) << update->ntimestep << " " << std::setw(kColumn)
+       << virial;
+    force.write(fp, force_scale);
+    if (magnetic) {
+      spin.write(fp, options.relative_mag ? 1. : ener_unit);
+    }
+    if (options.atomic) {
+      for (double value : values) {
+        fp << " " << std::setw(kColumn) << value * force_scale;
+      }
+    }
+    finish_row();
+  });
 }

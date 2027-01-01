@@ -42,7 +42,7 @@ from .canonical import (
 )
 from .support import (
     _CLAMP,
-    _CPU,
+    _CPU_MARKS,
     _GPU,
     _WIDE_TYPE_MAP,
     _arguments,
@@ -64,6 +64,7 @@ _CANONICAL = pytest.mark.skipif(
     not is_nvidia(backend_device_type()) or not op_available(),
     reason="Requires the CUDA canonical DPA4C operator",
 )
+_CANONICAL_MARKS = (pytest.mark.cuda_ci, _CANONICAL)
 
 
 def _compact_arguments(arguments: tuple, index_dtype: torch.dtype) -> tuple:
@@ -89,6 +90,7 @@ def _compact_arguments(arguments: tuple, index_dtype: torch.dtype) -> tuple:
         (128, 3, torch.int64, False, "exchange"),
     ],
 )
+@pytest.mark.cuda_ci
 @_GPU
 def test_compact_canonical_parity(
     channels: int,
@@ -137,6 +139,7 @@ def test_compact_canonical_parity(
 
 
 @pytest.mark.parametrize(("channels", "lmax"), [(8, 2), (128, 3)])
+@pytest.mark.cuda_ci
 @_GPU
 def test_compact_inplace_backward_reuses_state(channels: int, lmax: int) -> None:
     descriptor = _build_descriptor(channels, lmax)
@@ -169,6 +172,7 @@ def test_compact_inplace_backward_reuses_state(channels: int, lmax: int) -> None
     ("channels", "lmax", "fitting_width", "fitting_depth"),
     [(8, 2, 32, 1), (8, 2, 64, 2), (128, 3, 256, 3)],
 )
+@pytest.mark.cuda_ci
 @_GPU
 def test_fused_energy_force_parity(
     channels: int,
@@ -222,6 +226,7 @@ def test_fused_energy_force_parity(
         (128, 3, 4, True, "coscheduled", 6),
     ],
 )
+@pytest.mark.cuda_ci
 @_GPU
 def test_compact_canonical_tiling_is_equivalent(
     channels: int,
@@ -281,6 +286,7 @@ def test_compact_canonical_tiling_is_equivalent(
 
 
 @pytest.mark.parametrize(("bridged", "frames", "halo"), [(False, 1, 0), (True, 2, 3)])
+@pytest.mark.cuda_ci
 @_GPU
 def test_fused_canonical_cpu_reference_matches_the_kernel(
     bridged: bool,
@@ -323,6 +329,7 @@ def test_fused_canonical_cpu_reference_matches_the_kernel(
         (128, 3, 4, True, "exchange"),
     ],
 )
+@pytest.mark.cuda_ci
 @_GPU
 def test_single_type_canonical_matches_the_reference(
     channels: int,
@@ -343,6 +350,7 @@ def test_single_type_canonical_matches_the_reference(
 @pytest.mark.parametrize(
     ("single_type", "placeholders"), [(True, False), (False, True)]
 )
+@pytest.mark.cuda_ci
 @_GPU
 def test_canonical_halo_nodes_match_the_reference(
     single_type: bool,
@@ -372,7 +380,11 @@ def test_canonical_halo_nodes_match_the_reference(
 
 
 @pytest.mark.parametrize(
-    "device", [pytest.param("cpu", marks=_CPU), pytest.param("cuda", marks=_CANONICAL)]
+    "device",
+    [
+        pytest.param("cpu", marks=_CPU_MARKS),
+        pytest.param("cuda", marks=_CANONICAL_MARKS),
+    ],
 )
 def test_canonical_frame_capacity(device: str) -> None:
     """Only rows inside the frame blocks can supply types and magnetic moments."""
@@ -443,6 +455,7 @@ def _assert_broken_frames(
 
 
 @pytest.mark.parametrize(("frames", "spin"), [(1, False), (2, True)])
+@pytest.mark.cuda_ci
 @_GPU
 def test_non_finite_energy_marks_the_forces_of_its_frame(
     frames: int, spin: bool, monkeypatch: pytest.MonkeyPatch
@@ -461,6 +474,7 @@ def test_non_finite_energy_marks_the_forces_of_its_frame(
         _assert_broken_frames(operator(*inputs), broken, graph.n_node, spin)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_an_incomplete_source_csr_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """A source CSR is complete or two-entry placeholders, and nothing else.
@@ -483,6 +497,7 @@ def test_an_incomplete_source_csr_is_refused(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize("spin", [False, True])
+@pytest.mark.cuda_ci
 @_GPU
 def test_an_empty_graph_has_no_energy(
     spin: bool, monkeypatch: pytest.MonkeyPatch
@@ -565,6 +580,7 @@ def test_an_empty_graph_has_no_energy(
     ("frames", "spin", "nodes"),
     [(2, False, 2), (2, False, 40), (1, True, 40), (2, True, 40)],
 )
+@pytest.mark.cuda_ci
 @_GPU
 def test_out_of_range_forces_mark_their_frame(
     frames: int, spin: bool, nodes: int, monkeypatch: pytest.MonkeyPatch
@@ -668,11 +684,11 @@ def test_out_of_range_forces_mark_their_frame(
 @pytest.mark.parametrize(
     ("device", "physical_edges", "blocks"),
     [
-        pytest.param("cpu", 2, 2, marks=_CPU),
-        pytest.param("cuda", 0, 1, marks=_CANONICAL),
-        pytest.param("cuda", 1, 1, marks=_CANONICAL),
-        pytest.param("cuda", 2, 1, marks=_CANONICAL),
-        pytest.param("cuda", 2, 2, marks=_CANONICAL),
+        pytest.param("cpu", 2, 2, marks=_CPU_MARKS),
+        pytest.param("cuda", 0, 1, marks=_CANONICAL_MARKS),
+        pytest.param("cuda", 1, 1, marks=_CANONICAL_MARKS),
+        pytest.param("cuda", 2, 1, marks=_CANONICAL_MARKS),
+        pytest.param("cuda", 2, 2, marks=_CANONICAL_MARKS),
     ],
 )
 def test_single_node_self_images(device: str, physical_edges: int, blocks: int) -> None:
@@ -748,6 +764,7 @@ def test_single_node_self_images(device: str, physical_edges: int, blocks: int) 
         torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cuda_ci
 @_CANONICAL
 @pytest.mark.parametrize(
     ("frames", "channels", "lmax", "radial_modes"),

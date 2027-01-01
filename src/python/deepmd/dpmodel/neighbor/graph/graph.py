@@ -54,6 +54,8 @@ class NeighborSelection:
     """Image positions for children evaluating geometry at different precisions."""
     vacant_type: int = -1
     """Reserved query type for vacant slots, or -1 for the descriptor's default."""
+    first_atom_type: Array | None = None
+    """Type at the original first slot, one per supplied physical frame."""
 
 
 @dataclass
@@ -232,6 +234,15 @@ def pad_and_guard_edges(
     if capacity is None and isinstance(min_edges, int) and min_edges == 0:
         return edge_index, edge_vec, xp.ones((e_real,), dtype=xp.bool, device=dev)
     if capacity is None:
+        # A padded displacement has three contiguous components per edge.
+        # Its element count must fit a signed tensor index, including when
+        # a shorter cutoff selects a dynamic subset of the padded rows.
+        if not isinstance(e_real, int) and array_api_compat.is_torch_array(edge_index):
+            import torch
+
+            torch._constrain_as_size(
+                e_real, min=0, max=torch.iinfo(torch.int64).max // 3 - min_edges
+            )
         target = e_real + min_edges
     else:
         if e_real > capacity:

@@ -72,11 +72,12 @@ def _compare_domains(
     stem: str,
     *,
     args: list[str] | None = None,
+    ranks: int = 2,
     virial_rtol: float | None = None,
 ) -> dict:
     """Run the same archive with and without cross-domain communication."""
     model = MODEL_DIR / f"deeppot_{stem}.pt2"
-    single, multi = (run_pair(data, model, nprocs=n, args=args) for n in (1, 2))
+    single, multi = (run_pair(data, model, nprocs=n, args=args) for n in (1, ranks))
     if stem == "dpa3_mpi_fp32":
         # Single-precision feature exchange and GEMM accumulate rounding errors.
         assert multi["pe"] == pytest.approx(single["pe"], rel=1e-5, abs=1e-7)
@@ -130,7 +131,7 @@ def test_dpa1_pair_exclusion(water_data: dict[str, Path]) -> None:
 def test_dpa3_pair_exclusion(
     water_data: dict[str, Path],
     two_rank_result: dict,
-    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    reference_eval: Callable[..., dict[str, np.ndarray]],
 ) -> None:
     """With no O-H edges, oxygen and hydrogen form independent graphs."""
     result = _compare_domains(water_data["metal"], "dpa3_pairexcl_mpi", virial_rtol=0)
@@ -140,10 +141,10 @@ def test_dpa3_pair_exclusion(
     virial = np.zeros(9)
     for element in (0, 1):
         selected = types[0] == element
-        e, f, v = reference_eval(DPA3, coord[:, selected], box, types[0, selected])
-        energy += e.item()
-        forces[selected] = f[0]
-        virial += v.reshape(9)
+        values = reference_eval(DPA3, coord[:, selected], box, types[0, selected])
+        energy += values["energy"].item()
+        forces[selected] = values["force"][0]
+        virial += values["virial"].reshape(9)
     assert abs(energy - two_rank_result["pe"]) > 1e-6
     assert result["pe"] == pytest.approx(energy, rel=0, abs=1e-8)
     np.testing.assert_allclose(result["forces"], forces, rtol=0, atol=1e-8)
@@ -172,7 +173,7 @@ def test_ghost_only_rank(
 
 
 @pytest.mark.parametrize("stem", ["dpa2_graph", "dpa4_graph", "dpa4_zbl_graph"])
-def test_empty_rank_rejection(tmp_path: Path, stem: str) -> None:
+def test_empty_rank_exchange(tmp_path: Path, stem: str) -> None:
     """The middle 30 Å slab receives neither atoms nor periodic ghosts."""
     data = tmp_path / "empty.lmp"
     box = water.BOX.copy()
@@ -181,13 +182,7 @@ def test_empty_rank_rejection(tmp_path: Path, stem: str) -> None:
         write_lmp_data(box, nio.ZBL_COORDS[0], nio.ATYPES + 1, data)
     else:
         write_lmp_data(box, water.COORD, water.TYPE_OH, data)
-    run_pair(
-        data,
-        MODEL_DIR / f"deeppot_{stem}.pt2",
-        nprocs=3,
-        diagnostic="zero owned+ghost atoms",
-        timeout=120,
-    )
+    _compare_domains(data, stem, args=["--partition", "empty"], ranks=3)
 
 
 def test_zbl_close_pair(tmp_path: Path) -> None:
@@ -215,7 +210,7 @@ def test_missing_exchange_program(water_data: dict[str, Path]) -> None:
     run_pair(
         water_data["metal"],
         MODEL_DIR / "deeppot_dpa3.pt2",
-        diagnostic="This model has no multi-rank communication program.",
+        diagnostic="no external-neighbor entry for this device",
     )
 
 

@@ -109,19 +109,26 @@ def test_pair_deepmd_virial(lmp: Lammps, reference: SpinReference) -> None:
 
 
 @pytest.mark.parametrize("reference", [PERIODIC], ids=["pbc"])
-def test_model_deviation_requires_the_selected_elements(lmp: Lammps) -> None:
-    """Only the first model defines H in addition to Ni and O."""
+def test_virtual_ensemble_rejects_native_member(lmp: Lammps) -> None:
+    """An ensemble cannot reinterpret a native moment as a virtual displacement."""
     other = MODEL_DIR / "deeppot_dpa4_spin_graph.pt2"
-    lmp.command(f"pair_style deepspin {MODEL} {other} out_freq 0")
-    with pytest.raises(Exception, match="must designate the same element"):
-        lmp.command("pair_coeff * * H O")
+    with pytest.raises(Exception, match="incompatible spin scheme"):
+        lmp.commands_list(
+            [
+                f"pair_style deepspin {MODEL} {other} out_freq 1",
+                "pair_coeff * * Ni O",
+                "run 0",
+            ]
+        )
 
 
 def _check_deviation(output: Path, reference: SpinReference, mode: str) -> None:
     expected = deviation_row(
         reference.forces,
         reference.virials,
-        magnetic=reference.magnetic,
+        # Only nickel has a defined magnetic force. Oxygen still contributes
+        # to the spatial and virial statistics.
+        magnetic=reference.magnetic[:, NIO_TYPES == 1],
         mode=mode,
         atomic=mode != "absolute",
     )
@@ -141,6 +148,8 @@ def test_pair_deepmd_model_devi(
 ) -> None:
     output = tmp_path / "md.out"
     options = "" if mode == "absolute" else f"atomic {mode} 1.0"
+    if mode == "relative":
+        options += " relative_mag 1.0"
     lmp.commands_list(
         [
             f"pair_style deepspin {MODEL} {SECOND_MODEL} out_file {output} "

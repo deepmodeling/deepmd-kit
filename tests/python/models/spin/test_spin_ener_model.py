@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
+from pathlib import (
+    Path,
+)
 from unittest.mock import (
     Mock,
 )
@@ -7,6 +10,11 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
 from deepmd.checkpoint.definition import (
     apply_checkpoint_defaults,
 )
@@ -33,6 +41,9 @@ from deepmd.execution.programs.graph import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 
 from ....cases.models.virtual_spin import (
     SPIN_DATA,
@@ -44,8 +55,8 @@ from ....cases.seed import (
 from ....cases.training.config import (
     normalize_model,
 )
-from ...export.export_helpers import (
-    check_graph_export,
+from ..deployment import (
+    assert_energy_response,
 )
 
 dtype = torch.float64
@@ -410,19 +421,18 @@ def test_executor_padded_spin_batch(eager_backend: Mock) -> None:
     torch.testing.assert_close(gradients(actual), reference, rtol=1e-10, atol=1e-10)
 
 
-def test_graph_export() -> None:
+def test_graph_export(tmp_path: Path) -> None:
     """A periodic site graph preserves Cartesian and magnetic derivatives."""
     coord, atype, spin, box = _periodic_frame()
-    # Edge vectors retain descriptor precision. The cell and spin input
-    # use the interface precision of the exported virtual sites.
-    check_graph_export(
-        _make_model(),
-        coord,
-        atype,
-        box.to(env.GLOBAL_PT_FLOAT_PRECISION),
-        spin=spin.to(env.GLOBAL_PT_FLOAT_PRECISION),
-        output_keys=("energy", "force", "force_mag", "virial", "mask_mag"),
-    )
+    model = _make_model()
+    path = tmp_path / "virtual.pt2"
+    outputs = ("energy", "atom_energy", "force", "virial", "force_mag")
+    request = execution.Request(outputs=outputs)
+    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    frames = AtomicFrames(coord, atype, pbc=True, cell=box, conditions={"spin": spin})
+    with infer.open_session(path) as session:
+        actual = session.prepare(outputs=outputs)(frames)
+    assert_energy_response(actual, model(coord, atype, spin, box=box))
 
 
 @pytest.mark.parametrize("child_protection", [None, 0.05])

@@ -28,7 +28,7 @@ from ...cases.paths import (
     EXAMPLES,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 def test_group_probabilities_do_not_equalize_unweighted_groups() -> None:

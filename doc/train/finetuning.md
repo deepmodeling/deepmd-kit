@@ -1,6 +1,6 @@
 # Fine-tune a pretrained model
 
-For a supported model, use its PyTorch `.pt` checkpoint directly for [prediction](../inference/python.md) or fine-tuning. Neither requires the original optimizer state. To resume an interrupted run, use the version that saved the full checkpoint.
+Start from a v4 or supported v3 `pt-expt` source checkpoint (`.pt`). Use its saved model definition, statistics and weights directly for [prediction](../inference/python.md) or fine-tuning. Only a full v4 training checkpoint can restore the original optimization.
 
 | Goal                                                        | Option                                              | Input                                              |
 | ----------------------------------------------------------- | --------------------------------------------------- | -------------------------------------------------- |
@@ -54,13 +54,15 @@ Check the log for the selected task and the first training batch. The inherited 
 
 ## Multi-task fine-tuning
 
-For a target with several tasks, omit the command-line `--task` and choose a source in each `model.model_dict` entry. Keep matching entries in `loss_dict` and `training.data_dict`.
+For a target using `model.model_dict`, even with one named task, omit the command-line `--task` and choose a source in each `model.model_dict` entry. Keep matching entries in `loss_dict` and `training.data_dict`.
 
 | Target branch                                                            | Initial weights and energy bias                                                          |
 | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
 | Exact source task name, no `finetune_head`                               | Keep the bias of shared elements unless the target adds native spin.                     |
 | Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.                      |
 | `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Take the first source branch's descriptor and initialize the task without a source head. |
+
+A task with a fresh head can share a descriptor inherited by another task. Joining an inherited fitting network keeps its shared weights and allocates a task code and calibration for the new task. To train an independent head, give the task a separate `fitting_net` object.
 
 For models that allow new elements, check each new element's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
 

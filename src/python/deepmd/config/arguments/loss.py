@@ -277,7 +277,10 @@ def loss_population() -> list[Argument]:
             list,
             optional=True,
             default=["mae"],
-            doc="Population errors to report. Select mae, rmse or both.",
+            doc=(
+                "Population errors to report. Select mae, rmse or both. An empty "
+                "list omits these columns. Validation still checks observed values."
+            ),
         ),
         _smooth_l1_beta("population and spin errors"),
     ]
@@ -304,8 +307,9 @@ def loss_property() -> list[Argument]:
         "uses residuals in label units after any per-atom reduction."
     )
     doc_metric = (
-        f"Choose one or more metrics from {choices}. Reported metrics use "
-        "residuals without standard deviation scaling."
+        f"Choose metrics from {choices}. Reported metrics use residuals "
+        "without standard deviation scaling. An empty list omits these "
+        "columns. Validation still checks observed values."
     )
     return [
         Argument(

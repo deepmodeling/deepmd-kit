@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import dataclasses
 from contextlib import (
     nullcontext,
 )
@@ -34,7 +33,7 @@ from deepmd.execution.programs.compiler import (
     _trace_mode,
     bind_state,
     module_slots,
-    pme_mesh_regime,
+    pme_mesh_regimes,
     slot_values,
     topology_inputs,
 )
@@ -110,22 +109,14 @@ def _evaluate(
                         for x in nodes
                     )
                 )
-                topologies = {
-                    name: dataclasses.replace(
-                        topology,
-                        **{
-                            field.name: (
-                                value.clone()
-                                if (
-                                    value := getattr(topology, field.name)
-                                ).is_inference()
-                                else value
-                            )
-                            for field in dataclasses.fields(topology)
-                        },
-                    )
-                    for name, topology in topologies.items()
-                }
+                topologies = unflatten_topologies(
+                    tuple(topologies),
+                    tuple(
+                        x.clone() if x.is_inference() else x
+                        for x in flatten_topologies(topologies)
+                    ),
+                    mesh_groups=len(pme_mesh_regimes(topologies)),
+                )
         if force or virial:
             topologies = releaf_topologies(topologies)
         with bind_state(slots, state):
@@ -280,7 +271,7 @@ def _compiled_response(
     l1: torch.Tensor | None,
 ) -> _Result:
     """Pass the live state and topology fields to the compiled derivative graph."""
-    regime = pme_mesh_regime(batch.topologies)
+    regimes = pme_mesh_regimes(batch.topologies)
     geometry = topology_inputs(
         batch.topologies, detach_leaves=batch.force or batch.virial
     )
@@ -288,14 +279,14 @@ def _compiled_response(
         batch.force,
         batch.virial,
         tuple(batch.topologies),
-        regime,
+        regimes,
         None if l1 is None else l1.shape[-1],
     )
     # The trace contains the physical derivatives. Its outer VJP needs
     # only the feature and parameter leaves, never a geometry Hessian.
     return compiler.run(
         key,
-        lambda: _trace(batch, state, invariant, l1, mesh_regime=regime),
+        lambda: _trace(batch, state, invariant, l1, mesh_regimes=regimes),
         invariant,
         l1,
         *batch.nodes,
@@ -310,7 +301,7 @@ def _trace(
     invariant: torch.Tensor,
     l1: torch.Tensor | None,
     *,
-    mesh_regime: str | None = None,
+    mesh_regimes: tuple[str, ...] = (),
 ) -> TensorProgram:
     device = invariant.device
     # Independent node, frame, pair and reciprocal dimensions prevent FX
@@ -338,7 +329,7 @@ def _trace(
             device=device,
             nframes=nf,
             forbidden=forbidden,
-            mesh_regime=mesh_regime,
+            mesh_regimes=mesh_regimes,
         )
     else:
         sample = {}
@@ -355,7 +346,9 @@ def _trace(
     ) -> _Result:
         nodes = _Nodes(*values[: len(_Nodes._fields)])
         extra = values[len(nodes) :]
-        topologies = unflatten_topologies(topology_names, extra[:width])
+        topologies = unflatten_topologies(
+            topology_names, extra[:width], mesh_groups=len(mesh_regimes)
+        )
         return _evaluate(
             module,
             slots,

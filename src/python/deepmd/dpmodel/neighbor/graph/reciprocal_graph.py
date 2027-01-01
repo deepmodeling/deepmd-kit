@@ -2,8 +2,8 @@
 """Reciprocal-space topologies for periodic interactions.
 
 K_GRID stores each frame's wave vectors in padded blocks with a validity
-mask. PME_MESH stores cells and the mode indices of a shared real-space
-mesh. Both carry node positions and an initial zero strain. The negative
+mask. PME_MESH stores cells and groups their real-space meshes by size.
+Both carry node positions and an initial zero strain. The negative
 energy gradients with respect to positions and strain give the forces and
 virial, respectively. For nonperiodic batches a masked topology allows the
 same module to evaluate its free-space pair interaction.
@@ -18,10 +18,14 @@ import warnings
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cache,
+)
 from typing import (
     TYPE_CHECKING,
     ClassVar,
     Literal,
+    NamedTuple,
 )
 
 import array_api_compat
@@ -29,10 +33,12 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
+    xp_take_rows,
 )
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
     inverse_cell,
+    normalize_coord,
 )
 
 if TYPE_CHECKING:
@@ -81,7 +87,7 @@ class KGrid:
     volume: Array
     """(nf,) float  the cell volumes, in Å³."""
     coord: Array
-    """(N, 3) float  node positions, in Å."""
+    """(N, 3) float  node positions in their periodic cells, in Å."""
     strain: Array
     """(nf, 3, 3) float  zero strain of every frame."""
 
@@ -105,13 +111,11 @@ class KGrid:
 class MeshGrid:
     r"""Cells and mesh of the periodic frames of a batch.
 
-    The frames share a real-space mesh of :math:`n_1 \times n_2 \times n_3`
-    points spanning each cell, whose integer mode indices along every axis
-    are the fields :attr:`mode_1`, :attr:`mode_2` and :attr:`mode_3`: their
-    lengths are the mesh dimensions, so a compiled or exported graph takes the
-    mesh as dynamic dimensions. Every dimension is even. A batch without a
-    cell comes back with identity cells, a minimal mesh and an all-false
-    :attr:`mask`.
+    The mesh dimensions depend on each frame's lattice vectors. Frames
+    with identical dimensions share FFTs. The geometry remains in input
+    order, including the strain of each frame and the positions of its
+    nodes. A batch without a cell has identity cells, a minimal mesh and
+    an all-false :attr:`mask`.
 
     The geometry contract is that of :class:`KGrid`: the energy is evaluated
     with the positions strained by ``S = I + strain`` and the cells by
@@ -132,6 +136,47 @@ class MeshGrid:
     """(nf, 3, 3) float  zero strain of every frame."""
     mask: Array
     """(nf,) bool  periodic (1) vs non-periodic (0) frames."""
+
+    PERIODIC: ClassVar[bool] = True
+    GEOMETRY: ClassVar[tuple[str, ...]] = ("box", "volume", "coord", "strain")
+    LEAVES: ClassVar[tuple[str, ...]] = ("coord", "strain")
+    AXES: ClassVar[dict[str, dict[int, str]]] = {
+        "box": {0: "frame"},
+        "volume": {0: "frame"},
+        "coord": {0: "node"},
+        "strain": {0: "frame"},
+        "mask": {0: "frame"},
+    }
+
+    def needs_geometry_gradients(self) -> bool:
+        """Request both geometry leaves when a group can contain spectral modes.
+
+        Only a known, uniformly minimal grid can omit their pullback.
+        A tensor program must also support nonminimal grids at runtime.
+        """
+        return True
+
+
+@dataclass
+class MeshPlan(MeshGrid):
+    """Fixed tensor signature for a dynamic number of FFT groups."""
+
+    labels: Array
+    """Group indices with shape (nf,)."""
+    dimensions: Array
+    """Even FFT dimensions with shape (ngroups, 3)."""
+
+    AXES: ClassVar[dict[str, dict[int, str]]] = {
+        **MeshGrid.AXES,
+        "labels": {0: "frame"},
+        "dimensions": {0: "mesh_group"},
+    }
+
+
+@dataclass
+class UniformMesh(MeshGrid):
+    """Geometry for one batched FFT with dynamic sizes given by the mode axes."""
+
     mode_1: Array
     """(n1,) float  mode indices of the first mesh axis, in FFT order."""
     mode_2: Array
@@ -139,39 +184,22 @@ class MeshGrid:
     mode_3: Array
     """(n3,) float  mode indices of the third mesh axis, in FFT order."""
 
-    PERIODIC: ClassVar[bool] = True
     GEOMETRY: ClassVar[tuple[str, ...]] = (
-        "box",
-        "volume",
-        "coord",
-        "strain",
+        *MeshGrid.GEOMETRY,
         "mode_1",
         "mode_2",
         "mode_3",
     )
-    """Fields in the precision of the geometry."""
-    LEAVES: ClassVar[tuple[str, ...]] = ("coord", "strain")
-    """Fields an autograd backend makes leaves of the energy."""
     AXES: ClassVar[dict[str, dict[int, str]]] = {
-        "box": {0: "frame"},
-        "volume": {0: "frame"},
-        "coord": {0: "node"},
-        "strain": {0: "frame"},
-        "mask": {0: "frame"},
+        **MeshGrid.AXES,
         "mode_1": {0: "mesh_1"},
         "mode_2": {0: "mesh_2"},
         "mode_3": {0: "mesh_3"},
     }
-    """Dynamic axes of every field: the frame axis, the node axis, the mesh axes."""
 
-    def has_spectral_modes(self) -> bool:
-        """Whether any mode survives removal of the zero and Nyquist planes.
-
-        An even two-point axis contains only zero and Nyquist. When all
-        three axes have this size, the frame mask still determines which
-        atoms carry the free-space self correction.
-        """
-        return self.mode_1.shape[0] + self.mode_2.shape[0] + self.mode_3.shape[0] > 6
+    def needs_geometry_gradients(self) -> bool:
+        """Whether any mode survives removal of the zero and Nyquist planes."""
+        return self.regime() != "contact"
 
     def regime(
         self, *, full_fft: bool = False
@@ -183,11 +211,52 @@ class MeshGrid:
         empty slice. Frozen graphs request it for every spectral mesh so
         the last axis remains dynamic.
         """
-        if not self.has_spectral_modes():
-            return "contact"
-        if full_fft or self.mode_3.shape[0] == 2:
-            return "full_fft"
-        return "spectral"
+        return _mesh_regime(self.mode_1, self.mode_2, self.mode_3, full_fft)
+
+
+def _mesh_regime(
+    first: Array, second: Array, last: Array, full_fft: bool
+) -> Literal["contact", "full_fft", "spectral"]:
+    if first.shape[0] + second.shape[0] + last.shape[0] == 6:
+        return "contact"
+    if full_fft or last.shape[0] == 2:
+        return "full_fft"
+    return "spectral"
+
+
+class MeshGroup(NamedTuple):
+    """Batch rows, group-local node membership and the three FFT axes."""
+
+    frames: Array
+    nodes: Array
+    frame_id: Array
+    mode_1: Array
+    mode_2: Array
+    mode_3: Array
+
+    def regime(self) -> str:
+        return _mesh_regime(self.mode_1, self.mode_2, self.mode_3, False)
+
+    def select(self, mesh: MeshGrid) -> UniformMesh:
+        """Gather the active geometry after the position and strain leaves are bound."""
+        xp = array_api_compat.array_namespace(mesh.box)
+        return UniformMesh(
+            xp.take(mesh.box, self.frames, axis=0),
+            xp.take(mesh.volume, self.frames, axis=0),
+            xp.take(mesh.coord, self.nodes, axis=0),
+            xp.take(mesh.strain, self.frames, axis=0),
+            xp.take(mesh.mask, self.frames, axis=0),
+            self.mode_1,
+            self.mode_2,
+            self.mode_3,
+        )
+
+
+@dataclass
+class GroupedMesh(MeshGrid):
+    """Independent FFT grids with a shared physical frame and node layout."""
+
+    groups: tuple[MeshGroup, ...]
 
 
 def check_periodic_cells(box: Array) -> np.ndarray:
@@ -341,6 +410,35 @@ def _frame_slots(n_node: Array) -> np.ndarray:
     return np.where(column < counts[:, None], first[:, None] + column, -1)
 
 
+def _phase_positions(
+    coord: Array, slot: np.ndarray, cell: Array, inverse: Array
+) -> Array:
+    """Remove whole lattice translations before rounding the phase product.
+
+    A translation by an integer combination of the cell vectors contributes
+    an integer multiple of 2π to each phase. The image follows the cell under
+    deformation. Slots enumerate nodes in frame order, excluding capacity
+    beyond the last frame.
+    """
+    xp = array_api_compat.array_namespace(coord)
+    valid = slot >= 0
+    count = int(np.count_nonzero(valid))
+    if count == 0:
+        return coord
+    if count == slot.size:
+        points = xp.reshape(coord[:count], (*slot.shape, 3))
+    else:
+        frame = xp.asarray(np.nonzero(valid)[0], device=array_api_compat.device(coord))
+        cell = xp_take_rows(cell, frame)
+        inverse = xp_take_rows(inverse, frame)
+        points = coord[:count, None, :]
+    wrapped = normalize_coord(points, cell, inverse=inverse)
+    positions = xp.reshape(wrapped, (count, 3))
+    if count < coord.shape[0]:
+        positions = xp.concat((positions, coord[count:]), axis=0)
+    return positions
+
+
 def _k_grid(
     box: Array, modes: np.ndarray, mask: np.ndarray, slot: np.ndarray, coord: Array
 ) -> KGrid:
@@ -348,7 +446,9 @@ def _k_grid(
     device = array_api_compat.device(box)
     # Only the integer selection is discrete. Both the reciprocal lattice
     # and the volume must follow a deformation of the supplied cell.
-    basis = 2.0 * math.pi * inverse_cell(xp.astype(box, xp.float64, copy=False))
+    cell = xp.astype(box, xp.float64, copy=False)
+    inverse = inverse_cell(cell)
+    basis = 2.0 * math.pi * inverse
     vec = xp.matmul(
         xp.asarray(modes, device=device), xp.matrix_transpose(basis)[:, None]
     )
@@ -360,16 +460,20 @@ def _k_grid(
         mask=xp.asarray(mask, device=device),
         slot=xp.asarray(slot, device=device),
         volume=xp.astype(cell_volume(box), box.dtype),
-        coord=coord,
+        coord=_phase_positions(coord, slot, cell, inverse),
         strain=_zero_strain(box),
     )
 
 
-def _within_cutoff(cells: np.ndarray, grid: np.ndarray, k_max: float) -> np.ndarray:
-    """Use the same host contraction on the cutoff sphere for both grid layouts."""
-    reciprocal = 2.0 * math.pi * np.linalg.inv(cells)
-    k = np.einsum("jm,...dm->...jd", grid.astype(np.float64), reciprocal)
-    return np.sum(k * k, axis=-1) <= k_max * k_max
+def within_cutoff(vectors: Array, k_max: float) -> Array:
+    """Test nonzero wave vectors against the closed sphere in float64.
+
+    The integer enumeration omits the origin. Reducing the three squared
+    components from left to right preserves the decision at the cutoff.
+    """
+    xp = array_api_compat.array_namespace(vectors)
+    x, y, z = xp.unstack(vectors, axis=-1)
+    return x * x + y * y + z * z <= k_max * k_max
 
 
 def build_k_grid(box: Array, k_max: float, coord: Array, n_node: Array) -> KGrid:
@@ -408,7 +512,9 @@ def build_k_grid(box: Array, k_max: float, coord: Array, n_node: Array) -> KGrid
     rows = []
     for f, cell in enumerate(cells):
         modes = enumerate_k_grid_bounds(bounds[f])
-        rows.append(modes[_within_cutoff(cell, modes, k_max)])
+        basis = 2.0 * math.pi * np.linalg.inv(cell)
+        vectors = modes.astype(np.float64) @ basis.T
+        rows.append(modes[within_cutoff(vectors, k_max)])
     modes, mask = _k_blocks(rows)
     return _k_grid(box, modes, mask, _frame_slots(n_node), coord)
 
@@ -467,7 +573,11 @@ def build_fixed_k_grid(
         )
     modes, mask = _k_blocks([n_grid] * len(cells))
     active = mask.reshape(len(cells), mask.shape[1] * K_BLOCK)
-    active[:, : len(n_grid)] = _within_cutoff(cells, n_grid, k_max)
+    # The shared grid contracts the lattice axis in two lanes. A matrix
+    # product can round the last bit differently on the cutoff sphere.
+    basis = 2.0 * math.pi * np.linalg.inv(cells)
+    vectors = np.einsum("jm,fdm->fjd", n_grid.astype(np.float64), basis)
+    active[:, : len(n_grid)] = within_cutoff(vectors, k_max)
     return _k_grid(box, modes, mask, _frame_slots(n_node), coord)
 
 
@@ -482,56 +592,62 @@ def empty_k_grid(nf: int, coord: Array) -> KGrid:
     )
 
 
-def _even_fft_size(n: int) -> int:
-    """The smallest even integer of at least ``n`` with no prime factor above 7."""
-    m = max(2, n + n % 2)
-    while True:
-        rest = m
-        for p in (2, 3, 5, 7):
-            while rest % p == 0:
-                rest //= p
-        if rest == 1:
-            return m
-        m += 2
+@cache
+def fft_axis_sizes() -> np.ndarray:
+    """List every even 7-smooth axis that fits in an int64-indexed 3D mesh.
+
+    The two other axes have at least two points each. Starting with one
+    factor of two and introducing primes in order enumerates each size
+    once. Both the host and a tensor program can use a single lower-bound
+    lookup without factoring a data-dependent number during evaluation.
+    """
+    limit = np.iinfo(np.int64).max // 4
+    sizes = [2]
+    for prime in (2, 3, 5, 7):
+        for value in sizes:
+            if value <= limit // prime:
+                sizes.append(value * prime)
+    values = np.asarray(sorted(sizes), dtype=np.int64)
+    values.setflags(write=False)
+    return values
 
 
-def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[int, int, int]:
-    r"""The mesh that resolves every cell at ``spacing``.
+def minimum_mesh_size(cell: Array, spacing: float) -> Array:
+    """Round each lattice-vector length in Å upward using float64 throughout."""
+    xp = array_api_compat.array_namespace(cell)
+    x, y, z = xp.unstack(xp.astype(cell, xp.float64, copy=False), axis=-1)
+    return xp.astype(xp.ceil(xp.sqrt(x * x + y * y + z * z) / spacing), xp.int64)
+
+
+def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[tuple[int, int, int], ...]:
+    r"""Select an independent mesh for each cell, in input order.
 
     Along each lattice vector :math:`\mathbf{a}_d` the mesh holds the
-    smallest even FFT-friendly number of points (no prime factor above 7) of
-    at least :math:`\lceil \max_f |\mathbf{a}_d| / h \rceil`, the maximum
-    running over the frames, so that no frame is evaluated with a spacing
-    coarser than :math:`h`. The C++ interface sizes the mesh of a frozen
-    model by the same rule.
+    smallest even FFT-friendly number of points (no prime factor above 7)
+    of at least :math:`\lceil |\mathbf{a}_d| / h \rceil`.
 
     Parameters
     ----------
     box
-        Simulation cells with shape ``(nf, 3, 3)`` or ``(nf, 9)``; rows are
-        the lattice vectors.
+        Simulation cells with shape (nf, 3, 3) or (nf, 9), in Å.
     spacing
         The largest mesh spacing :math:`h`, in Å.
-
-    Returns
-    -------
-    tuple[int, int, int]
-        The mesh dimensions.
     """
     cell = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
-    # The length is formed term by term, as the C++ interface forms it, so
-    # that both round the ceiling identically.
-    length = np.sqrt(
-        cell[..., 0] * cell[..., 0]
-        + cell[..., 1] * cell[..., 1]
-        + cell[..., 2] * cell[..., 2]
-    )
-    longest = np.max(length, axis=0, initial=0.0)
-    n1, n2, n3 = (_even_fft_size(math.ceil(float(a) / spacing)) for a in longest)
-    return n1, n2, n3
+    sizes = fft_axis_sizes()
+    index = np.searchsorted(sizes, minimum_mesh_size(cell, spacing))
+    return tuple(tuple(row) for row in sizes[index].tolist())
 
 
-def _mesh_modes(xp: object, n: int, dtype: object, device: object) -> Array:
+def _mesh_geometry(box: Array, coord: Array, mask: Array) -> tuple[Array, ...]:
+    """Compute volumes before applying the coordinate precision to geometry."""
+    xp = array_api_compat.array_namespace(coord)
+    volume = xp.astype(cell_volume(box), coord.dtype, copy=False)
+    box = xp.astype(box, coord.dtype, copy=False)
+    return box, volume, coord, _zero_strain(box), mask
+
+
+def mesh_modes(xp: object, n: int, dtype: object, device: object) -> Array:
     """The integer mode indices of an axis of ``n`` points, in FFT order."""
     m = xp.arange(n, dtype=dtype, device=device)
     return xp.where(m > n // 2, m - n, m)
@@ -539,7 +655,7 @@ def _mesh_modes(xp: object, n: int, dtype: object, device: object) -> Array:
 
 def mesh_grid_of_dims(
     box: Array, coord: Array, dims: tuple[int, int, int], mask: Array
-) -> MeshGrid:
+) -> UniformMesh:
     """Pack cells, node positions and a mesh of the given dimensions.
 
     Parameters
@@ -561,25 +677,16 @@ def mesh_grid_of_dims(
     """
     xp = array_api_compat.array_namespace(box)
     device = array_api_compat.device(box)
-    # Mesh dimensions and volume use the supplied cell. Only the packed
-    # fields take the precision of the program's coordinates.
-    volume = xp.astype(cell_volume(box), coord.dtype, copy=False)
-    box = xp.astype(box, coord.dtype, copy=False)
-    mode_1, mode_2, mode_3 = (_mesh_modes(xp, n, box.dtype, device) for n in dims)
-    return MeshGrid(
-        box=box,
-        volume=volume,
-        coord=coord,
-        strain=_zero_strain(box),
-        mask=mask,
-        mode_1=mode_1,
-        mode_2=mode_2,
-        mode_3=mode_3,
+    return UniformMesh(
+        *_mesh_geometry(box, coord, mask),
+        *(mesh_modes(xp, n, coord.dtype, device) for n in dims),
     )
 
 
-def build_mesh_grid(box: Array, spacing: float, coord: Array) -> MeshGrid:
-    """Pack the cells of the periodic frames and their shared mesh.
+def build_mesh_grid(
+    box: Array, spacing: float, coord: Array, n_node: Array, *, packed: bool = False
+) -> MeshGrid:
+    """Pack geometry in frame order and batch only compatible meshes.
 
     The original cells determine the mesh dimensions and volumes. The
     resulting geometry uses the precision and device of the coordinates.
@@ -593,12 +700,10 @@ def build_mesh_grid(box: Array, spacing: float, coord: Array) -> MeshGrid:
         The largest mesh spacing, in Å (see :func:`mesh_dims_of_cells`).
     coord
         Node positions with shape ``(N, 3)``.
-
-    Returns
-    -------
-    MeshGrid
-        The cells, the mesh and the geometry of the frames, every frame
-        periodic.
+    n_node
+        Per-frame counts with shape (nf,) on the frame-major node axis.
+    packed
+        Supply the group layout as tensors for a dynamic FFT loop.
     """
     xp = array_api_compat.array_namespace(box)
     box = xp.astype(_cells(box), xp.float64, copy=False)
@@ -607,13 +712,58 @@ def build_mesh_grid(box: Array, spacing: float, coord: Array) -> MeshGrid:
     if array_api_compat.device(box) != device:
         box = array_api_compat.to_device(box, device)
     mask = xp.ones((box.shape[0],), dtype=xp.bool, device=device)
-    return mesh_grid_of_dims(box, coord, dims, mask)
+    if packed:
+        return mesh_plan(box, coord, mask, dims)
+    if not dims or dims.count(dims[0]) == len(dims):
+        return mesh_grid_of_dims(box, coord, dims[0] if dims else (2, 2, 2), mask)
+
+    # Only mixed meshes need the spans of the physical frames. Resolve
+    # all node indices together before entering the differentiable sum.
+    counts = np.asarray(to_numpy_array(n_node), dtype=np.int64)
+    offsets = np.concatenate(([0], np.cumsum(counts)))
+    by_size: dict[tuple[int, int, int], list[int]] = {}
+    for frame, size in enumerate(dims):
+        by_size.setdefault(size, []).append(frame)
+    groups = []
+    for size, frames in sorted(by_size.items()):
+        nodes = np.concatenate(
+            [np.arange(offsets[f], offsets[f + 1], dtype=np.int64) for f in frames]
+        )
+        frame_id = np.repeat(np.arange(len(frames), dtype=np.int64), counts[frames])
+        groups.append(
+            MeshGroup(
+                xp.asarray(frames, device=device, dtype=xp.int64),
+                xp.asarray(nodes, device=device, dtype=xp.int64),
+                xp.asarray(frame_id, device=device, dtype=xp.int64),
+                *(mesh_modes(xp, n, coord.dtype, device) for n in size),
+            )
+        )
+    return GroupedMesh(*_mesh_geometry(box, coord, mask), tuple(groups))
 
 
-def empty_mesh_grid(nf: int, coord: Array) -> MeshGrid:
+def mesh_plan(
+    box: Array,
+    coord: Array,
+    mask: Array,
+    dimensions: tuple[tuple[int, int, int], ...],
+) -> MeshPlan:
+    """Pack group membership and dimensions in a fixed number of tensor slots."""
+    xp = array_api_compat.array_namespace(coord)
+    device = array_api_compat.device(coord)
+    indices = {size: i for i, size in enumerate(dict.fromkeys(dimensions))}
+    return MeshPlan(
+        *_mesh_geometry(box, coord, mask),
+        xp.asarray([indices[d] for d in dimensions], dtype=xp.int64, device=device),
+        xp.reshape(xp.asarray(tuple(indices), dtype=xp.int64, device=device), (-1, 3)),
+    )
+
+
+def empty_mesh_grid(nf: int, coord: Array, *, packed: bool = False) -> MeshGrid:
     """The mesh grid of a batch without periodic frames: every frame masked."""
     xp = array_api_compat.array_namespace(coord)
     device = array_api_compat.device(coord)
     box = xp.tile(xp.eye(3, dtype=coord.dtype, device=device)[None, ...], (nf, 1, 1))
     mask = xp.zeros((nf,), dtype=xp.bool, device=device)
+    if packed:
+        return mesh_plan(box, coord, mask, ((2, 2, 2),) * nf)
     return mesh_grid_of_dims(box, coord, (2, 2, 2), mask)

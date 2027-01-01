@@ -7,12 +7,8 @@ Exercises both the separate per-layer CUDA operators (``graph_fitting`` and
 ``graph_fitting_route_rule`` so they never pass via a silent per-layer fallback
 when a device or build does not serve the fused kernel, while per-layer tests
 continue to run unconditionally on any CUDA fitting build.
-
-For standalone SDK checks, select the library with ``DEEPMD_TEST_OP_LIBRARY``
-before starting this module in a clean Python process.
 """
 
-import os
 import unittest
 from collections.abc import (
     Callable,
@@ -20,22 +16,12 @@ from collections.abc import (
 from concurrent.futures import (
     ThreadPoolExecutor,
 )
-from pathlib import (
-    Path,
-)
 from threading import (
     Barrier,
 )
 
+import pytest
 import torch
-
-if __name__ == "__main__" and os.environ.get("DEEPMD_TEST_OP_LIBRARY"):
-    library = Path(os.environ["DEEPMD_TEST_OP_LIBRARY"]).resolve(strict=True)
-    if hasattr(torch.ops.deepmd, "enable_mpi"):
-        raise RuntimeError(
-            f"PyTorch operators already registered before loading {library}"
-        )
-    torch.ops.load_library(str(library))
 
 from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
     PER_LAYER,
@@ -61,6 +47,7 @@ def _has_fitting_cuda_kernels() -> bool:
     )
 
 
+@pytest.mark.cuda_ci
 @unittest.skipUnless(
     torch.cuda.is_available() and _has_fitting_cuda_kernels(),
     "requires CUDA and the optional fitting CUDA kernels",

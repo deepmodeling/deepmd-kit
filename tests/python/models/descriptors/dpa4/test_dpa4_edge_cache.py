@@ -22,6 +22,10 @@ from deepmd.execution.descriptors.dpa4_nn.radial import (
     RadialBasis,
 )
 
+from ....support.devices import (
+    DEVICES,
+)
+
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_bessel_curvature_at_contact(precision: str) -> None:
@@ -102,7 +106,7 @@ def test_fused_builders_replace_reference_and_initialize_step_cache() -> None:
     assert edge_cache_to_dtype(cache, np.float32).csr_cache is None
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_csr_sorts_each_endpoint_stably(device: str) -> None:
     import torch
 

@@ -9,10 +9,21 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.long_range import (
+    COULOMB_CONSTANT,
+)
+from deepmd.dpmodel.long_range.reciprocal import (
+    kspace_energy,
+)
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     K_GRID,
     PME_MESH,
+    build_fixed_k_grid,
+    build_k_grid,
+)
+from deepmd.execution.layers.radial import (
+    LESKernel,
 )
 from deepmd.execution.runtime import (
     env,
@@ -20,6 +31,9 @@ from deepmd.execution.runtime import (
 
 from ....cases.data.long_range import (
     _periodic_case,
+)
+from ....cases.data.water import (
+    six_atom_inputs,
 )
 from ...support.long_range import (
     _batch,
@@ -85,19 +99,19 @@ def _mixed_cells(scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 @pytest.mark.parametrize(
-    ("kernel", "mode", "scale", "options", "refines_mesh"),
+    ("kernel", "mode", "scale", "options"),
     [
-        ("sog", "ragged", 1.1, {}, False),
-        ("les", "fixed", 1.1, {}, False),
-        ("sog", "pme", 1.1, {"pme_spacing": 2.0}, False),
-        ("sog", "pme", 1.0, {}, False),
-        ("sog", "pme", 1.3, {}, True),
+        ("sog", "ragged", 1.1, {}),
+        ("les", "fixed", 1.1, {}),
+        ("sog", "pme", 1.1, {"pme_spacing": 2.0}),
+        ("sog", "pme", 1.0, {}),
+        ("sog", "pme", 1.3, {}),
     ],
 )
 def test_periodic_frames_are_independent(
-    kernel: str, mode: str, scale: float, options: dict, refines_mesh: bool
+    kernel: str, mode: str, scale: float, options: dict
 ) -> None:
-    """A larger cell may refine a shared mesh within PME accuracy."""
+    """Changing a neighboring frame never changes the mesh of a physical cell."""
     positions, atype, cells = _mixed_cells(scale)
     atype[1, 0] = 1  # The two frames must induce different latent charges.
     model = _periodic_model(kernel, mode, boxes=cells, **options)
@@ -106,15 +120,10 @@ def test_periodic_frames_are_independent(
     for index in range(len(types)):
         frame = slice(index, index + 1)
         alone = model(coord[frame], types[frame], box=box[frame])
-        if refines_mesh:
+        for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
-                alone["energy"][0], batched["energy"][index], rtol=1e-6, atol=1e-10
+                alone[key][0], batched[key][index], rtol=1e-10, atol=1e-10
             )
-        else:
-            for key in ("energy", "force", "virial"):
-                torch.testing.assert_close(
-                    alone[key][0], batched[key][index], rtol=1e-10, atol=1e-10
-                )
 
 
 @pytest.mark.parametrize(
@@ -329,3 +338,83 @@ def test_periodic_pme_serves_non_periodic_batches(
     torch.testing.assert_close(pme_grads, gradients(explicit, expected["energy"]))
     for grad in pme_grads[:2]:
         assert torch.count_nonzero(grad) > 0
+
+
+@pytest.mark.parametrize("mode", ["fixed", "ragged"])
+def test_explicit_periodic_images(mode: str) -> None:
+    """Changing a site's lattice image leaves energies and physical responses fixed."""
+    cells = torch.tensor(
+        [[[13, 0, 0], [0, 13, 0], [0, 0, 13]], [[8, 1, 0], [0, 9, 1], [1, 0, 10]]],
+        device=env.DEVICE,
+        dtype=torch.float32,
+    )
+    xyz = cells.new_tensor(
+        [[1.25, 2.5, 3.75], [4, 5, 6], [1, 1, 1], [2, 3, 2], [1, 5, 1]]
+    )
+    shifts = cells.new_tensor([[1000, 1000, 1000], [-500, 100, 250]])
+    images = xyz.clone()
+    images[[0, 4]] += torch.einsum("fi,fij->fj", shifts, cells)
+    counts = torch.tensor([2, 3], device=env.DEVICE)
+    charge = xyz.new_tensor([[1], [-1], [1], [1], [-2]]).requires_grad_()
+    kernel = LESKernel(alpha=2.0, precision="float32").to(env.DEVICE)
+
+    def evaluate(positions: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        positions.requires_grad_()
+        if mode == "fixed":
+            grid = build_fixed_k_grid(cells, [3, 3, 3], 1.75, positions, counts)
+        else:
+            grid = build_k_grid(cells, 1.75, positions, counts)
+        grid.strain.requires_grad_()
+        energy = kspace_energy(charge, grid, kernel)
+        gradients = torch.autograd.grad(
+            energy.sum(), (positions, grid.strain, charge, *kernel.parameters())
+        )
+        return energy, *gradients
+
+    # All coordinates and lattice shifts here are exactly representable in FP32.
+    torch.testing.assert_close(evaluate(images), evaluate(xyz), atol=2e-6, rtol=2e-6)
+
+
+def test_water_reciprocal_response() -> None:
+    """Compare with the independent Ewald sum on the 5 x 5 x 5 integer grid."""
+    points, box, species = six_atom_inputs()
+    positions = _tensor(points.reshape(-1, 3)).requires_grad_()
+    charge = positions.new_tensor([-2.0, 1.0])[species][:, None]
+    kernel = LESKernel(alpha=2.0, precision="float64").to(env.DEVICE)
+    with pytest.warns(UserWarning, match="truncated"):
+        grid = build_fixed_k_grid(
+            _tensor(box[None]),
+            [2, 2, 2],
+            2.0,
+            positions,
+            charge.new_tensor([6], dtype=torch.long),
+        )
+    grid.strain.requires_grad_()
+    energy = kspace_energy(charge, grid, kernel).sum()
+    # The Ewald reference uses 14.39964535475697 eV Å/e² and excludes
+    # the LES self-energy correction, -alpha/sqrt(pi) times sum(q²).
+    reciprocal = (energy / COULOMB_CONSTANT + 24 / np.sqrt(np.pi)) * 14.39964535475697
+    force, virial = torch.autograd.grad(-reciprocal, (positions, grid.strain))
+    expected_force = positions.new_tensor(
+        [
+            [-5.493702571587445, 5.665981700630842, 0.3805942602830131],
+            [2.521096279191594, -2.6383552457553545, -0.48998411247787405],
+            [2.7390037416771147, -3.2890571945143514, 0.3805762025845032],
+            [6.756183284357835, -1.370728768111192, 2.7733203842981604],
+            [-3.3297964389679557, 1.040496723812084, -1.8035649784287722],
+            [-3.1927842946711418, 0.5916627839379712, -1.2409417562590299],
+        ]
+    )
+    expected_virial = positions.new_tensor(
+        [
+            [0.650880811574189, 1.9076542856278367, -0.9801007702695539],
+            [1.9076542856278367, 1.3101841366497322, 0.19794445391572657],
+            [-0.9801007702695539, 0.19794445391572657, 1.9232614011636004],
+        ]
+    )
+    torch.testing.assert_close(
+        (reciprocal, force, virial[0]),
+        (energy.new_tensor(4.721580834039223), expected_force, expected_virial),
+        rtol=0,
+        atol=1e-10,
+    )

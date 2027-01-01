@@ -18,7 +18,8 @@ from ..expected import (
     energy_reference,
 )
 from .gen_common import (
-    archive_entries,
+    predict,
+    source_model,
 )
 
 if TYPE_CHECKING:
@@ -27,73 +28,72 @@ if TYPE_CHECKING:
     )
 
     from deepmd.infer import (
-        DeepPot,
+        Session,
     )
 
 
-def check_native_spin_metadata(
-    pt2_path: str | Path, expected_exclude: list[list[int]], *, message_passing: bool
-) -> dict:
-    """Verify the native spin program, its main halo plan and pair exclusions."""
-    md, names = archive_entries(pt2_path)
-    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
-    assert md["type_map"] == ["Ni", "O"]
-    assert md["lower_input_kind"] == "graph"
-    assert md["bounded_neighbors"] is False
-    assert md["is_spin"] is True
-    assert md["spin_scheme"] == "native"
-    assert "virtual_scale" not in md
-    assert md["use_spin"] == [True, False]
-    assert md["has_message_passing"] is message_passing
-    assert md["graph_main_halo"] is message_passing
-    assert md["has_comm_artifact"] is False
-    assert md["pair_exclude_types"] == expected_exclude
-    for key in ("atom_energy", "energy", "force", "force_mag", "virial"):
-        assert key in md["output_keys"]
-    return md
+def freeze_native_spin(data: dict, archive: Path) -> None:
+    """Check the deployed spin scheme, joint responses and fitted conditions."""
+    from deepmd.deploy import (
+        freeze,
+    )
+
+    model = source_model(data)
+    info = freeze(model, archive).info
+    assert info.type_map == ("Ni", "O")
+    assert info.spin_scheme == "native"
+    assert info.virtual_scale is None
+    assert info.input_specs.keys() == model.input_specs.keys()
+    for name, spec in model.input_specs.items():
+        assert info.input_specs[name].axes == spec.axes
+    for entry in info.entries:
+        assert {
+            "energy",
+            "force",
+            "force_mag",
+            "virial",
+            "atom_energy",
+            "atom_virial",
+        } <= entry.output_specs.keys()
 
 
-def lammps_reference(dp: DeepPot) -> dict[str, np.ndarray]:
+def lammps_reference(session: Session) -> dict[str, np.ndarray]:
     """Evaluate the four-atom NiO system used for LAMMPS domain splits."""
     coord, spin, types = nio.four_sites()
     box = np.eye(3) * 13.0
-    e, f, _, ae, av, fm, _ = dp.eval(
-        coord[None], box.reshape(1, 9), types, atomic=True, spin=spin[None]
-    )
+    values = predict(session, coord, box, types, spin=spin)
     return {
         "coord": coord,
         "spin": spin,
         "atype": types,
         "box": box,
-        "e": e,
-        "ae": ae,
-        "f": f,
-        "fm": fm,
-        "av": av,
+        "e": values["energy"],
+        "ae": values["atom_energy"],
+        "f": values["force"],
+        "fm": values["force_mag"],
+        "av": values["atom_virial"],
     }
 
 
 def nio_reference(
-    dp: DeepPot,
+    session: Session,
     coord: np.ndarray,
     cell: np.ndarray | None,
     label: str,
     **conditions: np.ndarray,
 ) -> tuple[dict[str, np.ndarray], float]:
     """Check one six-atom prediction and return its native arrays and total energy."""
-    e, f, v, ae, av, fm, _ = dp.eval(
-        coord, cell, nio.ATYPES, atomic=True, spin=nio.SPINS, **conditions
-    )
-    arrays = energy_reference(ae, f, v, av, fm)
-    for key, values in (("energy", e), *arrays.items()):
-        assert np.isfinite(values).all(), f"{label}: non-finite {key}"
+    values = predict(session, coord, cell, nio.ATYPES, spin=nio.SPINS, **conditions)
+    arrays = energy_reference(values)
+    for key, value in values.items():
+        assert np.isfinite(value).all(), f"{label}: non-finite {key}"
 
     # Vanishing residual projections would also suppress the nickel response.
     # The oxygen mask must instead give exact zeros despite its nonzero input.
     magnetic = nio.ATYPES == 0
-    fm = fm.reshape(nio.NATOMS, 3)
+    fm = values["force_mag"].reshape(nio.NATOMS, 3)
     nickel = np.max(np.abs(fm[magnetic]))
     oxygen = np.max(np.abs(fm[~magnetic]))
     assert nickel > 1e-6, f"{label}: insufficient nickel magnetic force {nickel:.3e}"
     assert oxygen == 0.0, f"{label}: nonzero oxygen magnetic force {oxygen:.3e}"
-    return arrays, float(e[0, 0])
+    return arrays, values["energy"].item()

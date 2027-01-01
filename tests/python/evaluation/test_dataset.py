@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Dataset evaluation across model heads, storage formats and source boundaries."""
 
+import json
 import logging
+from collections.abc import (
+    Mapping,
+)
 from pathlib import (
     Path,
 )
@@ -10,33 +14,33 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+    write,
+)
 from deepmd.cli.main import (
     main,
 )
-from deepmd.data.array.reader import (
-    DeepmdData,
-)
-from deepmd.data.fields import (
-    DataRequirementItem,
+from deepmd.data import (
+    open_dataset,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.evaluation.compare import (
-    evaluate_dataset,
-)
-from deepmd.evaluation.model_devi import (
-    calc_model_devi,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.infer import (
-    DeepEval,
-    DeepPot,
+    DatasetSplit,
+    evaluate_dataset,
+    open_session,
+    write_model_deviation,
 )
 from deepmd.loggers import (
     set_log_handles,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 from ...cases.data.columns import (
@@ -44,7 +48,8 @@ from ...cases.data.columns import (
 )
 from ...cases.data.lmdb import (
     _create_lmdb,
-    _create_mixed_nloc_lmdb,
+    water_frame,
+    write_lmdb,
 )
 from ...cases.training.checkpoints import (
     _save_pt_checkpoint,
@@ -100,9 +105,20 @@ def test_multiple_sources(
         error = label.astype(np.float64) - prediction
         return label, float(np.abs(error).mean())
 
-    with DeepEval(str(multi_pt), head="water", device="cpu") as water:
-        pred_a = water.predict(coord_a, None, [0, 1], atomic=True)
-        pred_b = water.predict(coord_b, box_b, [0, 1, 1], atomic=True)
+    with open_session(multi_pt, task="water", device="cpu") as water:
+        outputs = ("energy", "force", "virial", "atom_energy")
+        pred_a = water.predict(
+            AtomicFrames(coord_a.reshape(2, 2, 3), np.array([0, 1])), outputs=outputs
+        )
+        pred_b = water.predict(
+            AtomicFrames(
+                coord_b.reshape(3, 3, 3),
+                np.array([0, 1, 1]),
+                pbc=True,
+                cell=box_b.reshape(3, 3, 3),
+            ),
+            outputs=outputs,
+        )
         force, force_error = shifted_labels(pred_a["force"], 0.5)
         atom_a, atom_error_a = shifted_labels(pred_a["atom_energy"], 0.25)
         atom_b, atom_error_b = shifted_labels(pred_b["atom_energy"], 0.5)
@@ -115,7 +131,7 @@ def test_multiple_sources(
             [
                 {
                     "coord": coord_a,
-                    "energy": pred_a["energy"] + np.array([[1.0], [3.0]]),
+                    "energy": pred_a["energy"] + np.array([1.0, 3.0]),
                     "force": force,
                     "atom_ener": atom_a,
                 }
@@ -138,23 +154,27 @@ def test_multiple_sources(
             ],
             type_map=["O", "H"],
         )
-        with pytest.raises(ValueError, match="open DeepEval"):
-            evaluate_dataset(water, [sys_a], head="water")
+        with pytest.raises(ValueError, match="opening the session"):
+            evaluate_dataset(water, [sys_a], task="water")
 
     monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "2")
     report = evaluate_dataset(
         multi_pt,
         [sys_a, sys_b],
-        head="h2o",
+        task="h2o",
         atomic=True,
         device="cpu",
         detail_file=tmp_path / "detail",
     )
     detail = tmp_path / "detail.f.out"
     lines = detail.read_text().splitlines()
-    assert str(sys_a) in lines[0] and str(sys_b) in lines[5]
-    assert np.loadtxt(detail).shape == (13, 6)
-    assert (report.model, report.head, report.output_kind, report.readout) == (
+    assert lines[0] == f"# source 0 {sys_a}"
+    assert lines[7] == f"# source 1 {sys_b}"
+    rows = np.genfromtxt(detail, names=True, skip_header=2)
+    np.testing.assert_array_equal(rows["source"], [0] * 4 + [1] * 9)
+    np.testing.assert_array_equal(rows["slot"], [0, 1] * 2 + [0, 1, 2] * 3)
+    np.testing.assert_array_equal(rows["compared"], [1] * 4 + [0] * 9)
+    assert (report.model, report.task, report.output_kind, report.readout) == (
         str(multi_pt),
         "water",
         "ener",
@@ -215,28 +235,17 @@ def pair(tmp_path: Path) -> str:
 
 
 def test_open_reader(multi_pt: Path, pair: str) -> None:
-    """A failed atomic evaluation preserves reader defaults and selected rows."""
-    data = DeepmdData(pair, shuffle_test=False)
-    data.add_data_requirements(
-        [
-            DataRequirementItem(
-                "atom_pref", 1, atomic=True, default=1.0, source_policy="default"
-            )
-        ]
-    )
-    with DeepEval(multi_pt, head="water", device="cpu") as model:
-        with pytest.raises(ValueError, match="numb_test"):
-            evaluate_dataset(model, pair, numb_test=-1)
+    """An invalid label request must not close either borrowed resource."""
+    with (
+        open_dataset(pair) as data,
+        open_session(multi_pt, task="water", device="cpu") as model,
+    ):
         with pytest.raises(ValueError, match=r"atom_ener.*frame 0"):
             evaluate_dataset(model, data, atomic=True)
         assert (
             evaluate_dataset(model, data).metrics
             == evaluate_dataset(model, pair).metrics
         )
-        np.testing.assert_array_equal(data.get_test()["atom_pref"], 1)
-        reversed_types = DeepmdData(pair, type_map=["H", "O"], shuffle_test=False)
-        with pytest.raises(RuntimeError, match="Type index"):
-            evaluate_dataset(model, reversed_types)
 
 
 @pytest.mark.usefixtures("isolated_logging")
@@ -249,7 +258,7 @@ def test_details_preserve_source_columns(
     with pytest.raises(
         ValueError, match=r"detail\.e\.out.*conflicts with input.*energy\.npy"
     ):
-        evaluate_dataset(multi_pt, pair, head="water", detail_file=tmp_path / "detail")
+        evaluate_dataset(multi_pt, pair, task="water", detail_file=tmp_path / "detail")
     assert source.read_bytes() == original
     (Path(pair) / "set.000" / "force.npy").symlink_to(Path(pair) / "values")
     for missing in (
@@ -280,11 +289,12 @@ def test_details_preserve_source_columns(
             main([*command, *files])
         assert manifest.read_text() == f"{pair}\n"
 
-    source.parent.rename(Path(pair) / "snapshot.000")
-    reader = DeepmdData(pair, set_prefix="snapshot")
-    with pytest.raises(ValueError, match="conflicts with input"):
+    with (
+        open_dataset(pair) as reader,
+        pytest.raises(ValueError, match="conflicts with input"),
+    ):
         evaluate_dataset(
-            multi_pt, reader, head="water", detail_file=tmp_path / "detail"
+            multi_pt, reader, task="water", detail_file=tmp_path / "detail"
         )
 
 
@@ -321,11 +331,10 @@ def test_python_results_preserve_active_log(
     logger.info("begin")
     alias = tmp_path / "deviation"
     alias.hardlink_to(log)
-    with DeepPot(multi_pt, head="water", device="cpu") as model:
-        with pytest.raises(ValueError, match="conflicts"):
-            evaluate_dataset(model, pair, detail_file=tmp_path / "detail")
-        with pytest.raises(ValueError, match="conflicts"):
-            calc_model_devi(np.zeros((1, 1, 3)), None, [0], [model], fname=str(alias))
+    with pytest.raises(ValueError, match="conflicts"):
+        evaluate_dataset(multi_pt, pair, detail_file=tmp_path / "detail")
+    with pytest.raises(ValueError, match="conflicts"):
+        write_model_deviation([multi_pt], [pair], output=alias)
     logger.info("end")
     assert log.samefile(alias)
     text = log.read_text()
@@ -338,9 +347,9 @@ def test_empty_lmdb_preserves_results(
     empty = _create_lmdb(str(tmp_path / "empty.lmdb"), nframes=0)
     target = tmp_path / "detail.e.out"
     target.write_bytes(b"original")
-    with DeepEval(multi_pt, head="water", device="cpu") as model:
+    with open_session(multi_pt, task="water", device="cpu") as model:
         for systems in ([pair, empty], [empty]):
-            with pytest.raises(RuntimeError, match=r"empty\.lmdb"):
+            with pytest.raises(ValueError, match=r"empty\.lmdb"):
                 evaluate_dataset(model, systems, detail_file=tmp_path / "detail")
             assert target.read_bytes() == b"original"
 
@@ -373,44 +382,242 @@ def test_failed_second_system_preserves_results(
     assert len(list(folder.iterdir())) == 2
 
 
-def test_export_head_identity(multi_pt: Path, pair: str, tmp_path: Path) -> None:
-    """Each exported program reproduces its source branch's prediction."""
-    from deepmd.execution.bindings.records import (
-        serialize_model,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
-        restore_export_head,
-    )
-
-    water_pte = tmp_path / "water.pte"
-    export_model_record(
-        str(water_pte), serialize_model(*restore_export_head(str(multi_pt), head="h2o"))
-    )
-    single_pte = tmp_path / "single.pte"
-    config = {**model_params(seed=1), "type_map": ["O", "H"]}
-    export_model_record(
-        str(single_pte), serialize_model(get_model(dict(config)).eval(), config)
-    )
-    source = evaluate_dataset(multi_pt, pair, head="water", device="cpu")
-    other = evaluate_dataset(multi_pt, pair, head=0, device="cpu")
-    named = evaluate_dataset(water_pte, pair, device="cpu")
-    unnamed = evaluate_dataset(single_pte, pair, device="cpu")
-    assert (other.head, named.head, unnamed.head) == ("other", "water", None)
-    assert named.metrics["mae_e"].value == pytest.approx(source.metrics["mae_e"].value)
-    assert other.metrics["mae_e"].value == pytest.approx(unnamed.metrics["mae_e"].value)
-    assert other.metrics["mae_e"].value != pytest.approx(named.metrics["mae_e"].value)
+def test_task_identity(multi_pt: Path, pair: str) -> None:
+    """An alias selects a canonical branch regardless of its storage position."""
+    source = evaluate_dataset(multi_pt, pair, task="water", device="cpu")
+    other = evaluate_dataset(multi_pt, pair, task="other", device="cpu")
+    alias = evaluate_dataset(multi_pt, pair, task="H2O", device="cpu")
+    assert (other.task, source.task, alias.task) == ("other", "water", "water")
+    assert alias.metrics == source.metrics
+    assert other.metrics["mae_e"].value != pytest.approx(source.metrics["mae_e"].value)
 
 
 def test_mixed_nloc_lmdb(multi_pt: Path, tmp_path: Path) -> None:
-    """LMDB keeps per-group sources in sorted atom-count order."""
-    lmdb_path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed.lmdb"))
-    lmdb = evaluate_dataset(multi_pt, lmdb_path, head="water", device="cpu")
-    assert [(s.source, s.frames) for s in lmdb.sources] == [
-        (f"{lmdb_path} [nloc=6]", 4),
-        (f"{lmdb_path} [nloc=9]", 4),
-        (f"{lmdb_path} [nloc=12]", 2),
+    """Slot width affects batching, never source identity or frame order."""
+    sizes = [3, 2, 3, 2]
+    frames = [water_frame(size, index) for index, size in enumerate(sizes)]
+    del frames[1]["energies"], frames[1]["forces"]
+    frames[2]["frame_mask"] = 0
+    path = write_lmdb(
+        tmp_path / "mixed.lmdb",
+        {"nframes": len(sizes), "frame_idx_fmt": "012d", "type_map": ["O", "H"]},
+        frames,
+    )
+    with open_session(multi_pt, device="cpu") as model:
+        reference = [
+            model.predict(
+                AtomicFrames(
+                    np.frombuffer(frame["coords"]["data"]).reshape(-1, 3),
+                    np.frombuffer(frame["atom_types"]["data"], dtype=np.int64),
+                    pbc=True,
+                    cell=np.frombuffer(frame["cells"]["data"]).reshape(3, 3),
+                ),
+                outputs=("energy",),
+            )["energy"].item()
+            for frame in frames
+        ]
+        result = evaluate_dataset(model, path, detail_file=tmp_path / "run.A")
+    (source,) = result.sources
+    assert (source.source, source.frames) == (path, len(sizes))
+    assert source.metrics["mae_e"].weight == 2
+    assert source.metrics["mae_f"].weight == 15
+    rows = np.genfromtxt(tmp_path / "run.A.e.out", names=True, skip_header=2)
+    np.testing.assert_array_equal(rows["frame"], np.arange(len(sizes)))
+    np.testing.assert_array_equal(rows["natoms"], sizes)
+    np.testing.assert_array_equal(rows["observed"], [1, 0, 1, 1])
+    np.testing.assert_array_equal(rows["valid"], 1)
+    np.testing.assert_array_equal(rows["compared"], [1, 0, 0, 1])
+    np.testing.assert_array_equal(np.isnan(rows["data_e"]), [False, True, False, False])
+    np.testing.assert_allclose(rows["pred_e"], reference)
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_named_dataset_split(
+    multi_pt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The task request is independent of the model's resolved default."""
+    monkeypatch.chdir(tmp_path)
+    source = Path("sample")
+    write_system(
+        source,
+        np.array([0, 1]),
+        [
+            {
+                "coord": np.array([[0.0, 0, 0, 1.0, 0, 0]]),
+                "energy": np.array([[value]]),
+                "numb_copy": np.array([[copies]]),
+            }
+            for value, copies in [(3.0, 0), (0.0, 3)]
+        ],
+        type_map=["O", "H"],
+    )
+    (source / "nopbc").touch()
+    config = Path("configs/input.json")
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps(
+            {
+                "model": {
+                    "model_dict": {
+                        "other": {"model_branch_alias": ["Default"]},
+                        "water": {"model_branch_alias": ["H2O"]},
+                    },
+                },
+                "training": {
+                    "data_dict": {
+                        "other": {
+                            "training_data": {
+                                "systems": ["sample", "sample"],
+                                "batch_size": "filter:1",
+                                "min_pair_dist": 2.0,
+                            },
+                        },
+                        "water": {"training_data": {"systems": ["sample"]}},
+                    },
+                },
+            }
+        )
+    )
+    split = DatasetSplit(config, "training")
+    with pytest.raises(ValueError, match=r"Default.*water.*other"):
+        evaluate_dataset(multi_pt, split)
+    standalone = tmp_path / "water.pt"
+    write(standalone, read(multi_pt).restore("water"))
+    selected = evaluate_dataset(standalone, split)
+    assert (selected.task, selected.data_task) == ("water", "water")
+    assert len(selected.sources) == 1
+    with pytest.raises(ValueError, match="Unknown task"):
+        evaluate_dataset(standalone, split, task="other")
+    result = evaluate_dataset(multi_pt, split, data_task="other", detail_file="direct")
+    assert (result.task, result.data_task) == ("water", "other")
+    assert [(s.occurrence, s.frames) for s in result.sources] == [(0, 2), (1, 2)]
+    assert result.metrics["mae_e"].weight == 4
+    rows = np.genfromtxt("direct.e.out", names=True, skip_header=2)
+    np.testing.assert_array_equal(rows["source"], [0, 0, 1, 1])
+    np.testing.assert_array_equal(rows["frame"], [0, 1, 0, 1])
+    np.testing.assert_array_equal(rows["data_e"], [3, 0, 3, 0])
+    with open_session(multi_pt, device="cpu") as model:
+        selected = evaluate_dataset(model, split)
+        assert (selected.task, selected.data_task) == ("water", "water")
+    main(
+        [
+            "test",
+            "-m",
+            str(multi_pt),
+            "--train-data",
+            str(config),
+            "--task",
+            "h2o",
+            "-d",
+            "cli",
+        ]
+    )
+    np.testing.assert_allclose(np.loadtxt("cli.e.out"), np.loadtxt("direct.e.out")[:2])
+
+
+def test_prediction_windows(
+    multi_pt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing, measured zero and ineligible labels retain distinct states."""
+    from deepmd.infer import (
+        iter_predictions,
+    )
+
+    sets = [
+        {"coord": np.array([[0.0, 0.0, 0.0, distance, 0.0, 0.0]])}
+        for distance in (1.0, 1.2, 1.4)
     ]
-    assert [s.metrics["mae_e"].weight for s in lmdb.sources] == [4.0, 4.0, 2.0]
-    assert [s.metrics["mae_f"].weight for s in lmdb.sources] == [72.0, 108.0, 72.0]
-    assert (lmdb.metrics["mae_e"].weight, lmdb.metrics["mae_f"].weight) == (10.0, 252.0)
+    sets[0]["energy"] = np.array([[0.0]])
+    sets[2].update(energy=np.array([[3.0]]), frame_mask=np.array([0]))
+    write_system(tmp_path, np.array([0, 1]), sets, type_map=["O", "H"])
+    (tmp_path / "nopbc").touch()
+    with (
+        open_session(multi_pt, device="cpu") as session,
+        open_dataset(tmp_path) as data,
+    ):
+        monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "4")
+        first, last = iter_predictions(
+            session, data, outputs=("energy", "force"), references=True
+        )
+        assert list(first.selection.frame_indices) == [0, 1]
+        assert list(last.selection.frame_indices) == [2]
+        assert first.references["force"] is None
+        assert not first.comparable("force").any()
+        assert first.references["energy"].values[0] == 0.0
+        np.testing.assert_array_equal(first.comparable("energy"), [True, False])
+        assert last.references["energy"].values[0] == 3.0
+        assert not last.comparable("energy").any()
+        assert last.result.valid("energy").all()
+        monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "16")
+        (whole,) = iter_predictions(session, data, outputs=("energy",))
+        assert not whole.references
+    np.testing.assert_allclose(
+        whole.result["energy"],
+        np.concatenate([first.result["energy"], last.result["energy"]]),
+        atol=1e-12,
+    )
+
+
+def test_distinct_property_units(tmp_path: Path) -> None:
+    """Physical columns keep their own errors in separate or joint readouts."""
+    from deepmd.dpmodel.computation import (
+        Computation,
+        DirectValues,
+        Response,
+    )
+    from deepmd.quantities import (
+        QuantitySpec,
+    )
+
+    class Properties(torch.nn.Module):
+        output_kind = "property"
+        input_specs: Mapping[str, QuantitySpec] = {}
+        feature_specs: Mapping[str, QuantitySpec] = {}
+        responses: Mapping[str, Response] = {}
+        output_specs: Mapping[str, QuantitySpec] = {
+            "gap": QuantitySpec((1,), "eV"),
+            "size": QuantitySpec((1,), "Å"),
+            "pair": QuantitySpec((("gap", "size"),), ("eV", "Å")),
+        }
+        reference_columns: Mapping[str, str] = {key: key for key in output_specs}
+
+        def get_type_map(self) -> list[str]:
+            return ["H"]
+
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            def compute(frames: AtomicFrames) -> DirectValues:
+                values = DirectValues()
+                channels = {"gap": slice(1), "size": slice(1, 2), "pair": slice(2)}
+                for name in direct_outputs:
+                    values.outputs[name] = frames.positions[:, 0, channels[name]]
+                return values
+
+            return Computation(compute)
+
+    source = write_system(
+        tmp_path / "data",
+        np.array([0]),
+        [
+            {
+                "coord": np.array([[1.0, 4.0, 0.0]]),
+                "gap": np.zeros(1),
+                "size": np.zeros(1),
+                "pair": np.zeros((1, 2)),
+            }
+        ],
+        type_map=["H"],
+    )
+    (Path(source) / "nopbc").touch()
+    report = evaluate_dataset(Properties(), source, detail_file=tmp_path / "result")
+    assert report.readout == ("gap", "size", "pair")
+    for index, (quantity, error, unit) in enumerate(
+        (("gap", 1.0, "eV"), ("size", 4.0, "Å")), 1
+    ):
+        metric = report.metrics[f"mae_property.{quantity}"]
+        assert (metric.value, metric.weight, metric.unit) == (error, 1, unit)
+        assert report.metrics[f"mae_property.pair[{quantity}]"] == metric
+        path = tmp_path / f"result.property_{index}.out"
+        assert f"# quantity {quantity} [{unit}]" in path.read_text()
+        np.testing.assert_array_equal(np.loadtxt(path)[-2:], [0.0, error])

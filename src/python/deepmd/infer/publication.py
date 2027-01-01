@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Protect source datasets while publishing analysis outputs."""
+
+from __future__ import (
+    annotations,
+)
+
+from contextlib import (
+    contextmanager,
+)
+from itertools import (
+    chain,
+)
+from pathlib import (
+    Path,
+)
+from shutil import (
+    copyfileobj,
+)
+from tempfile import (
+    TemporaryDirectory,
+)
+from typing import (
+    TYPE_CHECKING,
+)
+
+from deepmd.data.paths import (
+    system_files,
+)
+from deepmd.files import (
+    append_file,
+    check_output_paths,
+    publish_dataset,
+)
+from deepmd.loggers import (
+    log_destinations,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+        Iterator,
+    )
+
+    from deepmd.data.paths import (
+        SystemPath,
+    )
+    from deepmd.files import (
+        InputFile,
+    )
+
+
+@contextmanager
+def staged_results(
+    directory: Path,
+    inputs: Iterable[str | Path | InputFile],
+    targets: Iterable[Path] | None = None,
+    *,
+    systems: Iterable[str | SystemPath] = (),
+    append: bool = False,
+) -> Iterator[Path]:
+    """Publish result files only after every system has been evaluated.
+
+    Deviation paths are known before reading the data. Detail filenames
+    depend on the observed labels and frame groups. Validate the whole set
+    of destinations before replacing any file or appending the new rows.
+    """
+    if targets is not None:
+        outputs = [*targets, *log_destinations()]
+        check_output_paths(
+            outputs, chain(inputs, system_files(systems, outputs=outputs))
+        )
+    elif not directory.exists():
+        check_output_paths([directory], system_files(systems, outputs=[directory]))
+    directory.mkdir(parents=True, exist_ok=True)
+    # Resolve directory links before tempfile normalizes the path.
+    directory = directory.resolve()
+    with TemporaryDirectory(dir=directory) as workspace:
+        staged = Path(workspace)
+        yield staged
+        files = {directory / path.name: path for path in staged.iterdir()}
+        if not files:
+            return
+        if targets is None:
+            check_output_paths(
+                files,
+                chain(inputs, log_destinations(), system_files(systems, outputs=files)),
+            )
+        for target in files:
+            if target.exists() and not target.is_file():
+                raise ValueError(f"Expected a regular output file, got {target}.")
+        if len(files) > 1:
+            publish_dataset(files, directory)
+            return
+        target, path = files.popitem()
+        if append and target.exists():
+            with path.open("rb") as source, append_file(target) as output:
+                copyfileobj(source, output)
+        else:
+            path.replace(target)

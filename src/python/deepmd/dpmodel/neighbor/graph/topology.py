@@ -37,8 +37,12 @@ from .pair_graph import (
 from .reciprocal_graph import (
     K_GRID,
     PME_MESH,
+    GroupedMesh,
     KGrid,
     MeshGrid,
+    MeshGroup,
+    MeshPlan,
+    UniformMesh,
     build_fixed_k_grid,
     build_k_grid,
     build_mesh_grid,
@@ -64,7 +68,7 @@ if TYPE_CHECKING:
 TOPOLOGY_TYPES: dict[str, type] = {
     ALL_PAIRS: PairGraph,
     K_GRID: KGrid,
-    PME_MESH: MeshGrid,
+    PME_MESH: UniformMesh,
 }
 """The dataclass of every topology name."""
 
@@ -87,15 +91,20 @@ def _build_reciprocal(
     coord: Array,
     n_node: Array,
     params: dict[str, Any],
+    packed_mesh: bool,
 ) -> KGrid | MeshGrid:
     """Build a reciprocal-space topology of periodic frames from its parameters."""
+    if "builder" in params:
+        return params["builder"](box, coord)
     required = {K_GRID: "k_max", PME_MESH: "spacing"}[name]
     if required not in params:
         raise ValueError(
             f"the {name!r} topology requires its `{required}` build parameter"
         )
     if name == PME_MESH:
-        return build_mesh_grid(box, params["spacing"], coord)
+        return build_mesh_grid(
+            box, params["spacing"], coord, n_node, packed=packed_mesh
+        )
     if "bounds" in params:
         return build_fixed_k_grid(box, params["bounds"], params["k_max"], coord, n_node)
     return build_k_grid(box, params["k_max"], coord, n_node)
@@ -111,6 +120,7 @@ def build_topologies(
     atype: Array,
     pair_excl: PairExclusions | None = None,
     topology_params: dict[str, dict[str, Any]] | None = None,
+    packed_mesh: bool = False,
 ) -> dict[str, Topology]:
     """Build the topologies an atomic model declares, beside its neighbor graph.
 
@@ -143,6 +153,8 @@ def build_topologies(
         ``"bounds"`` for a fixed integer grid (see
         :func:`~.reciprocal_graph.build_fixed_k_grid`), and
         ``{"spacing": ...}`` for the mesh.
+    packed_mesh
+        Pack all PME groups into one fixed-length tensor signature.
 
     Returns
     -------
@@ -162,12 +174,13 @@ def build_topologies(
     periodic = has_periodic_topology(names)
     if box is None:
         nf = n_node.shape[0]
-        empty = {K_GRID: empty_k_grid, PME_MESH: empty_mesh_grid}
         return {
             name: (
                 build_pair_graph(coord, n_node, atype, node_mask, pair_excl)
                 if name == ALL_PAIRS
-                else empty[name](nf, coord)
+                else empty_k_grid(nf, coord)
+                if name == K_GRID
+                else empty_mesh_grid(nf, coord, packed=packed_mesh)
             )
             for name in names
         }
@@ -185,14 +198,21 @@ def build_topologies(
         name: (
             empty_pair_graph(coord)
             if name == ALL_PAIRS
-            else _build_reciprocal(name, box, coord, n_node, params.get(name, {}))
+            else _build_reciprocal(
+                name, box, coord, n_node, params.get(name, {}), packed_mesh
+            )
         )
         for name in names
     }
 
 
 def topology_flat_fields(topology: Topology) -> tuple[Array, ...]:
-    """The fields of a topology in their declaration order."""
+    """The tensor fields in declaration order, with one block per FFT group."""
+    if isinstance(topology, GroupedMesh):
+        return (
+            *(getattr(topology, field.name) for field in dataclasses.fields(MeshGrid)),
+            *(value for group in topology.groups for value in group),
+        )
     return tuple(
         getattr(topology, field.name) for field in dataclasses.fields(topology)
     )
@@ -223,7 +243,7 @@ def flatten_topologies(topologies: dict[str, Topology]) -> tuple[Array, ...]:
 
 
 def unflatten_topologies(
-    names: Sequence[str], values: Sequence[Array]
+    names: Sequence[str], values: Sequence[Array], *, mesh_groups: int | None = 1
 ) -> dict[str, Topology]:
     """Restore topologies laid out by :func:`flatten_topologies`.
 
@@ -233,6 +253,8 @@ def unflatten_topologies(
         The topology names, in the order they were laid out.
     values
         The fields of every topology, concatenated.
+    mesh_groups
+        Number of FFT groups, or None for a tensor-supplied group layout.
 
     Returns
     -------
@@ -250,7 +272,23 @@ def unflatten_topologies(
     for name in names:
         if name not in TOPOLOGY_TYPES:
             raise ValueError(f"unknown topology {name!r}")
-        cls = TOPOLOGY_TYPES[name]
+        if name == PME_MESH and mesh_groups is not None and mesh_groups > 1:
+            start = offset + len(dataclasses.fields(MeshGrid))
+            width = len(MeshGroup._fields)
+            end = start + width * mesh_groups
+            if end > len(values):
+                break
+            groups = tuple(
+                MeshGroup(*values[i : i + width]) for i in range(start, end, width)
+            )
+            topologies[name] = GroupedMesh(*values[offset:start], groups)
+            offset = end
+            continue
+        cls = (
+            MeshPlan
+            if name == PME_MESH and mesh_groups is None
+            else TOPOLOGY_TYPES[name]
+        )
         arity = len(dataclasses.fields(cls))
         if offset + arity > len(values):
             break

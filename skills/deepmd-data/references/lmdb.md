@@ -77,17 +77,31 @@ For periodic data, replace the boundary assertion with a check of `box.npy`, inc
 After the O₂ training and test in the molecule guide, use `molecules/model.ckpt-2.pt` on the converted test set. Compare the reference and prediction columns with `molecules/check.e.out` and `molecules/check.f.out` for four energies and eight force vectors.
 
 ```sh
-dp test -m molecules/model.ckpt-2.pt -s test.lmdb -n 0 -d molecules/db &&
+dp test -m molecules/model.ckpt-2.pt -s test.lmdb -d molecules/db &&
 python - <<'PY'
+from pathlib import Path
+
 import numpy as np
 
-for suffix, shape in [("e", (4, 2)), ("f", (8, 6))]:
-    a = np.loadtxt(f"molecules/check.{suffix}.out")
-    b = np.loadtxt(f"molecules/db.{suffix}.out")
-    assert a.shape == b.shape == shape
-    assert np.isfinite(a).all() and np.isfinite(b).all()
-    np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
-    print(suffix, a.shape, "max difference", np.abs(a - b).max())
+
+def read(path: Path) -> dict[str, np.ndarray]:
+    names = path.read_text().splitlines()[2].removeprefix("#").split()
+    values = np.loadtxt(path, ndmin=2)
+    return dict(zip(names, values.T, strict=True))
+
+
+for suffix, rows in [("e", 4), ("f", 8)]:
+    npy = read(Path(f"molecules/check.{suffix}.out"))
+    lmdb = read(Path(f"molecules/db.{suffix}.out"))
+    assert len(npy["frame"]) == len(lmdb["frame"]) == rows
+    assert npy.keys() == lmdb.keys()
+    for name in npy:
+        if name.startswith(("data_", "pred_")):
+            np.testing.assert_allclose(npy[name], lmdb[name], rtol=1e-6, atol=1e-6,
+                                       equal_nan=False)
+        elif name in ("source", "frame", "slot", "observed", "valid", "compared"):
+            np.testing.assert_array_equal(npy[name], lmdb[name])
+    print(suffix, rows, "matching rows")
 PY
 ```
 
@@ -110,7 +124,7 @@ with Path("lmdb.json").open("x") as stream:
     json.dump(config, stream, indent=2)
 PY
 dp train lmdb.json -o lmdb.expanded.json &&
-dp test -m lmdb/model.ckpt-2.pt -s test.lmdb -n 0
+dp test -m lmdb/model.ckpt-2.pt -s test.lmdb
 ```
 
 Check for `lmdb/model.ckpt-1.pt` and `lmdb/model.ckpt-2.pt` and finite energy and force errors for four test frames.
@@ -121,7 +135,7 @@ Omit unavailable optional labels. A stored zero force counts as an observation. 
 
 A positive integer `batch_size` draws that many frames of a common stored width, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
 
-For a variable-size database, `dp test` groups frames by stored width, including padding. Only real atoms count toward the per-atom energy error. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
+`dp test` evaluates every record once in numeric key order, even if the stored width changes between frames. Match each detail row to its original frame and atom slot. Only real atoms count toward the per-atom energy error.
 
 For custom `auto_prob` blocks, put the database in its own group. Record one system index per frame in `frame_system_ids` in the metadata. If omitted, all frames belong to one system. Choose nonoverlapping ranges of original system indices, then give each nonempty block positive weight after filtering. Each retained frame outside those ranges appears once per pass before distributed padding.
 

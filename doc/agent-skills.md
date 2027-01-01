@@ -1,35 +1,35 @@
-# Run a workflow with an agent
+# Find a workflow online or offline
 
-The installed package includes [Agent Skills](https://agentskills.io/what-are-skills)
-for common DeePMD-kit tasks. Ask an agent to read the guide from the same
-installation that will run the calculation. Guides and the water example
-are available offline.
+The operating guides and
+[worked examples](/examples/README.md) cover common DeePMD-kit tasks.
+Use the installed guides for instructions matching your version.
+You can read them directly or have an agent read them via
+[Agent Skills](https://agentskills.io/what-are-skills).
 
 ## Find a guide
 
 ```bash
 dp skills list
 dp skills read deepmd-train
-dp skills read deepmd-python-inference references/model-artifacts.md
+dp skills read deepmd-predict references/model-artifacts.md
 ```
 
 The last argument selects a text file relative to the named guide.
 Without it, `read` prints the guide's `SKILL.md`. Reading a guide leaves
 the environment and agent configuration unchanged.
 
-| Task                                                                 | Guide                     |
-| -------------------------------------------------------------------- | ------------------------- |
-| Install and check the package, device and libraries                  | `deepmd-install`          |
-| Prepare data, units and molecular charge and multiplicity            | `deepmd-data`             |
-| Pick a preset, configure a descriptor or set isolated-atom energies  | `deepmd-model`            |
-| Train, distribute work and resume from checkpoints                   | `deepmd-train`            |
-| Adapt weights, transfer elements and select task heads               | `deepmd-finetune`         |
-| Set up long-range terms, spins, Hessians and Hessian–vector products | `deepmd-interactions`     |
-| Train properties, tensors and electronic outputs                     | `deepmd-properties`       |
-| Predict, evaluate, extract features and compare models               | `deepmd-python-inference` |
-| Freeze and compress for a target device                              | `deepmd-freeze`           |
-| Load the LAMMPS plugin, check units and run dynamics                 | `lammps-deepmd`           |
-| Use ASE, dpdata, NVALCHEMI, native clients, Node.js or i-PI          | `deepmd-simulation`       |
+| Task                                                                         | Guide                                                     |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Install and check the package, device and libraries                          | [`deepmd-install`](/skills/deepmd-install/SKILL.md)       |
+| Prepare data, units and molecular charge and multiplicity                    | [`deepmd-data`](/skills/deepmd-data/SKILL.md)             |
+| Set a preset, descriptor, energy reference, spin, long-range term or Hessian | [`deepmd-model`](/skills/deepmd-model/SKILL.md)           |
+| Train, distribute work and resume from checkpoints                           | [`deepmd-train`](/skills/deepmd-train/SKILL.md)           |
+| Adapt weights, transfer elements and select task heads                       | [`deepmd-finetune`](/skills/deepmd-finetune/SKILL.md)     |
+| Train property, tensor and electronic models or use DPA-ADAPT                | [`deepmd-properties`](/skills/deepmd-properties/SKILL.md) |
+| Predict, evaluate, extract features and compare models                       | [`deepmd-predict`](/skills/deepmd-predict/SKILL.md)       |
+| Freeze and compress for a target device                                      | [`deepmd-freeze`](/skills/deepmd-freeze/SKILL.md)         |
+| Load the LAMMPS plugin, check units and run dynamics                         | [`deepmd-lammps`](/skills/deepmd-lammps/SKILL.md)         |
+| Use ASE, dpdata, NVALCHEMI, native clients or i-PI                           | [`deepmd-simulation`](/skills/deepmd-simulation/SKILL.md) |
 
 Each guide lists its detailed topics with commands to read them. For
 example, to prepare isolated molecules or check an exported GPU model, run
@@ -42,7 +42,7 @@ dp skills read deepmd-freeze references/gpu.md
 ## Try the water workflow
 
 From a writable directory, copy the DPA4C and DPA4.5 Nano training
-inputs, shared periodic frames and the LAMMPS, native, Node.js and i-PI
+inputs, shared periodic frames and the LAMMPS, native and i-PI
 examples.
 
 ```bash
@@ -54,17 +54,15 @@ independent of the installation. Use `water/quickstart/README.md` to run
 the example yourself, or give an agent this task.
 
 > Read the installed `deepmd-train` guide. In the fresh `water/` directory
-> I just copied, train DPA4C Nano for two steps on the CPU. Resume from
-> step 1 in a separate copy and compare the losses at step 2 with those
-> from the uninterrupted run. Check for a C++ compiler
-> and follow `deepmd-freeze` to export `model.pt2` for the CPU. Compare
-> the energy and every force and virial component on the same first frame
-> before and after export. Report the files, completed steps and largest
-> absolute difference for each quantity.
+> I just copied, train DPA4C Nano for two steps on the CPU. Test both
+> training frames and use `quickstart/check_predictions.py` to check
+> the predictions and errors. Stop if the commands fail or the counts
+> differ from two energies and 1,152 force components. Report the files,
+> completed steps and errors with units.
 
-The expected outputs are two checkpoints and a compiled `model.pt2`.
-The comparison checks the exported model on a training frame. Assess
-predictive accuracy on separate data.
+Follow the {ref}`water example <water-example>` to replay an update in a separate
+output directory or compare an export with the source checkpoint. Assess predictive
+accuracy on independent data.
 
 ## Make guides discoverable
 

@@ -33,7 +33,7 @@ def _train(args: argparse.Namespace) -> None:
             init_model=args.init_model,
             restart=args.restart,
             finetune=args.finetune,
-            model_branch=args.model_branch,
+            source_task=args.source_task,
             use_pretrain_script=args.use_pretrain_script,
             skip_neighbor_stat=args.skip_neighbor_stat,
             output=args.output,
@@ -114,7 +114,11 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     train.add_argument(
         "--use-pretrain-script",
         action="store_true",
-        help="Inherit the model definition from --init-model or --finetune.",
+        help=(
+            "With --init-model, inherit the model definition and shared references. "
+            "With --finetune, supply the target type map or preset in INPUT. "
+            "Inherit the descriptor and any retained readout with its long-range term."
+        ),
     )
     train.add_argument(
         "-o",
@@ -126,9 +130,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--skip-neighbor-stat",
         action="store_true",
         help=(
-            "Skip the neighbor survey. Supply explicit capacities for a fresh "
-            "bounded model. Restart can reuse checkpoint values. DPA4 and "
-            "DPA4C never require this survey."
+            "Skip the neighbor survey. Bounded components need explicit or "
+            "inherited capacities. Restart can reuse saved capacities. "
+            "DPA4 and DPA4C descriptors use the full neighborhood."
         ),
     )
     train.add_argument(
@@ -141,10 +145,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     task_option(
         train,
-        dest="model_branch",
-        default="",
-        help="With --finetune, choose a source task by name or alias. "
-        + RANDOM_HEAD_DOC,
+        dest="source_task",
+        help=(
+            "With --finetune and a single target, choose a source name or alias. "
+            "This overrides model.finetune_head. For model_dict targets, "
+            "set finetune_head in each entry instead. " + RANDOM_HEAD_DOC
+        ),
     )
 
     bias = command(

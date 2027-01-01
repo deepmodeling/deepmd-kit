@@ -12,6 +12,7 @@ from deepmd.inspection import (
     deployment_report,
 )
 from deepmd.pretrained import (
+    MODEL_SUFFIXES,
     resolve_model_path,
 )
 
@@ -72,7 +73,7 @@ def _display(args: argparse.Namespace) -> None:
         raise ValueError(
             f"Cannot inspect checkpoint attributes {sorted(checkpoint_only)} with deployment."
         )
-    suffixes = (".pt", ".pt2")
+    suffixes = MODEL_SUFFIXES
     if checkpoint_only:
         suffixes = (".pt",)
     elif "deployment" in requested:

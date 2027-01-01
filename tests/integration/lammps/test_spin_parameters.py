@@ -112,7 +112,7 @@ _MODEL = MODEL_DIR / "deeppot_dpa4c_spin_lmp_params.pt2"
 )
 def test_host_parameter_sources(
     tmp_path: Path,
-    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    reference_eval: Callable[..., dict[str, np.ndarray]],
     options: str,
     setup: list[str],
     frame: list[float],
@@ -163,14 +163,14 @@ def test_host_parameter_sources(
     ref = reference_eval(
         _MODEL,
         np.array([[16.0 + 0.1 * steps, 6.0, 6.0, 17.0 + 0.1 * steps, 6.0, 6.0]]),
-        np.diag([64.0, 13.0, 13.0]).reshape(1, 9),
+        None if empty_rank else np.diag([64.0, 13.0, 13.0]),
         [0, 1],
         spin=np.array([[[0.0, 0.0, 1.2], [0.0, 0.0, 1.2]]]),
         fparam=np.array([frame]),
         aparam=np.array(atomic).reshape(1, 2, 1),
     )
-    np.testing.assert_allclose(energy, ref[0].item(), atol=1e-9)
-    np.testing.assert_allclose(forces, ref[1][0], atol=1e-9)
+    np.testing.assert_allclose(energy, ref["energy"].item(), atol=1e-9)
+    np.testing.assert_allclose(forces, ref["force"][0], atol=1e-9)
     if empty_rank:
         # Fixed boundaries leave no periodic ghost images on either rank.
         output = run(2, "forces_mpi")

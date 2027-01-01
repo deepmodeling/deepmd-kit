@@ -4,7 +4,7 @@ Use NVIDIA ALCHEMI Toolkit for systems that can have different numbers
 of atoms. Use an energy model that includes every eligible neighbor
 within the cutoff, such as DPA4C. If the model caps the neighbor count,
 use ASE or LAMMPS. See `dp skills read deepmd-simulation references/ase.md`
-or `dp skills read lammps-deepmd`.
+or `dp skills read deepmd-lammps`.
 
 Use a DeePMD-kit environment with Python 3.13 or 3.14 on Linux or Apple
 Silicon. Check wheel availability for the toolkit and its operators.
@@ -18,36 +18,40 @@ python -m pip install 'deepmd-kit[nvalchemi]' ase
 
 ## Check a packed batch
 
-Start in `water/` with `model.pt2` and `water-check.npz` from
-`dp skills read deepmd-simulation`. Run the Python blocks in one session.
-Use `device="cpu"` for the CPU example. For a compatible NVIDIA GPU export,
+Start in `water/` with `model.ckpt-2.pt` from the two-step DPA4C run.
+Run the Python blocks in one session.
+Use `device="cpu"` for the CPU example. For an NVIDIA GPU run,
 choose a visible GPU such as `"cuda:0"` for both data and model.
 
 ```python
 import numpy as np
 import torch
 from ase import Atoms
+from deepmd import infer
+from quickstart.check_predictions import predict, read_frame
 from deepmd.integrations.nvalchemi import DeePMDModelWrapper
 from nvalchemi.data import AtomicData, Batch
 from nvalchemi.neighbors import compute_neighbors
 
 device = "cpu"
-with np.load("water-check.npz") as ref:
-    samples = [
-        AtomicData.from_atoms(
-            Atoms(ref["symbols"].tolist(), positions=x, cell=h, pbc=True),
-            device=device,
-            dtype=torch.float64,
+samples = []
+expected = {"energy": [], "forces": [], "stress": []}
+with infer.open_session("model.ckpt-2.pt", device=device) as source:
+    for i in range(2):
+        frame = read_frame(i)
+        symbols = np.asarray(frame.type_map)[frame.atom_types].tolist()
+        atoms = Atoms(
+            symbols, positions=frame.positions[0], cell=frame.cell[0], pbc=True
         )
-        for x, h in zip(ref["xyz"], ref["cell"], strict=True)
-    ]
-    expected = {
-        "energy": ref["energy"][:, None],
-        "forces": ref["forces"].reshape(-1, 3),
-        "stress": ref["stress"],
-    }
+        samples.append(AtomicData.from_atoms(atoms, device=device, dtype=torch.float64))
+        ref = predict(source, frame, virial=True)
+        w = ref["virial"][0]
+        expected["energy"].append(ref["energy"])
+        expected["forces"].append(ref["force"][0])
+        expected["stress"].append(-(w + w.T) / (2 * atoms.get_volume()))
+expected["forces"] = np.concatenate(expected["forces"])
 batch = Batch.from_data_list(samples)
-with DeePMDModelWrapper("model.pt2", device=device, compute_stress=True) as model:
+with DeePMDModelWrapper("model.ckpt-2.pt", device=device, compute_stress=True) as model:
     print(model.device, batch.positions.device)
     compute_neighbors(batch, config=model.model_config.neighbor_config)
     result = model(batch)
@@ -87,8 +91,6 @@ If the wrapper reports a missing neighbor conversion operator, run
 the registration check in `dp skills read deepmd-install references/diagnostics.md`.
 For `nv_matrix_to_canonical_into`, expect `True` on your device.
 
-<!-- nvalchemi-dynamics -->
-
 ## Integrate or relax the batch
 
 For NVE dynamics, initialize velocities at 300 K and take two 0.5 fs steps.
@@ -102,7 +104,7 @@ temperature = batch.positions.new_full((batch.num_graphs,), 300.0)
 initialize_velocities(
     batch.velocities, batch.atomic_masses, temperature, batch.batch_idx
 )
-with DeePMDModelWrapper("model.pt2", device=device, neighbor_skin=1.0) as model:
+with DeePMDModelWrapper("model.ckpt-2.pt", device=device, neighbor_skin=1.0) as model:
     md = NVE(model, dt=0.5, hooks=model.make_neighbor_hooks())
     md.run(batch, n_steps=2)
     print(batch.energy.flatten().tolist())
@@ -124,7 +126,7 @@ alone does not establish convergence.
 from nvalchemi.dynamics import ConvergenceHook, FIRE2
 
 batch = Batch.from_data_list(samples)
-with DeePMDModelWrapper("model.pt2", device=device) as model:
+with DeePMDModelWrapper("model.ckpt-2.pt", device=device) as model:
     opt = FIRE2(
         model,
         dt=0.2,
@@ -139,22 +141,18 @@ For periodic variable-cell relaxation use `LBFGSVariableCell` with stress
 enabled. To let systems proceed to dynamics as they converge, combine
 stages in `FusedStage` and pass the model's neighbor hooks to that workflow.
 
-<!-- /nvalchemi-dynamics -->
+## Split one system across GPUs
 
-<!-- nvalchemi-domains -->
+Use one PyTorch process per GPU and a one-dimensional device mesh.
+Select the same task, weights and outputs on every rank. Keep the total
+atom count fixed and give the toolkit one compact frame on rank zero.
+Use a full-neighborhood potential. Short-range models can exchange
+features between layers. For open systems, source models with LES or
+SOG also exchange long-range sources beyond the neighbor cutoff.
+Keep periodic long-range models on one device.
 
-## Split one periodic system across GPUs
-
-Use one PyTorch process per GPU and a one-dimensional device mesh. Keep
-the total atom count fixed for the lifetime of the distributed model.
-Choose a short-range potential with a full neighborhood. For multi-hop models,
-load the uncompressed checkpoint with `freeze=False` so nvalchemi can
-exchange features between layers. A frozen program can run on spatial
-domains when it needs no intermediate exchange.
-
-In each process, set the local CUDA device before loading the model.
-With an initialized NCCL process group, a wrapper named `model` and a
-one-frame `batch` on rank zero, run
+Set the local CUDA device before loading the model. With an initialized
+NCCL group and a wrapper named `model`, create the partition settings.
 
 ```python
 import torch
@@ -166,39 +164,93 @@ mesh = init_device_mesh("cuda", (dist.get_world_size(),), mesh_dim_names=("domai
 cfg = DomainConfig(
     mesh=mesh, cutoff=model.rcut, skin=model.model_config.neighbor_config.skin
 )
+```
+
+Use the actual cell for a periodic frame. For an isolated system, set
+all three axes open. Toolkit 0.3.0 drops the cell of a nonperiodic ASE
+structure when reading it. Before partitioning, supply an auxiliary box
+that encloses every atom. On the source rank, prepare the open batch
+and keep the origin to restore absolute positions.
+
+```python
+from deepmd.integrations.nvalchemi.domain import open_box
+
+batch, origin = open_box(batch, margin=cfg.effective_ghost_width())
+```
+
+The box supplies no physical volume or periodic images. If the system
+leaves the box, rebuild it around the complete frame with more margin
+and repartition. For either boundary, evaluate on all ranks.
+
+```python
 with DistributedModel(model, cfg) as potential:
     shard = ShardedBatch.from_batch(batch if dist.get_rank() == 0 else None, mesh, cfg)
     fewest = torch.tensor(shard.n_owned, device=model.device, dtype=torch.int64)
     dist.all_reduce(fewest, op=dist.ReduceOp.MIN, group=mesh.get_group())
     if fewest.item() == 0:
-        raise ValueError("Each domain must own at least one atom.")
+        raise ValueError("Choose an initial partition with atoms on every rank.")
     result = potential(shard)
     print(dist.get_rank(), result["energy"], result["forces"].shape)
 ```
 
-Each rank receives the total energy and, when requested, stress. Forces
-follow the local order of the owned atoms. Contributions from neighboring
-domains have already been added. Repeat the occupancy check after
-repartitioning, before the toolkit builds neighbor lists. In Toolkit 0.3.0
-an empty domain can interrupt neighbor construction on one rank while
-other ranks wait for it. If the toolkit builds the padded batch, verify
-that it carries every required field, including custom atomic parameters
-and magnetic moments. Use a single domain for long-range models.
+Each rank receives the total energy and, when requested, stress.
+Forces and magnetic forces follow local owner order. All contributions
+have already been returned.
 
-<!-- /nvalchemi-domains -->
+For dynamics, give the neighbor hooks to the inner integrator. They
+build neighbors on the padded batch, including when a domain has no
+owned atoms.
+
+```python
+from nvalchemi.distributed import DomainParallel
+from nvalchemi.dynamics import NVE
+
+inner = NVE(model, dt=0.5, hooks=model.make_neighbor_hooks(), n_steps=2)
+with DomainParallel(inner, cfg, n_steps=2) as simulation:
+    local = simulation.partition(batch if dist.get_rank() == 0 else None)
+    for _ in range(2):
+        local, _ = simulation.step(local)
+```
+
+Use the returned local batch each step. Migration can replace it even
+at constant row counts. Change frame conditions on all ranks and supply
+atomic inputs in the current local order. Keep the same atomic fields,
+order, dtypes and component shapes across ranks, including empty domains.
+Removing a condition uses the wrapper default, then the model default
+when available. To restore an atomic field, use
+`local.add_key(key, [rows], level="node")`. Missing required inputs
+reject the evaluation on every rank. Correct the inputs and retry only
+from the same physical state. A communication failure requires stopping
+the simulation.
+
+Spatial domains require built-in atomic fields because Toolkit 0.3.0
+can drop custom node keys when rebuilding local and halo batches.
+For native spin, dedicate an unused built-in `node_attrs`
+field to the Cartesian moments with shape `(N, 3)` in μB. Assign it on
+the original `AtomicData` before batching and pass
+`magnetic_moments_key="node_attrs"` when constructing the wrapper on
+every rank. Keep any other use of that field separate. For explicit
+atomic parameters, likewise use an unused built-in field such as
+`aparam_key="node_embeddings"`. The frame field `spin` holds the multiplicity.
+
+For collective freezing, supply the actual `domain=cfg` and
+`freeze=True` to the wrapper on every rank. Use the same destination
+and task. The mesh leader publishes one program after every rank accepts
+it. Reuse a frozen program only if it declares the required domain entry.
 
 ## Supply the model and conditions
 
-The wrapper accepts a checkpoint, a `.pt2` package or a live model. Select a checkpoint task with `head`.
-A PyTorch-backed `DeepPot` can be reused directly. Keep its device and
-head, use it serially with the wrapper, then close the wrapper first.
+Evaluate the source `.pt` checkpoint directly or supply a `.pt2`
+program with a compatible neighbor input. Check the declared entry,
+device, precision and required outputs before reusing an export.
+A program that only builds neighbors internally cannot accept a
+caller-supplied list. See `dp skills read deepmd-freeze`.
 
-With `freeze=True` an eligible checkpoint writes
-`<stem>-nvalchemi_single.pt2` beside the input path, even when the source
-is a symbolic link. A repeat export replaces the file, even for a
-different head. Keep the input, output and active logs distinct,
-including through links. Eligible DPA4C models use automatic compression.
-Reuse the export directly or see `dp skills read deepmd-freeze`.
+With `freeze=True`, check the saved `.pt2` path, task and compression
+settings. Preserve earlier exports before repeating a run. Compare
+energy, forces and stress on the same frames against the source
+checkpoint before timing. A successful load alone does not establish
+prediction agreement.
 
 The wrapper maps atomic numbers to model indices by chemical symbol. For
 custom type names use, for example, `atomic_number_to_type={8: 0, 1: 1}`
@@ -212,20 +264,14 @@ on the model device before computing neighbors or starting dynamics.
 | Atomic parameters                  | `batch.aparam`, one row per atom, or shared `default_aparam`                                                                                                   |
 | Native magnetic moments            | `batch.magnetic_moments` with shape `(N, 3)` in μB. Select active `magnetic_forces` in eV/μB with `magnetic_mask`.                                             |
 
-For fixed charge tables, use the stored state. Omit `batch.charge`,
-`batch.spin` and `default_charge_spin` even when their values match.
-See `dp skills read deepmd-python-inference references/model-artifacts.md`.
-
-On GPU, update atomic numbers, charge, multiplicity, cells and periodicity
-flags with PyTorch operations. After an external write, replace the
-tensor to trigger validation.
+For fixed charge tables, any supplied charge and multiplicity must
+match the stored state.
+See `dp skills read deepmd-predict references/model-artifacts.md`.
 
 Match training widths and units. Override parameter field names with
-`fparam_key` and `aparam_key`. For nonmagnetic models retaining descriptor
+`fparam_key`, `aparam_key` and `magnetic_moments_key`. For nonmagnetic models retaining descriptor
 weights, call `model.compute_embeddings(batch)` after building neighbors.
 Read `batch.node_embeddings` and their per-system sums in `batch.graph_embeddings`.
-
-<!-- nvalchemi-d3 -->
 
 Add D3 dispersion only when absent from the targets. Configure
 `nvalchemi.models.dftd3.DFTD3ModelWrapper` with damping parameters for the
@@ -238,5 +284,3 @@ combining the potentials. Form `potential = model + d3.to(model.device)`
 and pass `potential.make_neighbor_hooks()` to the integrator to cover both
 cutoffs. At fixed positions and cell, check that the combined energy,
 forces and requested stress equal the sums of the two contributions.
-
-<!-- /nvalchemi-d3 -->

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Export DPA3 fixtures for single-rank and multi-rank inference."""
 
+import argparse
 import copy
-import os
 
 from ...models.dpa3 import (
     deployment_config,
@@ -12,58 +12,45 @@ from ...paths import (
     model_dir,
 )
 from .gen_common import (
-    derive_pair_exclude_pt2,
-    model_record,
-    prepare_runtime,
+    require_domain,
     write_dpa_reference,
 )
 
 
-def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
+def main(*, domain: bool = False) -> None:
+    from deepmd.deploy import (
+        freeze,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
     )
 
-    base_dir = model_dir(create=True)
+    directory = model_dir(create=True)
     config = deployment_config()
+    if not domain:
+        path = directory / "deeppot_dpa3.pt2"
+        freeze(get_model(config), path)
+        write_dpa_reference(path, "dpa3", __file__)
+        return
 
-    pt2_path = os.path.join(base_dir, "deeppot_dpa3.pt2")
-    print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    export_model_record(pt2_path, model_record(config), do_atomic_virial=True)
-
-    # The multi-rank LAMMPS fixture uses a nested AOTI program to exchange
-    # ghost features between ranks instead of mapping them to local atoms.
-    config_mpi = copy.deepcopy(config)
-    config_mpi["descriptor"]["use_loc_mapping"] = False
-    pt2_mpi_path = os.path.join(base_dir, "deeppot_dpa3_mpi.pt2")
-    print(f"Exporting to {pt2_mpi_path} ...")  # noqa: T201
-    export_model_record(pt2_mpi_path, model_record(config_mpi), do_atomic_virial=True)
-
-    # The model-level exclusion is metadata. The compiled lower and weights
-    # match the multi-rank baseline in tests/integration/lammps/mpi/test_graph.py.
-    pt2_pairexcl_mpi_path = os.path.join(base_dir, "deeppot_dpa3_pairexcl_mpi.pt2")
-    print(  # noqa: T201
-        f"Deriving {pt2_pairexcl_mpi_path} from {pt2_mpi_path} "
-        "(pair_exclude_types patch, no recompile) ..."
-    )
-    derive_pair_exclude_pt2(pt2_mpi_path, pt2_pairexcl_mpi_path, [[0, 1]])
-
-    # Exercise the same halo exchange in single precision.
-    config_mpi_fp32 = copy.deepcopy(config_mpi)
-    config_mpi_fp32["descriptor"]["precision"] = "float32"
-    config_mpi_fp32["fitting_net"]["precision"] = "float32"
-    pt2_mpi_fp32_path = os.path.join(base_dir, "deeppot_dpa3_mpi_fp32.pt2")
-    print(f"Exporting to {pt2_mpi_fp32_path} ...")  # noqa: T201
-    export_model_record(
-        pt2_mpi_fp32_path,
-        model_record(config_mpi_fp32),
-        do_atomic_virial=True,
-    )
-
-    write_dpa_reference(pt2_path, "dpa3", __file__)
+    config["descriptor"]["use_loc_mapping"] = False
+    excluded = {**config, "pair_exclude_types": [[0, 1]]}
+    single = copy.deepcopy(config)
+    single["descriptor"]["precision"] = "float32"
+    single["fitting_net"]["precision"] = "float32"
+    for stem, definition in (
+        ("dpa3_mpi", config),
+        ("dpa3_pairexcl_mpi", excluded),
+        ("dpa3_mpi_fp32", single),
+    ):
+        freeze(
+            get_model(definition),
+            directory / f"deeppot_{stem}.pt2",
+            accept=require_domain,
+        )
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--domain", action="store_true")
+    main(domain=parser.parse_args().domain)

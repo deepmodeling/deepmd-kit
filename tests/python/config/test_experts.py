@@ -23,6 +23,8 @@ from ...cases.training.config import (
     minimal_input,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 TYPE_MAP = ["H", "C", "O"]
 
 

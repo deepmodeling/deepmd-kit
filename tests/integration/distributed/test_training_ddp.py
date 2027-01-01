@@ -102,9 +102,9 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
 
 
 def _trainer(
-    config: dict, source: TrainingSource | None = None, branch: str = ""
+    config: dict, source: TrainingSource | None = None, branch: str | None = None
 ) -> Trainer:
-    trainer = Trainer(*resolve_training(config, source, model_branch=branch))
+    trainer = Trainer(*resolve_training(config, source, source_task=branch))
     assert next(trainer.wrapper.parameters()).device == DEVICE
     return trainer
 
@@ -598,7 +598,7 @@ def _type_embeddings(trainer: Trainer) -> dict[str, dict[str, torch.Tensor]]:
 
 
 def _worker_transfer(
-    rank: int, config: dict, path: Path, mode: str, branch: str = ""
+    rank: int, config: dict, path: Path, mode: str, branch: str | None = None
 ) -> dict:
     source = TrainingSource.load(**{f"{mode}_model": str(path)})
     trainer = _trainer(config, source, branch)
@@ -632,9 +632,9 @@ def test_single_process_checkpoint_under_ddp(
     torch.testing.assert_close(first["weights"], second["weights"])
 
 
-@pytest.mark.parametrize("branch", ["", "RANDOM"], ids=["inherit", "random"])
+@pytest.mark.parametrize("branch", [None, "RANDOM"], ids=["inherit", "random"])
 def test_ddp_finetune(
-    data: tuple[str, str], pretrained: tuple[Path, dict], branch: str
+    data: tuple[str, str], pretrained: tuple[Path, dict], branch: str | None
 ) -> None:
     path, weights = pretrained
     first, second = run_two_ranks(

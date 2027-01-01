@@ -25,6 +25,8 @@ from ...cases.paths import (
     EXAMPLES,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 _QUICKSTART = EXAMPLES / "quickstart"
 
 
@@ -72,7 +74,6 @@ def test_training_example(
                 )
 
 
-@pytest.mark.cpu_ci
 def test_explicit_dpa4c_matches_preset() -> None:
     """The two DPA4C recipes describe the same potential on the packaged water frame."""
     import torch

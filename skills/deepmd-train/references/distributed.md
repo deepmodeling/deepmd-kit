@@ -31,8 +31,7 @@ DEVICE=cuda:0 dp train input.json
 ```
 
 For two GPUs on one node, use an unindexed device. Each rank selects
-the GPU corresponding to its local rank. PyTorch uses the `cuda`
-device name on ROCm as well.
+the GPU corresponding to its local rank.
 
 ```bash
 DEVICE=cuda torchrun --standalone --nproc-per-node=2 --no-python dp train input.json
@@ -96,18 +95,22 @@ rate and the number of frames seen per update when changing rank count.
 For a multi-task input, `training.task_sampling` defaults to
 `"synchronized"`. All ranks select the same task and can read different
 batches. With `"independent"` each rank samples a task separately. One
-update may combine gradients from different tasks. The learning curve
-reports the main rank's training metrics. A missing task there can still
-contribute on another rank. TensorBoard training scalars average the
-participating ranks for each task.
+update may combine gradients from different tasks. Gradients are averaged
+over the total number of ranks. A parameter used on only one of two
+ranks contributes half that rank's gradient to the update.
+
+With synchronized sampling, the training curve and TensorBoard pool
+observed errors across ranks for each metric. With independent sampling,
+both report training metrics from rank 0. A task missing from the curve
+can still supply gradients on another rank.
 
 To resume, keep the launcher options on each node. Replace the training
 command, including any initialization, fine-tuning or task selection
 options. For a run with the resolved target input in `out.json`, use
-`dp train out.json --restart model.ckpt.pt -o resumed.json`. Changing the
-process count restarts sampling. Changing `task_sampling` requires
-`training.reset_data_progress`. For inherited network definitions and
-older sharing records, see `dp skills read deepmd-train references/restart.md`.
+`dp train out.json --restart model.ckpt.pt -o resumed.json`. Changing
+the process count restarts sampling. Changing `task_sampling` requires
+`training.reset_data_progress`. See
+`dp skills read deepmd-train references/restart.md`.
 
 ## Shard optimizer state
 

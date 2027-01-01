@@ -19,10 +19,6 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
-from deepmd.execution.bindings.records import (
-    deserialize_export_model,
-    serialize_model,
-)
 from deepmd.execution.descriptors.dpa2 import (
     DescrptDPA2,
 )
@@ -45,9 +41,6 @@ from deepmd.execution.programs.graph import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.export.graph import (
-    trace_graph,
-)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -58,9 +51,9 @@ from ....cases.data.periodic import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
+from ...support.tracing import (
     graph_example,
-    graph_from_sample,
+    trace_graph,
 )
 from .bounded_graph import (
     _assert_bounded_physics,
@@ -216,7 +209,7 @@ class TestDpa2GraphLower:
         fields = ("atom_virial", "virial")
         request = execution.Request(fields, parameter_gradients=fields)
         frames = AtomicFrames(self.coord, self.atype, cell=self.cell, pbc=True)
-        result = execution.bind(model, request, self.device)(frames)
+        result = execution.bind(model, request, execution.Target(self.device))(frames)
         slots, _ = _slot_prediction(model, self.coord, self.atype, self.cell)
         sites = result["atom_virial"]
         expected = slots["atom_virial"].unflatten(-1, (3, 3))
@@ -314,7 +307,7 @@ class TestDpa2GraphLower:
         model = (
             self._make_model(repformer_attn=attention, numb_fparam=2).to("cpu").eval()
         )
-        sample = graph_example(
+        inputs = graph_example(
             model,
             capacity=175,
             nframes=2,
@@ -322,11 +315,10 @@ class TestDpa2GraphLower:
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        inputs = graph_from_sample(sample)
-        traced = trace_graph(model, sample, do_atomic_virial=True)
-        baseline = traced(*sample.args)
+        traced = trace_graph(model, inputs, do_atomic_virial=True)
+        baseline = traced(*inputs.tensor_args(magnetic=False))
         inputs.fparam[1] = inputs.fparam.new_tensor([0.5, -1.0])
-        out = traced(*sample.args)
+        out = traced(*inputs.tensor_args(magnetic=False))
         ref = inputs.evaluate(model, {}, do_atomic_virial=True)
         torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(out["energy"][0], baseline["energy"][0])
@@ -340,7 +332,7 @@ class TestDpa2GraphLower:
             .to("cpu")
             .eval()
         )
-        sample = graph_example(
+        inputs = graph_example(
             model,
             capacity=97,
             nframes=3,
@@ -348,7 +340,6 @@ class TestDpa2GraphLower:
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        inputs = graph_from_sample(sample)
         executor = ModelExecutor(model)
         call = GraphCall.from_model(model)
         out = evaluate_graph(call, inputs, {}, executor=executor)
@@ -362,7 +353,7 @@ class TestDpa2GraphLower:
         ref = inputs.evaluate(model, {})
         torch.testing.assert_close(out, ref, rtol=1e-10, atol=1e-10)
 
-    def test_checkpoint_and_portable_selection(self) -> None:
+    def test_checkpoint_selection(self) -> None:
         """Recover the same neighborhood with a binding Repformer quota."""
 
         def build() -> EnergyModel:
@@ -391,17 +382,10 @@ class TestDpa2GraphLower:
         state = model.state_dict()
         target = build()
         target.load_state_dict(state, strict=True)
-        # A graph program can consume ranked neighbors without changing
-        # the physical cutoff or the Repformer quota.
-        record = serialize_model(model, None)
-        assert record["lower_input_kind"] == "graph"
-        assert record["bounded_neighbors"]
-        restored = deserialize_export_model(record).to(self.device).eval()
-        for recovered in (target, restored):
-            assert model_uses_bounded_neighbors(recovered)
-            torch.testing.assert_close(
-                recovered(coord, self.atype), bounded, rtol=1e-12, atol=1e-12
-            )
+        assert model_uses_bounded_neighbors(target)
+        torch.testing.assert_close(
+            target(coord, self.atype), bounded, rtol=1e-12, atol=1e-12
+        )
 
         # A checkpoint without an explicit preference uses the target layout.
         del state["atomic_model.descriptor.graph_lower_disabled"]

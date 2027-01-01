@@ -1,6 +1,6 @@
 # Label a trajectory with dpdata
 
-Install dpdata in the same environment as DeePMD-kit. Its `dp` driver
+DeePMD-kit includes dpdata in its default installation. Its `dp` driver
 reads positions in Å, cells and a fixed atom type sequence. Check the
 source files before loading. A reader can omit `charge_spin.npy` or
 other conditions. The driver can reject unsupported fields only when
@@ -8,10 +8,9 @@ they reach `frames.data`. Verify that any defaults describe every frame.
 
 For per-frame types, charge and multiplicity, spin vectors or frame
 or atomic parameters, load the arrays explicitly in trajectory order
-and use `DeepPot.predict` as in `dp skills read deepmd-python-inference`.
+and use `session.predict` as in `dp skills read deepmd-predict`.
 
 ```sh
-python -m pip install 'dpdata>=0.2.7'
 python -c 'import dpdata; print(dpdata.driver.Driver.get_driver("dp"))'
 ```
 
@@ -21,7 +20,7 @@ active environment. The plugin registers `dp`, `deepmd` and `deepmd-kit`.
 
 ## Predict and check both frames
 
-In `water/`, prepare `water-check.npz` with `dp skills read deepmd-simulation`.
+In `water/`, use `model.ckpt-2.pt` and its CPU deployment `model.pt2`.
 Pass the whole system to allow batching. Keep predictions separate from
 the original labels. Use a fresh output directory.
 
@@ -30,20 +29,24 @@ from pathlib import Path
 
 import dpdata
 import numpy as np
+from deepmd import infer
+from quickstart.check_predictions import predict, read_frame
 
 frames = dpdata.System("datasets/water/tiny", fmt="deepmd/npy")
 labels = frames.predict("model.pt2", driver="dp")
 print(labels["atom_names"], labels["energies"])
 print(labels["forces"].shape, labels["virials"].shape)
-with np.load("water-check.npz") as ref:
-    for key, target, atol in [
-        ("energies", "energy", 1e-4),
-        ("forces", "forces", 1e-5),
-        ("virials", "virial", 1e-4),
-    ]:
-        np.testing.assert_allclose(
-            labels[key], ref[target], rtol=0, atol=atol, equal_nan=False
-        )
+with infer.open_session("model.ckpt-2.pt", device="cpu") as source:
+    for i in range(2):
+        ref = predict(source, read_frame(i), virial=True)
+        for key, target, atol in [
+            ("energies", "energy", 1e-4),
+            ("forces", "force", 1e-5),
+            ("virials", "virial", 1e-4),
+        ]:
+            np.testing.assert_allclose(
+                labels[key][i], ref[target][0], rtol=0, atol=atol, equal_nan=False
+            )
 Path("predictions").mkdir()
 labels.to("deepmd/npy", "predictions")
 ```
@@ -60,16 +63,16 @@ See `dp skills read deepmd-data` for dataset layout.
 
 For a multi-task checkpoint, select the task when opening the model.
 Run this example from the separate `water/` directory containing
-`multitask/model.ckpt-4.pt` and `datasets/water/tiny/` from
+`model.ckpt-4.pt` and `datasets/water/tiny/` from
 `dp skills read deepmd-train references/multitask.md`.
 
 ```python
 import dpdata
 import numpy as np
-from deepmd.infer import DeepPot
+from deepmd import infer
 
 frames = dpdata.System("datasets/water/tiny", fmt="deepmd/npy")
-with DeepPot("multitask/model.ckpt-4.pt", head="water_2") as potential:
+with infer.open_session("model.ckpt-4.pt", task="water_2") as potential:
     batch = frames.predict(potential, driver="dp")
     for i, frame in enumerate(frames):
         single = frame.predict(potential, driver="dp")
@@ -84,5 +87,5 @@ with DeepPot("multitask/model.ckpt-4.pt", head="water_2") as potential:
 ```
 
 Each check compares two evaluations of the same task within 0.0001 eV.
-`water-check.npz` belongs to the single-task model. Use `dp test` on
+Use `dp test` on
 independent labeled data to measure predictive error.

@@ -9,6 +9,8 @@ from deepmd.config.arguments.loss import (
     loss_args,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_energy_hessian_loss_type_is_energy_alias() -> None:
     """The legacy Hessian loss type must normalize to the energy schema."""

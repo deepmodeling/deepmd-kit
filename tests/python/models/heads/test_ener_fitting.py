@@ -16,9 +16,6 @@ from deepmd.execution.kernels.fitting.graph import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
-)
 
 
 def test_element_reference_applies_only_to_its_network() -> None:
@@ -72,8 +69,9 @@ def test_shared_reference_survives_type_remapping() -> None:
             torch.testing.assert_close(energy, torch.zeros_like(energy))
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(
-    not ENABLE_CUSTOMIZED_OP or not op_available(),
+    not op_available(),
     reason="the fused fitting operator is unavailable",
 )
 @pytest.mark.parametrize("activation", ["tanh", "silu"])  # activation_function

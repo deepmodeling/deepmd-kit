@@ -10,8 +10,8 @@ trains on `datasets/water/train/0`, the second on
 ```sh
 dp train training/multitask/input.json -o multitask.out.json &&
 dp show multitask/model.ckpt-4.pt --json &&
-dp test -m multitask/model.ckpt-4.pt --task water_1 -s datasets/water/validation -n 1 &&
-dp test -m multitask/model.ckpt-4.pt --task Water2 -s datasets/water/validation -n 1
+dp test -m multitask/model.ckpt-4.pt --task water_1 -s datasets/water/validation &&
+dp test -m multitask/model.ckpt-4.pt --task Water2 -s datasets/water/validation
 ```
 
 Each of the four updates selects one task with equal probability. In
@@ -20,4 +20,4 @@ no data for that step.
 
 Check that `tasks` lists `water_1` and `water_2`. The alias `Water2` selects
 `water_2`. The two tests should report finite energy and force errors on
-the same held-out frame.
+the same 80 held-out frames.

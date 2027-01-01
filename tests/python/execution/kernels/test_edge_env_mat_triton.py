@@ -22,13 +22,22 @@ from deepmd.execution.runtime.target import (
     backend_device,
 )
 
-requires_triton = pytest.mark.skipif(
-    not triton_available(backend_device()),
-    reason="CUDA and Triton are required for the edge environment kernel",
+requires_triton = (
+    pytest.mark.cuda_ci,
+    pytest.mark.skipif(
+        not triton_available(backend_device()),
+        reason="CUDA and Triton are required for the edge environment kernel",
+    ),
 )
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_triton)])
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_ci),
+        pytest.param("cuda", marks=requires_triton),
+    ],
+)
 def test_protected_overlap_and_virtual_center(device: str) -> None:
     """An empty virtual row and an overlapping real pair have finite pullbacks."""
     coord = torch.tensor(
@@ -59,7 +68,7 @@ def test_protected_overlap_and_virtual_center(device: str) -> None:
 @pytest.mark.parametrize(
     ("device_name", "dtype", "return_sw"),
     [
-        ("cpu", torch.float32, True),
+        pytest.param("cpu", torch.float32, True, marks=pytest.mark.cpu_ci),
         pytest.param("cuda", torch.float32, False, marks=requires_triton),
         pytest.param("cuda", torch.float32, True, marks=requires_triton),
         pytest.param("cuda", torch.float64, True, marks=requires_triton),

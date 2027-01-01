@@ -1,9 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Electronic and magnetic reference states in DPA4 atomic energies."""
 
+from pathlib import (
+    Path,
+)
+
 import pytest
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
@@ -26,6 +35,9 @@ from deepmd.execution.runtime.target import (
 from deepmd.execution.vacuum import (
     fused_atom_bias,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 
 from ...cases.models.dpa4 import (
     dpa4_model_config,
@@ -35,11 +47,11 @@ from ...cases.models.vacuum_reference import (
     CONFIG,
     PRESET,
 )
-from ..export.export_helpers import (
-    check_graph_export,
-)
 from ..support.dpa4_parity import (
     message_sensitive_descriptor,
+)
+from .deployment import (
+    assert_energy_response,
 )
 
 
@@ -291,7 +303,7 @@ def test_appended_and_isolated_frames_share_the_vacuum_descriptor() -> None:
 
 
 @pytest.mark.parametrize("numb_fparam", [0, 1], ids=["static", "frame-conditioned"])
-def test_export_vacuum_reference(numb_fparam: int) -> None:
+def test_export_vacuum_reference(numb_fparam: int, tmp_path: Path) -> None:
     """Export folds the static part of the reference and leaves the source intact."""
     config = dpa4_model_config()
     config["fitting_net"].update(vacuum_ref=True, numb_fparam=numb_fparam)
@@ -305,11 +317,18 @@ def test_export_vacuum_reference(numb_fparam: int) -> None:
     ).repeat(2, 1, 1)
     types = torch.tensor([[0, 1, 0, 1]] * 2, device=coord.device)
     frame = coord.new_tensor([[0.3], [-1.1]]) if numb_fparam else None
-    expected = model(coord, types, fparam=frame, request=frozenset({"atom_energy"}))
-    program, inputs = check_graph_export(
-        model, coord, types, fparam=frame, output_keys=("energy", "atom_energy")
-    )
-    actual = program(*inputs.args)["atom_energy"].reshape(2, 4, 1)
+    expected = model(coord, types, fparam=frame)
+    path = tmp_path / "vacuum.pt2"
+    outputs = ("energy", "atom_energy", "force", "virial")
+    request = execution.Request(outputs=outputs)
+    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    conditions = {} if frame is None else {"fparam": frame}
+    with infer.open_session(path) as session:
+        result = session.prepare(outputs=outputs)(
+            AtomicFrames(coord, types, conditions=conditions)
+        )
+    assert_energy_response(result, expected)
+    actual = result["atom_energy"].unsqueeze(-1)
     torch.testing.assert_close(actual, expected["atom_energy"], rtol=1e-8, atol=1e-8)
     torch.testing.assert_close(
         actual[:, 2:], bias.expand(2, -1, -1), rtol=1e-8, atol=1e-8

@@ -174,14 +174,12 @@ def test_owner_map_without_exchange(data_file: Path, reference: dict) -> None:
 
 
 @pytest.mark.parametrize("model", [SINGLE, EXCHANGE])
-def test_single_rank_requires_atom_map(data_file: Path, model: Path) -> None:
-    _evaluate(
-        data_file,
-        1,
-        model=model,
-        args=["--no-atom-map"],
-        diagnostic="atom_modify map yes",
-    )
+def test_single_rank_without_atom_map(
+    data_file: Path, model: Path, reference: dict
+) -> None:
+    """The adapter can recover the owner of a translated replica by atom ID."""
+    actual = _evaluate(data_file, 1, model=model, args=["--no-atom-map"])
+    _check_spin_outputs(actual, reference)
 
 
 def test_multiple_ranks_require_exchange(data_file: Path) -> None:
@@ -189,5 +187,5 @@ def test_multiple_ranks_require_exchange(data_file: Path) -> None:
         data_file,
         2,
         model=SINGLE,
-        diagnostic="This model has no multi-rank communication program.",
+        diagnostic="no external-neighbor entry for this device",
     )

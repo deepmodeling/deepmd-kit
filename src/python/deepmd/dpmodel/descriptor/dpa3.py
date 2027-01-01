@@ -418,6 +418,10 @@ class DescrptDPA3(ProjectedTypeDescriptor):
         """Return whether each RepFlow layer exchanges halo features."""
         return self.repflows.has_message_passing_across_ranks()
 
+    def supports_edge_parallel(self) -> bool:
+        """A local owner map cannot route the features of remote centers."""
+        return not self.has_message_passing() or self.has_message_passing_across_ranks()
+
     def need_sorted_nlist_for_lower(self) -> bool:
         """Whether external neighbor rows require sorting by distance."""
         return True

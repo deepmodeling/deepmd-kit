@@ -294,6 +294,7 @@ def test_search_matches_dense_energy_force_and_virial(method: str) -> None:
     torch.testing.assert_close(_eval(model, method, nf=1), first, rtol=tol, atol=tol)
 
 
+@pytest.mark.cuda_ci
 @_NV_REQUIRED
 def test_nv_single_frame_preserves_periodic_cutoff() -> None:
     """Compacting a padded frame preserves the matrix search at a cutoff tie."""

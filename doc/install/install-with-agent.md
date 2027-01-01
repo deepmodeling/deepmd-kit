@@ -1,24 +1,27 @@
 # Install with an AI agent
 
-Give the agent your target platform, the environment it may change, the
-device you intend to use and the interface you need. For example, ask it
-to install DeePMD-kit in a fresh environment, train the bundled water
-example on the CPU and report the checkpoint and one-frame test results.
+Identify the machine and device that will run the calculation, the
+directory the agent may write to and the interface you need. Before
+installation, point the agent at `skills/deepmd-install/SKILL.md` in
+your checkout or source distribution. The [wheel](packages.md) carries
+the same guide at `deepmd/_skills/deepmd-install/SKILL.md`. Keep the
+`references/` directory with it.
 
-Before installation, have the agent read `skills/deepmd-install/SKILL.md`
-in the checkout or unpacked source distribution. In a
-[wheel](easy-install.md#install-without-network-access), the guide is at
-`deepmd/_skills/deepmd-install/SKILL.md`. Keep its `references/` directory
-alongside the guide. The guide covers [Python](easy-install.md),
-the [native SDK](install-from-source.md) and [LAMMPS](install-lammps.md).
+For example, to check a supplied package, give the agent this task.
+
+> Read the installation guide in the wheel. In the empty work directory
+> I provided, create a Python 3.13 environment and install the wheel with
+> its matching dependencies. Leave existing environments unchanged.
+> Stop on a version mismatch or a failed command. Run the CPU water
+> example, report both checkpoint paths and the number of frames tested,
+> and compare the detail files with the Python predictions.
+
 For an existing installation, read the bundled guide offline.
 
-```bash
+```sh
 dp skills read deepmd-install
 ```
 
-Ask the agent to verify the requested operation in the target environment.
-For a simulator, this includes loading the model and evaluating a frame
-with the intended pair style, type mapping and device. See
-[Agent Skills](../agent-skills.md) for the full catalog and registration
-instructions.
+For a simulator, specify the host, model, atom mapping, device and
+observables to verify on a single structure. See [Agent Skills](../agent-skills.md)
+for the catalog.

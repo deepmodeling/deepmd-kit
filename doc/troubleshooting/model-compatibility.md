@@ -2,18 +2,20 @@
 
 Keep the training input, the original checkpoint and its element order together.
 
-| File   | What you can do with it                                                                             |
-| ------ | --------------------------------------------------------------------------------------------------- |
-| `.pt`  | Evaluate, fine-tune or freeze a training checkpoint. A complete training state also allows restart. |
-| `.pte` | Evaluate an exported PyTorch program in Python.                                                     |
-| `.pt2` | Evaluate a compiled model on a compatible device in Python, the native SDK or a simulator.          |
+| File   | Supported operations                                                                            |
+| ------ | ----------------------------------------------------------------------------------------------- |
+| `.pt`  | Predict, test, initialize, fine-tune or freeze. Restart requires a full v4 training checkpoint. |
+| `.pt2` | Run the declared deployment entries in a compatible environment.                                |
 
 ## Open a training checkpoint
 
-A DeePMD-kit PyTorch checkpoint (`.pt`) stores the model definition
-and weights. For a supported model, use an existing checkpoint directly
-for [prediction](../inference/python.md) or
-[fine-tuning](../train/finetuning.md) with `dp train input.json --finetune model.pt`.
+DeePMD-kit restores the saved definition, parameters and statistics of
+a supported v3 `pt-expt` or v4 source checkpoint (`.pt`). Use the same
+file directly for [prediction](../inference/python.md), [testing](../test/test.md),
+[fine-tuning](../train/finetuning.md) or [freezing](../freeze/freeze.md).
+Check which training backend produced a v3 file. Other PyTorch checkpoints
+can have the same suffix.
+
 In the {ref}`water example <water-example>`, check the element order
 before assigning integer types.
 
@@ -27,11 +29,11 @@ after training the two water tasks, run
 
 ```bash
 dp show multitask/model.ckpt-4.pt model-branch --json
-dp test -m multitask/model.ckpt-4.pt --task water_2 -s datasets/water/validation -n 1
+dp test -m multitask/model.ckpt-4.pt --task water_2 -s datasets/water/validation
 ```
 
 To [resume an interrupted run](../train/training-advanced.md#resume-training),
-use the same version of DeePMD-kit, the training input and a full checkpoint
+use the training input and a full v4 checkpoint
 with the optimizer state, its parameter table and the completed step.
 Reproducing the next update also depends on the
 [sampling and random state](../train/training-advanced.md#continue-the-sampling-sequence).
@@ -51,13 +53,16 @@ a nonzero contribution, changing the first atom's type can change the
 prediction. This affects `concat` regardless of smoothing, and `strip`
 when smoothing is off.
 
-For a bounded model with `pair_exclude_types`, check a center whose
-neighbor count reaches the selection limit. The default Python search
-selects the closest images first, then masks excluded pairs. The native
-SDK ranks the remaining candidates after excluding physical pairs.
-A virtual spin site retains its rank when masked. These rules can select
-different atoms at the limit. Compare a Python prediction with a
-Python reference and an SDK prediction with an SDK reference.
+For a bounded model, check centers with more candidates than the
+neighbor limit, especially at equal distances. When selecting new
+neighbors, exact distance ties use a stable order based on periodic
+image and atom identity. A tie at the limit can give a different
+selection from an earlier version.
+
+For periodic long-range models, check each cell separately and in
+a batch. A particle-mesh Ewald grid is chosen for each physical cell.
+Results can differ from earlier runs that used the largest grid in
+the batch for every frame.
 
 For a bounded [hybrid descriptor](../model/representations/hybrid.md)
 with different cutoffs, include a pair whose distance lies between the
@@ -71,18 +76,17 @@ against the original run before reusing those weights.
 
 ## Check an exported model
 
-For a `.pt2` package from before DeePMD-kit 4, [freeze the original
-checkpoint](../freeze/freeze.md) with DeePMD-kit 4 on the
-target device type. This also applies when the device and PyTorch
-version are unchanged.
+A deployment package has no cross-version compatibility guarantee.
+[Freeze the original checkpoint](../freeze/freeze.md) for the target
+environment when changing DeePMD-kit, PyTorch or the execution device.
 
-In the [water quick start](../getting-started/quick_start.rst) directory,
-check the target and graph layout before comparing predictions on the same frame.
+In the [water quick start](../getting-started/quick_start.md) directory,
+check the target and graph layout before comparing predictions on both frames.
 
 ```bash
 dp show model.pt2 deployment
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
-dp test -m model.pt2 -s datasets/water/tiny -n 1
+dp test -m model.ckpt-2.pt -s datasets/water/tiny
+dp test -m model.pt2 -s datasets/water/tiny
 ```
 
 The energy and force errors should agree within the expected numerical

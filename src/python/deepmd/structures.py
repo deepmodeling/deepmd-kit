@@ -76,6 +76,117 @@ class FrameRequirements:
                 )
 
 
+def _point_width(name: str, spec: QuantitySpec, observed: ObservedValues | None) -> int:
+    rank = len(spec.axes)
+    if (
+        observed is None
+        or isinstance(observed.values, tuple)
+        or observed.values.ndim not in (rank, rank + 1)
+    ):
+        raise ValueError(f"Expected {name} with point axes {spec.axes}")
+    return observed.values.shape[spec.axes.index("point") - rank]
+
+
+def condition_shape(
+    frames: "AtomicFrames", name: str, spec: QuantitySpec
+) -> tuple[int, ...]:
+    """Resolve shared conditions to their declared frame, atom and query axes."""
+    observed = frames.conditions.get(name)
+    sizes = {"xyz": 3, "atom": frames.positions.shape[-2]}
+    if "point" in spec.axes:
+        sizes["point"] = _point_width(name, spec, observed)
+    tail = tuple(
+        len(axis) if isinstance(axis, tuple) else sizes.get(axis, axis)
+        for axis in spec.axes
+    )
+    packed = ("atom" in spec.axes and frames.slot_offsets is not None) or (
+        "point" in spec.axes and frames.point_offsets is not None
+    )
+    shape = tail if packed else (frames.nframes, *tail)
+    if observed is not None:
+        accepted = {shape, tail}
+        if name == "aparam":
+            accepted.update({(tail[-1],), (1, tail[-1])})
+        if not packed and name != "grid":
+            accepted.add((1, *tail))
+        if tail == (1,):
+            accepted.add(())
+        if observed.values.shape not in accepted:
+            raise ValueError(
+                f"Expected {name} with shape {shape} or shared rows, got {observed.values.shape}"
+            )
+    return shape
+
+
+def stable_id_rows(ids: Array, nframes: int, slots: int) -> Array:
+    """Resolve shared or flattened atom IDs to one row per frame."""
+    if ids.shape == (nframes, slots):
+        return ids
+    if ids.shape == (slots,):
+        if isinstance(ids, np.ndarray):
+            return np.broadcast_to(ids, (nframes, slots))
+        return ids.expand(nframes, slots)
+    if ids.shape == (nframes * slots,):
+        return ids.reshape(nframes, slots)
+    raise ValueError("Expected one stable atom ID per frame and slot")
+
+
+def original_first_types(
+    frames: "AtomicFrames",
+    stable_ids: Array | None,
+    ntypes: int,
+    *,
+    layout: str,
+) -> Array:
+    """Resolve the first slot of each original frame on the execution device.
+
+    A complete batch without explicit IDs is in original order. Otherwise
+    the host supplies one index per frame with shape (frames, 1), even for
+    an empty domain. Stable IDs identify atoms but do not encode slot order.
+    """
+    import torch
+
+    field = frames.conditions.get("first_atom_type")
+    if field is None:
+        # A complete frame without slots has no first atom. Zero indexes the
+        # placeholder type of its inactive rows. An empty domain can still
+        # be part of a nonempty frame and must receive its original type.
+        if layout == "candidates" and frames.positions.shape[-2] == 0:
+            return frames.atom_types.new_zeros((frames.nframes, 1), dtype=torch.int64)
+        if stable_ids is not None or layout == "domain":
+            raise ValueError("Provide first_atom_type from the original physical frame")
+        types = frames.atom_types.expand(frames.nframes, -1)
+        return types[:, :1].to(torch.int64).clamp_min(0)
+    values = field.values
+    if (
+        field.frame_present is not None
+        or field.row_present is not None
+        or not isinstance(values, torch.Tensor)
+        or values.dtype != torch.int64
+        or values.device != frames.positions.device
+        or values.shape != (frames.nframes, 1)
+    ):
+        raise ValueError("Expected first_atom_type as int64 with shape (frames, 1)")
+    torch._check_tensor_all_with(
+        ValueError,
+        (values >= 0) & (values < ntypes),
+        lambda: "first_atom_type must index the model type map",
+    )
+    return values
+
+
+def candidate_specs(*, stable_ids: bool) -> dict[str, QuantitySpec]:
+    """Describe directed candidate images over the flattened frame slots."""
+    specs = {
+        "offsets": QuantitySpec(("center_offsets",), "1", "index"),
+        "source": QuantitySpec(("edge",), "1", "index"),
+        "image_shifts": QuantitySpec(("edge", "xyz"), "1", "index"),
+    }
+    if stable_ids:
+        specs["stable_ids"] = QuantitySpec(("atom",), "1", "index")
+    return specs
+
+
 def _check_names(names: tuple[str, ...]) -> None:
     if (
         not names
@@ -448,13 +559,39 @@ class AtomicFrames:
                 f"Expected {name} row_present with shape {shape}, got {mask.shape}"
             )
 
+    def check_condition_rows(
+        self, declarations: Mapping[str, QuantitySpec]
+    ) -> int | None:
+        """Validate declared row masks and return the common point count.
+
+        A packed count covers all selected frames. Dense frames share one
+        width. The point columns must agree before choosing any batch split.
+        """
+        grid = self.conditions.get("grid")
+        count = grid.values.shape[-2] if grid is not None else None
+        for name, spec in declarations.items():
+            observed = self.conditions.get(name)
+            if observed is None:
+                continue
+            if "point" in spec.axes:
+                width = _point_width(name, spec, observed)
+                if count is not None and width != count:
+                    raise ValueError(f"Expected {count} points for {name}, got {width}")
+                count = width
+            if observed.row_present is not None and name not in _CONDITION_AXES:
+                _, _, domain = _condition_axes(name, spec)
+                self._check_row_mask(name, observed.row_present, domain, count)
+        if self.point_offsets is not None and count is not None and grid is None:
+            _check_offsets(self.point_offsets, "point_offsets", count, self.nframes)
+        return count
+
     def _selection_axes(
         self, declarations: Mapping[str, QuantitySpec]
     ) -> dict[str, tuple[str | None, int | None]]:
         """Resolve the original layout before gathering any subset of rows."""
         axes = {}
         offsets = {"point": self.point_offsets, "atom": self.slot_offsets}
-        point_count = None
+        self.check_condition_rows(declarations)
         for key, value in self.conditions.items():
             if value is None:
                 continue
@@ -479,23 +616,7 @@ class AtomicFrames:
                 raise ValueError(f"Expected {key} axes {spec.axes}, got {shape}")
             if domain == "atom" and shape[row] != self.positions.shape[-2]:
                 raise ValueError(f"Expected {key} to cover all atom slots, got {shape}")
-            if domain == "point":
-                if point_count is not None and shape[row] != point_count:
-                    raise ValueError(
-                        f"Expected {point_count} points for {key}, got {shape[row]}"
-                    )
-                point_count = shape[row]
-            if value.row_present is not None and key not in _CONDITION_AXES:
-                self._check_row_mask(key, value.row_present, domain, point_count)
             axes[key] = (domain, row) if packed else (None, 0 if framed else None)
-        if (
-            self.point_offsets is not None
-            and point_count is not None
-            and self.conditions.get("grid") is None
-        ):
-            _check_offsets(
-                self.point_offsets, "point_offsets", point_count, self.nframes
-            )
         return axes
 
     @property

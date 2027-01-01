@@ -26,6 +26,7 @@ from collections.abc import (
     Mapping,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
 )
@@ -48,6 +49,11 @@ from deepmd.metrics.reduction import (
     has_labels,
 )
 
+if TYPE_CHECKING:
+    from deepmd.data.batch import (
+        FrameSelection,
+    )
+
 
 class NonFiniteLoss(RuntimeError):
     """The unscaled training objective is not finite."""
@@ -62,9 +68,18 @@ class BatchMetrics:
     """
 
     def __init__(
-        self, atom_types: Array, n_node: Array | None = None, *, per_step: bool = False
+        self,
+        atom_types: Array,
+        n_node: Array | None = None,
+        *,
+        per_step: bool = False,
+        selection: "FrameSelection | None" = None,
     ) -> None:
         self.per_step = per_step
+        self.selection = selection
+        self.peaks: dict[str, tuple[Array, Array]] | None = (
+            {} if selection is not None else None
+        )
         self.available: dict[str, Array | bool] = {}
         self.totals: dict[str, MetricTotal] = {}
         self._atom_types = atom_types
@@ -93,6 +108,7 @@ class BatchMetrics:
         reduction: Reduction = "mean",
         *,
         domain: Literal["atom", "frame"] | None = None,
+        frame_ids: Array | None = None,
     ) -> None:
         """Record additive component errors and any mixed-objective coverage."""
         if self.per_step:
@@ -110,9 +126,36 @@ class BatchMetrics:
             count = xp.sum(rows, dtype=xp.int64) * math.prod(elements.shape[1:])
         total = xp.sum(elements, dtype=xp.float64)
         self.totals[name] = MetricTotal(total, count, reduction)
+        if self.peaks is not None:
+            self.check_observations(name, elements, frame_ids=frame_ids, domain=domain)
         if domain is not None:
             frames = self._atomic_frames(rows) if domain == "atom" else rows
             self._frames = self._frames | frames
+
+    def check_observations(
+        self,
+        name: str,
+        elements: Array,
+        *,
+        frame_ids: Array | None = None,
+        domain: Literal["atom", "frame"] | None = None,
+    ) -> None:
+        """Track the largest selected residual independently of displayed columns."""
+        if self.peaks is None or not elements.ndim or 0 in elements.shape:
+            return
+        # The validation stream releases this window before reading any
+        # scalar. Keep only a magnitude and frame per metric on device.
+        # A maximum propagates NaN and selects either sign of infinity.
+        peak, index = elements.detach().abs().reshape(-1).max(dim=0)
+        if frame_ids is not None:
+            row = frame_ids.take(index // math.prod(elements.shape[1:]))
+        elif self._n_node is None:
+            row = index // (elements.numel() // self._atom_types.shape[0])
+        else:
+            row = index // math.prod(elements.shape[1:])
+            if domain == "atom":
+                row = (self._n_node.cumsum(0) <= row).sum()
+        self.peaks[name] = (peak, row)
 
     def observed(self) -> Array | bool:
         """Return whether any term had an observation in this training step."""

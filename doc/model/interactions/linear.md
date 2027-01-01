@@ -5,11 +5,11 @@ For a [hybrid descriptor](../representations/hybrid.md), the fitting network act
 Here each learned component has its own fitting network. The model combines its predictions with those of the other components before evaluating the loss.
 
 The {download}`water input <../../../examples/training/linear/input.json>` adds two [DPA-1](../representations/dpa1.md) energy models with cutoffs of 4 and 6 Å.
-Run it from `examples/` and check that both energy and force errors are finite on a validation frame.
+Run it from `examples/` and check that both energy and force errors are finite across all 80 validation frames.
 
 ```sh
 dp train training/linear/input.json -o linear.out.json &&
-dp test -m linear/model.ckpt-2.pt -s datasets/water/validation -n 1
+dp test -m linear/model.ckpt-2.pt -s datasets/water/validation
 ```
 
 The resulting potential needs neighbors out to 6 Å.

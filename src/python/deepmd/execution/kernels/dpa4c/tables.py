@@ -427,13 +427,14 @@ def _radial_knots(
             values = torch.cat([values, radial_mode_head(hidden)], dim=-1)
         return values
 
-    # Each knot depends only on its own distance. A unit tangent therefore
-    # differentiates every row and channel in one forward-mode pass.
+    # Each knot depends only on its own distance. Two unit-direction JVPs
+    # give all channel slopes and curvatures. The reverse-mode construction
+    # keeps table preparation independent of TorchScript decompositions.
     def value_and_slope(radius: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return torch.func.jvp(maps, (radius,), (direction,))
+        return torch.autograd.functional.jvp(maps, radius, direction, create_graph=True)
 
-    (values, first), (_, second) = torch.func.jvp(
-        value_and_slope, (distance,), (direction,)
+    (values, first), (_, second) = torch.autograd.functional.jvp(
+        value_and_slope, distance, direction
     )
     return values, first, second
 

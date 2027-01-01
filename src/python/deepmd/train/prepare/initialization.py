@@ -261,7 +261,7 @@ def bind_task_layout(
                 prepare_finetune_layout(source, task.model, rule)
                 if rule.resuming and not rule.has_new_type:
                     observed[key] = _saved_observed_type(
-                        source.task_params.get(rule.model_branch)
+                        source.task_params.get(rule.source_task)
                     )
         else:
             source.validate_tasks({key: c.model_params for key, c in configs.items()})

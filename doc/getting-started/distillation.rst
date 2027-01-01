@@ -21,7 +21,7 @@ Use a fresh copy of the :doc:`water example <quick_start>` with
    cd water &&
    export DEVICE=cpu &&
    dp train quickstart/dpa4.5.json &&
-   dp show dpa4.5/model.ckpt-2.pt type-map
+   dp show model.ckpt-2.pt type-map
 
 This short run checks the procedure. For a scientific calculation,
 use a validated teacher that covers the structures of interest.
@@ -41,7 +41,7 @@ to ``student/quickstart/`` and writes the teacher's predictions to
    import dpdata
 
    frames = dpdata.System("datasets/water/tiny", fmt="deepmd/npy")
-   labels = frames.predict("dpa4.5/model.ckpt-2.pt", driver="dp")
+   labels = frames.predict("model.ckpt-2.pt", driver="dp")
    print(labels["energies"].shape, labels["forces"].shape, labels["virials"].shape)
    Path("student/quickstart").mkdir(parents=True)
    labels.to("deepmd/npy", "student/datasets/water/tiny")
@@ -58,7 +58,7 @@ Train and assess the student
 
    cd student &&
    dp train quickstart/dpa4c.json &&
-   dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2
+   dp test -m model.ckpt-2.pt -s datasets/water/tiny
 
 The errors measure agreement with the teacher on the two training frames.
 For a production dataset, collect representative structures from several

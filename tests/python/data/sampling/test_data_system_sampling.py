@@ -51,7 +51,7 @@ from ....cases.data.columns import (
     write_system,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 def _write_system(tmp_path: Path) -> str:

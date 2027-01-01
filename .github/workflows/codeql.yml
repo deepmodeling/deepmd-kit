@@ -26,39 +26,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ["c-cpp", "javascript-typescript", "python"]
+        language: ["c-cpp", "python"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - id: versions
-        run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
-          cache: "pip"
-        if: matrix.language == 'c-cpp'
-      - uses: ./.github/actions/setup-cuda
-        if: matrix.language == 'c-cpp'
-        with:
-          compiler: ${{ steps.versions.outputs.CUDA_VERSION }}
-      - name: Install CPU PyTorch
+          python-version: "3.13"
+      - name: Prepare the CPU compiler and LibTorch
         if: matrix.language == 'c-cpp'
         run: |
-          python -m pip install "uv==${{ steps.versions.outputs.UV_VERSION }}"
-          uv pip install --system --group pin_pytorch --torch-backend cpu
+          python -m pip install "cmake>=3.25.2"
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.13,<2.15"
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended,security-and-quality
-      - name: Build the native SDK
-        run: tools/build/build_cc.sh
-        env:
-          DP_VARIANT: cuda
+      - name: Compile the public API and CPU operators
         if: matrix.language == 'c-cpp'
+        run: |
+          . tools/build/build_parallel.sh
+          torch=$(python -c 'import torch; print(torch.__path__[0])')
+          cmake -S . -B build -DDEEPMD_NATIVE=cpu -DTorch_DIR="$torch/share/cmake/Torch"
+          cmake --build build --target deepmd
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

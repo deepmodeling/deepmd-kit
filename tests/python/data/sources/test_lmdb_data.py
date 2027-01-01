@@ -48,6 +48,8 @@ from ....cases.data.lmdb import (
     write_lmdb,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 @pytest.fixture
 def path(tmp_path: Path) -> str:
@@ -155,10 +157,10 @@ def test_readahead_follows_the_access_pattern(path: str, tmp_path: Path) -> None
         with closing(LmdbDataReader(train, ["O", "H"])):
             assert not opened.call_args.kwargs["readahead"]
             opened.reset_mock()
-            shared = LmdbTestData(train, ["O", "H"], shuffle_test=False)
+            shared = LmdbTestData(train, ["O", "H"])
             opened.assert_not_called()
         assert shared.get_test()["coord"].shape[0] == 10
-        LmdbTestData(test, ["O", "H"], shuffle_test=False)
+        LmdbTestData(test, ["O", "H"])
         assert opened.call_args.kwargs["readahead"]
 
 
@@ -177,7 +179,7 @@ def test_remapping_preserves_element_identity(path: str, tmp_path: Path) -> None
             frame = reader[0]
             np.testing.assert_array_equal(frame["atype"], expected)
             np.testing.assert_array_equal(frame["natoms"][2:], np.bincount(expected))
-        data = LmdbTestData(source, names, shuffle_test=False)
+        data = LmdbTestData(source, names)
         np.testing.assert_array_equal(data.get_test()["type"][0], expected)
 
 
@@ -217,9 +219,9 @@ def test_unused_elements_allow_a_reordered_model_subset(tmp_path: Path) -> None:
         np.testing.assert_array_equal(frame["natoms"], [3, 3, 1, 1])
         batch = reader.decode_batch([0, 1])
         np.testing.assert_array_equal(batch["atype"], [[1, -1, 0], [1, -1, 0]])
-        test_data = LmdbTestData(path, type_map=["H", "O"], shuffle_test=False)
+        test_data = LmdbTestData(path, type_map=["H", "O"])
         np.testing.assert_array_equal(test_data.get_test()["type"], batch["atype"])
-    original_types = LmdbTestData(path, shuffle_test=False)
+    original_types = LmdbTestData(path)
     np.testing.assert_array_equal(
         original_types.get_test()["type"], [[0, -1, 2], [0, -1, 2]]
     )
@@ -258,9 +260,9 @@ def test_element_validation_follows_batch_selection(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=error):
             reader.decode_batch([0, 1])
     with pytest.raises(ValueError, match=error):
-        LmdbTestData(path, names, shuffle_test=False).get_test()
-    selected = LmdbTestData(path, names, shuffle_test=False, max_frames=1)
-    np.testing.assert_array_equal(selected.get_test()["type"], [[1, -1, 0]])
+        LmdbTestData(path, names).get_test()
+    selected = LmdbTestData(path, names).get_test_by_indices([0])
+    np.testing.assert_array_equal(selected["type"], [[1, -1, 0]])
 
     for bad in (3, 0.5, -0.5):
         invalid = _subset_frames(tmp_path / f"invalid_{bad}", (2, bad))
@@ -278,7 +280,7 @@ def test_unnamed_type_indices_follow_the_model_domain(tmp_path: Path) -> None:
         txn.put(b"__metadata__", msgpack.packb(meta))
     with closing(LmdbDataReader(path, None)) as reader:
         np.testing.assert_array_equal(reader[1]["atype"], [0, -1, 2])
-    data = LmdbTestData(path, ["H", "O"], shuffle_test=False)
+    data = LmdbTestData(path, ["H", "O"])
     with closing(LmdbDataReader(path, ["H", "O"])) as reader:
         for read, key in (
             (reader.decode_batch, "atype"),
@@ -293,7 +295,7 @@ def test_testdata_probe_ignores_unsupported_first_frame(tmp_path: Path) -> None:
     """PBC discovery is independent of element validation and frame selection."""
     for kind in ("cells", "box", "zero", "missing"):
         path = _subset_frames(tmp_path / kind, (1, 2), box_kind=kind)
-        data = LmdbTestData(path, type_map=["H", "O"], shuffle_test=False)
+        data = LmdbTestData(path, type_map=["H", "O"])
         assert data.pbc == (kind in ("cells", "box"))
         if data.pbc:
             np.testing.assert_array_equal(
@@ -319,7 +321,7 @@ def test_compact_dipoles_follow_selected_model_types(tmp_path: Path) -> None:
                 "data": (np.arange(3.0) + i * 3).tobytes(),
             }
             txn.put(key, msgpack.packb(frame))
-    data = LmdbTestData(path, ["H", "O"], shuffle_test=False)
+    data = LmdbTestData(path, ["H", "O"])
     data.add_data_requirements(
         [
             DataRequirementItem(

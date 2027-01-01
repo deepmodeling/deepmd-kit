@@ -16,9 +16,6 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd import (
-    sampling_rng,
-)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -42,7 +39,7 @@ from ....cases.data.lmdb import (
     _create_lmdb_with_system_ids,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 def test_lmdb_batch_size_requires_a_frame_count(mixed_nloc_lmdb: str) -> None:
@@ -271,7 +268,7 @@ def _index_force_availability(path: str, available: list[bool]) -> None:
 
 
 def test_stored_index_uses_original_frame_positions(tmp_path: Path) -> None:
-    """A stored label index stays aligned through filtering and subsampling."""
+    """A stored label index stays aligned through filtering and sequential reads."""
     path = _create_lmdb_with_system_ids(
         str(tmp_path / "indexed"), [2, 2, 2], natoms=[6, 12, 6], type_map=["O", "H"]
     )
@@ -285,18 +282,14 @@ def test_stored_index_uses_original_frame_positions(tmp_path: Path) -> None:
         np.testing.assert_array_equal(
             train.decode_batch([3, 2, 1, 0])["find_force"], [0, 1, 1, 0]
         )
-    sampling_rng.seed(124)
-    test = LmdbTestData(path, ["O", "H"], shuffle_test=True, max_frames=3)
+    test = LmdbTestData(path, ["O", "H"])
     test.add_data_requirements(req)
-    assert sum(map(len, test.nloc_groups.values())) == 5
-    for nloc, indices in test.nloc_groups.items():
-        chunks = test.iter_test(nloc=nloc, chunk_atoms=100)
-        flags = [
-            bool(chunk["find_force"])
-            for chunk in chunks
-            for _ in range(len(chunk["type"]))
-        ]
-        assert flags == [available[i] for i in indices]
+    flags = [
+        bool(chunk["find_force"])
+        for chunk in test.iter_test(chunk_atoms=100)
+        for _ in range(len(chunk["type"]))
+    ]
+    assert flags == available
 
 
 @pytest.mark.parametrize("uniform", [True, False])

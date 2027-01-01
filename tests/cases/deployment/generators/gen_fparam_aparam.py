@@ -13,14 +13,17 @@ from ...paths import (
     DEPLOYMENT_INPUTS,
     model_dir,
 )
+from ...reference.weights import (
+    read_weights,
+)
 from ..expected import (
     atomic_reference,
     check_reference,
     write_expected_ref,
 )
 from .gen_common import (
-    prepare_runtime,
-    read_weights,
+    predict,
+    source_model,
 )
 
 
@@ -35,13 +38,11 @@ def _with_default(data: dict, fparam: np.ndarray) -> dict:
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.deploy import (
+        freeze,
     )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     directory = model_dir(create=True)
@@ -50,34 +51,33 @@ def main() -> None:
     coord, box, atype, fparam, aparam = oxygen_inputs()
     source = read_weights(DEPLOYMENT_INPUTS / "fparam_aparam.json")
     conditioned = _with_default(source, fparam)
-    export_model_record(str(archive), source, do_atomic_virial=True)
-    export_model_record(str(default_archive), conditioned, do_atomic_virial=True)
+    freeze(source_model(source), archive)
+    freeze(source_model(conditioned), default_archive)
 
-    with DeepPot(str(archive)) as dp:
-        explicit = dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, atomic=True)
-    e, f, v, ae, av = explicit
+    with open_session(archive) as session:
+        explicit = predict(session, coord, box, atype, fparam=fparam, aparam=aparam)
     check_reference(
         "fparam_aparam",
         "default",
-        energy=e,
-        force=f,
-        virial=v,
-        atomic_energy=ae,
-        atomic_virial=av,
+        energy=explicit["energy"],
+        force=explicit["force"],
+        virial=explicit["virial"],
+        atomic_energy=explicit["atom_energy"],
+        atomic_virial=explicit["atom_virial"],
     )
-    with DeepPot(str(default_archive)) as dp:
-        default = dp.eval(coord, box, atype, aparam=aparam, atomic=True)
-        override = dp.eval(
-            coord, box, atype, fparam=np.array([0.5]), aparam=aparam, atomic=True
+    with open_session(default_archive) as session:
+        default = predict(session, coord, box, atype, aparam=aparam)
+        override = predict(
+            session, coord, box, atype, fparam=np.array([0.5]), aparam=aparam
         )
-    for actual, expected in zip(default, explicit, strict=True):
+    for name, value in explicit.items():
         np.testing.assert_allclose(
-            actual, expected, rtol=0, atol=1e-10, equal_nan=False
+            default[name], value, rtol=0, atol=1e-10, equal_nan=False
         )
-    assert not np.allclose(default[0], override[0])
+    assert not np.allclose(default["energy"], override["energy"])
     sections = {
-        name: atomic_reference(ae, f, av)
-        for name, (_, f, _, ae, av) in (("default", default), ("override", override))
+        "default": atomic_reference(default),
+        "override": atomic_reference(override),
     }
     write_expected_ref(default_archive.with_suffix(".expected"), sections, __file__)
 

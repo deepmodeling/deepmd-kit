@@ -385,19 +385,25 @@ def _model_presets(schema: dict[str, Any], multi_task: bool) -> None:
     base["properties"]["type_map"].update(
         items={"type": "string"}, minItems=1, uniqueItems=True
     )
+    base["properties"]["finetune_head"]["pattern"] = r"\S"
     _linear_model_schema(base)
     if multi_task:
-        base["properties"]["model_branch_alias"]["not"] = {"contains": reserved}
+        base["properties"]["model_branch_alias"].update(
+            items={"type": "string", "pattern": r"\S", "not": reserved},
+            uniqueItems=True,
+        )
         _shared_child_schema(base)
         branches = {
             "type": "object",
             "minProperties": 1,
-            "propertyNames": {"pattern": "^[^.]+$", "not": reserved},
+            "propertyNames": {"pattern": r"^[^.]*[^\s.][^.]*$", "not": reserved},
             "description": model["properties"]["model_dict"].get("description", ""),
         }
         model["properties"]["model_dict"] = branches
     else:
-        base["properties"]["task"]["not"] = {"type": "string", **reserved}
+        base["properties"]["task"].update(
+            {"pattern": r"\S", "not": {"type": "string", **reserved}}
+        )
 
     names = sorted(MODEL_PRESETS)
     definitions = {

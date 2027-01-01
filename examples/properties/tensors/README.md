@@ -19,15 +19,11 @@ The [dipole input](dipole.json) uses three Cartesian components per
 site. The `nopbc` file marks each dipole system as nonperiodic, so the
 reader ignores the bundled `box.npy` files.
 
-<!-- dipole -->
-
 ```bash
 dp train properties/tensors/dipole.json -o dipole.out.json &&
-dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/atomic -n 1 -a -d dipole/sites &&
-dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/global -n 1 -d dipole/frame
+dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/atomic -a -d dipole/sites &&
+dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/global -d dipole/frame
 ```
-
-<!-- /dipole -->
 
 ## Polarizabilities
 
@@ -39,11 +35,13 @@ errors include this antisymmetric part of the reference.
 
 ```bash
 dp train properties/tensors/polar.json -o polar.out.json &&
-dp test -m polar/model.ckpt-2.pt -s datasets/water/polar/validation/atomic -n 1 -a -d polar/sites &&
-dp test -m polar/model.ckpt-2.pt -s datasets/water/polar/validation/global -n 1 -d polar/frame
+dp test -m polar/model.ckpt-2.pt -s datasets/water/polar/validation/atomic -a -d polar/sites &&
+dp test -m polar/model.ckpt-2.pt -s datasets/water/polar/validation/global -d polar/frame
 ```
 
-In `dipole/` or `polar/`, check that the data row in `sites.out` contains
-64 reference tensors followed by 64 predictions. The row in `frame.out`
-contains one reference tensor and one prediction. Each test should report
-a finite RMSE.
+In `dipole/`, compare the 64 oxygen tensors per frame in
+`sites.dipole.out` and one total tensor per frame in `frame.dipole.out`.
+For `polar/` use `sites.polar.out` and `frame.polar.out`. Select rows
+with `compared=1` to exclude the hydrogen slots. The site
+tests cover 80 dipole frames and 60 polarizability frames. Both total
+tensor tests cover 80 frames. Each test should report a finite RMSE.

@@ -20,74 +20,52 @@ build:
           - cmake/**/*
           - "{src/cpp,src/integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
           - pyproject.toml
-          - tools/{build,build_backend,ci,release}/**/*
+          - tools/{build,ci,release}/**/*
           - .devcontainer/**/*
-          - .github/actions/{setup-cuda,setup-tests}/action.yml
-          - .github/workflows/{ci,cuda,native,package_c,python,sdk,wheels}.yml
+          - .github/actions/{setup-cuda,install-wheel,record}/action.yml
+          - .github/workflows/{ci,target,publish}.yml
 
-# The C SDK includes the header-only C++ client.
 C:
   - changed-files:
       - any-glob-to-any-file:
-          - src/cpp/api/c/**/*
-          - src/cpp/include/deepmd/{atomic_outputs.h,c_api.h,canonical_graph.h,deepmd.hpp,ensemble_statistics.h,tensor.h}
-          - tests/cpp/api_c/**/*
+          - src/cpp/api/**/*
+          - src/cpp/include/deepmd/c_api.h
+          - tests/cpp/api/**/*
           - tests/integration/packaging/c_consumer/**/*
-          - tests/cpp/support/!(device_buffer|device_box|components|periodic_environment|periodic_images|model_test_utils|program_metadata).h
 C++:
   - changed-files:
       - any-glob-to-any-file:
-          - src/cpp/{api/cc,include,runtime}/**/*
-          - tests/cpp/api_cc/**/*
-          - tests/cpp/support/!(device_buffer|device_box|components|periodic_environment|periodic_images).h
+          - src/cpp/{include,runtime}/**/*
+          - tests/cpp/**/*
 Core:
   - changed-files:
-      - any-glob-to-any-file:
-          - src/cpp/ops/{core,runtime}/**/*
-          - tests/cpp/lib/**/*
-          - tests/cpp/support/{components,device_box,device_buffer,periodic_environment,periodic_images,periodic_neighbors}.h
+      - any-glob-to-any-file: src/cpp/ops/**/*
 OP:
   - changed-files:
-      - any-glob-to-any-file: src/cpp/ops/torch/**/*
+      - any-glob-to-any-file: src/cpp/ops/device/**/*
 
-# The shared sources build with CUDA and HIP. Each device directory also
-# contains host dispatch code, headers and template instantiations.
 CUDA:
   - changed-files:
       - any-glob-to-any-file:
-          - src/cpp/ops/**/gpu/{nv,shared}/**/*
-          - src/cpp/include/deepmd/{device,gpu_cuda,gpu_common}.h
-          - src/cpp/ops/torch/workspace/{cuda_execution_stream,graph_replay,graph_resources}.h
-          - src/python/deepmd/execution/kernels/**/gpu/nv/**/*
-          - src/python/deepmd/{execution/neighbor,integrations}/nvalchemi/**/*
-          - tests/cpp/support/device_buffer.h
-          - tests/python/execution/kernels/!(__init__|test_border_op_backward).py
-          - tests/python/execution/kernels/dpa4c/!(__init__|test_cache).py
-          - tests/integration/packaging/test_neighbor_search.py
+          - src/cpp/ops/device/nv/**/*
+          - src/python/deepmd/execution/kernels/**/*
+          - src/python/deepmd/integrations/nvalchemi/**/*
+          - tests/python/execution/kernels/**/*.py
+          - tests/integration/packaging/test_{neighbor_search,cuda_execution}.py
           - tests/integration/distributed/test_{nvalchemi,vesin}.py
           - tests/integration/nvalchemi/**/*.py
           - tests/integration/mpi/**/*.py
           - tools/kernels/**/*.py
-          - tools/build/install_cuda.sh
-          - tools/ci/cuda_version.sh
           - .github/actions/setup-cuda/action.yml
-          - .github/workflows/cuda.yml
-ROCM:
-  - changed-files:
-      - any-glob-to-any-file:
-          - src/cpp/ops/**/gpu/shared/**/*
-          - src/cpp/include/deepmd/{device,gpu_common,gpu_rocm}.h
-          - tests/cpp/support/device_buffer.h
+          - .github/workflows/target.yml
 
 LAMMPS:
   - changed-files:
       - any-glob-to-any-file:
           - src/integrations/lammps/**/*
-          - src/python/deepmd/integrations/lammps.py
           - tests/integration/lammps/**/*
 i-PI:
   - changed-files:
       - any-glob-to-any-file:
           - src/integrations/ipi/**/*
-          - src/python/deepmd/cli/ipi.py
           - tests/integration/ipi/**/*

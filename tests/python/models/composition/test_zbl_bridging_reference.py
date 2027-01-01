@@ -10,6 +10,10 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    checkpoint,
+    infer,
+)
 from deepmd.device import (
     to_torch_tensor,
 )
@@ -25,8 +29,8 @@ from deepmd.execution.bindings.models import (
     EnergyModel,
     LinearEnergyModel,
 )
-from deepmd.infer import (
-    DeepPot,
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 from ....cases.models.bridging import (
@@ -38,9 +42,6 @@ from ....cases.models.bridging import (
 )
 from ....cases.reference.zbl import (
     ZBLReference,
-)
-from ....cases.training.checkpoints import (
-    _save_pt_checkpoint,
 )
 
 
@@ -132,17 +133,15 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
         model(coords, types, box=cells)["energy"], periodic["energy"], rtol=0, atol=0
     )
     path = tmp_path / "bridged.pt"
-    _save_pt_checkpoint(model, ZBL_CONFIG, path)
-    with DeepPot(str(path)) as potential:
-        total, _, _, atomic_energy, _ = potential.eval(
-            coord, box, atype[0], atomic=True
+    checkpoint.write(path, model)
+    frames = AtomicFrames(coord, atype, TYPE_MAP, pbc=True, cell=box)
+    with infer.open_session(path) as session:
+        assert session.type_map == tuple(TYPE_MAP)
+        result = session.predict(frames, outputs=("energy", "atom_energy"))
+    for name in ("energy", "atom_energy"):
+        np.testing.assert_allclose(
+            result[name], periodic[name].detach().cpu().numpy()[..., 0], rtol=1e-12
         )
-    np.testing.assert_allclose(
-        total, periodic["energy"].detach().cpu().numpy(), rtol=1e-12
-    )
-    np.testing.assert_allclose(
-        atomic_energy, periodic["atom_energy"].detach().cpu().numpy(), rtol=1e-12
-    )
 
 
 def test_bridged_preset_belongs_to_output_statistics() -> None:

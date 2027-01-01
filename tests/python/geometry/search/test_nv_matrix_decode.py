@@ -31,6 +31,9 @@ from deepmd.execution.runtime.cxx_op import (
     has_op,
 )
 
+from ...support.devices import (
+    NATIVE_DEVICES,
+)
 from .graph_checks import (
     edge_multiset,
 )
@@ -272,7 +275,7 @@ class TestNvBuilderOnPaddedBatches:
         np.testing.assert_array_equal(nv.n_node.numpy(), dense.n_node.numpy())
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", NATIVE_DEVICES)
 @pytest.mark.parametrize("count_dtype", [torch.int32, torch.int64])
 def test_matrix_to_graph(device: str, count_dtype: torch.dtype) -> None:
     """Packing permits output overflow but requires complete input rows."""

@@ -32,6 +32,7 @@ def test_fake_tabulation_preserves_embedding_shape() -> None:
         assert result.device == values.device
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(
     DEVICE.type != "cuda" or not has_op("tabulate_points", DEVICE),
     reason="Requires native GPU tabulation",

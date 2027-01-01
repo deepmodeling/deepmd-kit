@@ -26,14 +26,11 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
+from deepmd.execution.programs.graph import (
+    GraphInputs,
+)
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.export.graph import (
-    trace_graph,
-)
-from deepmd.export.inputs import (
-    TraceInputs,
 )
 
 from ....cases.data.exchange import (
@@ -51,12 +48,13 @@ from ....cases.models.native_spin import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
-    graph_example,
-    graph_from_sample,
-)
 from ...support.dpa4_parity import (
     message_sensitive_descriptor,
+)
+from ...support.tracing import (
+    graph_example,
+    graph_shapes,
+    trace_graph,
 )
 
 
@@ -67,6 +65,7 @@ def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
     return model
 
 
+@pytest.mark.native_cpu_ci
 def test_dpa4_exchange_border_op_self_communication() -> None:
     """A self exchange updates four-dimensional ghost features from their owners."""
     block = get_model(dpa4_model_config()).get_descriptor().blocks[0]
@@ -156,7 +155,7 @@ class TestDpa4GraphLower:
         """Filtering atomic virials leaves every other graph output unchanged."""
         model = _make_message_sensitive_model(self.device).to("cpu")
         model.eval()
-        sample = graph_example(
+        inputs = graph_example(
             model,
             capacity=175,
             nframes=2,
@@ -165,7 +164,6 @@ class TestDpa4GraphLower:
             device=torch.device("cpu"),
         )
 
-        inputs = graph_from_sample(sample)
         full = inputs.evaluate(model, {}, do_atomic_virial=True)
         reduced = inputs.evaluate(model, {}, do_atomic_virial=False)
         assert "atom_virial" in full and "atom_virial" not in reduced
@@ -181,7 +179,7 @@ def test_graph_lower_torch_export(spin: bool) -> None:
         build_response_model() if spin else _make_message_sensitive_model(cpu).eval()
     )
 
-    def example(nframes: int, nloc: int, capacity: int | None = None) -> TraceInputs:
+    def example(nframes: int, nloc: int, capacity: int | None = None) -> GraphInputs:
         moments = None
         if spin:
             generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
@@ -200,14 +198,14 @@ def test_graph_lower_torch_export(spin: bool) -> None:
 
     def check(
         program: torch.nn.Module,
-        sample: TraceInputs,
+        sample: GraphInputs,
         tolerance: float,
         *,
         magnetic: bool,
     ) -> None:
-        actual = program(*sample.args)
-        expected = graph_from_sample(sample).evaluate(model, {}, do_atomic_virial=True)
-        n_node = sample.named()["n_node"]
+        actual = program(*sample.tensor_args(magnetic=spin))
+        expected = sample.evaluate(model, {}, do_atomic_virial=True)
+        n_node = sample.graph.n_node
         nframes = n_node.shape[0]
         total_nodes = int(n_node.sum())
         shapes = {
@@ -234,13 +232,13 @@ def test_graph_lower_torch_export(spin: bool) -> None:
 
     sample = example(2, 7, 175)
     if spin:
-        assert sample.args[10] is sample.named()["spin"]
+        assert sample.tensor_args(magnetic=spin)[10] is sample.spin
     traced = trace_graph(model, sample, do_atomic_virial=True)
     check(traced, sample, 1e-12, magnetic=spin)
     deployed = torch.export.export(
         traced,
-        sample.args,
-        dynamic_shapes=sample.dynamic_shapes,
+        sample.tensor_args(magnetic=spin),
+        dynamic_shapes=graph_shapes(sample),
         strict=False,
         prefer_deferred_runtime_asserts_over_guards=True,
     ).module()

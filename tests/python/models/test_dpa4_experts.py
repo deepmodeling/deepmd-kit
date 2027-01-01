@@ -18,6 +18,9 @@ from torch.fx.experimental.proxy_tensor import (
 
 from deepmd import (
     checkpoint,
+    deploy,
+    execution,
+    infer,
 )
 from deepmd.cli.main import (
     main,
@@ -59,14 +62,8 @@ from deepmd.execution.programs.tracing import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.export.checkpoint import (
-    export_checkpoint,
-)
-from deepmd.export.serialization import (
-    export_model_record,
-)
-from deepmd.infer import (
-    DeepPot,
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.input import (
     normalize,
@@ -97,9 +94,6 @@ from ...cases.reference.model_predictions import (
 )
 from ...cases.training.config import (
     minimal_input,
-)
-from ..support.energy import (
-    _assert_energy_outputs,
 )
 
 EXPERTS = {"n_experts": 3}
@@ -450,15 +444,27 @@ def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
     assert merged.atomic_model.fitting_net.needs_vacuum_descriptor()
     expected = merged(*batch)
     frozen_file = merged_file.with_suffix(".pt2")
-    export_checkpoint(str(merged_file), str(frozen_file), with_comm=False)
-    with DeepPot(str(frozen_file)) as potential:
-        result = potential.eval(
-            COORD,
-            BOX,
-            ATYPE,
-            mixed_type=True,
+    names = ("energy", "force", "virial")
+    deploy.freeze(
+        merged_file,
+        frozen_file,
+        entries=((execution.Request(outputs=names), execution.Target(DEVICE)),),
+    )
+    frames = AtomicFrames(COORD, ATYPE, pbc=True, cell=BOX.reshape(-1, 3, 3))
+    with infer.open_session(frozen_file, device=DEVICE) as session:
+        assert session.type_map == tuple(merged.get_type_map())
+        result = session.predict(frames, outputs=names)
+    shapes = {"energy": (2,), "force": COORD.shape, "virial": (2, 3, 3)}
+    for name in names:
+        reference = expected[name].detach().cpu().numpy()
+        assert np.isfinite(reference).all(), name
+        np.testing.assert_allclose(
+            result[name],
+            reference.reshape(shapes[name]),
+            atol=1e-9,
+            rtol=1e-9,
+            err_msg=name,
         )
-    _assert_energy_outputs(result, expected, atomic=False, tol=1e-9)
 
 
 def _hybrid_tasks() -> tuple[dict[str, BaseModel], dict]:
@@ -616,7 +622,7 @@ def test_frame_states_compile_once_for_several_frames() -> None:
 def test_export_refuses_a_router(tmp_path: Path) -> None:
     model = get_model(model_params(EXPERTS))
     with pytest.raises(ValueError, match="moe-merge"):
-        export_model_record(str(tmp_path / "model.pt2"), {"model": model.serialize()})
+        deploy.freeze(model, tmp_path / "model.pt2")
 
 
 def test_spin_free_branch_holds_its_own_state() -> None:
@@ -801,7 +807,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     assert_predictions("hybrid-experts", {"energy": actual["energy"]})
 
     with pytest.raises(ValueError, match="moe-merge"):
-        export_model_record(str(tmp_path / "router.pt2"), {"model": hybrid.serialize()})
+        deploy.freeze(hybrid, tmp_path / "router.pt2")
 
     checkpoint = tmp_path / "hybrid_moe.pt"
     save_checkpoint(checkpoint, hybrid, hybrid_params)

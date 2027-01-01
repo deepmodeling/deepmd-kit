@@ -9,37 +9,25 @@ extracted `water/` or a copy of `examples/`. The example includes the
 
 Start the server in the first terminal.
 
-<!-- ipi-server -->
-
 ```bash
 i-pi deployment/ipi/input.xml
 ```
 
-<!-- /ipi-server -->
-
-The XML address and JSON `host` are both `deepmd-water`. The driver
-requires an integer `port` but ignores its value for Unix sockets.
+The XML address and JSON `host` are both `deepmd-water`. The client
+ignores `port` for Unix sockets.
 When i-PI creates `/tmp/ipi_deepmd-water`, start the driver in a second
 terminal with the same working directory and environment.
-
-<!-- ipi-driver -->
 
 ```bash
 dp_ipi deployment/ipi/water.json
 ```
-
-<!-- /ipi-driver -->
 
 [The XYZ file](conf.xyz) gives the first frame of the tiny water dataset
 in Å. The driver reads the atom order and maps O to 0 and H to 1.
 i-PI initializes the velocities at 300 K and takes two 0.5 fs steps at
 constant volume and energy.
 
-<!-- ipi-result -->
-
 Check `simulation.out` for steps 0, 1 and 2, with potential energy in eV
 and temperature in K. The initial potential energy should be near
 −29888.07 eV. Small differences from the Python value are expected from
 the conversion between eV and atomic units.
-
-<!-- /ipi-result -->

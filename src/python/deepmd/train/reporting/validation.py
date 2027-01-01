@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import math
 from dataclasses import (
     dataclass,
 )
@@ -53,6 +54,7 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.metrics.errors import (
     energy_outputs,
+    observed_frames,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -66,9 +68,15 @@ from deepmd.train.progress.storage import (
     EMA_BEST_CKPT_PREFIX,
     ema_path,
 )
+from deepmd.train.reporting.metrics import (
+    metric_failure,
+)
 from deepmd.train.reporting.selection import (
     FullValidator,
     ValidationStage,
+)
+from deepmd.train.tasks import (
+    failing_frame,
 )
 
 if TYPE_CHECKING:
@@ -199,6 +207,7 @@ class _ValidationModel:
         included_types: set[int] | None,
         auto_batch_size: AutoBatchSize,
     ) -> None:
+        self.task = task
         self.model = task.model
         self.compile_validation = task.compile_validation
         self._evaluators = {}
@@ -211,13 +220,47 @@ class _ValidationModel:
 
     def compare(self, window: _Window) -> dict[str, MetricTotal]:
         prediction = self._predict_outputs(request=window.request, **window.inputs)
-        return self.profile.compute_system_metrics(
-            prediction,
-            window.reference,
-            window.has_pbc,
-            symm_virial=self.symm_virial,
-            energy_counts=prediction.get("energy_counts"),
-        )
+
+        def compare(reference: dict[str, Any]) -> dict[str, MetricTotal]:
+            return self.profile.compute_system_metrics(
+                prediction,
+                reference,
+                window.has_pbc,
+                symm_virial=self.symm_virial,
+                energy_counts=prediction.get("energy_counts"),
+            )
+
+        reference = window.reference
+        totals = compare(reference)
+        for name, metric in totals.items():
+            if not metric.weight or math.isfinite(metric.total):
+                continue
+            eligible = observed_frames(reference)
+
+            def fails(start: int, stop: int) -> bool:
+                selected = eligible.copy()
+                selected[:start] = False
+                selected[stop:] = False
+                item = compare({**reference, "frame_mask": selected}).get(name)
+                return item is not None and not math.isfinite(item.total)
+
+            row = failing_frame(len(eligible), fails)
+            location = self.task.frame_location(
+                getattr(reference, "selection", None), row, training=False
+            )
+            field = next(
+                family.observable
+                for family in self.profile.families
+                if name in (family.mae_key, family.rmse_key)
+            )
+            raise metric_failure(
+                name,
+                metric.total,
+                phase="full validation",
+                location=f"{location}, {field}",
+                symm_virial=self.symm_virial,
+            )
+        return totals
 
     def _predict_outputs(
         self,
@@ -238,7 +281,7 @@ class _ValidationModel:
             self._evaluators[fields] = execution.bind(
                 self.model,
                 execution.Request(tuple(sorted(fields))),
-                env.DEVICE,
+                execution.Target(env.DEVICE),
                 graph_method=getattr(self.model, "neighbor_graph_method", "dense"),
                 compile=self.compile_validation,
             )

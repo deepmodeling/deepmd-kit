@@ -462,9 +462,9 @@ def further_block_moments(
         Moments of the block, one tensor per degree, shaped as
         ``first_moments``.
     """
-    cutoff, state_knee, key_knee, amplitude_knee, logit_cap, null_floor = (
-        float(value) for value in record[:6].tolist()
-    )
+    cutoff, state_knee, key_knee, amplitude_knee, logit_cap, null_floor = record[
+        :6
+    ].unbind()
     channels = layout.channels
     lmax = layout.lmax
     node_count = invariants.shape[0]

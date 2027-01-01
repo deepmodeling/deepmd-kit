@@ -9,7 +9,6 @@ For compiler and toolkit selection, see [Build from source](install/install-from
 
 By default, Python uses a visible GPU when available and the CPU otherwise.
 Set `DEVICE=cpu` to select the CPU or `DEVICE=cuda` to require a GPU.
-PyTorch uses the name `cuda` for both CUDA and ROCm devices.
 
 The default GPU index is `LOCAL_RANK` in a distributed job and 0 otherwise.
 Set `DEVICE=cuda:1`, for example, to select the second visible GPU.
@@ -17,7 +16,7 @@ An unavailable device or an out-of-range index raises an error.
 A compiled `.pt2` file requires its target device.
 :::
 
-Use `CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` to limit the devices
+Use `CUDA_VISIBLE_DEVICES` to limit the devices
 visible to each job. `OMP_NUM_THREADS` sets the OpenMP thread count.
 Allocate threads per process when sharing a node. See
 [CPU threads and distributed jobs](troubleshooting/howtoset_num_nodes.md).
@@ -158,7 +157,7 @@ Set the precision of float32 matrix multiplications controlled by
 PyTorch on the GPU. CPU evaluation uses the host process's precision.
 Values `0`, `1` and `2` select `highest`, `high` and `medium`.
 Setting `validating.tf32_infer` to true selects level `1`. Choose the
-level before opening a `.pt` checkpoint or a `.pte` program. For a
+level before opening a `.pt` checkpoint. For a
 compiled `.pt2` package, choose the level before freezing. Generated kernels
 retain the selected precision. External BLAS calls still use the host
 process's setting. PyTorch applies this setting process-wide, including
@@ -222,23 +221,11 @@ package do not read this setting.
 
 ## Load native libraries
 
-These settings apply to C and C++ clients, including
-[LAMMPS](third-party/lammps-command.md). Separate path entries with
-`:` on Unix and `;` on Windows.
-
-:::{envvar} DP_BACKEND_PLUGIN_PATH
-
-List directories containing the model runtime (`libdeepmd_runtime.so`
-on Linux). The SDK searches them before the directory containing
-`libdeepmd_cc` and the system library path. See
-[model runtime](inference/cxx.md#model-runtime).
-:::
-
-:::{envvar} DP_PLUGIN_PATH
-
-List the full filenames of additional operator libraries. To load the
-LAMMPS pair styles, use [LAMMPS plugin discovery](install/install-lammps.md#load-the-pair-styles).
-:::
+Use the [SDK runtime](inference/cxx.md#model-runtime) with the
+matching LibTorch installation. Confirm the resolved library paths
+inside the job environment. For LAMMPS, follow
+[plugin discovery](install/install-lammps.md#load-the-pair-styles)
+to load the pair styles.
 
 ## Diagnose execution
 

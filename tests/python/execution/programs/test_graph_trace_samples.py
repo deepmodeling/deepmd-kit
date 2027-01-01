@@ -18,9 +18,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.records import (
-    serialize_model,
-)
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
@@ -290,8 +287,10 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
         env,
     )
 
-    from ...export.export_helpers import (
-        trace_model,
+    from ...support.tracing import (
+        graph_example,
+        graph_shapes,
+        trace_graph,
     )
 
     config = {
@@ -313,17 +312,17 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(edge_force_virial, "op_available", lambda: False)
     monkeypatch.setenv("DP_TRITON_INFER", "0")
     monkeypatch.setenv("DP_CUTILE_INFER", "0")
-    lower = trace_model(
-        serialize_model(model, config),
-        lower_kind="graph",
-        do_atomic_virial=True,
-        aoti=True,
+    sample = graph_example(
+        model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
     )
-    assert lower.metadata["graph_source_csr"] is False
-    # The physical selection widths remain available to C++ readers.
-    assert lower.metadata["sel"] == model.get_sel()
-    assert "graph_selection_limit" not in lower.metadata
-    loaded = lower.program.module()
+    traced = trace_graph(model, sample, do_atomic_virial=True)
+    loaded = torch.export.export(
+        traced,
+        sample.tensor_args(magnetic=False),
+        dynamic_shapes=graph_shapes(sample),
+        strict=False,
+        prefer_deferred_runtime_asserts_over_guards=True,
+    ).module()
     for nframes, nloc in ((1, 1), (1, 4), (3, 8)):
         coord, atype, box = sample_geometry(
             model,

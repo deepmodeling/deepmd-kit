@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.native_ci
 def test_masked_ragged_assembly() -> None:
     """Interior masks affect both endpoints and the source magnetic reduction."""
     # Nine virial components per frame exceed the CUDA grid-y limit. In each
@@ -75,6 +76,7 @@ def test_masked_ragged_assembly() -> None:
     torch.testing.assert_close((plain, virial), (force, frame), atol=0, rtol=0)
 
 
+@pytest.mark.native_ci
 def test_spin_gradient_on_empty_edges() -> None:
     """A rank-two empty cotangent still produces one magnetic force per node."""
     counts = torch.tensor([2], device=DEVICE)
@@ -108,6 +110,7 @@ def test_spin_gradient_on_empty_edges() -> None:
             )
 
 
+@pytest.mark.native_ci
 def test_compact_assembly_ignores_guards() -> None:
     """A compact graph excludes the storage suffix using its row pointers alone."""
     index = torch.tensor([[2, 0, 0, 2, 0, 0, 0], [0, 0, 1, 2, 2, 0, 0]], device=DEVICE)
@@ -169,6 +172,7 @@ def test_compact_assembly_ignores_guards() -> None:
         assert actual[3].shape == (0,)
 
 
+@pytest.mark.native_cpu_ci
 @pytest.mark.skipif(backend_device_type() != "cpu", reason="CPU CSR validation")
 def test_build_graph_csr_rejects_unsorted_destinations() -> None:
     """The optimized CSR builder rejects an invalid destination ordering."""
@@ -183,6 +187,7 @@ requires_training_graph = pytest.mark.skipif(
 )
 
 
+@pytest.mark.cuda_ci
 @requires_training_graph
 def test_training_graph_reference_and_halo_rows() -> None:
     """Only owned sites feed the outputs and subtract their type references."""
@@ -257,6 +262,7 @@ def test_training_graph_reference_and_halo_rows() -> None:
             )
 
 
+@pytest.mark.cuda_ci
 @requires_training_graph
 def test_training_graph_condition_axes() -> None:
     """Expanding isolated references preserves both electronic state axes."""
@@ -280,6 +286,7 @@ def test_training_graph_condition_axes() -> None:
         assert nodes(*args, state.new_empty(0), None, 3, 3)[-1].shape == (0,)
 
 
+@pytest.mark.cuda_ci
 @requires_training_graph
 @pytest.mark.parametrize(
     ("unique", "offset"),
@@ -312,6 +319,7 @@ def test_training_graph_pair_indices(unique: int, offset: int) -> None:
         torch.testing.assert_close(states[edge], node[dst])
 
 
+@pytest.mark.cuda_ci
 @requires_training_graph
 @pytest.mark.parametrize("offset", [0, 65536])
 def test_training_graph_rejects_invalid_indices(offset: int) -> None:

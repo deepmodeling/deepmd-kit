@@ -275,7 +275,7 @@ def test_finetune_random_fitting_keeps_target_fitting_net() -> None:
     updated, links = _rules(
         pretrained,
         target,
-        model_branch="RANDOM",
+        source_task="RANDOM",
         change_model_params=True,
     )
 
@@ -342,10 +342,11 @@ def test_reserved_pretrained_alias_cannot_redirect_finetuning(alias: str) -> Non
             "ice": {**target, "model_branch_alias": [alias]},
         }
     }
-    with pytest.raises(ValueError, match="RANDOM"):
-        _rules(source, target, model_branch="RANDOM")
-    _, links = _rules(source, target, model_branch="ice")
-    assert links["Default"].model_branch == "ice"
+    for requested in ("RANDOM", alias.lower()):
+        with pytest.raises(ValueError, match="RANDOM is both"):
+            _rules(source, target, source_task=requested)
+    _, links = _rules(source, target, source_task="ice")
+    assert links["Default"].source_task == "ice"
 
 
 def test_finetune_keeps_default_chg_spin_off_unconditioned_targets() -> None:
@@ -375,7 +376,7 @@ def test_finetune_names_single_task_pretrained_by_task() -> None:
     assert not links["omol25"].resuming
     assert not links["omol25"].random_fitting
     assert links["matpes"].random_fitting
-    assert {link.model_branch for link in links.values()} == {"Default"}
+    assert {link.source_task for link in links.values()} == {"Default"}
 
 
 def test_finetune_rejects_unknown_pretrained_task() -> None:
@@ -393,7 +394,7 @@ def test_finetune_rejects_unknown_branch_from_single_task() -> None:
         _rules(
             _model_config(["O", "H"]),
             _model_config(["O", "H"], descriptor_sel=[1, 1]),
-            model_branch="typo",
+            source_task="typo",
         )
 
 
@@ -424,14 +425,14 @@ def test_finetune_handles_multitask_resume_branch_and_random() -> None:
     source_before, target_before = deepcopy(pretrained), deepcopy(target)
     updated, links = _rules(pretrained, target)
     assert pretrained == source_before and target == target_before
-    assert links["task_e"].model_branch == "task_b"
+    assert links["task_e"].source_task == "task_b"
     assert updated["model_dict"]["task_e"]["descriptor"]["sel"] == [4, 4]
     assert links["task_a"].resuming
-    assert links["task_a"].model_branch == "task_a"
+    assert links["task_a"].source_task == "task_a"
     assert not links["task_c"].resuming
-    assert links["task_c"].model_branch == "task_b"
+    assert links["task_c"].source_task == "task_b"
     assert not links["task_c"].random_fitting
-    assert links["task_d"].model_branch == "task_a"
+    assert links["task_d"].source_task == "task_a"
     assert links["task_d"].random_fitting
     assert updated["model_dict"]["task_c"]["descriptor"]["sel"] == [4, 4]
     assert updated["model_dict"]["task_d"]["descriptor"]["sel"] == [8, 16]
@@ -440,17 +441,19 @@ def test_finetune_handles_multitask_resume_branch_and_random() -> None:
     # A Default alias is an explicit selection, never the implicit backbone.
     plain = _model_config(["O", "H"])
     _, ordinary = _rules(pretrained, plain)
-    assert ordinary["Default"].model_branch == "task_a"
+    assert ordinary["Default"].source_task == "task_a"
     assert ordinary["Default"].random_fitting
     plain["finetune_head"] = "task_a"
-    _, selected = _rules(pretrained, plain, model_branch="Default")
-    assert selected["Default"].model_branch == "task_b"
+    resolved, selected = _rules(pretrained, plain, source_task="Default")
+    assert resolved["finetune_head"] == "Default"
+    assert plain["finetune_head"] == "task_a"
+    assert selected["Default"].source_task == "task_b"
     assert not selected["Default"].random_fitting
     with pytest.raises(ValueError, match="finetune_head"):
         _rules(pretrained, {**plain, "finetune_head": 0})
 
     with pytest.raises(ValueError, match="Multi-task fine-tuning"):
-        _rules(pretrained, target, model_branch="task_a")
+        _rules(pretrained, target, source_task="task_a")
 
 
 def test_finetune_accepts_compatible_native_spin_transfers() -> None:
@@ -576,7 +579,7 @@ def test_finetune_rule_keeps_the_pretrained_moe() -> None:
     for config in (pretrained, target):
         config["fitting_net"]["moe"] = {"n_experts": 2}
     remapped, _ = _rules(
-        pretrained, target, model_branch="RANDOM", change_model_params=True
+        pretrained, target, source_task="RANDOM", change_model_params=True
     )
     for region in ("descriptor", "fitting_net"):
         assert remapped[region]["moe"]["element"] == ["O", "H"]

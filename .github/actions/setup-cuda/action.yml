@@ -1,42 +1,26 @@
-name: Set up CUDA
-description: Install the CUDA compiler for CPU builds or the full toolkit for GPU tests.
+name: Prepare the target CUDA compiler
+description: Install the toolkit selected by the release manifest on an Ubuntu builder.
 inputs:
-  compiler:
-    description: Compiler-only version for Ubuntu 22.04. Leave empty to select a toolkit for the runner GPU.
-    default: ""
+  target:
+    description: NVIDIA distribution name
+    required: true
 runs:
   using: composite
   steps:
-    - name: Install CUDA
+    - name: Install the specified CUDA toolkit
       shell: bash
       env:
         DEBIAN_FRONTEND: noninteractive
-        COMPILER: ${{ inputs.compiler }}
+        TARGET: ${{ inputs.target == 'cuda-wide' && 'cu130' || inputs.target }}
       run: |
-        if [[ -n $COMPILER ]]; then
-          os_name=ubuntu2204
-          toolkit=$COMPILER
-          version=${toolkit/./-}
-          packages=("cuda-cudart-dev-$version" "cuda-nvcc-$version" "cuda-cccl-$version")
-        else
-          os_name="ubuntu$(lsb_release -rs | tr -d '.')"
-          toolkit=$(tools/ci/cuda_version.sh)
-          packages=("cuda-toolkit-${toolkit/./-}" "cudnn9-cuda-${toolkit%%.*}")
-        fi
-        if ! command -v wget >/dev/null; then
-          sudo apt-get update
-          sudo apt-get install -y wget
-        fi
+        toolkit=$(python -c 'import os, tomllib; print(tomllib.load(open("tools/release/targets.toml", "rb"))[os.environ["TARGET"]]["cuda"])')
+        platform="ubuntu$(lsb_release -rs | tr -d '.')"
         keyring="$RUNNER_TEMP/cuda-keyring.deb"
-        wget -O "$keyring" "https://developer.download.nvidia.com/compute/cuda/repos/${os_name}/x86_64/cuda-keyring_1.1-1_all.deb"
+        curl -fLsS --retry 3 -o "$keyring" "https://developer.download.nvidia.com/compute/cuda/repos/$platform/x86_64/cuda-keyring_1.1-1_all.deb"
         sudo dpkg -i "$keyring"
         sudo apt-get update
-        sudo apt-get -y install "${packages[@]}"
+        sudo apt-get -y install "cuda-toolkit-${toolkit/./-}"
         cuda="/usr/local/cuda-$toolkit"
         "$cuda/bin/nvcc" --version
         echo "CUDA_HOME=$cuda" >> "$GITHUB_ENV"
-        echo "CUDA_VERSION=$toolkit" >> "$GITHUB_ENV"
         echo "$cuda/bin" >> "$GITHUB_PATH"
-        if [[ -z $COMPILER ]]; then
-          echo "LD_LIBRARY_PATH=$cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-        fi

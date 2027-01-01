@@ -9,13 +9,16 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd.deploy.package import (
+    inspect,
+)
+
 from ..launch import (
     read_force_dump,
     run_lmp,
 )
 from ..models import (
     MODEL_DIR,
-    model_metadata,
 )
 
 
@@ -38,7 +41,7 @@ def test_explicit_cuda_device(
         pytest.skip("requires two visible CUDA devices")
     model = MODEL_DIR / filename
     assert model.is_file(), model
-    species = model_metadata(model)["type_map"][0]
+    species = inspect(model).type_map[0]
     spin = style == "dpa4spin/kk"
     energies = []
     forces = []

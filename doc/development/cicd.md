@@ -1,108 +1,168 @@
 # Reproduce a CI check
 
-Find the candidate commit and the selected jobs in the
-[validation workflow](https://github.com/deepmodeling/deepmd-kit/actions/workflows/ci.yml).
-A documentation-only change can skip the build and test suites. To inspect
-the selection for a committed change, run the following from the repository
-root. Replace `HEAD~1` with the base commit of the change.
+Start with the candidate SHA, workflow run and attempt. The
+[validation workflow](https://github.com/deepmodeling/deepmd-kit/actions/workflows/ci.yml)
+saves these together with the Git tree, selected consumers, test files and
+required cases in `plan.json`. To inspect the selection locally, check out
+the candidate and supply its base commit from the repository root.
 
 ```bash
-python tools/ci/changes.py HEAD~1 HEAD
+python -m tools.ci.plan HEAD~1 --output plan.json
 ```
 
-The result `full=true` selects Python, native, SDK and package validation.
-An unknown base also selects full validation. The **Validation summary**
-lists the suites in this workflow and their outcomes. A selected suite must
-succeed. An unselected suite must be skipped. For a full run, the
-**Container image** check builds from the validated Linux x86-64 wheel
-after the summary succeeds. Publication requires a successful image build.
-The merge queue checks **CUDA tests** independently of the image build.
+An empty or unverifiable comparison selects the full checks available
+to the event. A change confined to unbundled documentation runs a strict
+Sphinx build and checks links. Changes to installation instructions,
+examples, packaged guides and shared interfaces also exercise their
+consumers. A DPA-ADAPT-only change retains the portable science and
+application checks.
 
-## Choose a check
+Maintainers request accelerator checks in the upstream repository by
+applying the `Test CUDA` label to a pull request. Request another run after
+pushing changes. A manual run and the merge queue use the same planner.
+A manual request exercises both NVIDIA distributions. Documentation-only
+merge groups can omit them. For a label event, verify the candidate SHA in
+the plan. A successful CPU job gives no evidence about CUDA execution.
 
-Use an existing job when it exercises the failure. Check a new dependency
-version locally with the affected workload. Add a matrix entry when it
-covers a distinct build path, runtime behavior or published artifact.
+## Follow a distribution
 
-- **Python** tests the source distribution in an environment without
-  PyTorch, then builds the CPU test wheel from the same archive.
-- **Native** runs CTest, distributed tests and simulation clients. The
-  CPU LeakSanitizer build runs its own CTest selection.
-- **SDK** builds standalone clients with CPU PyTorch. Clang checks the
-  CPU build, CUDA 12.8 compiles with CMake's `all` architecture setting
-  and ROCm uses HIP. The release toolkit uses `all-major`.
-- **C package** checks the archived libraries with a separately installed
-  CPU LibTorch and builds external clients from the archive.
-- **Wheels** installs and tests each platform's release wheel.
-- **CUDA** runs on a separate trigger. It tests the extended and default
-  native kernels and compiles training without native extensions.
+Each invocation of `target.yml`
+starts consumers from its own build. The portable wheel and the independent
+CPU SDK both start from the checked source distribution. Each NVIDIA wheel
+builds directly from the selected revision with its own matched compiler
+and PyTorch build. Its SDK comes from the same native link. The source
+builds for CPU operators and extended CUDA shapes stay separate from the
+release files.
 
-## Reproduce a Python shard
-
-The Python job collects test IDs and records their assignment in `plan.json`.
-A new collection invalidates the old plan immediately. Only a successful
-collection produces a usable plan.
-Each shard installs the matching wheel and checks its collection against
-that plan before execution.
-
-To investigate an individual failure, install the same wheel and test
-dependencies. Run `python -m pytest -q -rs` with the failing test ID from
-the checkout root, or use an absolute test path in a scratch directory
-for tests that write files. Match the job's device and environment.
-
-To check the assignment itself, run this small two-shard example from the
-checkout root in a development environment.
+The distribution checks and the Linux ARM64 source check use one thread
+per CPU pool in each process. Set the same limits before reproducing a
+job. DeePMD configures PyTorch's thread pools independently of OpenMP
+and MKL.
 
 ```bash
-root="$PWD"
-work=$(mktemp -d) &&
-cd "$work" &&
-mkdir plan &&
-split="$root/tools/ci/ci_split.py" &&
-suite="$root/tests/python/cli/test_argument_parser.py" &&
-python "$split" collect plan 2 "$suite" -q &&
-python "$split" run plan 1 "$suite" -q &&
-python "$split" run plan 2 "$suite" -q &&
-python "$split" merge plan
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export DP_INTRA_OP_PARALLELISM_THREADS=1 DP_INTER_OP_PARALLELISM_THREADS=1
 ```
 
-Keep the pytest arguments identical for collection and execution. The
-number after the plan directory sets the maximum shard count for `collect`
-and the one-based shard index for `run`. Tests sharing a module fixture
-stay together. A small selection can therefore produce fewer shards than
-requested. Run each group listed in `plan/plan.json` once. The merge
-checks coverage against the plan and reports passes, skips, durations
-and the reasons for any modules skipped during collection.
+For a failed installation, download the matching package artifact, including
+`artifact.json`, and compare its SHA-256 with the downloaded file. Inspect
+the default installation's `requirements.txt` for the exact dependencies.
+Compare the recorded system, machine, Python, Torch and installed version
+for default and offline installations. The Linux ARM64 job reports the
+source distribution it built and the architecture of its installation.
+In a fresh environment with all of those wheels available locally, verify
+the offline installation and run the installed water workflow.
 
-Inspect `plan/shard-*.json` for skip reasons and `plan/plan.json` for
-modules skipped during collection. A missing test ID can indicate a
-changed dependency or a different test selection. Recollect after
-resolving the difference.
+```bash
+python -m pip install --no-index --only-binary=:all: --find-links wheels \
+    --require-hashes -r requirements.txt
+python -m pip check
+python -I tests/integration/packaging/check_water.py
+```
 
-## Check the build and device
+The water check uses independent working directories for both model families.
+It compares training and prediction from the presets and the explicit
+inputs, checks the reported errors against the labeled frames and exercises
+restart. On NVIDIA hardware the separate kernel and neighbor checks require
+the official wheel. Extended development kernels cannot qualify that wheel.
 
-For a [native test](cmake.md), compare the SDK, runtime and generated
-models with the failing job. A coverage build, a sanitizer build and a
-release build use different compiler settings. Reproduce the configuration
-that failed.
+## Reproduce a scientific test
 
-In the upstream repository, a maintainer requests
-[CUDA tests](https://github.com/deepmodeling/deepmd-kit/actions/workflows/cuda.yml)
-on a pull request with the `Test CUDA` label. Request a fresh run after
-pushing another commit. The merge queue runs the same check automatically.
-A documentation-only merge group may skip all three GPU workloads.
-A manual run of the full CI workflow includes CUDA. Inspect the Python,
-native and compiled training jobs for the requested revision. For distributed
-tests, check the rank count and each process's device. A skipped job
-provides no evidence for its hardware path.
+Install the same wheel and test dependencies in a clean environment.
+Use the same device, precision and process count as the job. For a single
+failure, pass the full pytest node ID printed in the report. To repeat the
+entire portable scientific suite, put the original plan and its matching
+wheel in the checkout and select a fresh evidence directory.
 
-Put Python MPI cases in `tests/integration/mpi/`. Mark them with `mpi` and
-the appropriate `mpi_cpu` or `mpi_cuda` marker. The MPI step in each regular
-native job runs four ranks and requires a different GPU for each CUDA rank. Keep non-MPI multi-GPU
-checks in `tests/integration/distributed/`, such as the two-device Vesin
-test in `test_vesin.py`.
+```bash
+export DEVICE=cpu
+python -m tools.ci.shards test --plan plan.json --target portable \
+    --artifact dist/*.whl --suite scientific --output evidence
+```
 
-For a packaging change, inspect the installed wheel's metadata, entry
-points and native libraries from outside the checkout. Exercise the
-affected command in a fresh environment. For an SDK change, build and
-run an [external client](cmake.md#verify-an-installed-sdk).
+Use only one wheel in `dist/`. The collector checks the checkout, import
+origins and installed bytes. It records the unfiltered cases and marker
+selection before execution. Collection errors, skipped requirements and
+expected failures prevent acceptance. Give a new ordinary test an explicit
+device marker when execution depends on a particular build. Keep MPI,
+distributed training and simulation hosts in their dedicated integration
+directories.
+
+Without comparable history the suite runs in one process. With
+`--history history.json --slots 2`, the scheduler can put whole files on
+different workers if the predicted saving exceeds the measured overhead
+and variation. To run a partition after a collection-only pass, use its
+one-based number and original assignment. Each worker writes separately.
+
+```bash
+python -m tools.ci.shards run --plan plan.json --target portable \
+    --artifact dist/*.whl --suite scientific --assignment evidence/assignment.json \
+    --shard 1 --output worker-1
+```
+
+The repository variables `CPU_TEST_SLOTS` and `GPU_TEST_SLOTS` give the
+available scientific worker counts after reserving multi-device work.
+The planner divides the available slots among simultaneous suites.
+`NCCL_RUNNERS` and `MPI_GPU_RUNNERS` accept JSON lists of runner labels for
+two-device and four-device hosts. Runners must reserve the required devices
+together. Compare setup, queue time, slowest worker and total worker time
+for the same hardware and tests before changing capacity.
+
+## Check native programs and hosts
+
+Run the CTest registration and execution check on a configured build
+with tests enabled.
+
+```bash
+tools/ci/test_cc_local.sh build/native
+```
+
+For installed CPU tests, configure the standalone `tests/cpp` project
+with `-DDEEPMD_TEST_PROGRAMS=<directory>` pointing at a fresh directory
+containing the unpacked `api-` artifacts from the same attempt. Each CPU
+model group has one independent freezing job. Pass `--programs` to the registration check to require the
+frame, tensor, condition, spin and exclusion cases. The CPU LAMMPS job
+uses those same programs. Each model group includes checksums for its
+programs and numerical references. The producer records the declared
+device, layout, boundary and outputs of each deployment entry.
+
+For a client failure, compare the relocated SDK, loaded library and actual
+deployment files. The SDK producer records its installation digest and
+native build ID. Linux client jobs check the dynamic loader's initialization
+records for each required executable or plugin and report the loaded
+library digest. The C client, i-PI and the CPU LAMMPS migration test
+use the same trained reference.
+The four-rank C++ client and the CPU LAMMPS plugin both load the same
+periodic pair program. The Kokkos migration case uses a separate CUDA
+program. The plugin builds against its matching host. The LAMMPS and
+i-PI jobs use the same collection and execution checks as the scientific
+suites. A missing migration case, a skipped test or an interrupted host
+process fails the attempt. MPI checks compare the ordered collection
+across all four ranks and require a separate GPU for each CUDA rank.
+Inspect the root report and the three peer directories for individual
+results. The summary counts each collective once.
+
+The CUDA builder needs no device. Each NVIDIA SDK runs
+the C API deviation checks on a GPU after installation, including stream
+capture and results with invalid rows. For each Linux wheel, use the
+checkpoint from its default installation to freeze a program on the
+target device. Compare the SDK client's energy, forces and virial for
+one water molecule with the CPU source prediction. The CUDA client
+also checks delayed stream reads and caller-supplied output buffers.
+
+## Verify a release
+
+The release workflow in `publish.yml`
+calls validation for a protected project tag matching `VERSION`. The global
+check compares the selected jobs, source identity, original files, installation
+and host evidence, test assignments and completed cases. Development builds
+stay out of the approval list. After a failed validation, rerun the complete
+attempt so every report refers to one batch.
+
+Only the PyPI job receives the token permission to publish the source
+distribution and portable wheel. Only the project release job can attach
+the NVIDIA wheels. Each job rechecks remote files on every attempt and
+uploads only missing originals. An existing name with different contents
+stops publication. If an upload fails after its first file, retry the failed
+publisher using the same qualified batch. The final checks download the
+public copies and compare their hashes with the approved files.

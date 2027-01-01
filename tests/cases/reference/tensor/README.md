@@ -1,6 +1,6 @@
 # Dipole and polarizability reference
 
-`case.json` contains one periodic water frame and float64 predictions from the CPU PyTorch models at `ff78ea25652927d55a888ba6c433073aba02a125` (PyTorch 2.13.0, NumPy 2.3.5). The two model files contain portable array records, including the model definitions, weights and normalization statistics. Decode each file with `decode_model_record` and load it with `deserialize_export_model`.
+`case.json` contains one periodic water frame and float64 predictions from the CPU PyTorch models at `ff78ea25652927d55a888ba6c433073aba02a125` (PyTorch 2.13.0, NumPy 2.3.5). The two model files contain portable array records, including the model definitions, weights and normalization statistics. Decode the `model` arrays with `read_weights` from `tests.cases.reference.weights`, load the weights with `BaseModel.deserialize` and restore the recorded neighborhood rule.
 
 ## Reproduce the models
 
@@ -21,7 +21,7 @@ Coordinates and cell rows are in Å. Add one leading frame axis for batched call
 | `virial`                         | (3, 9)                   | Negative deformation derivative of each global dipole component           |
 | `atom_virial`, `extended_virial` | (3, 6, 9), (3, 11, 9)    | Atomic contributions to the virial in the same matrix order               |
 
-For `DeepTensor.eval_full(atomic=True)`, compare `global_dipole`, `force`, `virial`, `dipole` and `atom_virial` in that order. The derivative arrays here follow the public component-first layout. Swap the site and component axes of the model's derivative arrays before comparison. Reshaping alone interleaves components from different atoms. Sum extended derivatives by `mapping` to recover local derivatives. The atomic virials sum to `virial`.
+For a prediction session, compare `dipole_force`, `dipole_virial` and `dipole_atom_virial` with `force`, `virial` and `atom_virial`, respectively. Flatten the two Cartesian axes of each virial before comparison. The derivative arrays here follow the public component-first layout. Swap the site and component axes of the model's derivative arrays before comparison. Reshaping alone interleaves components from different atoms. Sum extended derivatives by `mapping` to recover local derivatives. The atomic virials sum to `virial`.
 
 For a deformation matrix F, transform both coordinates and cell rows by right multiplication with Fᵀ. The virial entry at row i, column j is the negative derivative with respect to Fᵢⱼ at the identity. Central differences of all coordinates and deformation entries with steps `1e-5` and `5e-6` check the sign and axis order. Use Å for coordinate steps and dimensionless increments for deformation.
 

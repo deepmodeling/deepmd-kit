@@ -57,6 +57,55 @@ def test_deviation_preserves_model(tmp_path: Path) -> None:
     assert model.read_bytes() == original
 
 
+def test_deviation_protects_active_log(
+    tmp_path: Path, water_data: dict[str, Path]
+) -> None:
+    """A hard link to the host log cannot serve as an ensemble report."""
+    log = tmp_path / "host.log"
+    log.touch()
+    output = tmp_path / "report.out"
+    output.hardlink_to(log)
+    model = MODELS["deepmd"]
+    run_lmp(
+        tmp_path,
+        [
+            f"log {log}",
+            *atomic_lammps_commands(water_data["metal"]),
+            f"pair_style deepmd {model} {model} out_file {output} out_freq 1",
+            "pair_coeff * *",
+            "run 0",
+        ],
+        diagnostic="refers to an active LAMMPS output stream",
+    )
+    assert "# step devi_v" not in log.read_text()
+
+
+@pytest.mark.parametrize("tensor", [False, True], ids=["pair", "tensor"])
+def test_required_type_pair_excluded(
+    tmp_path: Path, water_data: dict[str, Path], tensor: bool
+) -> None:
+    """A full list still misses required neighbors after a host exclusion."""
+    commands = [
+        *atomic_lammps_commands(water_data["metal"]),
+        "neigh_modify exclude type 1 2",
+    ]
+    if tensor:
+        commands.extend(
+            [
+                "pair_style zero 4.0",
+                "pair_coeff * *",
+                f"compute dipole all deeptensor/atom {MODEL_DIR / 'deeptensor_dipole.pt2'}",
+            ]
+        )
+    else:
+        commands.extend([f"pair_style deepmd {MODELS['deepmd']}", "pair_coeff * *"])
+    run_lmp(
+        tmp_path,
+        [*commands, "run 0"],
+        diagnostic="removes required DeePMD type pair 1 2",
+    )
+
+
 @pytest.mark.parametrize("compute_first", [False, True])
 def test_deviation_protects_tensor_model(
     tmp_path: Path, water_data: dict[str, Path], compute_first: bool
@@ -85,11 +134,16 @@ def test_deviation_protects_tensor_model(
 
 @pytest.mark.parametrize(
     "case",
-    ["model", pytest.param("default", marks=pytest.mark.mpi), "distinct", "single"],
+    [
+        "model",
+        pytest.param("default", marks=[pytest.mark.mpi, pytest.mark.cpu_ci]),
+        "distinct",
+        "single",
+    ],
 )
 def test_hybrid_deviation_paths(tmp_path: Path, oxygen_data: Path, case: str) -> None:
     """All substyles declare their inputs before any report can replace a file."""
-    model = MODELS["deepmd"]
+    model = MODEL_DIR / "domain.pt2" if case == "default" else MODELS["deepmd"]
     other = tmp_path / "other.pt2"
     original = model.read_bytes()
     other.write_bytes(original)
@@ -136,20 +190,10 @@ def test_hybrid_deviation_paths(tmp_path: Path, oxygen_data: Path, case: str) ->
 @pytest.mark.parametrize(
     ("style", "options", "message"),
     [
-        ("deepmd", "relative -1", "relative requires a finite nonnegative level."),
+        ("deepmd", "relative -1", "relative requires a finite positive level."),
+        ("deepmd", "relative_v 0", "relative_v requires a finite positive level."),
         ("deepmd", "relative", "relative requires a force level."),
         ("deepspin", "relative_v atomic", "relative_v requires a virial level."),
-        (
-            "deepspin",
-            "virtual_len atomic",
-            "virtual_len expects 1 numeric value per spin type, got 0.",
-        ),
-        (
-            "deepmd",
-            "spin_norm 0.4",
-            "Illegal spin_norm, the model carries its spin parameters and takes "
-            "no spin_norm option",
-        ),
         (
             "deepspin",
             "fparam_from_fix bath",
@@ -178,8 +222,7 @@ def test_deepspin_accepts_complete_option_values() -> None:
     """Keep the valid combined option path covered alongside negative cases."""
     _run_lammps(
         "units metal",
-        f"pair_style deepspin {MODELS['deepspin']} relative 1.0 relative_v 2.0 "
-        "virtual_len 0.4 spin_norm 1.2737 atomic",
+        f"pair_style deepspin {MODELS['deepspin']} relative 1.0 relative_v 2.0 atomic",
     )
 
 
@@ -255,7 +298,7 @@ def test_pair_deepmd_rejects_spin_atoms(tmp_path: Path, kokkos: bool) -> None:
         "pair_coeff * *",
         "run 0",
     ]
-    diagnostic = f"ERROR: Pair style {style} does not support spin atoms."
+    diagnostic = "ERROR: Use deepmd for ordinary atoms and deepspin or dpa4spin with atom_style spin."
     if kokkos:
         run_lmp(tmp_path, commands, kokkos=kokkos_options(1), diagnostic=diagnostic)
     else:
@@ -353,27 +396,3 @@ def test_deeptensor_requires_neighbor_list(water_data: dict[str, Path]) -> None:
         extract=("tensor", 1, 2),
         diagnostic="Compute deeptensor/atom requires run 0 before extraction",
     )
-
-
-@pytest.mark.parametrize(
-    "mode", ["relative", pytest.param("relative_v", marks=pytest.mark.mpi)]
-)
-def test_relative_deviation_zero_denominator(tmp_path: Path, mode: str) -> None:
-    model = MODELS["deepmd"]
-    run_lmp(
-        tmp_path,
-        [
-            "units metal",
-            "region box block 0 20 0 20 0 20",
-            "create_box 2 box",
-            "create_atoms 1 single 5 5 5",
-            "mass * 16",
-            f"pair_style deepmd {model} {model} {mode} 0 out_freq 1 atomic",
-            "pair_coeff * *",
-            "run 0",
-        ],
-        ranks=2 if mode == "relative_v" else 1,
-        diagnostic="Zero denominator in relative model deviation.",
-    )
-    (header,) = (tmp_path / "model_devi.out").read_text().splitlines()
-    assert header.startswith("#")

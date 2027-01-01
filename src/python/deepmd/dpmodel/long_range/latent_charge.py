@@ -37,6 +37,9 @@ from deepmd.dpmodel.neighbor.graph import (
     k_grid_bounds_of_cells,
     segment_sum,
 )
+from deepmd.dpmodel.neighbor.graph.pair_graph import (
+    DomainPairs,
+)
 from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
     validate_k_grid_bounds,
 )
@@ -148,8 +151,8 @@ class LatentChargeLongRange(BaseLongRange):
         Periodic records without a mode use ``"ragged"``, which enumerates
         wave numbers within each frame's cutoff. The ``"fixed"`` mode shares
         an integer grid and warns when it truncates a frame's wave numbers
-        at the grid bounds. Frozen models use a mesh for every periodic
-        frame. Nonperiodic frames use the direct sum.
+        at the grid bounds. The PME grid follows each physical frame's
+        cell. Nonperiodic frames use the direct sum.
     k_grid_bounds
         The per-axis integer bounds :math:`n_d^{max}` of the fixed grid, in
         place of the data statistics; only meaningful with
@@ -168,6 +171,7 @@ class LatentChargeLongRange(BaseLongRange):
         Requires ``periodic=True``.
     """
 
+    periodic_geometry: Callable[[Array, Array], Any] | None = None
     charge_fitting_cls = LatentChargeFitting
     kernel_cls = BaseInteractionKernel
 
@@ -247,8 +251,7 @@ class LatentChargeLongRange(BaseLongRange):
             bounds = None
         set_buffer(self, "k_grid_bounds", bounds)
         set_buffer(self, "charge_state", None)
-        # The mesh of a periodic frame, on which training in the "pme" mode
-        # and every frozen model evaluate the reciprocal sum.
+        # The spacing and interpolation order apply to each periodic frame.
         if not self.periodic and (pme_spacing is not None or pme_order is not None):
             raise ValueError("`pme_spacing` and `pme_order` require `periodic=True`")
         self.pme_order = (
@@ -425,12 +428,15 @@ class LatentChargeLongRange(BaseLongRange):
             params["bounds"] = to_numpy_array(self.k_grid_bounds)
         return {K_GRID: params}
 
+    def _reciprocal_topology(self) -> str:
+        return PME_MESH if self.k_grid_mode == "pme" else K_GRID
+
     def required_topologies(self) -> tuple[str, ...]:
-        if self.periodic:
-            if self.k_grid_mode == "pme":
-                return (ALL_PAIRS, PME_MESH)
-            return (ALL_PAIRS, K_GRID)
-        return (ALL_PAIRS,)
+        if not self.periodic:
+            return (ALL_PAIRS,)
+        if self.periodic_geometry is not None:
+            return (self._reciprocal_topology(),)
+        return (ALL_PAIRS, self._reciprocal_topology())
 
     def uses_charge_spin(self) -> bool:
         # A folded state stands in for the condition.
@@ -485,7 +491,13 @@ class LatentChargeLongRange(BaseLongRange):
     ) -> Array:
         xp = array_api_compat.array_namespace(descriptor)
         n = descriptor.shape[0]
-        pairs = topologies[ALL_PAIRS]
+        pairs = topologies.get(ALL_PAIRS)
+        if isinstance(pairs, DomainPairs):
+            geometry = pairs.positions
+        elif pairs is not None:
+            geometry = pairs.vec
+        else:
+            geometry = topologies[self._reciprocal_topology()].coord
         frame_id = frame_id_from_n_node(n_node, n_total=n)
         charge = self._initial_charge(
             descriptor,
@@ -496,24 +508,44 @@ class LatentChargeLongRange(BaseLongRange):
             fparam,
             aparam,
             charge_spin,
-            pairs.vec.dtype,
+            geometry.dtype,
+            frame_sum=pairs.exchange.frame_sum
+            if isinstance(pairs, DomainPairs)
+            else None,
         )
-        energy = self._pair_branch(charge, pairs, n)
+        if isinstance(pairs, DomainPairs):
+            return self._domain_energy(charge, atype, pairs)
+        energy = None if pairs is None else self._pair_branch(charge, pairs, n)
         if self.periodic:
-            operator = prepare_reciprocal(
+            reciprocal = self.reciprocal_energy(
+                xp.astype(charge, xp.float64, copy=False),
                 topologies,
-                self.k_grid_mode,
                 frame_id,
-                self.kernel,
-                self.pme_order,
-                channels=charge.shape[1],
-                full_fft=self._full_fft,
-                node_mask=node_mask,
+                node_mask,
             )
-            charge_64 = xp.astype(charge, xp.float64, copy=False)
-            reciprocal = charge_energy(operator, charge_64)
-            energy = energy + xp.astype(reciprocal, energy.dtype, copy=False)
+            reciprocal = xp.astype(reciprocal, geometry.dtype, copy=False)
+            energy = reciprocal if energy is None else energy + reciprocal
         return xp.reshape(energy, (n, 1))
+
+    def reciprocal_energy(
+        self,
+        charge: Array,
+        topologies: dict[str, Any],
+        frame_id: Array,
+        node_mask: Array,
+    ) -> Array:
+        """Sum the interaction of the constrained sources in eV per node."""
+        operator = prepare_reciprocal(
+            topologies,
+            self.k_grid_mode,
+            frame_id,
+            self.kernel,
+            self.pme_order,
+            channels=charge.shape[1],
+            full_fft=self._full_fft,
+            node_mask=node_mask,
+        )
+        return charge_energy(operator, charge)
 
     def _initial_charge(
         self,
@@ -526,6 +558,8 @@ class LatentChargeLongRange(BaseLongRange):
         aparam: Array | None,
         charge_spin: Array | None,
         dtype: Any,
+        *,
+        frame_sum: Callable[[Array], Array] | None = None,
     ) -> Array:
         """Read the local charge, mask virtual sites and impose the frame total."""
         xp = array_api_compat.array_namespace(descriptor)
@@ -541,7 +575,12 @@ class LatentChargeLongRange(BaseLongRange):
         if self.charge_constraint is not None:
             target = self._total_charge(nf, charge, fparam, charge_spin)
             charge = constrain_charge(
-                charge, node_mask, frame_id, target, self.charge_constraint["channel"]
+                charge,
+                node_mask,
+                frame_id,
+                target,
+                self.charge_constraint["channel"],
+                frame_sum=frame_sum,
             )
         return charge
 
@@ -558,6 +597,45 @@ class LatentChargeLongRange(BaseLongRange):
             pairs.mask, pair_energy, xp.zeros_like(r_sq)
         )
         return segment_sum(half_energy, src, n) + segment_sum(half_energy, dst, n)
+
+    def _domain_energy(self, charge: Array, atype: Array, pairs: DomainPairs) -> Array:
+        """Sum half of every directed pair energy at its owned target.
+
+        The source packet carries positions in Å, all charge channels in e
+        and, only for model-level exclusions, the element index. A copy
+        used by the descriptor never supplies a second long-range source.
+        """
+        xp = array_api_compat.array_namespace(charge)
+        owned = pairs.exchange.owned
+        columns = [pairs.positions, charge[:owned]]
+        exclusions = pairs.pair_excl
+        exclude = exclusions is not None and exclusions.excluded_pair_count > 0
+        if exclude:
+            columns.append(xp.astype(atype[:owned, None], charge.dtype))
+        end = 3 + charge.shape[1]
+
+        def interaction(target: Array, source: Array, diagonal: bool) -> Array:
+            vector = target[:, None, :3] - source[None, :, :3]
+            squared = xp.sum(vector * vector, axis=-1)
+            value = xp.reshape(self.kernel(xp.reshape(squared, (-1,))), squared.shape)
+            if diagonal:
+                # Distinct atoms at contact retain the kernel's finite limit.
+                same = xp.eye(
+                    *squared.shape, dtype=xp.bool, device=array_api_compat.device(value)
+                )
+                value = xp.where(same, 0.0, value)
+            if exclude:
+                keep = exclusions.type_keep_mask(
+                    xp.astype(target[:, None, end], xp.int64),
+                    xp.astype(source[None, :, end], xp.int64),
+                )
+                value = xp.where(keep != 0, value, 0.0)
+            potential = value @ source[:, 3:end]
+            return xp.sum(target[:, 3:end] * potential, axis=-1, keepdims=True)
+
+        total = pairs.exchange.sum_sources(xp.concat(columns, axis=1), interaction)
+        half = (0.5 * COULOMB_CONSTANT) * total
+        return xp.concat((half, xp.zeros_like(charge[owned:, :1])), axis=0)
 
     def _total_charge(
         self,
@@ -734,6 +812,8 @@ def constrain_charge(
     target: Array,
     channel: int,
     weights: Array | None = None,
+    *,
+    frame_sum: Callable[[Array], Array] | None = None,
 ) -> Array:
     """Redistribute the difference from the requested total in one channel.
 
@@ -752,6 +832,9 @@ def constrain_charge(
     weights
         Nonnegative relative weights with shape (N,). By default, each valid
         node receives an equal share. Excluded nodes receive no correction.
+    frame_sum
+        For partitioned frames, sum the owned weights and charges across
+        domains. Its transpose sums the responses from all consumers.
 
     Returns
     -------
@@ -768,6 +851,9 @@ def constrain_charge(
     )
     weight_sum = segment_sum(weight, frame_id, nf)
     total = segment_sum(charge[:, channel], frame_id, nf)
+    if frame_sum is not None:
+        whole = frame_sum(xp.stack((weight_sum, total)))
+        weight_sum, total = whole[0], whole[1]
     # A positive sum below one still normalizes the relative weights.
     denominator = xp.where(weight_sum > 0, weight_sum, xp.ones_like(weight_sum))
     shift = (total - target) / denominator

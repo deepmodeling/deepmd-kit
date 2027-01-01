@@ -15,14 +15,14 @@ these water frames as neutral singlets.
 
 ```bash
 export DEVICE=cpu
-dp train quickstart/dpa4.5.json -o dpa4.5.out.json &&
-dp show dpa4.5/model.ckpt-2.pt descriptor fitting-net type-map --json &&
-dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 1
+dp train quickstart/dpa4.5.json &&
+dp show model.ckpt-2.pt descriptor fitting-net type-map --json &&
+dp test -m model.ckpt-2.pt -s datasets/water/tiny
 ```
 
-Expect steps 1 and 2 in `dpa4.5.out`, O and H in that order, and finite
-errors on the first frame. Check `model.descriptor.l_schedule` in
-`dpa4.5.out.json`. For Nano, `[1, 2]` means two interaction blocks even
+Expect steps 1 and 2 in `lcurve.out`, O and H in that order, and finite
+errors on both frames. Check `model.descriptor.l_schedule` in
+`out.json`. For Nano, `[1, 2]` means two interaction blocks even
 when the expanded input also shows the defaults `n_blocks: 3` and
 `lmax: 3`.
 
@@ -62,7 +62,7 @@ fine-tuning, check inheritance of the source default with
 Charge and multiplicity condition the descriptor for every atom in the frame.
 Use `fparam` for independent fitting inputs, such as temperature. Atomic
 magnetic moments need `model.spin` and vector data. See
-`dp skills read deepmd-interactions references/spin.md`.
+`dp skills read deepmd-model references/spin.md`.
 For isolated-atom references under explicit electronic states, see
 `dp skills read deepmd-model references/reference-energies.md`.
 
@@ -118,7 +118,7 @@ dp train manual.json -o manual.out.json
 ```
 
 Before customizing, compare `model.type_map`, `model.descriptor` and
-`model.fitting_net` in `manual.out.json` and `dpa4.5.out.json`. For a
+`model.fitting_net` in `manual.out.json` and `out.json`. For a
 hand-designed model set both `model.type` and
 `model.descriptor.type` to `dpa4`, `model.fitting_net.type` to
 `dpa4_ener`, and set the desired options explicitly. Starting from just

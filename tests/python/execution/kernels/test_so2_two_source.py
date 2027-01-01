@@ -41,6 +41,9 @@ from deepmd.execution.runtime.target import (
     backend_device_type,
 )
 
+from ...support.devices import (
+    DEVICES,
+)
 from .conditioning import (
     DRAW_SEEDS,
     assert_conditioned,
@@ -55,6 +58,7 @@ from .so2 import (
 requires_triton = pytest.mark.usefixtures("triton_device")
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(not is_nvidia(backend_device_type()), reason="Requires CUDA")
 @pytest.mark.parametrize("amp", [False, True])
 def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
@@ -102,7 +106,7 @@ def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
 
 
 @pytest.mark.usefixtures("portable_baseline")
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_two_source_projection_and_destination_operand(
     monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, device: str
 ) -> None:
@@ -319,6 +323,7 @@ def _rotate_mix_chain(
 ROTATE_MIX_KEYS = [(1, 32, 1), (3, 32, 2), (2, 64, 1)]
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 @pytest.mark.parametrize(("lmax", "c_wide", "rank"), ROTATE_MIX_KEYS)
 def test_dual_rotate_mix_matches_the_definition_through_second_order(
@@ -364,8 +369,8 @@ def test_dual_rotate_mix_matches_the_definition_through_second_order(
     ("device", "block"),
     [
         pytest.param("cpu", None, marks=pytest.mark.cpu_ci),
-        ("cuda", None),
-        ("cuda", (4, 2, 1)),
+        pytest.param("cuda", None, marks=pytest.mark.cuda_ci),
+        pytest.param("cuda", (4, 2, 1), marks=pytest.mark.cuda_ci),
     ],
 )
 def test_rotate_mix_basis_cancellation(
@@ -415,6 +420,7 @@ def test_rotate_mix_basis_cancellation(
     torch.testing.assert_close(second, expected, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 def test_dual_rotate_mix_is_one_launch_per_direction(
     monkeypatch: pytest.MonkeyPatch,
@@ -481,6 +487,7 @@ def test_dual_rotate_mix_is_one_launch_per_direction(
         assert names.count("_segment_sum_kernel") == 2
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 @pytest.mark.usefixtures("native_bf16")
 @pytest.mark.parametrize("block", [False, True])
@@ -510,6 +517,7 @@ def test_repeated_source_rotation_gradient(block: bool) -> None:
     torch.testing.assert_close(second, expected, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 def test_one_sided_rotate_mix_repeated_sources() -> None:
     """Repeated sources contribute to one node through both derivative orders."""
@@ -532,9 +540,7 @@ def test_one_sided_rotate_mix_repeated_sources() -> None:
     torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize(
-    "device", [pytest.param("cpu", marks=pytest.mark.cpu_ci), "cuda"]
-)
+@pytest.mark.parametrize("device", DEVICES)
 def test_radial_mix_basis_cancellation(
     device: str, request: pytest.FixtureRequest
 ) -> None:
@@ -571,6 +577,7 @@ def test_radial_mix_basis_cancellation(
     torch.testing.assert_close(second, 2 * expected, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 def test_radial_mix_strided_adjoint() -> None:
     """Adjoints read a transposed cotangent with its own storage strides."""
@@ -601,6 +608,7 @@ def test_radial_mix_strided_adjoint() -> None:
     torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(not op_available(), reason="Requires the SO(2) train operators")
 def test_single_source_fake_omits_optional_destination() -> None:
     """A one-source training graph traces both adjoints without destination operands."""

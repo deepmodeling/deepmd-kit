@@ -36,7 +36,7 @@ def test_pending_forces(header: str) -> None:
         cell = struct.pack("=9d", 20, 0, 0, 0, 20, 0, 0, 0, 20)
         inverse = struct.pack("=9d", 0.05, 0, 0, 0, 0.05, 0, 0, 0, 0.05)
         connection.sendall(
-            b"POSDATA     " + cell + inverse + struct.pack("=i3d", 1, 0, 0, 0)
+            b"POSDATA     " + cell + inverse + struct.pack("=i6d", 2, 0, 0, 0, 2, 0, 0)
         )
         connection.sendall(b"STATUS      ")
         assert receive(connection, 12) == b"HAVEDATA    "
@@ -51,20 +51,28 @@ def test_disconnected_reader() -> None:
     with driver_session() as session:
         session.connection.shutdown(socket.SHUT_RD)
         session.connection.sendall(b"STATUS      ")
-    assert session.returncode == 255, session.output
-    assert "Error writing to socket" in session.stderr
+    assert session.returncode == 1, session.output
+    assert "dp_ipi: Error writing to socket" in session.stderr
 
 
-def test_truncated_init_payload() -> None:
-    payload = b"partial-init-marker"
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        b"INIT        " + struct.pack("=ii", 0, 64),
+        b"POSDATA     " + bytes(144) + struct.pack("=i", 2),
+    ],
+    ids=["init-payload", "positions"],
+)
+def test_truncated_payload(prefix: bytes) -> None:
+    payload = b"partial-payload"
     with driver_session(verbose=True) as session:
         connection = session.connection
         connection.sendall(b"STATUS      ")
         assert receive(connection, 12) == b"READY       "
-        connection.sendall(b"INIT        " + struct.pack("=ii", 0, 64) + payload)
+        connection.sendall(prefix + payload)
         connection.shutdown(socket.SHUT_WR)
-    assert session.returncode == 255, session.output
-    assert "Error reading from socket" in session.stderr
+    assert session.returncode == 1, session.output
+    assert "dp_ipi: Error reading from socket" in session.stderr
     assert payload.decode() not in session.stdout
 
 
@@ -79,8 +87,8 @@ def test_truncated_init_payload() -> None:
         pytest.param(
             b"POSDATA     "
             + struct.pack("=9d", 1, 0, 0, 0, 1, 0, 0, 0, 1) * 2
-            + struct.pack("=i", 2),
-            "POSDATA atom count 2 does not match configured atom count 1.",
+            + struct.pack("=i", 1),
+            "POSDATA atom count 1 does not match configured atom count 2.",
             id="atom-count-mismatch",
         ),
         pytest.param(

@@ -8,6 +8,9 @@ import pytest
 from ....cases.paths import (
     REFERENCE,
 )
+from ....cases.reference.weights import (
+    read_weights,
+)
 
 ROOT = REFERENCE / "tensor"
 
@@ -21,11 +24,8 @@ def test_tensor_prediction(task: str) -> None:
         NeighborGraph,
         NeighborSelection,
     )
-    from deepmd.execution.bindings.records import (
-        deserialize_export_model,
-    )
-    from deepmd.execution.programs.archive import (
-        decode_model_record,
+    from deepmd.execution.bindings.models import (
+        BaseModel,
     )
     from deepmd.execution.programs.graph import (
         GraphInputs,
@@ -40,8 +40,9 @@ def test_tensor_prediction(task: str) -> None:
         AtomicFrames,
     )
 
-    record = decode_model_record((ROOT / f"{task}.json").read_text())
-    model = deserialize_export_model(record).to(DEVICE).eval()
+    record = read_weights(ROOT / f"{task}.json")
+    model = BaseModel.deserialize(record["model"]).to(DEVICE).eval()
+    model.restore_neighborhood(record["bounded_neighbors"])
     case = json.loads((ROOT / "case.json").read_text())
     coord = torch.tensor(case["coord"], dtype=torch.float64, device=DEVICE)
     box = torch.tensor(case["box"], dtype=torch.float64, device=DEVICE)

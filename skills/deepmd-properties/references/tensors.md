@@ -12,7 +12,7 @@ convention across all labels. Common choices are e·Å for dipole and
 | `polar`      | `polarizability.npy` | `atomic_polarizability.npy` | xx xy xz yx yy yz zx zy zz |
 
 For C components, store frame labels with shape `(F, C)` and site labels
-with shape `(F, N, C)`. Include both triangles of the symmetric matrix.
+with shape `(F, N*C)`. Include both triangles of the symmetric matrix.
 The polar head's `fit_diag` option restricts the internal coefficients.
 The Cartesian output still has nine entries, including off-diagonal terms.
 
@@ -42,7 +42,7 @@ sites = np.zeros((2, 3, frame.shape[1]))
 sites[:, 0] = frame
 data = Path("molecule/set.000")
 np.save(data / f"{field}.npy", frame)
-np.save(data / f"atomic_{field}.npy", sites)
+np.save(data / f"atomic_{field}.npy", sites.reshape(len(frame), -1))
 config = json.loads(Path("base.json").read_text())
 config["model"] = {
     "type_map": ["O", "H"],
@@ -57,8 +57,8 @@ config["loss"] = {"type": "tensor", "pref": 1, "pref_atomic": 1}
 Path("tensor.json").write_text(json.dumps(config, indent=2))
 PY
 dp train tensor.json &&
-dp test -m model.ckpt-2.pt -s molecule -n 1 -d frame &&
-dp test -m model.ckpt-2.pt -s molecule -n 1 -a -d sites
+dp test -m model.ckpt-2.pt -s molecule -d frame &&
+dp test -m model.ckpt-2.pt -s molecule -a -d sites
 ```
 
 With `type_map` set to `["O", "H"]`, `atom_exclude_types: [1]` assigns
@@ -77,42 +77,37 @@ multiplies the residual before squaring. Missing weights default to one.
 The frame term fits totals. Its training RMSE diagnostic divides each
 frame's residual by its included site count. The two tests request
 different references. Run each test for which you have labels.
-Inspect `frame.out` for a row containing the reference tensor
-followed by the prediction. With `-a`, `sites.out` includes only
-selected sites, one oxygen here. A frame containing no selected sites
-has no atomic comparison.
+Inspect both rows in `frame.dipole.out` or `frame.polar.out`. With
+`-a`, `sites.dipole.out` or `sites.polar.out` has one row per input
+slot. Check that only the oxygen in each frame is marked `compared`.
 
 ## Check the full atom axis and frame sum
 
 ```bash
 python - <<'PY'
 import numpy as np
-from deepmd.infer import DeepTensor
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
-with DeepTensor("model.ckpt-2.pt") as model:
-    name = model.output_kind
+frames = AtomicFrames(xyz, [0, 1, 1], type_map=("O", "H"))
+with infer.open_session("model.ckpt-2.pt") as session:
+    name = session.output_kind
     total = "global_" + name
-    result = model.predict(xyz, None, [0, 1, 1], output=(name, total, "mask"))
+    result = session.predict(frames, outputs=(name, total))
     print(result[name].shape, result[total].shape)
-    np.testing.assert_array_equal(result["mask"][..., 0], [[1, 0, 0], [1, 0, 0]])
-    np.testing.assert_allclose(result[name][:, 1:], 0, atol=1e-7)
-    np.testing.assert_allclose(result[name].sum(axis=1), result[total], atol=1e-7)
+    np.testing.assert_array_equal(result.valid(name), [[1, 0, 0], [1, 0, 0]])
+    np.testing.assert_allclose(result[name][:, 0], result[total], atol=1e-7)
 PY
 ```
 
-Expect `(2, 3, C)` for `dipole` or `polar`, and `(2, C)` for
-`global_dipole` or `global_polar`. The simpler `model.eval(xyz, None, types)`
-returns the atomic array by default. Set `atomic=False` to return the
-frame array. Check symmetry after reshaping polarizabilities to
-`(..., 3, 3)`. For a rotation matrix Q, rotating coordinates and any
+Expect `(2, 3, 3)` for `dipole` and `(2, 3)` for `global_dipole`.
+For `polar` and `global_polar` the last axis becomes a `(3, 3)` matrix.
+Check symmetry. For a rotation matrix Q, rotating coordinates and any
 cell vectors should rotate a dipole to Qμ and a polarizability to QαQᵀ.
 
-For the dipole checkpoint, `model.eval_full(xyz, None, types)` returns
-the frame dipole, derivatives with shape `(F, 3, N, 3)` and component
-virials with shape `(F, 3, 9)`.
-The first axis after the frame indexes the dipole component. For
-labels in e·Å, these derivatives have units of e and e·Å respectively.
-The second item of the `eval_full` tuple is the negative coordinate
-derivative of the dipole. `predict` returns it under the key `force`.
-The polarizability head supplies only fitted tensors. Use `eval` for it.
+Where supported, request `dipole_force` and `dipole_virial` for the
+negative coordinate and strain derivatives of the frame dipole. Their
+shapes are `(F, 3, N, 3)` and `(F, 3, 3, 3)`. The first axis after the
+frame indexes the dipole component. For dipoles in e·Å these derivatives
+have units of e and e·Å respectively.

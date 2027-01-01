@@ -44,23 +44,26 @@ PY
 
 ```bash
 dp train property.json &&
-dp test -m model.ckpt-2.pt -s molecule -n 1 -d check &&
+dp test -m model.ckpt-2.pt -s molecule -d check &&
 python - <<'PY'
 import numpy as np
-from deepmd.infer import DeepProperty
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
-with DeepProperty("model.ckpt-2.pt") as model:
-    gap, sites = model.eval(xyz, None, [0, 1, 1], atomic=True)
+frames = AtomicFrames(xyz, [0, 1, 1], type_map=("O", "H"))
+with infer.open_session("model.ckpt-2.pt") as session:
+    result = session.predict(frames, outputs=("gap", "atom_gap"))
+    gap, sites = result["gap"], result["atom_gap"]
+    assert result.valid("atom_gap").all()
     print(gap.shape, sites.shape)
     np.testing.assert_allclose(gap, sites.mean(axis=1), rtol=1e-6, atol=1e-7)
 PY
 ```
 
-Expect shapes `(2, 1)` and `(2, 3, 1)`. The data row in
-`check.property.out.0` pairs 4.5 with the first prediction.
-`model.eval(...)` alone returns a one-item tuple. Named outputs from
-`model.predict(..., atomic=True)` are `gap`, `atom_gap` and `mask`.
+Expect shapes `(2, 1)` and `(2, 3, 1)`. In `check.property.out`,
+check that frames 0 and 1 pair the labels 4.5 and 4.3 with their
+predictions. For a mean over selected atoms, use `result.valid("atom_gap")`.
 For a masked mean divide the included sum by the included count in
 each frame. Check that the count is positive before interpreting it.
 
@@ -68,7 +71,7 @@ The loss supervises frame values. The decomposition into site values
 need not match a separate partition of the observable. Use `dp test -a`
 only with independent atomic references such as `atom_gap.npy` of shape
 `(F, N, K)` in addition to the frame labels. Check
-`check.aproperty.out.0` for one pair per included site and component.
+`check.aproperty.out` for the site rows marked `compared`.
 
 For extensive properties, training divides both prediction and reference
 by the included atom count. The `dp test` comparison uses frame totals.
@@ -118,27 +121,30 @@ config["loss"] = {
 Path("dos.json").write_text(json.dumps(config, indent=2))
 PY
 dp train dos.json &&
-dp test -m model.ckpt-2.pt -s molecule -n 1 -a -d check &&
+dp test -m model.ckpt-2.pt -s molecule -a -d check &&
 python - <<'PY'
 import numpy as np
-from deepmd.infer import DeepDOS
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
-with DeepDOS("model.ckpt-2.pt") as model:
-    total, sites = model.eval(xyz, None, [0, 1, 1], atomic=True)
+frames = AtomicFrames(xyz, [0, 1, 1], type_map=("O", "H"))
+with infer.open_session("model.ckpt-2.pt") as session:
+    result = session.predict(frames, outputs=("dos", "atom_dos"))
+    total, sites = result["dos"], result["atom_dos"]
+    assert result.valid("atom_dos").all()
     print(total.shape, sites.shape)
     assert np.isfinite(total).all() and np.isfinite(sites).all()
     np.testing.assert_allclose(total, sites.sum(axis=1), rtol=1e-6, atol=1e-7)
 PY
 ```
 
-Expect `(2, 4)` and `(2, 3, 4)`. Without `atomic=True`, unpack
-`(total,)`. Named outputs are `dos`, `atom_dos` and `mask`. The test
-requires `dos.npy` and writes four reference/prediction pairs in
-`check.dos.out.0`. Adding `-a` requires `atom_dos.npy` and writes
-12 pairs in `check.ados.out.0`. With only site labels, compare the
-site array to the included atoms in Python. For per-atom frame DOS
-errors, `dp test` divides by the number of all real atoms.
+Expect `(2, 4)` and `(2, 3, 4)`. The two rows in `check.dos.out` pair
+four labels from `dos.npy` with predictions for each frame. Adding `-a`
+requires `atom_dos.npy` and writes six atom rows in `check.ados.out`.
+With only site labels, compare the site array to the included atoms in
+Python. For per-atom frame DOS errors, `dp test` divides by the number
+of real atoms in the frame.
 
 Choose loss terms by setting `start_pref_*` and `limit_pref_*`.
 Only the atomic term `ados` is active by default. For total-only

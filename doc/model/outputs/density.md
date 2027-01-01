@@ -45,18 +45,11 @@ the quadrature weights for your grid.
 
 ## Check the QM9 example
 
-Run from a fresh copy of `examples/` in the source tree.
-
-```{include} ../../../examples/properties/density/README.md
----
-start-after: <!-- density -->
-end-before: <!-- /density -->
----
-```
+From a fresh copy of the source `examples/` directory, run the [density fit and validation](/examples/properties/density/README.md).
 
 The test reports MAE and RMSE over included grid points in the units of
-`density.npy`. The example has 24 atoms and 125 points per frame. Expect 125 data rows in `density/check.density.out.0`,
-each with the reference value followed by the prediction.
+`density.npy`. The example has 24 atoms and 125 points per frame. The file
+`density/check.density.out` has 625 rows, one per frame and query point.
 
 ## Predict on a grid
 
@@ -68,7 +61,8 @@ from pathlib import Path
 
 import numpy as np
 
-from deepmd.infer import DeepDensity
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 system = Path("datasets/qm9/density/validation")
 data = system / "set.000"
@@ -76,13 +70,17 @@ types = np.loadtxt(system / "type.raw", dtype=int)
 coord = np.load(data / "coord.npy")
 cell = np.load(data / "box.npy")
 grid = np.load(data / "grid.npy")
-with DeepDensity("density/model.ckpt-2.pt") as model:
-    density = model.eval(coord, cell, types, grid)
-print(density.shape)
+frames = AtomicFrames(
+    coord.reshape(-1, len(types), 3),
+    types,
+    pbc=True,
+    cell=cell.reshape(-1, 3, 3),
+    conditions={"grid": grid},
+)
+with infer.open_session("density/model.ckpt-2.pt") as session:
+    result = session.predict(frames, outputs=("density",))
+print(result["density"].shape)
 ```
 
 The result has shape `(nframes, ngrid)`, here `(5, 125)`, in the supplied
-point order. For a single frame, `grid` can also have shape `(ngrid, 3)`.
-Use the default neighbor search. Adjust `grid_batch_size` to limit points
-per frame in one call. The default is 4096 and `None` processes the
-entire grid together.
+point order. Select valid points with `result.valid("density")`.

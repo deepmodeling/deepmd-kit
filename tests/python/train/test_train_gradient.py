@@ -119,6 +119,7 @@ class TestClipGradNorm(unittest.TestCase):
         self.assertEqual(total_norm.item(), 1e-200)
         self.assertEqual(tiny.grad.item(), 1e-200)
 
+    @pytest.mark.cuda_ci
     @unittest.skipUnless(
         triton_available(torch.device("cuda")), "CUDA Triton gradient reduction"
     )

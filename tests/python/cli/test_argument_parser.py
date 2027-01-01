@@ -34,11 +34,26 @@ def test_training_initialization() -> None:
         )
 
 
-def test_freeze_lower_kind() -> None:
-    assert parse_args(["freeze"]).lower_kind == "auto"
-    for kind in ("auto", "graph", "nlist"):
-        args = ["freeze", "--lower-kind", kind]
-        assert parse_args(args).lower_kind == kind
+def test_freeze_options() -> None:
+    args = parse_args(["freeze"])
+    assert args.periodic == "source"
+    assert not args.compress
+    args = parse_args(
+        [
+            "freeze",
+            "--compress",
+            "--training-script",
+            "input.json",
+            "--charge-spin",
+            "-1",
+            "2",
+            "--periodic",
+            "pme",
+        ]
+    )
+    assert args.charge_spin == [-1, 2]
+    assert args.training_script == "input.json"
+    assert args.periodic == "pme"
 
 
 def test_log_levels() -> None:
@@ -75,17 +90,16 @@ def test_log_must_not_modify_inputs(
 
 def test_evaluation_data_selection() -> None:
     args = parse_args(
-        ["test", "--train-data", "train.json", "-n", "3", "--atomic", "--symm-virial"]
+        ["test", "--train-data", "train.json", "--atomic", "--symm-virial"]
     )
     assert args.train_json == "train.json"
     assert args.valid_json is None
-    assert args.numb_test == 3
     assert args.atomic is True
     assert args.symm_virial is True
     args = parse_args(
         ["test", "--valid-data", "valid.json", "--task", "ener", "--data-task", "water"]
     )
-    assert args.head == "ener"
+    assert args.task == "ener"
     assert args.data_task == "water"
     assert args.train_json is None
     assert args.valid_json == "valid.json"
@@ -93,6 +107,9 @@ def test_evaluation_data_selection() -> None:
     assert args.symm_virial is False
     with pytest.raises(SystemExit):
         parse_args(["test", "--train-data", "train.json", "--valid-data", "valid.json"])
+    for options in (["-n", "1"], ["--shuffle-test"], ["-r", "2"]):
+        with pytest.raises(SystemExit):
+            parse_args(["test", *options])
 
 
 def test_model_deviation_inputs() -> None:
@@ -101,19 +118,11 @@ def test_model_deviation_inputs() -> None:
     assert args.frequency == 3
 
 
-def test_compression_parameters() -> None:
-    args = parse_args(["compress", "--step", "0.1", "--extrapolate", "4"])
-    assert args.step == 0.1
-    assert args.extrapolate == 4
-    assert args.recompute_min_nbor_dist is False
-    assert parse_args(["compress", "--recompute-min-nbor-dist"]).recompute_min_nbor_dist
-
-
 def test_task_aliases() -> None:
     commands = {
-        "train": (["input.json"], "model_branch"),
-        "freeze": ([], "head"),
-        "test": ([], "head"),
+        "train": (["input.json"], "source_task"),
+        "freeze": ([], "task"),
+        "test": ([], "task"),
         "show": (["model.pt"], "head"),
         "embed": ([], "task"),
         "change-bias": (["model"], "model_branch"),

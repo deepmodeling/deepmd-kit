@@ -15,32 +15,32 @@ from deepmd.execution.neighbor.ranked import (
 from deepmd.execution.neighbor.vesin.bounded import (
     VesinNeighborList,
 )
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 
 
-@pytest.mark.skipif(not is_nvidia(DEVICE), reason="Requires NVIDIA CUDA")
+@pytest.mark.cuda_default_ci
 def test_periodic_neighbor_search() -> None:
-    # The batch is wide enough to exercise the external periodic cell list
-    # even on builds with native compact graph support for smaller systems.
+    # A 21 Å box exercises the external periodic cell list. Rolling the flat
+    # site indices changes which atoms are adjacent across a row boundary.
     width = 21
-    axis = torch.arange(width, dtype=torch.float64, device=DEVICE)
-    coords = torch.cartesian_prod(axis, axis, axis).repeat(2, 1, 1)
-    basis = torch.eye(3, dtype=coords.dtype, device=DEVICE)
+    axis = torch.arange(width, dtype=torch.float64, device="cuda")
+    sites = torch.cartesian_prod(axis, axis, axis)
+    coords = torch.stack((sites, sites.roll(1, 0)))
+    basis = torch.eye(3, dtype=coords.dtype, device=coords.device)
     cell = (basis * width).repeat(2, 1, 1)
-    types = torch.zeros(coords.shape[:2], dtype=torch.long, device=DEVICE)
+    types = torch.zeros(coords.shape[:2], dtype=torch.long, device=coords.device)
     search = make_neighbor_list("auto", coords.device)
     assert isinstance(search, AdaptiveNeighborList), search
-    # The origin has six unit displacements. Its three negative neighbors
-    # are owned by sites on the opposite faces of the periodic box.
+
+    # Each center has six unit displacements. Wrap only for the owner lookup,
+    # retaining the Cartesian position of the image on the physical edge.
     directions = torch.cat((basis, -basis))
-    strides = torch.tensor([width**2, width, 1], device=DEVICE)
-    owners, order = torch.cat((strides, (width - 1) * strides)).sort()
-    nloc = coords.shape[1]
+    images = coords[:, :, None, :] + directions
+    strides = torch.tensor([width**2, width, 1], device=coords.device)
+    owners = ((images.long() % width) * strides).sum(-1)
+    nloc = len(sites)
+    owners[1] = nloc + (owners[1] + 1) % nloc
+    owners, order = owners.sort()
+    assert not torch.equal(owners[0, 0], owners[1, 0] - nloc)
     for frames, expected in ((1, VesinNeighborList), (2, NvNeighborList)):
         active = search.resolve(coords[:frames], types[:frames])
         assert isinstance(active, expected), (frames, active)
@@ -52,20 +52,19 @@ def test_periodic_neighbor_search() -> None:
             [8],
             neighbor_list=active,
             pair_excl=None,
-            edge_dtype=coords.dtype,
+            edge_dtype=None,
             coord_dtype=coords.dtype,
             sort_neighbors=False,
         )
-        # Each site of the simple cubic lattice has six images in this shell.
-        assert graph.edge_vec.device == coords.device
         neighbors, centers = graph.edge_index[:, graph.edge_mask]
-        counts = torch.bincount(centers, minlength=frames * nloc)
-        assert torch.all(counts == 6)
-        assert torch.equal(neighbors // nloc, centers // nloc)
-
-        vectors = graph.edge_vec[graph.edge_mask]
-        for frame in range(frames):
-            corner = centers == frame * nloc
-            ids, indices = neighbors[corner].sort()
-            assert torch.equal(ids, owners + frame * nloc)
-            torch.testing.assert_close(vectors[corner][indices], directions[order])
+        indices = (centers * (frames * nloc) + neighbors).argsort()
+        rows = torch.arange(frames * nloc, device=coords.device)
+        assert torch.equal(centers[indices], rows.repeat_interleave(6))
+        assert torch.equal(neighbors[indices], owners[:frames].flatten())
+        vectors = directions[order[:frames]].reshape(-1, 3)
+        torch.testing.assert_close(graph.edge_vec[graph.edge_mask][indices], vectors)
+        assert graph.selection is not None and graph.selection.sources is not None
+        torch.testing.assert_close(
+            graph.selection.sources[graph.edge_mask][indices],
+            coords[:frames].reshape(-1, 3)[centers[indices]] + vectors,
+        )

@@ -24,6 +24,9 @@ from deepmd.dpmodel.binding import (
     module_list,
     parameter_list,
 )
+from deepmd.dpmodel.computation import (
+    has_local_mapping,
+)
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
@@ -1223,7 +1226,7 @@ class DescrptBlockRepflows(DescriptorBlock):
             self.has_message_passing()
             and self.use_loc_mapping
             and comm_dict is not None
-            and "owner_index" not in comm_dict
+            and not has_local_mapping(comm_dict)
         ):
             raise RuntimeError(
                 "RepFlow inter-rank exchange is incompatible with use_loc_mapping=True."

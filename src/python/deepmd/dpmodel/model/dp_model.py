@@ -45,6 +45,7 @@ from deepmd.dpmodel.computation import (
     FeatureOutputs,
     Neighborhood,
     Response,
+    RowExchange,
 )
 from deepmd.dpmodel.conditions import (
     bind_frame_parameters,
@@ -79,7 +80,11 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
     cast_topology_geometry,
+    has_periodic_topology,
     prepare_grid,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    needs_ranked_view,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
@@ -309,6 +314,10 @@ class DPModelBase:
             and not clamp.frozen
             for term in learned
         )
+        topologies = atomic.required_topologies()
+        periodic = not atomic.requires_complete_frames() and (
+            not topologies or has_periodic_topology(topologies)
+        )
         return Computation(
             partial(self._direct_values, outputs=direct_outputs, features=features),
             FrameRequirements(conditions),
@@ -319,11 +328,30 @@ class DPModelBase:
             ),
             mat_terms=mat_terms if any(mat_terms) else (),
             type_map=tuple(self.get_type_map()),
+            boundaries=(True, False) if periodic else (False,),
+            topologies=topologies,
+            cutoff=self.get_rcut() if needs_ranked_view(atomic) else None,
+            bounded_neighbors=model_uses_bounded_neighbors(self),
+            min_frame_size=atomic.min_frame_size(),
+            fixed_charge_spin=self.fixed_charge_spin,
             neighborhood=self._select_neighborhood(),
             virial_geometry=self._virial_geometry,
             magnetic_mask=self.magnetic_mask if self.has_spin() else None,
             site_offsets=self.site_offsets,
             observe_contacts=atomic.observe_contacts if observe else None,
+        )
+
+    def needs_first_atom_type(self) -> bool:
+        """Resolve the original slot identity needed by ranked type embeddings."""
+        from deepmd.dpmodel.descriptor.se import (
+            TypeEmbeddingBlock,
+        )
+
+        return model_uses_bounded_neighbors(self) and any(
+            isinstance(block, TypeEmbeddingBlock) and block.uses_first_atom_type()
+            for term in learned_atomic_models(self.atomic_model)
+            for leaf in term.descriptor.iter_leaf_descriptors()
+            for block in leaf._environment_blocks()
         )
 
     def _select_neighborhood(self) -> Neighborhood:
@@ -348,6 +376,7 @@ class DPModelBase:
         spin: Array | None,
         topologies: dict[str, Any] | None,
         feature_outputs: FeatureOutputs | None,
+        exchange: RowExchange | None,
         mat_draws: tuple[Array | None, ...] | None,
     ) -> tuple[dict[str, Array], Array]:
         """Return physical atomic outputs and the corresponding frame counts."""
@@ -360,6 +389,7 @@ class DPModelBase:
             spin=spin,
             topologies=topologies,
             feature_outputs=feature_outputs,
+            comm_dict=exchange,
             mat_draws=mat_draws,
         ), graph.n_node
 
@@ -372,6 +402,7 @@ class DPModelBase:
         *,
         outputs: tuple[str, ...],
         features: tuple[str, ...],
+        exchange: RowExchange | None = None,
         bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
     ) -> DirectValues:
@@ -404,6 +435,7 @@ class DPModelBase:
             aparam,
             spin,
             interactions=bool(outputs),
+            exchange=exchange,
         )
         if selected is not None and selected.needs_fitting and aparam is not None:
             # Excluded atoms retain their conditions. Only vacant rows may
@@ -421,6 +453,7 @@ class DPModelBase:
             spin=spin,
             topologies=topologies,
             feature_outputs=selected,
+            exchange=exchange,
             mat_draws=mat_draws,
         )
         values = DirectValues()

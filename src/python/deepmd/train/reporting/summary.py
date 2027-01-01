@@ -13,9 +13,6 @@ from typing import (
 )
 
 import deepmd
-from deepmd.build_info import (
-    GLOBAL_CONFIG,
-)
 from deepmd.citation import (
     SOFTWARE_KEY,
     bibliography,
@@ -62,12 +59,8 @@ def log_training_summary() -> None:
         return
     build_info = {
         "Installed to": "\n".join(deepmd.__path__),
-        "Source": GLOBAL_CONFIG["git_summ"],
-        "Source Branch": GLOBAL_CONFIG["git_branch"],
-        "Source Commit": GLOBAL_CONFIG["git_hash"],
-        "Source Commit at": GLOBAL_CONFIG["git_date"],
+        "DeePMD-kit": deepmd.__version__,
         "Interface Precision": GLOBAL_NP_FLOAT_PRECISION.__name__,
-        "Build Variant": GLOBAL_CONFIG["dp_variant"].upper(),
         "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
     }
     build_info["Running on"] = socket.gethostname()

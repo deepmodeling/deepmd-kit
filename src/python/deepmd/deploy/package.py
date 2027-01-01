@@ -9,6 +9,7 @@ import json
 import math
 import re
 from collections.abc import (
+    Callable,
     Mapping,
 )
 from contextlib import (
@@ -20,6 +21,9 @@ from dataclasses import (
     field,
     fields,
     is_dataclass,
+)
+from threading import (
+    Lock,
 )
 from types import (
     MappingProxyType,
@@ -36,6 +40,9 @@ from zipfile import (
 from deepmd.quantities import (
     QuantitySpec,
 )
+from deepmd.structures import (
+    candidate_specs,
+)
 
 if TYPE_CHECKING:
     from pathlib import (
@@ -46,9 +53,11 @@ if TYPE_CHECKING:
     )
 
     import torch
-    from torch._inductor.package import (
-        AOTICompiledModel,
+
+    from deepmd.deploy.c_api import (
+        Program,
     )
+
 
 _MANIFEST = "extra/deepmd.json"
 _REVISION = 1
@@ -69,6 +78,19 @@ class TensorSpec:
     fixed_values: tuple[float, ...] | None = None
     index_ranges: tuple[tuple[int, int], ...] | None = None
 
+    def shape(
+        self, frames: int, atoms: int, points: int | None = None
+    ) -> tuple[int, ...]:
+        """Resolve a padded result shape for one batch."""
+        extents = {"atom": atoms, "xyz": 3, "point": points}
+        return (
+            frames,
+            *(
+                len(axis) if isinstance(axis, tuple) else extents.get(axis, axis)
+                for axis in self.axes
+            ),
+        )
+
     @property
     def quantity(self) -> QuantitySpec:
         return QuantitySpec(
@@ -88,20 +110,25 @@ def frame_inputs(
         inputs.append(TensorSpec("cell", dtype, ("xyz", "xyz"), "Å"))
     if candidates:
         inputs.extend(
-            (
-                TensorSpec("offsets", "int64", ("center_offsets",), "1"),
-                TensorSpec("source", "int64", ("edge",), "1"),
-                TensorSpec("image_shifts", "int64", ("edge", "xyz"), "1"),
-            )
+            TensorSpec(name, "int64", spec.axes, spec.unit)
+            for name, spec in candidate_specs(stable_ids=stable_ids).items()
         )
-        if stable_ids:
-            inputs.append(TensorSpec("stable_ids", "int64", ("atom",), "1"))
     return tuple(inputs)
 
 
 @dataclass(frozen=True, slots=True)
+class Constant:
+    """A contiguous, little-endian array owned by the archive."""
+
+    member: str
+    dtype: str
+    shape: tuple[int, ...]
+    device: str
+
+
+@dataclass(frozen=True, slots=True)
 class Entry:
-    """Ordered positional inputs and named outputs of one compiled calculation."""
+    """Ordered arguments and results of a generated or installed function."""
 
     entry_id: str
     device: str
@@ -111,30 +138,38 @@ class Entry:
     atom_count: int
     inputs: tuple[TensorSpec, ...]
     outputs: tuple[TensorSpec, ...]
-    program: str
+    program: str | None
     size: int
     torch_version: str
     edge_count: int | None = None
     exchange: Mapping[str, str] | None = None
+    min_frame_size: int = 0
+    max_frame_size: int | None = None
+    operators: tuple[str, ...] | None = None
+    constants: tuple[Constant, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.exchange is not None:
             object.__setattr__(self, "exchange", _immutable(self.exchange))
 
     @property
+    def _neighbor_slots(self) -> slice:
+        start = 2 + (self.boundary == "periodic")
+        stop = start
+        if self.layout in ("candidates", "domain"):
+            stop += 3
+            if len(self.inputs) > stop and self.inputs[stop].name == "stable_ids":
+                stop += 1
+        return slice(start, stop)
+
+    @property
+    def neighbor_inputs(self) -> tuple[TensorSpec, ...]:
+        """External candidate tensors in the program's positional order."""
+        return self.inputs[self._neighbor_slots]
+
+    @property
     def conditions(self) -> tuple[TensorSpec, ...]:
-        offset = (
-            2
-            + (self.boundary == "periodic")
-            + 3 * (self.layout in ("candidates", "domain"))
-        )
-        if (
-            self.layout in ("candidates", "domain")
-            and len(self.inputs) > offset
-            and self.inputs[offset].name == "stable_ids"
-        ):
-            offset += 1
-        return self.inputs[offset:]
+        return self.inputs[self._neighbor_slots.stop :]
 
     @property
     def arguments(self) -> tuple[TensorSpec, ...]:
@@ -154,6 +189,8 @@ class Manifest:
     type_map: tuple[str, ...]
     cutoff: float
     entries: tuple[Entry, ...]
+    bounded_neighbors: bool = False
+    supports_partial_pbc: bool = False
     revision: int = _REVISION
     output_kind: str | None = None
     selected_types: tuple[int, ...] = ()
@@ -199,26 +236,43 @@ class Manifest:
         return {k: v for entry in self.entries for k, v in entry.output_specs.items()}
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Package:
     """Pin an archive generation and share runners between compatible requests."""
 
     info: Manifest
     _archive: ZipFile
     _root: str
-    bindings: dict[tuple[str, torch.device], AOTICompiledModel] = field(
-        default_factory=dict
+    bindings: dict[tuple[str, torch.device], Callable[..., dict[str, torch.Tensor]]] = (
+        field(default_factory=dict)
     )
+
+    native: Program | None = field(default=None, init=False)
+    binding_lock: Lock = field(default_factory=Lock, init=False)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self.bindings.clear()
-        self._archive.close()
+        with self.binding_lock:
+            self.bindings.clear()
+            self.native = None
+            self._archive.close()
 
-    def open_program(self, entry: Entry) -> BinaryIO:
-        return self._archive.open(self._root + entry.program)
+    def native_program(self) -> Program:
+        """Open the pinned generation once under the binding lock."""
+        from deepmd.deploy.c_api import (
+            Program,
+        )
+
+        if self.native is None:
+            if self._archive.fp is None:
+                raise ValueError("Cannot open a closed deployment archive")
+            self.native = Program(self._archive.fp, self.info)
+        return self.native
+
+    def open_member(self, name: str) -> BinaryIO:
+        return self._archive.open(self._root + name)
 
 
 def as_record(value: object) -> Any:
@@ -247,7 +301,13 @@ def _immutable(value: Any) -> Any:
     return value
 
 
-def write(path: Path, info: Manifest, programs: tuple[bytes, ...]) -> None:
+def write(
+    path: Path,
+    info: Manifest,
+    programs: tuple[bytes | None, ...],
+    *,
+    constants: Mapping[bytes, str] | None = None,
+) -> None:
     """Write an unpublished archive, preserving the generator's bytes exactly."""
     from torch.export.pt2_archive import (
         PT2ArchiveWriter,
@@ -256,7 +316,11 @@ def write(path: Path, info: Manifest, programs: tuple[bytes, ...]) -> None:
     with PT2ArchiveWriter(str(path)) as archive:
         archive.write_string(_MANIFEST, json.dumps(as_record(info), allow_nan=False))
         for entry, program in zip(info.entries, programs, strict=True):
-            archive.write_bytes(entry.program, program)
+            if program is not None:
+                archive.write_bytes(entry.program, program)
+        if constants:
+            for data, member in constants.items():
+                archive.write_bytes(member, data)
 
 
 def _record(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -390,11 +454,59 @@ def _check_condition(slot: TensorSpec) -> None:
             raise ValueError(f"Out-of-range constant {slot.name} indices")
 
 
+def _constant(item: dict, members: dict[str, int]) -> Constant:
+    _check_fields(item, Constant)
+    dtype = item["dtype"]
+    shape = item["shape"]
+    member = item["member"]
+    sizes = {"float32": 4, "float64": 8, "int32": 4, "int64": 8}
+    if (
+        not _name(member)
+        or not re.fullmatch(r"data/deepmd/constants/[0-9]+\.bin", member)
+        or item["device"] not in ("cpu", "cuda")
+        or not _name(dtype)
+        or dtype not in sizes
+        or not isinstance(shape, list)
+        or len(shape) > 64
+        or not all(type(i) is int and 0 <= i < 2**63 for i in shape)
+        or members.get(member) != math.prod(shape) * sizes[dtype]
+    ):
+        raise ValueError(f"Invalid or missing operator constant {member!r}")
+    return Constant(member, dtype, tuple(shape), item["device"])
+
+
 def _entry(record: dict, members: dict[str, int]) -> Entry:
     _check_fields(record, Entry)
     for key in ("inputs", "outputs"):
         record[key] = _slots(record[key])
+    if "operators" in record:
+        operators = record["operators"]
+        if (
+            not isinstance(operators, list)
+            or not operators
+            or not all(_name(name) and name.isidentifier() for name in operators)
+            or len(set(operators)) != len(operators)
+        ):
+            raise ValueError("Expected unique installed operator names")
+        record["operators"] = tuple(operators)
+    if "constants" in record:
+        if not isinstance(record["constants"], list) or not record["constants"]:
+            raise ValueError("Expected nonempty operator constants")
+        record["constants"] = tuple(
+            _constant(item, members) for item in record["constants"]
+        )
     entry = Entry(**record)
+    minimum = entry.min_frame_size
+    maximum = entry.max_frame_size
+    if (
+        type(minimum) is not int
+        or minimum < 0
+        or (
+            maximum is not None
+            and (type(maximum) is not int or maximum < max(1, minimum))
+        )
+    ):
+        raise ValueError("Invalid frame size limits")
     if not _name(entry.entry_id) or not re.fullmatch(r"[A-Za-z0-9_-]+", entry.entry_id):
         raise ValueError(f"Invalid entry id {entry.entry_id!r}")
     if (
@@ -412,7 +524,29 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
         )
     ):
         raise ValueError(f"Invalid target or dimensions for {entry.entry_id}")
-    if (
+    if entry.constants is not None:
+        if (
+            entry.program is not None
+            or type(entry.size) is not int
+            or entry.size != 0
+            or not entry.operators
+            or len(entry.operators) != 1
+            or any(item.device not in ("cpu", entry.device) for item in entry.constants)
+            or (
+                entry.layout != "padded"
+                and (entry.device != "cuda" or entry.layout != "candidates")
+            )
+            or len(entry.neighbor_inputs) not in (0, 3)
+            or (
+                entry.conditions
+                and (
+                    entry.device != "cuda"
+                    or tuple(slot.name for slot in entry.conditions) != ("spin",)
+                )
+            )
+        ):
+            raise ValueError(f"Invalid installed function for {entry.entry_id}")
+    elif (
         entry.program != f"data/deepmd/programs/{entry.entry_id}.pt2"
         or type(entry.size) is not int
         or entry.size <= 0
@@ -454,7 +588,15 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
     elif entry.exchange is not None:
         raise ValueError("Only a domain program may declare exchanges")
     for slot in entry.conditions:
-        _check_condition(slot)
+        if slot.name == "first_atom_type":
+            if (
+                entry.layout == "padded"
+                or not any(item.name == "stable_ids" for item in entry.neighbor_inputs)
+                or slot != TensorSpec("first_atom_type", "int64", (1,), "1")
+            ):
+                raise ValueError("Invalid first_atom_type for ranked candidate rows")
+        else:
+            _check_condition(slot)
         if slot.validity or slot.contributors or slot.reference:
             raise ValueError(f"Output metadata on input {slot.name}")
     for slot in entry.outputs:
@@ -506,7 +648,9 @@ def _decode(data: bytes, members: dict[str, int]) -> Manifest:
     elements = record["type_map"]
     cutoff = record["cutoff"]
     if (
-        not _name(record["identity"])
+        type(record.get("supports_partial_pbc", False)) is not bool
+        or type(record.get("bounded_neighbors", False)) is not bool
+        or not _name(record["identity"])
         or (record["task"] is not None and not _name(record["task"]))
         or not isinstance(elements, list)
         or not elements

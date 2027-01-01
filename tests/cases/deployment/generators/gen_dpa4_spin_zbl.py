@@ -3,8 +3,7 @@
 """Generate the native-spin DPA4 archive with analytical ZBL bridging.
 
 The graph combines learned and analytical energies. Only the learned term
-uses the magnetic moments and exchanges features through the main graph's
-halo plan. The close Ni-Ni pair exercises both spin and short-range forces.
+uses the magnetic moments. The close Ni-Ni pair exercises both spin and short-range forces.
 Fixed seeds perturb the zero-initialized projections so the learned term
 contributes a measurable magnetic force.
 
@@ -30,13 +29,12 @@ from ..expected import (
 )
 from .gen_common import (
     model_record,
-    prepare_runtime,
 )
 from .gen_dpa4_zbl import (
     gas_phase_energy,
 )
 from .native_spin import (
-    check_native_spin_metadata,
+    freeze_native_spin,
     lammps_reference,
     nio_reference,
 )
@@ -46,27 +44,19 @@ _JITTER_SEED = 20260727
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     archive = model_dir(create=True) / "deeppot_dpa4_spin_zbl_graph.pt2"
     data = model_record(SPIN_ZBL_CONFIG, jitter_seed=_JITTER_SEED)
     e_gas_eager = gas_phase_energy(data)
-    print(f"Exporting to {archive}")  # noqa: T201
-    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
-    check_native_spin_metadata(archive, [], message_passing=True)
+    freeze_native_spin(data, archive)
 
-    with DeepPot(str(archive)) as dp:
-        assert dp.has_spin
-        pbc, _ = nio_reference(dp, nio.ZBL_COORDS, nio.CELL, "PBC")
-        nopbc, _ = nio_reference(dp, nio.ZBL_COORDS, None, "isolated")
-        lammps = lammps_reference(dp)
+    with open_session(archive) as session:
+        pbc, _ = nio_reference(session, nio.ZBL_COORDS, nio.CELL, "PBC")
+        nopbc, _ = nio_reference(session, nio.ZBL_COORDS, None, "isolated")
+        lammps = lammps_reference(session)
     for label, arrays in (("PBC", pbc), ("isolated", nopbc)):
         magnitude = np.max(np.abs(arrays["expected_f"]))
         assert magnitude > 1e-3, f"{label}: weak Ni-Ni repulsion {magnitude:.3e}"

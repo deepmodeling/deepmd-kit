@@ -28,11 +28,8 @@ from ...paths import (
 from ..expected import (
     write_expected_ref,
 )
-from .gen_common import (
-    prepare_runtime,
-)
 from .native_spin import (
-    check_native_spin_metadata,
+    freeze_native_spin,
     nio_reference,
 )
 
@@ -64,7 +61,7 @@ _OTHER_CHG_SPIN = np.array([[1.0, 4.0]], dtype=np.float64)
 def _write_ref(archive: Path) -> None:
     """Evaluate the reference cases and write the C++ sidecar."""
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     cases = {
@@ -82,11 +79,10 @@ def _write_ref(archive: Path) -> None:
     )
     sections = {"system": system}
     energies = {}
-    with DeepPot(str(archive)) as dp:
-        assert dp.has_spin
+    with open_session(archive) as session:
         for name, (coords, charge_spin) in cases.items():
             sections[name], energies[name] = nio_reference(
-                dp,
+                session,
                 coords,
                 nio.CELL,
                 name,
@@ -96,7 +92,12 @@ def _write_ref(archive: Path) -> None:
             )
 
         implicit, _ = nio_reference(
-            dp, nio.COORDS, nio.CELL, "implicit default", fparam=_FPARAM, aparam=_APARAM
+            session,
+            nio.COORDS,
+            nio.CELL,
+            "implicit default",
+            fparam=_FPARAM,
+            aparam=_APARAM,
         )
         for key, values in implicit.items():
             np.testing.assert_allclose(
@@ -109,11 +110,6 @@ def _write_ref(archive: Path) -> None:
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
 
     archive = model_dir(create=True) / "deeppot_dpa4c_spin_graph.pt2"
 
@@ -124,13 +120,7 @@ def main() -> None:
     config["fitting_net"].update(numb_fparam=2, numb_aparam=1)
     data = {"model": native_spin_weights(config), "model_def_script": config}
 
-    print(f"Exporting to {archive}")  # noqa: T201
-    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
-
-    md = check_native_spin_metadata(archive, [], message_passing=False)
-    assert md["dim_fparam"] == 2
-    assert md["dim_aparam"] == 1
-    assert md["dim_chg_spin"] == 2
+    freeze_native_spin(data, archive)
     _write_ref(archive)
 
 

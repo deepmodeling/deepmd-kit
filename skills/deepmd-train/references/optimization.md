@@ -80,7 +80,7 @@ For ordinary MSE, interpret `lcurve.out` as follows.
   Huber excludes relative or weighted forces, generalized force and
   full Hessian losses.
 - For spin forces or second derivatives, read
-  `dp skills read deepmd-interactions`. For additional outputs, read
+  `dp skills read deepmd-model`. For additional outputs, read
   `dp skills read deepmd-properties`.
 
 ## Choose a batch and sampling distribution
@@ -88,11 +88,12 @@ For ordinary MSE, interpret `lcurve.out` as follows.
 Set `training.training_data.batch_size` per rank. An integer requests a
 frame count and a list gives one count per expanded system. Start with
 1 for large frames. For systems with different numbers of atoms, choose
-an atom budget. These examples use 512 atoms.
+a budget in atom slots. A padding slot (`-1`) counts toward the
+budget even though it contributes no labels.
 
 | Setting        | Effect                                                                                                         |
 | -------------- | -------------------------------------------------------------------------------------------------------------- |
-| `"auto:512"`   | Round the frame count up to reach at least 512 atoms in a full batch. Plain `"auto"` uses 32.                  |
+| `"auto:512"`   | Round the frame count up to reach at least 512 slots in a full batch. Plain `"auto"` uses 32.                  |
 | `"max:512"`    | Round down to stay within 512, allowing one larger frame alone.                                                |
 | `"filter:512"` | Apply the upper bound and exclude larger systems or individual oversized LMDB frames. Check the retained data. |
 | `"mix:512"`    | Pack LMDB frames by stored width, including padding. For rectangular batches, count each at the largest width. |
@@ -107,8 +108,11 @@ unequal numbers of frames.
 
 For NPY, give one `sys_probs` entry per retained system in
 expansion order. With `filter:512`, omit systems with more than 512
-atom slots in `type.raw`. Normally each batch draws one system. With
-`mixed:4` each of the four frames draws a system separately. Omit
+atom slots in `type.raw`. The nominal batch count uses all sets in a
+system together. Six stored frames at batch size two give three batches,
+even with three frames in each of two sets. Normally each batch draws
+one system. With `mixed:4` each frame draws a system separately. All
+eligible systems must then have matching boundary conditions. Omit
 `sys_probs` in groups containing LMDB.
 For multiple sources in such a group, use `prob_sys_size` or
 `prob_uniform`. To assign a source a fixed share of updates, give it
@@ -144,9 +148,15 @@ For repeated fits, set `training.stat_file` to a new HDF5 path ending
 in `.h5` or `.hdf5`, or a directory for NumPy statistics.
 `stat_file_mode: "update"` fills missing entries. Switch to `"read"`
 for concurrent use once complete. Rebuild in a fresh location after
-changing data or model settings. `model.data_stat_nbatch` limits
-initialization samples per system and atom count. Sampling weights
-for optimization do not control these statistics.
+changing data or model settings. A checkpoint restores its own statistics
+without needing the original cache.
+
+`model.data_stat_nbatch` limits the number of nonempty batches used for
+initial statistics. NPY uses a single pass per system in storage order,
+applying `numb_copy` and retaining a short final batch. In LMDB, frames
+of the same stored width and indexed label set share a budget across
+internal systems. Sampling for statistics leaves the training cursor
+unchanged.
 
 ## Choose steps and learning rates
 

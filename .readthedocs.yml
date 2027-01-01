@@ -8,8 +8,7 @@ build:
   jobs:
     post_install:
       - python -m pip install "pip>=25.1"
-      - python -m pip install --group docs
-      - DP_ENABLE_PYTORCH=0 python -m pip install --no-deps .
+      - python -m pip install --group docs .
 sphinx:
   configuration: doc/conf.py
   fail_on_warning: true

@@ -151,6 +151,7 @@ class TestWignerPacked:
         assert torch.equal(packed_to_dense(runs, lmax), expected)
         assert torch.equal(packed_to_dense(runs, lmax, transposed=True), expected.mT)
 
+    @pytest.mark.cuda_ci
     @requires_runs
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
     @pytest.mark.parametrize(
@@ -236,6 +237,7 @@ class TestWignerPacked:
             rtol=1e-4,
         )
 
+    @pytest.mark.cuda_ci
     @requires_runs
     @pytest.mark.parametrize("autocast", [False, True])
     def test_cuda_wigner_runs_matches_dense_structural_entries(

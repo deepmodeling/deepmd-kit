@@ -37,6 +37,8 @@ from deepmd.dpmodel.neighbor.graph import (
     pad_and_guard_edges,
 )
 from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
+    GroupedMesh,
+    MeshGroup,
     mesh_grid_of_dims,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
@@ -252,7 +254,7 @@ def build_graph_sample(
     topology_names: tuple[str, ...] = (),
     task_state: tuple[torch.Tensor, ...] = (),
     num_probes: int = 0,
-    mesh_regime: str | None = None,
+    mesh_regimes: tuple[str, ...] = (),
 ) -> GraphSample:
     """Build one graph with independent frame, node, edge and topology axes.
 
@@ -281,7 +283,7 @@ def build_graph_sample(
         Ordered topologies read directly by the lower.
     task_state, num_probes
         Additional fixed dimensions of a compiled training call.
-    mesh_regime
+    mesh_regimes
         Mesh evaluation selected by the physical batch.
 
     Returns
@@ -410,7 +412,7 @@ def build_graph_sample(
         device=device,
         nframes=nframes,
         forbidden=taken,
-        mesh_regime=mesh_regime,
+        mesh_regimes=mesh_regimes,
     )
     return GraphSample(
         inputs, topologies, coord.reshape(nodes, 3), box, width, (send, swaps)
@@ -437,7 +439,7 @@ def build_synthetic_topologies(
     device: torch.device,
     nframes: int,
     forbidden: set[int] | frozenset[int] = frozenset(),
-    mesh_regime: str | None = None,
+    mesh_regimes: tuple[str, ...] = (),
 ) -> dict[str, Topology]:
     """Build shape samples in the same order as the model's topology inputs.
 
@@ -457,7 +459,7 @@ def build_synthetic_topologies(
         Frame count of the graph.
     forbidden
         Widths already in use by the model and other trace inputs.
-    mesh_regime
+    mesh_regimes
         PME evaluation mode. The default uses three dynamic spectral axes.
     """
     taken = set(forbidden) | {nframes, n_node_total, n_node_total + 1, n_entry}
@@ -485,18 +487,39 @@ def build_synthetic_topologies(
                 strain=torch.zeros(nframes, 3, 3, dtype=dtype, device=device),
             )
         elif name == PME_MESH:
-            dims = _topology_axes(taken, 2)
-            if mesh_regime == "contact":
-                dims = (2, 2, 2)
-            elif mesh_regime == "full_fft":
-                dims = (dims[0], dims[1], 2)
-            taken.update(dims)
-            topologies[name] = mesh_grid_of_dims(
-                torch.eye(3, dtype=dtype, device=device).repeat(nframes, 1, 1),
-                torch.ones(n_node_total, 3, dtype=dtype, device=device),
-                dims,
-                torch.ones(nframes, dtype=torch.bool, device=device),
-            )
+            box = torch.eye(3, dtype=dtype, device=device).repeat(nframes, 1, 1)
+            coord = torch.ones(n_node_total, 3, dtype=dtype, device=device)
+            mask = torch.ones(nframes, dtype=torch.bool, device=device)
+            groups = []
+            for regime in mesh_regimes or ("spectral",):
+                dims = _topology_axes(taken, 2)
+                if regime == "contact":
+                    dims = (2, 2, 2)
+                elif regime == "full_fft":
+                    dims = (dims[0], dims[1], 2)
+                taken.update(dims)
+                grid = mesh_grid_of_dims(box, coord, dims, mask)
+                if len(mesh_regimes) <= 1:
+                    topologies[name] = grid
+                    break
+                frames, nodes, _ = _topology_axes(taken, 1)
+                taken.update((frames, nodes))
+                rows = torch.arange(nodes, dtype=torch.int64, device=device)
+                groups.append(
+                    MeshGroup(
+                        torch.arange(frames, dtype=torch.int64, device=device)
+                        % nframes,
+                        rows % n_node_total,
+                        rows % frames,
+                        grid.mode_1,
+                        grid.mode_2,
+                        grid.mode_3,
+                    )
+                )
+            if groups:
+                topologies[name] = GroupedMesh(
+                    box, grid.volume, coord, grid.strain, mask, tuple(groups)
+                )
         else:
             raise ValueError(f"Unknown trace topology {name!r}")
     return topologies

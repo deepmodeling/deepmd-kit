@@ -16,9 +16,6 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd import (
-    sampling_rng,
-)
 from deepmd.data.batch import (
     frame_label,
 )
@@ -57,12 +54,12 @@ from ....cases.data.lmdb import (
     write_lmdb,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
     path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed"))
-    data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
+    data = LmdbTestData(path, type_map=["O", "H"])
     data.add_data_requirements(
         [
             DataRequirementItem("energy", 1, high_prec=True),
@@ -88,6 +85,9 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
     view = LmdbTestDataNlocView(data, 9, frame_indices=selected)
     chunks = list(view.iter_test(chunk_atoms=9))
     assert len(chunks) == len(selected)
+    np.testing.assert_array_equal(
+        np.concatenate([batch.selection.frame_indices for batch in chunks]), selected
+    )
     expected = np.stack(
         [np.frombuffer(water_frame(9, seed=i)["coords"]["data"]) for i in selected]
     ).astype(GLOBAL_NP_FLOAT_PRECISION)
@@ -95,18 +95,6 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
     for result in (view.get_test()["coord"], streamed):
         assert result.dtype == GLOBAL_NP_FLOAT_PRECISION
         np.testing.assert_array_equal(result, expected)
-
-
-def test_test_data_shuffle_uses_global_seed(tmp_path: Path) -> None:
-    path = _create_mixed_nloc_lmdb(str(tmp_path / "shuffled"))
-    sampling_rng.seed(123)
-    first = LmdbTestData(path, ["O", "H"], shuffle_test=True)
-    sampling_rng.seed(123)
-    second = LmdbTestData(path, ["O", "H"], shuffle_test=True)
-    assert first.nloc_groups.keys() == second.nloc_groups.keys()
-    assert not np.array_equal(first.nloc_groups[6], np.arange(4))
-    for nloc, indices in first.nloc_groups.items():
-        np.testing.assert_array_equal(indices, second.nloc_groups[nloc])
 
 
 def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
@@ -158,7 +146,7 @@ def test_probe_uses_batch_precision(tmp_path: Path) -> None:
         frame["cells"]["data"] = (np.eye(3) * 1.00000001e-8).tobytes()
         txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
     with mock.patch.object(fields, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
-        data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+        data = LmdbTestData(path, ["O", "H"])
         data.get_test()
         assert not data.pbc
     view = LmdbTestDataNlocView(data, 6)
@@ -194,7 +182,7 @@ def test_mixed_periodicity_is_rejected(tmp_path: Path) -> None:
         assert periodic == [missing != 0, missing != 1]
         for coord, _, _, _ in groups:
             assert len(coord) == 1
-        data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+        data = LmdbTestData(path, ["O", "H"])
         with pytest.raises(ValueError, match="periodic and nonperiodic"):
             data.get_test()
         with pytest.raises(ValueError, match="periodic and nonperiodic"):
@@ -224,7 +212,7 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
             if index == 4:
                 frame["fparam"] = frame["energies"]
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
-    data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    data = LmdbTestData(path, ["O", "H"])
     direct = list(data.iter_test(chunk_atoms=20, frame_indices=[2, 3, 4, 5, 1, 6]))
     assert [len(chunk["type"]) for chunk in direct] == [1, 1, 1, 1, 2]
     assert [chunk["hessian"][0, 0] for chunk in direct[:-1]] == [2, 3, 4, 5]
@@ -236,11 +224,11 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
             DataRequirementItem("fparam", 1),
         ]
     )
-    view = LmdbTestDataNlocView(data, 2, [5, 5, 4, 3, 2, 1, 6, 0])
+    view = LmdbTestDataNlocView(data, 2, [5, 5, 4, 3, 2, 1, 6])
     with mock.patch.object(
         validation, "decode_lmdb_frame", wraps=decode_lmdb_frame
     ) as decode:
-        chunks = view.iter_test(chunk_atoms=20, numb_test=7)
+        chunks = view.iter_test(chunk_atoms=20)
         first = next(chunks)
         assert decode.call_count == 1
         runs = [first, *chunks]
@@ -250,11 +238,11 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
     # A model with a mandatory matrix output pays its cost without a label.
     sizes = [
         len(chunk["type"])
-        for chunk in view.iter_test(chunk_atoms=20, numb_test=7, hessian_output=True)
+        for chunk in view.iter_test(chunk_atoms=20, hessian_output=True)
     ]
     assert sizes == [1] * 7
 
-    runs = list(view.iter_test(chunk_atoms=1_000_000, numb_test=7))
+    runs = list(view.iter_test(chunk_atoms=1_000_000))
     assert [run["find_hessian"] for run in runs] == [1, 1, 1, 1, 0]
     assert [run["find_force"] for run in runs] == [1, 1, 0, 1, 1]
     assert [run["find_fparam"] for run in runs] == [0, 1, 0, 0, 0]
@@ -283,7 +271,7 @@ def test_frame_major_runs_use_the_selected_grid_extent(tmp_path: Path) -> None:
                 "data": np.full(count, float(index)).tobytes(),
             }
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
-    data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    data = LmdbTestData(path, ["O", "H"])
     data.add_data_requirements(
         [DataRequirementItem("grid", 3, must=True, special_shape="frame_major")]
     )
@@ -318,7 +306,7 @@ def test_type_property_cannot_replace_element_indices(tmp_path: Path) -> None:
         frame = water_frame(2)
         frame["type"] = _array(np.array([99.0]))
         txn.put(b"000000000000", msgpack.packb(frame))
-    direct = LmdbTestData(path, shuffle_test=False)
+    direct = LmdbTestData(path)
     for requirements in (None, [], [frame_label("type", 1)]):
         data = direct if requirements is None else direct.for_evaluation(requirements)
         for batch in (data.get_test(), next(data.iter_test(chunk_atoms=2))):
@@ -396,7 +384,7 @@ def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
             frame = water_frame(seed=index)
             del frame[key]
             txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
-    data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    data = LmdbTestData(path, ["O", "H"])
     with closing(LmdbDataReader(path, ["O", "H"])) as reader:
         for index, key in enumerate(("coord", "atype"), start=1):
             reason = f"{key}.*frame {index}.*incomplete"
@@ -451,7 +439,7 @@ def test_missing_labels_and_true_zeros(mixed_missing: str) -> None:
             np.testing.assert_array_equal(force[0], 0.0)
             np.testing.assert_array_equal(force[2], 9.0)
 
-    direct = LmdbTestData(mixed_missing, ["O", "H"], shuffle_test=False)
+    direct = LmdbTestData(mixed_missing, ["O", "H"])
     direct.add_data_requirements(
         [DataRequirementItem("energy", 1, must=True, high_prec=True)]
     )
@@ -520,13 +508,7 @@ def test_missing_first_key_preserves_pbc_probe_and_fails_when_selected(
         rf"LMDB frame 0 \(key '000000000000'\) not found in "
         rf"'.*first_missing_{with_table}\.lmdb'"
     )
-    if not with_table:
-        # Grouping by slot count must read the missing key before any draw.
-        for reader in (LmdbDataReader, LmdbTestData):
-            with pytest.raises(IndexError, match=missing_pattern):
-                reader(path, ["O", "H"])
-        return
-    data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    data = LmdbTestData(path, ["O", "H"])
     assert data.pbc
     assert data.get_test_by_indices([1, 2])["coord"].shape == (2, 18)
     with pytest.raises(IndexError, match=missing_pattern):
@@ -536,6 +518,11 @@ def test_missing_first_key_preserves_pbc_probe_and_fails_when_selected(
     with pytest.raises(IndexError, match=missing_pattern):
         data.get_test_by_indices([0, 1])
 
+    if not with_table:
+        # Training requires the full slot count table before drawing a batch.
+        with pytest.raises(IndexError, match=missing_pattern):
+            LmdbDataReader(path, ["O", "H"])
+        return
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
         reader.add_data_requirements(
             [DataRequirementItem("energy", 1)], select_fields=True

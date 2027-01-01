@@ -21,14 +21,9 @@ component_management:
       paths:
         - src/python/**
     - component_id: module_op
-      name: PyTorch operators
+      name: Native operators
       paths:
-        - src/cpp/ops/torch/**
-    - component_id: module_core
-      name: Core
-      paths:
-        - src/cpp/ops/core/**
-        - src/cpp/ops/runtime/**
+        - src/cpp/ops/**
     - component_id: module_runtime
       name: Runtime
       paths:
@@ -37,14 +32,10 @@ component_management:
       name: SDK headers
       paths:
         - src/cpp/include/deepmd/**
-    - component_id: module_cpp
-      name: C++ API
-      paths:
-        - src/cpp/api/cc/**
     - component_id: module_c
       name: C API
       paths:
-        - src/cpp/api/c/**
+        - src/cpp/api/**
     - component_id: module_lammps
       name: LAMMPS
       paths:

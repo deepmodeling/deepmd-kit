@@ -14,6 +14,7 @@ from functools import (
 )
 from typing import (
     TYPE_CHECKING,
+    Literal,
 )
 
 from deepmd.execution.response import (
@@ -38,9 +39,13 @@ if TYPE_CHECKING:
         Computation,
         DirectValues,
         Model,
+        RowExchange,
     )
     from deepmd.execution.compilers import (
         Program,
+    )
+    from deepmd.execution.exchange import (
+        Partition,
     )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
@@ -63,6 +68,27 @@ if TYPE_CHECKING:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Target:
+    """Execution device and the neighborhood supplied by the caller.
+
+    Padded frames use the model's search. Candidate rows describe directed
+    images of complete frames. Domain rows require a partition and exchange.
+    """
+
+    device: torch.device
+    layout: Literal["padded", "candidates", "domain"] = "padded"
+
+    def __post_init__(self) -> None:
+        from deepmd.device import (
+            resolve_device,
+        )
+
+        if self.layout not in ("padded", "candidates", "domain"):
+            raise ValueError(f"Unknown execution layout {self.layout!r}")
+        object.__setattr__(self, "device", resolve_device(self.device))
+
+
 def _detach(value: Output) -> Output:
     if isinstance(value, tuple):
         return tuple(block.detach() for block in value)
@@ -80,7 +106,7 @@ class Evaluator:
 
     model: Model
     request: Request
-    target: torch.device
+    target: Target
     computation: Computation
     responses: Requirements
     precision: MatmulPrecisionPolicy | None
@@ -88,16 +114,86 @@ class Evaluator:
     plan: GraphPlan | None = None
     executor: ModelExecutor | None = None
     frame_program: Callable[..., DirectValues] | None = None
+    kernel: Callable[..., DirectValues] | None = None
+    operators: tuple[str, ...] = ()
 
     @property
     def frame_requirements(self) -> FrameRequirements:
         return self.computation.frame_requirements
 
     @property
+    def supports_candidates(self) -> bool:
+        """Whether physical candidate rows cover the selected calculation."""
+        return (
+            self.computation.neighborhood is not None
+            and "grid" not in self.frame_requirements.conditions
+            and self.computation.cutoff is not None
+        )
+
+    @property
+    def supports_domain(self) -> bool:
+        """Whether all requested terms accept a single frame split by centers."""
+        from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+            DPAtomicModel,
+        )
+        from deepmd.dpmodel.long_range import (
+            LatentChargeLongRange,
+        )
+
+        if (
+            not self.supports_candidates
+            or self.model.atomic_model.requires_complete_frames()
+            or self.request.features
+        ):
+            return False
+        atomic = self.model.atomic_model
+        outputs = set(self.request.outputs)
+        if atomic.has_long_range():
+            return (
+                isinstance(atomic, DPAtomicModel)
+                and isinstance(atomic.long_range, LatentChargeLongRange)
+                and atomic.descriptor.supports_edge_parallel()
+                and outputs <= {"energy", "atom_energy", "force", "virial"}
+            )
+        return atomic.supports_edge_parallel() and outputs <= {
+            "energy",
+            "atom_energy",
+            "force",
+            "force_mag",
+            "virial",
+            "atom_virial",
+        }
+
+    @property
+    def supports_domain_program(self) -> bool:
+        """Whether deployment can provide the required partition operations."""
+        return self.supports_domain and not self.model.atomic_model.has_long_range()
+
+    @property
     def input_specs(
         self,
-    ) -> dict[str, FrameRequirements | QuantitySpec | tuple[QuantitySpec | None, ...]]:
+    ) -> dict[
+        str,
+        FrameRequirements
+        | QuantitySpec
+        | tuple[QuantitySpec | None, ...]
+        | type[Partition],
+    ]:
         inputs = {"frames": self.frame_requirements}
+        if self.target.layout != "padded":
+            from deepmd.structures import (
+                candidate_specs,
+            )
+
+            inputs.update(
+                candidate_specs(stable_ids=self.computation.bounded_neighbors)
+            )
+        if self.target.layout == "domain":
+            from deepmd.execution.exchange import (
+                Partition,
+            )
+
+            inputs["partition"] = Partition
         if self.responses.hvp is not None:
             inputs["hvp_probe"] = QuantitySpec(("real_atom", "xyz", "probe"), "1")
         if self.computation.mat_terms:
@@ -115,32 +211,138 @@ class Evaluator:
         mat_draws: tuple[torch.Tensor | None, ...] | None = None,
         prepared_batch: BatchGraph | None = None,
         geometries: list[BatchGraph] | None = None,
+        offsets: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
+        image_shifts: torch.Tensor | None = None,
+        stable_ids: torch.Tensor | None = None,
+        partition: Partition | None = None,
     ) -> ModelOutputs | Prediction:
-        """Evaluate one batch, preserving only the requested outer gradients."""
+        """Evaluate a batch of complete frames or one spatial partition.
+
+        For a domain, positions, types and site conditions are in owned-then-copy
+        order. Offsets have shape (O + 1,) for O owned centers. Sources index
+        all supplied rows. The partition fixes the route and group through the
+        last backward pass. Every rank submits the same request, including
+        ranks with no centers. The result contains only owned rows and
+        replicated frame totals. To differentiate a total, distribute its
+        upstream weight across the group exactly once.
+        """
+        if (self.target.layout == "domain") != (partition is not None):
+            raise ValueError("Supply a partition exactly for domain execution")
+        exchange = None
+        if partition is not None:
+            from deepmd.execution.exchange import (
+                FeatureExchange,
+                exchange_rules,
+                return_outputs,
+            )
+
+            if offsets is None or offsets.ndim != 1:
+                raise ValueError("A domain requires offsets for the owned centers")
+            if (
+                self.model.atomic_model.has_long_range()
+                and getattr(partition, "remote", None) is None
+            ):
+                raise ValueError("Open long-range sums require all remote sources")
+            exchange = FeatureExchange(
+                partition, offsets.shape[0] - 1, frames.positions.shape[-2]
+            )
+        results = self._local(
+            frames,
+            hvp_probe=hvp_probe,
+            mat_draws=mat_draws,
+            prepared_batch=prepared_batch,
+            geometries=geometries,
+            offsets=offsets,
+            source=source,
+            image_shifts=image_shifts,
+            stable_ids=stable_ids,
+            exchange=exchange,
+        )
+        if partition is None:
+            return results
+        return return_outputs(
+            results, exchange_rules(self.request.outputs), exchange.owned, partition
+        )
+
+    def _local(
+        self,
+        frames: AtomicFrames,
+        *,
+        hvp_probe: torch.Tensor | None = None,
+        mat_draws: tuple[torch.Tensor | None, ...] | None = None,
+        prepared_batch: BatchGraph | None = None,
+        geometries: list[BatchGraph] | None = None,
+        offsets: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
+        image_shifts: torch.Tensor | None = None,
+        stable_ids: torch.Tensor | None = None,
+        exchange: RowExchange | None = None,
+    ) -> ModelOutputs | Prediction:
+        """Compute a local share including unreturned endpoint contributions."""
         from deepmd.execution.response.differentiate import (
             evaluate,
         )
 
         for name in ("positions", "atom_types", "cell"):
             value = getattr(frames, name)
-            if value is not None and value.device != self.target:
+            if value is not None and value.device != self.target.device:
                 raise ValueError(
-                    f"Expected {name} on {self.target}, got {value.device}"
+                    f"Expected {name} on {self.target.device}, got {value.device}"
                 )
         if (self.responses.hvp is None) != (hvp_probe is None):
             raise ValueError(
                 "Provide hvp_probe exactly when requesting a Hessian-vector product"
             )
-        calculation = self.computation
-        if mat_draws is None and calculation.mat_terms:
-            mat_draws = calculation.draw_mat(frames.positions, frames.nframes)
+        selected = self
+        if self.target.layout != "padded":
+            from deepmd.execution.geometry.candidates import (
+                with_candidates,
+            )
+
+            if offsets is None or source is None or image_shifts is None:
+                raise ValueError("Candidates require offsets, source and image_shifts")
+            if stable_ids is not None and "stable_ids" not in self.input_specs:
+                raise ValueError("This calculation does not consume stable_ids")
+            if (
+                exchange is not None
+                and stable_ids is None
+                and "stable_ids" in self.input_specs
+            ):
+                raise ValueError("Ranked domain neighbors require stable atom IDs")
+            first = None
+            if "first_atom_type" in self.frame_requirements.conditions:
+                from deepmd.structures import (
+                    original_first_types,
+                )
+
+                first = original_first_types(
+                    frames,
+                    stable_ids,
+                    len(self.model.get_type_map()),
+                    layout=self.target.layout,
+                )[:, 0]
+            selected = with_candidates(
+                self,
+                offsets,
+                source,
+                image_shifts,
+                stable_ids,
+                exchange=exchange,
+                first_atom_type=first,
+            )
+        elif any(x is not None for x in (offsets, source, image_shifts, stable_ids)):
+            raise ValueError("Whole-frame calculations build their own neighbors")
+        computation = selected.computation
+        if mat_draws is None and computation.mat_terms:
+            mat_draws = computation.draw_mat(frames.positions, frames.nframes)
         if mat_draws is not None:
-            if tuple(draw is not None for draw in mat_draws) != calculation.mat_terms:
+            if tuple(draw is not None for draw in mat_draws) != computation.mat_terms:
                 raise ValueError("Expected one MAT draw per active expert term")
             for draw in mat_draws:
                 if draw is not None and (
                     draw.shape != (frames.nframes,)
-                    or draw.device != self.target
+                    or draw.device != self.target.device
                     or not draw.is_floating_point()
                 ):
                     raise ValueError(
@@ -149,17 +351,18 @@ class Evaluator:
             # The center, every displaced force and the training objective
             # consume the same draw for each learned term.
             if self.plan is None:
-                calculation = replace(
-                    calculation,
-                    compute=partial(calculation.compute, mat_draws=mat_draws),
+                computation = replace(
+                    computation,
+                    compute=partial(computation.compute, mat_draws=mat_draws),
                 )
         values, real_offsets = evaluate(
-            calculation,
+            computation,
             self.responses,
             self.request,
             frames,
             hvp_probe,
             self.precision,
+            kernel=selected.kernel,
             plan=self.plan,
             graph_method=self.graph_method,
             executor=self.executor,
@@ -168,6 +371,9 @@ class Evaluator:
             geometries=geometries,
             mat_draws=mat_draws,
         )
+        if exchange is not None and "atom_energy" in self.request.outputs:
+            for fields in (values.outputs, values.output_validity):
+                fields["atom_energy"] = fields["atom_energy"][:, : exchange.owned]
         if self.request.outputs:
             outputs = ModelOutputs(
                 {
@@ -209,7 +415,11 @@ class Evaluator:
         return outputs
 
 
-def _resolve(model: Model, request: Request, target: torch.device) -> Evaluator:
+def _resolve(model: Model, request: Request, target: Target) -> Evaluator:
+    from deepmd.execution.kernels import (
+        match,
+    )
+
     needs = requirements(model, request)
     selected = model.select_computation(needs.direct_outputs, request.features)
     if needs.atom_virial is not None and (
@@ -225,15 +435,32 @@ def _resolve(model: Model, request: Request, target: torch.device) -> Evaluator:
         )
 
         precision = MatmulPrecisionPolicy(
-            enable_tf32=False, device=target, eval_precision="highest"
+            enable_tf32=False, device=target.device, eval_precision="highest"
         )
-    return Evaluator(model, request, target, selected, needs, precision)
+    result = Evaluator(model, request, target, selected, needs, precision)
+    if target.layout == "domain" and not result.supports_domain:
+        raise ValueError("This calculation cannot use a spatial partition")
+    if target.layout == "candidates" and not result.supports_candidates:
+        raise ValueError("This calculation cannot use external candidates")
+    if target.layout != "padded" and model.needs_first_atom_type():
+        frames = selected.frame_requirements
+        frames = replace(
+            frames,
+            conditions={
+                "first_atom_type": QuantitySpec((1,), "1", "index"),
+                **frames.conditions,
+            },
+        )
+        result = replace(
+            result, computation=replace(selected, frame_requirements=frames)
+        )
+    return match(model, result)
 
 
 def bind(
     model: Model,
     request: Request,
-    target: torch.device,
+    target: Target,
     *,
     graph_method: str | None = None,
     compile: bool = False,
@@ -244,6 +471,12 @@ def bind(
     A compiled call traces the tensor operations after discrete selection.
     """
     evaluator = _resolve(model, request, target)
+    if evaluator.kernel is not None:
+        return evaluator
+    if target.layout != "padded":
+        if graph_method is not None or compile:
+            raise ValueError("Explicit candidates cannot use an internal graph plan")
+        return evaluator
     if graph_method is None and not compile:
         from deepmd.execution.geometry.candidates import (
             bind_search,
@@ -270,13 +503,18 @@ def bind(
 
 
 def build_entry(
-    model: Model, request: Request, target: torch.device
+    model: Model,
+    request: Request,
+    target: Target,
 ) -> tuple[Program, ...]:
     """Generate an entry from the selected functions of an isolated model."""
     from deepmd.execution.compilers import (
-        compile_program,
+        deployment_programs,
     )
 
     if request.parameter_gradients or request.feature_gradients:
         raise ValueError("Deployment cannot retain training gradients")
-    return compile_program(_resolve(model, request, target))
+    evaluate = _resolve(model, request, target)
+    if target.layout == "domain" and not evaluate.supports_domain_program:
+        raise ValueError("This program cannot exchange remote long-range sources")
+    return deployment_programs(evaluate)

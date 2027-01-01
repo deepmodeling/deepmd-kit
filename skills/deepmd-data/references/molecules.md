@@ -79,14 +79,14 @@ For your own data, match each stored pair to the source record by frame ID befor
 
 ```sh
 dp train molecules.json -o molecules/expanded.json &&
-dp test -m molecules/model.ckpt-2.pt -s molecules/test -n 0 -d molecules/check
+dp test -m molecules/model.ckpt-2.pt -s molecules/test -d molecules/check
 ```
 
 Expect `pbc` to be `F` in the training summary, two saved checkpoints and four test frames with energy and force errors. A missing `box.npy` error usually means the system lacks `nopbc`. For a missing `charge_spin.npy`, check the failing set and its filename. Restore the physical state from the source calculation.
 
 ## Verify the state actually reached training and testing
 
-This run has one complete four-frame batch per update. Step 2 computes its training error with the parameters saved after step 1. Compare the logged energy RMSE per atom with that checkpoint on the entire training set. Then compare the step 2 checkpoint with the test detail columns in unshuffled order. The first two rows differ only in multiplicity, the last two only in charge. Check the predicted responses at fixed test geometry. For a separate control, use `[0, 1]` at each frame's own geometry.
+This run has one complete four-frame batch per update. Step 2 computes its training error with the parameters saved after step 1. Compare the logged energy RMSE per atom with that checkpoint on the entire training set. Then compare the step 2 checkpoint with the test detail columns in storage order. The first two rows differ only in multiplicity, the last two only in charge. Check the predicted responses at fixed test geometry. For a separate control, use `[0, 1]` at each frame's own geometry.
 
 ```sh
 python - <<'PY'
@@ -94,7 +94,8 @@ import json
 from pathlib import Path
 
 import numpy as np
-from deepmd.infer import DeepPot
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 desc = json.loads(Path("molecules/expanded.json").read_text())["model"]["descriptor"]
 assert desc["add_chg_spin_ebd"] and desc["default_chg_spin"] is None
@@ -111,14 +112,16 @@ for step, split in [(1, "train"), (2, "test")]:
         assert xyz[0, 3] != xyz[2, 3]
     else:
         np.testing.assert_array_equal(xyz, np.broadcast_to(xyz[:1], xyz.shape))
-    with DeepPot(f"molecules/model.ckpt-{step}.pt") as dp:
-        assert dp.has_chg_spin_ebd() and not dp.has_default_chg_spin()
-        names = (root / "type_map.raw").read_text().split()
-        ids = np.loadtxt(root / "type.raw", dtype=int, ndmin=1)
-        types = [dp.get_type_map().index(names[i]) for i in ids]
-        e, f, _ = dp.eval(xyz, None, types, charge_spin=states)
+    names = tuple((root / "type_map.raw").read_text().split())
+    types = np.loadtxt(root / "type.raw", dtype=int, ndmin=1)
+    xyz = xyz.reshape(len(states), len(types), 3)
+    with infer.open_session(f"molecules/model.ckpt-{step}.pt") as session:
+        frames = AtomicFrames(xyz, types, names, conditions={"charge_spin": states})
+        result = session.predict(frames, outputs=("energy", "force"))
+        e, f = result["energy"], result["force"]
         control = np.tile([0, 1], (len(xyz), 1))
-        neutral = dp.eval(xyz, None, types, charge_spin=control)[0]
+        fixed = AtomicFrames(xyz, types, names, conditions={"charge_spin": control})
+        neutral = session.predict(fixed, outputs=("energy",))["energy"]
     print(split, "Q, M, predicted eV, neutral singlet eV")
     print(np.column_stack((states, e, neutral)))
     assert all(np.isfinite(x).all() for x in (e, f, neutral, ref))
@@ -135,17 +138,17 @@ for step, split in [(1, "train"), (2, "test")]:
         elif np.isclose(logged, errors[1], rtol=0.005):
             print("The log cannot distinguish the neutral control.")
     else:
-        np.testing.assert_allclose(neutral, np.full_like(neutral, e[0, 0]), atol=1e-6)
-        assert not np.isclose(e[0, 0], e[1, 0], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(neutral, np.full_like(neutral, e[0]), atol=1e-6)
+        assert not np.isclose(e[0], e[1], rtol=1e-6, atol=1e-6)
         assert not np.allclose(f[2], f[3], rtol=1e-6, atol=1e-6)
         energies = np.loadtxt("molecules/check.e.out", ndmin=2)
         forces = np.loadtxt("molecules/check.f.out", ndmin=2)
-        np.testing.assert_allclose(energies[:, 0], ref)
-        np.testing.assert_allclose(energies[:, 1], e.ravel(), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(energies[:, -2], ref)
+        np.testing.assert_allclose(energies[:, -1], e.ravel(), rtol=1e-6, atol=1e-6)
         force_ref = np.load(block / "force.npy").reshape(-1, 3)
         assert np.isfinite(force_ref).all()
-        np.testing.assert_allclose(forces[:, :3], force_ref, rtol=1e-6, atol=1e-6)
-        np.testing.assert_allclose(forces[:, 3:], f.reshape(-1, 3), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(forces[:, -6:-3], force_ref, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(forces[:, -3:], f.reshape(-1, 3), rtol=1e-6, atol=1e-6)
 PY
 ```
 
@@ -153,7 +156,7 @@ The training check needs one complete batch for step 2. Expect the DPA4.5 log to
 
 With sampled batches, a whole-dataset RMSE generally differs from a step's training error. Use a small, fully labeled subset for this check and retain `null` when training on all frames.
 
-For the test, the first energy column must reproduce the references and the second must match the explicit predictions. The two neutral states should give different energies and the ions should give different forces. If either pair agrees within tolerance, the comparison cannot establish sensitivity to that input. Inspect the selected checkpoint, resolved descriptor, frame order and input pairs. Use frames with distinct known states at fixed geometry. The two-step check establishes data handling only. Model accuracy needs independent structures and a converged training run.
+For the test, `data_e` must reproduce the references and `pred_e` must match the explicit predictions. The two neutral states should give different energies and the ions should give different forces. If either pair agrees within tolerance, the comparison cannot establish sensitivity to that input. Inspect the selected checkpoint, resolved descriptor, frame order and input pairs. Use frames with distinct known states at fixed geometry. The two-step check establishes data handling only. Model accuracy needs independent structures and a converged training run.
 
 ## Apply the check to your molecules
 

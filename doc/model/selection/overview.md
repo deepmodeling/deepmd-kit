@@ -22,9 +22,6 @@ The {ref}`preset <model-presets>` supplies the architecture. Fields written alon
 ```{literalinclude} ../../../examples/quickstart/dpa4c.json
 ---
 language: json
-start-at: model
-end-before: learning_rate
-dedent: 2
 ---
 ```
 
@@ -65,10 +62,10 @@ Start in a fresh copy of `examples/`. The [hybrid example](../representations/hy
 
 ```sh
 dp train training/hybrid/input.json -o hybrid.out.json &&
-dp test -m hybrid/model.ckpt-2.pt -s datasets/water/validation -n 1
+dp test -m hybrid/model.ckpt-2.pt -s datasets/water/validation
 ```
 
-Check that `hybrid.out` reaches step 2 and that the test reports finite energy and force errors on a separate frame.
+Check that `hybrid.out` reaches step 2 and that the test reports finite energy and force errors on the 80 validation frames.
 Use this task to try another local descriptor. In a fresh copy of `examples/`, replace only `model.descriptor` in `training/hybrid/input.json` with the object specified on the descriptor page.
 Repeat the two commands. The file names come from the training settings, so they keep the `hybrid` prefix.
 A short run checks data and model compatibility. Evaluate accuracy on an independent set of representative structures.

@@ -37,7 +37,7 @@ PERIODIC = MODEL_DIR / "deeppot_dpa4c_long_range_periodic.pt2"
 COMPRESSED = MODEL_DIR / "deeppot_dpa4c_long_range_compressed.pt2"
 TRICLINIC = np.array([0, 13, 0, 12.5, 0, 13.5, 0.6, -0.4, 0.8])
 cuda = pytest.mark.skipif(
-    os.environ.get("DP_VARIANT") != "cuda",
+    os.environ.get("DEVICE") != "cuda",
     reason="compressed long-range fixtures require the CUDA build",
 )
 
@@ -111,9 +111,9 @@ def test_graph_cell(
 @pytest.mark.parametrize(
     ("model", "boundary", "message"),
     [
-        (CLUSTER, "p p p", "supports only non-periodic systems"),
-        (CLUSTER, "p p f", "p on all three axes"),
-        (PERIODIC, "p p f", "p on all three axes"),
+        (CLUSTER, "p p p", "No external-neighbor entry supports"),
+        (CLUSTER, "p p f", "entirely periodic or open"),
+        (PERIODIC, "p p f", "entirely periodic or open"),
     ],
 )
 def test_unsupported_boundaries(
@@ -127,23 +127,17 @@ def test_unsupported_boundaries(
 
 
 @pytest.mark.parametrize(
-    ("boundary", "long_range_first", "message"),
-    [
-        ("p p p", True, "supports only non-periodic systems"),
-        ("p p p", False, "supports only non-periodic systems"),
-        ("f f f", True, "in every ensemble model or in none"),
-        ("f f f", False, "in every ensemble model or in none"),
-    ],
+    ("boundary", "long_range_first"),
+    [("p p p", True), ("p p p", False), ("f f f", True), ("f f f", False)],
 )
 def test_mixed_boundaries(
     water_data: dict[str, Path],
     tmp_path: Path,
     boundary: str,
     long_range_first: bool,
-    message: str,
 ) -> None:
-    """All models of a deviation must accept the same cell representation."""
-    models = [CLUSTER, MODEL_DIR / "deeppot_sea.pt2"]
+    """Both members must accept the physical boundary of the current frame."""
+    models = [CLUSTER, PERIODIC]
     if not long_range_first:
         models.reverse()
     with _lammps(water_data["metal"], boundary) as lmp:
@@ -152,8 +146,13 @@ def test_mixed_boundaries(
             f"out_freq 1 out_file {tmp_path / 'model_devi.out'}"
         )
         lmp.command("pair_coeff * *")
-        with pytest.raises(Exception, match=message):
-            lmp.command("run 0")
+        if boundary == "p p p":
+            with pytest.raises(Exception, match="No external-neighbor entry supports"):
+                lmp.command("run 0")
+        else:
+            _check_reference(
+                lmp, models[0], "default" if long_range_first else "cluster"
+            )
 
 
 def test_cluster_deviation(water_data: dict[str, Path], tmp_path: Path) -> None:
@@ -166,7 +165,7 @@ def test_cluster_deviation(water_data: dict[str, Path], tmp_path: Path) -> None:
         lmp.command("pair_coeff * *")
         _check_reference(lmp, CLUSTER, "default")
     row = np.loadtxt(output)
-    assert len(row) == 7
+    assert len(row) == 5
     np.testing.assert_allclose(row[1:], 0.0, atol=1e-10)
 
 
@@ -176,7 +175,7 @@ def test_uncompressed_mpi_rejected(water_data: dict[str, Path]) -> None:
         water_data["metal"],
         CLUSTER,
         args=["--boundary", "f f f"],
-        diagnostic="compact canonical archive for multi-rank inference",
+        diagnostic="no external-neighbor entry for this device",
     )
 
 
@@ -226,7 +225,7 @@ def test_compressed_cell(
     _write_cell(data, mesh, translated=kokkos)
     args = ["--boundary", "p p p" if section == "periodic" else "f f f"]
     if section == "explicit":
-        args += ["--pair-extra", "charge_spin 1.0 2.0"]
+        args += ["--pair-extra", "charge_spin 0 1"]
     ranks = int(np.prod([int(size) for size in grid.split()]))
     if grid == "1 1 4" and section != "periodic":
         args += ["--partition", "empty"]

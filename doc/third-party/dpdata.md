@@ -1,7 +1,6 @@
 # Label a trajectory with dpdata
 
-Install [dpdata](https://github.com/deepmodeling/dpdata) 0.2.7 or later in
-the DeePMD-kit environment. Use `System.predict` to make a separate labeled
+The default DeePMD-kit package includes [dpdata](https://github.com/deepmodeling/dpdata). Use `System.predict` to make a separate labeled
 system while keeping the input frames and any reference labels intact.
 
 The `dp` driver passes only coordinates, the cell and fixed atom types.
@@ -9,7 +8,7 @@ Check the source files before loading. A reader can omit conditions such
 as `charge_spin.npy` from `frames.data`. Use the driver only when the
 defaults describe every frame. For per-frame types, charge and multiplicity,
 magnetic moments or other model inputs, load the arrays explicitly in
-frame order and use [`DeepPot.predict`](../inference/python.md#supply-model-conditions).
+frame order and use [`session.predict`](../inference/python.md#supply-model-conditions).
 
 ## Predict the water frames
 
@@ -44,10 +43,10 @@ Pass each complete `System` to the same open predictor to allow batching.
 Add other `dpdata.System` instances to `systems` for additional trajectories.
 
 ```python
-from deepmd.infer import DeepPot
+from deepmd import infer
 
 systems = [frames]
-with DeepPot("model.pt2") as potential:
+with infer.open_session("model.pt2") as potential:
     for system in systems:
         result = system.predict(potential, driver="dp")
         print(result["energies"])

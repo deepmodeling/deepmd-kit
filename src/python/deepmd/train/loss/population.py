@@ -212,14 +212,16 @@ class PopulationLoss(ScheduledLoss):
             for name, value in terms.items():
                 report.add(f"{name}_loss", value, n_frames > 0)
         components = xp.clip(2 * n_atoms, 1.0, None)
+        if not self.metric and report is not None:
+            report.check_observations("atom_population", diff, frame_ids=frame_id)
         if "mae" in self.metric:
             absolute = absolute_error(diff)
             metrics["mae"] = xp.sum(absolute) / components
             if report is not None:
-                report.add("mae", absolute, nodes)
+                report.add("mae", absolute, nodes, frame_ids=frame_id)
         if "rmse" in self.metric:
             if report is not None:
-                report.add("rmse", xp.square(diff), nodes, "rms")
+                report.add("rmse", xp.square(diff), nodes, "rms", frame_ids=frame_id)
             metrics["rmse"] = safe_vector_norm(xp.reshape(diff, (-1,))) / xp.sqrt(
                 components
             )

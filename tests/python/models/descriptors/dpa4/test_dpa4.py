@@ -301,6 +301,7 @@ class TestDescrptDPA4(DPA4Frame):
         torch.testing.assert_close(output, expected)
         assert not torch.allclose(output, alternate)
 
+    @pytest.mark.cuda_ci
     @pytest.mark.skipif(env.DEVICE.type != "cuda", reason="Autocast requires CUDA.")
     @pytest.mark.parametrize("infer_amp", [False, True])
     def test_train_and_eval_amp_switches_are_independent(self, infer_amp: bool) -> None:

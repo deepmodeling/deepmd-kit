@@ -40,11 +40,10 @@ matrix, store xx, xy, xz, yx, yy, yz, zx, zy, zz.
 | `charge_spin.npy` | `(F, 2)`   | Total charge in elementary charge units, followed by spin multiplicity      |
 | `numb_copy.npy`   | `(F,)`     | Optional nonnegative integer copy count per frame, default 1                |
 
-For NPY, training, full validation and `dp test --shuffle-test`
-apply `numb_copy` before selecting frames. For example, `[2, 0]` includes
-the first frame twice and omits the second. Unshuffled `dp test` visits
-each stored frame once when no limit is set. Omit `numb_copy` on a
-validation set to give each frame equal weight.
+NPY training and full validation apply `numb_copy` before selecting
+frames. With `[2, 0]`, the first frame appears twice and the second is
+omitted. Independent `dp test` visits both stored frames once in their
+original order. Omit `numb_copy` for equal weighting in full validation.
 
 For [charge and spin conditioning](../model/outputs/spin.md#frame-charge-and-spin-multiplicity),
 check the row for each frame against the electronic state of its labels.

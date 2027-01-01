@@ -12,6 +12,8 @@ from ....cases.data.exchange import (
     _self_exchange,
 )
 
+pytestmark = pytest.mark.native_cpu_ci
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _register_exchange() -> None:

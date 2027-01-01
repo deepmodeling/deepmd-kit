@@ -119,6 +119,7 @@ def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(warnings) == 1
 
 
+@pytest.mark.cuda_ci
 @_CUDA
 def test_fp16_loss_scale_range() -> None:
     """Backing off at the minimum scale fails before an optimizer step."""
@@ -147,6 +148,7 @@ def test_fp16_loss_scale_range() -> None:
         policy.finish_update()
 
 
+@pytest.mark.cuda_ci
 @_CUDA
 def test_fp16_scale_saturation() -> None:
     """A saturated scale stays at the ceiling on success and backs off on overflow."""
@@ -173,6 +175,7 @@ def test_fp16_scale_saturation() -> None:
         assert scaler.get_scale() == (ceiling if finite else ceiling / 2)
 
 
+@pytest.mark.cuda_ci
 @_CUDA
 def test_fp16_frozen_task_preserves_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -194,6 +197,7 @@ def test_fp16_frozen_task_preserves_progress(
         assert scaler.state_dict() == before
 
 
+@pytest.mark.cuda_ci
 @_CUDA
 @pytest.mark.usefixtures("deterministic_reductions")
 @pytest.mark.parametrize("optimizer", ["AdamW", "HybridMuon"])

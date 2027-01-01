@@ -40,6 +40,7 @@ from deepmd.dpmodel.charge_state import (
 )
 from deepmd.dpmodel.computation import (
     FeatureOutputs,
+    has_local_mapping,
     sample_mat,
 )
 from deepmd.dpmodel.conditions import (
@@ -68,6 +69,10 @@ from deepmd.dpmodel.long_range import (
 )
 from deepmd.dpmodel.neighbor.graph.graph import (
     isolated_graph,
+)
+from deepmd.dpmodel.neighbor.graph.pair_graph import (
+    ALL_PAIRS,
+    DomainPairs,
 )
 from deepmd.dpmodel.nn.expert_route import (
     ExpertCondition,
@@ -339,9 +344,20 @@ class DPAtomicModel(BaseAtomicModel):
         self,
         topologies: dict[str, Any] | None,
         node_mask: Array | None,
+        *,
+        distributed: bool,
     ) -> dict[str, Any]:
         """Validate ownership mask and declared topologies before evaluation."""
         required = self.required_topologies()
+        if distributed:
+            if topologies is None or not isinstance(
+                topologies.get(ALL_PAIRS), DomainPairs
+            ):
+                raise NotImplementedError(
+                    "Explicit pair lists and reciprocal grids require a single domain. "
+                    "Supply remote sources for a partitioned open frame."
+                )
+            required = (ALL_PAIRS,)
         missing_topologies = (
             required
             if topologies is None
@@ -1149,8 +1165,8 @@ class DPAtomicModel(BaseAtomicModel):
                 )
             if (
                 comm_dict is not None
-                and "owner_index" not in comm_dict
                 and graph.n_node.shape[0] != 1
+                and not has_local_mapping(comm_dict)
             ):
                 raise ValueError(
                     "A domain-decomposed neighborhood requires a single frame."
@@ -1164,12 +1180,8 @@ class DPAtomicModel(BaseAtomicModel):
         only_features = feature_outputs is not None and feature_outputs.only
         hidden = feature_outputs is not None and feature_outputs.needs_fitting
         if self.long_range is not None and not only_features:
-            if comm_dict is not None:
-                raise NotImplementedError(
-                    "Long-range topologies require complete systems on a single domain."
-                )
             long_range_topologies = self._prepare_long_range_topologies(
-                topologies, node_mask
+                topologies, node_mask, distributed=comm_dict is not None
             )
             l1_channels = self._required_l1_channels()
             self._check_long_range_conditions()

@@ -11,6 +11,13 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    checkpoint,
+    infer,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
 from deepmd.train import (
     run,
 )
@@ -169,10 +176,6 @@ def test_run_identifies_its_own_final_checkpoint(
     training_config: dict, tmp_path: Path
 ) -> None:
     """A larger step from another run cannot displace this run's online weights."""
-    from deepmd.infer import (
-        DeepEval,
-    )
-
     training = training_config["training"]
     training.update(numb_steps=3, save_freq=0, save_dir="weights", max_ckpt_keep=1)
     earlier = run(training_config, launch_dir=tmp_path)
@@ -184,17 +187,24 @@ def test_run_identifies_its_own_final_checkpoint(
     assert final.path == tmp_path / "weights/model.ckpt-1.pt"
     assert final.sha256 == hashlib.sha256(final.path.read_bytes()).hexdigest()
     with final.open() as stream:
-        saved = torch.load(stream, weights_only=True, map_location="cpu")
-    assert saved["model"]["_extra_state"]["train_infos"]["step"] == 1
+        saved = checkpoint.read(stream)
+    assert saved.state["_extra_state"]["train_infos"]["step"] == 1
 
     data = tmp_path / "data"
-    coords = np.load(data / "set.000/coord.npy")
-    box = np.load(data / "set.000/box.npy")
     types = np.loadtxt(data / "type.raw", dtype=int)
-    with DeepEval(str(final.path)) as model:
-        energy = model.eval(coords, box, types)[0]
-    with DeepEval(str(earlier.final_checkpoint.path)) as model:
-        assert not np.array_equal(energy, model.eval(coords, box, types)[0])
+    frames = AtomicFrames(
+        positions=np.load(data / "set.000/coord.npy").reshape(-1, types.size, 3),
+        atom_types=types,
+        type_map=tuple((data / "type_map.raw").read_text().split()),
+        pbc=True,
+        cell=np.load(data / "set.000/box.npy").reshape(-1, 3, 3),
+    )
+    with infer.open_session(saved) as model:
+        energy = model.predict(frames, outputs=("energy",))["energy"]
+    with infer.open_session(earlier.final_checkpoint.path) as model:
+        previous = model.predict(frames, outputs=("energy",))["energy"]
+    assert np.isfinite(energy).all() and np.isfinite(previous).all()
+    assert not np.array_equal(energy, previous)
 
     curve = tmp_path / "lcurve.out"
     before = curve.read_bytes()

@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 
 from deepmd import (
+    infer,
     sampling_rng,
 )
 from deepmd.data.batch import (
@@ -50,6 +51,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.metrics.reduction import (
     MetricTotal,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.input import (
     normalize,
@@ -76,6 +80,9 @@ from deepmd.train.workflow import (
 
 from ....cases.data.lmdb import (
     _create_lmdb,
+)
+from ....cases.paths import (
+    REFERENCE,
 )
 from ....cases.training.restart import (
     _assert_records_equal,
@@ -289,6 +296,7 @@ def test_restart_preserves_spin_elements(
             _resume(changed, checkpoint)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(DEVICE.type != "cuda", reason="CUDA training precision")
 def test_hessian_precision_on_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -421,6 +429,8 @@ def test_progress_omission_during_restart_init_and_finetune(
             ValueError, match=r"v4 training checkpoint|Missing training state"
         ):
             _resume(config, incomplete)
+    with pytest.raises(ValueError, match="version 3 checkpoint"):
+        _resume(config, REFERENCE / "pt_expt" / "trained.pt")
     with pytest.raises(ValueError, match="v4 training checkpoint"):
         _resume(config, tmp_path / "model_ema.ckpt-3.pt")
     torch.save(state["model"], incomplete)
@@ -779,10 +789,6 @@ def test_restart_validates_padded_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Restarted full validation normalizes padded non-periodic frames by real atoms."""
-    from deepmd.infer import (
-        DeepEval,
-    )
-
     from ....cases.data.columns import (
         write_system,
     )
@@ -870,14 +876,20 @@ def test_restart_validates_padded_frames(
     assert float(row[3]) == min(float(cols[3]) for cols in candidates.values())
 
     # Compare the logged metrics against unpadded evaluation of the selected model.
-    with DeepEval(str(selected)) as model:
-        e0, f0, _ = model.eval(coords[0:1, :6].reshape(1, 2, 3), None, [0, 1])
-        e1, f1, _ = model.eval(coords[1:2, :9].reshape(1, 3, 3), None, [0, 1, 1])
-    energy_per_atom = (
-        np.array([abs(float(e0[0, 0]) - 10.0) / 2.0, abs(float(e1[0, 0]) - 12.0) / 3.0])
-        * 1000.0
-    )
-    force_components = np.concatenate([np.abs(f0).ravel(), np.abs(f1).ravel()]) * 1000.0
+    energy_errors = []
+    force_errors = []
+    with infer.open_session(selected) as model:
+        for i, atom_types in enumerate(types):
+            real = atom_types >= 0
+            frame = AtomicFrames(
+                coords[i].reshape(-1, 3)[real], atom_types[real], type_map=("O", "H")
+            )
+            prediction = model.predict(frame, outputs=("energy", "force"))
+            error = prediction["energy"].item() - ref_energy[i, 0]
+            energy_errors.append(abs(error) / real.sum())
+            force_errors.append(np.abs(prediction["force"][0] - ref_force[i, real]))
+    energy_per_atom = np.asarray(energy_errors) * 1000.0
+    force_components = np.concatenate(force_errors) * 1000.0
     assert float(row[1]) == pytest.approx(float(np.mean(energy_per_atom)), rel=2e-4)
     assert float(row[2]) == pytest.approx(
         float(np.sqrt(np.mean(energy_per_atom**2))), rel=2e-4

@@ -558,6 +558,10 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """Maximum capacity of a fixed-width molecular head."""
         return None
 
+    def supports_partial_pbc(self) -> bool:
+        """Whether external images alone specify the model's boundary conditions."""
+        return not self.required_topologies() and not self.requires_complete_frames()
+
     def requires_complete_frames(self) -> bool:
         """Whether the model consumes coordinates of complete molecules."""
         return False

@@ -11,41 +11,39 @@ magnetic systems, electronic properties and tensor observables.
 
 ## Install
 
-Use Python 3.13 or later with PyTorch 2.13.x or 2.14.x. For a released
-wheel, start with a fresh Python 3.13 environment. Pip installs the
-PyTorch version that matches the wheel.
+Use a fresh Python 3.13 environment. For a published general-purpose
+wheel with PyTorch and dpdata, run
 
 ```bash
-python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
-dp --version
+python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5' &&
+python -m pip check &&
+dp --version &&
+python -m deepmd --version &&
+dp skills list
 ```
 
-If no 4.x wheel matches your platform, [build from source][install] with
-a C++ compiler. Run `python -m pip install .` from the repository root.
-For a local wheel or an offline installation, use the
-[installation guide](skills/deepmd-install/SKILL.md).
-After installation, run `dp skills list` for offline guides or
-`dp COMMAND --help` for options. Without a model or data, start with the
+See the [installation guide](skills/deepmd-install/SKILL.md) for NVIDIA
+packages, source builds and offline installation. Use `dp COMMAND --help`
+to check command options. Without a model or data, start with the
 [water example](#train-a-water-potential).
 
 ## Check an existing potential
 
 Use a [single-task energy checkpoint](doc/troubleshooting/model-compatibility.md)
-named `model.pt`. This example evaluates the first frame of a labeled
-[NumPy system][data] in `data/`. Check the element order first.
+named `model.pt` and a labeled [NPY or LMDB system][data] in `data/`.
+Check the task, element mapping and input conditions before evaluating
+all frames in their original order.
 
 ```bash
-dp show model.pt type-map
+dp show model.pt --json &&
+dp test -m model.pt -s data
 ```
 
-For NumPy data, every name in `type_map.raw` must appear in the model's
-type map. The order may differ. Without `type_map.raw`, check that the
-nonnegative indices follow the model's element order. Read `type.raw` for
-fixed types or `real_atom_types.npy` in each set for mixed types.
-
-```bash
-dp test -m model.pt -s data -n 1
-```
+Check the reported frame count. For NPY data with `type_map.raw`,
+each element used in the data must occur in the model's type map.
+Without that file, nonnegative indices must follow the model's element
+order. Use `type.raw` for fixed types or `real_atom_types.npy` for
+frame-dependent types.
 
 Compare energy and force errors on independent frames before using the potential.
 See [pretrained models][pretrained] for task selection and
@@ -62,13 +60,16 @@ dp skills example water &&
 cd water &&
 export DEVICE=cpu &&
 dp train quickstart/dpa4c.json &&
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+dp show model.ckpt-2.pt type-map &&
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -d details &&
+python quickstart/check_predictions.py
 ```
 
-After two DPA4C Nano updates, expect one 192-atom frame in the test
-report. Compare `Energy RMSE/Natoms` and `Force RMSE`
-with the [CPU results](examples/quickstart/README.md#check-the-checkpoint)
-in `water/quickstart/README.md`. This frame belongs to the training set.
+After two DPA4C Nano updates, expect two training frames with 192
+atoms each. The [example](examples/quickstart/README.md) compares
+the predictions in the detail files with Python results and recomputes
+the errors for two energies and 1,152 force components. The data have
+no virial labels.
 
 Stay in `water/` to follow the [water tutorial][water] on restarting,
 predicting in [Python], freezing the model and comparing predictions
@@ -89,7 +90,6 @@ DeePMD-kit is distributed under the
 [data]: https://docs.deepmodeling.com/projects/deepmd/en/latest/data/system.html
 [docs]: https://docs.deepmodeling.com/projects/deepmd/en/latest/
 [finetune]: https://docs.deepmodeling.com/projects/deepmd/en/latest/train/finetuning.html
-[install]: https://docs.deepmodeling.com/projects/deepmd/en/latest/install/index.html
 [lammps]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/lammps-command.html
 [models]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/index.html
 [pretrained]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/selection/pretrained.html

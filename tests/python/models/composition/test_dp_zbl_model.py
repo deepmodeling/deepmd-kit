@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import os
-import tempfile
-import unittest
+"""Forces and deployment of a learned potential with a tabulated short range."""
 
 import numpy as np
+import pytest
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+    infer,
+)
+from deepmd.deploy.freezer import (
+    Artifact,
+)
 from deepmd.execution.bindings.atomic_model import (
     PairTabAtomicModel,
 )
@@ -16,8 +23,14 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
+from deepmd.execution.geometry.candidates import (
+    build_candidates,
+)
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 from ....cases.data.periodic import (
@@ -32,35 +45,37 @@ from ....cases.reference.model_predictions import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
-    check_graph_export,
+from ..deployment import (
+    ENERGY_OUTPUTS,
+    assert_energy_response,
 )
 from .terms import (
     learned_term,
 )
 
+TYPE_MAP = ["O", "H", "B"]
 
-class TestDPZBLModel(unittest.TestCase):
-    def setUp(self) -> None:
-        self.device = env.DEVICE
-        self.type_map = ["O", "H", "B"]
 
-    def _make_model(self, **switch: float) -> DPZBLModel:
-        dp_model = learned_term(self.type_map, GLOBAL_SEED)
+class TestDPZBLModel:
+    device = env.DEVICE
+
+    @classmethod
+    def _make_model(cls, **switch: float) -> DPZBLModel:
+        dp_model = learned_term(TYPE_MAP, GLOBAL_SEED)
         zbl_model = PairTabAtomicModel(
             tab_file=SYNTHETIC_THREE_TYPE_TABLE,
             rcut=4.0,
             sel=20,
-            type_map=self.type_map,
+            type_map=TYPE_MAP,
         )
         return (
             DPZBLModel(
                 dp_model,
                 zbl_model,
-                type_map=self.type_map,
+                type_map=TYPE_MAP,
                 **({"sw_rmin": 0.2, "sw_rmax": 4.0} | switch),
             )
-            .to(self.device)
+            .to(cls.device)
             .eval()
         )
 
@@ -103,30 +118,39 @@ class TestDPZBLModel(unittest.TestCase):
         )
         torch.testing.assert_close(atomic["energy"], dp["atom_energy"][0].to(expected))
 
-    def test_frozen_open_and_periodic_predictions(self) -> None:
-        from deepmd.export.serialization import (
-            export_model_record,
-        )
-        from deepmd.infer import (
-            DeepPot,
-        )
+    @pytest.fixture(scope="class")
+    @classmethod
+    def frozen(
+        cls, tmp_path_factory: pytest.TempPathFactory
+    ) -> tuple[DPZBLModel, Artifact]:
+        model = cls._make_model()
+        path = tmp_path_factory.mktemp("zbl") / "model.pt2"
+        return model, deploy.freeze(model, path)
 
-        model = self._make_model()
+    def test_frozen_open_and_periodic_predictions(
+        self, frozen: tuple[DPZBLModel, Artifact], subtests: pytest.Subtests
+    ) -> None:
+        model, artifact = frozen
         # Only the first two atoms acquire an image neighbor within 4 Å.
         coord = np.array([[[0.5, 1, 1], [11.5, 1, 1], [5, 6, 6], [6, 6, 6], [7, 7, 6]]])
         atype = np.array([[0, 0, 1, 1, 2]], dtype=np.int64)
         xyz = torch.as_tensor(coord, device=self.device)
         types = torch.as_tensor(atype, device=self.device)
-        periodic = torch.eye(3, dtype=xyz.dtype, device=self.device).reshape(1, 9) * 12
-        keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        path = os.path.join(tmp, "zbl.pt2")
-        export_model_record(path, {"model": model.serialize()}, do_atomic_virial=True)
-        with DeepPot(path, auto_batch_size=False) as frozen:
-            energies = []
+        periodic = torch.eye(3, dtype=xyz.dtype, device=self.device)[None] * 12
+        shapes = {
+            "energy": (1,),
+            "atom_energy": atype.shape,
+            "force": coord.shape,
+            "virial": (1, 3, 3),
+            "atom_virial": (*atype.shape, 3, 3),
+        }
+        energies = []
+        with infer.open_session(artifact.path, device=self.device) as session:
+            assert session.type_map == tuple(TYPE_MAP)
             for cell in (None, periodic):
-                with self.subTest(periodic=cell is not None):
+                with subtests.test(periodic=cell is not None):
                     box = cell.cpu().numpy() if cell is not None else None
+                    frames = AtomicFrames(coord, atype, pbc=cell is not None, cell=box)
                     expected = model(xyz, types, cell, do_atomic_virial=True)
                     assert_predictions(
                         "zbl-open" if cell is None else "zbl-periodic",
@@ -134,32 +158,30 @@ class TestDPZBLModel(unittest.TestCase):
                         rtol=1e-7,
                         atol=1e-8,
                     )
-                    result = frozen.eval(coord, box, atype[0], atomic=True)
-                    for key, value in zip(keys, result, strict=True):
+                    result = session.predict(frames, outputs=ENERGY_OUTPUTS)
+                    for name in ENERGY_OUTPUTS:
+                        reference = expected[name].detach().cpu().numpy()
                         np.testing.assert_allclose(
-                            value,
-                            expected[key].detach().cpu().numpy(),
+                            result[name],
+                            reference.reshape(shapes[name]),
                             rtol=1e-7,
                             atol=1e-8,
-                            err_msg=key,
+                            err_msg=name,
                         )
-                    energies.append(result[0])
-            self.assertFalse(np.allclose(*energies))
+                    energies.append(result["energy"])
+        assert not np.allclose(*energies)
 
-    def test_graph_export(self) -> None:
-        model = self._make_model()
-
+    def test_graph_export(self, frozen: tuple[DPZBLModel, Artifact]) -> None:
+        """Use external candidate rows for a triclinic cell with periodic images."""
+        model, artifact = frozen
         coord, atype, box = periodic_geometry([0, 0, 1, 1, 2], self.device)
-        box = box.reshape(1, 9)
-        check_graph_export(
-            model,
-            coord,
-            atype,
-            box,
-            do_atomic_virial=True,
-            output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
+        frames = AtomicFrames(coord, atype, pbc=True, cell=box)
+        evaluate = deploy.load(
+            artifact.path,
+            request=execution.Request(outputs=ENERGY_OUTPUTS),
+            target=execution.Target(self.device, "candidates"),
         )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        offsets, source, shifts = build_candidates(frames, model.get_rcut())
+        actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
+        expected = model(coord, atype, box, do_atomic_virial=True)
+        assert_energy_response(actual, expected)

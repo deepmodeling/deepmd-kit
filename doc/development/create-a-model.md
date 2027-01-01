@@ -193,44 +193,25 @@ exercise plugin discovery.
 
 ```bash
 export DEVICE=cpu
-model=dpa4c_explicit/model.ckpt-2.pt
+model=model.ckpt-2.pt
 dp train bounded.json &&
 dp show "$model" descriptor --json &&
-dp test -m "$model" -s datasets/water/tiny -n 1 &&
-dp eval-desc -m "$model" -s datasets/water/tiny -o features &&
-dp freeze -c "$model" --compress -o bounded.pte &&
-dp eval-desc -m bounded.pte -s datasets/water/tiny -o compressed
+dp test -m "$model" -s datasets/water/tiny &&
+dp embed -m "$model" -s datasets/water/tiny -o features.hdf5
 ```
 
-After two updates, `dp show` should report `bounded_center`. The
-evaluator should report energy and force errors for one frame.
-`features/tiny.npy` and `compressed/tiny.npy` contain both frames in input
-atom order before and after compression. This short run checks integration.
-It cannot establish the accuracy of the potential.
+After two updates, `dp show` should report `bounded_center` and
+`dp test` should report energy and force errors for both frames.
+Inspect the [saved features](../inference/embedding.md) in
+`features.hdf5`. This short run checks integration. It cannot establish
+the accuracy of the potential.
 
-Check the extension's equation in the same `water/` directory. In this
-one-block input, the last eight columns hold the center type features.
-Read the saved descriptor's type table, select rows in input atom order
-and compare their transformed values with both frames.
-
-```python
-import numpy as np
-import torch
-
-from deepmd.infer import DeepPot
-
-with DeepPot("dpa4c_explicit/model.ckpt-2.pt") as model, torch.no_grad():
-    descriptor = model.get_model().get_descriptor()
-    table = descriptor.type_embedding().cpu().numpy()
-
-types = np.loadtxt("datasets/water/tiny/type.raw", dtype=int)
-expected = np.tanh(table[types])
-for directory in ("features", "compressed"):
-    features = np.load(f"{directory}/tiny.npy")
-    assert features.shape[:2] == (2, len(types))
-    for frame in features:
-        np.testing.assert_allclose(frame[:, -8:], expected, rtol=1e-6, equal_nan=False)
-```
+Check the extension's equation independently. For this one-block
+input, the last eight columns of each descriptor should equal the
+hyperbolic tangent of the learned center embedding. Use the source
+checkpoint's type table, select rows in input atom order and compare
+them with both frames. Comparing only two outputs produced by the same
+extension would miss a shared error in the equation.
 
 ## Verify the implementation
 

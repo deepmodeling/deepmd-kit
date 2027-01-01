@@ -23,6 +23,10 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.computation import (
+    SiteExchange,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
@@ -61,7 +65,11 @@ def _register_exchange(
     with _registration:
         if name in _registered_exchanges:
             return
-        import deepmd.execution.runtime.cxx_op  # noqa: F401
+        from deepmd._library import (
+            load,
+        )
+
+        load()
 
         # PyTorch can overwrite existing kernels by default. Check both directions
         # before installing either so a conflict leaves the registry intact.
@@ -70,7 +78,7 @@ def _register_exchange(
             if not torch._C._dispatch_has_kernel(op):
                 raise RuntimeError(
                     f"The loaded DeePMD-kit operator library lacks {op}. "
-                    "Build libdeepmd_op_pt.so with the communication operators."
+                    "Build the native library with the communication operators."
                 )
             for key in ("Meta", "Autograd"):
                 if torch._C._dispatch_has_kernel_for_dispatch_key(op, key):
@@ -211,9 +219,13 @@ def ensure_border_exchange_registered() -> None:
 
 
 def _exchange_rows(
-    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor]
+    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange
 ) -> torch.Tensor:
     """Exchange one row per physical atom, with owned atoms first per frame."""
+    if not isinstance(comm_dict, dict):
+        return comm_dict.exchange(rows.contiguous())
+    if "has_spin" in comm_dict:
+        raise NotImplementedError("Graph exchange does not accept dense spin metadata.")
     owners = comm_dict.get("owner_index")
     if owners is not None:
         mapped = rows.index_select(0, owners)
@@ -237,7 +249,7 @@ def _exchange_rows(
 
 
 def exchange_graph_rows(
-    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange
+    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange | SiteExchange
 ) -> torch.Tensor:
     """Refresh halo features in graph node order.
 
@@ -250,28 +262,24 @@ def exchange_graph_rows(
         A row exchange or a dictionary of communication tensors.
         Local images use an ``owner_index`` mapping every physical row to
         its owner on the flat batch axis. MPI uses the send and receive
-        lists of one frame. For paired sites, ``site_index`` with shape
-        (M, 2) gives the real and virtual node of each physical atom.
+        lists of one frame. A site exchange maps both nodes of each
+        physical atom to a single transport row.
 
     Returns
     -------
     torch.Tensor
         Features in the original site order with halo rows from their owners.
     """
-    if not isinstance(comm_dict, dict):
-        return comm_dict.exchange(rows.contiguous())
-    if "has_spin" in comm_dict:
-        raise NotImplementedError("Graph exchange does not accept dense spin metadata.")
-    site_index = comm_dict.get("site_index")
-    if site_index is None:
+    if not isinstance(comm_dict, SiteExchange):
         return _exchange_rows(rows, comm_dict)
+    site_index = comm_dict.pairs
 
     # The exchange packs each atom's two sites into one feature row.
     # Keeping the atom axis intact in both directions prevents Inductor
     # from specializing its length when repartitioning (2*M, W) as (M, 2*W).
     # Isolated vacuum references outside site_index remain local.
     paired = rows[site_index]
-    received = _exchange_rows(paired.flatten(1), comm_dict)
+    received = _exchange_rows(paired.flatten(1), comm_dict.physical)
     return rows.index_put((site_index,), received.reshape_as(paired))
 
 

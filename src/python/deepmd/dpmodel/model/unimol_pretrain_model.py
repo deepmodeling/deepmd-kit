@@ -87,8 +87,23 @@ class UniMolPretrainOutput:
                 values.feature_validity["descriptor"] = real
             return values
 
+        # The encoder evaluates both norm penalties in float32. A
+        # single-precision Gaussian basis or distance also feeds each head.
+        descriptor = atomic.descriptor
+        single = (
+            descriptor.single_precision_basis or descriptor.single_precision_distance
+        )
         return Computation(
             compute,
+            single_precision_outputs=frozenset(
+                name
+                for name in direct_outputs
+                if single or name in ("x_norm", "delta_pair_norm")
+            ),
+            min_frame_size=atomic.min_frame_size(),
+            max_frame_size=atomic.max_frame_size()
+            if "pair_dist" in direct_outputs
+            else None,
             deterministic=not getattr(self, "training", False),
             type_map=tuple(self.get_type_map()),
         )

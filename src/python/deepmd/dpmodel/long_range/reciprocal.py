@@ -47,6 +47,10 @@ from deepmd.dpmodel.neighbor.graph import (
     KGrid,
     MeshGrid,
 )
+from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
+    GroupedMesh,
+    UniformMesh,
+)
 
 from .kernel import (
     COULOMB_CONSTANT,
@@ -438,6 +442,28 @@ class MeshOperator(NamedTuple):
         return xp.sum(source * self.apply(source), axis=-1)
 
 
+class GroupedMeshOperator(NamedTuple):
+    """Independent FFTs with responses scattered back to the source rows."""
+
+    operators: tuple[tuple[Array, MeshOperator | ContactOperator], ...]
+
+    def apply(self, source: Array) -> Array:
+        xp = array_api_compat.array_namespace(source)
+        rows = xp.concat([nodes for nodes, _ in self.operators], axis=0)
+        values = xp.concat(
+            [
+                operator.apply(xp.take(source, nodes, axis=0))
+                for nodes, operator in self.operators
+            ],
+            axis=0,
+        )
+        return xp_add_at(xp.zeros_like(source), rows, values)
+
+    def interaction(self, source: Array) -> Array:
+        xp = array_api_compat.array_namespace(source)
+        return xp.sum(source * self.apply(source), axis=-1)
+
+
 def prepare_mesh(
     like: Array,
     mesh: MeshGrid,
@@ -448,7 +474,7 @@ def prepare_mesh(
     channels: int = 1,
     full_fft: bool = False,
     node_mask: Array | None = None,
-) -> MeshOperator | ContactOperator:
+) -> MeshOperator | ContactOperator | GroupedMeshOperator:
     """Prepare the stencil, reciprocal metric and spectral weights for one batch.
 
     The ``like`` array sets the precision and device. Pass sources with shape
@@ -460,6 +486,42 @@ def prepare_mesh(
     meshes use the half spectrum unless ``full_fft`` is set or the last axis
     has two points, in which case the FFT uses the full spectrum.
     """
+    xp = array_api_compat.array_namespace(like)
+    if isinstance(mesh, GroupedMesh):
+        operators = []
+        for group in mesh.groups:
+            mask = (
+                None if node_mask is None else xp.take(node_mask, group.nodes, axis=0)
+            )
+            operator = _prepare_uniform_mesh(
+                like,
+                group.select(mesh),
+                group.frame_id,
+                kernel,
+                order,
+                dipoles,
+                channels,
+                full_fft,
+                mask,
+            )
+            operators.append((group.nodes, operator))
+        return GroupedMeshOperator(tuple(operators))
+    return _prepare_uniform_mesh(
+        like, mesh, frame_id, kernel, order, dipoles, channels, full_fft, node_mask
+    )
+
+
+def _prepare_uniform_mesh(
+    like: Array,
+    mesh: UniformMesh,
+    frame_id: Array,
+    kernel: BaseInteractionKernel,
+    order: int,
+    dipoles: bool,
+    channels: int,
+    full_fft: bool,
+    node_mask: Array | None,
+) -> MeshOperator | ContactOperator:
     xp = array_api_compat.array_namespace(like)
     device = array_api_compat.device(like)
     dtype = like.dtype
@@ -559,7 +621,9 @@ def prepare_mesh(
     )
 
 
-ReciprocalOperator = KSpaceOperator | MeshOperator | ContactOperator
+ReciprocalOperator = (
+    KSpaceOperator | MeshOperator | ContactOperator | GroupedMeshOperator
+)
 
 
 def charge_energy(

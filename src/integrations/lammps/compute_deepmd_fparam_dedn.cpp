@@ -74,8 +74,8 @@ ComputeDeepmdFparamDedn::ComputeDeepmdFparamDedn(LAMMPS* lmp,
 }
 
 void ComputeDeepmdFparamDedn::init() {
-  pair = dynamic_cast<PairDeepMD*>(force->pair);
-  if (!pair || pair->kokkosable) {
+  pair = dynamic_cast<PairDeepMDHost*>(force->pair);
+  if (!pair || !pair->ordinary_host()) {
     error->all(FLERR,
                "compute deepmd/fparam/dedn requires the host neighbor list "
                "of pair_style deepmd.");

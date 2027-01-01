@@ -15,6 +15,9 @@ from copy import (
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cached_property,
+)
 from itertools import (
     groupby,
     islice,
@@ -28,16 +31,14 @@ from typing import (
 
 import numpy as np
 
-from deepmd import (
-    sampling_rng,
+from deepmd.data.batch import (
+    FrameSelection,
 )
 from deepmd.data.fields import (
+    DataBatch,
     DataRequirementItem,
     availability_requirement_keys,
     batch_find_flag,
-)
-from deepmd.data.paths import (
-    SystemPath,
 )
 from deepmd.data.sampling import (
     frames_per_test_chunk,
@@ -93,50 +94,43 @@ class _ValidationFile:
 
 
 class LmdbTestData:
-    """Group LMDB frames by atom count for evaluation.
+    """Stream original LMDB keys or a training reader's validation selection.
 
-    Direct evaluation samples each group, while a training selection supplies
-    the exact original keys and field bindings. Only elements in decoded frames
-    must be supported by the model. ``iter_test`` streams compatible chunks.
+    Rectangular validation views can request the index by slot count. A full
+    sequential pass discovers each record's width during decoding.
     """
 
     def __init__(
         self,
         lmdb_path: str | LmdbSelection,
         type_map: list[str] | None = None,
-        shuffle_test: bool = True,
-        max_frames: float | None = None,
     ) -> None:
         if isinstance(lmdb_path, LmdbSelection):
             source = lmdb_path.source
             self.source_name = source.path
             self._decode_config = lmdb_path.decoder
-            self._nloc_groups = lmdb_path.groups
-            self.nframes = sum(len(group) for group in self._nloc_groups.values())
+            self._selection = lmdb_path.groups
+            self.nframes = sum(len(group) for group in self._selection.values())
         else:
             self.source_name = str(lmdb_path)
             source = LmdbIndex.read(str(Path(lmdb_path).resolve()))
             self._decode_config = source.decoder(type_map)
+            self._selection = None
             self.nframes = source.nframes
 
         self.lmdb_path = source.path
-        with ExitStack() as rollback:
-            self._file = _ValidationFile(source)
-            rollback.callback(self._file.close)
-            if not isinstance(lmdb_path, LmdbSelection):
-                self._nloc_groups = self._select_frames(
-                    source.atom_counts(self._file.transaction), shuffle_test, max_frames
-                )
-
-            # Keep the original box precision for subsequent registrations.
-            self._probe_box = self._read_probe_box()
-            self._refresh_pbc()
-            rollback.pop_all()
+        self._file = _ValidationFile(source)
+        self._pbc: bool | None = None
         self.mixed_type = True
 
     def _read_probe_box(self) -> Any:
         """Read the cell of the first present selected frame for PBC detection."""
-        for indices in self._nloc_groups.values():
+        groups = (
+            self._selection.values()
+            if self._selection is not None
+            else (range(self.nframes),)
+        )
+        for indices in groups:
             for index in indices:
                 raw = self._file.source.read_optional_frame(
                     self._file.transaction, int(index)
@@ -153,34 +147,15 @@ class LmdbTestData:
                     return frame.get("box")
         return None
 
-    def _refresh_pbc(self) -> None:
-        self.pbc = self._probe_box is not None and _is_periodic(
-            normalize_box(
-                self._probe_box, self.lmdb_path, self._decode_config.box_dtype
+    @property
+    def pbc(self) -> bool:
+        """Use the first streamed cell unless periodicity is requested earlier."""
+        if self._pbc is None:
+            box = self._read_probe_box()
+            self._pbc = box is not None and _is_periodic(
+                normalize_box(box, self.lmdb_path, self._decode_config.box_dtype)
             )
-        )
-
-    @staticmethod
-    def _select_frames(
-        nlocs: np.ndarray,
-        shuffle_test: bool,
-        max_frames: float | None,
-    ) -> dict[int, np.ndarray]:
-        """Group by atom count before sampling up to max_frames per group."""
-        groups = _group_positions_by_value(nlocs)
-        keep = (
-            None
-            if max_frames is None or not np.isfinite(max_frames)
-            else int(max_frames)
-        )
-        if not shuffle_test and keep is None:
-            return groups
-
-        for nloc, indices in groups.items():
-            if shuffle_test:
-                sampling_rng.shuffle(indices)
-            groups[nloc] = indices if keep is None else indices[:keep]
-        return groups
+        return self._pbc
 
     def _iter_frames(self, frame_indices: Sequence[int]) -> Iterator[dict[str, Any]]:
         """Decode selected frames from the same read-only snapshot."""
@@ -196,16 +171,20 @@ class LmdbTestData:
             yield frame
 
     def for_evaluation(self, requirements: list[DataRequirementItem]) -> "LmdbTestData":
-        """Share selected keys and the original cell, binding a private decoder."""
+        """Share selected keys and bind a private decoder."""
         data = copy(self)
         data._decode_config = self._decode_config.for_validation(requirements)
-        data._refresh_pbc()
+        data._pbc = None
         return data
 
-    @property
+    @cached_property
     def nloc_groups(self) -> dict[int, np.ndarray]:
-        """Nloc → the LMDB frame indices retained for that atom count."""
-        return self._nloc_groups
+        """Group original keys lazily when a rectangular view is requested."""
+        if self._selection is not None:
+            return self._selection
+        return _group_positions_by_value(
+            self._file.source.atom_counts(self._file.transaction)
+        )
 
     def get_test_by_indices(self, frame_indices: Sequence[int]) -> dict[str, Any]:
         """Stack one homogeneous validation group selected by frame index."""
@@ -226,7 +205,7 @@ class LmdbTestData:
         """Register the fields consumed by evaluation."""
         self._decode_config.add_data_requirements(data_requirement)
         if "box" in self._decode_config.data_requirements:
-            self._refresh_pbc()
+            self._pbc = None
 
     def _resolve_dtype(self, key: str) -> np.dtype:
         return _resolve_frame_dtype(self._decode_config, key)
@@ -255,11 +234,10 @@ class LmdbTestData:
         self,
         *,
         chunk_atoms: int,
-        numb_test: float = float("inf"),
         hessian_output: bool = False,
         nloc: int | None = None,
         frame_indices: Sequence[int] | None = None,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Iterator[DataBatch]:
         """Yield the test frames in chunks, reading each chunk on demand.
 
         A scalar find flag describes a contiguous run of selected frames.
@@ -270,26 +248,25 @@ class LmdbTestData:
         chunk_atoms : int
             Work budget in atoms, frame-major points or Cartesian Hessian
             entries, whichever is largest. Each chunk holds at least one frame.
-        numb_test : float, optional
-            Upper bound on the number of frames served. A non-finite bound
-            serves every frame of the group.
         hessian_output : bool
             The model emits a full Hessian even on frames without a label.
         nloc : int or None, optional
-            Atom count selecting the group, resolved as in :meth:`get_test`.
+            Restrict the stream to a single validation group. By default a
+            dataset path yields every original key in numeric order.
         frame_indices : Sequence[int] or None, optional
-            Ordered frame keys for a subset of this atom-count group.
+            Ordered frame keys supplied by the caller.
             Repeated keys represent separate occurrences.
 
         Yields
         ------
-        dict[str, Any]
-            One chunk of frames, stacked as :meth:`get_test` stacks them.
+        DataBatch
+            A rectangular batch retaining its original numeric frame keys.
         """
-        group_indices, natoms = self._resolve_group(nloc)
-        frame_indices = group_indices if frame_indices is None else frame_indices
-        if np.isfinite(numb_test):
-            frame_indices = frame_indices[: int(numb_test)]
+        if frame_indices is None:
+            if nloc is None and self._selection is None:
+                frame_indices = range(self.nframes)
+            else:
+                frame_indices, _ = self._resolve_group(nloc)
         config = self._decode_config
         tracked = tuple(
             (key, f"find_{key}")
@@ -298,7 +275,7 @@ class LmdbTestData:
         grid = next(iter(config.frame_major), None)
         frames = self._iter_frames(frame_indices)
 
-        def signature(frame: dict[str, Any]) -> tuple[tuple[str, ...], int]:
+        def signature(frame: dict[str, Any]) -> tuple[int, tuple[str, ...], int]:
             # The decoder resolves every registered field's find flag.
             present = tuple(key for key, flag in tracked if frame[flag])
             if (
@@ -308,13 +285,14 @@ class LmdbTestData:
             ):
                 present += ("hessian",)
             extent = frame[grid].shape[0] if grid is not None else 0
-            return present, extent
+            return len(frame["atype"]), present, extent
 
         fixed_hessian = hessian_output or any(
             field.must or field.source_policy == "default"
             for field in config.hessians.values()
         )
-        for (present, extent), run in groupby(frames, signature):
+        start = 0
+        for (natoms, present, extent), run in groupby(frames, signature):
             step = frames_per_test_chunk(
                 chunk_atoms,
                 natoms,
@@ -324,7 +302,14 @@ class LmdbTestData:
                 frame_extent=extent,
             )
             while batch := list(islice(run, step)):
-                yield self._stack_frames(batch, natoms)
+                stop = start + len(batch)
+                yield DataBatch(
+                    self._stack_frames(batch, natoms),
+                    selection=FrameSelection(
+                        config.source_index, frame_indices[start:stop]
+                    ),
+                )
+                start = stop
                 del batch
 
     def _resolve_group(self, nloc: int | None) -> tuple[np.ndarray, int]:
@@ -346,26 +331,27 @@ class LmdbTestData:
         ValueError
             If no frame has the requested atom count.
         """
+        groups = self.nloc_groups
         if nloc is not None:
-            if nloc not in self._nloc_groups:
+            if nloc not in groups:
                 raise ValueError(
                     f"No frames with nloc={nloc}. "
-                    f"Available atom counts: {sorted(self._nloc_groups)}"
+                    f"Available atom counts: {sorted(groups)}"
                 )
-            return self._nloc_groups[nloc], nloc
-        if not self._nloc_groups:
+            return groups[nloc], nloc
+        if not groups:
             raise ValueError(f"LMDB dataset {self.lmdb_path!r} contains no frames")
-        if len(self._nloc_groups) == 1:
-            natoms = next(iter(self._nloc_groups))
-            return self._nloc_groups[natoms], natoms
-        natoms = max(self._nloc_groups, key=lambda k: len(self._nloc_groups[k]))
-        group_summary = {k: len(v) for k, v in sorted(self._nloc_groups.items())}
+        if len(groups) == 1:
+            natoms = next(iter(groups))
+            return groups[natoms], natoms
+        natoms = max(groups, key=lambda k: len(groups[k]))
+        group_summary = {k: len(v) for k, v in sorted(groups.items())}
         log.warning(
-            f"Mixed-nloc LMDB for dp test: using nloc={natoms} group "
-            f"({len(self._nloc_groups[natoms])} frames). "
+            f"Mixed-nloc LMDB: using nloc={natoms} group "
+            f"({len(groups[natoms])} frames). "
             f"Available groups: {group_summary}"
         )
-        return self._nloc_groups[natoms], natoms
+        return groups[natoms], natoms
 
     def _stack_frames(
         self, frames: list[dict[str, Any]], natoms: int
@@ -398,7 +384,10 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
-        if np.any(_periodic_cells(result["box"]) != self.pbc):
+        periodic = _periodic_cells(result["box"])
+        if self._pbc is None and periodic.size:
+            self._pbc = bool(periodic[0])
+        if np.any(periodic != self._pbc):
             raise ValueError(
                 "LMDB test frames mix periodic and nonperiodic boundary conditions. "
                 "Test periodic and nonperiodic systems separately."
@@ -489,11 +478,6 @@ class LmdbTestDataNlocView:
         """Return the element order used to decode these frame indices."""
         return self._inner._decode_config.type_map
 
-    @property
-    def system_path(self) -> SystemPath:
-        """Return the database shared by all atom-count groups."""
-        return SystemPath(self._inner.lmdb_path, "lmdb")
-
     def for_evaluation(
         self, requirements: list[DataRequirementItem]
     ) -> "LmdbTestDataNlocView":
@@ -525,13 +509,11 @@ class LmdbTestDataNlocView:
         self,
         *,
         chunk_atoms: int,
-        numb_test: float = float("inf"),
         hessian_output: bool = False,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Iterator[DataBatch]:
         """Yield this group's frames in chunks, as :meth:`get_test` selects them."""
         return self._inner.iter_test(
             chunk_atoms=chunk_atoms,
-            numb_test=numb_test,
             hessian_output=hessian_output,
             nloc=self._nloc,
             frame_indices=self._frame_indices,

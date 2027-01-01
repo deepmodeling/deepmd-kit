@@ -14,7 +14,7 @@ The `lr` column in `lcurve.out` reports the rate used on that batch. The schedul
 
 The {download}`water input <../../examples/quickstart/dpa4c.json>` uses exponential decay over two steps with an interval of one. The rate starts at $10^{-3}$ and the target is $10^{-4}$. The per-update factor is $\sqrt{0.1}$, so the second step uses approximately $3.16\times10^{-4}$. The curve prints this as `3.2e-04`.
 
-[Restarting](training-advanced.md#resume-training) uses the saved schedule position. Keep the original run length and settings to reproduce the schedule. When changing the number of processes, set the desired rates explicitly.
+[Restarting](training-advanced.md#resume-training) uses the saved schedule position. Keep the original run length and settings to reproduce the schedule. Changing the number of processes preserves the schedule position and resets sampling.
 
 ## Add a warmup
 

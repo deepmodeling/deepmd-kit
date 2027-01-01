@@ -218,6 +218,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         gradient = torch.autograd.grad(output.sum(), coord)[0]
         return output.detach(), gradient.detach()
 
+    @pytest.mark.cuda_ci
     @pytest.mark.usefixtures("deterministic_reductions")
     @pytest.mark.parametrize(("degree", "rank", "amp"), [(4, 26, False), (2, 1, True)])
     def test_convolution_gradient_by_layout(
@@ -257,6 +258,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         else:
             torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
 
+    @pytest.mark.cuda_ci
     def test_bessel_small_distance(self) -> None:
         """The bare sinc derivative vanishes smoothly at the origin."""
         if not edge_radial.op_available():
@@ -282,6 +284,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         torch.testing.assert_close(value[:, 0], reference.float())
         torch.testing.assert_close(grad, expected, atol=5e-9, rtol=1e-5)
 
+    @pytest.mark.cuda_ci
     def test_serialized_radial_basis_reaches_fused_inference(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -319,6 +322,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             (output, gradient), (output_ref, gradient_ref), rtol=2e-4, atol=2e-5
         )
 
+    @pytest.mark.cuda_ci
     @pytest.mark.parametrize("l_schedule", [[1, 2], [2, 1]])  # rising and falling
     def test_fused_convolution_of_a_lower_degree_block_with_two_focus_streams(
         self, monkeypatch: pytest.MonkeyPatch, l_schedule: list[int]
@@ -356,6 +360,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             (output, gradient), (output_ref, gradient_ref), rtol=2e-4, atol=2e-5
         )
 
+    @pytest.mark.cuda_ci
     def test_bridged_inference_takes_the_fused_convolution(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -424,6 +429,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             actual, (dense_output, dense_gradient), rtol=2e-4, atol=2e-5
         )
 
+    @pytest.mark.cuda_ci
     @pytest.mark.usefixtures("triton_device")
     @pytest.mark.parametrize(
         ("parity", "amp"),
@@ -469,6 +475,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         assert stack.called is (not amp)
         torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
 
+    @pytest.mark.cuda_ci
     @pytest.mark.parametrize(
         ("backend", "env_exp"),
         [("triton", None), ("cuda", None), ("cuda", 5), ("cutile", 5)],
@@ -664,6 +671,7 @@ def test_packed_weights_follow_replaced_parameters(operation: str) -> None:
     torch.testing.assert_close(kernel._pack_weights(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.usefixtures("calibrated_so2_device")
 @pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
@@ -717,6 +725,7 @@ def test_native_spin_cuda_matches_reference_and_symmetry(
     torch.testing.assert_close(zero[2], torch.zeros_like(spin), atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @requires_cuda
 @pytest.mark.usefixtures(
     "tf32_disabled", "calibrated_so2_device", "deterministic_reductions"

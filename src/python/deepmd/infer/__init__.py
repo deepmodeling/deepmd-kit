@@ -10,15 +10,6 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from .api import (
-        DeepDensity,
-        DeepDOS,
-        DeepEval,
-        DeepPopulation,
-        DeepPot,
-        DeepProperty,
-        DeepTensor,
-    )
     from .embed import (
         write_embeddings,
     )
@@ -26,7 +17,7 @@ if TYPE_CHECKING:
         model_deviation,
         write_model_deviation,
     )
-    from .prediction import (
+    from .session import (
         Session,
         open_session,
     )
@@ -38,13 +29,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DatasetSplit",
-    "DeepDOS",
-    "DeepDensity",
-    "DeepEval",
-    "DeepPopulation",
-    "DeepPot",
-    "DeepProperty",
-    "DeepTensor",
     "Session",
     "evaluate_dataset",
     "iter_predictions",
@@ -60,15 +44,13 @@ def __getattr__(name: str) -> Any:
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name in {"Session", "open_session"}:
-        module = "prediction"
+        module = "session"
     elif name == "write_embeddings":
         module = "embed"
     elif name in {"model_deviation", "write_model_deviation"}:
         module = "model_devi"
-    elif name in {"DatasetSplit", "evaluate_dataset", "iter_predictions"}:
-        module = "test"
     else:
-        module = "api"
+        module = "test"
     value = getattr(import_module(f".{module}", __name__), name)
     globals()[name] = value
     return value

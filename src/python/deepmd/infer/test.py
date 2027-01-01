@@ -42,9 +42,6 @@ from deepmd.data.dataset import (
 from deepmd.data.paths import (
     system_files,
 )
-from deepmd.evaluation.dataset import (
-    staged_results,
-)
 from deepmd.files import (
     check_output_paths,
 )
@@ -59,7 +56,10 @@ from deepmd.infer.comparison import (
 from deepmd.infer.details import (
     Details,
 )
-from deepmd.infer.prediction import (
+from deepmd.infer.publication import (
+    staged_results,
+)
+from deepmd.infer.session import (
     Session,
     open_session,
 )
@@ -217,8 +217,10 @@ def _batches(
             columns["atom_pref"] = QuantitySpec(("atom",))
             selected.append("atom_pref")
     # Retain source slots and point counts when widths change in a window.
-    if "grid" in requirements.conditions or any(
-        np.ndim(source.slot_counts) for source in dataset.index
+    if (
+        any("point" in field.axes for field in requirements.conditions.values())
+        or any("point" in session.output_specs[name].axes for name in outputs)
+        or any(np.ndim(source.slot_counts) for source in dataset.index)
     ):
         requirements = replace(requirements, layout="packed")
     read = dataset.reader(
@@ -269,7 +271,12 @@ def _requests(
     for name in outputs:
         column = session.reference_columns[name]
         spec = session.output_specs[name]
-        available = _observed_frames(batch.columns[column], batch.frames.slot_offsets)
+        offsets = (
+            batch.frames.point_offsets
+            if "point" in spec.axes
+            else batch.frames.slot_offsets
+        )
+        available = _observed_frames(batch.columns[column], offsets)
         if (
             atomic
             and spec.row_axis == 0
@@ -316,13 +323,18 @@ def _requests(
 
 
 def _source_slice(
-    values: ObservedValues | None, rows: slice, offsets: np.ndarray | None
+    values: ObservedValues | None,
+    rows: slice,
+    offsets: np.ndarray | None,
+    row_axis: int | None = None,
 ) -> ObservedValues | None:
     if values is None:
         return None
     region = rows if offsets is None else slice(offsets[rows.start], offsets[rows.stop])
     return ObservedValues(
-        values.values[region],
+        values.values[(slice(None),) * row_axis + (region,)]
+        if offsets is not None and row_axis
+        else values.values[region],
         frame_present=None
         if values.frame_present is None
         else values.frame_present[rows],
@@ -378,7 +390,9 @@ def _interval(
         key = session.reference_columns[name]
         spec = session.output_specs[name]
         axis = spec.axes[spec.row_axis] if spec.row_axis is not None else None
-        columns[key] = _source_slice(batch.columns[key], rows, offsets.get(axis))
+        columns[key] = _source_slice(
+            batch.columns[key], rows, offsets.get(axis), spec.row_axis
+        )
     if "atom_pref" in batch.columns:
         columns["atom_pref"] = _source_slice(
             batch.columns["atom_pref"], rows, frames.slot_offsets
@@ -518,9 +532,13 @@ def evaluate_dataset(
         protected = [session.source_file] if session.source_file else []
         if isinstance(sources, DatasetSplit):
             protected.append(Path(sources.path))
-            selected = session.deployed or borrowed or session.source_file is None
+            # Only a newly selected checkpoint branch has an independent
+            # lookup in both directories. A borrowed session is already fixed.
+            selection = session.selection
             paths, data_task = sources.resolve(
-                task=session.task if selected else task,
+                task=session.task
+                if borrowed or selection is None
+                else selection.requested,
                 model_task=session.task,
                 data_task=data_task,
             )

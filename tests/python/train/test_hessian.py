@@ -443,7 +443,7 @@ def test_curvature_follows_coordinate_precision() -> None:
     evaluator = execution.bind(
         model,
         execution.Request(("hvp",), hvp_method="finite_difference", step=1e-3),
-        coord.device,
+        execution.Target(coord.device),
         graph_method="dense",
     )
     finite = predict(evaluator, AtomicFrames(coord, atype), probe=probes)
@@ -477,11 +477,10 @@ def test_joint_curvature_restores_both_cartesian_axes() -> None:
     frames = AtomicFrames(coord, types)
     directions = torch.arange(30, dtype=coord.dtype).reshape(5, 3, 2) / 30
     request = execution.Request(("hessian", "hvp"), parameter_gradients=("hvp",))
-    evaluate = execution.bind(model, request, coord.device, graph_method="dense")
+    target = execution.Target(coord.device)
+    evaluate = execution.bind(model, request, target, graph_method="dense")
     joint = evaluate(frames, hvp_probe=directions)
-    reference = execution.bind(model, request, coord.device)(
-        frames, hvp_probe=directions
-    )
+    reference = execution.bind(model, request, target)(frames, hvp_probe=directions)
     torch.testing.assert_close(dict(joint), dict(reference))
     weights = tuple(p for p in model.parameters() if p.requires_grad)
     torch.testing.assert_close(

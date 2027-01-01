@@ -7,6 +7,8 @@ from deepmd.dpmodel.math.spherical_harmonics import (
     real_spherical_harmonics,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def test_lebedev_rules() -> None:
     for precision, count in lebedev_module.LEBEDEV_PRECISION_TO_NPOINTS.items():

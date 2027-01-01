@@ -416,7 +416,6 @@ class DeepmdData:
         self,
         *,
         chunk_atoms: int,
-        numb_test: float = float("inf"),
         hessian_output: bool = False,
     ) -> Iterator[dict]:
         """Yield test data in chunks bounded by ``chunk_atoms`` work units.
@@ -430,9 +429,6 @@ class DeepmdData:
         chunk_atoms : int
             Work budget in atoms, frame-major points or Cartesian Hessian
             entries, whichever is largest. Each chunk holds at least one frame.
-        numb_test : float, optional
-            Upper bound on the number of frames served. A non-finite bound
-            serves the whole test set.
         hessian_output : bool
             The model emits a full Hessian even on frames without a label.
 
@@ -442,7 +438,7 @@ class DeepmdData:
             One chunk of test data, keyed as :meth:`get_test`.
         """
         for sets, rows in self.test_set.batches(
-            self.natoms, chunk_atoms, numb_test, hessian_output
+            self.natoms, chunk_atoms, hessian_output
         ):
             indices = self._boundaries[sets] + rows
             data = self._decode_frames(indices, include_missing=False)

@@ -450,6 +450,7 @@ def evaluate(
     probe: torch.Tensor | None,
     precision: MatmulPrecisionPolicy | None,
     *,
+    kernel: Callable[..., DirectValues] | None = None,
     plan: "GraphPlan | None" = None,
     graph_method: str | None = None,
     executor: "ModelExecutor | None" = None,
@@ -503,6 +504,14 @@ def evaluate(
             return results, offsets if probe is not None else None
         if prepared_batch is not None:
             raise ValueError("Bind a graph method before supplying a prepared graph")
+
+        if kernel is not None:
+            args = {}
+            if mat_draws is not None:
+                args["mat_draws"] = mat_draws
+            if probe is not None:
+                args["hvp_probe"] = probe
+            return kernel(frames, **args), offsets if probe is not None else None
 
         exact = needs.hessian is not None or (
             probe is not None and request.step is None

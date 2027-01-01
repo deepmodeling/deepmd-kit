@@ -1,149 +1,129 @@
 # Call a deployed model from C or C++
 
-Use `dp skills read deepmd-install references/native.md` to set
-`deepmd_root` to the SDK prefix and prepare the matching runtime.
-Use `dp skills read deepmd-freeze` to export for the execution device.
-Start in `water/` with the CPU `model.pt2` from
-`dp skills read deepmd-simulation`. The example sources, shared
-`water.h` and `CMakeLists.txt` are under `deployment/native/`.
+Start in the writable `water/` copy from `dp skills example water`.
+Follow `quickstart/README.md` to train a DPA4C Nano model and freeze
+`model.pt2` for the CPU. Use `dp skills read deepmd-install references/native.md`
+to install the SDK, set `SDK` to its absolute prefix and make matching
+LibTorch libraries available.
 
-## Build the packaged clients
+## Build and run the examples
 
-Use CMake 3.25.2 or newer and compilers supporting C99 and C++11.
-Run these commands with either a full SDK or a standalone C package.
+Open `deployment/native/README.md` in the example for the build commands
+and a Python comparison. The clients need CMake 3.25.2 or newer and a
+C99 compiler. A C++17 compiler enables the two C++ clients. All three
+link to `DeePMD::c` from `find_package(DeePMD CONFIG REQUIRED)`. Build
+in a new directory after changing SDKs.
 
-```sh
-cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root" &&
-cmake --build native-build &&
-./native-build/infer_water_c model.pt2 &&
-./native-build/infer_water_hpp model.pt2 &&
-./native-build/infer_water_nlist model.pt2
-```
+| Client              | Header              | Input layout                                             |
+| ------------------- | ------------------- | -------------------------------------------------------- |
+| `infer_water_c`     | `deepmd/c_api.h`    | Whole frame, with neighbors built by the program         |
+| `infer_water_hpp`   | `deepmd/deepmd.hpp` | Same calculation with C++ objects managing the C handles |
+| `infer_water_nlist` | `deepmd/deepmd.hpp` | Positions and candidate neighbors supplied by the caller |
 
-A full SDK also provides the native C++ target.
+Check `dp show model.pt2 deployment` for a periodic CPU entry accepting
+double-precision coordinates and a cell. It must provide energy, force
+and virial together. The first two clients use the `padded` layout.
+The third requires a `candidates` entry. Use a separate program for
+the same weights if the first program lacks that entry.
 
-```sh
-./native-build/infer_water_cc model.pt2
-```
+Each client evaluates the H–O–H molecule from `deployment/native/water.h`
+in a periodic 10 Å cube. For model type order O, H, its indices are
+`1, 0, 1`. Compare the total energy in eV, all nine Cartesian force
+components in eV/Å and all nine virial components in eV with the Python
+prediction for this molecule. The two training frames each contain 192
+atoms and have different total energies.
 
-Compare the total energy, all three force vectors and the three virial
-rows. For this CPU example expect about −465.664 eV and a first force
-near `[0.07158, 0.19909, 0]` eV/Å. The programs use one H–O–H molecule
-in a periodic 10 Å cube. With model order O, H, the molecule's type
-indices are `[1, 0, 1]`. Use this Python calculation on the same
-molecule to check the clients, including Node.js.
+## Model runtime
 
-```python
-import numpy as np
-from deepmd.infer import DeepPot
+Use one installation of `libdeepmd` in the process. On Linux check
+`ldd native-build/infer_water_c` for the SDK library and its dependencies.
+The SDK must match the library loaded at runtime, including its build
+identity. A Python process using the same runtime must load that build.
+Check the model's task, element order, units, device and declared inputs
+before submitting a frame.
 
-xyz = np.array([[5.9572, 5, 5], [5, 5, 5], [4.76, 5.927, 5]])
-with DeepPot("model.pt2") as model:
-    print(model.get_type_map())
-    e, f, w = model.eval(xyz[None], (10 * np.eye(3))[None], [1, 0, 1])
-print(e.item(), f[0], w.reshape(3, 3))
-```
+In C, check the `DP_Status` after each call. Stop on any status other
+than `DP_OK`. Supply a writable message buffer and its capacity in
+`DP_Error` for diagnostics. Handle `DP_ABI_MISMATCH` using the status
+itself because the library leaves the error structure untouched.
+The C++ wrapper reports failures as `deepmd::Error`.
 
-If configuration fails, check the installed CMake package and start
-with a fresh build directory after switching SDKs. If the program links
-but cannot load a model, check `libdeepmd_runtime`, `libdeepmd_op_pt` and
-their dependencies as described in the installation guide.
-
-Expect `['O', 'H']` and a `cpu` target in `dp show model.pt2 deployment`. A CUDA
-package requires a compatible GPU. The SDK uses the constructor's GPU rank
-(default zero) modulo the number of visible devices. Check the visible GPU
-order in each process and compare predictions with Python on that device.
-
-## Choose an interface
-
-Use `find_package(DeePMD REQUIRED)` and link the target for your interface.
-The examples pass flat arrays in row-major order. Reuse a loaded model
-for repeated calls.
-
-| Example               | Header              | Interface              | CMake target        |
-| --------------------- | ------------------- | ---------------------- | ------------------- |
-| `infer_water.c`       | `deepmd/c_api.h`    | `DP_DeepPotCompute2`   | `DeePMD::deepmd_c`  |
-| `infer_water_hpp.cpp` | `deepmd/deepmd.hpp` | `deepmd::hpp::DeepPot` | `DeePMD::deepmd_c`  |
-| `infer_water.cpp`     | `deepmd/DeepPot.h`  | `deepmd::DeepPot`      | `DeePMD::deepmd_cc` |
-
-For `B` frames of `N` atoms with the same type sequence, pass `3BN`
-Cartesian coordinates in Å, `N` integer types and `9B` cell components in
-Å with lattice vectors as rows. For open systems pass a null cell in C
-or an empty vector in C++. Force components follow input atom order
-with `x y z` for each atom. Virials use `xx xy xz yx yy yz zx zy zz`.
-
-The C++ clients resize output vectors. Keep each output separate
-from the inputs and other outputs. In C, allocate space for `B`
-energies in eV, `3BN` force components in eV/Å and `9B` virial components
-in eV. Optional atomic energy and atomic virial buffers take `BN` and
-`9BN` values. Pass `NULL` for each unwanted atomic field. Request atomic
-virials only if the export includes them. Call `DP_DeepPotCheckOK` immediately
-after loading, setting the charge and multiplicity, or computing. Stop on
-a null pointer or a nonempty message. Free each returned
-string with `DP_DeleteChar`, including an empty success message, and
-release the model with `DP_DeleteDeepPot`.
-
-Read `DP_DeepPotGetTypeMap` before assigning indices and release the
-returned string with `DP_DeleteChar`. For extra inputs,
-query `DP_DeepPotGetDimFParam` and `DP_DeepPotGetDimAParam`
-and pass a vector of the corresponding width per frame or per atom per
-frame. For charge-conditioned models, query `DP_DeepPotGetDimChgSpin`
-and set the charge and multiplicity with `DP_DeepPotSetChargeSpin` in C
-or `set_charge_spin` in C++. A model with the state folded into its tables,
-such as compressed DPA4C, serves one state at a time. Group frames by state
-and call the setter before each change if the archive can rebuild its
-tables. For fixed tables, the query returns zero and the model serves
-only the stored state. Only models that read charge and multiplicity
-as runtime inputs accept different per-frame conditions in
-`DP_DeepPotCompute3`.
-
-Magnetic models use `DeepSpin` with one moment vector per atom, including
-zeros on nonmagnetic atoms. For units and conversions, see
-`dp skills read deepmd-interactions references/spin.md`.
+1. Call `dp_initialize` with `DP_ABI_VERSION` and `DP_BUILD_ID`. Open
+   the program with `dp_open`. The information returned by `dp_describe`,
+   including its entry list, is valid until `dp_close`.
+1. Choose an entry that supports the input layout and all requested
+   outputs. Use its `entry_id` and a concrete device to create a
+   `DP_Session` with `dp_create_session`. CPU uses index zero. Reuse
+   the session for compatible calls and serialize submissions to it.
+1. Provide `DP_Frames`, the output names and optional buffers in a
+   `DP_Call`. For equal-width inputs, positions have shape `(F, S, 3)`
+   in Å and element indices have shape `(S,)` or `(F, S)`. Here F counts
+   frames and S counts atom slots. Give three periodicity flags per
+   frame. Periodic cells have shape `(F, 3, 3)` in Å, with cell vectors
+   as rows. Use named `DP_Input` entries for additional conditions.
+1. Call `dp_submit` to obtain a `DP_Result`. Keep input arrays unchanged
+   until production finishes. For a host read, wait with
+   `dp_wait(result, NULL, &error)`. In C++, `Session::evaluate` submits
+   and waits. `Session::submit` returns a result that still needs a wait.
+1. Call `dp_get_output` by name. Check the unit, data type, shape and
+   row order of each `DP_OutputView` before reading. A null `valid`
+   view means every row is valid. Otherwise, use only the valid rows.
+   A zero value can be valid. A virial has its force axis first, in
+   row-major order `xx xy xz yx yy yz zx zy zz`.
+1. After the final host read, call `dp_release(result, NULL, &error)`
+   once. The output views and managed values then expire. Close the
+   session with `dp_destroy_session` and the program with `dp_close`.
+   Closing a session leaves its outstanding results valid. Closing a
+   program leaves its sessions valid.
 
 ## Supply an external neighbor list
 
-`infer_water_nlist.cpp` provides two neighbors per center. With this
-geometry and a 6 Å cutoff no periodic image is in range. In the
-`compute` call the zero before the neighbor list is the ghost count.
-The final zero, `ago`, signals a rebuilt list.
+Provide every candidate required by the entry, including periodic
+images. The model selects which contribute. The example supplies two
+neighbors per center with offsets `[0, 2, 4, 6]`, six source indices
+and six zero image shifts. This list covers the example geometry for
+cutoffs up to 6 Å. A different cell, atom order, position or cutoff
+requires checking coverage again.
 
-For an external list, evaluate one frame per call. Keep the center indices,
-counts and neighbor rows alive. Include every candidate within the cutoff,
-even if a model applies a smaller quota. Append any required image atoms
-as ghosts and supply their owner mapping. Use `ago=0` whenever membership
-or indexing changes. This rereads the list at its original addresses.
-If the number of center rows or a pointer supplied to the constructor
-changes, recreate the list handle and restore its mask and mapping.
+For `DP_Neighbors`, provide `DP_INT64` arrays. For C slots and E
+candidates, `offsets` has length C + 1, starts at zero and ends at E.
+Each `source` is an absolute slot in the center's frame. The
+`image_shifts` array has shape `(E, 3)`. Each row gives integer
+multipliers for the three cell vectors, added to the source position.
+Open frames use zero shifts. For packed inputs, `slot_offsets` gives
+the frame boundaries in the slot array. Keep these arrays alive through
+the wait.
 
-Allocate every per-atom output for all input rows, including ghosts.
-Complete single-domain graphs already fold periodic images onto owners.
-For bounded or distributed graphs that retain ghost rows, add their
-forces, magnetic forces and atomic virials to their owners exactly once.
+For an entry declaring `first_atom_type`, preserve the model type
+index at slot zero of the original frame before reordering or domain
+partitioning. Use zero for a vacant first slot. Pass `DP_INT64` values
+with shape `(F, 1)` and no presence masks to every domain, including
+empty domains. For one frame `(1,)` is also valid. An intact frame
+in original order may omit the input together with `stable_ids`.
 
-If the model uses atomic parameters, supply one row per owned atom.
-Include ghost rows as well if `DP_DeepPotIsAParamNAll(dp)` returns true.
-For `DeepSpin`, query `DP_DeepSpinIsAParamNAll` instead.
+## Reuse buffers
 
-For a distributed frame, install any charge and multiplicity with the
-setter before querying `DP_DeepBaseModelRequiresGlobalNatoms` on the
-`GetBase` view. A per-call condition leaves the query unchanged.
-If required, use `DP_DeepBaseModelSetGlobalNatoms` on every rank with
-the global count of mapped physical atoms. Exclude ghosts and virtual
-sites. Repeat the query after a state change. Pass zero to restore
-per-frame counting for complete frames.
+The result manages storage for omitted output buffers. Give each
+caller-supplied buffer exclusive writable storage for the duration of
+the call and all reads. Shapes and strides count elements, while
+`accessible_bytes` counts bytes from the supplied data pointer. A null
+stride pointer means contiguous row-major data. A view returned by
+`dp_get_output` borrows its storage and introduces no wait or copy.
+To retain values after release, copy them first or use your own buffers.
 
-To batch frames, let the model build the lists internally. For distributed
-dynamics, see `dp skills read lammps-deepmd`.
+For an entry supporting device streams, supply the producer stream
+with the call. Establish a dependency on the consumer stream with
+`dp_wait` before reading. Join all readers on the last reader stream
+before passing that stream to `dp_release`. A host release requires
+all readers to have finished.
 
-## Supply a graph in GPU memory
+## Dipoles and polarizabilities
 
-If your application builds the graph in GPU memory, check the graph and
-buffer requirements in `deepmd/c_api.h`. For
-`DP_DPA4ComputeCanonicalGraphGPU2` and
-`DP_DPA4SpinComputeCanonicalGraphGPU2`, passing a null stream waits for
-the current stream before return. With an external stream, keep the
-model and borrowed buffers alive until the submitted work finishes.
-Serialize each host call and its status check across all views of one
-handle. Use separate handles for concurrent host calls. GPU work on
-one handle runs in submission order across streams.
+Inspect the program's output definitions for the supported tensor names,
+axes, units and valid sites. A dipole has three Cartesian components.
+A polarizability has a 3 × 3 matrix. Verify both the source label units
+and the origin convention before comparing tensors. A missing unit
+requires an explicit convention from the model or data provider.
+For site contributions, compare only corresponding valid sites, in
+the input atom order. For a frame total, verify which sites contribute
+before summing site predictions.

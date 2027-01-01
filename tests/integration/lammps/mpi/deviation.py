@@ -52,7 +52,8 @@ def main() -> None:
                 "timestep 0.0005",
                 "fix 1 all nve",
                 f"pair_style {pair_style} {args.MODEL} {args.MODEL2} "
-                f"out_file {args.MD_FILE} out_freq 1 atomic relative 1.0",
+                f"out_file {args.MD_FILE} out_freq 1 atomic relative 1.0"
+                + (" relative_mag 1.0" if args.spin else ""),
                 "pair_coeff * *",
             ]
         )

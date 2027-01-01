@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Frame-to-graph maps for reference prediction and atomic calibration."""
 
+import math
 from collections.abc import (
     Callable,
     Mapping,
@@ -25,6 +26,7 @@ from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    ALL_PAIRS,
     PME_MESH,
     KGrid,
     MeshGrid,
@@ -44,6 +46,9 @@ from deepmd.dpmodel.neighbor.graph.frames import (
 from deepmd.dpmodel.neighbor.graph.graph import (
     owned_node_indices,
 )
+from deepmd.dpmodel.neighbor.graph.pair_graph import (
+    DomainPairs,
+)
 from deepmd.dpmodel.neighbor.graph.selection import (
     needs_ranked_view,
 )
@@ -59,6 +64,9 @@ from deepmd.dpmodel.precision import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.computation import (
+        RowExchange,
+    )
     from deepmd.dpmodel.neighbor.graph.builder import (
         ImageEdges,
     )
@@ -386,6 +394,9 @@ class GraphSearch(Protocol):
 class CandidateSearch(GraphSearch, Protocol):
     """Provide candidate images for models that expand each atom into sites."""
 
+    owned: int | None
+    first_atom_type: Array | None
+
     def images(
         self, positions: Array, types: Array, cell: Array | None
     ) -> "ImageEdges": ...
@@ -539,6 +550,7 @@ def prepare_graph_fields(
     spin: Array | None,
     *,
     interactions: bool = True,
+    exchange: "RowExchange | None" = None,
 ) -> tuple[Array | None, Array | None, dict[str, Any] | None]:
     """Align atom parameters, spins and additional interactions with the graph.
 
@@ -547,7 +559,7 @@ def prepare_graph_fields(
     Embeddings depend only on the local features.
     """
     xp = array_api_compat.array_namespace(coord)
-    nsites = array_api_compat.size(coord) // 3
+    nsites = math.prod(coord.shape) // 3
 
     def nodes(value: Array, width: int) -> Array:
         flat = xp.reshape(value, (nsites, width))
@@ -557,13 +569,16 @@ def prepare_graph_fields(
 
     topologies = None
     if interactions and atomic.required_topologies():
-        topologies = atomic.build_topologies(
-            nodes(coord, 3),
-            graph.n_node,
-            box,
-            atype=types,
-            node_mask=types >= 0,
-        )
+        positions = nodes(coord, 3)
+        if exchange is None:
+            topologies = atomic.build_topologies(
+                positions, graph.n_node, box, atype=types, node_mask=types >= 0
+            )
+        else:
+            if box is not None or graph.n_node.shape[0] != 1:
+                raise ValueError("Distributed long-range sums require one open frame")
+            pairs = DomainPairs(positions[: exchange.owned], exchange, atomic.pair_excl)
+            topologies = {ALL_PAIRS: pairs}
     return (
         nodes(aparam, atomic.get_dim_aparam()) if aparam is not None else None,
         nodes(spin, 3) if spin is not None else None,

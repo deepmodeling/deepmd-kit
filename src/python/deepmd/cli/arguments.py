@@ -105,7 +105,6 @@ def task_option(
     parser: argparse.ArgumentParser,
     *,
     dest: str = "head",
-    default: str | None = None,
     help: str = "Select a multi-task checkpoint branch by name or alias.",
 ) -> None:
     """Select the prediction head of a multi-task checkpoint."""
@@ -114,7 +113,6 @@ def task_option(
         "--head",
         "--model-branch",
         dest=dest,
-        default=default,
         metavar="NAME",
         help=help,
     )

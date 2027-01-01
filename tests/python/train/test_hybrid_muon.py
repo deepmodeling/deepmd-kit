@@ -309,6 +309,7 @@ def cuda_replays(
     return replays
 
 
+@pytest.mark.cuda_ci
 def test_fused_matrix_updates_match_strided_gradients(
     cuda_replays: list[torch.cuda.CUDAGraph],
 ) -> None:
@@ -344,6 +345,7 @@ def test_fused_matrix_updates_match_strided_gradients(
     assert fused.param_groups[0]["params"][0] is frozen and frozen not in fused.state
 
 
+@pytest.mark.cuda_ci
 def test_cuda_graph_delayed_adam_restart_and_hot_skip(
     cuda_replays: list[torch.cuda.CUDAGraph],
 ) -> None:
@@ -390,6 +392,7 @@ def test_cuda_graph_delayed_adam_restart_and_hot_skip(
     torch.testing.assert_close(resumed_p, eager_p, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.cuda_ci
 def test_cuda_replay_follows_active_heads(
     cuda_replays: list[torch.cuda.CUDAGraph],
 ) -> None:

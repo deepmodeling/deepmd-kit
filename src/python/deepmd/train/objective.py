@@ -38,6 +38,9 @@ from deepmd.train.loss.reduction import (
     BatchMetrics,
     NonFiniteLoss,
 )
+from deepmd.train.tasks import (
+    failing_frame,
+)
 
 if TYPE_CHECKING:
     from deepmd.execution.binding import (
@@ -80,7 +83,7 @@ def bind_objective(
     return execution.bind(
         task.model,
         request,
-        device,
+        execution.Target(device),
         graph_method=getattr(task.model, "neighbor_graph_method", "dense"),
         compile=compile,
     )
@@ -164,13 +167,12 @@ def _nonfinite_frame(
     without rerunning the model, reading more data or advancing any streams.
     An overflow confined to the batch reduction has no individual culprit.
     """
-    start, end = 0, frames.nframes
-    if end == 1:
-        return 0
-    rows = torch.arange(end, dtype=torch.int64, device=frames.atom_types.device)
+    rows = torch.arange(
+        frames.nframes, dtype=torch.int64, device=frames.atom_types.device
+    )
     eligible = label_frames(labels)
-    while start < end:
-        stop = start + (end - start + 1) // 2
+
+    def fails(start: int, stop: int) -> bool:
         selected = eligible & (rows >= start) & (rows < stop)
         value, _ = task.loss(
             learning_rate,
@@ -178,13 +180,9 @@ def _nonfinite_frame(
             prediction,
             {**labels, "frame_mask": selected},
         )
-        if torch.isfinite(value):
-            start = stop
-        elif stop == start + 1:
-            return start
-        else:
-            end = stop
-    return None
+        return not torch.isfinite(value)
+
+    return failing_frame(frames.nframes, fails)
 
 
 class TrainingObjective(ModelState):
@@ -295,7 +293,14 @@ class TrainingObjective(ModelState):
             )
             supervised_positions: dict[str, torch.Tensor | bool] = {}
             report = (
-                BatchMetrics(atype, n_node, per_step=collect_metrics == "step")
+                BatchMetrics(
+                    atype,
+                    n_node,
+                    per_step=collect_metrics == "step",
+                    selection=getattr(label, "selection", None)
+                    if not self.training
+                    else None,
+                )
                 if collect_metrics is not None
                 else None
             )
@@ -312,7 +317,9 @@ class TrainingObjective(ModelState):
                 )
             except NonFiniteLoss as error:
                 row = _nonfinite_frame(task, cur_lr, frames, prediction, label)
-                location = task.frame_location(label, row, training=self.training)
+                location = task.frame_location(
+                    getattr(label, "selection", None), row, training=self.training
+                )
                 raise RuntimeError(f"{error}. {location}.") from error
         metrics = {
             key: value.detach() if torch.is_tensor(value) else value

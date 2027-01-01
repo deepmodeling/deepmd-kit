@@ -12,6 +12,10 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd.deploy.package import (
+    inspect,
+)
+
 from ....cases.deployment.expected import (
     read_expected_ref,
 )
@@ -22,7 +26,6 @@ from ..launch import (
 from ..models import (
     MODEL_DIR,
     check_halo_model,
-    model_metadata,
 )
 from ..systems import (
     write_lmp_data,
@@ -50,7 +53,7 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     """Owned and ghost rows agree with one rank across rebuild and reuse."""
     model = MODEL_DIR / f"{fixture}.pt2"
     assert model.is_file(), f"Generate the multiblock fixture: {model}"
-    check_halo_model(model, graph=fixture == "deeppot_dpa4_graph")
+    check_halo_model(model)
     data = tmp_path / "lattice.lmp"
     write_migrating_lattice(
         data, MODEL_DIR / "deeppot_dpa4_canonical.expected", virtual=virtual
@@ -185,7 +188,7 @@ def test_single_block_force_return(tmp_path: Path, every: int) -> None:
 def test_single_block_ghost_regrowth(tmp_path: Path) -> None:
     """A returning ghost contributes the same energy and force at the same position."""
     model = MODEL_DIR / "deeppot_dpa4c_canonical.pt2"
-    rcut = model_metadata(model)["rcut"]
+    rcut = inspect(model).cutoff
     # The pair straddles the rank boundary at half the interaction cutoff.
     data = tmp_path / "pair.lmp"
     write_lmp_data(

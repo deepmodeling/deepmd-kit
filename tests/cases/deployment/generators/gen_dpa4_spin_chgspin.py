@@ -24,10 +24,9 @@ from ..expected import (
 )
 from .gen_common import (
     model_record,
-    prepare_runtime,
 )
 from .native_spin import (
-    check_native_spin_metadata,
+    freeze_native_spin,
     nio_reference,
 )
 
@@ -42,24 +41,13 @@ _JITTER_SEED = 20260726
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
 
     archive = model_dir(create=True) / "deeppot_dpa4_spin_chgspin.pt2"
     data = model_record(CHG_SPIN_CONFIG, jitter_seed=_JITTER_SEED)
-    print(f"Exporting to {archive}")  # noqa: T201
-    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
-    # A runtime condition and its default exercise distinct C++ calls.
-    md = check_native_spin_metadata(archive, [], message_passing=True)
-    assert md["dim_chg_spin"] == 2
-    assert md["has_default_chg_spin"] is True
-    assert md["default_chg_spin"] == _DEFAULT_CHG_SPIN
+    freeze_native_spin(data, archive)
 
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     # A large LAMMPS cell keeps periodic images beyond the ghost cutoff.
@@ -71,17 +59,15 @@ def main() -> None:
     )
     sections = {"system": system}
     energies = {}
-    with DeepPot(str(archive)) as dp:
-        assert dp.has_spin
-        assert dp.get_dim_chg_spin() == 2
+    with open_session(archive) as session:
         for name, cell in cells.items():
             default = f"{name}_default"
             explicit = f"{name}_explicit"
             sections[default], energies[default] = nio_reference(
-                dp, nio.COORDS, cell, default
+                session, nio.COORDS, cell, default
             )
             sections[explicit], energies[explicit] = nio_reference(
-                dp,
+                session,
                 nio.COORDS,
                 cell,
                 explicit,
@@ -93,7 +79,7 @@ def main() -> None:
 
         # Omission must select the stored state in both Python and the SDK.
         explicit_default, energy = nio_reference(
-            dp,
+            session,
             nio.COORDS,
             nio.CELL,
             "explicit default",

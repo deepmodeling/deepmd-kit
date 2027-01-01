@@ -7,14 +7,10 @@ the directory containing `data.mdb`. Every frame contains a cell, 64
 oxygen and 128 hydrogen atoms, a total energy in eV and forces in eV/Å.
 The type map is O, H.
 
-<!-- lmdb -->
-
 ```bash
 dp train training/lmdb/input.json -o lmdb.out.json &&
-dp test -m lmdb/model.ckpt-2.pt -s datasets/water/lmdb/validation.lmdb -n 0
+dp test -m lmdb/model.ckpt-2.pt -s datasets/water/lmdb/validation.lmdb
 ```
-
-<!-- /lmdb -->
 
 Check `lmdb.out` for training and validation errors at steps 1 and 2.
 The test reads all 20 validation frames and reports energy and force errors.

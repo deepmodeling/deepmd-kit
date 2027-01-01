@@ -9,13 +9,9 @@ license: LGPL-3.0-or-later
 Keep the training checkpoint (`.pt`) for future exports, training and
 feature extraction. You can test it directly. For deployment, choose the
 target machine before freezing. The default output is `frozen_model.pt2`.
-A bare or numbered output prefix selects `.pt2`. Use an explicit `.pte`
-suffix for an exported PyTorch program.
-
-| Output | Use                                                   | Requirements                                                            |
-| ------ | ----------------------------------------------------- | ----------------------------------------------------------------------- |
-| `.pt2` | Compiled package for Python, LAMMPS or the native SDK | C++ compiler at export and compatible libraries and hardware at runtime |
-| `.pte` | Exported PyTorch program for Python                   | PyTorch and the required DeePMD-kit operators                           |
+A bare or numbered output prefix selects `.pt2`. Use a fresh filename.
+Generating a program can require a compiler. Loading it requires a
+compatible runtime, device and the operators used by its entries.
 
 For compressed DPA4C on a specific NVIDIA GPU, go directly to
 `dp skills read deepmd-freeze references/gpu.md`. To check descriptor
@@ -38,13 +34,13 @@ network. Reuse an export only if the checkpoint and target match.
 Otherwise choose a fresh filename. Check that the command succeeded
 before testing the file. A failed export can leave an older file in place.
 
-Follow “Export and check the first frame” in `quickstart/README.md`.
+Follow “Export and check both frames” in `quickstart/README.md`.
 Skip `dp freeze` if you already have the matching CPU `model.pt2`.
 Run `dp show model.pt2 type-map deployment` to confirm the element order,
-target device and output fields. Compare the energy and force errors with
-the CPU table. The water data have no virial labels. Run the two Python
-blocks in the same session to compare energy, all 576 force components
-and all nine virial components before and after export.
+target device and output fields. Use
+`python quickstart/check_predictions.py --deployed model.pt2` to compare
+energy, 576 force components and nine virial components on each frame.
+The water data have no virial labels.
 
 ## Adapt the export
 
@@ -60,18 +56,18 @@ with your filenames and the intended `DEVICE`.
 - For a mixture of experts with an active router, merge the experts for
   the intended task, elements and electronic state before freezing.
   See `dp skills read deepmd-finetune references/dpa4.md`.
-- Keep `--lower-kind auto` to preserve the neighborhood and let the
-  exporter choose the layout. Explicit `graph` keeps the neighborhood
-  and requests the standard layout.
-  The `nlist` option imposes neighbor limits where supported and can
-  change predictions. DPA4, DPA4.5 and DPA4C require full neighborhoods.
-- Freezing a periodic latent-charge model selects particle-mesh Ewald
-  (PME) even without compression. If training used a direct reciprocal
-  sum, check mesh convergence with the same frames. See
-  `dp skills read deepmd-interactions references/long-range.md`.
-- Keep the defaults for multi-rank MPI. Use `--single-rank` only for a
-  package that will run on one rank. Verify the export at the intended
-  rank count before dynamics.
+- Freezing preserves neighbor limits and physical cutoffs. The input
+  layout determines who supplies candidate neighbors. Check the
+  declared layouts, boundary conditions and required fields against
+  the client before using the program.
+- Freezing preserves the source periodic summation method. Request
+  `--periodic pme` to convert an explicit sum to particle-mesh Ewald
+  (PME). Check mesh convergence separately from compression. See
+  `dp skills read deepmd-model references/long-range.md`.
+- For a distributed simulation, check the domain exchange requirements
+  of each entry. Verify the export at the intended rank count before
+  dynamics. A whole-frame prediction alone cannot establish support
+  for partitioned input.
 
 Check representative frames with the same cell, species order and physical
 conditions, including any per-frame charge and spin. Compare per-atom
@@ -80,6 +76,6 @@ only tests the workflow. For independent validation and simulator checks,
 continue with the following guides.
 
 ```sh
-dp skills read deepmd-python-inference
-dp skills read lammps-deepmd
+dp skills read deepmd-predict
+dp skills read deepmd-lammps
 ```

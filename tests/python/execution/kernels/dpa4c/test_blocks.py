@@ -51,6 +51,7 @@ from .support import (
 )
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("node_count", [0, 2])
 def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> None:
     """Zero-edge graphs retain the declared node and feature axes through backward."""
@@ -69,6 +70,7 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
         assert torch.isfinite(gradient).all()
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_inference_mode_preserves_the_halo_pullback() -> None:
     """The plan of each self swap may be built inside inference mode."""
@@ -127,6 +129,7 @@ def _build_block_descriptor(
     return descriptor
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "rcut", "clamped"),
@@ -196,6 +199,7 @@ def test_further_blocks_match_the_uncompressed_model(
         _assert_close_at_scale(value.float().reshape_as(reference), reference, 2e-4, 0)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(("channels", "lmax", "radial_modes"), [(32, 2, 0), (64, 3, 4)])
 def test_block_scan_layout_preserves_every_output(
@@ -238,6 +242,7 @@ def test_block_scan_layout_preserves_every_output(
     _assert_outputs_close(run(graph), reference)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "rcut", "spin_mode", "clamped"),
@@ -314,6 +319,7 @@ def _assert_outputs_close(
         _assert_close_at_scale(value.cpu().to(reference.dtype), reference, 2e-5, 2e-5)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "rcut", "spin_mode", "clamped", "swaps"),

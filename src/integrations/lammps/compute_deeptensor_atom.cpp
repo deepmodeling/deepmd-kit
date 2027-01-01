@@ -2,6 +2,7 @@
 #include "compute_deeptensor_atom.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 
@@ -9,9 +10,9 @@
 #include "comm.h"
 #include "error.h"
 #include "force.h"
+#include "lammps.h"
 #include "memory.h"
 #include "model_deviation.h"
-#include "model_frame.h"
 #include "neigh_request.h"
 #include "neighbor.h"
 #include "pair.h"
@@ -54,7 +55,7 @@ void set_tensor_cutoff(Request* request, double radius, long) {
 }  // namespace
 
 ComputeDeeptensorAtom::ComputeDeeptensorAtom(LAMMPS* lmp, int narg, char** arg)
-    : Compute(lmp, narg, arg) {
+    : Compute(lmp, narg, arg), frame(lmp) {
   if (narg != 4) {
     error->all(FLERR, "Compute deeptensor/atom expects one tensor model file");
   }
@@ -62,23 +63,75 @@ ComputeDeeptensorAtom::ComputeDeeptensorAtom(LAMMPS* lmp, int narg, char** arg)
     error->all(FLERR, "Compute deeptensor/atom does not support units lj");
   }
   try {
-    model.init(arg[3], deepmd_node_rank(world));
-  } catch (const deepmd_compat::deepmd_exception& e) {
+    model.emplace(arg[3]);
+  } catch (const deepmd::Error& e) {
     error->one(FLERR, e.what());
   }
   input_path = ModelDeviation::resolve_input_path(lmp, arg[3]);
   peratom_flag = 1;
-  size_peratom_cols = model.output_dim();
+  const auto& info = model->info();
+  if (lmp->citeme) {
+    for (uint64_t i = 0; i < info.citation_count; ++i) {
+      cite_deepmd(lmp->citeme, info.citations[i]);
+    }
+  }
+  model->layout = comm->nprocs > 1 ? DP_DOMAIN : DP_CANDIDATES;
+  for (uint64_t i = 0; i < info.entry_count; ++i) {
+    const auto& entry = info.entries[i];
+    if (entry.layout != model->layout || entry.device_kind != DP_CPU) {
+      continue;
+    }
+    for (const char* name : {"dipole", "polar"}) {
+      if (!quantity(entry.outputs, entry.output_count, name)) {
+        continue;
+      }
+      if (request.count && std::strcmp(name, request.fields[0].name) != 0) {
+        error->all(
+            FLERR,
+            "Ambiguous tensor model with both dipole and polar outputs.");
+      }
+      if (!request.count) {
+        request.add(name);
+      }
+    }
+  }
+  if (!request.count) {
+    error->all(FLERR, "Expected an external-neighbor dipole or polar model.");
+  }
+  size_peratom_cols =
+      std::strcmp(request.fields[0].name, "dipole") == 0 ? 3 : 9;
 }
 
 ComputeDeeptensorAtom::~ComputeDeeptensorAtom() { memory->destroy(array_atom); }
 
 void ComputeDeeptensorAtom::init() {
+  if (domain->nonperiodic &&
+      (domain->xperiodic || domain->yperiodic || domain->zperiodic)) {
+    error->all(FLERR,
+               "A tensor entry requires entirely periodic or open boundaries.");
+  }
   // LAMMPS type i addresses model element i - 1 independently of pair_coeff.
-  type_map.resize(atom->ntypes);
-  std::iota(type_map.begin(), type_map.end(), 0);
+  if (atom->ntypes > static_cast<int>(model->info().type_count)) {
+    error->all(FLERR, "The tensor model does not define all LAMMPS types.");
+  }
+  model->types.resize(atom->ntypes);
+  std::iota(model->types.begin(), model->types.end(), 0);
+  model->radius = model->info().cutoff;
+  try {
+    model->bind({DP_CPU, 0}, domain->nonperiodic ? DP_OPEN : DP_PERIODIC,
+                request);
+  } catch (const deepmd::Error& e) {
+    error->one(FLERR, e.what());
+  }
+  const auto* field =
+      quantity(model->entry->outputs, model->entry->output_count,
+               request.fields[0].name);
+  const std::string_view label = field->unit ? field->unit : "";
+  unit = label == "Å³"  ? std::pow(force->angstrom, 3)
+         : label == "Å" ? force->angstrom
+                        : 1.;
 
-  const double cutoff = model.cutoff() * force->angstrom;
+  const double cutoff = model->radius * force->angstrom;
   const double radius = cutoff + neighbor->skin;
   const double pair_range =
       force->pair ? force->pair->cutforce + neighbor->skin : 0.;
@@ -106,6 +159,10 @@ void ComputeDeeptensorAtom::init() {
   set_tensor_cutoff(request, cutoff, 0);
 }
 
+void ComputeDeeptensorAtom::setup() {
+  check_neighbor_coverage(lmp, list, model->types);
+}
+
 void ComputeDeeptensorAtom::init_list(int, NeighList* ptr) { list = ptr; }
 
 void ComputeDeeptensorAtom::compute_peratom() {
@@ -120,22 +177,23 @@ void ComputeDeeptensorAtom::compute_peratom() {
                    "deeptensor/atom:tensor");
   }
 
-  HostModelFrame frame(lmp, list, type_map, force->angstrom);
-  std::vector<double> atomic;
   try {
-    frame.evaluate(model, atomic);
-  } catch (const deepmd_compat::deepmd_exception& e) {
+    frame.prepare(list, model->types, force->angstrom);
+    auto result = frame.evaluate(*model, request, {});
+    frame.read(result, request.fields[0].name, size_peratom_cols, values,
+               &valid);
+    result.release();
+  } catch (const deepmd::Error& e) {
     error->one(FLERR, e.what());
   }
 
-  // Only geometry uses the host length scale. Dipoles and polarizabilities
-  // retain their label units. The group selects outputs, never neighbors.
+  // The group restricts output rows only. Undeclared units retain the
+  // original label values regardless of the host's geometry conversion.
   for (int i = 0; i < atom->nlocal; ++i) {
-    if (atom->mask[i] & groupbit) {
-      const auto offset = static_cast<std::size_t>(i) * size_peratom_cols;
-      std::copy_n(atomic.data() + offset, size_peratom_cols, array_atom[i]);
-    } else {
-      std::fill_n(array_atom[i], size_peratom_cols, 0.);
+    const auto offset = static_cast<size_t>(i) * size_peratom_cols;
+    const bool selected = (atom->mask[i] & groupbit) && valid[i];
+    for (int j = 0; j < size_peratom_cols; ++j) {
+      array_atom[i][j] = selected ? values[offset + j] * unit : 0.;
     }
   }
   invoked_peratom = update->ntimestep;
@@ -143,5 +201,6 @@ void ComputeDeeptensorAtom::compute_peratom() {
 
 double ComputeDeeptensorAtom::memory_usage() {
   return static_cast<double>(nmax) * size_peratom_cols * sizeof(double) +
-         type_map.capacity() * sizeof(int);
+         model->types.capacity() * sizeof(int) +
+         values.capacity() * sizeof(double) + valid.capacity();
 }

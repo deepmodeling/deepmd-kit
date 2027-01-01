@@ -31,6 +31,7 @@ from .support import (
 )
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_leading_table_views_keep_their_interval_count() -> None:
     """A short leading view must not supply the prepared table for a full one."""
@@ -89,6 +90,7 @@ def _check_cached_table_views(graph: Any, arguments: tuple) -> None:
     torch.testing.assert_close(gradient, reference_gradient, atol=0, rtol=0)
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 @pytest.mark.parametrize("radial_modes", [0, 2])
 def test_leading_pair_table_views_keep_their_type_count(radial_modes: int) -> None:
@@ -118,6 +120,7 @@ def test_leading_pair_table_views_keep_their_type_count(radial_modes: int) -> No
     _check_cached_table_views(graph, arguments)
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 @pytest.mark.parametrize(
     ("channels", "radial_modes"), [(8, 4), (16, 2)], ids=["channels", "modes"]
@@ -153,6 +156,7 @@ def test_reshaped_table_views_keep_their_layout(
     _check_cached_table_views(graph, tuple(smaller))
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_prepared_tables_release_source_storage() -> None:
     """The process cache must not keep discarded compression snapshots alive."""
@@ -173,6 +177,7 @@ def test_prepared_tables_release_source_storage() -> None:
     assert all(ref.expired() for ref in storage)
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 @pytest.mark.parametrize("rewrite", ["rebound", "in_place", "rewrapped"])
 @pytest.mark.parametrize("table", ["pair_film", "pair_mixing"])
@@ -196,6 +201,7 @@ def test_new_pair_tables_reach_the_kernel(table: str, rewrite: str) -> None:
     assert (second - first).abs().max() > 1.0e-3
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 @pytest.mark.parametrize(
     ("table", "load", "inference"),
@@ -242,6 +248,7 @@ def test_loaded_compression_tables_replace_prepared_tables(
         assert (after - before).abs().max() > 1.0e-3
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 @pytest.mark.parametrize(("assign", "partial"), [(False, True), (True, False)])
 def test_loaded_compression_metadata_reaches_the_kernel(
@@ -278,6 +285,7 @@ def test_loaded_compression_metadata_reaches_the_kernel(
     )
 
 
+@pytest.mark.cpu_ci
 def test_loaded_contact_edges_reach_the_compressed_kernel() -> None:
     """A state load moves the frozen copy of the contact edges with the clamp."""
     descriptor = _build_descriptor(16, radial_modes=2, device="cpu", **_CLAMP)
@@ -296,6 +304,7 @@ def test_loaded_contact_edges_reach_the_compressed_kernel() -> None:
     )
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("assign", [False, True])
 def test_compression_state_can_load_after_inference_mode(assign: bool) -> None:
     """An inference-mode load must not prevent a later ordinary state load."""

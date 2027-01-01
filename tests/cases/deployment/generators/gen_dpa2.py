@@ -2,14 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare full and bounded DPA2 graphs and exercise three-body initialization."""
 
-import argparse
 import copy
-from pathlib import (
-    Path,
-)
-from typing import (
-    TYPE_CHECKING,
-)
 
 import numpy as np
 
@@ -26,51 +19,18 @@ from ..expected import (
 )
 from .gen_common import (
     model_record,
-    prepare_runtime,
-    under_lsan,
+    predict,
+    source_model,
     write_dpa_reference,
 )
 
-if TYPE_CHECKING:
-    from deepmd.infer import (
-        DeepPot,
-    )
 
-
-def _eval_bounded_reference(
-    dp: "DeepPot", coord: np.ndarray, box: np.ndarray | None, atype: list[int]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Read site energies from an archive exported without atomic virials."""
-    output = dp.predict(
-        coord, box, atype, output=("energy", "force", "virial", "atom_energy")
-    )
-    return output["energy"], output["force"], output["virial"], output["atom_energy"]
-
-
-def _export_bounded_reference(path: str, data: dict) -> None:
-    """Export the single-rank oracle without unused per-atom virial backward passes."""
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
-
-    export_model_record(
-        path,
-        {**copy.deepcopy(data), "bounded_neighbors": True},
-        do_atomic_virial=False,
-        with_comm=False,
-    )
-
-
-def main(*, base_only: bool = False) -> None:
-    if not base_only and under_lsan():
-        raise RuntimeError("DPA2 graph export is incompatible with LeakSanitizer.")
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
+def main() -> None:
+    from deepmd.deploy import (
+        freeze,
     )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     config = {
@@ -124,71 +84,61 @@ def main(*, base_only: bool = False) -> None:
     }
 
     base_dir = model_dir(create=True)
-    pt2_path = str(base_dir / "deeppot_dpa2.pt2")
-    data = {**model_record(config), "bounded_neighbors": True}
-    export_model_record(pt2_path, data, do_atomic_virial=True)
-    write_dpa_reference(pt2_path, "dpa2", __file__)
-    if base_only:
-        return
+    archive = base_dir / "deeppot_dpa2.pt2"
+    freeze(source_model(model_record(config), bounded=True), archive)
+    write_dpa_reference(archive, "dpa2", __file__)
 
     coord, box, atype = six_atom_inputs()
     graph_config = copy.deepcopy(config)
     graph_config["descriptor"]["repinit"]["use_three_body"] = False
+    data = model_record(graph_config)
+    bounded_path = base_dir / "deeppot_dpa2_graph_bounded_ref.pt2"
+    graph_path = base_dir / "deeppot_dpa2_graph.pt2"
+    freeze(source_model(data, bounded=True), bounded_path)
+    freeze(source_model(data, bounded=False), graph_path)
 
-    data = {**model_record(graph_config), "bounded_neighbors": False}
-    bounded_path = str(base_dir / "deeppot_dpa2_graph_bounded_ref.pt2")
-    graph_path = str(base_dir / "deeppot_dpa2_graph.pt2")
-    _export_bounded_reference(bounded_path, data)
-    export_model_record(graph_path, data, do_atomic_virial=True)
-
-    # Neither graph truncates these neighborhoods. Multi-hop messages can
-    # partition the total virial differently, so each deployment retains
-    # the atomic contributions of its own program.
+    # Multi-hop messages can partition the virial differently between atoms.
     sections = {}
-    with DeepPot(bounded_path) as bounded, DeepPot(graph_path) as full:
+    keys = ("energy", "force", "virial", "atom_energy")
+    with open_session(bounded_path) as bounded, open_session(graph_path) as full:
         for label, cell in (("pbc", box), ("nopbc", None)):
-            expected = _eval_bounded_reference(bounded, coord, cell, atype)
-            e, f, v, ae = expected
+            expected = predict(bounded, coord, cell, atype, outputs=keys)
             check_reference(
-                "dpa2_graph", label, energy=e, force=f, virial=v, atomic_energy=ae
+                "dpa2_graph",
+                label,
+                energy=expected["energy"],
+                force=expected["force"],
+                virial=expected["virial"],
+                atomic_energy=expected["atom_energy"],
             )
-            actual = full.eval(coord, cell, atype, atomic=True)
-            for value, target in zip(actual[:4], expected, strict=True):
+            actual = predict(full, coord, cell, atype)
+            for key in keys:
                 np.testing.assert_allclose(
-                    value,
-                    target,
+                    actual[key],
+                    expected[key],
                     atol=1e-8,
                     rtol=0,
                     equal_nan=False,
-                    err_msg=f"DPA2 full and bounded graphs differ for {label}",
+                    err_msg=f"DPA2 full and bounded graphs differ for {label}: {key}",
                 )
-            _, force, _, atom_energy, atom_virial = actual
-            sections[label] = atomic_reference(atom_energy, force, atom_virial)
-    write_expected_ref(
-        Path(graph_path).with_suffix(".expected"),
-        sections,
-        source_script=__file__,
-    )
+            sections[label] = atomic_reference(actual)
+    write_expected_ref(graph_path.with_suffix(".expected"), sections, __file__)
 
-    # A ghost-only rank must still issue every RepFormer exchange in the
-    # same order as peers. LAMMPS compares the distributed run with a
-    # single-rank evaluation of this atomic-parameter model.
     graph_config["fitting_net"]["numb_aparam"] = 1
-    data = {**model_record(graph_config), "bounded_neighbors": False}
-    aparam_path = str(base_dir / "deeppot_dpa2_graph_aparam.pt2")
-    export_model_record(aparam_path, data, do_atomic_virial=True)
-    with DeepPot(aparam_path) as potential:
-        aparam = np.full((1, len(atype), 1), 0.25, dtype=np.float64)
-        energy, forces, _ = potential.eval(coord, box, atype, aparam=aparam)
-        shifted = potential.eval(coord, box, atype, aparam=aparam + 1.0)[0]
-        delta = abs(shifted[0, 0] - energy[0, 0])
-        if not np.isfinite(forces).all() or not np.isfinite(delta) or delta <= 1e-12:
-            raise RuntimeError(
-                "DPA2 has non-finite forces or an invalid atomic parameter response."
-            )
+    aparam_path = base_dir / "deeppot_dpa2_graph_aparam.pt2"
+    freeze(source_model(model_record(graph_config), bounded=False), aparam_path)
+    with open_session(aparam_path) as session:
+        aparam = np.full((len(atype), 1), 0.25, dtype=np.float64)
+        original = predict(session, coord, box, atype, aparam=aparam)
+        shifted = predict(session, coord, box, atype, aparam=aparam + 1.0)
+        delta = abs((shifted["energy"] - original["energy"]).item())
+        if (
+            not np.isfinite(original["force"]).all()
+            or not np.isfinite(delta)
+            or delta <= 1e-12
+        ):
+            raise RuntimeError("Invalid DPA2 forces or atomic parameter response.")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-only", action="store_true")
-    main(base_only=parser.parse_args().base_only)
+    main()

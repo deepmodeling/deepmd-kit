@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Export two native-spin DPA4 graphs that differ only in Ni-O exclusion.
 
-The model-level exclusion belongs to graph construction. Both archives
-contain the same compiled program, and the descriptor has no exclusions
-of its own. This isolates the mask supplied by the native caller.
+The two source models have identical learned weights and no descriptor
+exclusions. The compiled neighbor selection must honor model-level masks.
 
 Fixed seeds perturb zero-initialized residual projections to make mechanical
 and magnetic forces sensitive to their inputs. Both models supply periodic
@@ -29,12 +28,10 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    derive_pair_exclude_pt2,
     model_record,
-    prepare_runtime,
 )
 from .native_spin import (
-    check_native_spin_metadata,
+    freeze_native_spin,
     lammps_reference,
     nio_reference,
 )
@@ -47,26 +44,20 @@ _PAIR_EXCLUDE_TYPES = [[0, 1]]
 def _eval_and_write_ref(archive: Path, *, include_lammps: bool = False) -> float:
     """Write both boundary cases and return the periodic energy for comparison."""
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
-    with DeepPot(str(archive)) as dp:
-        assert dp.has_spin
-        pbc, energy = nio_reference(dp, nio.COORDS, nio.CELL, "PBC")
-        isolated, _ = nio_reference(dp, nio.COORDS, None, "isolated")
+    with open_session(archive) as session:
+        pbc, energy = nio_reference(session, nio.COORDS, nio.CELL, "PBC")
+        isolated, _ = nio_reference(session, nio.COORDS, None, "isolated")
         sections = {"system": nio.system(nio.COORDS), "pbc": pbc, "nopbc": isolated}
         if include_lammps:
-            sections["lammps"] = lammps_reference(dp)
+            sections["lammps"] = lammps_reference(session)
     write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
     return energy
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
 
     directory = model_dir(create=True)
     base = directory / "deeppot_dpa4_spin_graph.pt2"
@@ -76,14 +67,12 @@ def main() -> None:
     data = model_record(NATIVE_SPIN_CONFIG, jitter_seed=_JITTER_SEED)
     descrpt_excl = data["model"]["descriptor"]["config"]["exclude_types"]
     assert not descrpt_excl, f"Unexpected descriptor exclusions: {descrpt_excl!r}"
-    print(f"Exporting to {base}")  # noqa: T201
-    export_model_record(str(base), data, do_atomic_virial=True, lower_kind="graph")
-    check_native_spin_metadata(base, [], message_passing=True)
+    freeze_native_spin(data, base)
     e_base = _eval_and_write_ref(base, include_lammps=True)
 
-    print(f"Deriving {excluded} from {base}")  # noqa: T201
-    derive_pair_exclude_pt2(base, excluded, _PAIR_EXCLUDE_TYPES)
-    check_native_spin_metadata(excluded, _PAIR_EXCLUDE_TYPES, message_passing=True)
+    data["model"]["pair_exclude_types"] = _PAIR_EXCLUDE_TYPES
+    data["model_def_script"]["pair_exclude_types"] = _PAIR_EXCLUDE_TYPES
+    freeze_native_spin(data, excluded)
     e_excl = _eval_and_write_ref(excluded)
     assert abs(e_excl - e_base) > 1e-6, (
         f"Excluding Ni-O pairs left the energy unchanged ({e_base:.18e} vs {e_excl:.18e})."

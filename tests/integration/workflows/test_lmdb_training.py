@@ -16,6 +16,7 @@ from unittest.mock import (
 )
 
 import numpy as np
+import pytest
 import torch
 
 from deepmd.data.fields import (
@@ -541,6 +542,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         np.testing.assert_array_equal(labels["force"].cpu(), np.concatenate(forces))
         trainer.run()
 
+    @pytest.mark.cuda_ci
     @unittest.skipUnless(DEVICE.type == "cuda", "requires CUDA streams")
     def test_side_stream_preserves_the_training_sequence(self) -> None:
         """The main stream consumes the queued graph and advances exactly once."""

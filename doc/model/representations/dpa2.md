@@ -59,8 +59,11 @@ Keep the default `model.descriptor.smooth` setting to weight Repformer neighbor 
 
 For training, keep `repinit.set_davg_zero` true. A nonzero mean can make vacant slots contribute in bounded neighborhoods. In `concat` mode or with unsmoothed type gates, the result can then depend on the first atom's type. When checking [earlier weights](../../troubleshooting/model-compatibility.md#reproduce-an-earlier-prediction), preserve the recorded settings. Before dynamics, compare energies and forces under atom permutations and on both sides of each cutoff.
 
-[Freezing](../../freeze/freeze.md) preserves the trained neighborhood by default. Requesting `--lower-kind nlist` bounds neighbor counts even for a full-neighborhood model. Truncation can change energies, forces and virials. Check atomic virials separately if you use them, because their allocation can change even when the same neighbors are retained.
+[Freezing](../../freeze/freeze.md) preserves the trained neighborhood.
+Compare atomic virials separately if you use them. Different allocations
+can give the same total virial.
 
 ## Model compression
 
-To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. [Compressed archives](../../freeze/compress.md#choose-a-compatible-model) store RepInit tables for conversion. The exported program evaluates the original networks.
+To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. [Verify the compressed program](../../freeze/compress.md#choose-a-compatible-model)
+on representative structures before measuring performance.

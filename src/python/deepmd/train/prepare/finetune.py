@@ -67,8 +67,8 @@ def finetune_definition(
     rule: FinetuneRuleItem,
 ) -> dict[str, Any]:
     """Bind inherited neighborhoods and input widths to the target composition."""
-    prefix = f"model.{rule.model_branch}.atomic_model."
-    saved = source.task_params[rule.model_branch]
+    prefix = f"model.{rule.source_task}.atomic_model."
+    saved = source.task_params[rule.source_task]
     if "_fixed_charge_spin" in saved:
         params = {**params, "_fixed_charge_spin": saved["_fixed_charge_spin"]}
     script = expand_model_composition(saved)
@@ -138,7 +138,7 @@ def prepare_finetune_layout(
     ranked = {
         policy_path(name)
         for name in NeighborSelectionState.ranked_paths(
-            source.model_state, rule.model_branch
+            source.model_state, rule.source_task
         )
     }
     for name, layer in policies.items():
@@ -174,7 +174,7 @@ def _prepare_transfer(
     rule: FinetuneRuleItem,
 ) -> tuple[torch.nn.Module, dict[int, frozenset[int]]]:
     """Materialize only the selected branch, independently for each type map."""
-    pretrained, script = source.restore_finetune_model(rule.model_branch)
+    pretrained, script = source.restore_finetune_model(rule.source_task)
     pretrained = pretrained.to(env.DEVICE)
     rule.warn_config_mismatch(params, script)
     # Compositions project the parent statistics separately from each
@@ -292,7 +292,7 @@ def resolve_shared_transfers(
             continue
         bound = models[key].state_dict(keep_vars=True)
         for path, value in transfer.inherited.items():
-            name = f"task {rules[key].model_branch!r} at {key}.{path}"
+            name = f"task {rules[key].source_task!r} at {key}.{path}"
             claims.setdefault(bound[path], []).append(
                 (name, value, transfer.retained_rows.get(id(value)))
             )

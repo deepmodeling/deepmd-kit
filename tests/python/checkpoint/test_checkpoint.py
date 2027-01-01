@@ -31,7 +31,13 @@ from deepmd.execution.bindings.state import (
     ModelState,
 )
 from deepmd.infer import (
-    DeepPot,
+    open_session,
+)
+from deepmd.quantities import (
+    ModelOutputs,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -184,8 +190,11 @@ def test_checkpoint_requires_exact_case_for_ambiguous_tasks() -> None:
     directory = TaskDirectory({"model_dict": tasks})
     assert directory.resolve("water") == "A"
 
-    tasks["A"]["model_branch_alias"] = ["Water"]
-    tasks["B"] = {"model_branch_alias": ["WATER"]}
+    tasks["A"]["model_branch_alias"] = ["Water", "default"]
+    assert directory.resolve() == "A"
+    tasks["B"] = {"model_branch_alias": ["WATER", "DEFAULT"]}
+    with pytest.raises(ValueError, match="ambiguous"):
+        directory.resolve()
     assert directory.resolve("Water") == "A"
     assert directory.resolve("WATER") == "B"
     with pytest.raises(ValueError, match="ambiguous"):
@@ -328,23 +337,21 @@ def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
     TrainingSource.from_path(path, mode="init").restore_weights(
         ModelState({"charged": initialized, "neutral": get_model(config)})
     )
-    coordinates = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    frames = AtomicFrames(np.array([[0.0, 0, 0], [1.0, 0, 0]]), [0, 1])
+    outputs = ("energy", "force", "virial")
 
-    def evaluate(source: object, head: str | None = None) -> tuple[np.ndarray, ...]:
-        with DeepPot(
-            source,
-            head=head,
-            device="cpu",
-            auto_batch_size=False,
-            neighbor_graph_method="dense",
-        ) as potential:
-            return potential.eval(coordinates, None, [0, 1])
+    def evaluate(
+        source: str | torch.nn.Module, task: str | None = None
+    ) -> ModelOutputs:
+        with open_session(source, task=task, device="cpu") as session:
+            return session.predict(frames, outputs=outputs)
 
     expected = evaluate(model)
-    assert abs((evaluate(path, "neutral")[0] - expected[0]).item()) > 1e-5
+    delta = evaluate(path, "neutral")["energy"] - expected["energy"]
+    assert abs(delta.item()) > 1e-5
     for actual in (evaluate(path, "ion"), evaluate(restored), evaluate(initialized)):
-        for value, target in zip(actual, expected, strict=True):
-            np.testing.assert_array_equal(value, target)
+        for key in outputs:
+            np.testing.assert_array_equal(actual[key], expected[key])
 
 
 def test_task_names_do_not_classify_weights() -> None:

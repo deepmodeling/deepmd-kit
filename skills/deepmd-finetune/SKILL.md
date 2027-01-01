@@ -12,8 +12,9 @@ metadata:
 A descriptor turns atomic environments into features. A fitting network
 or *head* maps those features to the desired observable. Choose which
 parts to reuse before preparing the target input. For a supported model,
-use the PyTorch `.pt` checkpoint directly for prediction or `--finetune`.
-For `--restart`, use the version that saved the full training state.
+use a v4 or supported v3 `pt-expt` source checkpoint (`.pt`) for
+prediction or `--finetune`. Only a full v4 training checkpoint supports
+`--restart`. A frozen `.pt2` contains a deployment program.
 
 | Goal                                                          | Option for `dp train input.json` | Required source                                    |
 | ------------------------------------------------------------- | -------------------------------- | -------------------------------------------------- |
@@ -42,9 +43,10 @@ dp show model.ckpt-2.pt type-map observed-type
 
 Read the recorded `tasks`, descriptor and fitting settings. The example
 has one task and type order O, H. Check element coverage
-against the training data. Observed types can be declared, collected
-during statistics calculation or restored. Without a record, a bias-based
-estimate can miss an element with zero output bias.
+against the training data. A missing `observed-type` record gives
+`unknown`. Check the original training data to establish coverage.
+A zero bias can belong to a training element.
+
 Keep all target outputs separate from the source. Choose a fresh directory
 for each transfer.
 
@@ -53,7 +55,7 @@ mkdir finetune &&
 cp -R quickstart datasets finetune/ &&
 cd finetune &&
 dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt --use-pretrain-script &&
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 0
+dp test -m model.ckpt-2.pt -s datasets/water/tiny
 ```
 
 Look for the selected `Default` branch, loading of the parent checkpoint,
@@ -79,11 +81,11 @@ the test report for two frames. These frames were used in training.
   options. Compare the logged branch with the networks in `out.json`.
   Resolve mismatches and missing labels before extending the run.
 
-| Procedure                                                              | Installed guide                                                            |
-| ---------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| Target settings, fixed descriptors, element mapping and restart checks | `dp skills read deepmd-finetune references/transfer.md`                    |
-| DPA-3, a complete shared-task example and selecting one head           | `dp skills read deepmd-finetune references/dpa3.md`                        |
-| DPA4, DPA4.5 and DPA4C restrictions, native spin and expert merging    | `dp skills read deepmd-finetune references/dpa4.md`                        |
-| Fixed features, neural property heads and joint adaptation             | `dp skills read deepmd-finetune references/dpa-adapt.md`                   |
-| Test all systems and labels                                            | `dp skills read deepmd-python-inference references/held-out-evaluation.md` |
-| Freeze the validated task and compare predictions                      | `dp skills read deepmd-freeze`                                             |
+| Procedure                                                              | Installed guide                                                   |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Target settings, fixed descriptors, element mapping and restart checks | `dp skills read deepmd-finetune references/transfer.md`           |
+| DPA-3, a complete shared-task example and selecting one head           | `dp skills read deepmd-finetune references/dpa3.md`               |
+| DPA4, DPA4.5 and DPA4C restrictions, native spin and expert merging    | `dp skills read deepmd-finetune references/dpa4.md`               |
+| Fixed features, neural property heads and joint adaptation             | `dp skills read deepmd-properties references/dpa-adapt.md`        |
+| Test all systems and labels                                            | `dp skills read deepmd-predict references/held-out-evaluation.md` |
+| Freeze the validated task and compare predictions                      | `dp skills read deepmd-freeze`                                    |

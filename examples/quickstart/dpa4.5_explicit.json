@@ -1,0 +1,98 @@
+{
+  "model": {
+    "type": "dpa4",
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "type": "dpa4",
+      "rcut": 6.0,
+      "n_radial": 16,
+      "channels": 32,
+      "l_schedule": [
+        1,
+        2
+      ],
+      "mixing_layers": [
+        2,
+        3
+      ],
+      "use_env_seed": true,
+      "mmax": 1,
+      "radial_so2_mode": "none",
+      "focus_dim": 0,
+      "n_focus": 1,
+      "n_atten_head": 1,
+      "message_node_so3": false,
+      "ffn_neurons": 0,
+      "ffn_so3_grid": true,
+      "grid_mlp": false,
+      "grid_branch": [
+        0,
+        0,
+        1
+      ],
+      "ffn_blocks": 1,
+      "so3_readout": "mlp",
+      "edge_norm": [
+        false,
+        false,
+        true
+      ],
+      "sandwich_norm": [
+        true,
+        false,
+        true,
+        false
+      ],
+      "env_exp": 5,
+      "basis_type": "gaussian/fix",
+      "density_floor": 8.0,
+      "readout_norm": true,
+      "parity": true,
+      "kmax": 0,
+      "add_chg_spin_ebd": true,
+      "default_chg_spin": [
+        0.0,
+        1.0
+      ],
+      "precision": "float32",
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "dpa4_ener",
+      "neuron": [
+        0
+      ],
+      "vacuum_ref": true,
+      "precision": "float32",
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/water/tiny"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 1,
+    "seed": 3
+  }
+}

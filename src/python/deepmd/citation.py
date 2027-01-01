@@ -15,17 +15,13 @@ from typing import (
     Any,
 )
 
-from deepmd.config.multi_task import (
-    split_shared_reference,
-)
-from deepmd.resources import (
-    resource,
-)
-
 if TYPE_CHECKING:
     from collections.abc import (
         Iterable,
         Iterator,
+    )
+    from pathlib import (
+        Path,
     )
 
 log = logging.getLogger(__name__)
@@ -34,14 +30,19 @@ SOFTWARE_KEY = "Zeng_JChemTheoryComput_2025_v21_p4375"
 
 
 @cache
-def bibliography() -> dict[str, str]:
+def bibliography(path: Path | None = None) -> dict[str, str]:
     """Index the project's bibtex-tidy records without rewriting their contents.
 
     Each unindented entry header names a key. Only the annotation and its
     link supply the short citation. TeX, nested braces and author lists in
     the BibTeX body pass through verbatim.
     """
-    path = resource("CITATIONS.bib")
+    if path is None:
+        from deepmd.resources import (
+            resource,
+        )
+
+        path = resource("CITATIONS.bib")
     records = {}
     for entry in re.split(r"(?m)(?=^@)", path.read_text(encoding="utf-8"))[1:]:
         key = entry.partition("{")[2].partition(",")[0].strip()
@@ -104,6 +105,10 @@ _FITTING_KEYS = {
 def _component(value: dict | str, shared: dict) -> dict:
     """Resolve a selected component's name and optional sharing level."""
     if isinstance(value, str):
+        from deepmd.config.multi_task import (
+            split_shared_reference,
+        )
+
         name, _ = split_shared_reference(value)
         return shared[name]
     return value

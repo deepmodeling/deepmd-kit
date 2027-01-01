@@ -34,7 +34,7 @@ from ....cases.data.columns import (
     write_system,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 
 def test_relative_readers_hold_distinct_files(tmp_path: Path) -> None:
@@ -230,7 +230,7 @@ def test_hessian_frame_count_before_slicing(tmp_path: Path) -> None:
     data = DeepmdData(str(tmp_path), shuffle_test=False)
     data.add_data_requirements([DataRequirementItem("hessian", 1)])
     with pytest.raises(ValueError, match="expected 2 frames"):
-        next(data.iter_test(chunk_atoms=36, numb_test=1))
+        next(data.iter_test(chunk_atoms=36))
 
 
 def test_uniform_numpy_counts_whole_system_batches(tmp_path: Path) -> None:

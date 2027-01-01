@@ -78,6 +78,7 @@ def _merge_source(target: Path, *, reverse: bool = False, legacy: bool = False) 
     return path
 
 
+@pytest.mark.cpu_ci
 def test_dpdata_import_order(tmp_path: Path) -> None:
     """Importing dpdata must preserve byte-keyed arrays and mixed frame widths."""
     sources = []
@@ -124,6 +125,7 @@ with closing(LmdbDataReader(output, ["H", "O"])) as reader:
         )
 
 
+@pytest.mark.cpu_ci
 def test_merge_unnamed_sources_preserves_type_identity(tmp_path: Path) -> None:
     def source(name: str, names: list[str], width: int = 2) -> str:
         frame = water_frame(width)
@@ -158,6 +160,7 @@ def test_merge_unnamed_sources_preserves_type_identity(tmp_path: Path) -> None:
                 assert dict(txn.cursor()) == original
 
 
+@pytest.mark.cpu_ci
 def test_bad_label_index_preserves_destination(tmp_path: Path) -> None:
     src = _merge_source(tmp_path / "bad")
     with lmdb.open(src) as env, env.begin(write=True) as txn:
@@ -170,6 +173,7 @@ def test_bad_label_index_preserves_destination(tmp_path: Path) -> None:
     assert _metadata(dst)["nframes"] == 3
 
 
+@pytest.mark.cpu_ci
 def test_merge_label_availability(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -211,6 +215,7 @@ def test_merge_label_availability(
                 assert txn.get(f"{i:012d}".encode()) == msgpack.packb(frame)
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     "patch,reason",
     [
@@ -269,6 +274,7 @@ def test_invalid_source_metadata(tmp_path: Path, patch: dict, reason: str) -> No
     assert not storage._is_lmdb_open(src)
 
 
+@pytest.mark.cpu_ci
 def test_untyped_frames_require_a_model_map(tmp_path: Path) -> None:
     meta = {"nframes": 1, "frame_idx_fmt": "012d"}
     src = write_lmdb(tmp_path / "source", meta, [water_frame(2)])
@@ -281,6 +287,7 @@ def test_untyped_frames_require_a_model_map(tmp_path: Path) -> None:
         merge_lmdb([src], str(tmp_path / "merged"))
 
 
+@pytest.mark.cpu_ci
 def test_invalid_source_precedes_output_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -307,6 +314,7 @@ def test_invalid_source_precedes_output_staging(
         assert dict(txn.cursor()) == original
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     "fault,reason",
     [
@@ -380,6 +388,7 @@ def test_invalid_second_source_preserves_destination(
         assert dict(txn.cursor()) == original
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("mode", ["wrong_format", "all_deleted", "declared_empty"])
 def test_merge_rejects_empty_or_unmatched_sources_without_damaging_destination(
     tmp_path: Path, mode: str
@@ -420,11 +429,13 @@ def test_merge_rejects_empty_or_unmatched_sources_without_damaging_destination(
 
     if mode == "wrong_format":
         missing = r"LMDB frame 0 \(key '0'\) not found in '.*bad_src'"
-        for reader in (LmdbDataReader, LmdbTestData):
-            with pytest.raises(IndexError, match=missing):
-                reader(src, ["O", "H"])
+        with pytest.raises(IndexError, match=missing):
+            LmdbDataReader(src, ["O", "H"])
+        with pytest.raises(IndexError, match=missing):
+            next(LmdbTestData(src, ["O", "H"]).iter_test(chunk_atoms=6))
 
 
+@pytest.mark.cpu_ci
 def test_encoded_integer_tables_are_accepted(tmp_path: Path) -> None:
     """1-D encoded integer metadata tables remain supported across readers and merge."""
     src = _create_lmdb(str(tmp_path / "encoded"), nframes=2)
@@ -445,9 +456,7 @@ def test_encoded_integer_tables_are_accepted(tmp_path: Path) -> None:
     with closing(LmdbDataReader(src, ["O", "H"], batch_size=2)) as reader:
         np.testing.assert_array_equal(reader.frame_nlocs, [6, 6])
         np.testing.assert_array_equal(reader.frame_system_ids, [0, 1])
-    assert LmdbTestData(src, ["O", "H"], shuffle_test=False).get_test()[
-        "coord"
-    ].shape == (2, 18)
+    assert LmdbTestData(src, ["O", "H"]).get_test()["coord"].shape == (2, 18)
     dst = merge_lmdb([src], str(tmp_path / "merged"), map_size=1 << 22)
     meta = _metadata(dst)
     assert meta["frame_nlocs"] == [6, 6]
@@ -469,6 +478,7 @@ def lmdb_dir(tmp_path_factory: pytest.TempPathFactory) -> str:
 
 
 class TestMergeDestination:
+    @pytest.mark.cpu_ci
     def test_merge_preserves_linked_destination(
         self, tmp_path: Path, lmdb_dir: str
     ) -> None:
@@ -482,6 +492,7 @@ class TestMergeDestination:
         with closing(LmdbDataReader(str(target), ["O", "H"])) as reader:
             assert len(reader) == 2
 
+    @pytest.mark.cpu_ci
     def test_reject_file_before_copy(self, tmp_path: Path) -> None:
         dst = tmp_path / "output"
         dst.write_bytes(b"keep")
@@ -493,6 +504,7 @@ class TestMergeDestination:
             merge_lmdb([source], str(dst))
         assert dst.read_bytes() == b"keep"
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize("failure", ["map_full", "publish"])
     def test_merge_retry_after_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -527,6 +539,7 @@ class TestMergeDestination:
             assert len(reader) == 1
             assert reader[0]["coord"].shape == (1024, 3)
 
+    @pytest.mark.cpu_ci
     def test_failed_rollback_keeps_original(
         self, tmp_path: Path, lmdb_dir: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -548,6 +561,7 @@ class TestMergeDestination:
         with lmdb.open(str(backup[0]), readonly=True) as env, env.begin() as txn:
             assert dict(txn.cursor()) == original
 
+    @pytest.mark.cpu_ci
     def test_lossy_frame_keys(self, tmp_path: Path, lmdb_dir: str) -> None:
         dst = str(tmp_path / "output")
         with lmdb.open(dst) as env, env.begin(write=True) as txn:
@@ -562,6 +576,7 @@ class TestMergeDestination:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert txn.get(b"notes") == b"keep"
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize(
         "relation", ["same", "ancestor", "descendant", "symlink", "file-link"]
     )
@@ -593,6 +608,7 @@ class TestMergeDestination:
         with closing(LmdbDataReader(str(src), ["O", "H"])) as reader:
             assert len(reader) == 3
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize("chained", [False, True])
     def test_merge_preserves_source_alias_inside_destination(
         self, tmp_path: Path, chained: bool
@@ -616,6 +632,7 @@ class TestMergeDestination:
         with closing(LmdbDataReader(str(source), ["O", "H"])) as reader:
             assert len(reader) == 3
 
+    @pytest.mark.cpu_ci
     @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash paths")
     @pytest.mark.parametrize("kind", ["descendant", "link", "chain"])
     def test_merge_preserves_double_slash_source(
@@ -641,6 +658,7 @@ class TestMergeDestination:
         with closing(LmdbDataReader(source, ["O", "H"])) as reader:
             assert len(reader) == 3
 
+    @pytest.mark.windows_ci
     @pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
     def test_merge_preserves_junction_chain(self, tmp_path: Path) -> None:
         dst = tmp_path / "output"
@@ -660,6 +678,7 @@ class TestMergeDestination:
         with closing(LmdbDataReader(str(outer), ["O", "H"])) as reader:
             assert len(reader) == 3
 
+    @pytest.mark.cpu_ci
     def test_empty_sources_preserve_destination(self, tmp_path: Path) -> None:
         dst = tmp_path / "output"
         _create_lmdb(str(dst))
@@ -667,6 +686,7 @@ class TestMergeDestination:
             merge_lmdb([], str(dst))
         assert (dst / "data.mdb").is_file()
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize("existing", [False, True])
     def test_unrelated_directory_is_preserved(
         self, tmp_path: Path, lmdb_dir: str, existing: bool
@@ -682,6 +702,7 @@ class TestMergeDestination:
             merge_lmdb([lmdb_dir], str(dst))
         assert marker.read_text() == "keep"
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize(
         "count,reason",
         [
@@ -712,6 +733,7 @@ class TestMergeDestination:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert dict(txn.cursor()) == original
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize(
         "record",
         [
@@ -738,6 +760,7 @@ class TestMergeDestination:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert dict(txn.cursor()) == original
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize("nloc", [1.0, True])
     def test_destination_requires_integer_frame_sizes(
         self, tmp_path: Path, lmdb_dir: str, nloc: float | bool
@@ -753,6 +776,7 @@ class TestMergeDestination:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert dict(txn.cursor()) == original
 
+    @pytest.mark.cpu_ci
     @pytest.mark.parametrize("alias", [False, True])
     def test_active_destination_is_preserved(
         self, tmp_path: Path, lmdb_dir: str, alias: bool

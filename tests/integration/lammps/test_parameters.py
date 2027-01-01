@@ -107,7 +107,7 @@ def test_ttm_periodic_cell(
 
 def _check_parameters(
     lmp: Lammps,
-    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    reference_eval: Callable[..., dict[str, np.ndarray]],
     fparam: float,
     aparam: np.ndarray,
     *,
@@ -117,7 +117,7 @@ def _check_parameters(
     """Compare LAMMPS with direct model evaluation on the initial coordinates."""
     coord, cell, types, _, _ = water.oxygen_inputs()
 
-    def evaluate(frame_parameter: float) -> tuple[np.ndarray, ...]:
+    def evaluate(frame_parameter: float) -> dict[str, np.ndarray]:
         return reference_eval(
             model,
             coord.reshape(1, -1),
@@ -127,17 +127,19 @@ def _check_parameters(
             aparam=aparam.reshape(1, -1),
         )
 
-    energy, force, _ = evaluate(fparam)
-    assert lmp.get_thermo("pe") == pytest.approx(energy.item())
+    values = evaluate(fparam)
+    assert lmp.get_thermo("pe") == pytest.approx(values["energy"].item())
     np.testing.assert_allclose(
         np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3),
-        force[0],
+        values["force"][0],
         rtol=1.0e-6,
         atol=1.0e-8,
     )
     if derivative:
         eps = 1.0e-6
-        energies = [evaluate(fparam + offset)[0].item() for offset in [-eps, eps]]
+        energies = [
+            evaluate(fparam + offset)["energy"].item() for offset in [-eps, eps]
+        ]
         reference = (energies[1] - energies[0]) / (2.0 * eps)
         assert lmp.extract_compute("dedn", 0, 0) == pytest.approx(
             reference, rel=1.0e-4, abs=1.0e-4
@@ -146,7 +148,7 @@ def _check_parameters(
 
 @pytest.mark.parametrize("source", ["compute", "fix", "fix_vector", "atom_compute"])
 def test_parameter_source_lookup(
-    lmp: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]], source: str
+    lmp: Lammps, reference_eval: Callable[..., dict[str, np.ndarray]], source: str
 ) -> None:
     """Read fix/compute parameters through the supported LAMMPS API."""
     # A missing global source must not silently pass via default_fparam.
@@ -226,7 +228,7 @@ def test_dedn_refreshes_compute(lmp: Lammps, integrator: str, source: str) -> No
 
 
 def test_compute_sources_match_explicit_parameters(
-    lmp: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]]
+    lmp: Lammps, reference_eval: Callable[..., dict[str, np.ndarray]]
 ) -> None:
     """Use zero temperature and the atom type as the frame and atom inputs."""
     lmp.commands_list(

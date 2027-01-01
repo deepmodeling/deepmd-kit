@@ -1,6 +1,0 @@
-add_library(${LIB_DEEPMD_C} SHARED c_api.cc)
-deepmd_target_defaults(${LIB_DEEPMD_C})
-deepmd_public_headers(${LIB_DEEPMD_C})
-target_compile_features(${LIB_DEEPMD_C} INTERFACE ${DEEPMD_C_COMPILE_FEATURES})
-target_link_libraries(${LIB_DEEPMD_C} PRIVATE ${LIB_DEEPMD_CC})
-deepmd_install_runtime(${LIB_DEEPMD_C} EXPORT)

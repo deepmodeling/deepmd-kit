@@ -12,10 +12,9 @@ import pytest
 
 @pytest.mark.skipif(
     not any(
-        os.environ.get(key)
-        for key in ("DEEPMD_TEST_PLUGIN", "LAMMPS_PLUGIN_PATH", "DEEPMD_TEST_MODEL_DIR")
+        os.environ.get(key) for key in ("DEEPMD_TEST_PLUGIN", "LAMMPS_PLUGIN_PATH")
     ),
-    reason="requires a LAMMPS plugin or built-in test installation",
+    reason="requires an installed LAMMPS plugin",
 )
 def test_host_styles_registered() -> None:
     """Host styles are available independently of Kokkos."""
@@ -24,7 +23,10 @@ def test_host_styles_registered() -> None:
     )
 
     with open_lammps() as lmp:
-        for name in ("deepmd", "deepspin", "dpa4spin"):
-            assert lmp.has_style("pair", name)
+        assert lmp.has_style("pair", "deepmd")
+        for name in ("deepspin", "dpa4spin"):
+            assert lmp.has_style("pair", name) == lmp.has_package("SPIN")
+        for name in ("deepmd/kk/host", "dpa4spin/kk/host"):
+            assert not lmp.has_style("pair", name)
         assert lmp.has_style("compute", "deepmd/fparam/dedn")
         assert lmp.has_style("compute", "deeptensor/atom")

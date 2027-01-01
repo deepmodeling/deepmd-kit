@@ -6,6 +6,9 @@ from pathlib import (
 
 import torch
 
+from deepmd import (
+    checkpoint,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -125,18 +128,21 @@ def _save_pt_checkpoint(
 ) -> None:
     """Save a model and its definition without the state needed for full restart."""
     wrapper = ModelState(model, model_params=model_params)
+    if not compiled:
+        checkpoint.write(path, wrapper)
+        return
+
+    # Compiler wrapper paths belong to unversioned pt_expt snapshots.
     state = wrapper.state_dict()
-    if compiled:
-        # Compiler wrapper paths belong to unversioned pt_expt snapshots.
-        state["_extra_state"].pop("model_version")
-        state["_extra_state"].pop("references", None)
-        state = _compiled_layout(state)
-        for head in wrapper.model:
-            prefix = f"model.{head}."
-            graph = prefix + "compiled_forward_lower._orig_mod."
-            state[graph + "_param_constant0"] = torch.zeros(1)
-            if wrapper.multi_task:
-                state[prefix + "_task_bias_atom_e"] = torch.zeros(1)
-            else:
-                state[graph + "_tensor_constant0"] = torch.zeros(1)
+    state["_extra_state"].pop("model_version")
+    state["_extra_state"].pop("references", None)
+    state = _compiled_layout(state)
+    for head in wrapper.model:
+        prefix = f"model.{head}."
+        graph = prefix + "compiled_forward_lower._orig_mod."
+        state[graph + "_param_constant0"] = torch.zeros(1)
+        if wrapper.multi_task:
+            state[prefix + "_task_bias_atom_e"] = torch.zeros(1)
+        else:
+            state[graph + "_tensor_constant0"] = torch.zeros(1)
     torch.save({"model": state}, path)

@@ -30,6 +30,8 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.computation import (
     FeatureOutputs,
     Neighborhood,
+    RowExchange,
+    SiteExchange,
 )
 from deepmd.dpmodel.conditions import (
     bind_model_conditions,
@@ -198,6 +200,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         offset: Array,
         box: Array | None,
         candidates: ImageEdges | None = None,
+        n_local: Array | None = None,
     ) -> tuple[NeighborGraph, Array]:
         xp = array_api_compat.array_namespace(coord)
         precision = self.atomic_model.ranked_edge_precision()
@@ -207,6 +210,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             atype,
             offset,
             self.ntypes_real,
+            n_local=n_local,
             box=box,
             rcut=self.get_rcut(),
             limit=self.atomic_model.get_nsel(),
@@ -240,7 +244,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             offset = self.site_offsets(frames)
             cell = frames.cell if frames.pbc else None
             positions = frames.positions
-            images = None
+            images = n_local = None
             if candidates is not None:
                 positions = xp.astype(
                     positions, xp.result_type(positions, offset), copy=False
@@ -249,7 +253,20 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
                     cell = xp.astype(cell, positions.dtype, copy=False)
                 images = candidates.images(positions, types, cell)
                 positions = images.centers
-            graph, sites = self._paired_sites(positions, types, offset, cell, images)
+                if candidates.owned is not None:
+                    n_local = xp.full(
+                        (1,),
+                        candidates.owned,
+                        dtype=xp.int64,
+                        device=array_api_compat.device(types),
+                    )
+            graph, sites = self._paired_sites(
+                positions, types, offset, cell, images, n_local
+            )
+            if candidates is not None and candidates.first_atom_type is not None:
+                graph.selection = replace(
+                    graph.selection, first_atom_type=candidates.first_atom_type
+                )
             slots = xp.arange(
                 array_api_compat.size(types),
                 dtype=xp.int64,
@@ -263,7 +280,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         self, frames: AtomicFrames, graph: NeighborGraph, index: Array
     ) -> tuple[NeighborGraph, Array | None, Array | None]:
         """Associate both sites with their parent and hold their offsets fixed."""
-        sites = site_indices(graph.n_node // 2, None, index.shape[0])
+        sites = self._site_rows(graph, index.shape[0])
         physical = sites.physical_graph(graph)
         if not self.atomic_model.uses_multihop_geometry():
             return physical, None, None
@@ -294,13 +311,21 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         spin: Array | None,
         topologies: dict[str, Any] | None,
         feature_outputs: FeatureOutputs | None,
+        exchange: RowExchange | None,
         mat_draws: tuple[Array | None, ...] | None,
     ) -> tuple[dict[str, Array], Array]:
         """Only the physical member of each pair contributes a site energy."""
         index = self._site_index(graph, nodes, spin, topologies)
         sites = replace(graph, selection=site_selection(graph))
         physical = self._physical_predictions(
-            sites, index, nodes, fparam, aparam, charge_spin, None, mat_draws=mat_draws
+            sites,
+            index,
+            nodes,
+            fparam,
+            aparam,
+            charge_spin,
+            exchange,
+            mat_draws=mat_draws,
         )
         return physical, graph.n_node // 2
 
@@ -323,8 +348,13 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             )
         if topologies:
             raise ValueError("Virtual sites do not support long-range topologies.")
+        return self._site_rows(graph, spin.shape[0])
+
+    @staticmethod
+    def _site_rows(graph: NeighborGraph, count: int) -> SiteIndex:
+        """Owned and halo blocks each place real sites before virtual sites."""
         local = graph.n_local // 2 if graph.n_local is not None else None
-        return site_indices(graph.n_node // 2, local, spin.shape[0])
+        return site_indices(graph.n_node // 2, local, count)
 
     def _physical_predictions(
         self,
@@ -334,7 +364,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         fparam: Array | None,
         aparam: Array | None,
         charge_spin: Array | None,
-        comm_dict: dict | None,
+        comm_dict: dict | RowExchange | None,
         *,
         mat_draws: tuple[Array | None, ...] | None = None,
     ) -> dict[str, Array]:
@@ -342,7 +372,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         if comm_dict is not None:
             xp = array_api_compat.array_namespace(atype)
             pairs = xp.stack((index.real, index.virtual), axis=1)
-            comm_dict = {**comm_dict, "site_index": pairs}
+            comm_dict = SiteExchange(comm_dict, pairs)
         values = self.atomic_model(
             sites,
             atype,

@@ -4,21 +4,21 @@ DPA4 (SeZM) {cite:p}`Li_2026_DPA4` exchanges directional information between nei
 
 DPA4.5 presets enforce reflection symmetry and distinguish electronic states by frame charge and spin multiplicity. Choose [DPA4C](dpa4c.md) for a compact descriptor that supports radial tabulation. Compare validation errors and simulation cost on representative structures before choosing a size.
 
-## Train and test one configuration
+## Train and test the Nano preset
 
 Train the {download}`DPA4.5 Nano water input <../../../examples/quickstart/dpa4.5.json>` using the [input comparison commands](../../train/training.md#compare-the-other-inputs). It uses the same two water frames and element order as the [DPA4C example](dpa4c.md) and writes separate results. From the same example directory, test its second checkpoint.
 
 ```bash
-dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 1
+dp test -m model.ckpt-2.pt -s datasets/water/tiny
 ```
 
-Check for two training steps in `dpa4.5.out` and finite energy and force errors on the first training frame. Inspect the resolved preset in `dpa4.5.out.json`. For your own data, set `model.type_map` to your element symbols and choose separate training and validation systems. Both [standard and mixed-type data](../../data/system.md) are supported.
+Check for two training steps in `lcurve.out` and finite energy and force errors on the two training frames. Inspect the resolved preset in `out.json`. For your own data, set `model.type_map` to your element symbols and choose separate training and validation systems. Both [standard and mixed-type data](../../data/system.md) are supported.
 
 ## Presets
 
 The water example sets `model.preset` to `dpa4.5-nano-v20261111` and `type_map` to `["O", "H"]`. See the {ref}`preset catalog and override rules <model-presets>` for other architectures and the {download}`shared water model <../../../examples/training/multitask/input.json>` for [multi-task training](../../train/multi-task-training.md). To initialize learned weights, use a [pretrained model](../selection/pretrained.md).
 
-Without a preset, provide `model.type_map`, set `model.type` to `dpa4` and include both `descriptor` and `fitting_net` in `model`. Empty objects (`{}`) select the default `dpa4` descriptor and `dpa4_ener` fitting. Those bare defaults differ from the `dpa4.5-*-v20261111` presets (leaving `parity`, `add_chg_spin_ebd`, `readout_norm` and `vacuum_ref` off, `basis_type` at `bessel`, `density_floor` at `null` and `l_schedule` unset). To write an explicit DPA4.5 input without `model.preset`, start from `dpa4.5.out.json` or expand the preset with `expand_model_preset` from `deepmd.config.presets`. For a property target, choose a `property` fitting and the matching loss, as in the {download}`orbital energy example <../../../examples/properties/bands/input.json>`. A property fit can use the same close-contact geometry as an energy fit. Only the energy fit adds analytical repulsion or supports [long-range latent charges](../interactions/long-range.md).
+Without a preset, provide `model.type_map`, set `model.type` to `dpa4` and include both `descriptor` and `fitting_net` in `model`. Empty objects (`{}`) select the default `dpa4` descriptor and `dpa4_ener` fitting. Those bare defaults differ from the `dpa4.5-*-v20261111` presets (leaving `parity`, `add_chg_spin_ebd`, `readout_norm` and `vacuum_ref` off, `basis_type` at `bessel`, `density_floor` at `null` and `l_schedule` unset). To write an explicit DPA4.5 input without `model.preset`, start from `out.json` or expand the preset with `expand_model_preset` from `deepmd.config.presets`. For a property target, choose a `property` fitting and the matching loss, as in the {download}`orbital energy example <../../../examples/properties/bands/input.json>`. A property fit can use the same close-contact geometry as an energy fit. Only the energy fit adds analytical repulsion or supports [long-range latent charges](../interactions/long-range.md).
 
 ### Frame state and energy reference
 
@@ -83,7 +83,7 @@ Run the {download}`two-task example <../../../examples/training/experts/input.js
 ```bash
 dp train training/experts/input.json -o experts.out.json &&
 dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements O H --charge-spin 0 1 -o experts/water_1.pt &&
-dp test -m experts/water_1.pt -s datasets/water/validation -n 1
+dp test -m experts/water_1.pt -s datasets/water/validation
 ```
 
 - `--task` selects one task from a multi-task checkpoint. A merged file contains a single task.
@@ -96,6 +96,6 @@ During training, `mat_prob` controls the fraction of frames evaluated with share
 
 [Mixed-precision training](../../train/training-advanced.md#mixed-precision) is off by default. Enable it with `training.enable_amp` on supported GPUs. Choose inference precision independently at export. For [feature extraction](../../inference/embedding.md) from a spin-free model, keep the checkpoint.
 
-[Freeze](../../freeze/freeze.md) an energy checkpoint on the target device type with the default neighborhood selection. DPA4 and DPA4.5 require full neighborhoods and do not support `--lower-kind nlist` or `--compress`. For force-sensitive simulations, keep `DP_TF32_INFER` and `DP_AMP_INFER` at `0` during export. Changing these settings after export requires rebuilding the `.pt2`. Compare energies, forces and virials on the same frames before and after export.
+[Freeze](../../freeze/freeze.md) an energy checkpoint on the target device type with the default neighborhood selection. DPA4 and DPA4.5 require full neighborhoods and use ordinary freezing without `--compress`. For force-sensitive simulations, keep `DP_TF32_INFER` and `DP_AMP_INFER` at `0` during export. Changing these settings after export requires rebuilding the `.pt2`. Compare energies, forces and virials on the same frames before and after export.
 
-Use the [LAMMPS interface](../../third-party/lammps-command.md) with `deepmd` for ordinary energy models or `dpa4spin` for native moments. Enable an atom map and map each LAMMPS atom type to its element by name. Keep the communication program when exporting for multiple MPI ranks. DPA4 models with [long-range latent charges](../interactions/long-range.md) require a single rank.
+Use the [LAMMPS interface](../../third-party/lammps-command.md) with `deepmd` for ordinary energy models or `dpa4spin` for native moments. Enable an atom map and map each LAMMPS atom type to its element by name. For multiple MPI ranks, verify that the selected entry supports the domain exchanges required by the model, including any [long-range interactions](../interactions/long-range.md).

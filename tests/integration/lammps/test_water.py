@@ -56,6 +56,10 @@ class WaterModel:
     extra_type: bool = False
 
     @property
+    def coefficients(self) -> str:
+        return "pair_coeff * * O H NULL" if self.extra_type else "pair_coeff * *"
+
+    @property
     def masses(self) -> tuple[float, ...]:
         return (16, 2, 16) if self.extra_type else (16, 2)
 
@@ -155,8 +159,14 @@ def _check_deviation(
     virials = np.stack(
         [m.reference["expected_v"].reshape(-1, 9) for m in (model, second)]
     )
+    actual = read_deviation(output, units, mode)
+    if model.extra_type:
+        # The NULL atom has a row in the report but no force or virial share.
+        assert np.isnan(actual[-1])
+        actual = actual[:-1]
+        forces = forces[:, :-1]
     expected = deviation_row(forces, virials.sum(axis=1), mode=mode)
-    assert read_deviation(output, units) == pytest.approx(expected, rel=1e-6, abs=1e-12)
+    assert actual == pytest.approx(expected, rel=1e-6, abs=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -211,7 +221,7 @@ def test_units_changed_after_pair_style(water_data: dict[str, Path]) -> None:
 )
 def test_atomic_pressure(model: WaterModel, lmp: Lammps, units: str) -> None:
     lmp.command(f"pair_style deepmd {model.path}")
-    lmp.command("pair_coeff * *")
+    lmp.command(model.coefficients)
     _check_centroid(lmp, model, units)
 
 
@@ -245,7 +255,7 @@ def test_pair_deepmd_model_devi(
         f"pair_style deepmd {model.path} {second_model.path} "
         f"out_file {output} out_freq 1 atomic {options}"
     )
-    lmp.command("pair_coeff * *")
+    lmp.command(model.coefficients)
     if centroid:
         _check_centroid(lmp, model, units)
     else:
@@ -258,7 +268,7 @@ def test_pair_deepmd_model_devi(
 def test_pair_deepmd_type_map_with_null(
     model: WaterModel,
     data: dict[str, Path],
-    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    reference_eval: Callable[..., dict[str, np.ndarray]],
 ) -> None:
     """Each scaled substyle evaluates only the atoms mapped to its element."""
     coord, types, box = water.water_inputs()
@@ -266,11 +276,9 @@ def test_pair_deepmd_type_map_with_null(
     forces = np.empty_like(coord[0])
     for element in (0, 1):
         selected = types[0] == element
-        e, f, _ = reference_eval(
-            model.path, coord[:, selected], box, types[0, selected]
-        )
-        energy += 0.5 * e.item()
-        forces[selected] = 0.5 * f[0]
+        values = reference_eval(model.path, coord[:, selected], box, types[0, selected])
+        energy += 0.5 * values["energy"].item()
+        forces[selected] = 0.5 * values["force"][0]
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(
             atomic_lammps_commands(data["type-map"], atom_map=model.atom_map)

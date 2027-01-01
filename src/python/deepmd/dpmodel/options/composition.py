@@ -78,8 +78,6 @@ def resolve_task_options(branch: dict) -> None:
             if key not in child:
                 continue
             value = child.pop(key)
-            if key in defaults and value == defaults[key]:
-                continue
             if (
                 len(learned) != 1
                 or child is not learned[0]

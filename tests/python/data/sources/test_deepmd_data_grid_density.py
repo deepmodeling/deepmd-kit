@@ -31,7 +31,7 @@ from deepmd.data.fields import (
     DataRequirementItem,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 NATOMS = 3
 NGRID = 5

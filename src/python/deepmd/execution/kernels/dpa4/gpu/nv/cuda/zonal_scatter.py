@@ -2,7 +2,7 @@
 """Bindings for the fused DPA4 / SeZM geometric initial embedding.
 
 The CUDA operator ``deepmd::dpa4_zonal_scatter`` (see
-``cpp/ops/torch/dpa4/gpu/nv/zonal_scatter.cu``) evaluates the per-edge message of the
+``src/cpp/ops/device/nv/dpa4/zonal_scatter.cu``) evaluates the per-edge message of the
 initial embedding and its destination reduction in one pass::
 
     out[n, 0, c] = 0

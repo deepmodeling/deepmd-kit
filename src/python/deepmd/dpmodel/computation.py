@@ -86,6 +86,44 @@ class Neighborhood(Protocol):
     ) -> tuple["NeighborGraph", Array, Array]: ...
 
 
+class RowExchange(Protocol):
+    """Refresh halo features with an adjoint that accumulates on their owners."""
+
+    owned: int
+
+    def frame_sum(self, share: Array) -> Array:
+        """Sum shares of the same physical frame across all domains."""
+        ...
+
+    def sum_sources(
+        self, owned: Array, interaction: Callable[[Array, Array, bool], Array]
+    ) -> Array:
+        """Sum each owned target's interactions with all sources in the frame."""
+        ...
+
+    def exchange(self, rows: Array, /) -> Array:
+        """Exchange a contiguous matrix of owned and halo features."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SiteExchange:
+    """Map each physical communication row to one real and one virtual site.
+
+    The two columns of ``pairs`` index the descriptor's node table, excluding
+    isolated reference rows. The transport retains physical atom order.
+    """
+
+    physical: RowExchange | dict[str, Array]
+    pairs: Array
+
+
+def has_local_mapping(exchange: SiteExchange | RowExchange | dict) -> bool:
+    """Whether every image has an owner in the same batch."""
+    physical = exchange.physical if isinstance(exchange, SiteExchange) else exchange
+    return isinstance(physical, dict) and "owner_index" in physical
+
+
 class GraphComputation(Protocol):
     """Evaluate the graph with optional differentiable interaction geometry."""
 
@@ -96,6 +134,7 @@ class GraphComputation(Protocol):
         nodes: Array,
         index: Array,
         *,
+        exchange: RowExchange | None = None,
         bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
     ) -> DirectValues: ...
@@ -121,12 +160,24 @@ class Computation:
     where the moment vanishes. A paired-site calculation also provides
     its Cartesian offsets in Å, with the same shape as the positions,
     so an external neighbor search can cover both displaced endpoints.
+    Boundaries list the accepted values of the periodic flag. A local
+    cutoff in Å permits external candidates, with stable site identities
+    for bounded neighborhoods. Frame size limits count real atoms only.
+    Single-precision outputs depend on float32 arithmetic even when both
+    the parameters and the delivered results have double precision.
     """
 
     compute: Callable[[AtomicFrames], DirectValues] | GraphComputation
     frame_requirements: FrameRequirements = field(default_factory=FrameRequirements)
     deterministic: bool = False
     type_map: tuple[str, ...] | None = None
+    boundaries: tuple[bool, ...] = (False,)
+    topologies: tuple[str, ...] = ()
+    cutoff: float | None = None
+    bounded_neighbors: bool = False
+    min_frame_size: int = 0
+    max_frame_size: int | None = None
+    fixed_charge_spin: tuple[float, float] | None = None
     mat_terms: tuple[bool, ...] = ()
     neighborhood: Neighborhood | None = None
     virial_geometry: (
@@ -136,6 +187,7 @@ class Computation:
         ]
         | None
     ) = None
+    single_precision_outputs: frozenset[str] = frozenset()
     magnetic_mask: Callable[[Array], Array] | None = None
     site_offsets: Callable[[AtomicFrames], Array] | None = None
     observe_contacts: Callable[["NeighborGraph", Array], None] | None = None

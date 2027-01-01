@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Simultaneous readouts and higher derivatives through the public binding."""
 
+from dataclasses import (
+    replace,
+)
 from typing import (
     ClassVar,
 )
@@ -19,6 +22,12 @@ from deepmd.dpmodel.computation import (
 )
 from deepmd.dpmodel.model.ener_model import (
     EnergyOutput,
+)
+from deepmd.execution.binding import (
+    Evaluator,
+)
+from deepmd.execution.kernels import (
+    match,
 )
 from deepmd.quantities import (
     QuantitySpec,
@@ -96,14 +105,15 @@ def test_shared_readouts_and_curvature(compile: bool) -> None:
         hvp_method="finite_difference",
         step=0.25,
     )
-    local = execution.bind(short, force, positions.device, compile=compile)
-    total = execution.bind(both, joint, positions.device, compile=compile)
+    target = execution.Target(positions.device)
+    local = execution.bind(short, force, target, compile=compile)
+    total = execution.bind(both, joint, target, compile=compile)
     with torch.no_grad():
         first, second = local(frames), total(frames)
-        projected = execution.bind(short, exact, positions.device, compile=compile)(
+        projected = execution.bind(short, exact, target, compile=compile)(
             frames, hvp_probe=z
         )
-        approx = execution.bind(short, difference, positions.device, compile=compile)(
+        approx = execution.bind(short, difference, target, compile=compile)(
             frames, hvp_probe=z
         )
     assert [x.item() for x in short.distances] == [2, 2, 1.5, 2.5]
@@ -123,7 +133,7 @@ def test_shared_readouts_and_curvature(compile: bool) -> None:
         gradients = torch.autograd.grad(result, (a, k))
         assert tuple(g.item() for g in gradients) == (da, dk)
     hessian = execution.bind(
-        short, execution.Request(("hessian",)), positions.device, compile=compile
+        short, execution.Request(("hessian",)), target, compile=compile
     )
     torch.testing.assert_close(
         hessian(frames)["hessian"][0] @ z.flatten(), projected["hvp"].flatten()
@@ -134,7 +144,78 @@ def test_shared_readouts_and_curvature(compile: bool) -> None:
     assert local(frames)["energy"].item() == 45
     assert total(frames).outputs["energy"].item() == 57
     with pytest.raises(ValueError, match="hvp_probe"):
-        execution.bind(short, exact, positions.device)(frames)
+        execution.bind(short, exact, target)(frames)
+
+
+def test_analytical_training_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete response reads live weights and accepts independent seeds."""
+    from deepmd.execution import (
+        compilers,
+    )
+
+    class Analytical(Dimer):
+        def physical(self, frames: AtomicFrames) -> DirectValues:
+            delta = frames.positions[:, 1] - frames.positions[:, 0]
+            x = delta[:, 0]
+            volume = torch.linalg.det(frames.cell)
+            h = self.a * x.square()
+            c = x + volume - 1
+            slope = 2 * self.a * x * (2 * self.k * h + c) + h
+            right = -slope[:, None] * delta.new_tensor([1, 0, 0])
+            virial = right[:, :, None] * delta[:, None, :]
+            virial -= (volume * h)[:, None, None] * torch.eye(3, dtype=x.dtype)
+            return DirectValues(
+                {
+                    "energy": self.k * h.square() + c * h,
+                    "force": torch.stack((-right, right), 1),
+                    "virial": virial,
+                },
+                output_validity={"force": frames.atom_types >= 0},
+            )
+
+    outputs = ("energy", "force", "virial")
+    request = execution.Request(outputs, parameter_gradients=outputs)
+
+    @match.register(Analytical)
+    def select(model: Analytical, selected: Evaluator) -> Evaluator:
+        if not model.extra or selected.request != request:
+            return selected
+        return replace(selected, kernel=model.physical)
+
+    def unexpected(_: Evaluator) -> None:
+        pytest.fail("An analytical training step must not invoke the compiler")
+
+    monkeypatch.setattr(compilers, "compile_callable", unexpected)
+    positions = torch.tensor([[[0, 0, 0], [2, 0, 0]]], dtype=torch.float64)
+    frames = AtomicFrames(
+        positions,
+        torch.tensor([0, 0]),
+        cell=torch.eye(3, dtype=positions.dtype),
+        pbc=True,
+    )
+
+    def step(kind: type[Dimer]) -> list[torch.Tensor]:
+        a, k = (torch.nn.Parameter(positions.new_ones(())) for _ in range(2))
+        model = kind(a, k, True)
+        evaluate = execution.bind(
+            model,
+            request,
+            execution.Target(positions.device),
+            compile=kind is Analytical,
+        )
+        before = evaluate(frames)
+        loss = (
+            before["energy"][0]
+            + before["force"][0, 1, 0] / 2
+            + before["virial"][0, 0, 0] / 4
+        )
+        loss.backward()
+        torch.optim.SGD(model.parameters(), lr=1 / 128).step()
+        after = evaluate(frames)
+        assert len(model.distances) == (2 if kind is Dimer else 0)
+        return [*before.values(), a.grad, k.grad, a, k, *after.values()]
+
+    torch.testing.assert_close(step(Analytical), step(Dimer), rtol=0, atol=0)
 
 
 def test_joint_checkpoint_prediction() -> None:
@@ -148,7 +229,7 @@ def test_joint_checkpoint_prediction() -> None:
     frames = AtomicFrames(positions, torch.tensor([[0, -1, 1]]))
     features = ("descriptor", "atomic_feature", "structural_feature")
     request = execution.Request(("force", "virial", "atom_virial"), features=features)
-    evaluate = execution.bind(model, request, positions.device)
+    evaluate = execution.bind(model, request, execution.Target(positions.device))
     calls = []
     with model.get_descriptor().register_forward_hook(lambda *args: calls.append(1)):
         with torch.no_grad():
@@ -173,7 +254,7 @@ def test_joint_checkpoint_prediction() -> None:
         activations["atomic_feature"][:, [0, 2]].sum(1),
     )
     standalone = execution.bind(
-        model, execution.Request(features=features), positions.device
+        model, execution.Request(features=features), execution.Target(positions.device)
     )(frames)
     for name in features:
         torch.testing.assert_close(activations[name], standalone[name])
@@ -186,7 +267,9 @@ def test_reciprocal_virial() -> None:
     cell = positions.new_tensor([[10, 2, 0], [3, 8, 0], [1, 0, 10]])
     model = _periodic_model("sog", "ragged")
     evaluate = execution.bind(
-        model, execution.Request(("energy", "virial")), positions.device
+        model,
+        execution.Request(("energy", "virial")),
+        execution.Target(positions.device),
     )
 
     def strained(step: float) -> AtomicFrames:
@@ -209,10 +292,12 @@ def test_open_pair_virial_with_periodic_model() -> None:
     model = _periodic_model("sog", "ragged")
     frames = AtomicFrames(positions, types)
     single = execution.bind(
-        model, execution.Request(("atom_virial",)), positions.device
+        model, execution.Request(("atom_virial",)), execution.Target(positions.device)
     )(frames)
     joint = execution.bind(
-        model, execution.Request(("force", "atom_virial", "virial")), positions.device
+        model,
+        execution.Request(("force", "atom_virial", "virial")),
+        execution.Target(positions.device),
     )(frames)
     torch.testing.assert_close(joint["atom_virial"], single["atom_virial"])
     torch.testing.assert_close(joint["atom_virial"].sum(1), joint["virial"])

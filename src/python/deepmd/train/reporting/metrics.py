@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
     import torch
 
+    from deepmd.data.batch import (
+        FrameSelection,
+    )
     from deepmd.metrics.reduction import (
         MetricTotal,
         Reduction,
@@ -79,6 +82,74 @@ def metric_description(
     return " ".join(parts)
 
 
+def metric_failure(
+    name: str,
+    value: float,
+    *,
+    phase: str,
+    step: int | None = None,
+    location: str = "",
+    symm_virial: bool = False,
+) -> RuntimeError:
+    """Describe a failed observed metric at the finest available granularity."""
+    reason = "NaN" if math.isnan(value) else "Infinity"
+    batch = "" if step is None else f" at batch {step}"
+    metric = _display_name(name, symm_virial).upper()
+    source = f" for {location}" if location else ""
+    return RuntimeError(
+        f"{reason} detected{batch}: {phase} {metric}{source} is {value}."
+    )
+
+
+def check_sampled_metrics(
+    task: "TrainingTask",
+    results: MetricResults,
+    windows: list[
+        tuple["FrameSelection", dict[str, tuple["torch.Tensor", "torch.Tensor"]]]
+    ],
+    *,
+    step: int | None,
+) -> None:
+    """Locate observed errors after pooling the validation window.
+
+    A finite reported sum already establishes finiteness of its terms.
+    For an omitted column only its masked residual peaks are available.
+    Read those together at the same reporting boundary.
+    """
+    checks = []
+    for selection, peaks in windows:
+        for name, (peak, frame) in peaks.items():
+            if name in results:
+                value, count = results[name]
+                if not count or math.isfinite(value):
+                    continue
+            checks.append((name, selection, peak, frame))
+    if not checks:
+        return
+    import torch
+
+    values = torch.stack([peak for _, _, peak, _ in checks]).tolist()
+    for (name, selection, _, frame), value in zip(checks, values, strict=True):
+        if math.isfinite(value):
+            continue
+        location = task.frame_location(selection, int(frame), training=False)
+        metric = task.loss.training_metrics.get(name)
+        labels = metric.labels if metric is not None else ()
+        if not labels and len(task.loss.label_requirement) == 1:
+            (column,) = task.loss.label_requirement
+            labels = (column.source or column.key,)
+        if labels:
+            location += f", {', '.join(labels)}"
+        raise metric_failure(
+            name,
+            value,
+            phase="validation",
+            step=step,
+            location=location,
+            symm_virial=getattr(task.loss, "symm_virial", False),
+        )
+
+
 def metric_values(
     metrics: Mapping[str, tuple[float, float]],
     *,
@@ -90,17 +161,18 @@ def metric_values(
     """Check every observed diagnostic before exposing the row to any writer."""
     values = {}
     for name, (value, count) in metrics.items():
-        name = _display_name(name, symm_virial)
         if count == 0:
             value = math.nan
         elif not math.isfinite(value):
-            reason = "NaN" if math.isnan(value) else "Infinity"
-            source = "" if task is None else f" for task {task!r}"
-            raise RuntimeError(
-                f"{reason} detected at batch {step}: {phase} {name.upper()}"
-                f"{source} is {value}."
+            raise metric_failure(
+                name,
+                value,
+                phase=phase,
+                step=step,
+                location="" if task is None else f"task {task!r}",
+                symm_virial=symm_virial,
             )
-        values[name] = value
+        values[_display_name(name, symm_virial)] = value
     return values
 
 

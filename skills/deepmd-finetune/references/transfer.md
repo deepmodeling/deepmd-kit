@@ -127,7 +127,7 @@ When `atom_ener.npy` supplies observations for a type, their mean
 overrides its frame fit. `change` adds the mean atomic residual to the
 stored bias and `set` replaces the bias with the mean atomic label.
 Check energies and forces on independent compositions after calibration.
-For long-range models see `dp skills read deepmd-interactions references/long-range.md`.
+For long-range models see `dp skills read deepmd-model references/long-range.md`.
 
 ## Verify a frozen descriptor after an element permutation
 
@@ -154,31 +154,30 @@ PY
 dp train head.json --finetune ../model.ckpt-2.pt --use-pretrain-script -o head.out.json
 ```
 
-Confirm that the target lists H before O. Keep the coordinates in
-their original order and remap each atom's type index before comparing
-descriptors. Repeat with the original indices to check the effect
-of a wrong mapping.
+Confirm that the target lists H before O. Supply the original source
+names to map the type IDs without rearranging atoms. Repeat without
+names as a control. The same integers then select different elements
+in the target.
 
 ```bash
 python - <<'PY'
-from pathlib import Path
 import numpy as np
-from deepmd.infer import DeepPot
+from deepmd import infer
+from deepmd.structures import AtomicFrames
+from quickstart.check_predictions import read_frame
 
-system = Path("datasets/water/tiny")
-xyz = np.load(system / "set.000/coord.npy")
-cell = np.load(system / "set.000/box.npy")
-types = np.loadtxt(system / "type.raw", dtype=int)
-symbols = (system / "type_map.raw").read_text().split()
-with DeepPot("../model.ckpt-2.pt") as src, DeepPot("head/model.ckpt-2.pt") as dst:
-    assert src.get_type_map() == symbols == ["O", "H"]
-    assert dst.get_type_map() == ["H", "O"]
-    mapping = np.array([dst.get_type_map().index(s) for s in symbols])
-    ref = src.eval_descriptor(xyz, cell, types)
+frame = read_frame(0)
+wrong = AtomicFrames(frame.positions, frame.atom_types, pbc=True, cell=frame.cell)
+with (
+    infer.open_session("../model.ckpt-2.pt") as src,
+    infer.open_session("head/model.ckpt-2.pt") as dst,
+):
+    assert src.type_map == frame.type_map == ("O", "H")
+    assert dst.type_map == ("H", "O")
+    ref = src.predict(frame, features=("descriptor",))["descriptor"]
     assert np.isfinite(ref).all()
-    actual = dst.eval_descriptor(xyz, cell, mapping[types])
-    wrong = dst.eval_descriptor(xyz, cell, types)
-    for features in (actual, wrong):
+    for case in (frame, wrong):
+        features = dst.predict(case, features=("descriptor",))["descriptor"]
         assert features.shape == ref.shape and np.isfinite(features).all()
         print(np.max(np.abs(features - ref)))
 PY
@@ -195,41 +194,34 @@ trainable descriptor can legitimately change after an update.
 Use a numbered **target** checkpoint. Choose the matching restart
 input as described in `dp skills read deepmd-train references/restart.md`.
 
-From `water/finetune`, replay step 2 of the first transfer with type
-order O, H. The quickstart input reproduces its architecture. The
-frozen-descriptor example uses type order H, O and has its own input
-(`head.out.json`) and checkpoint (`head/model.ckpt-1.pt`). The comparison
-below checks only the O, H transfer.
+From `water/finetune`, follow **Replay a water update** in that guide
+to repeat step 2 of the first transfer. Use the target `out.json` and
+`model.ckpt-1.pt` with element order O, H. The fixed-descriptor run
+with order H, O has separate files (`head.out.json` and
+`head/model.ckpt-1.pt`).
 
-```bash
-mkdir replay &&
-cp -R quickstart datasets replay/ &&
-cd replay &&
-dp train quickstart/dpa4c.json --restart ../model.ckpt-1.pt &&
-cat lcurve.out
-```
-
-The first update should be batch 2. Compare its learning rate and errors
-with step 2 in `../lcurve.out`. Check the two resulting potentials on the
-same frames, on the same device and at the same precision.
+Compare the two O, H potentials from `water/finetune` on the same
+frames, device and precision.
 
 ```bash
 python - <<'PY'
-from pathlib import Path
 import numpy as np
-from deepmd.infer import DeepPot
+from deepmd import infer
+from quickstart.check_predictions import read_frame
 
-system = Path("datasets/water/tiny")
-xyz = np.load(system / "set.000/coord.npy")
-cell = np.load(system / "set.000/box.npy")
-types = np.loadtxt(system / "type.raw", dtype=int)
-with DeepPot("../model.ckpt-2.pt") as full, DeepPot("model.ckpt-2.pt") as resumed:
-    assert full.get_type_map() == resumed.get_type_map() == ["O", "H"]
-    ref = full.eval(xyz, cell, types)
-    actual = resumed.eval(xyz, cell, types)
-    for key, a, b in zip(("energy", "force", "virial"), ref, actual, strict=True):
-        assert np.isfinite(a).all() and np.isfinite(b).all()
-        print(key, np.max(np.abs(a - b)))
+names = ("energy", "force", "virial")
+with (
+    infer.open_session("model.ckpt-2.pt") as full,
+    infer.open_session("replay/model.ckpt-2.pt") as resumed,
+):
+    assert full.type_map == resumed.type_map == ("O", "H")
+    for index in (0, 1):
+        frame = read_frame(index)
+        ref = full.predict(frame, outputs=names)
+        actual = resumed.predict(frame, outputs=names)
+        for key in names:
+            assert np.isfinite(ref[key]).all() and np.isfinite(actual[key]).all()
+            print(index, key, np.max(np.abs(actual[key] - ref[key])))
 PY
 ```
 

@@ -9,7 +9,7 @@ from pathlib import (
     Path,
 )
 
-MODEL_SUFFIXES = (".pt", ".pt2", ".pte")
+MODEL_SUFFIXES = (".pt", ".pt2")
 
 
 def resolve_model_path(

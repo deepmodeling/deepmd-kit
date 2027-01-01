@@ -9,10 +9,10 @@ Work from the root of a fresh copy of `examples/` in the source repository. The 
 ```bash
 dp train training/multitask/input.json -o multitask.out.json &&
 dp show multitask/model.ckpt-4.pt model-branch --json &&
-dp test -m multitask/model.ckpt-4.pt --task water_2 --train-data training/multitask/input.json -n 1
+dp test -m multitask/model.ckpt-4.pt --task water_2 --train-data training/multitask/input.json
 ```
 
-The four-step run saves the resolved input in `multitask.out.json` and writes `multitask/model.ckpt-2.pt` and `multitask/model.ckpt-4.pt`. Look for `water_1` and `water_2` in the inspection report. The test selects the second head and reads one frame from its training system. To test that head on the first task's system, add `--data-task water_1`. With a single-head archive, use `--data-task` alone to choose data from a multi-task input.
+The four-step run saves the resolved input in `multitask.out.json` and writes `multitask/model.ckpt-2.pt` and `multitask/model.ckpt-4.pt`. Look for `water_1` and `water_2` in the inspection report. The test selects the second head and reads all 80 frames from its training system. To test that head on the first task's system, add `--data-task water_1`. With a single-head archive, use `--data-task` alone to choose data from a multi-task input.
 
 The learning curve `multitask.out` adds a task name to each metric, for example `rmse_f_trn_water_2`. By default a task without an update at the displayed step has `nan` in its training columns. Set `training.disp_avg` to `true` to average the available step metrics over each display interval. An unsampled task still has no training metric for that interval.
 
@@ -51,9 +51,11 @@ A descriptor reference such as `"environment"` shares the full descriptor (level
 
 In a [hybrid descriptor](../model/representations/hybrid.md), use the same references in `descriptor.list`. For example, `"environment:0"` uses the same shared network and preset defaults as a direct reference to `"environment"`.
 
-To share a fitting network, refer to one `shared_dict` entry from both tasks. Output biases and case embeddings remain task-specific. In a fresh model, set `dim_case_embd` to the number of tasks to assign distinct one-hot task codes. The example uses two codes and provides `Water2` as an alias for `water_2`. Omitting the task during testing selects `water_1` through its `Default` alias.
+To share a fitting network, refer to one `shared_dict` entry from both tasks. Output biases and case embeddings remain task-specific. In a fresh model, set `dim_case_embd` to the number of tasks sharing that network to assign distinct one-hot task codes. The example uses two codes and provides `Water2` as an alias for `water_2`. Omitting the task during testing selects `water_1` through its `Default` alias.
 
-For [latent-charge interactions](../model/interactions/long-range.md), reference a complete `long_range` entry in `shared_dict`. This shares the charge network and kernel parameters. Each task retains its own case code and reciprocal grid limits.
+For [latent-charge interactions](../model/interactions/long-range.md), reference a complete `long_range` entry in `shared_dict` to share the charge network and kernel together. To share just one, give each task its own `long_range` object with `"type": "latent_charge"`. Set `charge_net` or `kernel` to the name of a component in `shared_dict` and define the other component inline. You can also reference two different shared entries.
+
+A shared charge network uses common input statistics. Each network assigns its own task codes, so a charge network and a fitting network can serve different groups of tasks. Input conditions, output biases and reciprocal grids remain specific to each task.
 
 ## Allocate the training steps
 
@@ -69,16 +71,13 @@ For synchronized or independent task selection across processes, see [distribute
 
 ## Resume the run or take one head
 
-To repeat steps 3 and 4 of the example, copy the training input and data to a fresh directory. Compare the final two rows of `multitask.out` in both directories, including which task supplied each batch.
-
-```bash
-(
-    mkdir replay &&
-    cp -R training/multitask/input.json datasets replay/ &&
-    cd replay &&
-    dp train input.json -o multitask.out.json --restart ../multitask/model.ckpt-2.pt
-)
-```
+To replay steps 3 and 4 of this example, stay at the example root so the
+data paths still point to the original systems. Follow **Replay a water
+update** in `dp skills read deepmd-train references/restart.md`. Read
+`multitask.out.json` in place of `out.json` in the Python block and
+pass `--restart multitask/model.ckpt-2.pt` to `dp train`. Compare
+`replay/lcurve.out` with the final two rows of `multitask.out`,
+including the sampled tasks.
 
 [Restart all tasks](training-advanced.md#resume-training) in their original `model_dict` order. Preserve their sharing and sampling choices. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.
 

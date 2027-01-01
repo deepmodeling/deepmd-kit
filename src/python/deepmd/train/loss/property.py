@@ -236,6 +236,8 @@ class PropertyLoss(Loss):
         loss = error(self.loss_func, diff, objective=True)
         # Diagnostics are in the original units and always use means.
         metrics = {name: error(name, residual, objective=False) for name in self.metric}
+        if not self.metric and report is not None:
+            report.check_observations(var_name, residual)
         return supervised_sum([(var_name, loss)], supervised_positions), metrics
 
     @property

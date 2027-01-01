@@ -96,9 +96,10 @@ and `model.ckpt-4.pt` exist and `model.ckpt.pt` points to step 4.
 ### With validation data
 
 If you set `training.validation_data`, check the validation summary
-and `_val` columns. This trial samples one validation batch after each
-update. `numb_btch` controls the number of validation batches per
-display. A single improvement can reflect an easier frame. Test the
+and `_val` columns. This trial samples one validation batch per display.
+`numb_btch` controls the number of validation batches per display.
+Setting `training.disp_training` to `false` also disables sampled
+validation. Full validation has its own schedule. A single improvement can reflect an easier frame. Test the
 last checkpoint on the entire validation split.
 
 For a one-pass comparison omit `filter:N` and `numb_copy` from the
@@ -108,7 +109,7 @@ frames and applies NPY copy counts. For weighted samples check
 frame identities and multiplicities, even if the total counts agree.
 
 ```bash
-DEVICE=cpu dp test -m model.ckpt-4.pt --valid-data trial.json -n 0
+DEVICE=cpu dp test -m model.ckpt-4.pt --valid-data trial.json
 ```
 
 ### With full validation
@@ -133,9 +134,14 @@ can therefore give different errors on identical frames.
 
 ## Select by the intended observable
 
-Use `validating` at the top level for single-task energy or spin-energy
-training. Choose a metric whose labels are present and whose start and
-limit loss weights are both positive. Use `E:RMSE` for energy per atom or `F:RMSE` for ordinary
+The top-level `validating` settings `amp_infer`, `tf32_infer` and
+`compiled_infer` apply to sampled validation, including named tasks.
+Full validation (`full_validation` or `ema_full_validation`) requires an
+energy or spin-energy model without `model_dict`. Even a single named
+task uses the multi-task input format and cannot use full validation.
+
+For ranking, choose a metric with labels and positive starting and
+limiting loss weights. Use `E:RMSE` for energy per atom or `F:RMSE` for ordinary
 force components. Spin models use `FR:RMSE` for real forces and
 `FM:RMSE` for magnetic forces. `V:MAE` selects the mean absolute error
 in virial per atom. `S` uses stress, the negative virial divided by cell
@@ -200,4 +206,4 @@ Confirm the device in the startup summary. A shell with `DEVICE=cpu` still selec
 Use `dp skills read deepmd-train references/distributed.md` for GPU
 launches. If interrupted, read `dp skills read deepmd-train references/restart.md`.
 Evaluate the selected model once on the independent test systems using
-`dp skills read deepmd-python-inference references/held-out-evaluation.md`.
+`dp skills read deepmd-predict references/held-out-evaluation.md`.

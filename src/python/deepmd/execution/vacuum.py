@@ -18,9 +18,6 @@ from torch.fx.experimental.proxy_tensor import (
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
-from deepmd.dpmodel.serialization import (
-    network_record,
-)
 from deepmd.execution.contract import (
     has_portable_components,
 )
@@ -70,9 +67,16 @@ def uses_fp64_vacuum(atomic: Any) -> bool:
 
 def _vacuum_precision(value: Any) -> Any:
     """Promote lower-precision floating arrays and component precisions to FP64."""
-    if isinstance(value, dict) and "precision" in value:
-        value["precision"] = "float64"
-    elif (
+    if isinstance(value, dict):
+        # The isolated-site reference uses the original embedding functions.
+        return {
+            key: "float64" if key == "precision" else _vacuum_precision(item)
+            for key, item in value.items()
+            if key != "compress" or not isinstance(item, dict)
+        }
+    if isinstance(value, list):
+        return [_vacuum_precision(item) for item in value]
+    if (
         isinstance(value, (np.ndarray, np.generic))
         and value.dtype.type in _LOW_PRECISIONS
     ):
@@ -90,14 +94,10 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
     with kernel_target(torch.device("cpu")):
         reference = type(atomic)(
             descriptor=atomic.base_descriptor_cls.deserialize(
-                network_record(
-                    atomic.descriptor.serialize(), transform=_vacuum_precision
-                )
+                _vacuum_precision(atomic.descriptor.serialize())
             ),
             fitting=atomic.base_fitting_cls.deserialize(
-                network_record(
-                    atomic.fitting_net.serialize(), transform=_vacuum_precision
-                )
+                _vacuum_precision(atomic.fitting_net.serialize())
             ),
             type_map=atomic.type_map,
             preset_out_bias=atomic.preset_out_bias,

@@ -172,6 +172,7 @@ def _evaluate(
 NAMES = ("atom_energy", "charge_gradient", "force", "atom_virial", "virial")
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("kernel_name", "n_node", "channels", "padding", "channel"),
     [
@@ -198,6 +199,7 @@ def test_matches_float64_pair_sum(
     _assert_close(actual, expected, padding=padding)
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_les_preserves_far_pair_displacement() -> None:
     """The two directions of a distant pair use the same position residuals."""
@@ -214,6 +216,7 @@ def test_les_preserves_far_pair_displacement() -> None:
     torch.testing.assert_close(actual[2][1], -actual[2][33], atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_les_cancellation_at_symmetry_center() -> None:
     """Odd reflections in x and y cancel the potential and field at the origin."""
@@ -243,6 +246,7 @@ def test_les_cancellation_at_symmetry_center() -> None:
     assert force[-1].abs().max().item() < 1e-7
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(("alpha", "channel"), [(1e-3, 0), (0.03, -1), (0.3, 0)])
 @_requires_cuda
 def test_les_matches_float64_pair_sum_at_small_alpha_r(
@@ -319,6 +323,7 @@ def _check_frames(
     return together
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("kernel_name", "n_node"),
     [
@@ -354,6 +359,7 @@ def test_invariants(kernel_name: str, n_node: list[int]) -> None:
             torch.testing.assert_close(value, expected, rtol=0, atol=2e-5 * scale)
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(("kernel_name", "channel"), [("les", -1), ("sog", 1)])
 def test_reference_outputs_are_energy_derivatives(
     kernel_name: str, channel: int
@@ -381,6 +387,7 @@ def test_reference_outputs_are_energy_derivatives(
     )
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_bitwise_reproducible() -> None:
     """Two evaluations of the same input agree bit for bit, with or without cells."""
@@ -412,6 +419,7 @@ def _cells(frame_count: int, length: float, seed: int = 3) -> torch.Tensor:
     return torch.tensor(np.asarray(cells), dtype=torch.float64)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("kernel_name", "n_node", "channels", "padding", "channel", "order"),
     [
@@ -443,6 +451,7 @@ def test_mesh_matches_float64_reference(
     _assert_close(actual, expected, 1e-6, padding=padding)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize("kernel_name", ["les", "sog"])
 @_requires_cuda
 def test_mesh_virial_is_the_strain_derivative(kernel_name: str) -> None:
@@ -497,6 +506,7 @@ def test_mesh_virial_is_the_strain_derivative(kernel_name: str) -> None:
     )
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize("order", [2, 3, 5, 7, 9, 10, 11, 12])
 @_requires_cuda
 def test_mesh_orders(order: int) -> None:
@@ -523,6 +533,7 @@ def test_mesh_orders(order: int) -> None:
         )
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("kernel_name", "order", "cell", "spacing", "mesh_shape", "knot"),
     [
@@ -582,7 +593,7 @@ def test_external_multipoles(
     coord[2] = coord[1]
     periodic = cell is not None
     if periodic:
-        assert mesh_dims_of_cells(cell, spacing) == mesh_shape
+        assert mesh_dims_of_cells(cell, spacing) == (mesh_shape,) * frames
     if knot is not None:
         # Fractional x is 1/8. Rounding below the knot changes the derivative.
         coord[1] = coord.new_tensor(knot)
@@ -666,6 +677,7 @@ def test_external_multipoles(
             assert not torch.count_nonzero(atomic[~mask])
 
 
+@pytest.mark.native_cpu_ci
 @_requires_cpu
 def test_cpu_mesh_self_energy_derivatives() -> None:
     """A periodic mesh without spectral modes retains only the charge derivative."""
@@ -693,6 +705,7 @@ def test_cpu_mesh_self_energy_derivatives() -> None:
         assert torch.count_nonzero(value) == 0
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize("kernel_name", ["les", "sog"])
 @_requires_cuda
 def test_mesh_stencil_wider_than_the_axis(kernel_name: str) -> None:
@@ -700,11 +713,12 @@ def test_mesh_stencil_wider_than_the_axis(kernel_name: str) -> None:
     system = _system([12], 1, 0, 9, 0.0)
     box = _cells(1, 3.0)
     # Four points per axis, against eight of the stencil.
-    assert mesh_dims_of_cells(box.numpy(), 1.0) == (4, 4, 4)
+    assert mesh_dims_of_cells(box.numpy(), 1.0) == ((4, 4, 4),)
     actual, expected = _evaluate(system, KERNELS[kernel_name](), 0, box, 8, 1.0)
     _assert_close(actual, expected, 1e-6)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize("periodic", [False, True])
 @_requires_cuda
 def test_frame_without_charged_nodes(periodic: bool) -> None:
@@ -723,17 +737,13 @@ def test_frame_without_charged_nodes(periodic: bool) -> None:
     assert torch.all(actual[4][1] == 0)
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_mesh_frames_are_independent() -> None:
     """Every periodic frame is evaluated on its own mesh, bit for bit."""
     n_node = [64, 200]
     system = _system(n_node, 2, 0, 11, 0.0)
     _check_frames(system, KERNELS["sog"](), _cells(2, 9.0), spacing=0.5)
-
-
-def _mesh_sizes(box: torch.Tensor, spacing: float) -> list[tuple[int, int, int]]:
-    """The mesh size of every frame of ``box``."""
-    return [mesh_dims_of_cells(cell.reshape(1, 9).numpy(), spacing) for cell in box]
 
 
 def _mesh_evaluator(
@@ -750,6 +760,7 @@ def _mesh_evaluator(
     return evaluate
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_captured_meshes_read_the_cells_at_replay() -> None:
     """A CUDA graph of periodic frames evaluates the cells of its box at every replay.
@@ -762,7 +773,7 @@ def test_captured_meshes_read_the_cells_at_replay() -> None:
     cells = _cells(2, 9.0)
     evaluate = _mesh_evaluator([64, 200])
     strained = cells * 1.005
-    assert _mesh_sizes(strained, 0.5) == _mesh_sizes(cells, 0.5)
+    assert mesh_dims_of_cells(strained, 0.5) == mesh_dims_of_cells(cells, 0.5)
     expected = {"first": evaluate(cells), "strained": evaluate(strained)}
     with pytest.raises(RuntimeError, match="pinned"):
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
@@ -781,6 +792,7 @@ def test_captured_meshes_read_the_cells_at_replay() -> None:
             )
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_captured_meshes_outlive_other_shapes() -> None:
     """A batch exceeding the 16-plan cache survives warm-up and later eviction."""
@@ -788,7 +800,7 @@ def test_captured_meshes_outlive_other_shapes() -> None:
     cells = torch.diag_embed(torch.tensor(lengths, dtype=torch.float64))
     box = cells.reshape(-1, 9).pin_memory()
     evaluate = _mesh_evaluator([3] * len(box))
-    assert len(set(_mesh_sizes(box, 0.5))) == 17
+    assert len(set(mesh_dims_of_cells(box, 0.5))) == 17
     expected = evaluate(box)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -800,6 +812,7 @@ def test_captured_meshes_outlive_other_shapes() -> None:
         torch.testing.assert_close(value, reference, rtol=0, atol=0)
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_a_capture_needs_an_eager_call_for_its_meshes() -> None:
     """A CUDA graph captures only meshes that an eager call has evaluated."""
@@ -820,6 +833,7 @@ def _capture_without_warmup() -> None:
             )
 
 
+@pytest.mark.cuda_ci
 @_requires_cuda
 def test_mixed_frames_are_rejected() -> None:
     """A call holds periodic frames or non-periodic ones, not both."""

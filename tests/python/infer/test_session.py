@@ -24,10 +24,12 @@ from deepmd.dpmodel.computation import (
     Response,
 )
 from deepmd.quantities import (
+    ObservedValues,
     QuantitySpec,
 )
 from deepmd.structures import (
     AtomicFrames,
+    FrameRequirements,
 )
 
 
@@ -271,6 +273,7 @@ def test_borrowed_type_map_is_bound_to_the_session(training: bool) -> None:
                 lambda: prepared(tensors),
                 lambda: session.prepare(features=("descriptor",)),
                 session.type_embeddings,
+                session.state_digest,
                 lambda: session.predict(frames, outputs=names),
             ):
                 with pytest.raises(ValueError, match="type map changed"):
@@ -280,3 +283,77 @@ def test_borrowed_type_map_is_bound_to_the_session(training: bool) -> None:
                     np.testing.assert_allclose(
                         current[name], initial[name], atol=1e-10, rtol=1e-10
                     )
+
+
+def test_packed_vectors_keep_their_row_axes() -> None:
+    """Restore unequal point and atom counts after component-first slicing."""
+
+    class Vectors(torch.nn.Module):
+        input_specs: Mapping[str, QuantitySpec] = {
+            "samples": QuantitySpec(("xyz", "point")),
+            "weights": QuantitySpec(("point",)),
+            "vectors": QuantitySpec(("xyz", "atom")),
+        }
+        output_specs: Mapping[str, QuantitySpec] = {
+            "samples": input_specs["samples"],
+            "vectors": input_specs["vectors"],
+        }
+        feature_specs: Mapping[str, QuantitySpec] = {}
+        responses: Mapping[str, Response] = {}
+
+        def get_type_map(self) -> list[str]:
+            return ["H"]
+
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            def compute(frames: AtomicFrames) -> DirectValues:
+                result = DirectValues()
+                for name in direct_outputs:
+                    result.outputs[name] = frames.conditions[name].values
+                if "vectors" in direct_outputs:
+                    result.output_validity["vectors"] = frames.atom_types >= 0
+                return result
+
+            return Computation(compute, FrameRequirements(self.input_specs))
+
+    samples = np.arange(21.0).reshape(3, 7)
+    vectors = np.arange(15.0).reshape(3, 5)
+    vectors[:, 2] = np.nan
+    present = [True, True, False, True, True]
+    frames = AtomicFrames(
+        np.ones((5, 3)),
+        [0, 0, -1, 0, 0],
+        slot_offsets=[0, 2, 3, 5],
+        point_offsets=[0, 1, 4, 7],
+        conditions={
+            "samples": samples,
+            "vectors": ObservedValues(vectors, row_present=present),
+        },
+    )
+    with infer.open_session(Vectors()) as session:
+        result = session.predict(frames, outputs=("samples", "vectors"))
+        dense = AtomicFrames(
+            np.ones((2, 1, 3)),
+            [0],
+            conditions={"samples": samples[:, :3], "weights": np.ones(4)},
+        )
+        with pytest.raises(ValueError, match="points"):
+            session.predict(dense, outputs=("samples",), batch_size=2)
+        for offsets, mask, error in (
+            ([0, 2, 4, 6], [True] * 7, "point_offsets"),
+            ([0, 1, 4, 7], [True] * 6, "row_present"),
+        ):
+            invalid = AtomicFrames(
+                np.ones((3, 1, 3)),
+                [0],
+                point_offsets=offsets,
+                conditions={"samples": ObservedValues(samples, row_present=mask)},
+            )
+            with pytest.raises(ValueError, match=error):
+                session.predict(invalid, outputs=("samples",), batch_size=3)
+    np.testing.assert_array_equal(result["samples"], samples)
+    np.testing.assert_array_equal(result["vectors"], np.nan_to_num(vectors))
+    np.testing.assert_array_equal(result.valid("vectors"), present)
+    np.testing.assert_array_equal(result.point_offsets, frames.point_offsets)
+    np.testing.assert_array_equal(result.slot_offsets, frames.slot_offsets)

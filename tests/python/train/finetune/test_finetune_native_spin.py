@@ -897,7 +897,7 @@ def test_random_spin_head_initialization(
         config["model"]["model_dict"]["magnetic"]["finetune_head"] = "RANDOM"
     checkpoint = TrainingSource.load(finetune_model="pretrained.pt")
     resolved = resolve_training(
-        config, checkpoint, model_branch="" if multitask else "RANDOM"
+        config, checkpoint, source_task=None if multitask else "RANDOM"
     )
     with closing(Trainer(*resolved, compute_neighbor_stats=False)) as trainer:
         trained = trainer.tasks["magnetic" if multitask else "Default"].model

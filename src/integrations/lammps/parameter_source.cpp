@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "atom.h"
+#include "comm.h"
 #ifdef LMP_KOKKOS
 #include "atom_kokkos.h"
 #include "atom_masks.h"
@@ -20,7 +21,7 @@
 #include "input.h"
 #include "lammps.h"
 #include "modify.h"
-#include "pair_base.h"
+#include "pair_deepmd.h"
 #include "update.h"
 #include "variable.h"
 #ifdef DEEPMD_LMP_TTM
@@ -352,6 +353,7 @@ static int ttm_cell(double offset, double inverse_width, int count) {
 
 static void atomic_temperatures(LAMMPS* lmp,
                                 const FixTTMDP::Grid& grid,
+                                double factor,
                                 vector<double>& daparam) {
 #ifdef LMP_KOKKOS
   if (lmp->atomKK) {
@@ -371,15 +373,52 @@ static void atomic_temperatures(LAMMPS* lmp,
       const int ix = ttm_cell(x[0] - lo[0], dxinv, grid.nx);
       const int iy = ttm_cell(x[1] - lo[1], dyinv, grid.ny);
       const int iz = ttm_cell(x[2] - lo[2], dzinv, grid.nz);
-      daparam[i] = grid.at(ix, iy, iz);
+      daparam[i] = factor * grid.at(ix, iy, iz);
     }
   }
 }
 #endif
 
-StepParameters PairDeepBaseModel::step_parameters(
+int PairDeepMD::first_atom_type() const {
+#ifdef LMP_KOKKOS
+  if (lmp->atomKK) {
+    lmp->atomKK->sync(Host, TAG_MASK | TYPE_MASK);
+  }
+#endif
+  // Only an owner can supply the type. Ghost replicas, even on an empty
+  // domain, carry the same ID. Ownership and types can change between calls.
+  bigint match[2]{};
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (atom->tag[i] == first_atom_id) {
+      ++match[0];
+      match[1] = atom->type[i];
+    }
+  }
+  if (comm->nprocs > 1 && MPI_Allreduce(MPI_IN_PLACE, match, 2, MPI_LMP_BIGINT,
+                                        MPI_SUM, world) != MPI_SUCCESS) {
+    error->one(FLERR, "Could not resolve first_atom_id on all domains.");
+  }
+  if (match[0] != 1) {
+    error->all(FLERR, "Expected one owner for first_atom_id {}, found {}.",
+               first_atom_id, match[0]);
+  }
+  if (type_idx_map[match[1] - 1] < 0) {
+    error->all(FLERR, "first_atom_id {} maps to NULL.", first_atom_id);
+  }
+  return static_cast<int>(match[1]);
+}
+
+StepParameters PairDeepMD::step_parameters(
     const ParameterReference* frame_override) {
   StepParameters params;
+  if (first_atom_id &&
+      (models.front().needs_first_atom() || model_deviation.due())) {
+    params.first_atom_type = first_atom_type();
+  }
+  params.charge_spin.assign(charge_spin.begin(), charge_spin.end());
+  if (!std::holds_alternative<std::monostate>(atom_source)) {
+    params.atomic_width = dim_aparam;
+  }
   const auto* local = std::get_if<ParameterReference>(&atom_source);
   const auto* frame = frame_override
                           ? frame_override
@@ -411,7 +450,8 @@ StepParameters PairDeepBaseModel::step_parameters(
     }
 #ifdef DEEPMD_LMP_TTM
   } else if (const auto* ttm = std::get_if<TemperatureSource>(&atom_source)) {
-    atomic_temperatures(lmp, ttm_grid(lmp, ttm->fix_id), params.atomic);
+    atomic_temperatures(lmp, ttm_grid(lmp, ttm->fix_id), ttm->factor,
+                        params.atomic);
 #endif
   }
   if (frame) {
@@ -421,7 +461,7 @@ StepParameters PairDeepBaseModel::step_parameters(
     params.frame = *values;
 #ifdef DEEPMD_LMP_TTM
   } else if (const auto* ttm = std::get_if<TemperatureSource>(&frame_source)) {
-    params.frame = {mean_temperature(ttm_grid(lmp, ttm->fix_id))};
+    params.frame = {ttm->factor * mean_temperature(ttm_grid(lmp, ttm->fix_id))};
 #endif
   }
   return params;

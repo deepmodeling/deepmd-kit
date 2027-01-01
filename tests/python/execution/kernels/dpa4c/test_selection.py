@@ -29,7 +29,9 @@ from deepmd.execution.kernels.dpa4c.tables import (
 
 from .support import (
     _CPU,
+    _CPU_MARKS,
     _GPU,
+    _GPU_MARKS,
     _arguments,
     _build_descriptor,
     _build_graph,
@@ -42,6 +44,7 @@ from .support import (
 )
 
 
+@pytest.mark.native_cpu_ci
 @_CPU
 def test_spin_descriptor_keeps_the_reference_path() -> None:
     """CPU spin inference preserves the reference values and magnetic response."""
@@ -64,6 +67,7 @@ def test_spin_descriptor_keeps_the_reference_path() -> None:
     torch.testing.assert_close(evaluate(), reference)
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("target", "cuda", "hip", "registered", "expected"),
     [
@@ -100,9 +104,9 @@ def _misaligned(tensor: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize(
     ("device", "channels"),
     [
-        pytest.param("cpu", 8, marks=_CPU),
-        pytest.param("cuda", 8, marks=_GPU),
-        pytest.param("cuda", 64, marks=_GPU),
+        pytest.param("cpu", 8, marks=_CPU_MARKS),
+        pytest.param("cuda", 8, marks=_GPU_MARKS),
+        pytest.param("cuda", 64, marks=_GPU_MARKS),
     ],
 )
 def test_operator_rejects_invalid_launch_inputs(device: str, channels: int) -> None:
@@ -182,6 +186,7 @@ def test_operator_rejects_invalid_launch_inputs(device: str, channels: int) -> N
         reject("basis_matrix", _misaligned(basis_matrix), "16-byte aligned")
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_fused_inputs_validate_block_alignment_and_bias_width() -> None:
     """Contiguous block records need aligned loads and one bias per element."""
@@ -203,6 +208,7 @@ def test_fused_inputs_validate_block_alignment_and_bias_width() -> None:
         dpa4c_canonical_compress_energy_force(descriptor, fitting, graph, atype, bias)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_operator_rejects_unsupported_mode_rank() -> None:
     """An unsupported mode rank would overflow the shared mode cache."""
@@ -231,6 +237,7 @@ def test_operator_rejects_unsupported_mode_rank() -> None:
         torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_generic_compression_restores_input_dtype(
     monkeypatch: pytest.MonkeyPatch,
@@ -255,6 +262,7 @@ class _ExportModule(torch.nn.Module):
         return torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *arguments)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize("spin_mode", [None, "orbit", "exchange"])
 def test_torch_export(spin_mode: str | None) -> None:
@@ -273,6 +281,7 @@ def test_torch_export(spin_mode: str | None) -> None:
     torch.testing.assert_close(actual, reference)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_fused_energy_force_refuses_ineligible_fitting() -> None:
     """The fused path must refuse a network the operator cannot represent.
@@ -288,6 +297,7 @@ def test_fused_energy_force_refuses_ineligible_fitting() -> None:
     assert descriptor.resolve_fused_energy_force(fitting, graph) is None
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     ("spin_conditioned", "bridged"),
@@ -333,7 +343,14 @@ def test_backward_operator_satisfies_its_schema(
 
 
 @_GPU
-def test_selective_compilation_preset_union_and_fallback() -> None:
+@pytest.mark.parametrize(
+    "extended",
+    [
+        pytest.param(False, id="presets", marks=pytest.mark.cuda_default_ci),
+        pytest.param(True, id="all-shapes", marks=pytest.mark.cuda_ci),
+    ],
+)
+def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None:
     """Every official DPA4C preset is compiled regardless of DEEPMD_ENABLE_DPA4_ALL_SHAPES.
 
     Extended non-preset shapes match ``all_shapes_available()`` in both
@@ -388,24 +405,25 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
         assert supports_compression_profile(desc), (preset, with_spin)
         assert cuda_shape_available(desc), (preset, with_spin)
 
-    extended_enabled = torch.ops.deepmd.dpa4c_all_shapes_available()
-    assert all_shapes_available() is extended_enabled
-    assert bool(shape_fn(16, 4, False, 0)) is extended_enabled
-    assert bool(shape_fn(16, 4, True, 0)) is extended_enabled
-    assert bool(shape_fn(8, 2, True, 0)) is extended_enabled
+    if all_shapes_available() is not extended:
+        pytest.skip("The loaded library targets a different DPA4C shape set")
+    assert torch.ops.deepmd.dpa4c_all_shapes_available() is extended
+    assert bool(shape_fn(16, 4, False, 0)) is extended
+    assert bool(shape_fn(16, 4, True, 0)) is extended
+    assert bool(shape_fn(8, 2, True, 0)) is extended
     custom = _compressed_config(16)
     custom["type_map"] = ["O", "H"]
     custom["descriptor"].update(lmax=4, rcut=3.0, seed=7)
     custom["fitting_net"]["seed"] = 7
     custom_single = get_model(custom).cpu().eval().atomic_model.descriptor
     assert supports_compression_profile(custom_single)
-    assert cuda_shape_available(custom_single) is extended_enabled
-    assert graph_operator_eligible(custom_single) is extended_enabled
+    assert cuda_shape_available(custom_single) is extended
+    assert graph_operator_eligible(custom_single) is extended
 
     custom["descriptor"].update(n_blocks=2, rcut=[3.0, 2.5])
     custom_duo = get_model(custom).cpu().eval()
     route = resolve_canonical_lower(custom_duo, as_compressed=True)
-    if extended_enabled:
+    if extended:
         assert route.status is CanonicalStatus.SELECTED, route
     else:
         assert (

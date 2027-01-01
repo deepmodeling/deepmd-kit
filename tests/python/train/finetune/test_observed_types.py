@@ -18,8 +18,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.infer import (
-    DeepPot,
+from deepmd.inspection import (
+    checkpoint_report,
 )
 from deepmd.train.loop import (
     Trainer,
@@ -112,11 +112,11 @@ def _train(
     config: dict,
     source: TrainingSource | None = None,
     *,
-    model_branch: str = "",
+    source_task: str | None = None,
 ) -> tuple[Path, dict]:
     workdir.mkdir()
     with chdir(workdir):
-        resolved, bindings = resolve_training(config, source, model_branch=model_branch)
+        resolved, bindings = resolve_training(config, source, source_task=source_task)
         trainer = Trainer(resolved, bindings, compute_neighbor_stats=False)
         trainer.run()
         params = trainer.wrapper.state_dict()["_extra_state"]["model_params"]
@@ -147,9 +147,10 @@ def test_transferred_elements(
         TrainingSource.load(**{mode: str(water_checkpoint)}),
     )
     assert params["info"]["observed_type"] == expected
-    with DeepPot(str(target)) as model:
-        assert model.get_observed_types() == {"type_num": 2, "observed_type": expected}
-        assert model.get_model_def_script()["info"]["observed_type"] == expected
+    report = checkpoint_report(str(target), {"observed-type", "model-branch"}, None)
+    task = report["tasks"]["Default"]
+    assert task["observed-type"] == expected
+    assert task["model-branch"]["info"]["observed_type"] == expected
 
     water = _system(tmp_path / "water", [0, 1, 1])
     _, override = _train(
@@ -202,7 +203,7 @@ def test_random_head_measures_elements(tmp_path: Path) -> None:
         tmp_path / "random",
         _config(water, preset=_WATER_BIAS),
         TrainingSource.load(finetune_model=str(source)),
-        model_branch="RANDOM",
+        source_task="RANDOM",
     )
     assert params["info"]["observed_type"] == ["H", "O"]
 
@@ -290,5 +291,5 @@ def test_finetune_head_coverage(tmp_path: Path) -> None:
         "model_1": ["H", "O"],
         "model_2": ["O"],
     }
-    with DeepPot(str(mt_sub_ckpt), head="model_2") as model:
-        assert model.get_observed_types() == {"type_num": 1, "observed_type": ["O"]}
+    report = checkpoint_report(str(mt_sub_ckpt), {"observed-type"}, "model_2")
+    assert report["tasks"] == {"model_2": {"observed-type": ["O"]}}

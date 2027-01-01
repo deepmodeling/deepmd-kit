@@ -2,7 +2,7 @@
 """Bindings and model entry for the fused DPA4 / SeZM SO(2) convolution.
 
 The CUDA operator ``deepmd::dpa4_so2_conv`` (see
-``cpp/ops/torch/dpa4/gpu/nv/so2_conv/so2_conv.cu``) evaluates the whole per-edge span of one
+``src/cpp/ops/device/nv/dpa4/so2_conv/so2_conv.cu``) evaluates the whole per-edge span of one
 ``SO2Convolution``: the attention logits and their envelope-gated segment
 softmax, the Wigner rotation into the edge frame, the radial degree mixer, the
 gated mixing stack, the inverse rotation, the attention weighting, the

@@ -13,8 +13,13 @@ left out, as they are left out of the neighbor graph. Masked guard pairs
 keep the pair count dynamic even for a batch of isolated atoms. An empty
 node axis has no valid guard endpoint.
 
-Geometry enters only through :attr:`PairGraph.vec`, which an autograd backend
-makes a leaf next to the short-range ``edge_vec``; its gradient is pulled back
+A partitioned open frame uses :class:`DomainPairs` to visit all sources
+for each owned target. Its positions remain differentiable through both
+sides of each pair, including the transfer of remote sources.
+
+An autograd backend makes the explicit pair displacements
+:attr:`PairGraph.vec` a leaf next to the short-range ``edge_vec``.
+The gradient is pulled back
 to the nodes by :func:`~deepmd.dpmodel.neighbor.graph.derivatives.pair_force_virial`.
 """
 
@@ -48,12 +53,24 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
+    from deepmd.dpmodel.computation import (
+        RowExchange,
+    )
     from deepmd.dpmodel.neighbor.exclusions import (
         PairExclusions,
     )
 
 ALL_PAIRS = "all_pairs"
 """Name of the topology holding every unordered pair of valid nodes of a frame."""
+
+
+@dataclass(frozen=True, slots=True)
+class DomainPairs:
+    """The owned coordinates and source exchange of one open frame."""
+
+    positions: Array
+    exchange: RowExchange
+    pair_excl: PairExclusions | None
 
 
 @dataclass

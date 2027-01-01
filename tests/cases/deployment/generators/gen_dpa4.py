@@ -6,7 +6,6 @@ from __future__ import (
     annotations,
 )
 
-import copy
 from typing import (
     TYPE_CHECKING,
 )
@@ -19,7 +18,6 @@ from ...data import (
 )
 from ...models.dpa4 import (
     dpa4_model_config,
-    jitter_zero_arrays,
 )
 from ...paths import (
     model_dir,
@@ -29,22 +27,20 @@ from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    prepare_runtime,
-    under_lsan,
+    model_record,
+    predict,
+    source_model,
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.bindings.models import (
-        BaseModel,
-    )
     from deepmd.infer import (
-        DeepPot,
+        Session,
     )
 
 
 def _check_system(
-    frozen: DeepPot,
-    eager: BaseModel,
+    frozen: Session,
+    eager: Session,
     coord: np.ndarray,
     atype: np.ndarray,
     box_length: float,
@@ -53,87 +49,53 @@ def _check_system(
     rtol: float,
 ) -> dict[str, dict[str, np.ndarray]]:
     """Compare all graph outputs with eager inference in both boundary conditions."""
-    import torch
-
-    box = (box_length * np.eye(3)).reshape(1, 9)
-    keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
+    box = box_length * np.eye(3)
     sections = {}
     for label, cell in (("pbc", box), ("nopbc", None)):
-        result = eager(
-            torch.from_numpy(coord),
-            torch.from_numpy(atype[None]),
-            box=None if cell is None else torch.from_numpy(cell),
-            do_atomic_virial=True,
-        )
-        expected = {k: result[k].detach().numpy() for k in keys}
+        expected = predict(eager, coord, cell, atype)
         assert np.max(np.abs(expected["force"])) > 1e-6
-        observed = frozen.eval(coord, cell, atype, atomic=True)
-        for key, value in zip(keys, observed, strict=True):
+        observed = predict(frozen, coord, cell, atype)
+        for key, value in observed.items():
             assert np.isfinite(expected[key]).all(), f"{label}: {key}"
             np.testing.assert_allclose(
                 value, expected[key], atol=atol, rtol=rtol, err_msg=f"{label}: {key}"
             )
-        sections[label] = atomic_reference(
-            expected["atom_energy"], expected["force"], expected["atom_virial"]
-        )
+        sections[label] = atomic_reference(expected)
     return sections
 
 
 def main() -> None:
-    if under_lsan():
-        raise RuntimeError("DPA4 graph export is incompatible with LeakSanitizer.")
-    archive = model_dir(create=True) / "deeppot_dpa4_graph.pt2"
-    reference = archive.with_suffix(".expected")
-    prepare_runtime()
-
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-    from deepmd.execution.bindings.models import (
-        BaseModel,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
-        serialize_from_file,
+    from deepmd.deploy import (
+        freeze,
     )
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
+    archive = model_dir(create=True) / "deeppot_dpa4_graph.pt2"
     # Nonzero residual projections make the energy sensitive to the edge set.
     config = dpa4_model_config()
-    model = get_model(copy.deepcopy(config)).to("cpu").eval()
-    weights = jitter_zero_arrays(model.serialize(), np.random.default_rng(20240615))
-    eager = BaseModel.deserialize(copy.deepcopy(weights)).to("cpu").eval()
+    data = model_record(config, jitter_seed=20240615)
+    eager = source_model(data)
     assert eager.get_sel() == [20]
+    # The full graph must retain all physical pairs, even with sel=1.
+    data["model_def_script"]["descriptor"]["sel"] = 1
+    data["model"]["descriptor"]["config"]["sel"] = [1]
+    source = source_model(data)
+    assert source.get_sel() == [1]
+    freeze(source, archive)
 
-    # Several atoms have multiple neighbors within 4 angstrom even without
-    # periodic images. The full graph must give the same result for sel=1
-    # as the eager model with sel=20.
-    config["descriptor"]["sel"] = 1
-    weights["descriptor"]["config"]["sel"] = [1]
-    data = {
-        "model": weights,
-        "model_def_script": config,
-    }
-    export_model_record(str(archive), data, do_atomic_virial=True, lower_kind="graph")
-    portable = serialize_from_file(str(archive))
-    assert portable["lower_input_kind"] == "graph"
-    restored = BaseModel.deserialize(portable["model"]).to("cpu").eval()
-    assert restored.get_sel() == [1]
-
-    coord = water.COORD[None]
-    atype = water.TYPE_OH - 1
-
-    # Each atom has five neighbors inside the cutoff before periodic images.
-    # The portable weights and the compiled graph must retain all of them.
     dense_atype = np.array([0, 0, 1, 1, 1, 1], dtype=np.int64)
-    with DeepPot(str(archive)) as frozen:
-        sections = _check_system(frozen, eager, coord, atype, 13.0, atol=1e-10, rtol=0)
-        _check_system(
-            frozen, restored, nio.COORDS, dense_atype, 6.0, atol=1e-8, rtol=1e-8
+    with open_session(archive) as frozen, open_session(eager) as baseline:
+        sections = _check_system(
+            frozen, baseline, water.COORD, water.TYPE_OH - 1, 13.0, atol=1e-10, rtol=0
         )
-    write_expected_ref(reference, sections, source_script=__file__)
+        _check_system(
+            frozen, baseline, nio.COORDS, dense_atype, 6.0, atol=1e-8, rtol=1e-8
+        )
+    write_expected_ref(
+        archive.with_suffix(".expected"), sections, source_script=__file__
+    )
 
 
 if __name__ == "__main__":

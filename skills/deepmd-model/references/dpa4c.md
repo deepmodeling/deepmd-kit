@@ -41,8 +41,7 @@ The latter takes effect only for an assigned energy bias.
 In a new directory run `dp skills example water` and `cd water`.
 Follow **Train the potential** in `quickstart/README.md`, then run the
 explicit DPA4C input from **Compare model inputs**. Keep `DEVICE=cpu`
-and the distinct output names. Reuse both checkpoints if you have
-already run these inputs.
+and use a fresh copy of `water/` for each input.
 
 Read `quickstart/dpa4c_explicit.json` for a complete hand-written input.
 Its `model.type` defaults to `standard`. The descriptor is `dpa4c` and
@@ -51,40 +50,13 @@ the fitting type is `ener`. Both use `float32`. The fitting uses `silu`,
 descriptor name would give 32 channels, a Bessel basis and a fixed
 normalization floor. Set the fitting fields as well when reproducing Nano.
 
-Compare the resolved `type_map`, `descriptor` and `fitting_net` sections.
-The optional restart can populate `model.info` from the checkpoint.
-Compare total energy, forces and virial on the same frame after two
-seeded CPU updates.
-
-```bash
-python - <<'PY'
-import json
-from pathlib import Path
-
-import numpy as np
-from deepmd.infer import DeepPot
-
-preset = json.loads(Path("out.json").read_text())["model"]
-explicit = json.loads(Path("dpa4c_explicit.out.json").read_text())["model"]
-for key in ("type_map", "descriptor", "fitting_net"):
-    assert preset[key] == explicit[key], key
-data = Path("datasets/water/tiny")
-xyz = np.load(data / "set.000/coord.npy")[:1]
-cell = np.load(data / "set.000/box.npy")[:1]
-types = np.loadtxt(data / "type.raw", dtype=int)
-with DeepPot("model.ckpt-2.pt") as a, DeepPot("dpa4c_explicit/model.ckpt-2.pt") as b:
-    left, right = a.eval(xyz, cell, types), b.eval(xyz, cell, types)
-for name, ref, got in zip(("energy", "force", "virial"), left, right, strict=True):
-    assert np.isfinite(ref).all() and np.isfinite(got).all(), name
-    np.testing.assert_allclose(ref, got, rtol=0, atol=1e-5, err_msg=name)
-    print(name, ref.shape, np.max(np.abs(ref - got)))
-PY
-```
-
-For this check keep the data, layer seeds, training seed, precision and
-CPU thread settings identical. If results differ, compare these settings
-and both learning curves before attributing a difference to the model.
-For a deployment comparison, use the same checkpoint on both paths.
+Within the two `out.json` files, compare the resolved `type_map`,
+`descriptor` and `fitting_net` sections. Run
+`python quickstart/check_predictions.py` in each copy after the
+two-frame test. With identical seeds, precision, data and thread
+settings, compare learning curves at equal steps and the predictions in
+`details.e.out` and `details.f.out` at each frame and atom. For deployment
+checks, use the same checkpoint on both paths.
 
 ## Tune the descriptor
 
@@ -145,10 +117,7 @@ Use a standard `float32` descriptor with `radial_modes` in 0, 2, 4 or
 For custom shapes, check the build options in
 `dp skills read deepmd-freeze references/compression.md` before training.
 
-A conditioned compressed model needs `default_chg_spin` for the
-initial tables. Group predictions by state. To change states use a
-`.pt2` with table rebuilding support, or an uncompressed model. On CPU,
-use uncompressed export for multi-block models.
-
-Check the fitting network requirements in the same guide. Preserve
-physically required inputs and choose uncompressed export if necessary.
+For a conditioned model, specify `--charge-spin Q M` when freezing
+or check the model default. The tables fix this state. Preserve
+physically required inputs and choose an uncompressed program with
+variable conditions for calculations spanning multiple states.

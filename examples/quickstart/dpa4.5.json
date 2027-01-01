@@ -33,9 +33,7 @@
       "batch_size": 1
     },
     "numb_steps": 2,
-    "disp_file": "dpa4.5.out",
     "disp_freq": 1,
-    "save_ckpt": "dpa4.5/model.ckpt",
     "save_freq": 1,
     "seed": 3
   }

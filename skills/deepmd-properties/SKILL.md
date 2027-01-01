@@ -1,6 +1,6 @@
 ---
 name: deepmd-properties
-description: Train and check invariant properties, dipoles, polarizabilities, densities of states (DOS), spin-resolved electron populations and grid densities. Pretrain Uni-Mol on molecular coordinates.
+description: Train and check invariant properties, dipoles, polarizabilities, densities of states (DOS), spin-resolved electron populations and grid densities. Pretrain Uni-Mol on molecular coordinates or adapt a model with DPA-ADAPT.
 ---
 
 # Fit molecular, tensor and electronic observables
@@ -16,6 +16,10 @@ Choose the fitted quantity, then read its recipe.
 | Electron populations       | `population`             | `population`   | Two spin channels per atom                  | `dp skills read deepmd-properties references/population.md`         |
 | Electron density           | `density`                | `grid_density` | One value per query point                   | `dp skills read deepmd-properties references/density.md`            |
 | Uni-Mol pretraining        | `unimol_pretrain`        | `unimol`       | Masked elements, coordinates and distances  | `dp skills read deepmd-properties references/unimol.md`             |
+
+For DPA-ADAPT, read `dp skills read deepmd-properties references/dpa-adapt.md`
+to compare a fixed-descriptor regressor with a trained property head.
+That workflow uses its own labeled data.
 
 ## Prepare two isolated frames
 
@@ -74,22 +78,19 @@ unavailable optional label files.
 
 For predictions, let F count frames and N count atom slots. Pass coordinates
 in Å with shape `(F, N, 3)`, type indices in model order with shape `(N,)`
-or `(F, N)`, and either `None` for an isolated system or cell vectors
-in Å with shape `(F, 9)` in row-major order. Predictions use the label units. Check the type
-map with `model.get_type_map()` before using raw indices.
+or `(F, N)`. In `AtomicFrames`, use `pbc=False` for isolated systems
+or `pbc=True` and cell vectors in Å with shape `(F, 3, 3)`. Predictions
+use the label units. Check `session.type_map` before using raw indices.
 
-`model.predict(..., atomic=True)` includes a validity mask with shape
-`(F, N, 1)` for site predictions or `(F, G)` for G grid points per frame.
-For NumPy indexing, use `mask[..., 0].astype(bool)` for atoms and
-`mask.astype(bool)` for grid points. Integer masks used directly as
-indices select rows by number. A zero mask excludes a site even if
-its reference is present.
-Pass `head="task_name"` when opening a multi-task checkpoint to select
-the fitted quantity.
+Open a named task with `infer.open_session(path, task="task_name")`.
+Use `result.valid(name)` to select valid positions for each requested
+quantity. For site values this gives a boolean mask with shape `(F, N)`.
+For G query points per frame the shape is `(F, G)`. A missing reference
+can exclude a valid prediction from a comparison.
 
 ```bash
 dp skills read deepmd-data
 dp skills read deepmd-model
 dp skills read deepmd-train
-dp skills read deepmd-python-inference
+dp skills read deepmd-predict
 ```

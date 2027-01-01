@@ -6,7 +6,11 @@ from itertools import (
 
 import numpy as np
 import pytest
+import torch
 
+from deepmd.dpmodel.neighbor.graph.selection import (
+    rank_candidate_rows,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     build_neighbor_list,
@@ -16,6 +20,9 @@ from deepmd.dpmodel.neighbor.nlist import (
 )
 from deepmd.dpmodel.neighbor.region import (
     inter2phys,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 
@@ -268,3 +275,20 @@ def test_sparse_rows_with_large_image_indices() -> None:
     out = nlist_distinguish_types(nlist, atype, [2, 2])
     expected = np.broadcast_to([0, 2, nall - 1, -1], (1, nloc, 4))
     np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize(("dtype", "first"), [(torch.float32, 1), (torch.float64, 2)])
+def test_rank_precision_and_full_row(dtype: torch.dtype, first: int) -> None:
+    """Round distances before tie breaking and preserve every full-row candidate."""
+    # The first pair ties only in single precision. Empty rows and invalid
+    # candidates cannot hide a late candidate from a full-width row.
+    distance = torch.tensor(
+        [1.00000005, torch.inf, 1.00000001, 128.0 - 2**-26, 128.0, 128.0],
+        device=DEVICE,
+        dtype=dtype,
+    )
+    owners = torch.tensor([1, 0, 2, 2**24 - 1, 2**24, 2**24 + 1], device=DEVICE)
+    counts = owners.new_tensor([3, 0, 3])
+    edges, slots = rank_candidate_rows(distance, counts, 3, 128.0, owners=owners)
+    assert slots.tolist() == [0, 1, 0, 1, 2]
+    assert owners[edges].tolist() == [first, 3 - first, 2**24 - 1, 2**24, 2**24 + 1]

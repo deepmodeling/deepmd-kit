@@ -35,9 +35,9 @@ Check for CPU execution, two single-frame batches of 192 atoms and
 finite energy and force errors in `lcurve.out`. Keep the original input,
 `out.json` and both numbered checkpoints.
 
-To verify restart, follow **Resume from step 1** in the same guide.
-Replay step 2 in a separate copy and compare the losses with the
-uninterrupted run.
+To replay step 2, follow **Replay a water update** in
+`dp skills read deepmd-train references/restart.md`. Keep the original
+data paths and compare the two learning curves.
 
 ### Check the checkpoint
 
@@ -47,24 +47,31 @@ dp show model.ckpt-2.pt descriptor fitting-net type-map --json
 
 Expect `dpa4c`, element order O, H and `float32` for both networks.
 Coordinate and force precision can differ. Run `dp test` under
-**Check the checkpoint** in `quickstart/README.md` and compare the
-first-frame errors with the table. Assess accuracy on independent data.
+**Check the checkpoint** in `quickstart/README.md`. Confirm two frames,
+then recompute the energy and force errors from the detail files with
+`python quickstart/check_predictions.py`. Assess accuracy on independent data.
 
 Continue in the same guide to predict directly from the checkpoint.
 For deployment, use `dp skills read deepmd-freeze` to export and compare
-energy, forces and virial on the same frame.
+energy, forces and virial on both frames.
 
 ## Choose another starting point
 
 Follow **Compare model inputs** in `quickstart/README.md` for separate
-DPA4.5 Nano and explicit DPA4C runs. Check the two DPA4.5 steps and
-compare the explicit DPA4C model settings with `out.json`. DPA4.5 assumes
+preset and explicit runs for DPA4.5 Nano and DPA4C Nano. Compare the
+two `out.json` files within each family. DPA4.5 assumes
 a neutral singlet when charge and multiplicity are absent. For isolated
 molecules and explicit `charge_spin`, follow
 `dp skills read deepmd-data references/molecules.md`.
 
 For model selection and reference energies, read `dp skills read deepmd-model`.
 For DPA-3, read `dp skills read deepmd-model references/dpa3.md`.
-Use `dp skills read deepmd-interactions` for spin, long-range terms
-and second derivatives or `dp skills read deepmd-properties` for
-other targets.
+For other targets, read `dp skills read deepmd-properties`.
+For additional interactions and derivatives, use the appropriate
+model guide.
+
+```sh
+dp skills read deepmd-model references/spin.md
+dp skills read deepmd-model references/long-range.md
+dp skills read deepmd-model references/curvature.md
+```

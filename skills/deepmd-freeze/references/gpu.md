@@ -47,152 +47,66 @@ PY
 ```
 
 Match the UUID to the selected card before continuing. PyTorch may
-omit the `GPU-` prefix. GPU access alone does not establish support for
-compressed DPA4C. Follow “Verify native operators and CUDA registration”
-in `dp skills read deepmd-install references/diagnostics.md`. For Nano,
-check that `dpa4c_canonical_compress_energy_force` reports `CUDA True`.
+omit the `GPU-` prefix. Check the actual libraries and device with
+`dp skills read deepmd-install references/diagnostics.md`.
 
 ## Choose precision and export
 
-Use a fresh output name in `water/`. During export, check the
-process ID and GPU UUID from a second terminal using
-`nvidia-smi --query-compute-apps=pid,process_name,gpu_uuid --format=csv`.
+Use an unused output filename. Keep precision settings fixed for
+the source and the deployment comparison. From `water/`, run
 
 ```sh
 export DP_INTERFACE_PREC=high DP_TF32_INFER=0 DP_AMP_INFER=0
-export DP_CUDA_INFER=2 DP_TRITON_INFER=0
-dp show model.ckpt-2.pt type-map descriptor fitting-net --json
+dp show model.ckpt-2.pt type-map descriptor fitting-net --json &&
 dp freeze -c model.ckpt-2.pt --compress -o water-gpu.pt2 &&
-dp test -m water-gpu.pt2 -s datasets/water/tiny -n 1
+dp show water-gpu.pt2 deployment --json &&
+dp test -m water-gpu.pt2 -s datasets/water/tiny
 ```
 
-Check for O then H, a `float32` DPA4C descriptor and a `float32` energy
-network. The high-precision interface defaults to double precision for
-coordinates. Network weights retain their recorded precision.
-The inference settings request the highest float32 matrix multiplication
-precision and disable automatic mixed precision. CUDA level 2 allows
-fused evaluation for eligible models. Leave the neighborhood and MPI
-options at their defaults.
+Check for the intended CUDA target, periodic boundary conditions and
+the requested outputs. For DPA4 or DPA4.5, omit `--compress`. A
+program can have distinct entries for whole frames and external
+candidates. A successful whole-frame test alone cannot validate
+a simulation client's neighbor or domain interface.
 
-On the first compressed export, DeePMD-kit can spend several minutes
-timing fitting kernels on the selected GPU without printing progress.
-Check the process and GPU activity before restarting the command.
+## Compare the same frames on the GPU
 
-Check for a successful export, a compilation message naming the selected
-device and one tested frame. Compare the errors to the training-label
-RMSE in `quickstart/README.md` under “Check the checkpoint”. For compilation
-errors or an unexpected execution path, check the installed libraries and
-`dp skills read deepmd-freeze references/compression.md`.
-
-## Compare the checkpoint and package on one frame
-
-Start Python in the same shell. An explicit device selects the visible
-GPU and rejects a package compiled for a different device type. Each
-`.pt2` is compiled for a device type and can run on compatible GPUs.
-
-```python
-import os
-from pathlib import Path
-
-import numpy as np
-import torch
-from deepmd.infer import DeepPot
-
-device = torch.device(os.environ["DEVICE"])
-torch.cuda.set_device(device)
-data = Path("datasets/water/tiny")
-xyz = np.load(data / "set.000/coord.npy")[:1]
-box = np.load(data / "set.000/box.npy")[:1]
-types = np.loadtxt(data / "type.raw", dtype=int)
-elements = (data / "type_map.raw").read_text().split()
-
-with DeepPot("model.ckpt-2.pt", device=device) as source:
-    assert source.get_type_map() == elements == ["O", "H"]
-    reference = source.eval(xyz, box, types, atomic=True)
-
-with DeepPot("water-gpu.pt2", device=device) as model:
-    assert model.get_type_map() == elements
-    actual = model.eval(xyz, box, types, atomic=True)
-
-checks = [
-    ("energy", "eV", 1e-4),
-    ("force", "eV/Å", 1e-5),
-    ("virial", "eV", 1e-4),
-    ("atom_energy", "eV", 1e-5),
-    ("atom_virial", "eV", 1e-5),
-]
-for (name, unit, atol), a, b in zip(checks, actual, reference, strict=True):
-    assert np.isfinite(a).all() and np.isfinite(b).all()
-    print(name, a.dtype, b.dtype, abs(a - b).max(), unit)
-    np.testing.assert_allclose(a, b, atol=atol, rtol=0, equal_nan=False, err_msg=name)
-```
-
-Each line shows the package and checkpoint dtypes and the largest
-absolute component error. The tolerances apply to this water example.
-Per-atom virials can be `float32` even when the total is `float64`.
-For other models compare total virials first. Check individual
-contributions only for the same atomic partition.
-
-Keep the checkpoint, export command, settings and logs with the archive.
-Validate representative frames again after changing hardware, software
-or precision. To check LAMMPS in the same shell, follow
-`dp skills read lammps-deepmd` and then
-`dp skills read lammps-deepmd references/gpu.md`.
-
-## Optional execution diagnostics
-
-Inspect the deployment settings without opening the model on a GPU.
+Read both models from the same directory. For this single-precision
+water example check each force component
+and the nine virial components, including off-diagonal terms.
 
 ```sh
-dp show water-gpu.pt2 deployment
-dp show water-gpu.pt2 deployment --json
+python - <<'PY'
+import os
+
+import numpy as np
+from deepmd import infer
+from quickstart.check_predictions import predict, read_frame
+
+device = os.environ["DEVICE"]
+with (
+    infer.open_session("model.ckpt-2.pt", device=device) as source,
+    infer.open_session("water-gpu.pt2", device=device) as program,
+):
+    for i in range(2):
+        frame = read_frame(i)
+        reference = predict(source, frame, virial=True)
+        actual = predict(program, frame, virial=True)
+        for key in reference:
+            delta = np.abs(actual[key] - reference[key])
+            print(i, key, delta.max(), np.unravel_index(delta.argmax(), delta.shape))
+PY
 ```
 
-Check `device` against `cuda`. For compressed Nano expect
-`lower_input_kind=dpa_canonical`, `canonical_evaluator=dpa4c`,
-`canonical_has_long_range=False`, `graph_edge_dtype=float32` and
-`do_atomic_virial=True`. Edge precision is independent of the returned
-array dtypes. For a compact long-range package expect `dpa_canonical`
-and `canonical_has_long_range=True`. A generic `graph` layout can be
-valid for other configurations.
+Read energy and virial differences in eV and force differences in eV/Å.
+Compare with the precision required for the simulation. A discrepancy
+can come from a different checkpoint, input state or neighbor coverage.
+To separate interpolation error from other effects, freeze a second file
+without `--compress` and repeat on identical inputs.
 
-Numerical agreement and the recorded declarations cannot identify the
-kernels that ran or confirm GPU placement. If PyTorch supports CUDA
-profiling and the job has permission to collect device events, trace a
-prediction from the reloaded package.
+## Check a simulation
 
-```python
-from torch.profiler import ProfilerActivity, profile
-
-with DeepPot("water-gpu.pt2", device=device) as model:
-    torch.cuda.synchronize(device)
-    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
-        model.eval(xyz, box, types, atomic=True)
-        torch.cuda.synchronize(device)
-
-for event in trace.events():
-    if "dpa4c" in event.name.lower() or "latent_charge_sum" in event.name:
-        print(event.device_type, event.device_index, event.name)
-```
-
-For Nano, look for `deepmd::dpa4c_canonical_compress_energy_force` and
-CUDA events such as `deepmd_dpa4c::forward_kernel` and
-`deepmd_dpa4c::edge_backward_kernel` on the selected device. A CPU operator
-event can record a host launch. Only device events confirm GPU execution.
-Names vary by build. The event filter is specific to DPA4C.
-Remove it for other models. For long-range DPA4C look for
-`deepmd::dpa4c_canonical_compress_long_range_energy_force` or a separate
-`deepmd::latent_charge_sum` and the associated CUDA events. If CUDA
-events are missing, check profiler permissions and CUDA profiling
-libraries. A single prediction does not establish CUDA graph replay.
-
-## Adapt the settings for DPA4 or DPA4.5
-
-Omit `--compress`. For NVIDIA `.pt2` export, `DP_CUDA_INFER` and
-`DP_TRITON_INFER` both default to 2 for these descriptors. If you used
-the DPA4C example above, set `DP_TRITON_INFER=2` explicitly before
-freezing. Only `DP_TRITON_INFER=3` permits compensated float16 products
-on supported DPA4 shapes. Keep `DP_CUDA_INFER=2`. Leave TF32 and mixed
-precision disabled for the reference check.
-Rebuild to change compiled settings. Verify the requested path and force
-errors before adopting a different precision policy.
+For CUDA Kokkos use `dp skills read deepmd-lammps references/gpu.md`.
+Check a static frame before integrating. When measuring throughput,
+separate first-load time and warm-up from repeated steps and compare
+the same outputs at the same precision.

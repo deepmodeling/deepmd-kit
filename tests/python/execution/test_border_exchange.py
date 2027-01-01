@@ -4,6 +4,9 @@
 import pytest
 import torch
 
+from deepmd.dpmodel.computation import (
+    SiteExchange,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -16,10 +19,15 @@ from deepmd.execution.runtime.communication import (
 from ...cases.data.exchange import (
     _self_comm_dict,
 )
+from ..support.devices import (
+    NATIVE_DEVICES,
+)
 
 
 @pytest.mark.parametrize("paired", [False, True])
-@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(
+    "local", [pytest.param(False, marks=pytest.mark.native_ci), True]
+)
 def test_graph_exchange(paired: bool, local: bool) -> None:
     """Each real or virtual ghost returns its gradient to its own site."""
     if local:
@@ -30,9 +38,10 @@ def test_graph_exchange(paired: bool, local: bool) -> None:
         comm = _self_comm_dict(owners, nlocal=2)
     if paired:
         # Owned real, owned virtual, ghost real, ghost virtual.
-        comm["site_index"] = torch.tensor(
+        pairs = torch.tensor(
             [[0, 2], [1, 3], [4, 7], [5, 8], [6, 9]], device=env.DEVICE
         )
+        comm = SiteExchange(comm, pairs)
         source = [0, 1, 2, 3, 1, 0, 1, 3, 2, 3]
     else:
         source = [0, 1, 1, 0, 1]
@@ -77,7 +86,7 @@ def _border_plan(device: str) -> tuple[BorderPlan, torch.Tensor]:
     return plan, torch.tensor([0, 1, 2, 3, 1, 3, 0, 1], device=device)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", NATIVE_DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_border_exchange_refreshes_halo_rows_and_returns_their_gradient(
     device: str, dtype: torch.dtype
@@ -102,7 +111,7 @@ def test_border_exchange_refreshes_halo_rows_and_returns_their_gradient(
     assert bool((gradient[4:] == 0).all())
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", NATIVE_DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_prepared_border_forwards_only_demanded_images(
     device: str, dtype: torch.dtype
@@ -148,7 +157,7 @@ def test_prepared_border_forwards_only_demanded_images(
     torch.testing.assert_close(send, torch.arange(6, dtype=torch.int32, device=device))
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", NATIVE_DEVICES)
 def test_border_repeated_indices_and_reverse_order(device: str) -> None:
     """Duplicates require reduction and overlapping swaps add in reverse order."""
     _require_exchange(device)
@@ -194,7 +203,7 @@ def test_border_repeated_indices_and_reverse_order(device: str) -> None:
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", NATIVE_DEVICES)
 @pytest.mark.parametrize("paired", [False, True])
 def test_force_return_marks_saved_fields(device: str, paired: bool) -> None:
     """In-place force return invalidates each field saved for backward."""
@@ -214,6 +223,7 @@ def test_force_return_marks_saved_fields(device: str, paired: bool) -> None:
             torch.autograd.grad(loss, field)
 
 
+@pytest.mark.native_cpu_ci
 def test_local_exchange_guards() -> None:
     """An empty remote swap is local, while a half-self swap has no peer."""
     _require_exchange("cpu")
@@ -231,18 +241,17 @@ def test_local_exchange_guards() -> None:
     )
     assert not nccl
     assert prepared.shape == (1, 5)
-    if not torch.ops.deepmd.enable_mpi():
-        local = BorderPlan.single_domain(torch.device("cpu"))
-        wrong = torch.ones_like(zero_comm)
+    local = BorderPlan.single_domain(torch.device("cpu"))
+    wrong = torch.ones_like(zero_comm)
+    with pytest.raises(RuntimeError, match="without MPI"):
+        torch.ops.deepmd.prepare_border_exchange(
+            local.send_nodes, local.swaps, wrong, 4, None, None, False
+        )
+    for swaps in (local.swaps, prepared):
         with pytest.raises(RuntimeError, match="without MPI"):
-            torch.ops.deepmd.prepare_border_exchange(
-                local.send_nodes, local.swaps, wrong, 4, None, None, False
+            torch.ops.deepmd.border_exchange(
+                torch.zeros(4, 1), local.send_nodes, swaps, wrong
             )
-        for swaps in (local.swaps, prepared):
-            with pytest.raises(RuntimeError, match="without MPI"):
-                torch.ops.deepmd.border_exchange(
-                    torch.zeros(4, 1), local.send_nodes, swaps, wrong
-                )
 
     # A half-self swap cannot match a peer in either direction.
     with pytest.raises(RuntimeError, match="border_exchange: self swap"):
@@ -257,6 +266,7 @@ def test_local_exchange_guards() -> None:
         )
 
 
+@pytest.mark.native_cpu_ci
 def test_border_op_rejects_invalid_swaps() -> None:
     """The host layout requires valid partners and consecutive ghost rows."""
     _require_exchange("cpu", compact=False)

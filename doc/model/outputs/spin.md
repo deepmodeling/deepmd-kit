@@ -82,29 +82,23 @@ force terms average Cartesian components over the corresponding sites.
 The magnetic term includes only magnetic atoms. For symmetric virial
 labels see [the comparison convention](energy.md#symmetric-virial-labels).
 
-Run from a fresh copy of `examples/` in the source tree.
+From a fresh copy of the source `examples/` directory, run the [native-spin fit and validation](/examples/properties/spin/README.md#native-spin).
 
-```{include} ../../../examples/properties/spin/README.md
----
-start-after: <!-- spin-native -->
-end-before: <!-- /spin-native -->
----
-```
-
-This example uses native spin with DPA4C Nano. The test writes 32 atomic
-force rows in `spin-native/check.fr.out` and 16 magnetic force rows in
-`spin-native/check.fm.out`, one per nickel. Each row pairs the three
-reference components with the three predictions.
+This example uses native spin with DPA4C Nano. Over 31 validation frames,
+expect 992 spatial force vectors in `spin-native/check.fr.out` and 496
+comparable magnetic force vectors in `spin-native/check.fm.out`, one per
+nickel per frame. Both files retain all 992 original slots. Select
+`compared=1` and check the three reference and prediction components.
 
 To try virtual sites with SE-A, replace `native` with `virtual` in both
 commands. The input `properties/spin/virtual.json` uses the same data and
 a nickel displacement scale of 0.314 Å/$\mu_B$.
 
-For [Python inference](../../inference/python.md), pass the moments as
-`spin` to `DeepPot.eval`. For ordinary frame outputs, the return order is
-energy, force, virial, magnetic force and magnetic mask. The last two arrays
-have shapes `(nframes, natoms, 3)` and `(nframes, natoms, 1)`. Use the mask
-to select magnetic rows when comparing to the test detail file.
+For [Python inference](../../inference/python.md), put the moments in
+`AtomicFrames.conditions` under `spin`. Request `force_mag` from the
+session. The magnetic forces have shape `(nframes, natoms, 3)` in eV/μB.
+Select sites with `result.valid("force_mag")`, a boolean array with
+shape `(nframes, natoms)`. Compare with the magnetic rows in the detail file.
 
 ## Frame charge and spin multiplicity
 

@@ -13,7 +13,7 @@ DPA4.5 neutral-singlet default.
 
 ```sh
 dp train training/nonperiodic/input.json -o nonperiodic.out.json &&
-dp test -m nonperiodic/model.ckpt-2.pt -s datasets/combustion -n 1
+dp test -m nonperiodic/model.ckpt-2.pt -s datasets/combustion
 ```
 
 [The DPA4C Nano input](input.json) uses `mixed:4` to draw four frames
@@ -21,7 +21,8 @@ per batch. The three systems have equal sampling probabilities and
 contain 7, 8 and 10 atoms per frame. A batch can include more than one
 atom count. Check that the training summary lists all three systems with
 periodicity disabled. The test should report finite energy and force
-errors on the first frame of each system.
+errors across 2,062 frames (1,562, 15 and 485 for 7, 8 and 10 atoms,
+respectively).
 
 The data are a small subset from J. Zeng, L. Cao, M. Xu et al.,
 [Complex reaction processes in combustion unraveled by neural network-based molecular dynamics simulation](https://doi.org/10.1038/s41467-020-19497-z),

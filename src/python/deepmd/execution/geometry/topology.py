@@ -208,7 +208,7 @@ def active_topology_leaves(
     active = tuple(
         topology
         for topology in topologies
-        if not isinstance(topology, MeshGrid) or topology.has_spectral_modes()
+        if not isinstance(topology, MeshGrid) or topology.needs_geometry_gradients()
     )
     leaves = tuple(
         getattr(topology, name)

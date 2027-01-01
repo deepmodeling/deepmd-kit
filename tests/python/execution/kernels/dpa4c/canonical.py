@@ -100,14 +100,14 @@ def _check_radial_response(
     table[:, 4 * first : 4 * descriptor.channels] *= 0.5
     table[:, 4 * width + 2 * first : 4 * width + 2 * descriptor.channels] *= 0.5
     changed[radial] = table
-    # With five to eight types and no radial modes, the forward scan reads
-    # the basis while the force scan reads the direct table. Perturbing one
-    # operand tests the forward path alone.
-    expected = operator(*_to_cpu(changed))[1]
+    expected = operator(*_to_cpu(changed))
     for inputs, baseline in zip((low_rank, changed), baselines, strict=True):
-        atom_energy = operator(*inputs)[1]
-        _assert_close_at_scale(atom_energy.cpu(), expected, atol=2e-5, rtol=2e-5)
-        assert not torch.allclose(atom_energy, baseline)
+        values = operator(*inputs)
+        assert not torch.allclose(values[1], baseline)
+        # Perturbing just the active operand exposes a pullback that silently
+        # reads the other table, even when both certified tables agree.
+        for actual, reference in zip(values[1:5], expected[1:5], strict=True):
+            _assert_close_at_scale(actual.cpu(), reference, atol=2e-5, rtol=2e-5)
 
 
 def _check_fused(

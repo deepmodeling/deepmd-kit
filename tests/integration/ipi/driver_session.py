@@ -2,8 +2,6 @@
 """Run one dp_ipi process per socket test."""
 
 import json
-import os
-import signal
 import socket
 import subprocess
 import sys
@@ -15,7 +13,6 @@ from collections.abc import (
 from contextlib import (
     ExitStack,
     contextmanager,
-    suppress,
 )
 from dataclasses import (
     dataclass,
@@ -25,15 +22,18 @@ from pathlib import (
 )
 
 from ...cases.paths import (
+    REFERENCE,
     model_dir,
 )
 
+REFERENCE_FRAMES = REFERENCE / "pt_expt" / "trained.npz"
 
-def water_model() -> Path:
-    """Use the same generated water model as the native API tests."""
-    model = model_dir() / "deeppot_sea.pt2"
+
+def trained_model() -> Path:
+    """Use the trained C-N model shared with the SDK clients."""
+    model = model_dir() / "trained.pt2"
     if not model.is_file():
-        raise FileNotFoundError(f"Build deepmd_test_model_sea to generate {model}")
+        raise FileNotFoundError(f"Freeze the periodic C-N reference model to {model}")
     return model
 
 
@@ -64,7 +64,7 @@ class DriverSession:
 
 @contextmanager
 def driver_session(
-    names: Sequence[str] = ("O",), *, verbose: bool = False
+    names: Sequence[str] = ("C", "N"), *, use_unix: bool = True, verbose: bool = False
 ) -> Iterator[DriverSession]:
     """Close the connection after the test's last message, including deliberate EOF."""
     with ExitStack() as stack:
@@ -74,32 +74,33 @@ def driver_session(
             f"{len(names)}\ndp_ipi socket test\n"
             + "".join(f"{name} 0 0 0\n" for name in names)
         )
-        server = stack.enter_context(socket.socket(socket.AF_UNIX))
-        host = f"dpipi_{root.name}"
-        address = Path("/tmp") / f"ipi_{host}"
-        server.bind(str(address))
-        stack.callback(address.unlink, missing_ok=True)
+        server = stack.enter_context(
+            socket.socket(socket.AF_UNIX if use_unix else socket.AF_INET)
+        )
+        settings = {
+            "use_unix": use_unix,
+            "graph_file": str(trained_model()),
+            "coord_file": str(coordinate),
+            "atom_type": {"C": 0, "N": 1},
+        }
+        if verbose:
+            settings["verbose"] = True
+        if use_unix:
+            settings["host"] = f"dpipi_{root.name}"
+            address = Path("/tmp") / f"ipi_{settings['host']}"
+            server.bind(str(address))
+            stack.callback(address.unlink, missing_ok=True)
+        else:
+            server.bind(("127.0.0.1", 0))
+            settings["host"], settings["port"] = server.getsockname()
         server.listen(1)
         server.settimeout(30)
         config = root / "config.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "verbose": verbose,
-                    "use_unix": True,
-                    "port": 0,
-                    "host": host,
-                    "graph_file": str(water_model()),
-                    "coord_file": str(coordinate),
-                    "atom_type": {"O": 0, "H": 1} if "H" in names else {"O": 0},
-                }
-            )
-        )
+        config.write_text(json.dumps(settings))
         # Keep streams separate for INIT diagnostics without filling a pipe.
         stdout, stderr = root / "stdout", root / "stderr"
         process = subprocess.Popen(
             ["dp_ipi", str(config)],
-            start_new_session=True,
             stdout=stack.enter_context(stdout.open("w")),
             stderr=stack.enter_context(stderr.open("w")),
         )
@@ -112,12 +113,7 @@ def driver_session(
             session.returncode = process.wait(timeout=60)
         finally:
             if process.poll() is None:
-                # The Python entry point can spawn a separate native driver.
-                if os.name == "posix":
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                else:
-                    process.kill()
+                process.kill()
                 process.wait()
             out, err = stdout.read_text(), stderr.read_text()
             if (exc := sys.exception()) is not None:

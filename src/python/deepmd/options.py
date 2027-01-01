@@ -85,7 +85,7 @@ def validate_tasks(branches: Any) -> None:
     if not isinstance(branches, dict) or not branches:
         raise ValueError("model.model_dict must be a nonempty mapping of tasks.")
     for task, branch in branches.items():
-        if not isinstance(task, str) or not task or "." in task:
+        if not isinstance(task, str) or not task.strip() or "." in task:
             raise ValueError(
                 f"model.model_dict requires nonempty task names without dots, got {task!r}."
             )
@@ -116,21 +116,26 @@ class TaskSelection:
     name: str
     requested: str | None
 
+    @classmethod
+    def fixed(cls, name: str | None) -> "TaskSelection | None":
+        """Match an already selected task by its recorded name alone."""
+        return None if name is None else cls(name, name)
 
-type CheckpointHead = str | Literal[0] | TaskSelection | None
+
+type CheckpointHead = str | Literal[0] | None
 
 
 def resolve_task(branches: dict[str, Any], requested: str | None) -> TaskSelection:
     """Resolve an explicit name or alias, or the implicit Default branch."""
     aliases = task_aliases(branches)
-    if requested is None and DEFAULT_TASK_KEY not in aliases:
-        raise ValueError(f"Select a task from {list(branches)}.")
     name = DEFAULT_TASK_KEY if requested is None else requested
     if name in aliases:
         return TaskSelection(aliases[name], requested)
     folded = name.casefold()
     matches = {task for key, task in aliases.items() if key.casefold() == folded}
     if not matches:
+        if requested is None:
+            raise ValueError(f"Select a task from {list(branches)}.")
         raise ValueError(
             f"Unknown task {name!r}. Available task names and aliases are {list(aliases)}."
         )
@@ -152,19 +157,13 @@ def resolve_checkpoint_head(
 ) -> str | None:
     """Resolve a task name or alias, returning None for a single-task model.
 
-    A task selected from another definition constrains the identity of a
-    multi-task branch. A single-task source can be addressed by its
+    A single-task source can be addressed by its
     recorded task name or by ``Default``, both identifying the same weights.
     An omitted head selects the task named or aliased ``Default``.
     The value 0 explicitly selects the first recorded task in insertion order.
     When ``require_head`` is set, multi-task models require an explicit
     selection even if a Default alias exists.
     """
-    expected = None
-    if isinstance(head, TaskSelection):
-        if branches is None:
-            return None
-        expected, head = head.name, head.requested
     if require_head and branches is not None and head is None:
         raise ValueError(f"Select a task from {list(branches)}.")
     if head is not None and not isinstance(head, str):
@@ -183,12 +182,6 @@ def resolve_checkpoint_head(
             )
         return None
     name = resolve_task(branches, head).name
-    if expected is not None and name != expected:
-        alias = DEFAULT_TASK_KEY if head is None else head
-        raise ValueError(
-            f"Task {alias!r} selects {name!r} in the checkpoint and {expected!r} "
-            "in the configuration. Select a shared task name."
-        )
     if head is None:
         log.info("Using default head %s for multitask model.", name)
     return name

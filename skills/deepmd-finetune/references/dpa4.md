@@ -53,17 +53,17 @@ dp skills example water &&
 cd water &&
 export DEVICE=cpu &&
 dp train quickstart/dpa4.5.json -o source.out.json &&
-dp show dpa4.5/model.ckpt-2.pt descriptor fitting-net type-map --json &&
+dp show model.ckpt-2.pt descriptor fitting-net type-map --json &&
 mkdir downstream &&
 cp -R quickstart datasets downstream/ &&
 cd downstream &&
-dp train quickstart/dpa4.5.json --finetune ../dpa4.5/model.ckpt-2.pt --use-pretrain-script &&
-dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 0 &&
+dp train quickstart/dpa4.5.json --finetune ../model.ckpt-2.pt --use-pretrain-script &&
+dp test -m model.ckpt-2.pt -s datasets/water/tiny &&
 cd ..
 ```
 
 Verify the inherited architecture in `downstream/out.json`, both steps
-in `downstream/dpa4.5.out` and two frames in the test output. This checks transfer
+in `downstream/lcurve.out` and two frames in the test output. This checks transfer
 only. For your own input, retain the original `model.type` and
 task-level settings and select `--task NAME` for a multi-task source.
 The shared-task procedure in
@@ -90,9 +90,9 @@ cfg["training"].update(save_ckpt="experts/model.ckpt", disp_file="experts.out")
 with open("experts.json", "x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
-dp train experts.json --finetune dpa4.5/model.ckpt-2.pt --use-pretrain-script -o experts.out.json &&
+dp train experts.json --finetune model.ckpt-2.pt --use-pretrain-script -o experts.out.json &&
 dp moe-merge experts/model.ckpt-2.pt --elements O H --charge-spin 0 1 -o merged.pt &&
-dp test -m merged.pt -s datasets/water/tiny -n 0
+dp test -m merged.pt -s datasets/water/tiny
 ```
 
 Check `experts.out.json` for both `moe` sections. When inheriting an
@@ -134,7 +134,7 @@ ordered `type_map` and a single learned component. Set `model.spin.use_spin`
 for the magnetic elements. Choose `native:soc` or `native:nonsoc` for
 `model.spin.scheme` according to the reference calculations. DPA4 needs
 `descriptor.use_env_seed` enabled. Use `loss.type` equal to `ener_spin`
-and follow `dp skills read deepmd-interactions references/spin.md` for
+and follow `dp skills read deepmd-model references/spin.md` for
 the moments and magnetic force labels. Frame multiplicity alone cannot
 supply atomic moments. Native spin cannot be combined with
 `model.long_range`.
@@ -176,8 +176,8 @@ source checkpoint has the same filename under `dpa4.5/`. To export the
 merged experts instead, select `merged.pt` and use a separate output.
 
 ```bash
-dp freeze -c downstream/dpa4.5/model.ckpt-2.pt -o downstream/tuned.pt2 &&
-dp test -m downstream/tuned.pt2 -s datasets/water/tiny -n 0
+dp freeze -c downstream/model.ckpt-2.pt -o downstream/tuned.pt2 &&
+dp test -m downstream/tuned.pt2 -s datasets/water/tiny
 ```
 
 Use full neighborhoods. DPA4 and DPA4.5 do not support `--compress`.

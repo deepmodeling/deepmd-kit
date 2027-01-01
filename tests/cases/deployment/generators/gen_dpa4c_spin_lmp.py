@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate native-spin LAMMPS fixtures with and without frame/atom parameters."""
 
-from __future__ import (
-    annotations,
+from pathlib import (
+    Path,
 )
 
 from ...models.dpa4c import (
@@ -13,32 +13,19 @@ from ...models.dpa4c import (
 from ...paths import (
     model_dir,
 )
-from .gen_common import (
-    prepare_runtime,
-)
 from .native_spin import (
-    check_native_spin_metadata,
+    freeze_native_spin,
 )
 
 
-def export(cfg: dict, path: str) -> None:
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
-
+def export(cfg: dict, path: Path) -> None:
     data = {"model": native_spin_weights(cfg), "model_def_script": cfg}
-    print(f"Exporting {path}")  # noqa: T201
-    export_model_record(path, data, do_atomic_virial=True, lower_kind="graph")
-    metadata = check_native_spin_metadata(path, [], message_passing=False)
-    for key in ("fparam", "aparam"):
-        assert metadata[f"dim_{key}"] == cfg["fitting_net"].get(f"numb_{key}", 0)
-    assert metadata["dim_chg_spin"] == 0
+    freeze_native_spin(data, path)
 
 
 if __name__ == "__main__":
-    prepare_runtime()
     directory = model_dir(create=True)
-    export(native_spin_config(), str(directory / "deeppot_dpa4c_spin_lmp.pt2"))
+    export(native_spin_config(), directory / "deeppot_dpa4c_spin_lmp.pt2")
     params = native_spin_config()
     params["fitting_net"].update(numb_fparam=2, numb_aparam=1)
-    export(params, str(directory / "deeppot_dpa4c_spin_lmp_params.pt2"))
+    export(params, directory / "deeppot_dpa4c_spin_lmp_params.pt2")

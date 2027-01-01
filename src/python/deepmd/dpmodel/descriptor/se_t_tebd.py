@@ -152,6 +152,9 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
 
     _angular_matrix = staticmethod(angular_matrix)
 
+    # Only the angular channels enter the three-body dot products.
+    _vacancy_channels = slice(1, None)
+
     def __init__(
         self,
         rcut: float,

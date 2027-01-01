@@ -8,20 +8,19 @@ or to run molecular dynamics.
 Install DeePMD-kit
 ------------------
 
-Use Python 3.13 or later with PyTorch 2.13.x or 2.14.x. For a released
-wheel, start with a fresh Python 3.13 environment. Pip installs the
-PyTorch version that matches the wheel.
+Start with a fresh Python 3.13 environment. For a published
+general-purpose wheel, run
 
 .. code-block:: bash
 
-   python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
-   dp --version
+   python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5' &&
+   python -m pip check &&
+   dp --version &&
+   python -m deepmd --version &&
+   dp skills list
 
-If no 4.x wheel matches your platform, check out the source and run
-``python -m pip install .`` from the repository root.
-See :doc:`installation <install/index>` for build requirements, GPU support
-and simulation software. For a supplied wheel, see
-:doc:`local and offline installation <install/easy-install>`.
+See :doc:`installation <install/index>` for device-specific packages,
+source builds, offline installation and simulation software.
 
 Check an existing potential
 ---------------------------
@@ -31,17 +30,17 @@ Start with a single-task energy checkpoint named ``model.pt`` and a
 
 .. code-block:: bash
 
-   dp show model.pt type-map
+   dp show model.pt --json
 
 Check the :doc:`element mapping <data/system>`. The model must cover
-every name in ``type_map.raw``, in any order. Without that file, the
-data must use the model's type indices.
+every element used in the data. When the data omit element names,
+the type indices must already follow the model's element order.
 
 .. code-block:: bash
 
-   dp test -m model.pt -s data -n 1
+   dp test -m model.pt -s data
 
-Check the errors on the first frame. To assess accuracy,
+Check the reported frame count and errors for each system. To assess accuracy,
 :doc:`test on independent structures <test/test>` that cover
 the conditions of interest. For a :doc:`pretrained model <model/selection/pretrained>`
 with multiple tasks, :doc:`select the task <model/selection/inspect>` before
@@ -53,35 +52,21 @@ Train from reference data
 Try the packaged example in a writable directory where ``water/`` does
 not exist. It runs offline.
 
-.. include:: ../examples/quickstart/README.md
-   :parser: myst
-   :start-after: <!-- water-get -->
-   :end-before: <!-- /water-get -->
+.. code-block:: bash
 
-.. include:: ../examples/quickstart/README.md
-   :parser: myst
-   :start-after: <!-- water-train -->
-   :end-before: <!-- /water-train -->
+   dp skills example water &&
+   cd water
 
-After two DPA4C Nano updates, check the element order and test the
-second checkpoint on the first training frame.
+Follow the :doc:`water example <getting-started/quick_start>` in
+``quickstart/README.md``. Train for two CPU updates and compare the
+checkpoint predictions with both 192-atom training frames. The example
+also covers restart and deployment. Use independent configurations to
+assess accuracy.
 
-.. include:: ../examples/quickstart/README.md
-   :parser: myst
-   :start-after: <!-- water-test -->
-   :end-before: <!-- /water-test -->
-
-Expect ``['O', 'H']``, one 192-atom frame and the following approximate
-root mean square errors on the CPU.
-
-.. include:: ../examples/quickstart/README.md
-   :parser: myst
-   :start-after: <!-- water-rmse -->
-   :end-before: <!-- /water-rmse -->
-
-Stay in ``water/`` to :ref:`repeat step 2 <water-restart>` and
-:ref:`compare predictions before and after export <water-export>`.
-Use independent structures to assess accuracy.
+Use the :doc:`operating guides <agent-skills>` to match an existing
+model or dataset to a command. The :doc:`example index <examples/README>`
+distinguishes the packaged water workflow from examples that require
+a source checkout.
 
 Plan a calculation
 ------------------
@@ -155,6 +140,32 @@ a pull request. Follow its repository links from the root of your checkout.
    cli
    env
    agent-skills
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Operating guides
+   :glob:
+   :hidden:
+
+   skills/*/SKILL
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Worked examples
+   :glob:
+   :hidden:
+
+   examples/README
+   examples/*/README
+   examples/*/*/README
+   examples/*/*/*/README
+   examples/training/water
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Troubleshooting and APIs
+   :hidden:
+
    troubleshooting/index
    python
    native

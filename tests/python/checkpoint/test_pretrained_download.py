@@ -153,7 +153,7 @@ def test_local_model_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.chdir(tmp_path)
     source = Path("water.pt")
     source.touch()
-    for suffix in (".dp", ".yaml", ".yml"):
+    for suffix in (".dp", ".pte", ".yaml", ".yml"):
         other = source.with_suffix(suffix)
         other.touch()
         with pytest.raises(ValueError, match="Unsupported model file"):

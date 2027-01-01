@@ -32,23 +32,14 @@ For the six-atom frame above, `coord.npy` and `force.npy` each have shape
 
 ## Import calculations and raw text
 
-```{include} ../../skills/deepmd-data/references/arrays.md
----
-start-after: '## Import calculations with dpdata'
-end-before: '## Vary the composition'
----
-```
+Use [dpdata to import calculations](/skills/deepmd-data/references/arrays.md#import-calculations-with-dpdata) or convert raw arrays. Keep a separate record of the frames accepted from each source.
 
 ## LMDB
 
 Run the DPA4.5 example from a fresh copy of `examples/`. It uses
 separate databases for training and validation in `datasets/water/lmdb/`.
 
-```{include} ../../examples/training/lmdb/README.md
----
-start-after: <!-- lmdb -->
----
-```
+Follow the [LMDB water example](/examples/training/lmdb/README.md).
 
 ### Write frame records
 
@@ -113,12 +104,7 @@ keys and index.
 
 ### Merge training databases for storage
 
-```{include} ../../skills/deepmd-data/references/lmdb.md
----
-start-after: '## Merge training databases for storage'
-end-before: '## Optional label index'
----
-```
+[Merge complete databases](/skills/deepmd-data/references/lmdb.md#merge-training-databases-for-storage) into a fresh destination. Check the frame counts and compare representative records with the original sources.
 
 The merger checks geometry, array encoding and the numeric types of
 energy, force and virial labels. Check task-specific label shapes with

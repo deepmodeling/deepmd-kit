@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Exercise selection, execution and verification through pytest's public hooks."""
+
+import json
+from pathlib import (
+    Path,
+)
+
+import pytest
+
+from tools.ci.gate import (
+    _verify_mpi,
+)
+from tools.ci.shards import (
+    Capacity,
+    Timings,
+    assign_shards,
+    run_suite,
+)
+from tools.ci.verify import (
+    verify_suite,
+)
+
+pytest_plugins = ("pytester",)
+
+
+def test_balance_whole_files_on_the_critical_path() -> None:
+    files = {"a": ["a1", "a2"], "b": ["b"], "c": ["c"], "d": ["d"]}
+    seconds = {"a1": 5, "a2": 4, "b": 8, "c": 4, "d": 3}
+    timings = Timings(seconds, setup=2)
+    assert assign_shards(files, timings, Capacity(2)) == [
+        ["a1", "a2", "d"],
+        ["b", "c"],
+    ]
+    single = [["a1", "a2", "b", "c", "d"]]
+    assert assign_shards(files, Timings({}), Capacity(4)) == single
+    assert assign_shards(files, timings, Capacity(2, queue=(0, 22))) == single
+    assert assign_shards(files, timings, Capacity(2, critical_path=27)) == single
+    costly = Timings(seconds, collection=10, variation=2)
+    assert assign_shards(files, costly, Capacity(2)) == single
+
+
+@pytest.fixture
+def suite(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, dict, dict]:
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    for name in ("GITHUB_OUTPUT", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+        monkeypatch.delenv(name, raising=False)
+    pytester.makeini("[pytest]\nmarkers =\n    cpu_ci\n    cuda_ci\n")
+    tests = pytester.path / "checks"
+    tests.mkdir()
+    (tests / "test_force.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('width', [8, 64], ids=['8', 'wide::64'])\n"
+        "def test_force(width: int) -> None: assert width > 0\n"
+    )
+    (pytester.path / "test_virial.py").write_text(
+        "import pytest\n"
+        "def test_virial() -> None: pass\n"
+        "@pytest.mark.cuda_ci\n"
+        "def test_device() -> None: pytest.fail('excluded')\n"
+    )
+    spec = {
+        "paths": ["checks/test_force.py", "test_virial.py"],
+        "exclude_markers": ["cuda_ci"],
+        "resource": "cpu",
+        "required": ["checks/test_force.py::test_force[wide::64]"],
+    }
+    plan = {
+        "revision": "abc",
+        "tree": "123",
+        "run_id": "45",
+        "attempt": "1",
+        "targets": {"portable": {"suites": {"science": spec}}},
+    }
+    artifact = {
+        "target": "portable",
+        "revision": plan["revision"],
+        "filename": "portable.whl",
+        "sha256": "1" * 64,
+    }
+    return pytester.path, plan, artifact
+
+
+def test_shard_evidence(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
+    """Verify both independent selections and all successful phase reports."""
+    root, plan, artifact = suite
+    job = (root, plan, artifact, "science")
+    (root / "checks/conftest.py").write_text(
+        "def pytest_collection_modifyitems(items: list) -> None: items.reverse()\n"
+    )
+    initial = tmp_path / "initial"
+    assert run_suite(*job, initial) == 0
+    collection = json.loads((initial / "assignment.json").read_bytes())
+    single = json.loads((initial / "report-1.json").read_bytes())
+    history = verify_suite(plan, artifact, collection, [single])["history"]
+    history["timings"]["seconds"] = dict.fromkeys(single["selected"], 30)
+    cache = tmp_path / "history.json"
+    cache.write_text(json.dumps(history))
+
+    split = tmp_path / "split"
+    assert run_suite(*job, split, history=cache, slots=2) == 0
+    assignment = json.loads((split / "assignment.json").read_bytes())
+    assert assignment["collected"] == collection["collected"]
+    assert not list(split.glob("report-*"))
+    reports = []
+    for shard in (1, 2):
+        output = split / str(shard)
+        assert run_suite(*job, output, assignment=assignment, shard=shard) == 0
+        reports.append(json.loads((output / f"report-{shard}.json").read_bytes()))
+    assert verify_suite(plan, artifact, assignment, reports)["passed"] == 3
+    first, second = reports
+    narrow, wide = sorted(first["selected"])
+    assert wide.endswith("[wide::64]")
+    phases = first["phases"]
+    swapped = [p | {"nodeid": narrow} if p["nodeid"] == wide else p for p in phases]
+    for invalid in (
+        [first],
+        [first, first],
+        [first | {"selected": [narrow, narrow]}, second],
+        [first | {"phases": swapped}, second],
+        [first | {"phases": phases[:-1]}, second],
+        [first | {"phases": [*phases, phases[0]]}, second],
+        [first | {"attempt": "2"}, second],
+        [first | {"elapsed": -1}, second],
+        [first | {"sha256": "2" * 64}, second],
+        [single, second],
+    ):
+        with pytest.raises(ValueError):
+            verify_suite(plan, artifact, assignment, invalid)
+
+    # A matching total cannot repair a corrupt assignment or reference list.
+    missing = {"checks/test_force.py": assignment["discovered"]["checks/test_force.py"]}
+    with pytest.raises(ValueError, match="files differ"):
+        verify_suite(plan, artifact, assignment | {"discovered": missing}, reports)
+    changed = assignment | {"shards": [[narrow, narrow], second["selected"]]}
+    with pytest.raises(ValueError, match="partition"):
+        verify_suite(plan, artifact, changed, reports)
+    with pytest.raises(ValueError, match="different plan"):
+        verify_suite(plan | {"attempt": "2"}, artifact, assignment, reports)
+
+
+def test_missing_required_execution(
+    tmp_path: Path, suite: tuple[Path, dict, dict]
+) -> None:
+    """An ordinary pass cannot compensate for a skipped required test or module."""
+    root, plan, artifact = suite
+    job = (root, plan, artifact, "science")
+    tests = root / "checks"
+    (tests / "conftest.py").write_text(
+        "import pytest\n"
+        "def pytest_runtest_setup(item: pytest.Item) -> None:\n"
+        "    if item.nodeid.endswith('[wide::64]'):\n"
+        "        pytest.skip('missing device')\n"
+    )
+    with pytest.raises(ValueError, match="setup skipped"):
+        run_suite(*job, tmp_path / "skipped")
+    (tests / "test_unavailable.py").write_text(
+        "import pytest\npytest.skip('missing dependency', allow_module_level=True)\n"
+    )
+    plan["targets"]["portable"]["suites"]["science"]["paths"].append(
+        "checks/test_unavailable.py"
+    )
+    output = tmp_path / "incomplete"
+    assert run_suite(*job, output) == pytest.ExitCode.USAGE_ERROR
+    assert not (output / "assignment.json").exists()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import pytest\n@pytest.mark.cuda_ci\n@pytest.mark.cpu_ci\ndef test_both() -> None: pass\n",
+        "def helper() -> None: pass\n",
+    ],
+    ids=["conflicting-markers", "empty-file"],
+)
+def test_unassigned_cases(
+    tmp_path: Path, suite: tuple[Path, dict, dict], source: str
+) -> None:
+    root, plan, artifact = suite
+    (root / "test_virial.py").write_text(source)
+    status = run_suite(root, plan, artifact, "science", tmp_path)
+    assert status == pytest.ExitCode.USAGE_ERROR
+    assert not (tmp_path / "assignment.json").exists()
+
+
+def test_collective_reports(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
+    """Equal node counts cannot compensate for a missing rank."""
+    root, plan, artifact = suite
+    suites = plan["targets"]["portable"]["suites"]
+    suites["mpi"] = suites.pop("science")
+    ranks = [tmp_path, *(tmp_path / f"rank-{i}" for i in range(1, 4))]
+    for directory in ranks:
+        assert run_suite(root, plan, artifact, "mpi", directory) == 0
+    _verify_mpi(plan, artifact, tmp_path)
+    for name in ("assignment.json", "report-1.json"):
+        (ranks[3] / name).write_bytes((ranks[1] / name).read_bytes())
+    with pytest.raises(ValueError, match="duplicate reports"):
+        _verify_mpi(plan, artifact, tmp_path)

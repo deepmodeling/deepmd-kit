@@ -45,7 +45,7 @@ from ...cases.paths import (
 )
 
 
-@pytest.mark.parametrize("args", [["--init-frz-model", "model.pte"], ["--force-load"]])
+@pytest.mark.parametrize("args", [["--init-frz-model", "model.pt2"], ["--force-load"]])
 def test_unsupported_training_options_fail_before_reading_input(
     args: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -59,9 +59,11 @@ def test_training_source_options_precede_file_access() -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
         run("missing.json", init_model="init", restart="restart")
     with pytest.raises(ValueError, match="--task requires"):
-        run("missing.json", model_branch="water")
+        run("missing.json", source_task="water")
+    with pytest.raises(ValueError, match="--task requires a nonempty"):
+        main(["train", "missing.json", "--finetune", "source.pt", "--task", ""])
     with pytest.raises(ValueError, match="--task requires"):
-        resolve_training({}, model_branch="water")
+        resolve_training({}, source_task="water")
     with pytest.raises(ValueError, match="--use-pretrain-script requires"):
         run("missing.json", use_pretrain_script=True)
     with pytest.raises(ValueError, match="--use-pretrain-script requires"):

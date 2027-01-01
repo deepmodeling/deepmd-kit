@@ -62,6 +62,7 @@ def _inputs(
     )
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 @pytest.mark.usefixtures("native_bf16")
 def test_bfloat16_fused_gate_uses_saved_scalars(
@@ -88,6 +89,7 @@ def test_bfloat16_fused_gate_uses_saved_scalars(
     assert torch.all(grad[..., 32] == 1.5)
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 @pytest.mark.usefixtures("native_bf16")
 def test_bfloat16_wide_gate_matches_forward() -> None:
@@ -118,6 +120,7 @@ def test_bfloat16_wide_gate_matches_forward() -> None:
     assert torch.all(scalar[..., 3] == 0)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     "lmax,focus,width,edges,gates,apply_alpha",
     [
@@ -151,6 +154,7 @@ def test_backward_matches_reference_without_mutation(
         torch.testing.assert_close(value, snapshot, atol=0, rtol=0)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     "with_weights,keep", [(False, False), (True, False), (False, True)]
 )
@@ -208,6 +212,7 @@ def test_reuse_only_without_weights_or_saved_state(
     assert (actual[3] is not None) is keep
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("dtype", "apply_alpha"),
     [(torch.float32, True), (torch.float16, False), (torch.bfloat16, True)],
@@ -284,6 +289,7 @@ def _differentiable_inputs(trainable_weights: tuple[bool, bool, bool]) -> list:
     ]
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize(
     ("output_index", "trainable_weights"),
     [
@@ -322,6 +328,7 @@ def test_backward_dispatch_protects_training(
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.parametrize("parity", [False, True])
 def test_fp16x3_rejects_finite_tail_error(
     monkeypatch: pytest.MonkeyPatch, parity: bool
@@ -383,6 +390,7 @@ def test_fp16x3_fallback_gradients() -> None:
     torch.testing.assert_close(gradients, reference, atol=1e-12, rtol=1e-12)
 
 
+@pytest.mark.cuda_ci
 @requires_triton
 def test_frozen_force_loss_second_derivative() -> None:
     """Compare gradients of a combined energy and force loss with frozen weights."""

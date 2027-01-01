@@ -5,6 +5,7 @@ from unittest import (
     mock,
 )
 
+import pytest
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
@@ -51,6 +52,7 @@ from deepmd.execution.runtime.target import (
 
 
 class TestEdgeEnergyDeriv(unittest.TestCase):
+    @pytest.mark.native_ci
     @unittest.skipUnless(
         frame_scalar_sum_available(),
         "the native frame scalar reduction is unavailable",
@@ -408,7 +410,7 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         box = torch.eye(3, dtype=coord.dtype, device=env.DEVICE)[None]
         atype = torch.zeros(N, dtype=torch.int64, device=env.DEVICE)
         physical = {
-            "mesh": build_mesh_grid(box, 0.25, coord),
+            "mesh": build_mesh_grid(box, 0.25, coord, n_node),
             "pairs": build_pair_graph(coord, n_node, atype),
         }
         direct = (
@@ -543,6 +545,7 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         torch.testing.assert_close(atomic, expected)
         torch.testing.assert_close(frame, expected.sum(0, keepdim=True))
 
+    @pytest.mark.cuda_ci
     @unittest.skipUnless(
         is_nvidia(env.DEVICE)
         and torch.cuda.is_available()

@@ -7,20 +7,24 @@ from ...paths import (
     DEPLOYMENT_INPUTS,
     model_dir,
 )
+from ...reference.weights import (
+    read_weights,
+)
 from ..expected import (
     write_expected_ref,
 )
 from .gen_common import (
-    prepare_runtime,
-    read_weights,
+    source_model,
 )
 
 
 def main() -> None:
-    prepare_runtime()
-
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd import (
+        deploy,
+        execution,
+    )
+    from deepmd.device import (
+        resolve_device,
     )
 
     from ..case import (
@@ -29,12 +33,19 @@ def main() -> None:
 
     directory = model_dir(create=True)
     data = read_weights(DEPLOYMENT_INPUTS / "deeppot_sea.json")
-    # The traced derivatives and output signature depend on the request.
-    for name, atomic in (
-        ("deeppot_sea.pt2", True),
-        ("deeppot_sea_no_atomic_virial.pt2", False),
-    ):
-        export_model_record(str(directory / name), data, do_atomic_virial=atomic)
+    model = source_model(data)
+    deploy.freeze(model, directory / "deeppot_sea.pt2")
+    request = execution.Request(outputs=("energy", "force", "virial", "atom_energy"))
+    deploy.freeze(
+        model,
+        directory / "deeppot_sea_no_atomic_virial.pt2",
+        entries=((request, execution.Target(resolve_device())),),
+    )
+
+    # The masked driver excludes the coincident pair in the MPI deviation test.
+    data["model"]["pair_exclude_types"] = [[0, 0]]
+    data["model_def_script"]["pair_exclude_types"] = [[0, 0]]
+    deploy.freeze(source_model(data), directory / "deeppot_sea_pairexcl.pt2")
 
     # The independent predictions retain the precision of the reference data.
     case = Case(DEPLOYMENT_EXPECTED / "deeppot-testcase.json")

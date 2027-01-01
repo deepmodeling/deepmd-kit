@@ -5,6 +5,7 @@ import dataclasses
 
 import numpy as np
 import torch
+from torch.fx.experimental import _config as symbolic_config
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
@@ -20,18 +21,11 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
 )
-from deepmd.execution.programs.archive import (
-    symbolic_shapes,
-)
 from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.export.inputs import (
-    TraceInputs,
-    graph_inputs,
 )
 
 from ....cases.data.neighbor_lists import (
@@ -40,11 +34,12 @@ from ....cases.data.neighbor_lists import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
-    export_save_load_and_compare,
-)
 from ...support.precision import (
     get_tols,
+)
+from ...support.tracing import (
+    export_save_load_and_compare,
+    graph_shapes,
 )
 
 RCUT = 2.2
@@ -299,19 +294,21 @@ class _DescriptorProgram(torch.nn.Module):
         return values, gradient, force
 
 
-def _trace_inputs(graph: NeighborGraph, types: torch.Tensor) -> TraceInputs:
-    return graph_inputs(GraphInputs.from_graph(graph, types, n_local=graph.n_node))
+def _trace_inputs(graph: NeighborGraph, types: torch.Tensor) -> GraphInputs:
+    return GraphInputs.from_graph(graph, types, n_local=graph.n_node)
 
 
 def check_export(descriptor: torch.nn.Module, precision: str) -> None:
     set_statistics(descriptor)
     graph, types = sample_graph(descriptor.eval(), precision)
     sample = _trace_inputs(graph, types)
-    program = _DescriptorProgram(descriptor, sample.selection_limit)
-    module = torch.export.export(program, sample.args).module()
+    limit = graph.selection.limit if graph.selection is not None else None
+    program = _DescriptorProgram(descriptor, limit)
+    args = sample.tensor_args(magnetic=False)
+    module = torch.export.export(program, args).module()
     rtol, atol = get_tols(precision)
     torch.testing.assert_close(
-        module(*sample.args),
+        module(*args),
         descriptor.call_graph(graph, types)[:2],
         rtol=rtol,
         atol=atol,
@@ -320,15 +317,17 @@ def check_export(descriptor: torch.nn.Module, precision: str) -> None:
 
 def check_gradient_trace(
     descriptor: torch.nn.Module, *, full: bool = False, atol: float = 1e-12
-) -> tuple[_DescriptorProgram, TraceInputs, tuple[torch.Tensor, ...]]:
+) -> tuple[_DescriptorProgram, GraphInputs, tuple[torch.Tensor, ...]]:
     """Check the concrete FX trace of features and their coordinate derivatives."""
     graph, types = sample_graph(descriptor.eval(), "float64", full=full)
     sample = _trace_inputs(graph, types)
-    program = _DescriptorProgram(descriptor, sample.selection_limit)
+    limit = graph.selection.limit if graph.selection is not None else None
+    program = _DescriptorProgram(descriptor, limit)
+    args = sample.tensor_args(magnetic=False)
 
-    eager = program.gradients(*sample.args)
-    traced = make_fx(program.gradients)(*sample.args)
-    torch.testing.assert_close(traced(*sample.args), eager, rtol=0.0, atol=atol)
+    eager = program.gradients(*args)
+    traced = make_fx(program.gradients)(*args)
+    torch.testing.assert_close(traced(*args), eager, rtol=0.0, atol=atol)
     return program, sample, eager
 
 
@@ -338,22 +337,22 @@ def check_gradients(descriptor: torch.nn.Module, *, atol: float = 1e-12) -> None
     isolated = sample_graph(
         descriptor, "float64", coord=_COORD[:1, :1], atype=_ATYPE[:1, :1]
     )
-    with symbolic_shapes():
+    with symbolic_config.patch(backed_size_oblivious=True):
         loaded = export_save_load_and_compare(
             program.gradients,
-            sample.args,
+            sample.tensor_args(magnetic=False),
             eager,
-            sample.dynamic_shapes,
+            graph_shapes(sample),
             rtol=0.0,
             atol=atol,
-            extra_inputs=_trace_inputs(*isolated).args,
+            extra_inputs=_trace_inputs(*isolated).tensor_args(magnetic=False),
         )
 
     # A shorter nonempty frame must also preserve the coordinate derivatives.
     single = sample_graph(
         descriptor, "float64", coord=_COORD[:1, :4], atype=_ATYPE[:1, :4]
     )
-    args = _trace_inputs(*single).args
+    args = _trace_inputs(*single).tensor_args(magnetic=False)
     torch.testing.assert_close(
         loaded(*args), program.gradients(*args), rtol=0.0, atol=atol
     )

@@ -32,6 +32,8 @@ from deepmd.data.sources import (
     DataSelection,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 class TestComputeMinPairMarginSingle(unittest.TestCase):
     """Test minimum pair margin computation on a unit length scale."""

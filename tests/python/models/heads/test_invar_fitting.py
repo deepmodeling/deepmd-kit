@@ -19,7 +19,7 @@ from ....cases.models.fitting import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...export.export_helpers import (
+from ...support.tracing import (
     export_save_load_and_compare,
 )
 

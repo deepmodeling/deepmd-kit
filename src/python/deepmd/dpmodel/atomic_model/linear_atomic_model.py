@@ -19,7 +19,7 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    xp_softmax,
+    xp_stop_gradient,
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
@@ -49,7 +49,7 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
     has_periodic_topology,
-    segment_softmax,
+    segment_max,
     segment_sum,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
@@ -727,6 +727,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                     views=ranked,
                 )
             types = self._child_types(index, atype)
+            selection = child_graph.selection
+            if selection is not None and selection.first_atom_type is not None:
+                first = self._child_types(index, selection.first_atom_type)
+                child_graph = replace(
+                    child_graph, selection=replace(selection, first_atom_type=first)
+                )
             child_graph = apply_pair_exclusion(child_graph, types, model.pair_excl)
             inputs.append((child_graph, types))
         return inputs
@@ -1227,9 +1233,26 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """Use the wider child neighborhood, favoring the table for equal widths."""
         return 1 if self.models[1].get_nsel() >= self.models[0].get_nsel() else 0
 
-    def _switch_weights(self, sigma: Array, occupied: Array) -> list[Array]:
-        """Distinguish empty rows from occupied rows at zero weighted distance."""
-        xp = array_api_compat.array_namespace(sigma)
+    def _switch_weights(
+        self, distance: Array, valid: Array, center: Array, n_centers: int
+    ) -> list[Array]:
+        """Blend using the weighted distance relative to the nearest neighbor.
+
+        With d = r - r_min, the soft minimum is r_min + sum(p * d),
+        where p is proportional to exp(-d / alpha). Shifting both the logits
+        and the mean preserves the derivative for gaps as small as one ULP.
+        The choice of origin cancels algebraically and needs no gradient.
+        """
+        xp = array_api_compat.array_namespace(distance)
+        negative = xp.where(valid, -xp_stop_gradient(distance), -xp.inf)
+        nearest = -segment_max(negative, center, n_centers)
+        occupied = nearest != xp.inf
+        origin = xp.where(occupied, nearest, 0.0)
+        delta = xp.where(valid, distance - xp_take_rows(origin, center), 0.0)
+        weights = xp.where(valid, xp.exp(-delta / self.smin_alpha), 0.0)
+        norm = segment_sum(weights, center, n_centers)
+        moment = segment_sum(weights * delta, center, n_centers)
+        sigma = origin + moment / xp.where(occupied, norm, 1.0)
         weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)
         weight = xp.where(occupied, weight, xp.zeros_like(weight))[..., None]
         return [1 - weight, weight]
@@ -1241,15 +1264,9 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         vectors = graph.edge_vec
         if graph.selection is not None and graph.selection.displacements is not None:
             vectors = graph.selection.displacements
-        distance = pair_distances(vectors)
-        n_nodes = types.shape[0]
-        probability = segment_softmax(
-            -distance / self.smin_alpha, dst, n_nodes, mask=graph.edge_mask
+        return self._switch_weights(
+            pair_distances(vectors), graph.edge_mask, dst, types.shape[0]
         )
-        sigma = segment_sum(distance * probability, dst, n_nodes)
-        xp = array_api_compat.array_namespace(graph.edge_mask)
-        counts = segment_sum(xp.astype(graph.edge_mask, xp.int64), dst, n_nodes)
-        return self._switch_weights(sigma, counts > 0)
 
     def _compute_weight(
         self,
@@ -1260,17 +1277,18 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """Return the two interpolation weights with shape (nframes, nloc, 1)."""
         xp = array_api_compat.array_namespace(extended_coord, extended_atype)
         nlist = nlists_[self._switch_index()]
-        valid = nlist >= 0
-        occupied = xp.any(valid, axis=-1)
+        nf, nloc, width = nlist.shape
         distance = neighbor_distances(
             extended_coord, xp.maximum(nlist, xp.zeros_like(nlist))
         )
-        # Shift before exponentiation even for a single very distant neighbor.
-        # Empty rows require finite logits and contribute zero distance.
-        distance = xp.where(valid, distance, xp.zeros_like(distance))
-        if self.get_nsel() > 0:
-            logits = xp.where(valid, -distance / self.smin_alpha, -xp.inf)
-            logits = xp.where(occupied[..., None], logits, 0.0)
-            distance = distance * xp_softmax(logits)
-        sigma = xp.sum(distance, axis=-1)
-        return self._switch_weights(sigma, occupied)
+        centers = xp.arange(
+            nf * nloc, dtype=xp.int64, device=array_api_compat.device(nlist)
+        )
+        center = xp.broadcast_to(centers[:, None], (nf * nloc, width))
+        weights = self._switch_weights(
+            xp.reshape(distance, (-1,)),
+            xp.reshape(nlist >= 0, (-1,)),
+            xp.reshape(center, (-1,)),
+            nf * nloc,
+        )
+        return [xp.reshape(w, (nf, nloc, 1)) for w in weights]

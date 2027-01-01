@@ -2,12 +2,15 @@
 import unittest
 
 import numpy as np
+import pytest
+import torch
 
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.dpmodel.neighbor.graph import (
     edge_env_mat,
+    edge_force_virial,
     from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.graph.env import (
@@ -16,6 +19,15 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     mixed_slots,
     vacant_rows,
+)
+from deepmd.execution.kernels.graph.edge_force_virial import (
+    edge_force_virial as native_response,
+)
+from deepmd.execution.runtime.cxx_op import (
+    has_op,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
 )
 
 
@@ -119,3 +131,94 @@ class TestEdgeEnvMat(unittest.TestCase):
         np.testing.assert_allclose(extra, dense[0, owner, first])
         np.testing.assert_array_equal(first, np.tile([1, 3, 4], self.nloc))
         np.testing.assert_array_equal(repeats, np.tile([1, 1, 2], self.nloc))
+
+
+@pytest.mark.native_ci
+@pytest.mark.skipif(
+    not has_op("edge_force_virial", DEVICE), reason="Requires native CSR reductions"
+)
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("components", [1, 4], ids=["radial", "angular"])
+def test_environment_response(dtype: torch.dtype, components: int) -> None:
+    """Trace slot statistics through forces, source virials and weight gradients."""
+    # A periodic self image strains with the box but cannot accelerate its
+    # owner. Both real neighbors sit beyond a long run of unoccupied slots.
+    width = 65536 if components == 1 else 5
+    positions = torch.tensor(
+        [[[0, 0, 0], [1, 0.5, 1], [0.25, -0.5, 0.125]]],
+        dtype=dtype,
+        device=DEVICE,
+        requires_grad=True,
+    )
+    owners = torch.tensor([[0, 1, 0]], device=DEVICE)
+    slots = owners.new_full((1, 2, width), -1)
+    slots[0, 0, 1] = 2
+    slots[0, :, -1] = owners.new_tensor([1, 0])
+    graph = from_dense_quartet(positions, slots, owners, compact=False, with_csr=True)
+    types = owners.new_tensor([1, 0])
+    edges, columns, _ = mixed_slots(graph, 2, preserve_holes=True)
+    assert columns.tolist() == [1, width - 1, width - 1]
+    mean = torch.arange(2 * width * components, device=DEVICE, dtype=dtype)
+    mean = (mean.reshape(2, width, components) % 17) / 8
+    scale = 0.5 + mean
+    rows = slot_env_mat(
+        graph,
+        types,
+        edges,
+        columns,
+        mean,
+        scale,
+        2.0,
+        1.0,
+        0.0,
+        precision="float64" if dtype == torch.float64 else "float32",
+        radial_only=components == 1,
+    )
+    weights = torch.linspace(-0.8, 1.0, 3 * components, device=DEVICE, dtype=dtype)
+    weights = weights.reshape_as(rows.env).requires_grad_()
+    (gradient,) = torch.autograd.grad(
+        rows.env, graph.edge_vec, weights, create_graph=True
+    )
+
+    # Two reciprocal edges have length 1.5 at the switch midpoint. Its
+    # exact value and derivative are 1/2 and -15/8. The self image is inside
+    # the unsmoothed radius. Only first geometric derivatives enter the loss.
+    vectors = positions.new_tensor([[0.25, -0.5, 0.125], [1, 0.5, 1], [-1, -0.5, -1]])
+    vectors.requires_grad_()
+    length = vectors.norm(dim=1, keepdim=True)
+    switch = torch.cat((length.new_ones((1, 1)), 0.5 - 1.875 * (length[1:] - 1.5)))
+    raw = torch.cat((1 / length, vectors / length.square()), dim=1)[:, :components]
+    offsets = torch.stack((mean[1, 1], mean[1, -1], mean[0, -1]))
+    expected = (raw * switch - offsets) / (0.5 + offsets)
+    torch.testing.assert_close(rows.env, expected)
+    (g,) = torch.autograd.grad(expected, vectors, weights, create_graph=True)
+    force = torch.stack((g[1] - g[2], g[2] - g[1]))
+    work = -g[:, :, None] * vectors[:, None, :]
+    atomic = torch.stack((work[0] + work[2], work[1]))
+    reference = force, atomic, atomic.sum(0, keepdim=True)
+    args = gradient, graph.edge_vec, graph.edge_index, graph.edge_mask
+    native = native_response(
+        gradient.detach(),
+        graph.edge_vec.detach(),
+        graph.edge_index,
+        graph.edge_mask,
+        graph.destination_order,
+        graph.destination_row_ptr,
+        graph.source_order,
+        graph.source_row_ptr,
+        graph.n_node,
+        positions.new_empty(0),
+        2,
+        True,
+    )
+    actual = edge_force_virial(*args, graph.n_node, node_capacity=2)
+    torch.testing.assert_close(native[:3], reference)
+    torch.testing.assert_close(actual, reference)
+    probes = [
+        torch.arange(v.numel(), device=DEVICE, dtype=dtype).reshape_as(v)
+        for v in reference
+    ]
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, weights, probes),
+        torch.autograd.grad(reference, weights, probes),
+    )

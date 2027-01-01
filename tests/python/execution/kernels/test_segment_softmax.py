@@ -22,7 +22,7 @@ from .conditioning import (
     deviations,
 )
 
-pytestmark = pytest.mark.usefixtures("triton_device")
+pytestmark = [pytest.mark.cuda_ci, pytest.mark.usefixtures("triton_device")]
 
 # ``(n_node, n_edge, n_channel)``: the deployed attention widths are one or two
 # focus streams times one to eight heads. The edge counts cover a dense

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <variant>
 #include <vector>
@@ -24,6 +25,7 @@ int parameter_column(const std::string& token, long long upper);
 
 struct TemperatureSource {
   std::string fix_id;
+  double factor;
 };
 
 using ParameterSource = std::variant<std::monostate,
@@ -33,6 +35,9 @@ using ParameterSource = std::variant<std::monostate,
 
 struct StepParameters {
   std::vector<double> frame, atomic;
+  std::vector<int64_t> charge_spin;
+  int first_atom_type = 0;  // One-based LAMMPS type shared by ensemble members.
+  int atomic_width = 0;
 };
 
 }  // namespace LAMMPS_NS

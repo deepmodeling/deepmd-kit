@@ -15,8 +15,9 @@ from typing import (
 )
 
 import pytest
-from check_reports import (
-    check,
+
+from tools.ci import (
+    shards,
 )
 
 
@@ -25,7 +26,6 @@ class _Selection:
 
     def __init__(self, comm: Any) -> None:
         self.comm = comm
-        self.count = 0
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         cases = tuple(item.nodeid for item in session.items)
@@ -34,7 +34,6 @@ class _Selection:
             raise pytest.UsageError(
                 f"MPI ranks collected different tests: {selections}"
             )
-        self.count = len(cases)
 
 
 def main() -> int:
@@ -57,15 +56,8 @@ def main() -> int:
             raise RuntimeError("border exchange requires one GPU per local rank")
         torch.cuda.set_device(local.rank)
 
-    from deepmd.execution.runtime.cxx_op import (
-        ENABLE_CUSTOMIZED_OP,
-    )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
-
-    if not ENABLE_CUSTOMIZED_OP or not bool(torch.ops.deepmd.enable_mpi()):
-        raise RuntimeError(f"the installed operators lack MPI support on {DEVICE}")
+    if gpu and not torch.distributed.is_nccl_available():
+        raise RuntimeError("the CUDA exchange requires NCCL")
     libraries = {
         Path(line.split()[-1]).resolve()
         for line in Path("/proc/self/maps").read_text().splitlines()
@@ -75,11 +67,10 @@ def main() -> int:
     if not libraries or any(lib.parent != prefix for lib in libraries):
         raise RuntimeError(f"expected MPI libraries under {prefix}, got {libraries}")
 
-    root = Path(__file__).resolve().parents[2]
     if gpu:
         probe = torch.ones(1, device="cuda")
         torch.cuda.synchronize()
-        assert probe.device == DEVICE, (world.rank, probe.device, DEVICE)
+        assert probe.device.index == local.rank, (world.rank, probe.device, local.rank)
         uuid = str(torch.cuda.get_device_properties(probe.device).uuid)
         placements = world.allgather((world.rank, probe.device.index, uuid))
         if len({device for _, _, device in placements}) != world.size:
@@ -91,25 +82,27 @@ def main() -> int:
         version = MPI.Get_library_version().rstrip("\x00")
         sys.stdout.write(f"{version} {libraries}\n")
 
-    markers = "mpi and mpi_cuda" if gpu else "mpi and mpi_cpu"
-    report = root / f"build/reports/mpi-{world.rank}.xml"
-    selection = _Selection(world)
-    status = pytest.main(
+    # One collective counts as one logical test. The root report supplies
+    # its duration and the other ranks retain independent phase records.
+    evidence = Path("evidence")
+    if world.rank:
+        evidence /= f"rank-{world.rank}"
+    return shards.main(
         [
-            "-q",
-            "-rs",
-            "-p",
-            "no:cacheprovider",
-            f"--junitxml={report}",
-            "-m",
-            markers,
-            str(root / "tests/integration/mpi"),
+            "test",
+            "--plan",
+            "plan.json",
+            "--target",
+            os.environ["TARGET"],
+            "--artifact",
+            os.environ["WHEEL"],
+            "--suite",
+            "mpi",
+            "--output",
+            str(evidence),
         ],
-        plugins=[selection],
+        plugins=(_Selection(world),),
     )
-    if status == 0:
-        check(report, count=selection.count, strict=True)
-    return int(status)
 
 
 if __name__ == "__main__":

@@ -201,15 +201,14 @@ def periodic_interaction_args() -> list[Argument]:
     )
     doc_k_grid_mode = (
         "Choose how to evaluate the reciprocal sum during training.\n\n"
-        "- ``pme`` (default for periodic models) sizes the mesh from the batch "
-        "cells and ``pme_spacing``.\n"
+        "- ``pme`` (default for periodic models) sizes the mesh independently "
+        "for each frame from its cell and ``pme_spacing``.\n"
         "- ``ragged`` enumerates wave vectors up to each frame's cutoff, so the "
         "number of points varies by batch.\n"
         "- ``fixed`` shares one grid sized from periodic samples or "
         "``k_grid_bounds``. If a frame needs points outside the grid, they "
         "are omitted and a warning is issued.\n\n"
-        "Both ``pme`` and ``fixed`` require ``periodic: true``. Frozen models use "
-        "a mesh for each periodic frame regardless of the training mode."
+        "Both ``pme`` and ``fixed`` require ``periodic: true``."
     )
     doc_k_grid_bounds = (
         "Per-axis bounds for ``k_grid_mode: fixed``. Provide three nonnegative "

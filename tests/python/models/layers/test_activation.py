@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compare activation values and first derivatives across array namespaces."""
+"""Compare activation values and derivatives across array namespaces."""
 
 import math
 
@@ -58,6 +58,33 @@ def test_activation(name: str) -> None:
     eps = 1e-6
     numeric = (reference(probe + eps) - reference(probe - eps)) / (2 * eps)
     np.testing.assert_allclose(to_numpy_array(gradient), numeric, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_gelu_curvature(dtype: torch.dtype) -> None:
+    """Compare the tanh GELU force pullback with its logistic form."""
+    x = torch.tensor(
+        [-8, -3, -1, -0.5, -(2**-12), 0, 2**-12, 0.5, 1, 3, 8],
+        device=DEVICE,
+        dtype=dtype,
+        requires_grad=True,
+    )
+    upstream = torch.linspace(-0.75, 0.5, x.numel(), device=DEVICE, dtype=dtype)
+    direction = torch.linspace(0.25, -1, x.numel(), device=DEVICE, dtype=dtype)
+
+    def derivatives(y: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        (gradient,) = torch.autograd.grad(y, x, upstream, create_graph=True)
+        (curvature,) = torch.autograd.grad(gradient, x, direction)
+        return y, gradient, curvature
+
+    expected = x * torch.sigmoid(2 * math.sqrt(2 / math.pi) * (x + 0.044715 * x**3))
+    tol = 16 * torch.finfo(dtype).eps
+    torch.testing.assert_close(
+        derivatives(get_activation_fn("gelu")(x)),
+        derivatives(expected),
+        atol=tol,
+        rtol=tol,
+    )
 
 
 @pytest.mark.parametrize(

@@ -62,6 +62,8 @@ _GPU = pytest.mark.skipif(
     not is_nvidia(backend_device_type()) or not op_available(),
     reason="CUDA and the compiled DPA4C operator are required",
 )
+_CPU_MARKS = (pytest.mark.native_cpu_ci, _CPU)
+_GPU_MARKS = (pytest.mark.cuda_ci, _GPU)
 
 
 def _require_cuda_shape(descriptor: DescrptDPA4C) -> None:

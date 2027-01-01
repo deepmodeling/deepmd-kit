@@ -27,15 +27,6 @@ from deepmd.dpmodel.descriptor.hybrid import (
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.neighbor.graph.selection import (
-    needs_ranked_view,
-)
-from deepmd.dpmodel.precision import (
-    RESERVED_PRECISION_DICT,
-)
-from deepmd.dpmodel.serialization import (
-    CANONICAL_LOWER_KIND,
-)
 from deepmd.execution.runtime.communication import (
     supports_exchange,
 )
@@ -131,45 +122,6 @@ class ModelParts(NamedTuple):
                 "to fold the state into the model constants"
             )
         return None
-
-
-def graph_edge_dtype(model: Any, lower_kind: str) -> str:
-    """Precision in which the deployed descriptor takes endpoint differences."""
-    if lower_kind == CANONICAL_LOWER_KIND:
-        return "float32"
-    if model_uses_bounded_neighbors(model):
-        # A molecular graph with no local edges carries an empty view of
-        # the input positions, independent of the network precision.
-        atomic = model.atomic_model
-        precision = (
-            atomic.ranked_edge_precision() if needs_ranked_view(atomic) else None
-        )
-        return precision or RESERVED_PRECISION_DICT[model.global_np_float_precision]
-    return str(model.atomic_model.graph_edge_dtype())
-
-
-def model_supports_embedding(model: Any) -> bool:
-    """Check that the selected learned term supplies all three embeddings."""
-    from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-        learned_atomic_models,
-    )
-
-    if model.has_spin() or not getattr(model, "embedding_enabled", True):
-        return False
-    atomic = model.atomic_model
-    # A composition delegates to its first learned child. Its graph fitting
-    # returns the input of the output layer, even with no hidden layers.
-    # Token-level pretraining heads expose the descriptor alone.
-    learned = learned_atomic_models(atomic)
-    if not learned or not callable(
-        getattr(type(learned[0].fitting_net), "call_graph", None)
-    ):
-        return False
-    return (
-        atomic.supports_ranked_neighbors()
-        or atomic.requires_complete_frames()
-        or model.can_use_full_neighbors()
-    )
 
 
 def model_supports_ragged_batches(model: Any) -> bool:

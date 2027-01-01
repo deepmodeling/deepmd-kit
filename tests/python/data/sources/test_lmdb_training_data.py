@@ -9,6 +9,7 @@ from unittest.mock import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.data.batch import (
     next_training_batch,
@@ -36,6 +37,8 @@ from ....cases.data.lmdb import (
     write_mixed_lmdb,
     write_training_lmdb,
 )
+
+pytestmark = pytest.mark.cpu_ci
 
 
 class TestLmdbTrainingData(unittest.TestCase):

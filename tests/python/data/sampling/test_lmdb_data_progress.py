@@ -57,6 +57,8 @@ from ...support.lmdb import (
     phantom_hessians,
 )
 
+pytestmark = pytest.mark.cpu_ci
+
 
 def _system(path: str, **kwargs: Any) -> LmdbDataSystem:
     options = {"batch_size": 2, "seed": 7, "num_workers": 0, **kwargs}

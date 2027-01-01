@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Native-spin system setup and MPI evaluation of both spin pair styles."""
+"""Native-spin system setup and MPI evaluation with dpa4spin."""
 
 from __future__ import (
     annotations,
@@ -36,7 +36,6 @@ def main() -> None:
     parser.add_argument("--virial", action="store_true")
     parser.add_argument("--partition", choices=["empty"])
     parser.add_argument("--processors", required=True)
-    parser.add_argument("--pair-style", choices=("deepspin", "dpa4spin"), required=True)
     args = parser.parse_args()
     assert (
         np.prod([int(size) for size in args.processors.split()]) == MPI.COMM_WORLD.size
@@ -44,7 +43,7 @@ def main() -> None:
 
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.command(f"processors {args.processors}")
-        lmp.commands_list(spin_commands(args.DATAFILE, args.MODEL, args.pair_style))
+        lmp.commands_list(spin_commands(args.DATAFILE, args.MODEL, "dpa4spin"))
         if args.virial:
             lmp.command("compute virial all centroid/stress/atom NULL pair")
         lmp.command("run 0")

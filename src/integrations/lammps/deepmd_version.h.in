@@ -1,7 +1,0 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
-#pragma once
-
-#define STR_GIT_SUMM "@LMP_GIT_SUMM@"
-#define STR_GIT_HASH "@LMP_GIT_HASH@"
-#define STR_GIT_BRANCH "@LMP_GIT_BRANCH@"
-#define STR_GIT_DATE "@LMP_GIT_DATE@"

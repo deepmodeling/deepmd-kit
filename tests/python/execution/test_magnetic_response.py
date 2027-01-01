@@ -102,7 +102,7 @@ def test_coincident_sites_and_shared_moments() -> None:
     request = execution.Request(
         ("force", "force_mag"), parameter_gradients=("force_mag",)
     )
-    evaluate = execution.bind(model, request, coord.device)
+    evaluate = execution.bind(model, request, execution.Target(coord.device))
     with pytest.raises(ValueError, match="spin"):
         evaluate(AtomicFrames(coord, types[0]))
     output = evaluate(frames)
@@ -142,7 +142,7 @@ def test_candidates_cover_both_displaced_sites() -> None:
     evaluate = execution.bind(
         model,
         execution.Request(("energy", "force", "force_mag", "virial")),
-        positions.device,
+        execution.Target(positions.device),
     )
     direct = evaluate(frames)
     short = with_candidates(evaluate, *build_candidates(frames, 4.0))(frames)

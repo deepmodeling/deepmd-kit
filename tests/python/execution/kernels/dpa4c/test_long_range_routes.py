@@ -32,6 +32,8 @@ from .support import (
     _cuda_kernel_names,
 )
 
+pytestmark = [pytest.mark.cuda_ci, REQUIRES_CANONICAL]
+
 #: Bit widths of the template parameters of a fused fitting shape in its route
 #: key (FusedShape::key of graph_fitting.cu), from the lowest bit up.
 _SHAPE_KEY_FIELDS = (9, 6, 6, 6, 6, 6, 6, 6, 7, 4)
@@ -210,7 +212,6 @@ def _shapes(kernels: list[str], width: int) -> list[str]:
     return [k for k in kernels if f"FusedShape<{width}," in k]
 
 
-@REQUIRES_CANONICAL
 def test_every_network_route_returns_the_bits_of_the_rules(route_report: dict) -> None:
     """Each route preserves the rule result without affecting the other network."""
     from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
@@ -235,7 +236,6 @@ def test_every_network_route_returns_the_bits_of_the_rules(route_report: dict) -
         )
 
 
-@REQUIRES_CANONICAL
 def test_charge_routes_can_differ_between_tiles_and_tail(route_report: dict) -> None:
     """The two full tiles and the short tail can take different routes."""
     from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
@@ -257,7 +257,6 @@ def test_charge_routes_can_differ_between_tiles_and_tail(route_report: dict) -> 
         )
 
 
-@REQUIRES_CANONICAL
 @pytest.mark.parametrize(
     ("charge_width", "charge_supported"), [(64, True), (96, True), (64, False)]
 )

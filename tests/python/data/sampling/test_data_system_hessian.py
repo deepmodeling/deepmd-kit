@@ -33,7 +33,7 @@ from ....cases.data.columns import (
     write_system,
 )
 
-pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
 NATOMS = (2, 3)
 NFRAMES = 2

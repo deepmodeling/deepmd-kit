@@ -38,6 +38,7 @@ from .support import (
 )
 
 
+@pytest.mark.cpu_ci
 def test_radial_table_interpolates_with_continuous_curvature() -> None:
     """Check the radial map and the first two derivatives at every interior knot."""
     descriptor = _build_descriptor(64, device="cpu")
@@ -100,6 +101,7 @@ def _channel_coefficients(table: torch.Tensor, width: int) -> torch.Tensor:
     return torch.cat([quartets, pairs], dim=-1)
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes"),
     [(64, 2, 0), (128, 3, 4)],
@@ -153,6 +155,7 @@ def test_low_rank_table_reconstructs_the_radial_table(
     torch.testing.assert_close(expanded / scale, scalar / scale, atol=1e-5, rtol=0)
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("channels", "lmax", "spin_mode", "basis"),
     [(64, 2, None, 32), (128, 3, "exchange", 64)],
@@ -176,6 +179,7 @@ def test_full_rank_radial_map_keeps_the_direct_table(
     assert basis_matrix.numel() == 0
 
 
+@pytest.mark.cpu_ci
 def test_low_rank_table_checks_between_knots() -> None:
     """Constant values and zero slopes can hide independent curvatures."""
     descriptor = _build_descriptor(64, device="cpu")
@@ -191,6 +195,7 @@ def test_low_rank_table_checks_between_knots() -> None:
     assert basis.numel() == matrix.numel() == 0
 
 
+@pytest.mark.cpu_ci
 def test_coarse_knots_keep_the_direct_table() -> None:
     """Knots too few to determine the basis leave the direct table in place.
 
@@ -207,6 +212,7 @@ def test_coarse_knots_keep_the_direct_table() -> None:
     assert basis_matrix.numel() == 0
 
 
+@pytest.mark.cpu_ci
 def test_unfolded_mode_counts_keep_the_direct_table() -> None:
     """A descriptor with more modes than the folded scans carry keeps none.
 
@@ -222,6 +228,7 @@ def test_unfolded_mode_counts_keep_the_direct_table() -> None:
     assert basis_matrix.numel() == 0
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize("after_compression", [False, True], ids=["initial", "refresh"])
 def test_output_calibration_matches_uncompressed_descriptor(
@@ -250,6 +257,7 @@ def test_output_calibration_matches_uncompressed_descriptor(
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
+@pytest.mark.cpu_ci
 def test_compression_rejects_invalid_stride_before_freezing() -> None:
     descriptor = _build_descriptor(8, device="cpu")
     for stride in (0.0, -1.0, float("inf"), float("nan")):
@@ -258,6 +266,7 @@ def test_compression_rejects_invalid_stride_before_freezing() -> None:
         assert not descriptor.compress
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("spin_mode", [None, "exchange"])
 def test_block_records_match_the_snapshot(spin_mode: str | None) -> None:
     """The block count, profile and FP32 cutoffs determine the attention records."""
@@ -285,6 +294,7 @@ def test_block_records_match_the_snapshot(spin_mode: str | None) -> None:
     torch.testing.assert_close(restored.compress_blocks, descriptor.compress_blocks)
 
 
+@pytest.mark.cpu_ci
 def test_compression_info_matches_descriptor_cutoff() -> None:
     """Single-block deserialization and prefixed partial loads validate compress_info."""
     descriptor = _build_descriptor(8, device="cpu", n_blocks=1, rcut=3.0)
@@ -322,6 +332,7 @@ def test_compression_info_matches_descriptor_cutoff() -> None:
     assert restored._compression_scalars == original_scalars
 
 
+@pytest.mark.cpu_ci
 def test_coupling_layout_is_fixed_by_the_descriptor() -> None:
     """Equal table lengths do not guarantee valid component indices."""
     descriptor = _build_descriptor(32, 3, device="cpu")
@@ -340,6 +351,7 @@ def test_coupling_layout_is_fixed_by_the_descriptor() -> None:
     assert not torch.equal(descriptor.compress_coupling_entry, entries)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_descriptor_compression_routing_and_serialization(
     monkeypatch: pytest.MonkeyPatch,
@@ -360,6 +372,7 @@ def test_descriptor_compression_routing_and_serialization(
         descriptor.train()
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     monkeypatch: pytest.MonkeyPatch,
@@ -424,6 +437,7 @@ def _build_charge_descriptor(
     return descriptor
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(("channels", "lmax", "radial_modes"), [(8, 2, 0), (128, 3, 4)])
 def test_charge_condition_folds_into_the_frozen_tables(
@@ -464,6 +478,7 @@ def test_charge_condition_folds_into_the_frozen_tables(
     assert not torch.allclose(actual, updated)
 
 
+@pytest.mark.cpu_ci
 def test_compression_requires_a_baked_charge_state() -> None:
     # Without a default there is no state to fold, and a snapshot that
     # silently evaluated the unconditioned tables would be a different model.
@@ -474,6 +489,7 @@ def test_compression_requires_a_baked_charge_state() -> None:
         descriptor.enable_compression(min_nbor_dist=0.5)
 
 
+@pytest.mark.cpu_ci
 def test_compression_rejects_float64_descriptor() -> None:
     descriptor = (
         DescrptDPA4C(
@@ -493,6 +509,7 @@ def test_compression_rejects_float64_descriptor() -> None:
         descriptor.enable_compression(min_nbor_dist=0.5)
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "bridged"),
@@ -529,6 +546,7 @@ def test_low_rank_table_matches_the_reference(
     )
 
 
+@pytest.mark.cuda_ci
 @_GPU
 def test_compressed_operator_reads_the_measured_density_floor() -> None:
     """The frozen floor is the option times the mass the descriptor measured."""

@@ -975,7 +975,7 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
     evaluate = execution.bind(
         model,
         execution.Request(("energy", "force"), parameter_gradients=("energy", "force")),
-        coord.device,
+        execution.Target(coord.device),
     )
 
     def parameter_gradients() -> tuple[torch.Tensor | None, ...]:

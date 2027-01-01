@@ -50,28 +50,32 @@ config["loss"] = {"type": "grid_density"}
 Path("density.json").write_text(json.dumps(config, indent=2))
 PY
 dp train density.json &&
-dp test -m model.ckpt-2.pt -s molecule -n 1 -d check
+dp test -m model.ckpt-2.pt -s molecule -d check
 ```
 
-The four data rows in `check.density.out.0` should pair the reference
-values 2, 1, 0.3 and 0 with predictions. A point with no neighbors is
+Check the eight rows of `check.density.out` by frame and point.
+Frame 0 uses labels 2, 1, 0.3 and 0. In frame 1
+the second label is 1.1. A point with no neighbors is
 still valid, even if its label is zero.
 
 ```bash
 python - <<'PY'
 import numpy as np
-from deepmd.infer import DeepDensity
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 grid = np.load("molecule/set.000/grid.npy")
 types = [0, 1, 1]
-with DeepDensity("model.ckpt-2.pt") as model:
-    full = model.eval(xyz, None, types, grid, grid_batch_size=None)
+frames = AtomicFrames(xyz, types, conditions={"grid": grid})
+with infer.open_session("model.ckpt-2.pt") as session:
+    full = session.predict(frames, outputs=("density",))["density"]
     order = np.array([2, 0, 3, 1])
     queries = grid.copy()
     queries[1] = grid[1, order]
-    result = model.predict(xyz, None, types, grid=queries, atomic=True, grid_batch_size=2)
-    rho, mask = result["density"], result["mask"]
+    permuted = AtomicFrames(xyz, types, conditions={"grid": queries})
+    result = session.predict(permuted, outputs=("density",), batch_size=1)
+    rho, mask = result["density"], result.valid("density")
     assert rho.shape == mask.shape == (2, 4)
     inverse = np.argsort(order)
     rho = np.stack([rho[0], rho[1, inverse]])
@@ -81,16 +85,10 @@ with DeepDensity("model.ckpt-2.pt") as model:
 PY
 ```
 
-The chunked call permutes only the second frame's queries. Restore the
-input order, check that every point is valid and compare the densities.
-
-`eval` returns one array with shape `(F, G)`. For a single frame you can
-pass grid coordinates with shape `(G, 3)`. For multiple frames supply the
-full frame axis, even for identical grids. Lower `grid_batch_size` from
-the default 4096 to limit points per frame in one call. The result keeps
-the input order. Use `rho[mask.astype(bool)]` to select
-included points. Apply the same mask to the references. An excluded
-query type removes its points from comparison.
+The second call evaluates one frame at a time. Only the second frame's
+points have changed order. Restore their original order and compare the
+densities with the first call. Use `rho[mask]` to select valid points
+and apply the same mask to the references.
 
 ## Interpret the errors
 

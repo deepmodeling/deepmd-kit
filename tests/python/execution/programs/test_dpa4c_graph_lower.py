@@ -38,14 +38,13 @@ from ....cases.models.dpa4c import (
     activate_blocks,
     native_spin_config,
 )
-from ...export.export_helpers import (
-    graph_example,
-    graph_from_sample,
-)
 from ...support.dpa4c_graph import (
     activate_charge_projection,
     charge_states,
     compact_sample,
+)
+from ...support.tracing import (
+    graph_example,
 )
 
 _GPU = pytest.mark.skipif(
@@ -447,12 +446,10 @@ def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
 def test_graph_force_loss_trains_descriptor() -> None:
     model = get_model(_config()).to(env.DEVICE).train()
     assert model.get_descriptor().uses_full_neighbors()
-    sample = graph_example(
+    inputs = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
     )
-    result = graph_from_sample(sample).evaluate(
-        model, {}, internal=True, do_atomic_virial=True
-    )
+    result = inputs.evaluate(model, {}, internal=True, do_atomic_virial=True)
     for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_c_redu"):
         assert torch.isfinite(result[key]).all(), key
     force = result["energy_derv_r"]
@@ -497,6 +494,7 @@ def test_linear_model_rejects_incompatible_neighborhoods() -> None:
         )
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize("index_dtype", [torch.uint32, torch.int64])
 def test_canonical_atom_virial_sums_to_frame(
@@ -544,14 +542,13 @@ def test_charge_state_is_per_frame() -> None:
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
     model = get_model(config).to(env.DEVICE).eval()
     activate_charge_projection(model)
-    sample = graph_example(
+    inputs = graph_example(
         model,
         nframes=2,
         nloc=7,
         dtype=torch.float64,
         device=env.DEVICE,
     )
-    inputs = graph_from_sample(sample)
 
     neutral, mixed = (
         inputs._replace(charge_spin=state).evaluate(model, {})["energy"]
@@ -561,6 +558,7 @@ def test_charge_state_is_per_frame() -> None:
     assert not torch.equal(neutral[1], mixed[1])
 
 
+@pytest.mark.native_ci
 @pytest.mark.skipif(
     not graph_compress.ef_op_available(),
     reason="the fused DPA4C energy-force operators are required",
@@ -576,11 +574,10 @@ def test_compressed_level_two_matches_autograd(
     model = get_model(_compressed_config(channels)).to(env.DEVICE).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    sample = graph_example(
+    inputs = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float32, device=env.DEVICE
     )
 
-    inputs = graph_from_sample(sample)
     sliced = inputs._replace(atype=inputs.atype.int().repeat_interleave(2)[::2])
 
     # CPU fusion is independent of the CUDA level. Disable only the end-to-end
@@ -602,6 +599,7 @@ def test_compressed_level_two_matches_autograd(
                 torch.testing.assert_close(actual[key], reference[key])
 
 
+@pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize("gate", [0.8, 0.0])  # active vs inactive spin gate
 def test_compressed_spin_lowers_match_autograd(

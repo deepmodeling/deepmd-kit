@@ -10,7 +10,10 @@ import numpy as np
 import pytest
 
 from deepmd.infer import (
-    DeepEval,
+    open_session,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from dpa_adapt import (
     MFTFineTuner,
@@ -79,9 +82,17 @@ def test_joint_training_and_evaluation(
     cells = np.tile((10 * np.eye(3)).ravel(), (3, 1))
     name = "property" if task == "property" else "DOWNSTREAM"
     assert selected.task == name
-    with DeepEval(trained.checkpoint.path, head=name) as model:
-        reference = model.eval(coords, cells, [0, 1], fparam=fparam)
-    expected = reference[0]
+    frames = AtomicFrames(
+        coords,
+        [0, 1],
+        pbc=True,
+        cell=cells.reshape(-1, 3, 3),
+        conditions={"fparam": fparam} if fparam is not None else {},
+    )
+    with open_session(trained.checkpoint.path, task=name) as model:
+        outputs = ("energy", "force", "virial") if task == "ener" else ("levels",)
+        reference = model.predict(frames, outputs=outputs)
+    expected = reference[selected.output].reshape(len(coords), -1)
     labels = coords[:, 1, :1]
     if task == "property":
         labels = np.hstack((2 * labels, 2 * labels + 1))
@@ -96,7 +107,9 @@ def test_joint_training_and_evaluation(
         selected.freeze(tmp_path / "downstream.pth")
     path = selected.freeze(destination=tmp_path / "downstream.pt2")
     assert path == tmp_path / "downstream.pt2"
-    with DeepEval(path) as frozen:
-        actual = frozen.eval(coords, cells, [0, 1], fparam=fparam)
-    for before, after in zip(reference, actual, strict=True):
-        np.testing.assert_allclose(after, before)
+    with open_session(path) as frozen:
+        assert frozen.task == selected.task
+        actual = frozen.predict(frames, outputs=outputs)
+    for key, before in reference.items():
+        np.testing.assert_allclose(actual[key], before)
+        np.testing.assert_array_equal(actual.valid(key), reference.valid(key))

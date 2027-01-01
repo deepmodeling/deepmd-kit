@@ -236,6 +236,7 @@ def test_coordinate_gradient_matches_finite_difference() -> None:
     )
 
 
+@pytest.mark.cuda_ci
 @pytest.mark.skipif(
     env.DEVICE.type != "cuda",
     reason="autocast only engages on CUDA",

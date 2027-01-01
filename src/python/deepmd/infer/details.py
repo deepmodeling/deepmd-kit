@@ -173,7 +173,8 @@ class Details:
         frame = np.asarray(selection.frame_indices)
         axes = spec.axes
         indices = {}
-        if spec.row_axis is not None:
+        row = spec.row_axis
+        if row is not None:
             offsets = result.row_offsets(name)
             sizes = (
                 np.full(len(frame), valid.shape[1], dtype=np.int64)
@@ -182,11 +183,11 @@ class Details:
             )
             frame = np.repeat(frame, sizes)
             offsets = np.cumsum(sizes) - sizes
-            kind = "point" if axes[0] == "point" else "slot"
+            kind = "point" if axes[row] == "point" else "slot"
             indices[kind] = np.arange(len(frame), dtype=np.int64) - np.repeat(
                 offsets, sizes
             )
-            axes = axes[1:]
+            axes = axes[:row] + axes[row + 1 :]
         if divisor is not None:
             valid = valid & (divisor > 0)
             compared = compared & valid
@@ -214,11 +215,18 @@ class Details:
         components = _components(axes)
         for kind in ("data", "pred"):
             names.extend(f"{kind}_{measure.field}{axis}" for axis in components)
-        prediction = result[name].reshape(-1, len(components))
+
+        def row_values(values: np.ndarray) -> np.ndarray:
+            if row:
+                axis = valid.ndim - 1
+                values = np.moveaxis(values, axis + row, axis)
+            return values.reshape(-1, len(components))
+
+        prediction = row_values(result[name])
         if reference is None:
             target = np.full_like(prediction, np.nan)
         else:
-            target = reference.values.reshape(prediction.shape)
+            target = row_values(reference.values)
             if not present.all():
                 target = np.where(present.reshape(-1, 1), target, np.nan)
         if divisor is not None:

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate long-range models and Python predictions for the native clients.
 
-Graph models use host-built pair lists or periodic meshes. The mesh topology
-reference is independent of export. Compressed DPA4C models use
-coordinates and cell data on NVIDIA GPUs (DP_VARIANT=cuda).
+Default and explicit charge states are distinct predictions. Compressed
+programs bind a single charge state at freeze time. Periodic programs
+retain the reciprocal method of the source unless PME is requested.
 
 The six atoms form groups separated by about 9 Å, beyond the descriptor
 cutoff. Finite systems compare the default and an explicit charge state.
@@ -14,8 +14,6 @@ a triclinic cell where the first group interacts across the boundary.
 
 import argparse
 import copy
-import dataclasses
-import os
 from pathlib import (
     Path,
 )
@@ -37,7 +35,8 @@ from ..expected import (
 )
 from .gen_common import (
     model_record,
-    prepare_runtime,
+    predict,
+    source_model,
 )
 
 LONG_RANGE = {
@@ -96,182 +95,90 @@ def _periodic(config: dict, *, bridged: bool = False) -> dict:
     return config
 
 
-def _check_metadata(pt2_path: str, lower: str, config: dict) -> bool:
-    """Verify the requested deployment and return its periodicity."""
-    from deepmd.execution.programs.archive import (
-        read_archive,
+def _export(archive: Path, config: dict, *, compressed: bool = False) -> None:
+    """Freeze one physical model and check its cell or charge response."""
+    from deepmd.deploy import (
+        freeze,
     )
-
-    archive = read_archive(pt2_path, mode="inference")
-    md = archive.metadata
-    assert md["lower_input_kind"] == lower, md["lower_input_kind"]
-    periodic = config["long_range"].get("periodic", False)
-    assert md["do_atomic_virial"]
-    assert md["has_message_passing"] is (config["descriptor"].get("n_blocks", 1) > 1)
-    assert archive.model_def_script is not None
-    assert archive.model_def_script.get("bridging_method") == config.get(
-        "bridging_method"
-    )
-    expected = ["all_pairs", "pme_mesh"] if periodic else ["all_pairs"]
-    assert md["topologies"] == expected, md["topologies"]
-    if lower == "graph":
-        assert md["dim_chg_spin"] == 2
-    else:
-        assert md["dim_chg_spin"] == 0
-        # The last rebuild output supplies the long-range charge constraint.
-        assert md["charge_state_constants"][-1]
-        assert archive.charge_state
-        # The fused long-range operator serves the charge network of one
-        # channel and reads the source CSR for the per-atom virial alone.
-        assert md["canonical_requires_source_csr"] is False
-    return periodic
-
-
-def _write_ref(pt2_path: str, lower: str, config: dict) -> None:
-    """Verify the archive and compare both geometries or both charge states."""
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
-    if _check_metadata(pt2_path, lower, config):
-        cases = (("periodic", BOX, None), ("cluster", None, None))
+    model = source_model(model_record(config, jitter_seed=_JITTER_SEED))
+    periodic = config["long_range"].get("periodic", False)
+    if compressed:
+        model.min_nbor_dist = 0.5
+    artifact = freeze(
+        model,
+        archive,
+        compression="required" if compressed else "off",
+        periodic="pme" if periodic else "source",
+    )
+    assert bool(artifact.info.compression) == compressed
+    if periodic:
+        assert all(method["method"] == "pme" for method in artifact.info.periodic)
+        cases = (("periodic", BOX, {}), ("cluster", None, {}))
     else:
-        cases = (("default", None, None), ("explicit", None, _OTHER_CHG_SPIN))
+        state = np.array([[0, 1]]) if compressed else _OTHER_CHG_SPIN
+        cases = (("default", None, {}), ("explicit", None, {"charge_spin": state}))
+
     sections = {}
     energies = []
-    with DeepPot(pt2_path) as dp:
-        for name, box, state in cases:
-            e, f, v, ae, av = dp.eval(
-                _COORDS, box, _ATYPES, atomic=True, charge_spin=state
+    with open_session(archive) as session:
+        for name, box, conditions in cases:
+            values = predict(session, _COORDS, box, _ATYPES, **conditions)
+            assert all(np.isfinite(value).all() for value in values.values())
+            energies.append(values["energy"].item())
+            sections[name] = atomic_reference(values)
+
+    if compressed and not periodic:
+        for key, value in sections["default"].items():
+            np.testing.assert_allclose(
+                value, sections["explicit"][key], rtol=1e-6, atol=1e-6
             )
-            assert all(np.isfinite(value).all() for value in (e, f, v, ae, av))
-            energies.append(e.item())
-            sections[name] = atomic_reference(ae, f, av)
-    assert abs(energies[1] - energies[0]) > 1e-3, (
-        f"Insufficient energy response for {pt2_path}: {energies}"
-    )
-    write_expected_ref(Path(pt2_path).with_suffix(".expected"), sections, __file__)
-
-
-def _write_mesh_ref(config: dict, ref_path: str) -> None:
-    """Write the mesh topology of the reference frame, built in Python, for the C++ twin.
-
-    The graph lower of a periodic archive reads the mesh that the C++
-    interface builds from the cell at the spacing of the archive. The
-    reference is the mesh of the Python builder at that spacing, in the cell
-    :data:`BOX` and without a cell (sections ``periodic`` and ``cluster``).
-    It needs no archive, so it is written by every PyTorch release.
-    """
-    from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
-        build_mesh_grid,
-        empty_mesh_grid,
-    )
-    from deepmd.execution.bindings.models import (
-        BaseModel,
-    )
-
-    data = model_record(config, jitter_seed=_JITTER_SEED)
-    model = BaseModel.deserialize(data["model"])
-    module = model.atomic_model.long_range
-    module.use_mesh_evaluation()
-    spacing = module.topology_params()["pme_mesh"]["spacing"]
-    coord = _COORDS[0]
-    sections = {}
-    for name, mesh in (
-        ("periodic", build_mesh_grid(BOX, spacing, coord)),
-        ("cluster", empty_mesh_grid(1, coord)),
-    ):
-        sections[name] = {"spacing": np.array([spacing])}
-        for field in dataclasses.fields(mesh):
-            sections[name][field.name] = np.asarray(
-                getattr(mesh, field.name), dtype=np.float64
-            )
-    write_expected_ref(
-        ref_path,
-        sections=sections,
-        source_script=__file__,
-    )
-    print(f"Wrote {ref_path}")  # noqa: T201
-
-
-def _export_compressed(pt2_path: str, config: dict) -> None:
-    """Compress the fp32 model and export it for the CUDA device."""
-    import torch
-
-    from deepmd.execution.bindings.models import (
-        BaseModel,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
-
-    data = model_record(config, jitter_seed=_JITTER_SEED)
-    model = BaseModel.deserialize(data["model"])
-    model.atomic_model.enable_compression(0.5)
-    # Isolate the constraint from the descriptor, which also responds to charge.
-    learned, _ = model.atomic_model.fused_decomposition()
-    constraint = learned.long_range
-    (default,) = constraint.charge_state_constants()
-    torch.testing.assert_close(
-        default,
-        default.new_tensor([config["descriptor"]["default_chg_spin"]]),
-        rtol=0,
-        atol=0,
-    )
-    state = default.new_tensor(_OTHER_CHG_SPIN)
-    (rebuilt,) = constraint.rebuild_charge_state(state)
-    torch.testing.assert_close(rebuilt, state, rtol=0, atol=0)
-    data["model"] = model.serialize()
-    print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    export_model_record(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
-
-
-def _export_graph(stem: str, config: dict) -> None:
-    from deepmd.export.serialization import (
-        export_model_record,
-    )
-
-    data = model_record(config, jitter_seed=_JITTER_SEED)
-    print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
-    export_model_record(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")
-    _write_ref(f"{stem}.pt2", "graph", config)
+    else:
+        assert abs(energies[1] - energies[0]) > 1e-3, (
+            f"Insufficient energy response for {archive}: {energies}"
+        )
+    write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
 def _graph_models(directory: Path) -> None:
-    """Generate both graph families and the independent mesh topology."""
-    prefix = directory / "deeppot_dpa4c_long_range"
-    _write_mesh_ref(_periodic(CONFIG), f"{prefix}_periodic_mesh.expected")
-    _export_graph(str(prefix), CONFIG)
-    _export_graph(f"{prefix}_periodic", _periodic(CONFIG))
-    _export_graph(f"{prefix}_periodic_bridged", _periodic(CONFIG, bridged=True))
-
+    """Generate finite and periodic models from each descriptor family."""
     config = dpa4_model_config()
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
     config["long_range"] = copy.deepcopy(LONG_RANGE)
-    stem = directory / "deeppot_dpa4_long_range"
-    _export_graph(str(stem), config)
-    _export_graph(f"{stem}_periodic", _periodic(config))
+    for family, definition in (("dpa4c", CONFIG), ("dpa4", config)):
+        prefix = f"deeppot_{family}_long_range"
+        _export(directory / f"{prefix}.pt2", definition)
+        _export(directory / f"{prefix}_periodic.pt2", _periodic(definition))
+    _export(
+        directory / "deeppot_dpa4c_long_range_periodic_bridged.pt2",
+        _periodic(CONFIG, bridged=True),
+    )
 
 
 def _compressed_models(directory: Path) -> None:
-    """Generate the CUDA evaluator variants independently of host mesh support."""
+    """Generate the three fixed-state CUDA programs."""
     for suffix, config in (
         ("", COMPRESSED_CONFIG),
         ("_periodic", _periodic(COMPRESSED_CONFIG)),
         ("_periodic_bridged", _periodic(COMPRESSED_CONFIG, bridged=True)),
     ):
-        archive = str(directory / f"deeppot_dpa4c_long_range{suffix}_compressed.pt2")
-        _export_compressed(archive, config)
-        _write_ref(archive, "dpa_canonical", config)
+        archive = directory / f"deeppot_dpa4c_long_range{suffix}_compressed.pt2"
+        _export(archive, config, compressed=True)
 
 
 TASKS = {"graph": _graph_models, "compressed": _compressed_models}
 
 
 def main(task: str) -> None:
-    if task == "compressed" and os.environ.get("DP_VARIANT") != "cuda":
-        raise ValueError("Compressed generation requires DP_VARIANT=cuda")
-    prepare_runtime()
+    from deepmd.device import (
+        resolve_device,
+    )
+
+    if task == "compressed" and resolve_device().type != "cuda":
+        raise ValueError("Compressed generation requires a CUDA device")
     TASKS[task](model_dir(create=True))
 
 
@@ -283,9 +190,6 @@ if __name__ == "__main__":
         "--task",
         choices=TASKS,
         required=True,
-        help=(
-            "Graph models include a mesh reference. Compressed models "
-            "require DP_VARIANT=cuda."
-        ),
+        help=("Periodic models use a mesh. Compressed models require a CUDA device."),
     )
     main(parser.parse_args().task)

@@ -41,6 +41,7 @@ __all__ = [
     "MAX_ORDER",
     "InteractionArguments",
     "interaction_arguments",
+    "interaction_parameters",
     "kernel_eligible",
     "kernel_operator_arguments",
     "latent_charge_sum",
@@ -96,20 +97,9 @@ def interaction_arguments(
     Supply ``charge_spin`` for an explicit frame constraint. A module with
     a folded constraint reads its own total charge when this input is absent.
     """
-    from deepmd.dpmodel.long_range.kernel import (
-        COULOMB_CONSTANT,
-    )
-
     coord = coord.to(torch.float64).contiguous()
     total, channel = module.operator_constraint(frames, coord, charge_spin)
-    kernel, coefficient = kernel_operator_arguments(module.kernel)
-    spacing = 1.0
-    if module.periodic:
-        spacing = (
-            module.topology_params()[PME_MESH]["spacing"]
-            if module.k_grid_mode == "pme"
-            else module.mesh_spacing()
-        )
+    kernel, coefficient, spacing, prefactor = interaction_parameters(module)
     return InteractionArguments(
         coord,
         box if module.periodic else None,
@@ -119,8 +109,25 @@ def interaction_arguments(
         channel,
         module.pme_order,
         spacing,
+        prefactor,
+    )
+
+
+def interaction_parameters(module: Any) -> tuple[int, torch.Tensor, float, float]:
+    """Bind the radial coefficients and mesh spacing independently of the frames."""
+    from deepmd.dpmodel.long_range.kernel import (
         COULOMB_CONSTANT,
     )
+
+    kernel, coefficient = kernel_operator_arguments(module.kernel)
+    spacing = 1.0
+    if module.periodic:
+        spacing = (
+            module.topology_params()[PME_MESH]["spacing"]
+            if module.k_grid_mode == "pme"
+            else module.mesh_spacing()
+        )
+    return kernel, coefficient, spacing, COULOMB_CONSTANT
 
 
 def kernel_operator_arguments(kernel: Any) -> tuple[int, torch.Tensor]:
@@ -249,6 +256,8 @@ def _mesh_reference(
     q: torch.Tensor,
     valid: torch.Tensor,
     n_node_per_frame: torch.Tensor,
+    frame: torch.Tensor,
+    count: torch.Tensor,
     box: torch.Tensor,
     coefficient: torch.Tensor,
     kernel: int,
@@ -276,36 +285,26 @@ def _mesh_reference(
         return value.requires_grad_(True)
 
     interaction = _interaction_kernel(coefficient, kernel)
-    potential = torch.zeros_like(q)
-    force = torch.zeros_like(coord)
-    atom_virial = coord.new_zeros(coord.shape[0], 3, 3)
-    begin = 0
-    for f, length in enumerate(n_node_per_frame.tolist()):
-        end = begin + length
-        with torch.inference_mode(False), torch.enable_grad():
-            frame_q = leaf(q[begin:end])
-            frame_coord = leaf(coord[begin:end])
-            mesh = build_mesh_grid(box[f].reshape(1, 3, 3), spacing, frame_coord)
-            mesh.strain.requires_grad_(True)
-            frame_id = torch.zeros(length, dtype=torch.int64, device=coord.device)
-            energy = mesh_energy(
-                frame_q, mesh, frame_id, interaction, order, prefactor=prefactor
-            ).sum()
-            # The self term depends on the charges alone when no modes remain.
-            geometry = (frame_coord, mesh.strain) if mesh.has_spectral_modes() else ()
-            d_q, *derivatives = torch.autograd.grad(energy, (frame_q, *geometry))
-        potential[begin:end] = d_q
-        if derivatives:
-            d_coord, d_strain = derivatives
-            frame_force = -d_coord
-            moment = frame_force[:, :, None] * coord[begin:end, None, :]
-            frame_weight = valid[begin:end]
-            count = torch.clamp(torch.sum(frame_weight), min=1.0)
-            rest = (-d_strain[0] - torch.sum(moment, dim=0)) / count
-            force[begin:end] = frame_force
-            atom_virial[begin:end] = moment + rest * frame_weight[:, None, None]
-        begin = end
-    return potential, force, atom_virial.reshape(-1, 9)
+    with torch.inference_mode(False), torch.enable_grad():
+        charges = leaf(q)
+        positions = leaf(coord)
+        mesh = build_mesh_grid(box, spacing, positions, n_node_per_frame)
+        mesh.strain.requires_grad_(True)
+        frame_id = frame.clone() if frame.is_inference() else frame
+        energy = mesh_energy(
+            charges, mesh, frame_id, interaction, order, prefactor=prefactor
+        ).sum()
+        # The self term depends on the charges alone when no modes remain.
+        geometry = (positions, mesh.strain) if mesh.needs_geometry_gradients() else ()
+        potential, *derivatives = torch.autograd.grad(energy, (charges, *geometry))
+    if not derivatives:
+        return potential, torch.zeros_like(coord), coord.new_zeros(coord.shape[0], 9)
+    d_coord, d_strain = derivatives
+    force = -d_coord
+    moment = (force[:, :, None] * coord[:, None, :]).reshape(-1, 9)
+    virial = -d_strain.reshape(-1, 9)
+    rest = virial.index_add(0, frame, -moment) / count[:, None]
+    return potential, force, moment + rest[frame] * valid[:, None]
 
 
 def _zero_outputs(
@@ -363,6 +362,8 @@ def _reference(
             q,
             valid,
             n_node_per_frame,
+            frame,
+            count,
             box.to(coord.device),
             coefficient,
             kernel,

@@ -19,7 +19,18 @@ Set `training.training_data.systems` to `["data/train"]`. Add `set.001` and furt
 
 ## Map atoms and store frame arrays
 
-Use whitespace-separated text for `type_map.raw` and `type.raw`. With `O H` in the map and `1 0 1` in the type file, each frame has the atom order H, O, H. The integer for each atom is a zero-based index into that map. If `model.type_map` is `["H", "O"]` the reader remaps the indices to `0 1 0` by name. Without a system map, integers must already index the model map. Keep the full source table and ensure the model covers the elements in use. Keep coordinates, forces and all atomic inputs in source atom order. When using `DeepPot.eval` directly, supply indices in **model** order.
+Use whitespace-separated text for `type_map.raw` and `type.raw`.
+With `O H` in the map and `1 0 1` in the type file, each frame has
+the atom order H, O, H. The integer for each atom is a zero-based
+index into that map. If `model.type_map` is `["H", "O"]`, the reader
+remaps the indices to `0 1 0` by name. Keep the full source table.
+The model must cover the elements in use. Keep coordinates, forces
+and all atomic inputs in source atom order.
+
+For Python prediction, give `AtomicFrames` the same source names in
+`type_map` and indices in `atom_types`. Without a source map the
+indices must already follow the model's element order. See
+`dp skills read deepmd-predict references/model-artifacts.md`.
 
 For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`. Keep the frame axis even for a single frame. Flatten the remaining axes in C order. Store x, y, z consecutively per atom and matrices in xx, xy, xz, yx, yy, yz, zx, zy, zz order.
 
@@ -39,7 +50,7 @@ For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`
 | `drdq.npy`           | `(F, 3*N*G)` | Position derivatives for `G` generalized coordinates, in Å per generalized coordinate unit |
 | `hessian.npy`        | `(F, 9*N*N)` | Full energy Hessian in eV/Å², both Cartesian axes in the same atom order                   |
 
-NPY training, full validation and `dp test --shuffle-test` apply `numb_copy` before drawing frames. For example, `[2, 0]` gives two copies of the first frame and none of the second. Unshuffled `dp test -n 0` evaluates each stored frame once. Omit copy counts for equal weighting.
+NPY training and full validation apply `numb_copy` before drawing frames. For example, `[2, 0]` gives two copies of the first frame and none of the second. Independent `dp test` evaluates both stored frames once, in order. Omit copy counts for equal weighting in full validation.
 
 Use consistent energy references and parameter units across partitions. Convert fractional positions with `fractional @ cell` for row-vector cells. Convert tensile-positive stress in eV/Å³ to the total virial with `-abs(det(cell)) * stress`. Check the stress sign and six-component order in the program that produced the data. Expand the tensor to the nine entries listed above.
 
@@ -158,6 +169,6 @@ Expect a minimum distance of 0.74 Å and at most two neighbors. Before training,
 
 ```sh
 dp skills read deepmd-data references/molecules.md
-dp skills read deepmd-interactions
+dp skills read deepmd-model
 dp skills read deepmd-properties
 ```

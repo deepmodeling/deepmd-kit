@@ -167,6 +167,82 @@ def test_switched_energies_and_reload(tmp_path: Path) -> None:
     )
 
 
+def _switch_model(alpha: float) -> DPZBLLinearEnergyAtomicModel:
+    """Make two unit half-pairs compete with a zero learned contribution."""
+    learned = _energy_model(["X"], rcut=12.0, sel=2, env_protection=0.01)
+    with torch.no_grad():
+        for parameter in learned.parameters():
+            parameter.zero_()
+    pair = PairTabAtomicModel(
+        (np.array([0.0, 12.0, 1.0, 1.0]), np.array([0.0, 0.0, 0.0, 1.0])),
+        rcut=12.0,
+        sel=2,
+        type_map=["X"],
+    )
+    return DPZBLLinearEnergyAtomicModel(
+        learned, pair, sw_rmin=2.0, sw_rmax=4.0, smin_alpha=alpha, type_map=["X"]
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_switch_resolves_neighbor_distance_difference(dtype: torch.dtype) -> None:
+    """Differentiate two neighbors separated by one unit in the last place."""
+    gap = 2 * torch.finfo(dtype).eps
+    model = _switch_model(gap)
+    types = to_torch_tensor(np.zeros((1, 3), dtype=np.int64))
+    slots = types.new_tensor([[[1, 2]]])
+    xyz = torch.zeros((1, 3, 3), dtype=dtype, device=types.device)
+    xyz[0, 1, 0] = 3.0
+    xyz[0, 2, 1] = 3.0 + gap
+    xyz.requires_grad_()
+    graph = build_bounded_graph(xyz, types, None, 12.0, 2, edge_dtype=None)
+    energies = (
+        model.forward_atomic(xyz, types, slots)["energy"][0, 0, 0],
+        model.forward_common_atomic_graph(graph, types[0])["energy"][0, 0],
+    )
+    # At a gap of alpha, the second probability is p=1/(1+e).
+    # d sigma / d r2 = p (1 - (r2 - sigma)/alpha) = p squared.
+    p = 1 / (1 + np.e)
+    expected = xyz.new_zeros(xyz.shape)
+    expected[0, 1, 0] = -15 / 16 * (1 - p**2)
+    expected[0, 2, 1] = -15 / 16 * p**2
+    expected[0, 0] = -expected[0, 1:].sum(0)
+    for energy in energies:
+        (gradient,) = torch.autograd.grad(energy, xyz)
+        torch.testing.assert_close(energy, energy.new_tensor(0.5))
+        torch.testing.assert_close(
+            gradient, expected, rtol=0, atol=8 * torch.finfo(dtype).eps
+        )
+
+
+def test_switch_image_virial_and_adjoint() -> None:
+    """A pair of opposite self images strains without exerting a net force."""
+    model = _switch_model(0.5)
+    types = to_torch_tensor(np.array([[0]], dtype=np.int64))
+    xyz = torch.zeros(
+        (1, 1, 3), dtype=torch.float64, device=types.device, requires_grad=True
+    )
+    cell = xyz.new_tensor([[[1, 2, 2], [-8, 4, 0], [-4, -8, 10]]])
+    strain = torch.eye(3, dtype=xyz.dtype, device=xyz.device, requires_grad=True)
+    graph = build_bounded_graph(
+        xyz @ strain.T, types, cell @ strain.T, 12.0, 2, edge_dtype=xyz.dtype
+    )
+    energy = model.forward_common_atomic_graph(graph, types[0])["energy"].sum()
+    scale = xyz.new_tensor(-0.75, requires_grad=True)
+    force, virial = torch.autograd.grad(
+        -scale * energy, (xyz, strain), create_graph=True
+    )
+    # Each image is at the switch midpoint. Under strain its distance
+    # changes by the outer product of its displacement divided by 3 Å.
+    axis = cell[0, 0]
+    expected = (15 / 16) * torch.outer(axis, axis) / 3
+    torch.testing.assert_close(energy, xyz.new_tensor(0.5))
+    torch.testing.assert_close(force, torch.zeros_like(force))
+    torch.testing.assert_close(virial, scale * expected)
+    (gradient,) = torch.autograd.grad(force.sum() + virial.square().sum(), scale)
+    torch.testing.assert_close(gradient, 2 * scale * expected.square().sum())
+
+
 def test_select_case_with_a_fixed_table(tmp_path: Path) -> None:
     path = tmp_path / "pairs.txt"
     np.savetxt(path, TABLE)

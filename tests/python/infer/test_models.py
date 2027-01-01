@@ -20,11 +20,11 @@ from deepmd.structures import (
 from ...cases.deployment.case import (
     get_cases,
 )
-from ...cases.deployment.generators.gen_common import (
-    read_weights,
-)
 from ...cases.models.bounded_descriptors import (
     se_e2_a_child,
+)
+from ...cases.reference.weights import (
+    read_weights,
 )
 
 

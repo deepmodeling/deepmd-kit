@@ -13,6 +13,9 @@ from ...paths import (
     DEPLOYMENT_INPUTS,
     model_dir,
 )
+from ...reference.weights import (
+    read_weights,
+)
 from ..expected import (
     check_reference,
     energy_reference,
@@ -20,18 +23,16 @@ from ..expected import (
 )
 from .gen_common import (
     export_fixture,
-    prepare_runtime,
-    read_weights,
+    predict,
+    require_domain,
+    source_model,
 )
 
 
 def _export_dpa3() -> None:
     """Hold weights fixed and switch only the treatment of halo atoms."""
-    from deepmd.execution.programs.archive import (
-        read_archive,
-    )
-    from deepmd.export.serialization import (
-        export_model_record,
+    from deepmd.deploy import (
+        freeze,
     )
 
     source = read_weights(DEPLOYMENT_INPUTS / "deeppot_dpa3_spin.json")
@@ -40,36 +41,38 @@ def _export_dpa3() -> None:
         data = copy.deepcopy(source)
         data["model"]["backbone_model"]["descriptor"]["use_loc_mapping"] = local
         data["model_def_script"]["descriptor"]["use_loc_mapping"] = local
-        archive = str(directory / f"{name}.pt2")
-        export_model_record(archive, data, do_atomic_virial=True)
-        assert read_archive(archive).metadata["has_comm_artifact"] is (not local)
+        freeze(
+            source_model(data),
+            directory / f"{name}.pt2",
+            accept=None if local else require_domain,
+        )
 
 
 def _export_baseline() -> None:
     """The single-model potential is also the first member of the deviation pair."""
     from deepmd.infer import (
-        DeepPot,
+        open_session,
     )
 
     archive = model_dir(create=True) / "deeppot_dpa_spin.pt2"
-    export_fixture(DEPLOYMENT_INPUTS / "deeppot_dpa_spin.json", str(archive))
+    export_fixture(DEPLOYMENT_INPUTS / "deeppot_dpa_spin.json", archive)
     coord, box, atype = six_atom_inputs()
     spin = six_atom_spins()
     sections = {}
-    with DeepPot(str(archive)) as dp:
+    with open_session(archive) as session:
         for section, cell in (("pbc", box), ("nopbc", None)):
-            e, f, v, ae, av, fm, _ = dp.eval(coord, cell, atype, atomic=True, spin=spin)
+            values = predict(session, coord, cell, atype, spin=spin)
             check_reference(
                 "spin",
                 section,
-                energy=e,
-                force=f,
-                virial=v,
-                force_mag=fm,
-                atomic_energy=ae,
-                atomic_virial=av,
+                energy=values["energy"],
+                force=values["force"],
+                virial=values["virial"],
+                force_mag=values["force_mag"],
+                atomic_energy=values["atom_energy"],
+                atomic_virial=values["atom_virial"],
             )
-            sections[section] = energy_reference(ae, f, v, av, fm)
+            sections[section] = energy_reference(values)
     write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
@@ -84,7 +87,6 @@ TASKS = {"base": _export_baseline, "deviation": _export_deviation, "dpa3": _expo
 
 
 def main(task: str) -> None:
-    prepare_runtime()
     TASKS[task]()
 
 

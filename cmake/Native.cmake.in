@@ -1,0 +1,83 @@
+# The build ID survives stripping and installation-time changes to the RPATH.
+set(build_id "@build_id@")
+if("@CMAKE_SYSTEM_NAME@" STREQUAL "Linux")
+  execute_process(COMMAND "@CMAKE_COMMAND@" -E env LC_ALL=C "@CMAKE_READELF@" -n "${library}"
+    OUTPUT_VARIABLE notes COMMAND_ERROR_IS_FATAL ANY)
+  if(NOT notes MATCHES "Build ID: ([0-9a-f]+)")
+    message(FATAL_ERROR "Missing GNU build ID in ${library}.")
+  endif()
+  set(build_id "${CMAKE_MATCH_1}")
+endif()
+
+get_filename_component(name "${library}" NAME)
+file(RELATIVE_PATH relative "@PROJECT_BINARY_DIR@/${data}" "@PROJECT_BINARY_DIR@/${directory}/${name}")
+set(architectures "[]")
+set(archs "@architectures@")
+foreach(arch IN LISTS archs)
+  string(JSON size LENGTH "${architectures}")
+  string(JSON architectures SET "${architectures}" ${size} "\"${arch}\"")
+endforeach()
+set(record [=[{
+  "library": "${relative}",
+  "abi": @abi@,
+  "build_id": "${build_id}",
+  "torch_version": "@torch_build@",
+  "cxx11_abi": @torch_abi@,
+  "torch_cuda": @torch_cuda_json@,
+  "cuda_toolkit": @toolkit_json@,
+  "cuda_architectures": ${architectures},
+  "processor": "@CMAKE_SYSTEM_PROCESSOR@"
+}]=])
+string(CONFIGURE "${record}" record)
+
+# Only the same installed files from this build can be refreshed. Check every
+# destination before the first write, including files replaced after installation.
+file(REAL_PATH "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}" prefix)
+string(SHA256 key "${prefix}")
+set(receipt "${stage}/${key}.txt")
+if(EXISTS "${receipt}")
+  file(STRINGS "${receipt}" entries)
+  foreach(entry IN LISTS entries)
+    string(SUBSTRING "${entry}" 0 64 expected)
+    string(SUBSTRING "${entry}" 65 -1 path)
+    if(IS_SYMLINK "${path}")
+      message(FATAL_ERROR "Refusing to overwrite symbolic link ${path}.")
+    elseif(EXISTS "${path}")
+      file(SHA256 "${path}" actual)
+      if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "Refusing to overwrite modified file ${path}.")
+      endif()
+    endif()
+  endforeach()
+  if(EXISTS "${prefix}/${data}/native.json")
+    file(READ "${prefix}/${data}/native.json" previous)
+    if(NOT previous STREQUAL record)
+      message(FATAL_ERROR "A different native build is installed at ${prefix}.")
+    endif()
+  endif()
+else()
+  set(destinations "${directory}/${name}" "${data}/native.json")
+  if(directory STREQUAL "lib")
+    list(APPEND destinations include/deepmd/c_api.h include/deepmd/deepmd.hpp
+      lib/cmake/DeePMD share/deepmd/LICENSE share/deepmd/json.LICENSE)
+    if(import_library)
+      list(APPEND destinations "lib/${import_library}")
+    endif()
+  endif()
+  foreach(path IN LISTS destinations)
+    if(EXISTS "${prefix}/${path}" OR IS_SYMLINK "${prefix}/${path}")
+      message(FATAL_ERROR "Refusing to overwrite ${prefix}/${path}.")
+    endif()
+  endforeach()
+endif()
+file(CONFIGURE OUTPUT "${stage}/native.json" CONTENT "${record}" @ONLY)
+
+function(record_native_files)
+  set(entries)
+  foreach(file IN LISTS CMAKE_INSTALL_MANIFEST_FILES)
+    file(REAL_PATH "$ENV{DESTDIR}${file}" path)
+    file(SHA256 "${path}" digest)
+    string(APPEND entries "${digest} ${path}\n")
+  endforeach()
+  file(WRITE "${receipt}" "${entries}")
+endfunction()

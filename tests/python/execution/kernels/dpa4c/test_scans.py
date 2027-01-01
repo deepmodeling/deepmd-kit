@@ -52,7 +52,7 @@ from .support import (
     _restrict_scalar_rank,
 )
 
-pytestmark = _GPU
+pytestmark = [pytest.mark.cuda_ci, _GPU]
 
 
 @pytest.mark.parametrize(
@@ -85,8 +85,8 @@ def test_compressed_scans_match_the_portable_equations(
 
     The cases span narrow and wide profiles with permuted and sorted edge
     storage. Larger sorted graphs use four slots up to four types, eight
-    slots up to eight types and pairwise scans for nine types. Without radial
-    modes the eight-slot backward scans pairwise. The reference always reads
+    slots up to eight types and pairwise scans for nine types. Both
+    directions read the same interpolation table. The reference always reads
     the direct radial table, including when the kernel uses a rank-32 basis.
     """
     multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count

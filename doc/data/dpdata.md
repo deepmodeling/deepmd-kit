@@ -7,16 +7,11 @@ your data.
 
 ## Inspect one VASP frame
 
-```{include} ../../examples/training/conversion/README.md
----
-start-after: '# Convert a VASP calculation'
----
-```
+Run the [VASP conversion example](/examples/training/conversion/README.md) from a fresh copy of `examples/`.
 
 ```{literalinclude} ../../examples/training/conversion/convert.py
 ---
 language: python
-start-at: from pathlib
 ---
 ```
 

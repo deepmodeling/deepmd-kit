@@ -87,7 +87,7 @@ For a native magnetic model, `spin` in a table entry is a **magnitude**
 in the units of the input moments. If omitted it defaults to the neutral
 ground-state unpaired electron count in Bohr magnetons. Specify it for
 non-element type names. Supply the matching moment vector in a magnetic
-single-atom check. Read `dp skills read deepmd-interactions references/spin.md`.
+single-atom check. Read `dp skills read deepmd-model references/spin.md`.
 
 ## Check the constraint directly
 
@@ -125,15 +125,18 @@ single-precision example.
 ```bash
 python - <<'PY'
 import numpy as np
-from deepmd.infer import DeepPot
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
-with DeepPot("reference/model.ckpt-2.pt") as model:
-    assert model.get_type_map() == ["O", "H"]
+with infer.open_session("reference/model.ckpt-2.pt") as session:
+    assert session.type_map == ("O", "H")
     for atom_type, multiplicity, expected in [(0, 3, -8.0), (1, 2, -1.0)]:
-        energy, force, _ = model.eval(
-            np.zeros((1, 1, 3)), None, np.array([atom_type]),
-            charge_spin=np.array([[0, multiplicity]]),
+        frame = AtomicFrames(
+            np.zeros((1, 1, 3)), [atom_type],
+            conditions={"charge_spin": np.array([[0, multiplicity]])},
         )
+        result = session.predict(frame, outputs=("energy", "force"))
+        energy, force = result["energy"], result["force"]
         print(atom_type, energy, force)
         np.testing.assert_allclose(energy, expected, rtol=0, atol=1e-5)
         np.testing.assert_allclose(force, 0, rtol=0, atol=1e-5)

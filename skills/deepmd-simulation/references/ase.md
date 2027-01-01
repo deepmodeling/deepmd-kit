@@ -1,8 +1,8 @@
 # Run a single point, dynamics or a relaxation with ASE
 
 Install ASE in the DeePMD-kit environment. Run the water examples in
-one Python session in `water/` after making `water-check.npz` with
-`dp skills read deepmd-simulation`. The magnetic example uses its own
+one Python session in `water/` with `model.ckpt-2.pt` and its CPU export
+`model.pt2`. The magnetic example uses its own
 model and working directory.
 
 ```sh
@@ -19,7 +19,9 @@ look up the model's zero-based indices. For custom model labels, set
 ```python
 import numpy as np
 from ase.io import read
+from deepmd import infer
 from deepmd.integrations.ase import DP
+from quickstart.check_predictions import predict, read_frame
 
 atoms = read(
     "deployment/lammps/water.lmp",
@@ -35,21 +37,26 @@ forces = atoms.get_forces()
 virial = atoms.calc.get_property("virial", atoms)
 stress = atoms.get_stress(voigt=False)
 print(energy, forces[0], stress)
-with np.load("water-check.npz") as ref:
-    np.testing.assert_array_equal(atoms.get_chemical_symbols(), ref["symbols"])
-    for key, value, atol in [
-        ("energy", energy, 1e-4),
-        ("forces", forces, 1e-5),
-        ("virial", virial, 1e-4),
-        ("stress", stress, 1e-7),
-    ]:
-        np.testing.assert_allclose(
-            value, ref[key][0], rtol=0, atol=atol, equal_nan=False
-        )
+frame = read_frame(0)
+np.testing.assert_array_equal(
+    atoms.get_chemical_symbols(), np.asarray(frame.type_map)[frame.atom_types]
+)
+np.testing.assert_allclose(atoms.positions, frame.positions[0], rtol=0, atol=1e-7)
+np.testing.assert_allclose(atoms.cell.array, frame.cell[0], rtol=0, atol=1e-7)
+with infer.open_session("model.ckpt-2.pt", device="cpu") as source:
+    ref = predict(source, frame, virial=True)
+w = ref["virial"][0]
+ref_stress = -(w + w.T) / (2 * atoms.get_volume())
+for value, expected, atol in [
+    (energy, ref["energy"][0], 1e-4),
+    (forces, ref["force"][0], 1e-5),
+    (virial, w, 1e-4),
+    (stress, ref_stress, 1e-7),
+]:
+    np.testing.assert_allclose(value, expected, rtol=0, atol=atol, equal_nan=False)
 ```
 
-Expect `H128O64`, three periodic axes and a first force near
-`[0.09788, -0.07274, -0.01446]` eV/Å. ASE's default stress order is
+Expect `H128O64` and three periodic axes. ASE's default stress order is
 `xx yy zz yz xz xy`. Use `voigt=False` for the symmetric matrix.
 For a molecule in free space set `pbc=False` and omit stress. The
 calculator accepts either zero or three periodic axes.
@@ -156,37 +163,28 @@ print(opt.run(fmax=0.05, steps=2))
 
 ## Choose the model and conditions
 
-- A checkpoint such as `DP(model="multi.pt", head="water")` runs directly.
-  For repeated single-process calculations, `freeze=True` on an eligible
-  full-neighborhood checkpoint writes `multi-ase_single.pt2` beside the
-  input path, even when `multi.pt` is a symbolic link. Eligible DPA4C
-  models use automatic compression. A repeat export replaces the file,
-  even for a different head. Keep the input, output and active logs
-  distinct, including through links. Reuse the file directly or choose
-  distinct output paths with `dp skills read deepmd-freeze`.
-- To reuse a configured `DeepPot`, pass `DP(model=potential)` and keep
-  `potential` open. Set the device, head and neighbor search on that
-  predictor. For a path, set `DEVICE` before starting Python, for example
-  `DEVICE=cuda:0` for a compatible export on the first visible GPU.
-- With a model path, start with automatic neighbor search. To select a
-  method, use `neighbor_graph_method` for full neighborhoods and
-  `nlist_backend` for bounded neighborhoods. See
-  `dp skills read deepmd-python-inference references/model-artifacts.md`
-  for available searches and restrictions. The default `neighbor_skin=1.0` Å
-  permits reuse of candidate neighbors where supported. Use
-  `neighbor_skin=0.0` for unrelated structures. The model cutoff stays fixed.
+- A source checkpoint such as `DP(model="multi.pt", task="water")` runs
+  directly. Select the task explicitly when freezing a named model.
+  Use `DP(model="multi.pt", task="water", freeze=True, destination="water.pt2")`
+  with a fresh destination. Keep the original checkpoint for other tasks
+  and device targets. Check the export with `dp skills read deepmd-freeze`.
+- To reuse an open session, pass `DP(model=session)` and keep the session
+  open. It already fixes the task, device and candidate search.
+- With a path, choose the device with `device=` or set `DEVICE` before
+  starting Python. Use `neighbor_skin=0.0` for unrelated structures.
+  A positive value in Å allows supported targets to reuse candidates.
+  The physical cutoff stays fixed.
 
 Provide only the inputs your model uses. Set `atoms.info["charge_spin"]`
 to the total charge and spin multiplicity, e.g. `[0, 1]` for a neutral
 singlet. Use `atoms.info["fparam"]` for a frame vector and
-`atoms.info["aparam"]` for an array with one row per atom. Match training
+`atoms.set_array("aparam", values)` for one row per atom. Match training
 widths and units. ASE initial atomic charges do not set the frame charge.
-For fixed charge tables, omit `atoms.info["charge_spin"]` even when the
-value matches the stored state. See
-`dp skills read deepmd-python-inference references/model-artifacts.md`.
+For fixed charge tables, verify that any explicit state matches the stored state. See
+`dp skills read deepmd-predict references/model-artifacts.md`.
 
-When selecting or reordering atoms, apply the same indices to the
-rows in `aparam`. ASE carries the original `info` into the selection.
+ASE keeps per-atom arrays aligned during selection. If using
+`atoms.info["aparam"]` instead, apply the same selection manually.
 For `subset = atoms[indices]`, assign
 `subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`
 before computing any properties.
@@ -194,7 +192,7 @@ before computing any properties.
 ## Relax magnetic moments
 
 Use the separate Ni–O example from
-`dp skills read deepmd-interactions references/spin.md`. In the directory
+`dp skills read deepmd-model references/spin.md`. In the directory
 containing its native-spin checkpoint and `check/`, assign one magnetic
 moment in μB per atom. Clear any scalar initial moments before setting
 vectors. Nonmagnetic atoms have zero moments.

@@ -149,6 +149,7 @@ def test_direct_sum_ownership_and_periodic_virial() -> None:
     torch.testing.assert_close(atomic.sum(0), reference["energy_derv_c_redu"][0])
 
 
+@pytest.mark.native_ci
 @pytest.mark.parametrize(
     ("kernel", "source", "dtype"),
     [
@@ -479,7 +480,17 @@ def test_periodic_pme_compiled_matches_eager() -> None:
     # A final axis of two occurs in both self-only and spectral meshes.
     for cell in (None, box_normal, box_2x2x2, box_4x4x2, None):
         _assert_periodic_training(model, runner, coord_t, atype_t, cell)
-    assert len(runner._graphs) == 3
+    # Noncontiguous frames with the same mesh share their FFT. Changing
+    # the group order and membership must not specialize the trace.
+    cells = torch.cat((box_4x4x2, box_2x2x2, box_4x4x2))
+    positions = coord_t.repeat(3, 1, 1)
+    types = atype_t.repeat(3, 1)
+    types[2, -2:] = -1
+    for order in ([0, 1, 2], [1, 2, 0]):
+        _assert_periodic_training(
+            model, runner, positions[order], types[order], cells[order]
+        )
+    assert len(runner._graphs) == 4
     runner.discard_training_graph()
     assert not runner._graphs
 

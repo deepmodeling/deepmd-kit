@@ -75,14 +75,14 @@ def data_files(
     return data_file, variant
 
 
-def test_pair_deepspin(
+def test_pair_dpa4spin(
     model: Path,
     data_files: tuple[Path, Path],
     reference: dict[str, np.ndarray],
 ) -> None:
     data_file = data_files[0]
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
-        lmp.commands_list(spin_commands(data_file, model, "deepspin"))
+        lmp.commands_list(spin_commands(data_file, model, "dpa4spin"))
         energy, pressure, atomic = spin_tallies(lmp)
         assert lmp.get_thermo("pe") == pytest.approx(reference["e"].item())
         np.testing.assert_allclose(
@@ -111,15 +111,12 @@ def test_pair_deepspin(
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize(
-    "pair_style,split",
-    [("deepspin", False), ("deepspin", True), ("dpa4spin", True)],
-)
-def test_pair_deepspin_mpi_matches_single_rank(
-    model: Path, data_files: tuple[Path, Path], pair_style: str, split: bool
+@pytest.mark.parametrize("split", [False, True])
+def test_pair_dpa4spin_mpi_matches_single_rank(
+    model: Path, data_files: tuple[Path, Path], split: bool
 ) -> None:
     nprocs = 4 if split and "zbl" not in model.stem else 2
-    args = ["--pair-style", pair_style]
+    args = []
     if split:
         args.append("--virial")
     if nprocs == 4:

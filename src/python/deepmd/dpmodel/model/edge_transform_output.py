@@ -135,6 +135,10 @@ def reduce_atomic_outputs(
         if scalar_sum is not None:
             total = scalar_sum(xp.reshape(data, (node_capacity, 1)), n_node)
             return xp.reshape(total, (nf, *data.shape[1:]))
+        # For a single physical frame the validity mask already excludes
+        # capacity padding. A scatter would address the same slot in every lane.
+        if isinstance(nf, int) and nf == 1:
+            return xp.sum(data, axis=0, keepdims=True, dtype=data.dtype)
         return segment_sum(data, frame, nf)
 
     count = None

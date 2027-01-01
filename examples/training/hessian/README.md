@@ -6,7 +6,7 @@ second derivatives of energy with respect to Cartesian coordinates in
 eV/Å². Each axis follows atom order, with x, y and z consecutive. Each
 matrix occupies one flat row in `hessian.npy`.
 
-Use the [RHF data](../../datasets/hessian-rhf/) supplied with these
+Use the RHF data in `examples/datasets/hessian-rhf/` supplied with these
 inputs. Each frame treats the molecule as an isolated neutral singlet.
 The 100 Å cell separates periodic copies during training.
 
@@ -23,18 +23,14 @@ chemical accuracy.
 The [single-task input](single.json) uses 15 atoms per training frame
 and 18 per validation frame.
 
-<!-- hessian-single -->
-
 ```bash
 dp train training/hessian/single.json -o hessian-single.out.json &&
-dp test -m hessian-single/model.ckpt-2.pt -s datasets/hessian-rhf/H10C5N2O -n 1 -d hessian-single/check
+dp test -m hessian-single/model.ckpt-2.pt -s datasets/hessian-rhf/H10C5N2O -d hessian-single/check
 ```
 
-<!-- /hessian-single -->
-
-Check for finite energy, force and Hessian errors. The 2,916 data rows
-in `hessian-single/check.h.out` pair reference and predicted entries of a
-54 × 54 Hessian in row-major order.
+Check for finite energy, force and Hessian errors. Each of the nine frames
+contributes 2,916 entries of a 54 × 54 Hessian in row-major order.
+Expect 26,244 reference and prediction pairs in `hessian-single/check.h.out`.
 
 ## Apply Hessian supervision to one task
 
@@ -45,8 +41,8 @@ loss, `start_pref_h` and `limit_pref_h`, to 1.
 
 ```bash
 dp train training/hessian/multitask.json -o hessian-multitask.out.json &&
-dp test -m hessian-multitask/model.ckpt-2.pt --task H8C4N2O -s datasets/hessian-rhf/H8C4N2O -n 1 &&
-dp test -m hessian-multitask/model.ckpt-2.pt --task H10C5N2O -s datasets/hessian-rhf/H10C5N2O -n 1
+dp test -m hessian-multitask/model.ckpt-2.pt --task H8C4N2O -s datasets/hessian-rhf/H8C4N2O &&
+dp test -m hessian-multitask/model.ckpt-2.pt --task H10C5N2O -s datasets/hessian-rhf/H10C5N2O
 ```
 
 In `hessian-multitask.out`, check that each task has a finite training
@@ -58,7 +54,7 @@ these training frames.
 ## Recalculate the reference labels
 
 [recalculate.py](recalculate.py) reads the coordinates, cells and atom
-types from `datasets/hessian-rhf/`. The [original labels](../../archive/hessian/)
+types from `datasets/hessian-rhf/`. The [original labels](../../archive/hessian/README.md)
 fail a rotational consistency check and are kept separately. The script
 computes energies, forces and Hessians together with restricted Hartree–Fock
 and the STO-3G basis. It uses the negative Cartesian energy gradient

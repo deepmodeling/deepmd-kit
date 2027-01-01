@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
+import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 from unittest.mock import (
     Mock,
     patch,
@@ -8,6 +12,10 @@ from unittest.mock import (
 
 import torch
 
+from deepmd import (
+    deploy,
+    execution,
+)
 from deepmd.checkpoint.tasks import (
     restore_task,
 )
@@ -16,9 +24,6 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
-)
-from deepmd.dpmodel.serialization import (
-    model_constants,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -32,11 +37,17 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.geometry.candidates import (
+    build_candidates,
+)
 from deepmd.execution.neighbor.statistics import (
     UpdateSel,
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 from ....cases.data.periodic import (
@@ -58,8 +69,9 @@ from ....cases.seed import (
 from ....cases.training.config import (
     normalize_model,
 )
-from ...export.export_helpers import (
-    check_graph_export,
+from ..deployment import (
+    ENERGY_OUTPUTS,
+    assert_energy_response,
 )
 from .terms import (
     learned_term,
@@ -131,17 +143,21 @@ class TestLinearModel(unittest.TestCase):
         # The recorded reference uses the CPU generator's fractional coordinates.
         frame = periodic_geometry([0, 0, 0, 1, 1], torch.device("cpu"))
         coord, atype, box = (tensor.to(self.device) for tensor in frame)
-        box = box.reshape(1, 9)
-        program, inputs = check_graph_export(
-            model,
-            coord,
-            atype,
-            box,
-            do_atomic_virial=True,
-            output_keys=("energy", "atom_energy", "force", "virial", "atom_virial"),
+        frames = AtomicFrames(coord, atype, pbc=True, cell=box)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(directory) / "ranked.pt2"
+        deploy.freeze(model, path)
+        evaluate = deploy.load(
+            path,
+            request=execution.Request(outputs=ENERGY_OUTPUTS),
+            target=execution.Target(self.device, "candidates"),
         )
+        offsets, source, shifts = build_candidates(frames, model.get_rcut())
+        actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
+        expected = model(coord, atype, box, do_atomic_virial=True)
+        assert_energy_response(actual, expected)
         assert_predictions(
-            "linear-ranked", {"atom_energy": program(*inputs.args)["atom_energy"]}
+            "linear-ranked", {"atom_energy": actual["atom_energy"].reshape(-1, 1)}
         )
 
 
@@ -254,7 +270,7 @@ class TestLinearEnerWeights(unittest.TestCase):
         self.assertTrue(torch.all(expected["atom_energy"][atype == 1] == 0.0))
         self.assertTrue(torch.all(expected["atom_energy"][atype == 0] != 0.0))
         model.atomic_model.out_bias[0, 1, 0] = 2.0
-        self.assertEqual(model_constants(model)["sel_type"], [])
+        self.assertEqual(model.get_sel_type(), [])
         actual = model(coord, atype, box)
         self.assertTrue(torch.all(actual["mask"] == 1))
         torch.testing.assert_close(actual["energy"], expected["energy"] + 4.0)

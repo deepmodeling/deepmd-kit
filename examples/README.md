@@ -1,10 +1,10 @@
 # Choose a DeePMD-kit example
 
 Start with [periodic water](quickstart/README.md). Train DPA4C Nano for
-two steps, restart from the first checkpoint, freeze the model and compare
-one frame in Python and LAMMPS. The same data also work with DPA4.5 Nano
-and an explicit DPA4C definition. All three inputs use the
-`v20261111` model settings.
+two CPU updates and check both frames against Python predictions.
+You can also resume from the first checkpoint, freeze the model and
+compare frame 0 with LAMMPS. The example includes `v20261111` Nano
+presets and explicit inputs for DPA4C and DPA4.5.
 
 ## Run from the example root
 

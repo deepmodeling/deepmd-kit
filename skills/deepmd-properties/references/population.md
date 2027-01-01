@@ -5,7 +5,7 @@ Store `atomic_population.npy` in each `set.*` directory, with shape
 and the β population second, both in electrons. Use one population
 analysis and the same core-electron convention for every system. The
 difference α − β gives the spin population. For a model of energies
-and forces conditioned on spin vectors, read `dp skills read deepmd-interactions`.
+and forces conditioned on spin vectors, read `dp skills read deepmd-model references/spin.md`.
 
 ## Run a two-channel example
 
@@ -29,10 +29,10 @@ config["loss"] = {"type": "population", "loss_func": "mae"}
 Path("population.json").write_text(json.dumps(config, indent=2))
 PY
 dp train population.json &&
-dp test -m model.ckpt-2.pt -s molecule -n 1 -d check
+dp test -m model.ckpt-2.pt -s molecule -d check
 ```
 
-Each of the three data rows in `check.population.out` contains the
+Each of the six data rows in `check.population.out` contains the
 reference α and β values followed by both predictions. The test pools
 both channels over included atoms. Compare the channels separately
 if cancellation in their difference could hide an error.
@@ -42,14 +42,16 @@ if cancellation in their difference could hide an error.
 ```bash
 python - <<'PY'
 import numpy as np
-from deepmd.infer import DeepPopulation
+from deepmd import infer
+from deepmd.structures import AtomicFrames
 
 xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 ref = np.load("molecule/set.000/atomic_population.npy")
-with DeepPopulation("model.ckpt-2.pt") as model:
-    result = model.predict(xyz, None, [0, 1, 1], atomic=True)
+frames = AtomicFrames(xyz, [0, 1, 1], type_map=("O", "H"))
+with infer.open_session("model.ckpt-2.pt") as session:
+    result = session.predict(frames, outputs=("population",))
     pop = result["population"]
-    valid = result["mask"][..., 0].astype(bool)
+    valid = result.valid("population")
     assert pop.shape == ref.shape == (2, 3, 2)
     assert valid.all() and np.isfinite(pop).all()
     spin = pop[..., 0] - pop[..., 1]
@@ -62,8 +64,6 @@ The reference totals in both frames are five electrons in each channel.
 The second frame has opposite local spin populations on two atoms. The
 total spin alone cannot detect these. With exclusions, compare the same
 included subset on both sides and skip frames with no included atoms.
-The tuple interface `(pop,) = model.eval(xyz, None, types)` retains the
-atom axis for either value of `atomic`.
 
 For `model.fitting_net.numb_aparam` equal to K, store `aparam.npy`
 with shape `(F, N*K)` or `(F, N, K)`. For Python prediction, pass

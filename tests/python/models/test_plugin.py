@@ -97,16 +97,18 @@ def test_installed_components(tmp_path: Path) -> None:
     (tmp_path / "input.json").write_text(json.dumps(config))
     for action in ("train", "test"):
         subprocess.run([sys.executable, __file__, action], cwd=tmp_path, check=True)
-    results = np.stack(
-        [np.loadtxt(tmp_path / f"result.property.out.{i}") for i in range(len(coords))]
-    )
-    np.testing.assert_allclose(results[:, :, 0], labels)
-    np.testing.assert_allclose(results[:, :, 1], np.load(tmp_path / "predictions.npy"))
+    results = np.loadtxt(tmp_path / "result.property.out")
+    np.testing.assert_array_equal(results[:, :2], [[0, 0], [0, 1]])
+    np.testing.assert_allclose(results[:, -4:-2], labels)
+    np.testing.assert_allclose(results[:, -2:], np.load(tmp_path / "predictions.npy"))
 
 
 def _check_descriptor() -> None:
     import torch
 
+    from deepmd import (
+        checkpoint,
+    )
     from deepmd.execution.descriptors import (
         BaseDescriptor,
         DescrptSeA,
@@ -131,13 +133,9 @@ def _check_descriptor() -> None:
     from deepmd.execution.bindings.models import (
         BaseModel,
     )
-    from deepmd.execution.bindings.records import (
-        deserialize_export_model,
-        serialize_model,
-    )
 
-    # A backend-specific plugin retains its own implementation when folding
-    # an isolated-atom reference and when restoring an unfused training bias.
+    # Folding the isolated-atom reference preserves the extension and leaves
+    # the source checkpoint with its original training bias.
     config = {
         "type_map": ["H"],
         "descriptor": {
@@ -162,16 +160,17 @@ def _check_descriptor() -> None:
     atype = torch.zeros((1, 2), dtype=torch.int64, device=device)
     expected = model(coord, atype)
     torch.testing.assert_close(restored(coord, atype), expected)
+    model.min_nbor_dist = 0.5
+    path = Path("external.pt")
+    checkpoint.write(path, model)
     restored.fold_vacuum_reference()
     assert not restored.atomic_model.fitting_net.vacuum_ref
     torch.testing.assert_close(restored(coord, atype), expected)
-    restored.min_nbor_dist = 0.5
     with torch.inference_mode():
-        recovered = deserialize_export_model(
-            serialize_model(restored, config), restore_network=True
-        ).eval()
+        recovered = checkpoint.read(path).restore().eval().to(device)
+    assert type(recovered.get_descriptor()) is type(external)
     assert recovered.atomic_model.fitting_net.vacuum_ref
-    assert recovered.get_min_nbor_dist() == restored.get_min_nbor_dist()
+    assert recovered.get_min_nbor_dist() == 0.5
     torch.testing.assert_close(recovered(coord, atype), expected)
     recovered.load_state_dict(model.state_dict())
 
