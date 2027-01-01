@@ -348,7 +348,7 @@ def fit_output_to_model_output_graph(
     moment_rows: dict[str, torch.Tensor] | None = (
         {} if do_atomic_virial and site_centered else None
     )
-    model_ret = reduce_atomic_outputs(
+    model_ret, _ = reduce_atomic_outputs(
         fit_ret,
         fit_output_def,
         n_node,

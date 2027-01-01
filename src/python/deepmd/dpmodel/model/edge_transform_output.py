@@ -55,7 +55,7 @@ def reduce_atomic_outputs(
     graph_n_local: Array | None = None,
     scalar_sum: Callable[[Array, Array], Array] | None = None,
     moment_rows: dict[str, Array] | None = None,
-) -> dict[str, Array]:
+) -> tuple[dict[str, Array], Array | None]:
     """Reduce only the participating owned nodes of each frame.
 
     The per-node outputs retain their input layout. A halo node contributes
@@ -89,11 +89,19 @@ def reduce_atomic_outputs(
     moment_rows
         If supplied, collect each site's contribution to a strain-dependent
         total for its first moment. Means include the inverse frame count.
+
+    Returns
+    -------
+    dict
+        Node outputs and their frame reductions.
+    Array or None
+        Contributor counts with shape (nf,) for intensive fields, or None
+        when no mean is requested. A zero count marks an undefined mean.
     """
     result = dict(fit_ret)
     fields = [field for field in fit_output_def.values() if field.reducible]
     if not fields:
-        return result
+        return result, None
 
     raw_rows = mask is not None or "mask" not in fit_ret
     if n_local is None and raw_rows:
@@ -120,8 +128,9 @@ def reduce_atomic_outputs(
         )
     # A raw selection filters both values and counts. Finalized atomic
     # predictions need their participation mask only to count a mean.
+    needs_count = any(field.intensive for field in fields)
     participants = mask
-    if participants is None and any(field.intensive for field in fields):
+    if participants is None and needs_count:
         participants = fit_ret.get("mask")
     if participants is not None:
         live = xp.reshape(
@@ -142,6 +151,14 @@ def reduce_atomic_outputs(
         return segment_sum(data, frame, nf)
 
     count = None
+    if needs_count:
+        if participants is None:
+            sizes = n_node if n_local is None else n_local
+            count = xp.astype(sizes, dtype)
+        else:
+            count = sum_rows(xp.astype(participants, dtype))
+        divisor = xp.clip(count, min=1.0)
+
     for field in fields:
         values = xp.astype(fit_ret[field.name], dtype, copy=False)
         trailing = (1,) * (values.ndim - 1)
@@ -150,23 +167,16 @@ def reduce_atomic_outputs(
             values = xp.where(keep, values, 0.0)
         total = sum_rows(values)
         if field.intensive:
-            if count is None:
-                if participants is None:
-                    sizes = n_node if n_local is None else n_local
-                    count = xp.astype(sizes, dtype)
-                else:
-                    count = sum_rows(xp.astype(participants, dtype))
-                count = xp.clip(count, min=1.0)
-            total = total / xp.reshape(count, (nf, *trailing))
+            total = total / xp.reshape(divisor, (nf, *trailing))
         result[get_reduce_name(field.name)] = total
         if moment_rows is not None and field.c_differentiable:
             if field.intensive:
                 if frame is None:
                     frame = frame_id_from_n_node(n_node, n_total=node_capacity)
-                weights = xp.take(count, frame, axis=0)
+                weights = xp.take(divisor, frame, axis=0)
                 values = values / xp.reshape(weights, (node_capacity, *trailing))
             moment_rows[field.name] = values
-    return result
+    return result, count
 
 
 def fit_output_to_model_output_graph(
@@ -177,7 +187,7 @@ def fit_output_to_model_output_graph(
     n_local: Array | None = None,
 ) -> dict[str, Array | None]:
     """Return reference predictions with unavailable derivatives set to None."""
-    result: dict[str, Array | None] = reduce_atomic_outputs(
+    result, _ = reduce_atomic_outputs(
         fit_ret,
         fit_output_def,
         graph.n_node,

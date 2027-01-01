@@ -235,14 +235,13 @@ class DPModelBase:
             values.outputs[atomic] = restored[name]
             values.output_validity[atomic] = contributors
         if readout is not None and readout.frame in outputs:
-            totals = reduce_atomic_outputs(
+            totals, contributor_count = reduce_atomic_outputs(
                 site, fields, counts, node_capacity=index.shape[0]
             )
             values.outputs[readout.frame] = totals[get_reduce_name(name)]
             values.output_contributions[readout.frame] = contributors
-            if readout.field.intensive:
-                xp = array_api_compat.array_namespace(contributors)
-                values.output_validity[readout.frame] = xp.any(contributors, axis=1)
+            if contributor_count is not None:
+                values.output_validity[readout.frame] = contributor_count > 0
 
     @property
     def feature_specs(self) -> dict[str, QuantitySpec]:

@@ -82,7 +82,7 @@ class EnergyOutput:
     ) -> None:
         """Sum calibrated site energies and restore requested atomic rows."""
         if "energy" in outputs:
-            totals = reduce_atomic_outputs(
+            totals, _ = reduce_atomic_outputs(
                 site, self.atomic_output_def(), counts, node_capacity=index.shape[0]
             )
             values.outputs["energy"] = totals["energy_redu"][:, 0]

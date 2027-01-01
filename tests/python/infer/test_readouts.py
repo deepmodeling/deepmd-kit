@@ -109,10 +109,15 @@ def test_deployed_reduction(kind: str, tmp_path: Path) -> None:
     with infer.open_session(model) as session:
         reference = session.predict(frames, outputs=(atom, name))
     path = deploy.freeze(model, tmp_path / f"{kind}.pt2").path
+    sparse = AtomicFrames(np.zeros((2, 1, 3)), [[0], [-1]])
     with infer.open_session(path) as deployed:
         assert deployed.output_kind == kind
         result = deployed.predict(frames, outputs=(atom, name))
         single = deployed.predict(frames, outputs=(name,))
+        reduced = deployed.predict(sparse, outputs=(name,))
+    # An empty sum is zero, while an empty mean is undefined.
+    np.testing.assert_array_equal(reduced.valid(name), [True, kind == "dos"])
+    np.testing.assert_array_equal(reduced[name][1], 0.0)
     np.testing.assert_array_equal(result.valid(atom), [[True, True, False, True]])
     np.testing.assert_array_equal(result.contributions(name), result.valid(atom))
     np.testing.assert_allclose(result[atom], reference[atom], rtol=1e-10, atol=1e-10)

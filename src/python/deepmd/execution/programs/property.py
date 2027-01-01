@@ -87,7 +87,7 @@ def _readout(
     definition = learned.atomic_output_def()
     fields = definition.request(request, "property")
     if fields.reduced:
-        result = reduce_atomic_outputs(
+        result, _ = reduce_atomic_outputs(
             result,
             definition,
             n_node,
