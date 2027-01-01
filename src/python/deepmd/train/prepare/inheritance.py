@@ -36,7 +36,7 @@ from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
     RANDOM_HEAD,
     is_reserved_task,
-    resolve_checkpoint_head,
+    resolve_task,
     task_aliases,
 )
 from deepmd.config.factory import (
@@ -61,6 +61,9 @@ from deepmd.dpmodel.spin import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.config.multi_task import (
+        SharedGroup,
+    )
     from deepmd.train.progress.checkpoint import (
         TrainingSource,
     )
@@ -83,15 +86,88 @@ _MAX_DESCRIPTOR_CONFIG_DIFFS = 20
 _MAX_CONFIG_VALUE_LENGTH = 200
 
 
+def _inherited_heads(
+    source: TrainingSource,
+    targets: Mapping[str, dict[str, Any]],
+    *,
+    multitask: bool,
+    model_branch: str,
+) -> dict[str, str]:
+    """Resolve retained readouts by task identity, leaving new ones unassigned."""
+    branches = source.model_params.get("model_dict")
+    # A single-task checkpoint stores its weights under Default even when
+    # the training script names the task.
+    names = (
+        (DEFAULT_TASK_KEY, source.model_params.get("task"))
+        if branches is None
+        else branches
+    )
+    heads = {}
+    for key, target in targets.items():
+        resolve_task_options(target)
+        requested = model_branch or target.get("finetune_head")
+        if requested is not None and (not isinstance(requested, str) or not requested):
+            raise ValueError(
+                f"Task {key!r} requires a nonempty finetune_head string, got {requested!r}."
+            )
+        if requested == RANDOM_HEAD:
+            aliases = names if branches is None else task_aliases(branches)
+            if any(map(is_reserved_task, aliases)):
+                raise ValueError(
+                    "RANDOM is both a source task or alias and a request for a fresh "
+                    "fitting. Select the intended source by its unambiguous task name."
+                )
+            continue
+        if requested is None:
+            if multitask and key not in names:
+                continue
+            if not multitask and branches is not None:
+                continue
+            requested = key
+        if branches is None:
+            if requested not in names:
+                raise ValueError(
+                    "Single-task pretrained models only provide the "
+                    f"{' or '.join(repr(n) for n in names if n)} branch, "
+                    f"got {requested!r}."
+                )
+            heads[key] = DEFAULT_TASK_KEY
+        else:
+            heads[key] = resolve_task(branches, requested).name
+    return heads
+
+
+def _shared_inheritance(
+    groups: Mapping[str, SharedGroup] | None, heads: Mapping[str, str]
+) -> dict[tuple[str, str], str]:
+    """Identify the retained task supplying each fully shared new component.
+
+    A partial reference cannot determine an entire descriptor. Multiple
+    retained tasks keep their own sources for the check of aligned tensors.
+    """
+    owners = {}
+    for group in (groups or {}).values():
+        members = {
+            ref.task for ref in group.links if ref.index is None and ref.level == 0
+        }
+        retained = members.intersection(heads)
+        if retained:
+            owner = min(retained, key=lambda key: (heads[key], key))
+            for key in members - retained:
+                owners[key, group.links[0].field] = owner
+    return owners
+
+
 def get_finetune_rules(
     source: TrainingSource,
     model_config: dict[str, Any],
     model_branch: str = "",
     change_model_params: bool = True,
     *,
+    shared_links: Mapping[str, SharedGroup] | None = None,
     preserve_descriptor_task: bool = False,
 ) -> tuple[dict[str, Any], dict[str, FinetuneRuleItem]]:
-    """Derive per-task transfer rules from the loaded checkpoint."""
+    """Resolve source tasks and shared networks before projecting any definitions."""
     multitask = "model_dict" in model_config
     if multitask and model_branch:
         raise ValueError(
@@ -107,53 +183,36 @@ def get_finetune_rules(
             "model_dict", {DEFAULT_TASK_KEY: model_config}
         ).items()
     }
-    branches = source.model_params.get("model_dict")
-    # A named single task can be selected by its training name, but its
-    # state dictionary still uses the single-task key.
-    names = (
-        (DEFAULT_TASK_KEY, source.model_params.get("task"))
-        if branches is None
-        else branches
+    heads = _inherited_heads(
+        source, targets, multitask=multitask, model_branch=model_branch
     )
+    owners = _shared_inheritance(shared_links, heads)
+    if not source.task_params:
+        raise ValueError(f"No pretrained tasks found in {source.path!r}.")
+    first = next(iter(source.task_params))
     rules = {}
     for key, target in targets.items():
-        resolve_task_options(target)
-        requested = model_branch or target.get("finetune_head")
-        if requested == RANDOM_HEAD and any(
-            map(is_reserved_task, names if branches is None else task_aliases(branches))
-        ):
-            raise ValueError(
-                "RANDOM is both a source task or alias and a request for a fresh "
-                "fitting. Select the intended source by its unambiguous task name."
-            )
-        resume = multitask and requested is None and key in names
-        if multitask and requested is None:
-            requested = key if resume else RANDOM_HEAD
-        fresh = requested == RANDOM_HEAD or (branches is not None and not requested)
-        if branches is None:
-            if requested and not fresh and requested not in names:
-                raise ValueError(
-                    "Single-task pretrained models only provide the "
-                    f"{' or '.join(repr(n) for n in names if n)} branch, "
-                    f"got {requested!r}."
-                )
-            head, params = DEFAULT_TASK_KEY, source.model_params
-        else:
-            # A random readout inherits the first available descriptor.
-            head = resolve_checkpoint_head(branches, 0 if fresh else requested)
-            params = branches[head]
+        descriptor = owners.get((key, "descriptor"), key)
+        head = heads.get(descriptor, first)
         rules[key] = inherit_task(
             target,
-            params,
+            source.task_params[head],
             task=key,
             head=head,
-            random_fitting=fresh,
-            resuming=resume,
+            random_fitting=key not in heads,
+            resuming=multitask and key in heads and target.get("finetune_head") is None,
             change_model_params=change_model_params,
             preserve_descriptor_task=preserve_descriptor_task,
         )
     if not multitask:
         return targets[DEFAULT_TASK_KEY], rules
+    if change_model_params:
+        # A new task can join a retained readout even if its descriptor
+        # comes from a different source. Only the readout definition follows
+        # that reference. Case codes and output calibration remain task-local.
+        for (key, field), owner in owners.items():
+            if field != "descriptor":
+                targets[key][field] = deepcopy(targets[owner][field])
     shared = {k: deepcopy(v) for k, v in model_config.items() if k != "model_dict"}
     return {**shared, "model_dict": targets}, rules
 
@@ -658,9 +717,10 @@ def inherit_task(
             task,
             head,
         )
+    else:
+        log.info("Task %r inherits weights from pretrained task %r.", task, head)
     if change_model_params:
         _inherit_model(target, source, rule)
-        log.info("Applying pretrained branch '%s' settings to task '%s'.", head, task)
     else:
         for _, dest, saved in _matching_terms(target, source):
             _inherit_default_chg_spin(dest["descriptor"], saved["descriptor"])

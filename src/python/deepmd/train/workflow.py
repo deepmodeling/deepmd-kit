@@ -124,6 +124,7 @@ def resolve_training(
                 config["model"],
                 model_branch=model_branch,
                 change_model_params=use_pretrain_script,
+                shared_links=shared_links,
                 preserve_descriptor_task=preserve_descriptor_task,
             )
         elif source is not None:

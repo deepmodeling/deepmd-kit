@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Transfer the selected pretrained weights into one fine-tuning task."""
 
+from collections.abc import (
+    Mapping,
+)
 from dataclasses import (
     dataclass,
 )
@@ -24,6 +27,7 @@ from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
 from deepmd.execution.descriptors.base_descriptor import (
+    EnvironmentDescriptor,
     NeighborSelectionState,
 )
 from deepmd.execution.runtime import (
@@ -47,9 +51,11 @@ from deepmd.train.progress.checkpoint import (
 
 
 @dataclass(frozen=True)
-class FreshReadouts:
-    """Readouts that need input calibration after one task's weight transfer."""
+class TaskTransfer:
+    """Inherited tensors in target order and readouts requiring calibration."""
 
+    inherited: dict[str, torch.Tensor]
+    retained_rows: dict[int, frozenset[int]]
     fitting: tuple[torch.nn.Module, ...]
     long_range: tuple[torch.nn.Module, ...]
     kernel_changed: bool
@@ -137,27 +143,52 @@ def prepare_finetune_layout(
             layer.select_ranked_neighbors()
 
 
-def _pretrained_model(
+def _retained_rows(
+    pretrained: torch.nn.Module, target: torch.nn.Module
+) -> dict[int, frozenset[int]]:
+    """Index inherited rows before each learned term changes element order."""
+    sources = learned_parts(pretrained)
+    targets = learned_parts(target)
+    rows = {}
+    for path, original in match_learned_paths(targets, sources).items():
+        old = set(sources[original].get_type_map())
+        part = targets[path]
+        elements = part.get_type_map()
+        retained = frozenset(i for i, name in enumerate(elements) if name in old)
+        if len(retained) == len(elements):
+            continue
+        for leaf in part.descriptor.iter_leaf_descriptors():
+            if isinstance(leaf, EnvironmentDescriptor):
+                for table in leaf.element_tables():
+                    rows[id(table)] = retained
+    return rows
+
+
+def _prepare_transfer(
     source: TrainingSource,
     target: torch.nn.Module,
     params: dict[str, Any],
     rule: FinetuneRuleItem,
-) -> torch.nn.Module:
+) -> tuple[torch.nn.Module, dict[int, frozenset[int]]]:
     """Materialize only the selected branch, independently for each type map."""
     pretrained, script = source.restore_finetune_model(rule.model_branch)
     pretrained = pretrained.to(env.DEVICE)
     rule.warn_config_mismatch(params, script)
     # Compositions project the parent statistics separately from each
     # learned term. A child may need rows outside the parent's type map.
-    if rule.indices is not None and not any(
+    composed = any(
         isinstance(model.atomic_model, LinearEnergyAtomicModel)
         for model in (pretrained, target)
-    ):
+    )
+    rows = {}
+    if not rule.random_fitting and (rule.has_new_type or composed):
+        rows = _retained_rows(pretrained, target)
+    if rule.indices is not None and not composed:
         pretrained.change_type_map(
             rule.type_map,
             model_with_new_type_stat=target if rule.has_new_type else None,
         )
-    return pretrained
+    return pretrained, rows
 
 
 def transfer_finetune_weights(
@@ -165,7 +196,7 @@ def transfer_finetune_weights(
     target: torch.nn.Module,
     params: dict[str, Any],
     rule: FinetuneRuleItem,
-) -> FreshReadouts:
+) -> TaskTransfer:
     """Copy compatible weights and identify the readouts that need calibration.
 
     A new task initializes its branch-local parameters. A frozen descriptor
@@ -173,7 +204,7 @@ def transfer_finetune_weights(
     An MoE fitting shares its network across tasks and retains the pretrained
     network. A conventional fitting starts from its own initialization.
     """
-    pretrained = _pretrained_model(source, target, params, rule)
+    pretrained, rows = _prepare_transfer(source, target, params, rule)
     learned = learned_parts(target)
     fresh_fitting = {
         path: part
@@ -215,6 +246,7 @@ def transfer_finetune_weights(
         for path in fresh_fitting
         for suffix in ("fitting_net.", "long_range.", "out_bias", "out_std")
     )
+    inherited = {}
     for key, value in iter_finetune_weights(state, target=target):
         if id(value) in local or key.startswith(fresh_keys) or key not in weights:
             continue
@@ -224,8 +256,74 @@ def transfer_finetune_weights(
                 f"Shape mismatch for {key!r}. The checkpoint has {tuple(weight.shape)}, "
                 f"but the target requires {tuple(value.shape)}."
             )
+        # Keep references to the aligned destination slots through binding.
+        # A spin conversion also returns unchanged target-only slots.
+        if not rule.random_fitting and not weight.is_set_to(value):
+            inherited[key] = value
         state[key] = weight
     target.load_state_dict(state)
-    return FreshReadouts(
-        tuple(fresh_fitting.values()), fresh_long_range, kernel_changed
+    return TaskTransfer(
+        inherited, rows, tuple(fresh_fitting.values()), fresh_long_range, kernel_changed
     )
+
+
+@torch.no_grad()
+def resolve_shared_transfers(
+    models: Mapping[str, torch.nn.Module],
+    rules: Mapping[str, FinetuneRuleItem],
+    transfers: Mapping[str, TaskTransfer],
+) -> None:
+    """Resolve inherited values by bound tensor identity before calibration.
+
+    A full descriptor can own a shared embedding whose only pretrained
+    values come from a partial reference. Newly initialized element rows
+    are not inherited, so each retained source supplies only its own rows.
+    Task-local buffers have distinct identities and need no reconciliation.
+    """
+    claims: dict[
+        torch.Tensor, list[tuple[str, torch.Tensor, frozenset[int] | None]]
+    ] = {}
+    for key in sorted(transfers):
+        transfer = transfers[key]
+        if not transfer.inherited:
+            continue
+        bound = models[key].state_dict(keep_vars=True)
+        for path, value in transfer.inherited.items():
+            name = f"task {rules[key].model_branch!r} at {key}.{path}"
+            claims.setdefault(bound[path], []).append(
+                (name, value, transfer.retained_rows.get(id(value)))
+            )
+
+    updates = []
+
+    def resolve(slot: torch.Tensor, values: list[tuple[str, torch.Tensor]]) -> None:
+        if not values:
+            return
+        origin, first = values[0]
+        for name, value in values[1:]:
+            if not torch.equal(first, value):
+                raise ValueError(
+                    f"Conflicting values for shared state from {origin} and {name}. "
+                    "Select a common source or use independent components."
+                )
+        if not any(slot.is_set_to(value) for _, value in values):
+            updates.append((slot, first))
+
+    for slot, candidates in claims.items():
+        if all(value is slot for _, value, _ in candidates):
+            continue
+        if all(rows is None for _, _, rows in candidates):
+            resolve(slot, [(name, value) for name, value, _ in candidates])
+            continue
+        for i in range(len(slot)):
+            resolve(
+                slot[i],
+                [
+                    (f"{name}[{i}]", value[i])
+                    for name, value, rows in candidates
+                    if rows is None or i in rows
+                ],
+            )
+
+    for slot, value in updates:
+        slot.copy_(value)

@@ -73,9 +73,10 @@ from deepmd.train.prepare.bias import (
     change_model_out_bias,
 )
 from deepmd.train.prepare.finetune import (
-    FreshReadouts,
+    TaskTransfer,
     finetune_definition,
     prepare_finetune_layout,
+    resolve_shared_transfers,
     transfer_finetune_weights,
 )
 from deepmd.train.prepare.spin import (
@@ -427,18 +428,19 @@ def bind_parameters(
         run_on_chief=run_on_chief,
     )
     spin_calibration: set[str] = set()
+    transfers = {}
     owners: dict[str, str] | None = None
-    if source is not None and source.mode == "finetune":
-        assert rules is not None
+    if rules is not None:
+        assert source is not None
         # Inherited rows replace the corresponding statistics. New species
         # retain their statistics from the target training data.
-        readouts = {
+        transfers = {
             key: transfer_finetune_weights(
                 source, task.model, configs[key].model_params, rules[key]
             )
             for key, task in wrapper.tasks.items()
         }
-        binding = _finetune_binding(wrapper.model, rules, shared_links, readouts)
+        binding = _finetune_binding(wrapper.model, rules, shared_links, transfers)
         owners = binding.owners
         spin_calibration = binding.spin
         run_on_chief(
@@ -448,17 +450,20 @@ def bind_parameters(
                 rules,
                 binding,
                 options,
-                readouts,
+                transfers,
             ),
             operation="fine-tuning readout statistics",
         )
         if distributed:
-            for fresh in readouts.values():
+            for fresh in transfers.values():
                 for owner in fresh.long_range:
                     broadcast_model_stat(owner.long_range)
 
     if shared_links and not bound:
         wrapper.share_params(shared_links, resume=True, owners=owners, **options)
+        if rules is not None:
+            resolve_shared_transfers(wrapper.model, rules, transfers)
+    del transfers
     # Sharing can replace the descriptor. Check the modules that actually
     # participate in the task's derivative graph.
     for task in wrapper.tasks.values():
@@ -735,7 +740,7 @@ def _finetune_binding(
     models: Mapping[str, torch.nn.Module],
     rules: Mapping[str, FinetuneRuleItem],
     groups: Mapping[str, SharedGroup] | None,
-    readouts: Mapping[str, FreshReadouts],
+    transfers: Mapping[str, TaskTransfer],
 ) -> _FinetuneBinding:
     """Choose group owners once after transferring each task's weights.
 
@@ -744,9 +749,9 @@ def _finetune_binding(
     """
     owners: dict[str, str] = {}
     spin = {key for key, rule in rules.items() if rule.convert_to_native_spin}
-    fitting = {key for key, fresh in readouts.items() if fresh.fitting}
-    long_range = {key for key, fresh in readouts.items() if fresh.long_range}
-    new_kernels = {key for key, fresh in readouts.items() if fresh.kernel_changed}
+    fitting = {key for key, fresh in transfers.items() if fresh.fitting}
+    long_range = {key for key, fresh in transfers.items() if fresh.long_range}
+    new_kernels = {key for key, fresh in transfers.items() if fresh.kernel_changed}
     new_tasks = {key for key, rule in rules.items() if rule.random_fitting}
     merge: dict[str, SharedGroup] = {}
     charge_groups = []
@@ -792,7 +797,7 @@ def _finetune_binding(
             elif fresh[0] in pending:
                 merge[name] = group
     # Resolve charge readouts after all local codes, on every training rank.
-    for readout in readouts.values():
+    for readout in transfers.values():
         for owner in readout.long_range:
             owner.long_range.copy_case_embd(owner.fitting_net.case_embd)
     for name, fresh, inherited in charge_groups:
@@ -805,18 +810,18 @@ def _initialize_finetune_readouts(
     rules: Mapping[str, FinetuneRuleItem],
     binding: _FinetuneBinding,
     share_kwargs: dict[str, Any],
-    readouts: Mapping[str, FreshReadouts],
+    transfers: Mapping[str, TaskTransfer],
 ) -> None:
     """Calibrate new networks and pool their samples before final binding."""
     # Initialization for new elements already collects fitting moments.
     for key, task in wrapper.tasks.items():
         if key in binding.fitting and not rules[key].has_new_type:
             sampler = task.model.fitting_stat_sampler(task.sample)
-            for part in readouts[key].fitting:
+            for part in transfers[key].fitting:
                 part.fitting_net.compute_input_stats(
                     sampler, protection=part.data_stat_protect
                 )
-        for owner in readouts[key].long_range:
+        for owner in transfers[key].long_range:
             if key in binding.long_range and not rules[key].has_new_type:
                 owner.compute_long_range_network_stat(task.sample)
     if binding.merge:

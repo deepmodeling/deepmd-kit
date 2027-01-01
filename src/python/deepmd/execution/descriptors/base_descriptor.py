@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from collections.abc import (
+    Iterator,
     Mapping,
 )
 from typing import (
@@ -49,6 +50,16 @@ class EnvironmentDescriptor(DescriptorModule):
     """Share SE and attention weights with pooled environment statistics."""
 
     _type_embedding_cls: type | None = None
+
+    def element_tables(self) -> Iterator[torch.Tensor]:
+        """Yield state with one row per atom type in the descriptor's order."""
+        if (
+            self._type_embedding_cls is not None
+            and not self.type_embedding.use_econf_tebd
+        ):
+            yield self.type_embedding.embedding_net[0].w
+        for block in self._environment_blocks():
+            yield from block.get_stat_mean_and_stddev()
 
     def _shared_modules(
         self, source: "EnvironmentDescriptor", level: int

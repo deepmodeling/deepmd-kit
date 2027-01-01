@@ -403,7 +403,7 @@ def test_finetune_handles_multitask_resume_branch_and_random() -> None:
             "task_a": _model_config(["O", "H"], descriptor_sel=[8, 16]),
             "task_b": {
                 **_model_config(["O", "H"], descriptor_sel=[4, 4]),
-                "model_branch_alias": ["alias_b"],
+                "model_branch_alias": ["alias_b", "Default"],
             },
         }
     }
@@ -436,6 +436,18 @@ def test_finetune_handles_multitask_resume_branch_and_random() -> None:
     assert updated["model_dict"]["task_c"]["descriptor"]["sel"] == [4, 4]
     assert updated["model_dict"]["task_d"]["descriptor"]["sel"] == [8, 16]
     assert updated["model_dict"]["task_d"]["fitting_net"]["neuron"] == [7]
+
+    # A Default alias is an explicit selection, never the implicit backbone.
+    plain = _model_config(["O", "H"])
+    _, ordinary = _rules(pretrained, plain)
+    assert ordinary["Default"].model_branch == "task_a"
+    assert ordinary["Default"].random_fitting
+    plain["finetune_head"] = "task_a"
+    _, selected = _rules(pretrained, plain, model_branch="Default")
+    assert selected["Default"].model_branch == "task_b"
+    assert not selected["Default"].random_fitting
+    with pytest.raises(ValueError, match="finetune_head"):
+        _rules(pretrained, {**plain, "finetune_head": 0})
 
     with pytest.raises(ValueError, match="Multi-task fine-tuning"):
         _rules(pretrained, target, model_branch="task_a")

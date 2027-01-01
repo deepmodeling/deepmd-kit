@@ -900,13 +900,22 @@ class TestFinetuneComposition(unittest.TestCase):
                         readout.kernel.log_alpha.zero_()
                         next(readout.charge_net.nets.parameters()).fill_(1.2)
                 state = ModelState(models, {"model_dict": params})
-                source = TrainingSource(
-                    path="",
-                    mode="finetune",
-                    model_params=state.model_params,
-                    model_state=state.state_dict(),
-                )
-                trainer = Trainer(*resolve_training(deepcopy(config), source))
+
+                def transfer() -> Trainer:
+                    source = TrainingSource(
+                        "", "finetune", state.model_params, state.state_dict()
+                    )
+                    return Trainer(*resolve_training(config, source))
+
+                if replace_kernel:
+                    # Replacing a kernel preserves the charge network. Two
+                    # inherited networks must also agree on normalization.
+                    charge = models["model_1"].atomic_model.long_range.charge_net
+                    charge.nets.load_state_dict(readout.charge_net.nets.state_dict())
+                    with self.assertRaisesRegex(ValueError, "charge_net.fparam_avg"):
+                        transfer()
+                    charge.fparam_avg.copy_(readout.charge_net.fparam_avg)
+                trainer = transfer()
                 self.addCleanup(trainer.close)
                 left, right = (
                     task.model.atomic_model.long_range

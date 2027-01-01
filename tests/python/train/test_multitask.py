@@ -1173,6 +1173,49 @@ def _pooled_env_stat(
     return np.array([r_avg, 0.0, 0.0, 0.0]), np.array([r_std, a_std, a_std, a_std])
 
 
+def test_finetune_partial_embedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partial reference supplies only the retained rows of its embedding."""
+    monkeypatch.chdir(tmp_path)
+    descriptor = {**_descriptor_dpa1, "attn_layer": 0, "precision": "float64"}
+    script = resolve_training(_make_multitask_config(descriptor))[0]["model"]
+    script["model_dict"]["model_2"]["descriptor"]["seed"] = 2
+    models = {
+        key: get_model(deepcopy(task)) for key, task in script["model_dict"].items()
+    }
+    left, right = (model.get_descriptor() for model in models.values())
+    right.load_state_dict(left.state_dict())
+    state = ModelState(models, script)
+    _generate_random_data_dir("data", [0, 1, 2, 0, 1, 2], nframes=2, seed=19)
+    target = _make_multitask_config(descriptor, data_dir="data")
+    target["model"]["shared_dict"]["my_type_map"] = ["H", "O", "C"]
+    first, second = target["model"]["model_dict"].values()
+    second["descriptor"] = "my_descriptor:1"
+
+    def transfer() -> Trainer:
+        source = TrainingSource("", "finetune", script, state.state_dict())
+        return Trainer(*resolve_training(target, source, use_pretrain_script=True))
+
+    # The two initializers disagree only on C, which has no source row.
+    with closing(transfer()) as trainer:
+        a, b = (task.model.get_descriptor() for task in trainer.tasks.values())
+        assert (
+            a.type_embedding.embedding_net[0].w is b.type_embedding.embedding_net[0].w
+        )
+    learned = right.type_embedding.embedding_net[0].w
+    with torch.no_grad():
+        learned[0].add_(0.5)
+    with pytest.raises(ValueError, match=r"type_embedding.*w\[1\]"):
+        transfer()
+    first["finetune_head"] = "RANDOM"
+    with closing(transfer()) as trainer:
+        a, b = (task.model.get_descriptor() for task in trainer.tasks.values())
+        shared = a.type_embedding.embedding_net[0].w
+        assert shared is b.type_embedding.embedding_net[0].w
+        torch.testing.assert_close(shared[:2], learned[[1, 0]].to(shared))
+
+
 @pytest.mark.usefixtures("deterministic_reductions")
 @pytest.mark.parametrize("share_fitting", [True, False])
 def test_finetune_shared_owner_and_restart(
@@ -1261,6 +1304,11 @@ def test_finetune_shared_owner_and_restart(
     script = resolve_training(make_cfg(("head_0", "B"), share_descriptor=False))[0][
         "model"
     ]
+    if share_fitting:
+        # The first source supplies a narrower descriptor and an unrelated head.
+        first = script["model_dict"]["head_0"]
+        first["descriptor"]["axis_neuron"] = 2
+        script["model_dict"]["B"]["fitting_net"]["neuron"] = [8, 8]
     pretrained = {k: get_model(deepcopy(v)) for k, v in script["model_dict"].items()}
     stamp = next(
         n
@@ -1288,13 +1336,30 @@ def test_finetune_shared_owner_and_restart(
         "", "finetune", script, ModelState(pretrained, script).state_dict()
     )
 
-    def assert_desc_owner(
-        trainer: Trainer, keys: tuple[str, str], owner_head: str, stat_dirs: list[Path]
-    ) -> None:
-        first, second = (trainer.tasks[key].model.get_descriptor() for key in keys)
+    # Two different initial values cannot occupy the same parameter.
+    if not share_fitting:
+        for order in (("head_0", "B"), ("B", "head_0")):
+            stat_dirs = [tmp_path / f"stat_{order[0]}_{key}" for key in order]
+            cfg = make_cfg(order, type_map=["H", "O", "C"], stat_dirs=stat_dirs)
+            with pytest.raises(ValueError, match=r"B.*descriptor.*head_0.*descriptor"):
+                Trainer(*resolve_training(cfg, source, use_pretrain_script=True))
+
+    # New task A before inherited B keeps task order ["A", "B"] and binds shared weights to B.
+    ab_stats = [tmp_path / f"stat_ab_{key}" for key in ("A", "B")]
+    resolved, bindings = resolve_training(
+        make_cfg(("A", "B"), type_map=["H", "O", "C"], stat_dirs=ab_stats),
+        source,
+        use_pretrain_script=True,
+    )
+    trainer = Trainer(deepcopy(resolved), bindings)
+    try:
+        assert list(trainer.tasks) == ["A", "B"]
+        first, second = (
+            trainer.tasks[key].model.get_descriptor() for key in ("A", "B")
+        )
         param = first.get_parameter(stamp)
         assert param is second.get_parameter(stamp)
-        expected_desc = pretrained[owner_head].get_descriptor()
+        expected_desc = pretrained["B"].get_descriptor()
         torch.testing.assert_close(
             param, expected_desc.get_parameter(stamp).to(param.device), rtol=0, atol=0
         )
@@ -1309,7 +1374,7 @@ def test_finetune_shared_owner_and_restart(
         torch.testing.assert_close(
             stddev[:2], src_std[[1, 0]].to(stddev.device), rtol=0, atol=0
         )
-        c_mean, c_std = _pooled_env_stat(stat_dirs, probs, type_index=2)
+        c_mean, c_std = _pooled_env_stat(ab_stats, probs, type_index=2)
         torch.testing.assert_close(
             mean[2], torch.broadcast_to(mean.new_tensor(c_mean), mean[2].shape)
         )
@@ -1317,29 +1382,6 @@ def test_finetune_shared_owner_and_restart(
             stddev[2], torch.broadcast_to(stddev.new_tensor(c_std), stddev[2].shape)
         )
 
-    # Two inherited heads adding a species retain the first task as owner in both orders.
-    if not share_fitting:
-        for order in (("head_0", "B"), ("B", "head_0")):
-            stat_dirs = [tmp_path / f"stat_{order[0]}_{key}" for key in order]
-            cfg = make_cfg(order, type_map=["H", "O", "C"], stat_dirs=stat_dirs)
-            pair = Trainer(*resolve_training(cfg, source, use_pretrain_script=True))
-            try:
-                assert list(pair.tasks) == list(order)
-                assert_desc_owner(pair, order, order[0], stat_dirs)
-            finally:
-                pair.close()
-
-    # New task A before inherited B keeps task order ["A", "B"] and binds shared weights to B.
-    ab_stats = [tmp_path / f"stat_ab_{key}" for key in ("A", "B")]
-    resolved, bindings = resolve_training(
-        make_cfg(("A", "B"), type_map=["H", "O", "C"], stat_dirs=ab_stats),
-        source,
-        use_pretrain_script=True,
-    )
-    trainer = Trainer(deepcopy(resolved), bindings)
-    try:
-        assert list(trainer.tasks) == ["A", "B"]
-        assert_desc_owner(trainer, ("A", "B"), "B", ab_stats)
         fit_a, fit_b = (trainer.tasks[k].model.get_fitting_net() for k in ("A", "B"))
         expected_fit = pretrained["B"].get_fitting_net()
         for name, param in fit_b.nets.named_parameters():
@@ -1353,6 +1395,7 @@ def test_finetune_shared_owner_and_restart(
             fit_b.fparam_avg, expected_fit.fparam_avg.to(DEVICE), rtol=0, atol=0
         )
         assert (fit_a.fparam_avg is fit_b.fparam_avg) == share_fitting
+        assert fit_a.dim_descrpt == fit_b.dim_descrpt == expected_fit.dim_descrpt
         if share_fitting:
             torch.testing.assert_close(
                 fit_a.case_embd, fit_a.case_embd.new_tensor([1.0, 0.0])
