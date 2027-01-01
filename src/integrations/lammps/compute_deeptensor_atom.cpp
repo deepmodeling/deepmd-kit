@@ -128,13 +128,14 @@ void ComputeDeeptensorAtom::compute_peratom() {
     error->one(FLERR, e.what());
   }
 
-  // The group restricts output rows only. Every component follows the
-  // deeptensor/atom distance-unit convention, including polarizabilities.
+  // Only geometry uses the host length scale. Dipoles and polarizabilities
+  // retain their label units. The group selects outputs, never neighbors.
   for (int i = 0; i < atom->nlocal; ++i) {
-    const auto offset = static_cast<std::size_t>(i) * size_peratom_cols;
-    const bool selected = atom->mask[i] & groupbit;
-    for (int j = 0; j < size_peratom_cols; ++j) {
-      array_atom[i][j] = selected ? atomic[offset + j] * force->angstrom : 0.;
+    if (atom->mask[i] & groupbit) {
+      const auto offset = static_cast<std::size_t>(i) * size_peratom_cols;
+      std::copy_n(atomic.data() + offset, size_peratom_cols, array_atom[i]);
+    } else {
+      std::fill_n(array_atom[i], size_peratom_cols, 0.);
     }
   }
   invoked_peratom = update->ntimestep;

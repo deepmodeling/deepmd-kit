@@ -25,4 +25,4 @@ For `DeepTensor.eval_full(atomic=True)`, compare `global_dipole`, `force`, `viri
 
 For a deformation matrix F, transform both coordinates and cell rows by right multiplication with Fᵀ. The virial entry at row i, column j is the negative derivative with respect to Fᵢⱼ at the identity. Central differences of all coordinates and deformation entries with steps `1e-5` and `5e-6` check the sign and axis order. Use Å for coordinate steps and dimensionless increments for deformation.
 
-Tensor values use their respective label units. Coordinate derivatives use dipole units per Å, and virials use dipole units. LAMMPS applies its distance conversion to both dipoles and polarizabilities. Compare atomic rows by atom ID minus one, multiplying the reference by 1 in metal units or `1e-10` in SI units.
+Tensor values use their respective label units. Coordinate derivatives use dipole units per Å, and virials use dipole units. The two models specify no physical units for the tensor values. Compare LAMMPS atomic rows directly with the reference by atom ID minus one in both metal and SI units. Convert the coordinates and cell to the chosen LAMMPS length unit.

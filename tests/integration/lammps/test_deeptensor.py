@@ -50,7 +50,7 @@ def test_compute_deeptensor_atom(
     model = MODEL_DIR / f"deeptensor_{task}.pt2"
     expected = np.array(json.loads(TENSOR_CASE.read_text())[task])
     data = water_data[units]
-    scale = constants.dist_metal2si if units == "si" else 1.0
+    length = constants.dist_metal2si if units == "si" else 1.0
 
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(atomic_lammps_commands(data, units))
@@ -62,9 +62,9 @@ def test_compute_deeptensor_atom(
             [
                 # A 1 Å pair cutoff omits the other oxygen. The tensor list
                 # needs its own 4 Å cutoff plus a 2 Å neighbor skin.
-                f"pair_style zero {scale}",
+                f"pair_style zero {length}",
                 "pair_coeff * *",
-                f"comm_modify cutoff {6.0 * scale}",
+                f"comm_modify cutoff {6.0 * length}",
                 f"compute tensor {group} deeptensor/atom {model}",
             ]
         )
@@ -113,9 +113,8 @@ def test_compute_deeptensor_atom(
             )
         ids = lmp.numpy.extract_atom("id")[: lmp.get_natoms()]
         tensor = _atomic_tensor(lmp)
-        np.testing.assert_allclose(
-            tensor / scale, expected[ids - 1], rtol=0, atol=1e-11
-        )
+        # Both models report label units independently of the cell units.
+        np.testing.assert_allclose(tensor, expected[ids - 1], rtol=0, atol=1e-11)
 
 
 def test_deeptensor_pair_cutoffs(water_data: dict[str, Path]) -> None:

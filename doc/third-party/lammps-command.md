@@ -366,9 +366,11 @@ Check `water.dump` for a dipole on each oxygen and zeros on hydrogens.
 Dipoles have three columns `x y z`. Polarizabilities have nine in the order
 `xx xy xz yx yy yz zx zy zz`. Rows outside the compute group or excluded by
 the model are zero. Atoms outside the group still contribute as neighbors.
-The compute scales every component by the length of one Å in the active
-units, which is 1 for `metal` and `real` or $10^{-10}$ for `si`. For a
-polarizability trained in Å³, undo this factor before converting the volume.
+
+Use the active LAMMPS length unit for coordinates, cell dimensions and
+cutoffs. When the model does not declare a tensor unit, the compute returns
+values in the units of the training labels, even with `units si`. To express
+a polarizability trained in Å³ in m³, multiply each output by $10^{-30}$.
 
 During dynamics, keep the pair style that supplies the forces. Use
 `comm_style brick` and a `bin` or `nsq` neighbor list. If necessary, set
