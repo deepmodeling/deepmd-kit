@@ -189,12 +189,6 @@ def change_bias(
         Output file path.
     """
     input_file = resolve_model_path(input_file, suffixes=(".pt",))
-    if not input_file.endswith(".pt"):
-        raise ValueError(
-            "Run dp change-bias on the original .pt checkpoint, "
-            "then run dp freeze on the adjusted checkpoint."
-        )
-
     output_path = bias_output_path(input_file, output)
     check_checkpoint_output(input_file, output_path)
 

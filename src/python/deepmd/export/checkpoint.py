@@ -33,8 +33,6 @@ def _resolve_checkpoint(model: str | Path) -> str:
         checkpoint = checkpoint / "model.ckpt.pt"
     else:
         checkpoint = Path(resolve_model_path(model, suffixes=(".pt",)))
-    if checkpoint.suffix != ".pt":
-        raise ValueError(f"Freezing requires a .pt checkpoint, got '{checkpoint}'.")
     if not checkpoint.is_file():
         raise FileNotFoundError(f"Checkpoint path '{checkpoint}' does not exist.")
     return str(checkpoint)

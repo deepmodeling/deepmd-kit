@@ -133,3 +133,5 @@ def test_local_model_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(ValueError, match=r"Ambiguous.*water.pt.*water.pt2"):
         resolve_model_path("water")
     assert resolve_model_path("water", suffixes=(".pt",)) == source.name
+    with pytest.raises(ValueError, match=r"water\.pt2.*Expected \.pt"):
+        resolve_model_path(deployed, suffixes=(".pt",))

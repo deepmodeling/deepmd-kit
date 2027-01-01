@@ -301,7 +301,7 @@ def test_change_bias_rejects_frozen_input(
     output = tmp_path / f"output{output_suffix}"
     if exists:
         output.write_bytes(b"existing content")
-    with pytest.raises(ValueError, match=r"original \.pt checkpoint.*dp freeze"):
+    with pytest.raises(ValueError, match=r"Unsupported model file.*Expected \.pt"):
         main(
             [
                 "change-bias",

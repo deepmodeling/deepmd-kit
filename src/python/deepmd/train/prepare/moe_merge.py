@@ -84,10 +84,6 @@ def moe_merge(
 
     # === Step 1. Load the MoE model ===
     source = resolve_model_path(input_file, suffixes=(".pt",))
-    if not source.endswith(".pt"):
-        raise ValueError(
-            f"Expected a .pt checkpoint for expert merging, got {source!r}."
-        )
     check_checkpoint_output(source, output)
     selected = select_checkpoint_head(load_model_state(source), head, require_head=True)
     if selected.head is None and head is not None:

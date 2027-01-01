@@ -17,14 +17,18 @@ MODEL_SUFFIXES = (*_PORTABLE, *TORCH_MODEL_SUFFIXES)
 def resolve_model_path(
     name: str | PathLike[str], *, suffixes: tuple[str, ...] = MODEL_SUFFIXES
 ) -> str:
-    """Resolve an explicit filename or a unique local prefix.
+    """Resolve a local filename or unique prefix within the accepted formats.
 
     A registered name never initiates a download. Readers validate the contents
     of explicit files and prefix matches alike.
     """
     name = fspath(name)
-    if name.endswith(MODEL_SUFFIXES) or Path(name).is_file():
+    if name.endswith(suffixes):
         return name
+    if name.endswith(MODEL_SUFFIXES) or Path(name).is_file():
+        raise ValueError(
+            f"Unsupported model file {name!r}. Expected {', '.join(suffixes)}."
+        )
     matches = [name + ext for ext in suffixes if Path(name + ext).is_file()]
     if not matches:
         raise FileNotFoundError(

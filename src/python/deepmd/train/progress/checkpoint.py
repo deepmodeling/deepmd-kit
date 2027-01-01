@@ -499,9 +499,6 @@ class TrainingSource:
         # Output checks may run in a different working directory. Preserve
         # the selected entry as well as any numbered target it points to.
         path = str(Path(path).absolute())
-        if not path.endswith(".pt"):
-            option = "--init-model" if mode == "init" else f"--{mode}"
-            raise ValueError(f"{option} requires a .pt checkpoint. Got {path!r}.")
         state, run = read_checkpoint(path)
         extra = state.get("_extra_state", {})
         if not isinstance(extra, dict):

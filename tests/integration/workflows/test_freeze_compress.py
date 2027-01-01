@@ -69,7 +69,7 @@ def test_freeze_missing_neighbor_statistics_explains_compression_command(
     assert not output.exists()
     with pytest.raises(ValueError, match="output path"):
         export_checkpoint(str(checkpoint), str(tmp_path / "model.dp"))
-    with pytest.raises(ValueError, match=r"\.pt checkpoint"):
+    with pytest.raises(ValueError, match=r"model\.pte.*Expected \.pt"):
         export_checkpoint(str(output), str(checkpoint))
 
 

@@ -415,7 +415,7 @@ class TestFinetuneCLI(unittest.TestCase):
         source = TrainingSource.load(finetune_model="source")
         self.assertEqual(Path(source.path), Path("source.pt").absolute())
         for flag in ("--init-model", "--restart", "--finetune"):
-            with self.assertRaisesRegex(ValueError, rf"{flag} requires a \.pt"):
+            with self.assertRaisesRegex(ValueError, r"source\.pt2.*Expected \.pt"):
                 main(["train", "input.json", flag, "source.pt2"])
 
     def test_finetune_shared_random_fitting(self) -> None:
