@@ -48,6 +48,10 @@ def test_trained_checkpoint(artifact: Artifact, tmp_path: Path) -> None:
         target=device,
         expected=artifact.identity,
     )
+    assert evaluate.frame_requirements.precision == {
+        "positions": "float64",
+        "cell": "float64",
+    }
     with np.load(SOURCE.with_suffix(".npz")) as ref:
         positions = torch.tensor(ref["coord"])
         types = torch.tensor(ref["atype"], dtype=torch.int64)
@@ -58,7 +62,9 @@ def test_trained_checkpoint(artifact: Artifact, tmp_path: Path) -> None:
             expected = torch.tensor(ref[name]).reshape_as(value)
             torch.testing.assert_close(value, expected, atol=1e-11, rtol=1e-11)
     # A single atom has no neighbors and no force in open space.
-    single = evaluate(AtomicFrames(positions[0, :1], types[:1]))
+    single = evaluate(
+        AtomicFrames(positions[0, :1], types[:1], pbc=torch.tensor(False))
+    )
     torch.testing.assert_close(single["force"], torch.zeros_like(single["force"]))
     with pytest.raises(ValueError, match="joint"):
         deploy.load(

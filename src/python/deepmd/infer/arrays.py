@@ -116,7 +116,9 @@ def bind_frames(
         raise TypeError("Use session.prepare for device tensors")
     if frames.type_map == type_map and not frames.conditions:
         return frames
-    types = remap_atom_types(frames.atom_types, frames.type_map, type_map)
+    types = remap_atom_types(
+        frames.atom_types, frames.type_map, type_map, slot_offsets=frames.slot_offsets
+    )
     conditions = {
         name: _condition(frames, name, spec, observed, model)
         for name, spec in requirements.conditions.items()

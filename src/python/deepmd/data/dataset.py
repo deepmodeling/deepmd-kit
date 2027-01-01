@@ -212,6 +212,16 @@ class Dataset(AbstractContextManager):
                 raise ValueError(f"Incompatible definitions of column {name!r}")
         declared = conditions | references
         bound = column_names(declared, frames is not None)
+        if frames is not None and frames.precision:
+            real = {"positions", "cell"}
+            real.update(
+                key for key, spec in declared.items() if spec.value_kind == "real"
+            )
+            if invalid := frames.precision.keys() - real:
+                raise ValueError(
+                    f"Expected precision for {sorted(real)}, got unknown or "
+                    f"non-floating fields {sorted(invalid)}"
+                )
 
         def read(
             selection: FrameSelection, *, columns: Sequence[str] | None = None

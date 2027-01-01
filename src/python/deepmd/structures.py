@@ -19,15 +19,45 @@ from deepmd.quantities import (
     ObservedValues,
     QuantitySpec,
     as_array,
+    component_size,
 )
+
+# Single-frame rank, row axis and physical domain of standard conditions.
+_CONDITION_AXES = {
+    "grid": (2, 0, "point"),
+    "aparam": (2, 0, "atom"),
+    "spin": (2, 0, "atom"),
+    "charge_spin": (1, None, None),
+    "fparam": (1, None, None),
+}
 
 
 @dataclass(frozen=True, slots=True)
 class FrameRequirements:
-    """Columns to read, including conditions used only for consistency checks.
+    """Specify the inputs and layout for reading a batch of atomic frames.
 
-    Layout controls whether unequal slot counts are padded or concatenated.
-    Precision specifies the minimum floating-point dtype by column name.
+    Pass an evaluator's ``frame_requirements`` to ``Dataset.reader`` to read
+    positions, atom types, cells and the conditions for that calculation.
+
+    Attributes
+    ----------
+    conditions : Mapping[str, QuantitySpec]
+        Single-frame declarations keyed by condition name, including fixed
+        conditions read for consistency checks. Selecting a subset of reference
+        columns retains all conditions. A name used in both mappings must have
+        the same declaration.
+    layout : {"padded", "packed"}
+        The default, ``"padded"``, pads atom rows to the maximum slot count
+        with type -1 and zero values. Supplied point columns must have equal
+        point counts across frames. ``"packed"`` concatenates atom rows and
+        point rows independently, even for equal counts. The reader returns
+        int64 slot offsets and, for requested point columns, point offsets.
+    precision : Mapping[str, str]
+        Minimum floating-point dtypes for ``"positions"`` (source ``coord``),
+        ``"cell"`` (source ``box``) and declared real conditions or reference
+        columns by name. The reader promotes each source dtype with the
+        requested dtype, defaulting to ``"float64"``. Scalar energy uses at
+        least float64. Index and flag columns use int64 and bool respectively.
     """
 
     conditions: Mapping[str, QuantitySpec] = field(default_factory=dict)
@@ -37,6 +67,13 @@ class FrameRequirements:
     def __post_init__(self) -> None:
         if self.layout not in ("padded", "packed"):
             raise ValueError(f"Expected padded or packed frames, got {self.layout!r}")
+        for name, spec in self.conditions.items():
+            _condition_axes(name, spec)
+        for name, dtype in self.precision.items():
+            if np.dtype(dtype).kind != "f":
+                raise ValueError(
+                    f"Expected floating-point precision for {name}, got {dtype}"
+                )
 
 
 def _check_names(names: tuple[str, ...]) -> None:
@@ -56,15 +93,25 @@ class InvalidFrameError(ValueError):
         super().__init__(message)
 
 
-def _type_error(invalid: np.ndarray, message: str) -> InvalidFrameError:
-    first = int(np.flatnonzero(invalid)[0])
-    return InvalidFrameError(first // invalid.shape[-1], message)
+def _slot_error(
+    invalid: np.ndarray, offsets: Array | None, message: str
+) -> InvalidFrameError:
+    first = int(invalid.argmax())
+    # A slot at a repeated boundary belongs to the next nonempty frame.
+    frame = (
+        first // invalid.shape[-1]
+        if offsets is None
+        else int(np.searchsorted(offsets, first, side="right")) - 1
+    )
+    return InvalidFrameError(frame, message)
 
 
 def remap_atom_types(
     atom_types: np.ndarray,
     source: tuple[str, ...] | None,
     target: tuple[str, ...] | None,
+    *,
+    slot_offsets: Array | None = None,
 ) -> np.ndarray:
     """Translate source indices by element name without moving or filling slots."""
     names = source if source is not None else target
@@ -77,12 +124,15 @@ def remap_atom_types(
     if atom_types.dtype.kind == "f":
         invalid = atom_types != np.floor(atom_types)
         if invalid.any():
-            raise _type_error(invalid, "Atom types must be integer indices")
+            raise _slot_error(
+                invalid, slot_offsets, "Atom types must be integer indices"
+            )
     limit = len(names) if names is not None else 2**63
     invalid = (atom_types < -1) | (atom_types >= limit)
     if invalid.any():
-        raise _type_error(
+        raise _slot_error(
             invalid,
+            slot_offsets,
             f"Atom types must be in [-1, {limit}), got {atom_types[invalid][0]}",
         )
     indices = atom_types.astype(np.int64, copy=False)
@@ -93,23 +143,28 @@ def remap_atom_types(
     # The last entry maps the vacancy index -1 to itself.
     table = np.array([lookup.get(name, -2) for name in source] + [-1])
     mapped = table[indices]
-    if np.any(mapped == -2):
-        missing = [source[i] for i in np.unique(indices[mapped == -2])]
-        raise _type_error(mapped == -2, f"Model type map does not include {missing}")
+    invalid = mapped == -2
+    if invalid.any():
+        missing = [source[i] for i in np.unique(indices[invalid])]
+        raise _slot_error(
+            invalid, slot_offsets, f"Model type map does not include {missing}"
+        )
     return mapped
 
 
-def _check_offsets(offsets: Array, name: str, total: int, count: int) -> None:
+def _check_offsets(offsets: Array, name: str, total: int | None, count: int) -> None:
     if count < 1:
         raise ValueError(f"{name} must describe at least one frame")
     if offsets.shape != (count + 1,):
         raise ValueError(f"{name} must have {count + 1} entries, got {offsets.shape}")
-    message = f"{name} must be nondecreasing integers from 0 to {total}"
+    message = f"{name} must be nondecreasing integers starting at 0"
+    if total is not None:
+        message += f" and ending at {total}"
     if isinstance(offsets, np.ndarray):
         if (
             offsets.dtype.kind not in "iu"
             or offsets[0] != 0
-            or offsets[-1] != total
+            or (total is not None and offsets[-1] != total)
             or np.any(offsets[1:] < offsets[:-1])
         ):
             raise ValueError(message)
@@ -118,23 +173,88 @@ def _check_offsets(offsets: Array, name: str, total: int, count: int) -> None:
 
     if offsets.dtype not in (torch.int32, torch.int64):
         raise ValueError(message)
-    if offsets.device.type == "cpu":
-        valid = (
-            (offsets[0] == 0)
-            & (offsets[-1] == total)
-            & (offsets[1:] >= offsets[:-1]).all()
-        )
+    if offsets.device.type != "meta":
+        # Check the complete boundary vector once, before any segment is used.
+        valid = (offsets[0] == 0) & (offsets[1:] >= offsets[:-1]).all()
+        if total is not None:
+            valid = valid & (offsets[-1] == total)
         torch._check_tensor_all_with(ValueError, valid, lambda: message)
+
+
+def _condition_axes(
+    name: str, spec: QuantitySpec | None
+) -> tuple[int, int | None, str | None]:
+    """Resolve single-frame rank, row axis and domain before slicing a condition."""
+    expected = _CONDITION_AXES.get(name)
+    if spec is None:
+        if expected is None:
+            raise ValueError(
+                f"Selecting frames requires the axes of condition {name!r}"
+            )
+        return expected
+    row = spec.row_axis
+    domain = spec.axes[row] if row is not None else None
+    if domain == "real_atom":
+        raise ValueError(f"Condition {name!r} requires atom slots, got real_atom")
+    layout = (len(spec.axes), row, domain)
+    if expected is not None and layout != expected:
+        raise ValueError(f"Incompatible axes for {name!r}: {spec.axes}")
+    return layout
 
 
 @dataclass(frozen=True, slots=True)
 class AtomicFrames:
     """Atomic configurations in input order, with no reference labels.
 
-    Positions in Å have shape (S, 3), (F, S, 3), or (sum(S), 3) with
-    slot offsets. A type index of -1 denotes a vacant slot. A shared
-    cell has shape (3, 3) with lattice vectors in rows. A three-component
-    periodicity flag applies to the three lattice directions in every frame.
+    F is the number of frames, S the number of atom slots per frame and
+    P the number of query points per frame. Arrays can be NumPy arrays or
+    PyTorch tensors. Host sequences are converted to NumPy arrays. Direct
+    tensor evaluation requires inputs on the evaluator's device.
+
+    Attributes
+    ----------
+    positions : Array
+        Cartesian coordinates in Å with shape (S, 3) for one frame, (F, S, 3)
+        for equal widths or (sum(S), 3) with ``slot_offsets``. Real atoms
+        require finite coordinates. Tensor evaluation uses floating-point
+        positions.
+    atom_types : Array
+        Element indices with shape ``positions.shape[:-1]`` or a shared
+        vector with shape (S,) for equal widths. A vacant slot has type -1.
+        Host integer indices and integral floats become int64. Element names
+        are encoded using ``type_map`` or, if omitted, their sorted unique
+        names. Tensor inputs use int32 or int64.
+    type_map : tuple[str, ...] or None
+        Unique element names in index order. Without a table, integer indices
+        must already follow the agreed order.
+    pbc : bool or Array
+        A scalar applies to every lattice direction in every frame. A boolean
+        array with shape (3,) specifies shared directions, even for F = 3.
+        Shape (F, 3) specifies directions per frame. Host scalars become
+        Python booleans. Entries requiring a single boundary use a Python bool.
+    cell : Array or None
+        Lattice vectors in rows, in Å, with shape (3, 3) or (F, 3, 3).
+        A frame with any periodic direction needs a finite, invertible cell.
+    conditions : Mapping[str, ObservedValues | Array | None] or None
+        Complete values may be supplied as arrays. Each entry becomes an
+        ``ObservedValues`` or remains ``None`` for an absent column. Frame
+        parameters (``fparam``) and atom parameters (``aparam``) have shape
+        (F, D) and (F, S, D) for their respective channel counts D. Total
+        charge in e and multiplicity (``charge_spin``) have shape (F, 2).
+        Magnetic moments (``spin``) in μB have shape (F, S, 3). Query
+        coordinates (``grid``) in Å have shape (F, P, 3). Shared values omit
+        the frame axis. Packed rows replace the first two axes by sum(S)
+        or sum(P). A presence mask covers either F frames or the corresponding
+        rows, excluding component axes. Supply task-specific declarations
+        to ``take`` when selecting frames.
+    slot_offsets : Array or None
+        Boundaries of packed atom rows, including vacancies. Offsets are
+        nondecreasing integers with shape (F + 1,) from zero to the total
+        number of slots. Equal adjacent offsets preserve an empty frame.
+    point_offsets : Array or None
+        Independent boundaries of packed point rows with the same convention.
+        The last offset counts all query points. Point references can define
+        these boundaries even when the batch has no ``grid`` condition.
     """
 
     positions: Array
@@ -188,43 +308,38 @@ class AtomicFrames:
             raise ValueError(
                 f"Atom types with shape {types.shape} do not match slots {shape}"
             )
-        if not isinstance(types, np.ndarray) and str(types.dtype) not in (
-            "torch.int32",
-            "torch.int64",
-        ):
-            raise TypeError(f"Expected integer atom types, got {types.dtype}")
-        if isinstance(types, np.ndarray):
-            if types.dtype.kind in "UO":
-                names, inverse = np.unique(types, return_inverse=True)
-                source = tuple(names.tolist())
-                types = remap_atom_types(
-                    inverse.reshape(types.shape), source, self.type_map
-                )
-                if self.type_map is None:
-                    object.__setattr__(self, "type_map", source)
-            elif types.ndim == 2 and types.strides[0] == 0:
-                checked = remap_atom_types(types[0], self.type_map, None)
-                if checked.dtype != types.dtype:
-                    types = np.broadcast_to(checked, types.shape)
-            else:
-                types = remap_atom_types(types, self.type_map, None)
-            object.__setattr__(self, "atom_types", types)
-            if isinstance(self.positions, np.ndarray):
-                finite = np.isfinite(self.positions)
-                if not finite.all():
-                    invalid = np.flatnonzero(~finite.all(axis=-1) & (types != -1))
-                    if invalid.size:
-                        frame = (
-                            invalid[0] // shape[-1]
-                            if self.slot_offsets is None
-                            else np.searchsorted(
-                                self.slot_offsets, invalid[0], side="right"
-                            )
-                            - 1
-                        )
-                        raise InvalidFrameError(
-                            int(frame), "Real atoms must have finite positions"
-                        )
+        if not isinstance(types, np.ndarray):
+            if str(types.dtype) not in ("torch.int32", "torch.int64"):
+                raise TypeError(f"Expected integer atom types, got {types.dtype}")
+            return
+        shared = types.ndim == 2 and types.strides[0] == 0
+        if shared:
+            types = types[0]
+        source, target = self.type_map, None
+        if types.dtype.kind in "UO":
+            names, inverse = np.unique(types, return_inverse=True)
+            source, target = tuple(names.tolist()), self.type_map
+            types = inverse.reshape(types.shape)
+            if target is None:
+                object.__setattr__(self, "type_map", source)
+        types = remap_atom_types(types, source, target, slot_offsets=self.slot_offsets)
+        if shared:
+            types = (
+                self.atom_types
+                if types.dtype == self.atom_types.dtype
+                else np.broadcast_to(types, shape)
+            )
+        object.__setattr__(self, "atom_types", types)
+        if isinstance(self.positions, np.ndarray):
+            finite = np.isfinite(self.positions)
+            if not finite.all():
+                invalid = ~finite.all(axis=-1) & (types != -1)
+                if invalid.any():
+                    raise _slot_error(
+                        invalid,
+                        self.slot_offsets,
+                        "Real atoms must have finite positions",
+                    )
 
     def _check_cell(self) -> None:
         periodic = self.pbc
@@ -236,6 +351,11 @@ class AtomicFrames:
                 raise ValueError(
                     "pbc must be boolean with shape (), (3,) or (frames, 3)"
                 )
+            if periodic.ndim == 0 and (
+                isinstance(periodic, (np.ndarray, np.bool_))
+                or periodic.device.type == "cpu"
+            ):
+                periodic = bool(periodic)
             object.__setattr__(self, "pbc", periodic)
         if self.cell is not None and self.cell.shape not in (
             (3, 3),
@@ -277,43 +397,106 @@ class AtomicFrames:
 
     def _bind_conditions(self) -> None:
         conditions = {}
+        point_count = None
         for name, value in (self.conditions or {}).items():
-            if value is not None and not isinstance(value, ObservedValues):
+            if value is None:
+                conditions[name] = None
+                continue
+            if not isinstance(value, ObservedValues):
                 value = ObservedValues(as_array(value))
-            if value is not None:
-                if value.frame_present is not None and value.frame_present.shape != (
-                    self.nframes,
+            if name == "grid":
+                grid = value.values
+                ranks = (2,) if self.point_offsets is not None else (2, 3)
+                if (
+                    isinstance(grid, tuple)
+                    or grid.ndim not in ranks
+                    or grid.shape[-1] != 3
                 ):
-                    raise ValueError(f"{name} needs one presence flag per frame")
-                if value.row_present is not None:
-                    self._check_row_mask(name, value)
+                    raise ValueError(
+                        "Expected grid coordinates with three components per point"
+                    )
+                if grid.ndim == 3 and grid.shape[0] != self.nframes:
+                    raise ValueError(
+                        f"Expected grid for {self.nframes} frames, got {grid.shape}"
+                    )
+                point_count = grid.shape[-2]
+            if value.frame_present is not None and value.frame_present.shape != (
+                self.nframes,
+            ):
+                raise ValueError(f"{name} needs one presence flag per frame")
+            if value.row_present is not None and name in _CONDITION_AXES:
+                _, _, domain = _CONDITION_AXES[name]
+                self._check_row_mask(name, value.row_present, domain, point_count)
             conditions[name] = value
         if self.point_offsets is not None:
-            grid = conditions.get("grid")
-            if grid is None or grid.values.ndim != 2 or grid.values.shape[-1] != 3:
-                raise ValueError(
-                    "point_offsets require a packed grid with shape (points, 3)"
-                )
+            # Reference columns can define the point domain without a query grid.
             _check_offsets(
-                self.point_offsets, "point_offsets", len(grid.values), self.nframes
+                self.point_offsets, "point_offsets", point_count, self.nframes
             )
         object.__setattr__(self, "conditions", conditions)
 
-    def _check_row_mask(self, name: str, value: ObservedValues) -> None:
-        if name in ("fparam", "charge_spin"):
+    def _check_row_mask(
+        self, name: str, mask: Array, domain: str | None, point_count: int | None
+    ) -> None:
+        if domain is None:
             raise ValueError(f"{name} is a frame condition and cannot use row_present")
-        if name not in ("grid", "aparam", "spin"):
-            return
-        rows = value.values if name == "grid" else self.positions
-        offsets = self.point_offsets if name == "grid" else self.slot_offsets
-        width = rows.shape[-2]
+        width = point_count if domain == "point" else self.positions.shape[-2]
+        offsets = self.point_offsets if domain == "point" else self.slot_offsets
         shape = (width,) if offsets is not None else (self.nframes, width)
-        if value.row_present.shape != shape and not (
-            self.nframes == 1 and value.row_present.shape == (width,)
-        ):
+        if mask.shape != shape and not (self.nframes == 1 and mask.shape == (width,)):
             raise ValueError(
-                f"Expected {name} row_present with shape {shape}, got {value.row_present.shape}"
+                f"Expected {name} row_present with shape {shape}, got {mask.shape}"
             )
+
+    def _selection_axes(
+        self, declarations: Mapping[str, QuantitySpec]
+    ) -> dict[str, tuple[str | None, int | None]]:
+        """Resolve the original layout before gathering any subset of rows."""
+        axes = {}
+        offsets = {"point": self.point_offsets, "atom": self.slot_offsets}
+        point_count = None
+        for key, value in self.conditions.items():
+            if value is None:
+                continue
+            values = value.values
+            if isinstance(values, tuple):
+                raise ValueError(f"Expected an array for condition {key!r}")
+            spec = declarations.get(key)
+            rank, row, domain = _condition_axes(key, spec)
+            packed = offsets.get(domain) is not None
+            framed = values.ndim == rank + 1 and not packed
+            if values.ndim != rank and not (framed and len(values) == self.nframes):
+                raise ValueError(
+                    f"Expected {key} of rank {rank} per frame for {self.nframes} "
+                    f"frames, got {values.shape}"
+                )
+            shape = values.shape[int(framed) :]
+            if spec is not None and any(
+                shape[i] != component_size(axis)
+                for i, axis in enumerate(spec.axes)
+                if i != row
+            ):
+                raise ValueError(f"Expected {key} axes {spec.axes}, got {shape}")
+            if domain == "atom" and shape[row] != self.positions.shape[-2]:
+                raise ValueError(f"Expected {key} to cover all atom slots, got {shape}")
+            if domain == "point":
+                if point_count is not None and shape[row] != point_count:
+                    raise ValueError(
+                        f"Expected {point_count} points for {key}, got {shape[row]}"
+                    )
+                point_count = shape[row]
+            if value.row_present is not None and key not in _CONDITION_AXES:
+                self._check_row_mask(key, value.row_present, domain, point_count)
+            axes[key] = (domain, row) if packed else (None, 0 if framed else None)
+        if (
+            self.point_offsets is not None
+            and point_count is not None
+            and self.conditions.get("grid") is None
+        ):
+            _check_offsets(
+                self.point_offsets, "point_offsets", point_count, self.nframes
+            )
+        return axes
 
     @property
     def nframes(self) -> int:
@@ -333,6 +516,7 @@ class AtomicFrames:
         For task-specific conditions, pass their single-frame declarations.
         Contiguous host slices preserve views of concatenated row storage.
         """
+        axes = self._selection_axes(conditions or {})
         slots, slot_offsets = _segments(self.slot_offsets, indices)
         points, point_offsets = _segments(self.point_offsets, indices)
         positions = self.positions
@@ -352,37 +536,22 @@ class AtomicFrames:
             cell = cell[indices]
 
         selected = {}
+        packed = {"point": points, "atom": slots}
         for key, value in self.conditions.items():
             if value is None:
                 selected[key] = None
                 continue
-            spec = conditions.get(key) if conditions is not None else None
-            if spec is None:
-                if key not in ("aparam", "spin", "grid", "charge_spin", "fparam"):
-                    raise ValueError(
-                        f"Selecting frames requires the axes of condition {key!r}"
-                    )
-                domain = {"grid": "point", "aparam": "atom", "spin": "atom"}.get(key)
-                rank = 2 if domain is not None else 1
-            else:
-                domain = spec.axes[spec.row_axis] if spec.row_axis is not None else None
-                rank = len(spec.axes)
-            packed_rows = {"point": points, "atom": slots}.get(domain)
+            domain, axis = axes[key]
             values = value.values
             mask = value.row_present
             frame_mask = value.frame_present
-            if packed_rows is not None:
-                if values.ndim == rank:
-                    values = values[packed_rows]
-                if mask is not None:
-                    mask = mask[packed_rows]
-            else:
-                if values.ndim == rank + 1:
-                    values = values[indices]
-                if mask is not None:
-                    if mask.ndim == 1:
-                        mask = mask[None]
-                    mask = mask[indices]
+            rows = packed.get(domain, indices)
+            if axis is not None:
+                values = values[(slice(None),) * axis + (rows,)]
+            if mask is not None:
+                if domain is None and mask.ndim == 1:
+                    mask = mask[None]
+                mask = mask[rows]
             if frame_mask is not None:
                 frame_mask = frame_mask[indices]
             selected[key] = ObservedValues(values, frame_mask, mask)

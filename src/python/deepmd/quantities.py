@@ -27,6 +27,17 @@ type Axis = str | int | tuple[str, ...]
 type Output = Array | tuple[Array, ...]
 
 
+def component_size(axis: Axis) -> int:
+    """Return the extent of a fixed component axis within one physical row."""
+    if isinstance(axis, int) and axis > 0:
+        return axis
+    if isinstance(axis, tuple) and axis:
+        return len(axis)
+    if axis == "xyz":
+        return 3
+    raise ValueError(f"Unknown component axis {axis!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class QuantitySpec:
     """Describe one frame. A missing unit denotes an unspecified unit."""

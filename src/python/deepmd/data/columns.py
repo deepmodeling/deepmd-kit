@@ -19,16 +19,13 @@ from deepmd.data.batch import (
     SampleBatch,
     compact_hessian,
 )
-from deepmd.data.fields import (
-    frame_point_count,
-)
 from deepmd.numeric import (
     is_real_dtype,
 )
 from deepmd.quantities import (
-    Axis,
     ObservedValues,
     QuantitySpec,
+    component_size,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -65,14 +62,20 @@ def column_names(
     for key, spec in specs.items():
         if not key or "/" in key or "\\" in key:
             raise ValueError(f"Invalid column name {key!r}")
+        if "real_atom" in spec.axes:
+            raise ValueError(
+                f"Source column {key!r} cannot use the compact real_atom axis. "
+                "Use the atom axis to preserve source slots."
+            )
+        row = spec.row_axis
         if key == "atom_types":
             if spec.axes != _TYPES.axes or spec.value_kind != _TYPES.value_kind:
                 raise ValueError(f"Expected {_TYPES} for atom_types, got {spec}")
             continue
         candidates = (key,)
         if (
-            spec.row_axis == 0
-            and spec.axes[0] == "atom"
+            row is not None
+            and spec.axes[row] == "atom"
             and key.startswith(("atom_", "atomic_"))
         ):
             name = key.split("_", 1)[1]
@@ -83,16 +86,6 @@ def column_names(
     return names
 
 
-def _extent(axis: Axis) -> int:
-    if isinstance(axis, int) and axis > 0:
-        return axis
-    if isinstance(axis, tuple) and axis:
-        return len(axis)
-    if axis == "xyz":
-        return 3
-    raise ValueError(f"Unknown component axis {axis!r}")
-
-
 def _decode(
     key: str,
     spec: QuantitySpec,
@@ -100,6 +93,7 @@ def _decode(
     selection: FrameSelection,
     selected: Sequence[int] | None,
 ) -> Block:
+    """Validate source axes and place row axes next to the frame axis for assembly."""
     rows, data, source = group
     path = source.path
     values = data[key]
@@ -119,38 +113,58 @@ def _decode(
     if spec.value_kind == "flag" and np.any((values != 0) & (values != 1)):
         raise ValueError(f"Expected boolean values for {key} in {path}")
     row = spec.row_axis
-    components = tuple(_extent(axis) for axis in spec.axes[int(row is not None) :])
+    components = tuple(
+        component_size(axis) for i, axis in enumerate(spec.axes) if i != row
+    )
     dimensions = components
     if row is not None:
-        if row != 0:
-            raise ValueError(f"Source column {key!r} must start with its row axis")
-        if spec.axes[0] == "atom":
+        if spec.axes[row] == "atom":
             width = data["atype"].shape[1]
         else:
-            width = values[0].size // prod(components)
+            width, remainder = divmod(values[0].size, prod(components))
+            if remainder:
+                raise ValueError(
+                    f"{key} in {path}, frame {selection.frame_indices[rows[0]]} "
+                    f"has {values[0].size} values for ndof {prod(components)}"
+                )
             if width == 0:
-                raise ValueError(f"Expected positive point count for {key} in {path}")
-        dimensions = (width, *components)
+                raise ValueError(
+                    f"Expected at least one point for {key} in {path}, "
+                    f"frame {selection.frame_indices[rows[0]]}"
+                )
+        dimensions = (*components[:row], width, *components[row:])
     count = len(rows)
     shape = values.shape[1:]
     shapes = (shape,)
+    if row is None and shape == ():
+        # A scalar frame value can represent a single-channel observable.
+        shapes += ((1,),)
     if source.format == "lmdb" and len(shape) > 1 and shape[0] == 1:
         shapes += (shape[1:],)
+    if row is not None and not components:
+        # A scalar per slot or point may carry an explicit singleton channel.
+        shapes += tuple(item[:-1] for item in shapes if item[-1:] == (1,))
     if dimensions in shapes or (prod(dimensions),) in shapes:
-        return rows, values.reshape(count, *dimensions), None
-    if selected is not None and row == 0 and spec.axes[0] == "atom":
+        block = values.reshape(count, *dimensions)
+        if row:
+            block = np.moveaxis(block, row + 1, 1)
+        return rows, block, None
+    if selected is not None and row is not None and spec.axes[row] == "atom":
         present = np.isin(data["atype"], selected) & (data["atype"] != -1)
         sizes = present.sum(axis=1)
-        compact = (sizes[0], *components)
+        compact = (*components[:row], sizes[0], *components[row:])
         if np.all(sizes == sizes[0]) and (
             compact in shapes or (prod(compact),) in shapes
         ):
-            expanded = np.zeros((count, *dimensions), dtype=values.dtype)
-            expanded[present] = values.reshape(-1, *components)
+            expanded = np.zeros(
+                (count, present.shape[1], *components), dtype=values.dtype
+            )
+            block = np.moveaxis(values.reshape(count, *compact), row + 1, 1)
+            expanded[present] = block.reshape(-1, *components)
             return rows, expanded, present
     raise ValueError(
-        f"Invalid {key} in {path}, frame {selection.frame_indices[rows[0]]}: "
-        f"expected shape {dimensions} or flattened, got {shape}"
+        f"{key} in {path}, frame {selection.frame_indices[rows[0]]} must have shape "
+        f"{dimensions} or flattened (ndof {prod(components)}), got {shape}"
     )
 
 
@@ -266,27 +280,29 @@ def assemble(
             eligible[rows] = mask.reshape(len(rows))
     slot_offsets = np.cumsum(np.r_[0, sizes]) if sizes is not None and packed else None
     slot_width = int(sizes.max()) if sizes is not None and not packed else None
-    # The physical grid determines the point domain even if density labels
-    # are absent in some sets. Other point quantities must align with it.
+    # All supplied point conditions and references share one domain per frame.
     point_offsets = None
     point_width = None
-    point_keys = [key for key, spec in specs.items() if "point" in spec.axes]
-    if point_keys:
+    point_blocks: dict[str, list[Block]] = {
+        key: [] for key, spec in specs.items() if "point" in spec.axes
+    }
+    if point_blocks:
         points = np.zeros(count, dtype=np.int64)
-        for key in point_keys:
-            components = prod(_extent(axis) for axis in specs[key].axes[1:])
-            for rows, data, source in groups:
+        for group in groups:
+            rows, data, source = group
+            extents = {}
+            for key, blocks in point_blocks.items():
                 if key not in data:
                     continue
-                shape = data[key].shape[1:]
-                if source.format == "lmdb" and len(shape) > 1 and shape[0] == 1:
-                    shape = shape[1:]
-                width = frame_point_count(shape, components, f"{key} in {source.path}")
-                if np.any((points[rows] != 0) & (points[rows] != width)):
-                    raise ValueError(
-                        f"Inconsistent point extents for {key} in {source.path}"
-                    )
-                points[rows] = width
+                block = _decode(key, specs[key], group, selection, None)
+                blocks.append(block)
+                extents[key] = block[1].shape[1]
+            if len(set(extents.values())) > 1:
+                raise ValueError(
+                    f"Inconsistent point extents in {source.path}, "
+                    f"frame {selection.frame_indices[rows[0]]}: {extents}"
+                )
+            points[rows] = next(iter(extents.values()), 0)
         if packed:
             point_offsets = np.cumsum(np.r_[0, points])
         elif np.any((points != 0) & (points != points.max())):
@@ -301,11 +317,13 @@ def assemble(
             if any(key in data for _, data, _ in groups):
                 return _hessians(groups, selection, precision)
             return None
-        blocks = [
-            _decode(key, spec, group, selection, selected_types.get(key))
-            for group in groups
-            if key in group[1]
-        ]
+        blocks = point_blocks.get(key)
+        if blocks is None:
+            blocks = [
+                _decode(key, spec, group, selection, selected_types.get(key))
+                for group in groups
+                if key in group[1]
+            ]
         if not blocks:
             return None
         if spec.value_kind == "real":
@@ -314,18 +332,26 @@ def assemble(
             dtype = np.result_type(precision, *(block.dtype for _, block, _ in blocks))
         else:
             dtype = np.int64 if spec.value_kind == "index" else np.bool_
-        if spec.row_axis is None:
+        row = spec.row_axis
+        if row is None:
             return _collect(blocks, count, dtype)
-        if spec.axes[0] == "atom":
-            return _collect(
-                blocks,
-                count,
-                dtype,
-                offsets=slot_offsets,
-                width=slot_width,
-                fill=-1 if key == "atype" else 0,
-            )
-        return _collect(blocks, count, dtype, offsets=point_offsets, width=point_width)
+        atomic = spec.axes[row] == "atom"
+        result = _collect(
+            blocks,
+            count,
+            dtype,
+            offsets=slot_offsets if atomic else point_offsets,
+            width=slot_width if atomic else point_width,
+            fill=-1 if key == "atype" else 0,
+        )
+        if not row:
+            return result
+        start = 0 if packed else 1
+        return ObservedValues(
+            np.moveaxis(result.values, start, start + row),
+            result.frame_present,
+            result.row_present,
+        )
 
     observed = {
         name: read("atype" if name == "atom_types" else name, spec)

@@ -25,6 +25,7 @@ from deepmd.quantities import (
 from deepmd.structures import (
     AtomicFrames,
     FrameRequirements,
+    InvalidFrameError,
 )
 from deepmd.virial import (
     stress_from_virial,
@@ -69,7 +70,10 @@ def test_repeated_mixed_frames(tmp_path: Path) -> None:
     with open_dataset("mixed", base=tmp_path) as dataset:
         read = dataset.reader(
             type_map=("H", "O"),
-            frames=FrameRequirements(conditions={"fparam": QuantitySpec((1,))}),
+            frames=FrameRequirements(
+                conditions={"fparam": QuantitySpec((1,))},
+                precision={"fparam": "float32", "cell": "float32"},
+            ),
             columns={
                 "energy": ENERGY,
                 "force": FORCE,
@@ -83,6 +87,8 @@ def test_repeated_mixed_frames(tmp_path: Path) -> None:
 
     np.testing.assert_array_equal(repeated.selection.request_positions, [0, 2])
     np.testing.assert_array_equal(batch.frames.positions, coordinates[[3, 0, 3]])
+    assert batch.frames.cell.dtype == np.float64
+    assert batch.frames.conditions["fparam"].values.dtype == np.float32
     np.testing.assert_array_equal(
         batch.frames.atom_types, [[-1, 0, 1], [1, -1, 0], [-1, 0, 1]]
     )
@@ -117,11 +123,14 @@ def test_cross_source_layouts_and_compact_labels(tmp_path: Path) -> None:
             dataset.reader(columns=columns)(selection)
         for layout in ("padded", "packed"):
             batch = dataset.reader(
-                frames=FrameRequirements(layout=layout),
+                frames=FrameRequirements(
+                    conditions={"grid": QuantitySpec(("point", "xyz"))}, layout=layout
+                ),
                 columns=columns,
                 selected_types={"atom_dipole": [1]},
             )(selection)
             observed = batch.columns["atom_dipole"]
+            assert batch.frames.conditions["grid"] is None
             np.testing.assert_array_equal(
                 observed.row_present, batch.frames.atom_types == 1
             )
@@ -130,6 +139,7 @@ def test_cross_source_layouts_and_compact_labels(tmp_path: Path) -> None:
             )
             if layout == "packed":
                 np.testing.assert_array_equal(batch.frames.slot_offsets, [0, 3, 5, 7])
+                np.testing.assert_array_equal(batch.frames.point_offsets, [0, 0, 0, 0])
                 np.testing.assert_array_equal(
                     batch.frames.atom_types, [1, 0, 0, 0, 1, 0, 1]
                 )
@@ -161,6 +171,7 @@ def test_shared_axes_and_packed_conditions() -> None:
     packed = AtomicFrames(
         cell,
         [1, 0, 1],
+        pbc=np.array(False),
         slot_offsets=[0, 1, 1, 3],
         point_offsets=[0, 0, 2, 3],
         conditions={
@@ -169,6 +180,7 @@ def test_shared_axes_and_packed_conditions() -> None:
         },
     ).take(np.array([2, 1, 0]))
     part = packed.take(slice(1, 3))
+    assert part.pbc is False
     assert np.shares_memory(part.positions, packed.positions)
     assert np.shares_memory(
         part.conditions["grid"].values, packed.conditions["grid"].values
@@ -181,6 +193,39 @@ def test_shared_axes_and_packed_conditions() -> None:
     np.testing.assert_array_equal(
         packed.conditions["spin"].row_present, [True, True, False]
     )
+
+    with pytest.raises(InvalidFrameError) as error:
+        AtomicFrames(cell, [0, 2, 0], ("H", "O"), slot_offsets=[0, 1, 1, 3])
+    assert error.value.frame == 2
+
+
+def test_declared_point_axis_and_presence() -> None:
+    positions = np.zeros((2, 1, 3))
+    with pytest.raises(ValueError, match="grid"):
+        AtomicFrames(positions, [0], conditions={"grid": np.zeros((3, 2, 3))})
+    vectors = np.arange(12).reshape(3, 4)
+    declarations = {"vectors": QuantitySpec(("xyz", "point"))}
+
+    def frames(values: np.ndarray, present: list[bool]) -> AtomicFrames:
+        return AtomicFrames(
+            positions,
+            [0],
+            point_offsets=[0, 1, 3],
+            conditions={"vectors": ObservedValues(values, row_present=present)},
+        )
+
+    mask = [True, True, False]
+    packed = frames(vectors[:, :3], mask)
+    result = packed.take(np.array([1, 0, 1]), conditions=declarations)
+    selected = result.conditions["vectors"]
+    order = [1, 2, 0, 1, 2]
+    np.testing.assert_array_equal(selected.values, vectors[:, order])
+    np.testing.assert_array_equal(selected.row_present, np.array(mask)[order])
+    longer = [*mask, True]
+    with pytest.raises(ValueError, match="point_offsets"):
+        frames(vectors, longer).take(slice(None), conditions=declarations)
+    with pytest.raises(ValueError, match="row_present"):
+        frames(vectors[:, :3], longer).take(slice(None), conditions=declarations)
 
 
 def test_packed_domains_and_contributions() -> None:
@@ -233,11 +278,13 @@ def test_sparse_point_labels_and_literal_frame_names(tmp_path: Path) -> None:
         {
             "coord": np.array([1, 2, 3, 4, 5, 6]),
             "grid": np.arange(3 * points, dtype=np.float64),
+            "vectors": np.arange(3 * points).reshape(3, points),
             "atomic_volume": np.array([4, 6]),
         }
-        for points in (2, 1)
+        for points in (2, 1, 2)
     ]
     sets[0]["density"] = np.array([1.0, 2.0])
+    sets[2]["density"] = np.array([1.0])
     write_system(tmp_path, np.array([1, 0]), sets)
     (tmp_path / "nopbc").touch()
     selection = FrameSelection(0, [1, 0])
@@ -248,6 +295,7 @@ def test_sparse_point_labels_and_literal_frame_names(tmp_path: Path) -> None:
             ),
             columns={
                 "density": QuantitySpec(("point",)),
+                "vectors": QuantitySpec(("xyz", "point")),
                 "atomic_volume": QuantitySpec((2,)),
                 "atom_volume": QuantitySpec(("atom",)),
             },
@@ -255,6 +303,11 @@ def test_sparse_point_labels_and_literal_frame_names(tmp_path: Path) -> None:
         batch = read(selection)
         np.testing.assert_array_equal(batch.frames.point_offsets, [0, 1, 3])
         np.testing.assert_array_equal(batch.columns["density"].values, [0, 1, 2])
+        np.testing.assert_array_equal(
+            batch.columns["vectors"].values, [[0, 0, 1], [1, 2, 3], [2, 4, 5]]
+        )
+        with pytest.raises(ValueError, match=r"frame 2.*density"):
+            read(FrameSelection(0, [1, 2, 1]))
         np.testing.assert_array_equal(
             batch.columns["density"].frame_present, [False, True]
         )
@@ -264,6 +317,14 @@ def test_sparse_point_labels_and_literal_frame_names(tmp_path: Path) -> None:
         assert read(selection, columns=("atom_volume",)).columns == {
             "atom_volume": None
         }
+        labels = dataset.reader(
+            frames=FrameRequirements(layout="packed"),
+            columns={"density": QuantitySpec(("point",))},
+        )(selection)
+        np.testing.assert_array_equal(labels.frames.point_offsets, [0, 0, 2])
+        np.testing.assert_array_equal(labels.columns["density"].values, [1.0, 2.0])
+        with pytest.raises(ValueError, match="real_atom"):
+            dataset.reader(columns={"density": QuantitySpec(("real_atom",))})
 
 
 def test_invalid_type_width_and_fractional_indices(tmp_path: Path) -> None:
@@ -282,6 +343,10 @@ def test_invalid_type_width_and_fractional_indices(tmp_path: Path) -> None:
     (tmp_path / "nopbc").touch()
     selection = FrameSelection(0, [0])
     with open_dataset(tmp_path) as dataset:
+        with pytest.raises(ValueError, match="coord"):
+            dataset.reader(frames=FrameRequirements(precision={"coord": "float32"}))
+        with pytest.raises(ValueError, match="positions"):
+            FrameRequirements(precision={"positions": "complex64"})
         with pytest.raises(ValueError, match="real_atom_types"):
             dataset.reader(frames=FrameRequirements())(selection)
         with pytest.raises(ValueError, match="charge_spin"):

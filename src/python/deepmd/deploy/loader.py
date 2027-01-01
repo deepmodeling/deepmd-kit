@@ -312,6 +312,7 @@ class Evaluator:
             slot.name: slot.dtype
             for entry in self._entries.values()
             for slot in entry.inputs
+            if slot.quantity.value_kind == "real"
         }
         conditions = {
             slot.name: slot.quantity
