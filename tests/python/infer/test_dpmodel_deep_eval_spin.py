@@ -8,9 +8,6 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.infer import (
     DeepEval,
 )
@@ -46,13 +43,12 @@ def test_spin_is_forwarded_and_sliced_by_auto_batch(
         actual = batched_eval.eval(coords, boxes, ATOM_TYPES, spin=spins)
     assert [len(call.args[0]) for call in evaluate.call_args_list] == [1, 1]
 
-    model = get_model({"type": "frozen", "model_file": str(MODEL_FILE)})
-    unbatched_eval = DeepEval(model, auto_batch_size=False)
-    assert unbatched_eval.use_spin == batched_eval.use_spin
-    expected_by_frame = [
-        unbatched_eval.eval(COORD, BOX, ATOM_TYPES, spin=frame_spin)
-        for frame_spin in (SPIN, 2.0 * SPIN)
-    ]
+    with DeepEval(MODEL_FILE, auto_batch_size=False) as separate:
+        assert separate.use_spin == batched_eval.use_spin
+        expected_by_frame = [
+            separate.eval(COORD, BOX, ATOM_TYPES, spin=frame_spin)
+            for frame_spin in (SPIN, 2.0 * SPIN)
+        ]
     expected = tuple(
         np.concatenate([frame_result[index] for frame_result in expected_by_frame])
         for index in range(len(actual))

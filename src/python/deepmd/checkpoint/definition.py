@@ -109,6 +109,11 @@ def _decode_model_options(
     model: dict[str, Any], shared: dict[str, Any] | None = None
 ) -> None:
     """Keep the effective model definition from an archived training record."""
+    if model.get("type") == "frozen":
+        raise ValueError(
+            "Unsupported checkpoint with type='frozen'. "
+            "Use a self-contained .pt model without external model references."
+        )
     if model.pop("lora", None) is not None:
         raise ValueError("The checkpoint contains unsupported LoRA parameters.")
     model.pop("data_bias_nsample", None)

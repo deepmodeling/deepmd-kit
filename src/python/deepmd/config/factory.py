@@ -59,10 +59,6 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_INNER_MODE,
     DEFAULT_SMIN_ALPHA,
 )
-from deepmd.dpmodel.serialization import (
-    deserialize_model,
-    load_dp_model,
-)
 from deepmd.dpmodel.spin import (
     SpinSelection,
     spin_selection,
@@ -436,9 +432,7 @@ def resolve_fitting_widths(
 
 
 def get_model(data: dict) -> BaseModel:
-    """Construct a reference model or open a portable model by filename."""
-    if data.get("type") == "frozen":
-        return deserialize_model(load_dp_model(data["model_file"]))
+    """Construct the model from its component definitions."""
     return _FACTORY.get_model(
         prepare_model_config(data, fitting_base=_FACTORY.model_base._fitting_base)
     )

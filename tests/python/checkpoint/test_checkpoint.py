@@ -10,9 +10,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -21,6 +18,7 @@ from deepmd.execution.bindings.state import (
 )
 from deepmd.execution.checkpoint import (
     apply_pt_checkpoint_defaults,
+    read_checkpoint,
     select_checkpoint_head,
 )
 from deepmd.infer import (
@@ -160,40 +158,49 @@ def test_checkpoint_defaults_preserve_explicit_config(
     assert not caplog.records
 
 
-def test_frozen_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
-    """Selected weights retain the condition used by untabulated descriptor blocks."""
+def test_checkpoint_rejects_external_model_references(tmp_path: Path) -> None:
+    """Every task must be self-contained, including unselected terms."""
+    reference = {"type": "frozen", "model_file": "missing.pt"}
+    external = {"type": "linear_ener", "models": [reference]}
+    tasks = {"model_dict": {"energy": {}, "other": external}}
+    path = tmp_path / "weights.pt"
+    for params, wrapped in ((reference, False), (tasks, True)):
+        state = {"_extra_state": {"model_params": params}}
+        torch.save({"model": state} if wrapped else state, path)
+        with pytest.raises(ValueError, match="type='frozen'"):
+            read_checkpoint(str(path))
+
+
+def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
+    """Selected weights retain the default condition of their own task."""
     config = _compressed_config(32)
     config["descriptor"].update(
         n_blocks=2, add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0]
     )
-    model = get_model(config).cpu().eval()
+    charged = {
+        **config,
+        "model_branch_alias": ["ion"],
+        "descriptor": {**config["descriptor"], "default_chg_spin": [2.0, 3.0]},
+    }
+    model = get_model(charged).cpu().eval()
     descriptor = model.get_descriptor()
     activate_blocks(descriptor)
     with torch.no_grad():
         descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.1)
-    descriptor.enable_compression(0.5)
-    reference = tmp_path / "frozen.dp"
-    save_dp_model(str(reference), {"model": model.serialize()})
-    frozen = {"type": "frozen", "model_file": str(reference)}
-    model = get_model(frozen).cpu()
-    model.get_descriptor().apply_charge_state([2.0, 3.0])
+    neutral = get_model(config).cpu().eval()
+    neutral.load_state_dict(model.state_dict())
     state = ModelState(
-        {"charged": model, "neutral": get_model(frozen)},
-        {
-            "model_dict": {
-                "charged": {**frozen, "model_branch_alias": ["ion"]},
-                "neutral": frozen,
-            }
-        },
+        {"charged": model, "neutral": neutral},
+        {"model_dict": {"charged": charged, "neutral": config}},
     )
     path = str(tmp_path / "heads.pt")
     torch.save({"model": state.state_dict()}, path)
     source = TrainingSource.from_path(path, mode="finetune")
     selected, _, name = source.select_finetune_head("ion")
     restored, _ = selected.restore_finetune_model(name)
-    initialized = get_model(frozen).cpu()
+    initialized = get_model(charged).cpu()
     TrainingSource.from_path(path, mode="init").restore_weights(
-        ModelState({"charged": initialized, "neutral": get_model(frozen)})
+        ModelState({"charged": initialized, "neutral": get_model(config)})
     )
     coordinates = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
 

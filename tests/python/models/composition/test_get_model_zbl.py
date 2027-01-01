@@ -11,9 +11,12 @@ from shutil import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.model import DPZBLModel as NumPyDPZBLModel
 from deepmd.execution.bindings.factory import (
     get_model,
+    restore_checkpoint_head,
+)
+from deepmd.execution.bindings.models import (
+    EnergyModel,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -69,7 +72,8 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
     checkpoint = tmp_path / "model.pt"
     torch.save(ModelState(model, params).state_dict(), checkpoint)
     table.unlink()
-    restored = get_model({"type": "frozen", "model_file": str(checkpoint)}).cpu()
+    restored, _, _ = restore_checkpoint_head(str(checkpoint))
+    restored.cpu()
 
     pair = restored.atomic_model.models[1]
     assert pair.get_rcut() == 4.0
@@ -90,36 +94,24 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
         dtype=torch.float64,
     )
     atype = torch.tensor([[0, 1, 2, 1]])
-    reference = NumPyDPZBLModel.deserialize(restored.serialize())
-    expected = reference(coord.numpy(), atype.numpy())
     actual = model(coord, atype, do_atomic_virial=True)
-    # The center sees two distances, so neither the nearest distance nor
-    # their arithmetic mean yields the exponentially weighted switch.
-    nlist = np.full((1, 4, 2), -1, dtype=np.int64)
-    nlist[0, 0] = [1, 2]
-    dp, tab = (
-        term.forward_common_atomic(coord.numpy(), atype.numpy(), nlist)["energy"][
-            0, 0, 0
-        ]
-        for term in reference.atomic_model.models
+    # Each of the three interacting centers has two neighbors. Compute their
+    # switching factors directly from the pair distances in the open frame.
+    learned, tabulated = (
+        EnergyModel(atomic_model_=child).eval()(coord, atype)["atom_energy"][0, :, 0]
+        for child in restored.atomic_model.models
     )
-    distances = np.array([1.0, 1.25])
-    sigma = np.average(distances, weights=np.exp(-distances / 0.37))
+    diagonal = np.hypot(1.0, 1.25)
+    distances = np.array([[1.0, 1.25], [1.0, diagonal], [1.25, diagonal]])
+    sigma = np.average(distances, weights=np.exp(-distances / 0.37), axis=1)
     u = (sigma - 0.2) / 3.8
-    fraction = u**3 * (10 - 15 * u + 6 * u**2)
-    np.testing.assert_allclose(
-        actual["atom_energy"][0, 0, 0].item(),
-        fraction * dp + (1 - fraction) * tab - 1.0,
-        rtol=1e-10,
-        atol=1e-10,
+    fraction = torch.from_numpy(u**3 * (10 - 15 * u + 6 * u**2))
+    expected = fraction * learned[:3] + (1 - fraction) * tabulated[:3]
+    expected += expected.new_tensor([-1.0, -2.0, -3.0])
+    torch.testing.assert_close(
+        actual["atom_energy"][0, :3, 0], expected, rtol=1e-10, atol=1e-10
     )
     assert actual["atom_energy"][0, -1, 0].item() == -2.0
     torch.testing.assert_close(
         restored(coord, atype, do_atomic_virial=True), actual, rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        actual["atom_energy"],
-        torch.from_numpy(expected["atom_energy"]),
-        rtol=1e-10,
-        atol=1e-10,
     )

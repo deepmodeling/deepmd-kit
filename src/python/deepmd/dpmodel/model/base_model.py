@@ -221,8 +221,6 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
     def resolve_selection(cls, config: dict, selector: "UpdateSel") -> dict:
         """Dispatch training input to the model that owns its neighborhood."""
         kind, descriptor = model_components(config)
-        if kind == "frozen":
-            return config
         if descriptor is not config.get("descriptor"):
             config = {**config, "descriptor": descriptor}
         return cls.get_class_by_type(kind).update_sel(config, selector)

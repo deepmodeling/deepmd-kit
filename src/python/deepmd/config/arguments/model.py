@@ -459,18 +459,6 @@ def sezm_model_args() -> Argument:
     return _learned_model_args("dpa4")
 
 
-@model_args_plugin.register("frozen")
-def frozen_model_args() -> Argument:
-    doc_model_file = "Path to the frozen model file."
-    return Argument(
-        "frozen",
-        dict,
-        [
-            Argument("model_file", str, optional=False, doc=doc_model_file),
-        ],
-    )
-
-
 def pairtab_model_args() -> Argument:
     """Define a pair table used as an additive term in a linear composition."""
     return Argument(

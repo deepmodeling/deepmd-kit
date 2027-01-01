@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Construct live PyTorch models from input definitions and selected weights."""
 
-import json
-from pathlib import (
-    Path,
-)
 from typing import (
     Any,
 )
@@ -18,17 +14,11 @@ from deepmd.config.factory import (
     ModelFactory,
     prepare_model_config,
 )
-from deepmd.dpmodel.serialization import (
-    load_dp_model,
-)
 from deepmd.execution.bindings import (
     atomic_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
-)
-from deepmd.execution.bindings.records import (
-    deserialize_export_model,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -37,16 +27,9 @@ from deepmd.execution.checkpoint import (
     load_model_state,
     select_checkpoint_head,
 )
-from deepmd.execution.programs.archive import (
-    read_archive,
-)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
     CheckpointHead,
-)
-from deepmd.pretrained import (
-    is_portable_model,
-    resolve_model_path,
 )
 
 _FACTORY = ModelFactory(BaseModel, atomic_model)
@@ -59,7 +42,7 @@ def get_model(
     reference_state: dict[str, Any] | None = None,
     prefix: str = f"model.{DEFAULT_TASK_KEY}.",
 ) -> BaseModel:
-    """Construct one task, resolving its frozen references and tabulated terms.
+    """Construct one task, restoring any saved tabulated terms.
 
     The parameters and buffers participate in local autograd for forces,
     even when the caller constructs and evaluates the model in inference mode.
@@ -75,46 +58,14 @@ def get_model(
     prefix
         Task prefix in the checkpoint when the complete state is available.
     """
-    # A saved frozen task can itself refer to another checkpoint. Only the
-    # outermost state owns the weights and determines their shapes.
-    references = set()
-    weights = None
-    while data.get("type") == "frozen":
-        path = resolve_model_path(data["model_file"])
-        source = Path(path).resolve()
-        if source in references:
-            raise ValueError(f"Circular frozen model reference to {path!r}.")
-        references.add(source)
-        if not path.endswith(".pt"):
-            record = (
-                load_dp_model(path)
-                if is_portable_model(path)
-                else read_archive(path).model_record(deployment=True)
-            )
-            model = deserialize_export_model(record)
-            data = record.get("model_def_script") or {}
-            break
-        selected = select_checkpoint_head(load_model_state(path), require_head=True)
-        if reference_state is None:
-            weights = reference_state = selected.state
-            prefix = f"model.{DEFAULT_TASK_KEY}."
-        data = selected.params
-    else:
-        definition = prepare_model_config(
-            data,
-            fitting_base=BaseModel._fitting_base,
-            recorded=reference_state is not None,
-        )
-        if reference_state is not None:
-            definition = restore_definition(definition, reference_state, prefix)
-        model = _FACTORY.get_model(definition)
-
-    if weights is not None:
-        ModelState(model).load_state_dict(weights)
-    if references:
-        model.model_def_script = json.dumps(data)
-        model.eval().requires_grad_(False)
-    return model
+    definition = prepare_model_config(
+        data,
+        fitting_base=BaseModel._fitting_base,
+        recorded=reference_state is not None,
+    )
+    if reference_state is not None:
+        definition = restore_definition(definition, reference_state, prefix)
+    return _FACTORY.get_model(definition)
 
 
 def restore_model_state(state: dict[str, Any]) -> BaseModel:

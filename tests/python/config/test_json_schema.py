@@ -128,6 +128,15 @@ def test_training_group_schema(
     assert not validators[multi_task].is_valid(data)
 
 
+def test_model_rejects_external_references(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    data = _input({"type": "frozen", "model_file": "model.pt"})
+    assert not validators[False].is_valid(data)
+    with pytest.raises(ArgumentValueError, match="frozen"):
+        normalize(data)
+
+
 def test_training_sections_reject_misplaced_options(
     validators: dict[bool, Draft202012Validator],
 ) -> None:

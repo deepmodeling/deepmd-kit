@@ -50,7 +50,7 @@ class SelectedHead(NamedTuple):
         return branch if self.head is None else {**branch, "task": self.head}
 
 
-def _checkpoint_model_key(key: str, frozen: set[str]) -> str | None:
+def _checkpoint_model_key(key: str) -> str | None:
     """Map a task weight to its model key, excluding compiled graph artifacts.
 
     The wrapper owns only the level directly below the task. A task or a
@@ -61,15 +61,9 @@ def _checkpoint_model_key(key: str, frozen: set[str]) -> str | None:
     task, _, name = key.removeprefix("model.").partition(".")
     if name.startswith(("compiled_forward_lower.", "_task_")):
         return None
-    if task not in frozen and not name.startswith("original_model."):
+    if not name.startswith("original_model."):
         return key
-    name = name.removeprefix("original_model.")
-    # Archived frozen components can wrap an already frozen model. Ordinary
-    # components may have a genuine child named "model".
-    if task in frozen:
-        while name.startswith("model."):
-            name = name.removeprefix("model.")
-    return f"model.{task}.{name}"
+    return f"model.{task}.{name.removeprefix('original_model.')}"
 
 
 def project_checkpoint_state(
@@ -131,7 +125,6 @@ def read_checkpoint(
 
     extra = state.get("_extra_state")
     params = extra.get("model_params") if isinstance(extra, dict) else None
-    frozen = set()
     if isinstance(params, dict):
         branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
         if not isinstance(branches, dict) or not all(
@@ -141,11 +134,8 @@ def read_checkpoint(
                 f"Expected a dictionary of model branches in '{filename}'."
             )
         decode_definitions(params, extra.get("model_version", 3))
-        frozen = {name for name, cfg in branches.items() if cfg.get("type") == "frozen"}
 
-    return project_checkpoint_state(
-        state, lambda key: _checkpoint_model_key(key, frozen)
-    ), run
+    return project_checkpoint_state(state, _checkpoint_model_key), run
 
 
 def load_model_state(filename: str | BinaryIO) -> dict[str, Any]:
