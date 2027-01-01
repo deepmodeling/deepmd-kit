@@ -21,6 +21,7 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.metrics.reduction import (
     MetricTotal,
+    WeightedMetrics,
     merge_weighted_errors,
 )
 from deepmd.metrics.validation import (
@@ -29,11 +30,13 @@ from deepmd.metrics.validation import (
 from deepmd.train.loss.ener import (
     EnergyLoss,
 )
+from deepmd.train.loss.reduction import (
+    BatchMetrics,
+)
 from deepmd.train.objective import (
     TrainingObjective,
 )
 from deepmd.train.reporting.metrics import (
-    ValidationMetricAccumulator,
     observed_metrics,
 )
 from deepmd.train.reporting.selection import (
@@ -368,12 +371,11 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         return pred, labels
 
     def run_sampled(batches: list[tuple[dict, dict]]) -> dict[str, tuple[float, float]]:
-        acc = ValidationMetricAccumulator(loss)
+        acc = WeightedMetrics()
         for pred, lab in batches:
-            _, values = loss(1.0, lab["type"].shape[1], pred, lab)
-            acc.add(
-                values, {"atype": lab["type"]}, labels=lab, masks={"mask": pred["mask"]}
-            )
+            report = BatchMetrics(lab["type"])
+            loss(1.0, lab["type"].shape[1], pred, lab, report=report)
+            acc.merge(report.totals)
         return acc.result()
 
     def run_full(
@@ -420,7 +422,7 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
     assert sampled["rmse_e"] == pytest.approx((math.sqrt(2.0), 2.0))
     assert full["rmse_e_per_atom"] == pytest.approx((math.sqrt(2.0), 2.0))
     assert full["mae_e_per_atom"] == pytest.approx((1.0, 2.0))
-    assert sampled["rmse_f"] == pytest.approx((1.0, 4.0))
+    assert sampled["rmse_f"] == pytest.approx((1.0, 12.0))
     assert full["rmse_f"] == pytest.approx((1.0, 12.0))
     assert full["mae_f"] == pytest.approx((0.5, 12.0))
     assert math.isnan(sampled["rmse_v"][0]) and sampled["rmse_v"][1] == 0.0
@@ -448,7 +450,7 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
     zero_res = run_sampled(zeros)
     assert (zero_res["rmse_e"], zero_res["rmse_f"], zero_res["rmse"]) == (
         (0.0, 2.0),
-        (0.0, 4.0),
+        (0.0, 12.0),
         (0.0, 6.0),
     )
     assert observed_metrics(zero_res) == {"rmse": 0.0, "rmse_e": 0.0, "rmse_f": 0.0}

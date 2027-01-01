@@ -21,6 +21,7 @@ from deepmd.train.loss.base import (
     prefactor,
 )
 from deepmd.train.loss.reduction import (
+    BatchMetrics,
     mask_rows,
     observed_mean,
     supervised_sum,
@@ -59,6 +60,7 @@ class GridDensityLoss(ScheduledLoss):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Return the weighted objective and unweighted density errors."""
         pred = model_dict["density"]
@@ -84,11 +86,17 @@ class GridDensityLoss(ScheduledLoss):
         if supervised_positions is not None:
             supervised_positions["density"] = points
 
-        mse = observed_mean(xp.sum(xp.square(residual), axis=1) / count, frames)
-        mae_d = observed_mean(xp.sum(xp.abs(residual), axis=1) / count, frames)
+        squared = xp.sum(xp.square(residual), axis=1) / count
+        absolute = xp.sum(xp.abs(residual), axis=1) / count
+        mse = observed_mean(squared, frames)
+        mae_d = observed_mean(absolute, frames)
         ratio = learning_rate / self.starter_learning_rate
         weight = prefactor(self.start_pref_d, self.limit_pref_d, ratio)
         loss = supervised_sum([("density", weight * mse)], supervised_positions)
+        if report is not None:
+            report.add("rmse_d", squared, frames, "rms")
+            report.add("mae_d", absolute, frames)
+            report.add("rmse", squared * weight, frames, "rms")
         return loss, {"rmse": xp.sqrt(loss), "rmse_d": xp.sqrt(mse), "mae_d": mae_d}
 
     @property

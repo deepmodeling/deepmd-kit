@@ -36,6 +36,7 @@ from deepmd.train.loss.base import (
     prefactor,
 )
 from deepmd.train.loss.reduction import (
+    BatchMetrics,
     frame_atom_counts,
     label_atoms,
     mask_rows,
@@ -125,6 +126,7 @@ class _TensorLoss(Loss):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Average local errors over sites and global errors over populated frames.
 
@@ -157,26 +159,36 @@ class _TensorLoss(Loss):
             diff = mask_rows(diff, valid)
             if term.cumulative:
                 diff = xp.cumulative_sum(diff, axis=-1)
+            if term.atomic and self.weighted:
+                weights = xp.reshape(label_dict["atom_weight"], (-1, 1))
+                diff = diff * mask_rows(weights, valid)
+            squared = xp.square(diff)
+            mse = observed_mean(squared, valid)
+            normalized = squared
             if term.atomic:
-                if self.weighted:
-                    weights = xp.reshape(label_dict["atom_weight"], (-1, 1))
-                    diff = diff * mask_rows(weights, valid)
-                mse = observed_mean(xp.square(diff), valid)
                 rmse = xp.sqrt(mse)
             else:
-                squared = xp.square(diff)
-                mse = observed_mean(squared, valid)
-                if counts is None:
-                    rmse = xp.sqrt(mse) / natoms
-                else:
-                    scale = xp.clip(counts, 1.0, None)[:, None]
-                    rmse = xp.sqrt(observed_mean(squared / xp.square(scale), valid))
+                scale = (
+                    natoms if counts is None else xp.clip(counts, 1.0, None)[:, None]
+                )
+                normalized = squared / (scale * scale)
+                rmse = xp.sqrt(observed_mean(normalized, valid))
+            if report is not None:
+                report.add(
+                    term.metric,
+                    normalized,
+                    valid,
+                    "rms",
+                    domain="atom" if term.atomic else "frame",
+                )
             terms.append(
                 (term.prediction, prefactor(term.start, term.limit, ratio) * mse)
             )
             metrics[term.metric] = self.display_if_exist(rmse, has_labels(frames))
 
         loss = supervised_sum(terms, supervised_positions)
+        if report is not None:
+            report.objective(loss)
         metrics["rmse"] = xp.sqrt(loss)
         return loss, metrics
 

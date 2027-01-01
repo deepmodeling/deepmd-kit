@@ -56,7 +56,18 @@ class Diagnostic:
     squares before taking one square root at display (``"rms"``).
     """
 
-    sample: Literal["frame", "populated", "atom", "magnetic", "step", "objective"]
+    sample: Literal[
+        "frame",
+        "populated",
+        "atom",
+        "magnetic",
+        "step",
+        "objective",
+        "token",
+        "coordinate",
+        "distance",
+        "molecule",
+    ]
     labels: tuple[str, ...] = ()
     convention: float | bool | tuple | None = None
     reduction: Reduction = "mean"
@@ -190,21 +201,6 @@ class WeightedMetrics:
             )
         return total, count
 
-    def add_batch(
-        self,
-        name: str,
-        value: Any,
-        weight: Any,
-        *,
-        reduction: Reduction = "mean",
-    ) -> None:
-        """Pool a batch mean or batch RMS weighted by its observation count."""
-        previous = self._entry(name, reduction)
-        if reduction == "rms":
-            value = value * value
-        total, count = accumulate_weighted(previous, value, weight)
-        self._entries[name] = (total, count, reduction)
-
     def merge(self, batch: Mapping[str, MetricTotal]) -> None:
         """Combine additive error totals and their effective weights."""
         updates: dict[str, tuple[Any, Any, Reduction]] = {}
@@ -226,9 +222,11 @@ class WeightedMetrics:
                 if not array_api_compat.is_torch_array(value):
                     value = xp.full_like(weight, value, dtype=xp.float64)
                 value = xp.where(weight != 0, value.double(), 0.0)
-                valid = (weight >= 0) & xp.isfinite(value)
+                # Keep observed NaNs distinct from corrupt denominators.
+                # The reporting boundary can then identify the failed metric.
+                valid = weight >= 0
                 if entry.reduction == "rms":
-                    valid = valid & (value >= 0)
+                    valid = valid & ~(value < 0)
                 total = total + value
                 count = count + xp.where(valid, weight.double(), xp.nan)
             elif weight:

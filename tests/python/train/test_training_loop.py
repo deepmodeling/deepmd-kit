@@ -298,7 +298,7 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
             stats = trainer.evaluate_validation(trainer.tasks["Default"], 0, 1e-3)
         assert stats is not None
         assert stats["rmse_e"] == (0.0, float(n_frames_0))
-        assert stats["rmse_f"] == (0.0, float(n_atoms_1))
+        assert stats["rmse_f"] == (0.0, float(3 * n_atoms_1))
         assert stats["rmse"] == (0.0, float(n_atoms_0 + n_atoms_1))
         written = {
             call.args[0]: call.args[1]

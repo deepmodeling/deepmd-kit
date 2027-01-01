@@ -10,22 +10,10 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.neighbor.graph.graph import (
-    frame_id_from_n_node,
-)
 from deepmd.metrics.reduction import (
     Diagnostic,
-    WeightedMetrics,
     accumulate_weighted,
     finalize_weighted,
-    has_labels,
-    label_frames,
-)
-from deepmd.train.loss import (
-    Loss,
-)
-from deepmd.train.loss.reduction import (
-    frame_atom_counts,
 )
 
 if TYPE_CHECKING:
@@ -33,70 +21,6 @@ if TYPE_CHECKING:
 
 
 MetricResults = dict[str, tuple[float, float]]
-
-
-def metric_weights(
-    fields: Mapping[str, Diagnostic],
-    inputs: Mapping[str, Any],
-    *,
-    labels: Mapping[str, Any],
-    masks: Mapping[str, Any],
-    per_step: bool = False,
-) -> dict[str, Any]:
-    """Count observations after intersecting frame labels with the model's sites.
-
-    Validation pools these counts. Training reports one observation per
-    successful step with a positive count for the diagnostic. All counts
-    stay on the batch device until display.
-    """
-    samples = {metric.sample for metric in fields.values()}
-    n_node = inputs.get("n_node")
-    atoms = n_node if n_node is not None else (inputs["atype"] >= 0).sum(axis=-1)
-    counts = {}
-    if "frame" in samples:
-        counts["frame"] = atoms >= 0
-    frame_id = None
-    if samples.intersection(("atom", "populated")):
-        included = atoms
-        if masks.get("mask") is not None:
-            mask = masks["mask"]
-            if n_node is not None:
-                frame_id = frame_id_from_n_node(n_node, n_total=mask.shape[0])
-            included = frame_atom_counts(
-                {"mask": mask, "n_node": n_node}, atoms.dtype, frame_id
-            )
-        counts["atom"] = included
-        counts["populated"] = included > 0
-    if "magnetic" in samples:
-        counts["magnetic"] = frame_atom_counts(
-            {"mask": masks["mask_mag"][..., 0], "n_node": n_node},
-            atoms.dtype,
-            frame_id,
-        )
-    weights = {}
-    supervised = False
-    for name, metric in fields.items():
-        if metric.sample == "objective":
-            continue
-        frames = label_frames(labels, *metric.labels)
-        if metric.sample == "step":
-            weights[name] = has_labels(frames)
-            continue
-        rows = counts[metric.sample] * frames
-        weights[name] = rows.any() if per_step else rows.sum()
-        if "objective" in samples:
-            supervised = supervised | (rows > 0)
-
-    if "objective" not in samples:
-        return weights
-    # Training counts a step with any observed term, including a frame
-    # diagnostic on an empty frame. Validation weights the batch objective
-    # by the physical atoms in the union of supervised frames.
-    objective = has_labels(supervised) if per_step else (atoms * supervised).sum()
-    return {
-        name: objective if field.sample == "objective" else weights[name]
-        for name, field in fields.items()
-    }
 
 
 def step_metrics(
@@ -260,37 +184,3 @@ class TrainingMetricAccumulator:
         for task, totals in self._totals.items():
             self._totals[task] = dict.fromkeys(totals, (0.0, 0))
             self._counts[task] = 0
-
-
-class ValidationMetricAccumulator:
-    """Pool validation diagnostics over the samples specified by the loss.
-
-    A frame diagnostic contributes once per selected frame, including frames
-    without real atoms. Populated diagnostics require at least one included
-    site. Atomic errors count selected sites, including an independent
-    selection for magnetic forces. The component width of a given diagnostic
-    is constant, so counting sites gives the same mean as counting components.
-    """
-
-    def __init__(self, loss: Loss) -> None:
-        self._metrics = loss.training_metrics
-        self._errors = WeightedMetrics()
-
-    def add(
-        self,
-        metrics: Mapping[str, Any],
-        inputs: Mapping[str, Any],
-        *,
-        labels: Mapping[str, Any],
-        masks: Mapping[str, Any],
-    ) -> None:
-        """Accumulate detached scalars without reading device counts on the host."""
-        weights = metric_weights(self._metrics, inputs, labels=labels, masks=masks)
-        for name, value in metrics.items():
-            self._errors.add_batch(
-                name, value, weights[name], reduction=self._metrics[name].reduction
-            )
-
-    def result(self) -> MetricResults:
-        """Return pooled validation metrics with their effective sample counts."""
-        return self._errors.result()

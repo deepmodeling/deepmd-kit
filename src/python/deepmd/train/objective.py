@@ -28,6 +28,9 @@ from deepmd.execution.runtime.precision import (
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
+from deepmd.train.loss.reduction import (
+    BatchMetrics,
+)
 
 if TYPE_CHECKING:
     from deepmd.config.loss import (
@@ -132,11 +135,11 @@ class TrainingObjective(ModelState):
         grid: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
         prepared_batch: BatchGraph | None = None,
-        return_masks: bool = False,
+        collect_metrics: bool = False,
     ) -> tuple[
         torch.Tensor,
         dict[str, torch.Tensor],
-        dict[str, torch.Tensor] | None,
+        BatchMetrics | None,
         dict[str, torch.Tensor | bool],
     ]:
         task = self.tasks[task_key]
@@ -191,22 +194,21 @@ class TrainingObjective(ModelState):
                 # predicted magnetic forces and their site mask.
                 prediction["spin"] = spin
             supervised_positions: dict[str, torch.Tensor | bool] = {}
+            report = (
+                BatchMetrics(atype, n_node, per_step=self.training)
+                if collect_metrics
+                else None
+            )
             loss, metrics = objective(
                 cur_lr,
                 atype.shape[-1],
                 prediction,
                 label,
                 supervised_positions=supervised_positions if self.training else None,
+                report=report,
             )
         metrics = {
             key: value.detach() if torch.is_tensor(value) else value
             for key, value in metrics.items()
         }
-        masks = None
-        if return_masks:
-            masks = {
-                key: prediction[key].detach()
-                for key in ("mask", "mask_mag")
-                if key in prediction
-            }
-        return loss, metrics, masks, supervised_positions
+        return loss, metrics, report, supervised_positions

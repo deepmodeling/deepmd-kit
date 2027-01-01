@@ -36,13 +36,13 @@ from deepmd.dpmodel.descriptor.unimol import (
 )
 from deepmd.metrics.reduction import (
     Diagnostic,
-    has_labels,
     label_frames,
 )
 from deepmd.train.loss.base import (
     Loss,
 )
 from deepmd.train.loss.reduction import (
+    BatchMetrics,
     mask_rows,
     observed_mean,
     smooth_l1_error,
@@ -58,23 +58,21 @@ DIST_MEAN = 6.312581655060595
 DIST_STD = 3.3899264663911888
 
 
-def _mean_smooth_l1(pred: Array, label: Array, beta: float) -> Array:
-    """Average the smooth L1 error over selected components."""
-    elementwise = smooth_l1_error(work_precision(pred) - work_precision(label), beta)
-    return observed_mean(elementwise, None)
-
-
-def _mean_penalty(value: Array, weights: Array | None, frames: Array | bool) -> Array:
-    """Give each included molecule equal weight regardless of its atom count."""
+def _frame_penalty(value: Array, weights: Array | None, frames: Array | bool) -> Array:
+    """Reduce repeated atomic copies to one penalty per observed molecule."""
     xp = array_api_compat.array_namespace(value)
     value = work_precision(value)
     if value.ndim == 0 or value.shape == (1,):
-        # A scalar supplied by a direct caller is already reduced.
-        return mask_rows(xp.reshape(value, ()), has_labels(frames))
+        if weights is not None:
+            value = xp.broadcast_to(value, (weights.shape[0],))
+        elif getattr(frames, "ndim", 0):
+            value = xp.broadcast_to(value, frames.shape)
+        else:
+            value = xp.reshape(value, (1,))
     rows = xp.reshape(value, (value.shape[0], -1))
     if weights is None:
-        return observed_mean(mask_rows(rows, frames), frames)
-    return xp.sum(xp.where(weights > 0, rows, 0.0) * weights)
+        return xp.mean(mask_rows(rows, frames), axis=1)
+    return xp.sum(xp.where(weights > 0, rows, 0.0) * weights, axis=1)
 
 
 def _token_mask_from_atoms(mask: Array, ncol: int) -> Array:
@@ -119,7 +117,7 @@ def _masked_nll(logits: Array, target: Array) -> Array:
     shifted = logits - x_max
     log_probs = shifted - xp.log(xp.sum(xp.exp(shifted), axis=-1, keepdims=True))
     picked = xp.take_along_axis(log_probs, xp.reshape(target, (-1, 1)), axis=1)
-    return -observed_mean(picked, None)
+    return -picked
 
 
 @Loss.register("unimol")
@@ -243,9 +241,16 @@ class UniMolLoss(Loss):
         )
         self._terms = [(key, name, weight) for key, name, weight in terms if weight > 0]
         self.required_outputs = frozenset({"mask", *(key for key, _, _ in self._terms)})
+        units = {
+            "token_logits": "token",
+            "coord_update": "coordinate",
+            "pair_dist": "distance",
+            "x_norm": "molecule",
+            "delta_pair_norm": "molecule",
+        }
         self._metrics = {
             name: Diagnostic(
-                "step",
+                units[key],
                 convention=beta if key in ("coord_update", "pair_dist") else None,
             )
             for key, name, _ in self._terms
@@ -254,6 +259,21 @@ class UniMolLoss(Loss):
             raise ValueError(
                 "UniMol training requires at least one positive loss weight."
             )
+
+        self._metrics["pretrain_loss"] = Diagnostic(
+            "step", convention=tuple(self._terms)
+        )
+
+    def finish_validation(self, metrics: dict[str, tuple[float, float]]) -> None:
+        """Weight the independently pooled means once per validation window."""
+        observed = [
+            weight * metrics[name][0]
+            for _, name, weight in self._terms
+            if metrics[name][1] > 0
+        ]
+        metrics["pretrain_loss"] = (
+            (sum(observed), 1.0) if observed else (float("nan"), 0.0)
+        )
 
     def __call__(
         self,
@@ -264,6 +284,7 @@ class UniMolLoss(Loss):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Evaluate the enabled prediction and regularization terms.
 
@@ -308,6 +329,11 @@ class UniMolLoss(Loss):
                         supervised_positions[name] = observed
         metrics = {}
 
+        def record(name: str, values: Array, valid: Array | bool = True) -> None:
+            if report is not None:
+                report.add(name, values, valid)
+            metrics[name] = observed_mean(values, valid)
+
         if self.masked_token_loss > 0:
             logits = model_dict["token_logits"]
             if logits.ndim == 3:
@@ -324,15 +350,12 @@ class UniMolLoss(Loss):
                         f"{rows[0].shape[0]} after), got {logits.shape[0]}."
                     )
                 logits = logits[xp.nonzero((selected & active)[atoms])]
-            metrics["token_loss"] = _masked_nll(logits, token_target[rows])
+            record("token_loss", _masked_nll(logits, token_target[rows]))
         if self.masked_coord_loss > 0:
             coord_pred = model_dict["coord_update"][rows]
             coord_label = label_dict["unimol_coord_target"][rows]
-            metrics["coord_loss"] = _mean_smooth_l1(
-                xp.reshape(coord_pred, (-1, 3)),
-                xp.reshape(coord_label, (-1, 3)),
-                self.beta,
-            )
+            residual = work_precision(coord_pred) - work_precision(coord_label)
+            record("coord_loss", smooth_l1_error(residual, self.beta))
         if self.masked_dist_loss > 0:
             # Each selected atom contributes its entire unpadded row,
             # including the diagonal and both virtual token columns.
@@ -364,11 +387,8 @@ class UniMolLoss(Loss):
             )
             pairs = xp.nonzero(columns)
             dist_label = (work_precision(distances[pairs]) - DIST_MEAN) / DIST_STD
-            metrics["dist_loss"] = _mean_smooth_l1(
-                prediction[..., :ncol][rows][pairs],
-                dist_label,
-                self.beta,
-            )
+            residual = work_precision(prediction[..., :ncol][rows][pairs]) - dist_label
+            record("dist_loss", smooth_l1_error(residual, self.beta))
         weights = None
         if mask is not None and (
             self.x_norm_loss > 0 or self.delta_pair_repr_norm_loss > 0
@@ -380,24 +400,22 @@ class UniMolLoss(Loss):
             dtype = xp.result_type(model_dict[key].dtype, xp.float32)
             sites = mask_rows(xp.astype(mask, dtype), frames)
             counts = xp.sum(sites, axis=1, keepdims=True)
-            nvalid = xp.sum(xp.astype(counts > 0, sites.dtype))
-            weights = sites / xp.clip(counts * nvalid, 1.0, None)
-        if supervised_positions is not None:
-            for name in ("x_norm", "delta_pair_norm"):
-                if name in self.required_outputs:
-                    supervised_positions[name] = (
-                        frames if mask is None else counts[:, 0] > 0
-                    )
-        if self.x_norm_loss > 0:
-            metrics["x_norm_loss"] = _mean_penalty(
-                model_dict["x_norm"], weights, frames
-            )
-        if self.delta_pair_repr_norm_loss > 0:
-            metrics["delta_pair_norm_loss"] = _mean_penalty(
-                model_dict["delta_pair_norm"], weights, frames
-            )
+            weights = sites / xp.clip(counts, 1.0, None)
+            frames = counts[:, 0] > 0
+        for key, name in (
+            ("x_norm", "x_norm_loss"),
+            ("delta_pair_norm", "delta_pair_norm_loss"),
+        ):
+            if key in self.required_outputs:
+                if supervised_positions is not None:
+                    supervised_positions[key] = frames
+                record(name, _frame_penalty(model_dict[key], weights, frames), frames)
         terms = [(key, weight * metrics[name]) for key, name, weight in self._terms]
-        return supervised_sum(terms, supervised_positions), metrics
+        loss = supervised_sum(terms, supervised_positions)
+        metrics["pretrain_loss"] = loss
+        if report is not None and report.per_step:
+            report.available["pretrain_loss"] = report.observed()
+        return loss, metrics
 
     def frame_transform(
         self, type_map: list[str], stream: str = "default", *, validation: bool = False

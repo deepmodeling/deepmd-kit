@@ -21,11 +21,13 @@ cannot affect values or gradients.
 The Array API implementation preserves device placement and differentiation.
 """
 
+import math
 from collections.abc import (
     Mapping,
 )
 from typing import (
     Any,
+    Literal,
 )
 
 import array_api_compat
@@ -40,8 +42,95 @@ from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
 from deepmd.metrics.reduction import (
+    MetricTotal,
+    Reduction,
     as_mask,
+    has_labels,
 )
+
+
+class BatchMetrics:
+    """Accumulate one objective's diagnostics on the evaluation device.
+
+    Each term supplies its selected rows and zero-filled component errors
+    before a mean or root. For a mixed objective, the frame union counts
+    physical atoms once even when several terms supervise the same frame.
+    """
+
+    def __init__(
+        self, atom_types: Array, n_node: Array | None = None, *, per_step: bool = False
+    ) -> None:
+        self.per_step = per_step
+        self.available: dict[str, Array | bool] = {}
+        self.totals: dict[str, MetricTotal] = {}
+        self._atom_types = atom_types
+        self._n_node = n_node
+        self._frame_id = None
+        self._frames: Array | bool = False
+
+    def _atomic_frames(self, rows: Array | bool) -> Array | bool:
+        if not getattr(rows, "ndim", 0):
+            return rows
+        xp = array_api_compat.array_namespace(rows)
+        if self._n_node is None:
+            return xp.any(xp.reshape(rows, self._atom_types.shape), axis=1)
+        if self._frame_id is None:
+            self._frame_id = frame_id_from_n_node(self._n_node, n_total=rows.shape[0])
+        return (
+            segment_sum(xp.astype(rows, xp.int64), self._frame_id, len(self._n_node))
+            > 0
+        )
+
+    def add(
+        self,
+        name: str,
+        elements: Array,
+        rows: Array | bool = True,
+        reduction: Reduction = "mean",
+        *,
+        domain: Literal["atom", "frame"] | None = None,
+    ) -> None:
+        """Record additive component errors and any mixed-objective coverage."""
+        if self.per_step:
+            # Training pools successful steps, each with unit weight.
+            self.available[name] = False if 0 in elements.shape else has_labels(rows)
+            return
+        xp = array_api_compat.array_namespace(elements)
+        if array_api_compat.is_torch_array(elements):
+            elements = elements.detach()
+        if isinstance(rows, bool):
+            count = math.prod(elements.shape) if rows else 0
+        elif rows.ndim == 0:
+            count = xp.astype(rows, xp.int64) * math.prod(elements.shape)
+        else:
+            count = xp.sum(rows, dtype=xp.int64) * math.prod(elements.shape[1:])
+        total = xp.sum(elements, dtype=xp.float64)
+        self.totals[name] = MetricTotal(total, count, reduction)
+        if domain is not None:
+            frames = self._atomic_frames(rows) if domain == "atom" else rows
+            self._frames = self._frames | frames
+
+    def observed(self) -> Array | bool:
+        """Return whether any term had an observation in this training step."""
+        active = False
+        for flag in self.available.values():
+            active = active | flag
+        return active
+
+    def objective(self, loss: Array) -> None:
+        """Weight a batch objective by atoms in the union of supervised frames."""
+        if self.per_step:
+            self.available["rmse"] = self.observed()
+            return
+        xp = array_api_compat.array_namespace(self._atom_types)
+        atoms = self._n_node
+        if atoms is None:
+            atoms = xp.sum(self._atom_types >= 0, axis=1, dtype=xp.int64)
+        count = xp.sum(atoms * self._frames, dtype=xp.int64)
+        if array_api_compat.is_torch_array(loss):
+            loss = loss.detach()
+        total = xp.astype(loss, xp.float64, copy=False) * count
+        self.totals["rmse"] = MetricTotal(total, count, "rms")
 
 
 def work_precision(value: Array) -> Array:

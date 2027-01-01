@@ -102,10 +102,10 @@ def assert_compiled_training_matches_eager(
 
     def backward(trainer: Trainer) -> torch.Tensor:
         trainer.optimizer.zero_grad(set_to_none=True)
-        loss, metrics, mask, _ = trainer.wrapper(
+        loss, metrics, report, _ = trainer.wrapper(
             **inputs, cur_lr=lr, label=labels, task_key=task_key
         )
-        assert mask is None
+        assert report is None
         assert torch.isfinite(loss)
         assert all(not value.requires_grad for value in metrics.values())
         torch.testing.assert_close(metrics["rmse"], loss.detach().sqrt(), **_TOL)

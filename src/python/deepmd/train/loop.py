@@ -82,6 +82,9 @@ from deepmd.loggers import (
     log_destinations,
     validate_training_ranks,
 )
+from deepmd.metrics.reduction import (
+    WeightedMetrics,
+)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
@@ -147,9 +150,7 @@ from deepmd.train.reporting.curve import (
 from deepmd.train.reporting.metrics import (
     MetricResults,
     TrainingMetricAccumulator,
-    ValidationMetricAccumulator,
     metric_values,
-    metric_weights,
     observed_metrics,
     step_metrics,
 )
@@ -1417,12 +1418,12 @@ class Trainer:
             )
             write = self.tensorboard.should_write(step + 1)
             with self._training_context(task_key):
-                loss, train_metrics, masks, _ = self.wrapper(
+                loss, train_metrics, diagnostics, _ = self.wrapper(
                     **batch.inputs,
                     cur_lr=cur_lr_sched,
                     label=batch.labels,
                     task_key=task_key,
-                    return_masks=report or write,
+                    collect_metrics=report or write,
                 )
                 scaled = (
                     loss.requires_grad
@@ -1457,13 +1458,8 @@ class Trainer:
             synchronize_contact_edges(self._contact_clamps)
         available = None
         if step_applied and (report or write):
-            available = metric_weights(
-                task.loss.training_metrics,
-                batch.inputs,
-                labels=batch.labels,
-                masks=masks,
-                per_step=True,
-            )
+            assert diagnostics is not None
+            available = diagnostics.available
             if write:
                 event = {
                     key: float(value)
@@ -1490,27 +1486,21 @@ class Trainer:
         if task.validation_data is None:
             return None
 
-        metrics = ValidationMetricAccumulator(task.loss)
+        metrics = WeightedMetrics()
         for _ii in range(task.valid_numb_batch):
             val_input, val_label = self.next_batch(is_train=False, task_key=task.key)
-            _vloss, validation_metrics, masks, _ = self.wrapper(
+            loss, _, diagnostics, _ = self.wrapper(
                 **val_input,
                 cur_lr=learning_rate,
                 label=val_label,
                 task_key=task.key,
-                return_masks=True,
+                collect_metrics=True,
             )
-            metrics.add(
-                {
-                    key: value.double() if torch.is_tensor(value) else value
-                    for key, value in validation_metrics.items()
-                },
-                val_input,
-                labels=val_label,
-                masks=masks,
-            )
-            del _vloss, validation_metrics, masks, val_input, val_label
+            assert diagnostics is not None
+            metrics.merge(diagnostics.totals)
+            del loss, diagnostics, val_input, val_label
         valid_results = metrics.result()
+        task.loss.finish_validation(valid_results)
         self.tensorboard.write_validation(
             task.key, step + 1, observed_metrics(valid_results)
         )

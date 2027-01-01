@@ -119,9 +119,15 @@ class ErrorStat:
 
     def totals(self, mae_key: str, rmse_key: str) -> dict[str, MetricTotal]:
         """Return additive contributions for streaming and distributed reduction."""
+        weight = self.weight
+        if array_api_compat.is_torch_array(self.squared):
+            xp = array_api_compat.array_namespace(self.squared)
+            if not array_api_compat.is_torch_array(weight):
+                weight = xp.full_like(self.squared, weight, dtype=xp.float64)
+            weight = xp.where(xp.isfinite(self.squared), weight.double(), xp.nan)
         return {
-            mae_key: MetricTotal(self.absolute, self.weight, "mean"),
-            rmse_key: MetricTotal(self.squared, self.weight, "rms"),
+            mae_key: MetricTotal(self.absolute, weight, "mean"),
+            rmse_key: MetricTotal(self.squared, weight, "rms"),
         }
 
 

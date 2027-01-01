@@ -34,6 +34,9 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.metrics.reduction import (
     Diagnostic,
 )
+from deepmd.train.loss.reduction import (
+    BatchMetrics,
+)
 
 
 def check_schedule(
@@ -98,6 +101,7 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Compute the scalar objective and training diagnostics.
 
@@ -110,6 +114,8 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         frame axis and site outputs follow the input atom or point layout.
         Scalar booleans represent homogeneous selections. Loss weights and
         the numerical values of the residuals do not determine participation.
+        An optional ``report`` records detached totals and observation counts
+        for callers pooling diagnostics across batches.
 
         Returns
         -------
@@ -128,6 +134,9 @@ class Loss(ABC, PluginRegistry, registry="loss"):
     @abstractmethod
     def label_requirement(self) -> list[DataRequirementItem]:
         """Return data label requirements needed for this loss calculation."""
+
+    def finish_validation(self, metrics: dict[str, tuple[float, float]]) -> None:
+        """Combine terms with independent denominators after pooling all batches."""
 
     def validate_batch(self, batch: dict[str, Any]) -> None:
         """Check objective-specific constraints on the normalized host batch."""

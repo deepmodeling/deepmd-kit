@@ -53,6 +53,7 @@ from deepmd.train.loss.hvp import (
     HVPFrameTransform,
 )
 from deepmd.train.loss.reduction import (
+    BatchMetrics,
     absolute_error,
     frame_atom_counts,
     label_atoms,
@@ -368,6 +369,7 @@ class EnergyLoss(ScheduledLoss):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         r"""Calculate the weighted energy-model objective.
 
@@ -461,6 +463,7 @@ class EnergyLoss(ScheduledLoss):
                 inverse,
                 nonempty,
                 metrics,
+                report,
                 mae,
             )
             terms.append(
@@ -477,6 +480,7 @@ class EnergyLoss(ScheduledLoss):
                 label_dict,
                 frame_id,
                 metrics,
+                report,
                 mae,
                 supervised_positions,
             )
@@ -496,7 +500,7 @@ class EnergyLoss(ScheduledLoss):
             prediction = work_precision(model_dict["force_mag"])
             diff = xp.reshape(target, (-1, 3)) - xp.reshape(prediction, (-1, 3))
             magnetic_loss = self._atomic_loss(
-                mask_rows(diff, nodes), nodes, frames, "fm", metrics, mae
+                mask_rows(diff, nodes), nodes, frames, "fm", metrics, report, mae
             )
             terms.append(("force_mag", prefactor(*self._fm, ratio) * magnetic_loss))
         if self.has_v:
@@ -511,6 +515,7 @@ class EnergyLoss(ScheduledLoss):
                 inverse,
                 nonempty,
                 metrics,
+                report,
                 mae,
             )
             terms.append(("virial", prefactor(*self._v, ratio) * virial_loss))
@@ -528,7 +533,7 @@ class EnergyLoss(ScheduledLoss):
             prediction = work_precision(model_dict["atom_energy"])
             diff = xp.reshape(target, (-1, 1)) - xp.reshape(prediction, (-1, 1))
             atomic_loss = self._atomic_loss(
-                mask_rows(diff, nodes), nodes, frames, "ae", metrics
+                mask_rows(diff, nodes), nodes, frames, "ae", metrics, report
             )
             terms.append(("atom_energy", prefactor(*self._ae, ratio) * atomic_loss))
         if self.has_h:
@@ -540,6 +545,7 @@ class EnergyLoss(ScheduledLoss):
                 nonempty,
                 frame_id,
                 metrics,
+                report,
                 mae,
                 supervised_positions,
             )
@@ -551,6 +557,8 @@ class EnergyLoss(ScheduledLoss):
             )
 
         loss = supervised_sum(terms, supervised_positions)
+        if report is not None:
+            report.objective(loss)
         metrics["rmse"] = xp.sqrt(loss)
         return loss, metrics
 
@@ -563,6 +571,7 @@ class EnergyLoss(ScheduledLoss):
         inverse: Array | float,
         nonempty: Array | None,
         metrics: dict[str, Array],
+        report: BatchMetrics | None,
         mae: bool,
     ) -> Array:
         """Average energy or virial errors over their own labeled frames."""
@@ -576,9 +585,13 @@ class EnergyLoss(ScheduledLoss):
             # Project in the common precision so an exact fit has zero residual.
             diff = symmetric_part(diff.reshape(-1, 3, 3)).reshape(-1, 9)
         diff = mask_rows(diff, valid)
+        norm = inverse if nonempty is None else inverse[:, None]
         if mae or self.loss_func == "mae":
-            absolute = xp.mean(absolute_error(diff), axis=1)
-            l1 = observed_mean(absolute * inverse, valid)
+            absolute = absolute_error(diff)
+            per_atom = absolute * norm
+            l1 = observed_mean(per_atom, valid)
+            if report is not None:
+                report.add(f"mae_{name}", per_atom, valid, domain="frame")
             metrics[f"mae_{name}"] = self.display_if_exist(l1, found)
             if mae and name == "e":
                 metrics["mae_e_all"] = self.display_if_exist(
@@ -589,18 +602,20 @@ class EnergyLoss(ScheduledLoss):
 
         # RMSE always uses per-atom errors. The MSE objective uses either
         # the same 1/N² scaling or the extensive 1/N convention.
-        mse = xp.mean(xp.square(diff), axis=1)
-        intensive = observed_mean(mse * inverse**2, valid)
+        squared = xp.square(diff)
+        per_atom = squared * norm**2
+        intensive = observed_mean(per_atom, valid)
+        if report is not None:
+            report.add(f"rmse_{name}", per_atom, valid, "rms", domain="frame")
         metrics[f"rmse_{name}"] = self.display_if_exist(xp.sqrt(intensive), found)
         if self.loss_func == "huber":
             delta = (
                 self._huber_delta_energy if name == "e" else self._huber_delta_virial
             )
-            norm = inverse if nonempty is None else inverse[:, None]
             return observed_mean(_huber_error(diff * norm, delta), valid)
         if self.intensive_ener_virial:
             return intensive
-        return observed_mean(mse * inverse, valid)
+        return observed_mean(squared * norm, valid)
 
     def _force_loss(
         self,
@@ -610,6 +625,7 @@ class EnergyLoss(ScheduledLoss):
         labels: dict[str, Array],
         frame_id: Array | None,
         metrics: dict[str, Array],
+        report: BatchMetrics | None,
         mae: bool,
         supervised_positions: dict[str, Array | bool] | None,
     ) -> Array:
@@ -638,7 +654,7 @@ class EnergyLoss(ScheduledLoss):
                 diff = diff / mask_rows(divisor, nodes, fill=1.0)[:, None]
             if self.has_f:
                 loss += prefactor(*self._f, ratio) * self._atomic_loss(
-                    diff, nodes, frames, self.force_metric, metrics, mae
+                    diff, nodes, frames, self.force_metric, metrics, report, mae
                 )
             if self.has_pf:
                 if self.has_f and not self.use_default_pf:
@@ -647,7 +663,7 @@ class EnergyLoss(ScheduledLoss):
                     diff = mask_rows(diff, nodes)
                 weights = mask_rows(xp.reshape(labels["atom_pref"], (-1, 3)), nodes)
                 loss += prefactor(*self._pf, ratio) * self._atomic_loss(
-                    diff, nodes, frames, "pf", metrics, weights=weights
+                    diff, nodes, frames, "pf", metrics, report, weights=weights
                 )
         if self.has_gf:
             frames = label_frames(labels, "force", "drdq")
@@ -664,7 +680,10 @@ class EnergyLoss(ScheduledLoss):
                 xp.reshape(projected, (-1, natoms * 3, self.numb_generalized_coord)),
                 axis=1,
             )
-            mse = observed_mean(xp.square(projected), frames)
+            squared = xp.square(projected)
+            mse = observed_mean(squared, frames)
+            if report is not None:
+                report.add("rmse_gf", squared, frames, "rms", domain="frame")
             loss += prefactor(*self._gf, ratio) * mse
             metrics["rmse_gf"] = self.display_if_exist(xp.sqrt(mse), has_labels(frames))
         return loss
@@ -676,6 +695,7 @@ class EnergyLoss(ScheduledLoss):
         frames: Array | bool,
         name: str,
         metrics: dict[str, Array],
+        report: BatchMetrics | None,
         mae: bool = False,
         weights: Array | None = None,
     ) -> Array:
@@ -684,27 +704,31 @@ class EnergyLoss(ScheduledLoss):
         found = has_labels(frames)
         use_norm = self.f_use_norm and name == self.force_metric
 
-        def mean(error: Array) -> Array:
+        def mean(error: Array, metric: str | None = None) -> Array:
             if weights is not None:
                 error = error * weights
+            if report is not None and metric is not None:
+                report.add(
+                    f"{metric}_{name}",
+                    error,
+                    nodes,
+                    "rms" if metric == "rmse" else "mean",
+                    domain="atom",
+                )
             return observed_mean(error, nodes)
 
         if self.loss_func == "mae":
             # Norm loss counts one vector per atom. An explicit MAE request
             # reports component errors independently of the optimized norm.
-            error = (
-                safe_vector_norm(diff)[:, None] if use_norm else absolute_error(diff)
-            )
-            objective = mean(error)
-            reported = mean(absolute_error(diff)) if mae and use_norm else objective
+            reported = mean(absolute_error(diff), "mae")
             metrics[f"mae_{name}"] = self.display_if_exist(reported, found)
-            return objective
+            return mean(safe_vector_norm(diff)[:, None]) if use_norm else reported
         if mae:
             metrics[f"mae_{name}"] = self.display_if_exist(
                 mean(absolute_error(diff)), found
             )
 
-        mse = mean(xp.square(diff))
+        mse = mean(xp.square(diff), "rmse")
         metrics[f"rmse_{name}"] = self.display_if_exist(xp.sqrt(mse), found)
         if self.loss_func == "huber":
             delta = (
@@ -723,6 +747,7 @@ class EnergyLoss(ScheduledLoss):
         nonempty: Array | None,
         frame_id: Array | None,
         metrics: dict[str, Array],
+        report: BatchMetrics | None,
         mae: bool,
         supervised_positions: dict[str, Array | bool] | None,
     ) -> Array:
@@ -757,7 +782,10 @@ class EnergyLoss(ScheduledLoss):
                 per_frame = segment_sum(per_node, frame_id, model["n_node"].shape[0])
             else:
                 per_frame = xp.sum(xp.reshape(per_node, (-1, natoms)), axis=1)
-            mse = observed_mean(per_frame * (inverse / 3) ** 2 / k, valid)
+            normalized = per_frame * (inverse / 3) ** 2 / k
+            mse = observed_mean(normalized, valid)
+            if report is not None:
+                report.add("rmse_hvp", normalized, valid, "rms", domain="frame")
             metrics["rmse_hvp"] = self.display_if_exist(
                 xp.sqrt(mse), has_labels(frames)
             )
@@ -781,14 +809,16 @@ class EnergyLoss(ScheduledLoss):
             active = xp.astype(mask, xp.bool, copy=False) & valid[:, None]
             diff = mask_pairs(diff, active, ncomp=3)
 
-        def mean(error: Array) -> Array:
-            per_frame = xp.sum(error, axis=(-1, -2)) * (inverse / 3) ** 2
-            return observed_mean(per_frame, valid)
+        def normalize(error: Array) -> Array:
+            return xp.sum(error, axis=(-1, -2)) * (inverse / 3) ** 2
 
-        mse = mean(xp.square(diff))
+        squared = normalize(xp.square(diff))
+        mse = observed_mean(squared, valid)
+        if report is not None:
+            report.add("rmse_h", squared, valid, "rms", domain="frame")
         metrics["rmse_h"] = self.display_if_exist(xp.sqrt(mse), found)
         if mae or self.loss_func == "mae":
-            l1 = mean(absolute_error(diff))
+            l1 = observed_mean(normalize(absolute_error(diff)), valid)
             if mae:
                 metrics["mae_h"] = self.display_if_exist(l1, found)
             if self.loss_func == "mae":

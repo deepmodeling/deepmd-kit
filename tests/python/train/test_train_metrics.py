@@ -5,9 +5,6 @@ import math
 from itertools import (
     pairwise,
 )
-from types import (
-    SimpleNamespace,
-)
 
 import numpy as np
 import pytest
@@ -31,10 +28,11 @@ from deepmd.train.loss import (
     TensorLoss,
     UniMolLoss,
 )
+from deepmd.train.loss.reduction import (
+    BatchMetrics,
+)
 from deepmd.train.reporting.metrics import (
     TrainingMetricAccumulator,
-    ValidationMetricAccumulator,
-    metric_weights,
     observed_metrics,
     step_metrics,
 )
@@ -174,76 +172,49 @@ def test_unknown_metric_does_not_partially_update_the_window() -> None:
 
 
 def test_interval_average_counts_labeled_steps_per_metric() -> None:
-    fields = {
-        "rmse": Diagnostic("objective"),
-        "rmse_f": Diagnostic("atom", ("force",)),
-        "rmse_pf": Diagnostic("atom", ("force", "atom_pref")),
-        "rmse_v": Diagnostic("populated", ("virial",)),
-    }
-    metrics = TrainingMetricAccumulator({"task": fields})
-    metrics.add(
-        "task",
-        {"rmse": 0.0, "rmse_f": 0.0, "rmse_pf": math.nan, "rmse_v": math.nan},
-        available=metric_weights(
-            fields,
-            {"atype": np.zeros((2, 1), dtype=int)},
-            masks={},
-            per_step=True,
-            labels={
-                "find_force": np.array([1, 0]),
-                "find_atom_pref": np.array([0, 1]),
-                "find_virial": False,
-            },
-        ),
+    loss = EnergyLoss(
+        1.0,
+        start_pref_e=0,
+        limit_pref_e=0,
+        start_pref_f=1,
+        start_pref_pf=1,
+        start_pref_v=1,
     )
-    metrics.add(
-        "task",
-        {"rmse": 2.0, "rmse_f": 0.0, "rmse_pf": 2.0, "rmse_v": math.nan},
-        available=metric_weights(
-            fields,
-            {"atype": np.zeros((3, 1), dtype=int)},
-            masks={},
-            per_step=True,
-            labels={
-                "find_force": True,
-                "find_atom_pref": np.array([1, 1, 1]),
-                "find_virial": False,
-            },
-        ),
-    )
-    # Only the first frame has labels, but all its sites are excluded.
-    metrics.add(
-        "task",
-        {"rmse": 0.0},
-        available=metric_weights(
-            fields,
-            {"n_node": np.array([1, 2])},
-            masks={"mask": np.array([0, 1, 1])},
-            per_step=True,
-            labels={
-                "find_force": np.array([True, False]),
-                "find_atom_pref": True,
-                "find_virial": False,
-            },
-        ),
-    )
+    metrics = TrainingMetricAccumulator({"task": loss.training_metrics})
+    for residual, forces, weights, mask in (
+        (0.0, [True, False], [False, True], [True, True]),
+        (1.0, [True, True, True], [True, True, True], [True] * 3),
+        (0.0, [True, False], [True, True], [False, True]),
+    ):
+        n = len(mask)
+        pred = {
+            "force": np.full((n, 1, 3), residual),
+            "virial": np.zeros((n, 9)),
+            "mask": np.array(mask)[:, None],
+        }
+        labels = {
+            "force": np.zeros_like(pred["force"]),
+            "find_force": np.array(forces),
+            "atom_pref": np.full((n, 1, 3), 3.0),
+            "find_atom_pref": np.array(weights),
+            "virial": np.full((n, 9), np.nan),
+            "find_virial": False,
+        }
+        report = BatchMetrics(np.zeros((n, 1), dtype=int), per_step=True)
+        _, values = loss(1.0, 1, pred, labels, report=report)
+        metrics.add("task", values, available=report.available)
+
     result = metrics.result("task")
     assert result["rmse"] == (1.0, 2.0)
-    assert result["rmse_f"] == (0.0, 2.0)
-    assert result["rmse_pf"] == (2.0, 1.0)
+    assert result["rmse_f"] == (0.5, 2.0)
+    assert result["rmse_pf"] == pytest.approx((math.sqrt(3), 1.0))
     assert math.isnan(result["rmse_v"][0]) and result["rmse_v"][1] == 0.0
-    assert observed_metrics(result) == {"rmse": 1.0, "rmse_f": 0.0, "rmse_pf": 2.0}
+    assert set(observed_metrics(result)) == {"rmse", "rmse_f", "rmse_pf"}
 
     metrics.add(
         "task",
         {"rmse_f": math.inf, "rmse_pf": math.nan, "rmse_v": math.nan},
-        available=metric_weights(
-            fields,
-            {"n_node": np.array([2])},
-            masks={},
-            per_step=True,
-            labels={"find_force": True, "find_atom_pref": True, "find_virial": False},
-        ),
+        available={"rmse": True, "rmse_f": True, "rmse_pf": True, "rmse_v": False},
     )
     broken = metrics.result("task")
     assert broken["rmse_f"] == (math.inf, 3.0)
@@ -254,40 +225,26 @@ def test_interval_average_counts_labeled_steps_per_metric() -> None:
 @pytest.mark.parametrize("metric", ["rmse_h", "rmse_hvp"])
 def test_validation_weights_physical_atoms_and_valid_frames(metric: str) -> None:
     """The composite objective keeps its atom weight and H/HVP count valid frames."""
-    loss = EnergyLoss(
-        starter_learning_rate=1.0,
-        start_pref_h=1.0,
-        limit_pref_h=1.0,
-        hvp={} if metric == "rmse_hvp" else None,
+    metrics = WeightedMetrics()
+    first = BatchMetrics(np.array([[0, 1, -1], [2, 2, -1]]))
+    first.add(
+        metric, np.array([4.0, 0.0]), np.array([True, False]), "rms", domain="frame"
     )
-    metrics = ValidationMetricAccumulator(loss)
-    metrics.add(
-        {"rmse": 10.0, "rmse_e": 10.0, "rmse_f": 2.0, metric: 2.0},
-        {"atype": np.array([[0, 1, -1], [2, 2, -1]])},
-        labels={"find_energy": True, "find_force": True, "find_hessian": True},
-        masks={"mask": np.array([[1, 1, 0], [0, 0, 0]])},
+    first.objective(np.array(100.0))
+    metrics.merge(first.totals)
+
+    second = BatchMetrics(np.zeros(6, dtype=int), np.array([2, 3, 1]))
+    second.add(
+        metric,
+        np.array([16.0, 16.0, 0.0]),
+        np.array([True, True, False]),
+        "rms",
+        domain="frame",
     )
-    metrics.add(
-        {"rmse": 20.0, "rmse_e": 20.0, "rmse_f": math.nan, metric: 4.0},
-        {"atype": np.zeros(6, dtype=int), "n_node": np.array([2, 3, 1])},
-        labels={
-            "frame_mask": np.array([True, True, False]),
-            "find_energy": np.array([False, True, True]),
-            "find_force": np.array([False, False, True]),
-            "find_hessian": True,
-        },
-        masks={},
-    )
-    metrics.add(
-        {metric: math.nan},
-        {"n_node": np.array([1, 2])},
-        labels={"frame_mask": np.array([True, False]), "find_hessian": True},
-        masks={"mask": np.array([0, 1, 1])},
-    )
+    second.objective(np.array(400.0))
+    metrics.merge(second.totals)
     assert metrics.result() == {
         "rmse": (math.sqrt(2200.0 / 7), 7.0),
-        "rmse_e": (math.sqrt(250.0), 2.0),
-        "rmse_f": (2.0, 2.0),
         metric: (math.sqrt(12.0), 3.0),
     }
 
@@ -309,7 +266,7 @@ def test_validation_objective_counts_the_union_of_labeled_frames(
         start_pref_h=1.0,
         limit_pref_h=1.0,
     )
-    metrics = ValidationMetricAccumulator(loss)
+    metrics = WeightedMetrics()
     found = {
         "energy": np.array([1, 0, 0, 0]),
         "force": np.array([1, 1, 0, 0]),
@@ -324,12 +281,12 @@ def test_validation_objective_counts_the_union_of_labeled_frames(
             pred[key] = np.zeros((nframes, width))
             labels[key] = np.where(valid[:, None], 2.0, np.nan) + pred[key]
             labels[f"find_{key}"] = valid
-        _, values = loss(1.0, 1, pred, labels)
-        inputs = {"atype": np.zeros((nframes, 1), dtype=int)}
-        metrics.add(values, inputs, labels=labels, masks={})
+        report = BatchMetrics(np.zeros((nframes, 1), dtype=int))
+        loss(1.0, 1, pred, labels, report=report)
+        metrics.merge(report.totals)
     assert metrics.result() == {
         "rmse_e": pytest.approx((2.0, 1.0)),
-        "rmse_f": pytest.approx((2.0, 2.0)),
+        "rmse_f": pytest.approx((2.0, 6.0)),
         "rmse_h": pytest.approx((2.0, 1.0)),
         "rmse": pytest.approx((math.sqrt(objective), 3.0)),
     }
@@ -341,9 +298,9 @@ def test_validation_objective_counts_the_union_of_labeled_frames(
     [
         (
             EnergyLoss(1.0),
-            {"rmse_e": (math.sqrt(2), 2.0), "rmse_f": (math.sqrt(3), 4.0)},
+            {"rmse_e": (math.sqrt(2), 2.0), "rmse_f": (math.sqrt(3), 12.0)},
         ),
-        (EnergyLoss(1.0, loss_func="mae"), {"mae_e": (1.0, 2.0), "mae_f": (1.5, 4.0)}),
+        (EnergyLoss(1.0, loss_func="mae"), {"mae_e": (1.0, 2.0), "mae_f": (1.5, 12.0)}),
         (
             PropertyLoss(1, "property", intensive=True, metric=["mae", "rmse"]),
             {"mae": (1.0, 2.0), "rmse": (math.sqrt(2), 2.0)},
@@ -351,13 +308,13 @@ def test_validation_objective_counts_the_union_of_labeled_frames(
         (GridDensityLoss(), {"mae_d": (1.0, 2.0), "rmse_d": (math.sqrt(2), 2.0)}),
         (
             PopulationLoss(metric=["mae", "rmse"]),
-            {"mae": (1.5, 4.0), "rmse": (math.sqrt(3), 4.0)},
+            {"mae": (1.5, 8.0), "rmse": (math.sqrt(3), 8.0)},
         ),
         (
             TensorLoss("dipole", 3, "dipole", pref_atomic=1.0, pref=1.0),
             {
-                "rmse_local_dipole": (math.sqrt(3), 4.0),
-                "rmse_global_dipole": (math.sqrt(2), 2.0),
+                "rmse_local_dipole": (math.sqrt(3), 12.0),
+                "rmse_global_dipole": (math.sqrt(2), 6.0),
             },
         ),
     ],
@@ -390,13 +347,14 @@ def test_validation_uses_the_sampling_axis_of_each_loss(
         "dipole": np.zeros((2, 3)),
     }
     batches = (slice(0, 1), slice(1, 2)) if split else (slice(None),)
-    metrics = ValidationMetricAccumulator(loss)
+    metrics = WeightedMetrics()
     for rows in batches:
         outputs = {k: v[rows] for k, v in prediction.items()}
         batch = {k: v[rows] for k, v in labels.items()}
         batch.update(dict.fromkeys(("find_" + key for key in labels), True))
-        _, values = loss(1.0, 3, outputs, batch)
-        metrics.add(values, {"atype": types[rows]}, labels=batch, masks=outputs)
+        report = BatchMetrics(types[rows])
+        loss(1.0, 3, outputs, batch, report=report)
+        metrics.merge(report.totals)
     actual = metrics.result()
     for key, value in expected.items():
         assert actual[key] == pytest.approx(value)
@@ -409,25 +367,31 @@ def test_validation_frame_denominator_matches_empty_frame_losses(split: bool) ->
     batches = (slice(0, 1), slice(1, 2)) if split else (slice(None),)
 
     prop = PropertyLoss(1, "property", intensive=True, metric=["mae", "rmse"])
-    prop_acc = ValidationMetricAccumulator(prop)
+    prop_acc = WeightedMetrics()
     pred_p = np.array([[2.0], [4.0]])
     for rows in batches:
-        _, vals = prop(
-            1.0, 2, {"property": pred_p[rows]}, {"property": np.zeros((2, 1))[rows]}
+        report = BatchMetrics(types[rows])
+        prop(
+            1.0,
+            2,
+            {"property": pred_p[rows]},
+            {"property": np.zeros((2, 1))[rows]},
+            report=report,
         )
-        prop_acc.add(vals, {"atype": types[rows]}, labels={}, masks={})
+        prop_acc.merge(report.totals)
     assert prop_acc.result() == {
         "mae": pytest.approx((3.0, 2.0)),
         "rmse": pytest.approx((math.sqrt(10.0), 2.0)),
     }
 
     # Masked frames remain excluded even when empty real frames are counted.
-    masked_acc = ValidationMetricAccumulator(prop)
+    masked_acc = WeightedMetrics()
     frame_mask = np.array([True, False])
     for rows in batches:
         lab = {"property": np.zeros((2, 1))[rows], "frame_mask": frame_mask[rows]}
-        _, vals = prop(1.0, 2, {"property": pred_p[rows]}, lab)
-        masked_acc.add(vals, {"atype": types[rows]}, labels=lab, masks={})
+        report = BatchMetrics(types[rows])
+        prop(1.0, 2, {"property": pred_p[rows]}, lab, report=report)
+        masked_acc.merge(report.totals)
     assert masked_acc.result() == {
         "mae": pytest.approx((2.0, 1.0)),
         "rmse": pytest.approx((2.0, 1.0)),
@@ -443,7 +407,7 @@ def test_validation_frame_denominator_matches_empty_frame_losses(split: bool) ->
         limit_pref_gf=1.0,
         numb_generalized_coord=1,
     )
-    gf_acc = ValidationMetricAccumulator(gf)
+    gf_acc = WeightedMetrics()
     pred_gf = {
         "force": np.broadcast_to([1.0, 0.0, 0.0], (2, 2, 3)).copy(),
         "mask": types >= 0,
@@ -457,13 +421,10 @@ def test_validation_frame_denominator_matches_empty_frame_losses(split: bool) ->
     for rows in batches:
         outputs = {k: v[rows] for k, v in pred_gf.items()}
         batch = {k: v[rows] for k, v in lab_gf.items()}
-        _, vals = gf(1.0, 2, outputs, batch)
-        inputs = {"atype": types[rows]}
-        gf_acc.add(vals, inputs, labels=batch, masks=outputs)
-        observed = metric_weights(
-            gf.training_metrics, inputs, labels=batch, masks=outputs, per_step=True
-        )
-        assert observed["rmse"] and observed["rmse_gf"]
+        report = BatchMetrics(types[rows])
+        gf(1.0, 2, outputs, batch, report=report)
+        gf_acc.merge(report.totals)
+        assert report.totals["rmse_gf"].weight > 0
     assert gf_acc.result()["rmse_gf"] == pytest.approx((math.sqrt(2.0), 2.0))
 
 
@@ -477,38 +438,44 @@ def test_validation_pools_labeled_magnetic_components(kind: str) -> None:
         limit_pref_fm=1.0,
         loss_func=kind,
     )
-    metrics = ValidationMetricAccumulator(loss)
+    metrics = WeightedMetrics()
     prefix = "rmse" if kind == "mse" else "mae"
     real, magnetic = f"{prefix}_fr", f"{prefix}_fm"
-    metrics.add(
-        {real: 1.0, magnetic: 1.0},
-        {"atype": np.zeros((2, 4), dtype=int)},
-        labels={"find_force": True, "find_force_mag": True},
-        masks={
-            "mask": np.ones((2, 4), dtype=bool),
-            "mask_mag": np.array([[1, 0, 0, 0], [0, 0, 0, 0]])[..., None],
-        },
-    )
-    metrics.add(
-        {real: 3.0, magnetic: 3.0},
-        {"n_node": np.array([4, 2, 1])},
-        labels={
-            "find_force": np.array([False, True, True]),
-            "find_force_mag": np.array([True, False, True]),
-            "frame_mask": np.array([True, True, False]),
-        },
-        masks={"mask_mag": np.array([1, 1, 0, 1, 1, 1, 1])[:, None]},
-    )
-    metrics.add(
-        {magnetic: math.nan},
-        {"atype": np.zeros((1, 2), dtype=int)},
-        labels={"find_force_mag": True},
-        masks={"mask_mag": np.zeros((1, 2, 1))},
-    )
-    assert metrics.result() == {
-        real: (math.sqrt(2.6) if kind == "mse" else 1.4, 10.0),
-        magnetic: (math.sqrt(7.0) if kind == "mse" else 2.5, 4.0),
-    }
+    for errors, sites, magnetic_sites, sizes, labels in (
+        (1.0, (2, 4), [[1, 0, 0, 0], [0, 0, 0, 0]], None, {}),
+        (
+            3.0,
+            (7,),
+            [1, 1, 0, 1, 1, 1, 1],
+            np.array([4, 2, 1]),
+            {
+                "find_force": np.array([False, True, True]),
+                "find_force_mag": np.array([True, False, True]),
+                "frame_mask": np.array([True, True, False]),
+            },
+        ),
+        (math.nan, (1, 2), [[0, 0]], None, {"find_force": False}),
+    ):
+        force = np.full((*sites, 3), errors)
+        prediction = {
+            "force": force,
+            "force_mag": force,
+            "mask_mag": np.array(magnetic_sites)[..., None],
+            "n_node": sizes,
+        }
+        batch = {
+            "force": np.zeros_like(force),
+            "force_mag": np.zeros_like(force),
+            "find_force": True,
+            "find_force_mag": True,
+            **labels,
+        }
+        report = BatchMetrics(np.zeros(sites, dtype=int), sizes)
+        loss(1.0, sites[-1], prediction, batch, report=report)
+        metrics.merge(report.totals)
+    result = metrics.result()
+    assert result[real] == (math.sqrt(2.6) if kind == "mse" else 1.4, 30.0)
+    assert result[magnetic] == (math.sqrt(7) if kind == "mse" else 2.5, 12.0)
 
 
 def test_explicit_reduction_is_independent_of_display_names() -> None:
@@ -537,20 +504,20 @@ def test_explicit_reduction_is_independent_of_display_names() -> None:
             MetricTotal(1.0, bad_weight, "mean")
         pool = WeightedMetrics()
         with pytest.raises(ValueError, match="Metric weight"):
-            pool.add_batch("score", 1.0, bad_weight)
+            pool.merge({"score": MetricTotal(1.0, bad_weight)})
         assert pool.result() == {}
 
     import torch
 
     for bad_tensor in (-1, -1.0, math.nan, math.inf):
         pool = WeightedMetrics()
-        pool.add_batch("score", torch.tensor(1.0), torch.tensor(2.0))
-        pool.add_batch("score", torch.tensor(1.0), torch.tensor(bad_tensor))
+        pool.merge({"score": MetricTotal(torch.tensor(1.0), torch.tensor(2.0))})
+        pool.merge({"score": MetricTotal(torch.tensor(1.0), torch.tensor(bad_tensor))})
         with pytest.raises(ValueError, match="Metric weight"):
             pool.result()
 
     signed_pool = WeightedMetrics()
-    signed_pool.add_batch("rmse_signed", -3.0, 2.0, reduction="mean")
+    signed_pool.merge({"rmse_signed": MetricTotal(-6.0, 2.0)})
     assert signed_pool.result() == {"rmse_signed": (-3.0, 2.0)}
 
     with pytest.raises(ValueError, match="Conflicting reductions"):
@@ -563,31 +530,6 @@ def test_explicit_reduction_is_independent_of_display_names() -> None:
         "energy_rms": Diagnostic("populated", ("energy",), reduction="rms"),
         "rmse_linear": Diagnostic("atom", ("force",), reduction="mean"),
     }
-    validation = ValidationMetricAccumulator(SimpleNamespace(training_metrics=fields))
-    validation.add(
-        {"total_obj": 1.0, "energy_rms": 1.0, "rmse_linear": 1.0},
-        {"atype": np.array([[0, -1]])},
-        labels={"find_energy": True, "find_force": True},
-        masks={},
-    )
-    validation.add(
-        {"total_obj": 3.0, "energy_rms": 3.0, "rmse_linear": 5.0},
-        {"atype": np.array([[0, 0, 0]])},
-        labels={"find_energy": True, "find_force": True},
-        masks={},
-    )
-    validation.add(
-        {"total_obj": math.nan, "energy_rms": math.nan, "rmse_linear": math.nan},
-        {"atype": np.array([[0, 0]])},
-        labels={"find_energy": False, "find_force": False},
-        masks={},
-    )
-    assert validation.result() == {
-        "total_obj": pytest.approx((math.sqrt(28.0 / 4.0), 4.0)),
-        "energy_rms": pytest.approx((math.sqrt(10.0 / 2.0), 2.0)),
-        "rmse_linear": pytest.approx((16.0 / 4.0, 4.0)),
-    }
-
     # Per-step training windows retain linear step averaging even for RMS diagnostics.
     training = TrainingMetricAccumulator({"task": fields})
     training.add("task", {"total_obj": 1.0, "energy_rms": 1.0, "rmse_linear": 1.0})
@@ -599,14 +541,7 @@ def test_explicit_reduction_is_independent_of_display_names() -> None:
     }
 
     # Single-step formatting preserves declared column order and unobserved counts.
-    available = metric_weights(
-        fields,
-        {"atype": np.array([[0, -1]])},
-        labels={"find_energy": True, "find_force": False},
-        masks={},
-        per_step=True,
-    )
-    assert list(available) == ["total_obj", "energy_rms", "rmse_linear"]
+    available = {"total_obj": True, "energy_rms": True, "rmse_linear": False}
     single = step_metrics(
         fields,
         {"total_obj": 1.0, "energy_rms": 2.0, "rmse_linear": math.nan},
@@ -616,3 +551,53 @@ def test_explicit_reduction_is_independent_of_display_names() -> None:
     assert single["total_obj"] == (1.0, 1.0)
     assert single["energy_rms"] == (2.0, 1.0)
     assert math.isnan(single["rmse_linear"][0]) and single["rmse_linear"][1] == 0.0
+
+
+def test_pretraining_uses_token_coordinate_pair_and_molecule_counts() -> None:
+    """Unselected molecules contribute only to the two norm regularizers."""
+    from deepmd.train.loss.unimol import (
+        DIST_MEAN,
+    )
+
+    loss = UniMolLoss(beta=0.0)
+    mask = np.array([[1, 1, 0], [1, 1, 1], [1, 0, 0]], dtype=bool)
+    labels = {
+        "unimol_token_target": np.array([[1, 0, 0], [1, 1, 1], [0, 0, 0]]),
+        "unimol_coord_target": np.zeros((3, 3, 3)),
+        "unimol_dist_target": np.full((3, 3, 5), DIST_MEAN),
+    }
+    logits = np.zeros((3, 3, 2))
+    logits[1, :, 1] = -1
+    residual = np.arange(1.0, 4.0)[:, None, None]
+    prediction = {
+        "mask": mask,
+        "token_logits": logits,
+        "coord_update": np.broadcast_to(residual, (3, 3, 3)),
+        "pair_dist": np.broadcast_to(residual, (3, 3, 5)),
+        "x_norm": np.where(mask[..., None], residual, np.nan),
+        "delta_pair_norm": 2 * residual[:, 0, 0],
+    }
+    token = (math.log(2) + 3 * math.log1p(math.e)) / 4
+    # The distance term includes two extra columns per selected atom.
+    expected = token + 5 * 7 / 4 + 10 * 34 / 19 + 0.01 * (2 + 4)
+    for bounds in ((0, 3), (0, 1, 2, 3)):
+        acc = WeightedMetrics()
+        for start, stop in pairwise(bounds):
+            rows = slice(start, stop)
+            report = BatchMetrics(np.where(mask[rows], 0, -1))
+            loss(
+                1.0,
+                3,
+                {key: value[rows] for key, value in prediction.items()},
+                {key: value[rows] for key, value in labels.items()},
+                report=report,
+            )
+            acc.merge(report.totals)
+        result = acc.result()
+        loss.finish_validation(result)
+        assert result["token_loss"] == pytest.approx((token, 4))
+        assert result["coord_loss"] == pytest.approx((7 / 4, 12))
+        assert result["dist_loss"] == pytest.approx((34 / 19, 19))
+        assert result["x_norm_loss"] == (2, 3)
+        assert result["delta_pair_norm_loss"] == (4, 3)
+        assert result["pretrain_loss"] == pytest.approx((expected, 1))

@@ -29,6 +29,7 @@ from deepmd.train.loss.base import (
     prefactor,
 )
 from deepmd.train.loss.reduction import (
+    BatchMetrics,
     absolute_error,
     frame_atom_counts,
     label_atoms,
@@ -135,6 +136,7 @@ class PopulationLoss(ScheduledLoss):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Compute the weighted objective and unweighted diagnostics."""
         if natoms <= 0:
@@ -205,10 +207,19 @@ class PopulationLoss(ScheduledLoss):
         )
         metrics = {"spin_total": spin_sum / frame_count}
         metrics.update({f"{name}_loss": value for name, value in terms.items()})
+        if report is not None:
+            report.add("spin_total", predicted[:, 2], frames)
+            for name, value in terms.items():
+                report.add(f"{name}_loss", value, n_frames > 0)
         components = xp.clip(2 * n_atoms, 1.0, None)
         if "mae" in self.metric:
-            metrics["mae"] = xp.sum(absolute_error(diff)) / components
+            absolute = absolute_error(diff)
+            metrics["mae"] = xp.sum(absolute) / components
+            if report is not None:
+                report.add("mae", absolute, nodes)
         if "rmse" in self.metric:
+            if report is not None:
+                report.add("rmse", xp.square(diff), nodes, "rms")
             metrics["rmse"] = safe_vector_norm(xp.reshape(diff, (-1,))) / xp.sqrt(
                 components
             )

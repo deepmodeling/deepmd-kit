@@ -27,6 +27,7 @@ from deepmd.train.loss.base import (
     Loss,
 )
 from deepmd.train.loss.reduction import (
+    BatchMetrics,
     absolute_error,
     frame_atom_counts,
     mask_rows,
@@ -168,6 +169,7 @@ class PropertyLoss(Loss):
         mae: bool = False,
         *,
         supervised_positions: dict[str, Array | bool] | None = None,
+        report: BatchMetrics | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         r"""Evaluate the configured property error.
 
@@ -212,19 +214,20 @@ class PropertyLoss(Loss):
             diff = diff / xp.asarray(self.out_std, dtype=diff.dtype, device=dev)
 
         def error(name: str, value: Array, *, objective: bool) -> Array:
-            if name == "rmse":
-                return safe_sqrt(observed_mean(xp.square(value), frame_mask))
             if name == "mape":
-                return observed_mean(
-                    absolute_error(residual / (label + _MAPE_OFFSET)), frame_mask
-                )
-            if name == "smooth_mae":
+                terms = absolute_error(residual / (label + _MAPE_OFFSET))
+            elif name == "smooth_mae":
                 terms = smooth_l1_error(value, self.beta)
             elif name == "mae":
                 terms = absolute_error(value)
             else:
                 terms = xp.square(value)
-            return xp.sum(terms) if objective else observed_mean(terms, frame_mask)
+            if objective and name not in ("mape", "rmse"):
+                return xp.sum(terms)
+            if report is not None and not objective:
+                report.add(name, terms, frame_mask, "rms" if name == "rmse" else "mean")
+            mean = observed_mean(terms, frame_mask)
+            return safe_sqrt(mean) if name == "rmse" else mean
 
         loss = error(self.loss_func, diff, objective=True)
         # Diagnostics are in the original units and always use means.
