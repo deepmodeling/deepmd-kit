@@ -177,6 +177,16 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
     """Resolve archived defaults once, before projecting or transferring tasks."""
     if type(version) is not int or version not in (3, MODEL_VERSION):
         raise ValueError(f"Unsupported checkpoint model version {version!r}.")
+    if "preset" in model or any(
+        "preset" in branch for branch in model.get("model_dict", {}).values()
+    ):
+        if version != 3:
+            raise ValueError("A v4 checkpoint requires an expanded model definition.")
+        from deepmd.checkpoint.v3 import (
+            resolve_presets,
+        )
+
+        resolve_presets(model)
     _decode_model_options(model)
     branches = model.get("model_dict", {DEFAULT_TASK_KEY: model})
     for task, branch in branches.items():

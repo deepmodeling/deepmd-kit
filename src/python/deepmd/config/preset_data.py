@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Declarative architecture tables for named DPA4-family model presets."""
 
+from copy import (
+    deepcopy,
+)
 from typing import (
     Any,
 )
@@ -351,33 +354,43 @@ def _build_family(
                     **grade_spec.get("fitting_net", {}),
                 },
             }
-    return presets
+    return deepcopy(presets)
 
 
-MODEL_PRESETS: dict[str, dict[str, Any]] = {
-    **_build_family(
-        "dpa4",
-        {"type": "dpa4"},
-        _DPA4_DESCRIPTOR,
-        _DPA4_FITTING,
-        _DPA4_GRADES,
-        _DPA4_VERSIONS,
-    ),
-    **_build_family(
-        "dpa4.5",
-        {"type": "dpa4"},
-        _DPA4_DESCRIPTOR,
-        _DPA4_FITTING,
-        _DPA45_GRADES,
-        _DPA45_VERSIONS,
-    ),
-    **_build_family(
-        "dpa4c",
-        {},
-        _DPA4C_DESCRIPTOR,
-        _DPA4C_FITTING,
-        _DPA4C_GRADES,
-        _DPA4C_VERSIONS,
-    ),
-}
-"""All presets keyed by name; each value holds the regions the preset defines."""
+def pt_expt_presets() -> dict[str, dict[str, Any]]:
+    """Reconstruct the versioned defaults used in pt_expt source definitions.
+
+    The versioned family declarations define the historical meaning of each
+    name. Later revisions belong in separate versions. Each expansion owns
+    its lists, including the per-block widths and the frame defaults.
+    """
+    return {
+        **_build_family(
+            "dpa4",
+            {"type": "dpa4"},
+            _DPA4_DESCRIPTOR,
+            _DPA4_FITTING,
+            _DPA4_GRADES,
+            _DPA4_VERSIONS,
+        ),
+        **_build_family(
+            "dpa4.5",
+            {"type": "dpa4"},
+            _DPA4_DESCRIPTOR,
+            _DPA4_FITTING,
+            _DPA45_GRADES,
+            _DPA45_VERSIONS,
+        ),
+        **_build_family(
+            "dpa4c",
+            {},
+            _DPA4C_DESCRIPTOR,
+            _DPA4C_FITTING,
+            _DPA4C_GRADES,
+            _DPA4C_VERSIONS,
+        ),
+    }
+
+
+MODEL_PRESETS = pt_expt_presets()
+"""Available presets for new inputs, independent of archive decoding."""

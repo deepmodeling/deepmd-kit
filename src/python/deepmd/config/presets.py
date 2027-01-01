@@ -55,20 +55,19 @@ _TYPE_ALIASES = {
 
 def get_model_preset(name: str) -> dict[str, Any]:
     """Return an independent deep copy of the named preset, ignoring case."""
-    return deepcopy(_preset(name))
+    return deepcopy(_preset(name, MODEL_PRESETS))
 
 
-def _preset(name: str) -> dict[str, Any]:
+def _preset(name: str, catalog: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Read the catalog entry. Each model owns a copy of its defaults."""
     if not isinstance(name, str):
         raise ValueError(f"model preset must be a string naming a preset, got {name!r}")
     key = name.lower()
-    if key not in MODEL_PRESETS:
+    if key not in catalog:
         raise ValueError(
-            f"Unknown model preset {name!r}. Available presets: "
-            + ", ".join(MODEL_PRESETS)
+            f"Unknown model preset {name!r}. Available presets: " + ", ".join(catalog)
         )
-    return MODEL_PRESETS[key]
+    return catalog[key]
 
 
 def _canonicalize_aliases(
@@ -220,7 +219,10 @@ def resolve_model_input(
 
 
 def expand_model_preset(
-    model_config: dict[str, Any], *, recorded: dict[str, Any] | None = None
+    model_config: dict[str, Any],
+    *,
+    recorded: dict[str, Any] | None = None,
+    catalog: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Expand presets before resolving shared references and training inputs.
 
@@ -241,6 +243,9 @@ def expand_model_preset(
     recorded
         On restart, tasks requesting a preset use recorded definitions as
         the base for their overrides instead of the installed catalog.
+    catalog
+        Version-specific defaults for an archived input. New inputs use
+        the installed catalog.
 
     Returns
     -------
@@ -254,12 +259,14 @@ def expand_model_preset(
         If a catalog lookup requires an invalid name or a task has no
         corresponding recorded definition.
     """
+    if catalog is None:
+        catalog = MODEL_PRESETS
     if "model_dict" not in model_config:
         if "preset" not in model_config:
             return model_config
         return _expand_single(
             model_config,
-            recorded or _preset(model_config["preset"]),
+            recorded or _preset(model_config["preset"], catalog),
             recorded=bool(recorded),
         )
     branches = model_config["model_dict"]
@@ -273,7 +280,9 @@ def expand_model_preset(
     ):
         return model_config
     saved_tasks = recorded.get("model_dict", {}) if recorded else {}
-    default = _preset(model_config["preset"]) if has_default and not recorded else {}
+    default = (
+        _preset(model_config["preset"], catalog) if has_default and not recorded else {}
+    )
     regions = set(_PRESET_REGIONS).union(default)
     if recorded:
         # Recorded tasks already contain the defaults cascaded from the top
@@ -321,7 +330,7 @@ def expand_model_preset(
         elif has_default and branch["preset"] == model_config["preset"]:
             base = default
         else:
-            base = _preset(branch["preset"])
+            base = _preset(branch["preset"], catalog)
         presets.setdefault(branch["preset"], []).append(task)
         merged_branches[task] = _expand_single(
             branch, base, task=task, recorded=bool(recorded)

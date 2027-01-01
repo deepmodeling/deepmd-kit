@@ -6,6 +6,25 @@ from typing import (
 )
 
 
+def resolve_presets(model: dict[str, Any]) -> None:
+    """Recover the omitted fields of an archived preset in task order.
+
+    A pt_expt record may contain just the overrides or retain the name
+    alongside the expanded definition. In both cases the recorded fields
+    take precedence, and a versioned preset supplies only missing values.
+    """
+    from deepmd.config.preset_data import (
+        pt_expt_presets,
+    )
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+
+    expanded = expand_model_preset(model, catalog=pt_expt_presets())
+    model.clear()
+    model.update(expanded)
+
+
 def merge_network_aliases(state: dict[str, Any]) -> None:
     """Retain one copy of each registered network after checking its aliases.
 

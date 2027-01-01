@@ -70,6 +70,35 @@ def test_pt_expt_network_aliases(tmp_path: Path) -> None:
         TrainingSource.from_path(str(path), mode="finetune")
 
 
+def test_pt_expt_versioned_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored options and omitted defaults survive removal of the installed preset."""
+    from deepmd.config.presets import (
+        MODEL_PRESETS,
+    )
+
+    name = "dpa4c-nano-v20261111"
+    params = {"preset": name, "type_map": ["H", "O"]}
+    model = get_model(params)
+    state = ModelState({"full": model, "partial": get_model(params)}).state_dict()
+    extra = state["_extra_state"]
+    extra.pop("model_version")
+    branches = extra["model_params"]["model_dict"]
+    branches["full"]["preset"] = name
+    branches["full"]["descriptor"]["rcut"] = 5.0
+    branches["partial"] = {**params, "model_branch_alias": ["Default"]}
+    path = tmp_path / "preset.pt"
+    torch.save(state, path)
+    monkeypatch.delitem(MODEL_PRESETS, name)
+    source = read(path)
+    assert source.tasks.resolve() == "partial"
+    assert source.restore("full").get_rcut() == 5.0
+    assert source.restore("partial").get_rcut() == model.get_rcut()
+    for branch in source.definition["model_dict"].values():
+        assert "preset" not in branch
+
+
 def test_pt_expt_scalar_les_width(tmp_path: Path) -> None:
     """Decode a v3 scalar LES width into its 1D axis and reject it in v4."""
     config = long_range_model_config("les")
