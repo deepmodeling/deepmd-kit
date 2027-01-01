@@ -304,12 +304,21 @@ def _worker_partial_update(rank: int, data: str) -> None:
         trainer.on_train_begin()
         active = trainer.tasks["model_2"]
         param = next(p for p in active.model.parameters() if p.requires_grad)
+        # A raw square of 1e40 overflows FP32, but the weighted moment
+        # of 1e37 is representable on the optimizer owner.
+        with param.register_hook(lambda g: torch.full_like(g, 1e20)):
+            assert trainer.train_step(active, 0).step_applied
+        local = trainer.optimizer.optim
+        if param in local.state:
+            torch.testing.assert_close(
+                local.state[param]["exp_avg_sq"], torch.full_like(param, 1e37)
+            )
         with (
             param.register_hook(lambda g: torch.full_like(g, 1e21)),
             pytest.raises(FloatingPointError, match="optimizer state"),
         ):
-            trainer.train_step(active, 0)
-        assert trainer.scheduler.last_epoch == 0
+            trainer.train_step(active, 1)
+        assert trainer.scheduler.last_epoch == 1
 
 
 def test_partial_update_and_local_failure(

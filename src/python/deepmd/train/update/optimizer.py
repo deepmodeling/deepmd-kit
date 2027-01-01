@@ -22,6 +22,10 @@ from deepmd.execution.bindings.state import (
     ModelState,
 )
 
+from .adam import (
+    WeightedAdam,
+    WeightedAdamW,
+)
 from .hybrid_muon import (
     HybridMuonOptimizer,
     parameter_roles,
@@ -37,58 +41,6 @@ from .optimizer_state import (
 from .zero import (
     load_optimizer_state,
 )
-
-
-class _ElementAdam(torch.optim.Adam):
-    """Present active row views to PyTorch Adam while retaining whole slots.
-
-    Element banks remain single parameters during sharding and checkpoint
-    exchange. Only the list of tensors passed to the Adam kernel is split.
-    Each row reads and writes its own moment views and scalar step counter.
-    """
-
-    selected_rows: dict[torch.Tensor, tuple[int, ...]]
-
-    def _init_group(
-        self,
-        group: dict[str, Any],
-        params_with_grad: list[torch.Tensor],
-        grads: list[torch.Tensor],
-        exp_avgs: list[torch.Tensor],
-        exp_avg_sqs: list[torch.Tensor],
-        max_exp_avg_sqs: list[torch.Tensor],
-        state_steps: list[torch.Tensor],
-    ) -> bool:
-        dense = [p for p in group["params"] if p not in self.selected_rows]
-        complex_params = super()._init_group(
-            {**group, "params": dense},
-            params_with_grad,
-            grads,
-            exp_avgs,
-            exp_avg_sqs,
-            max_exp_avg_sqs,
-            state_steps,
-        )
-        for p in group["params"]:
-            if p.grad is None or p not in self.selected_rows:
-                continue
-            state = self.state[p]
-            if not state:
-                device = p.device if group["fused"] or group["capturable"] else "cpu"
-                state["step"] = torch.zeros(len(p), dtype=torch.float32, device=device)
-                state["exp_avg"] = torch.zeros_like(p)
-                state["exp_avg_sq"] = torch.zeros_like(p)
-                if group["amsgrad"]:
-                    state["max_exp_avg_sq"] = torch.zeros_like(p)
-            for row in self.selected_rows[p]:
-                params_with_grad.append(p[row])
-                grads.append(p.grad[row])
-                exp_avgs.append(state["exp_avg"][row])
-                exp_avg_sqs.append(state["exp_avg_sq"][row])
-                if group["amsgrad"]:
-                    max_exp_avg_sqs.append(state["max_exp_avg_sq"][row])
-                state_steps.append(state["step"][row])
-        return complex_params
 
 
 class OptimizerPlan:
@@ -111,11 +63,7 @@ class OptimizerPlan:
         if kind not in classes:
             raise ValueError(f"Unsupported optimizer type: {kind}")
         self.selected_rows = {} if selected_rows is None else selected_rows
-        self.optimizer_class = (
-            _ElementAdam
-            if self.selected_rows and kind in ("Adam", "AdamW")
-            else classes[kind]
-        )
+        self.optimizer_class = classes[kind]
         self.config = config
         self.checkpoint = checkpoint
         self.roles: tuple[str, ...] = ()
@@ -225,10 +173,15 @@ class OptimizerPlan:
         uniform = len({(p.device, p.dtype) for p in params}) == 1
         if optimizer_class is not HybridMuonOptimizer:
             options.update(betas=betas, eps=float(config["adam_eps"]))
-            if optimizer_class is _ElementAdam:
-                options["decoupled_weight_decay"] = config.get("type") == "AdamW"
-            if uniform and params[0].is_cuda and params[0].is_floating_point():
-                options["fused"] = True
+            # CUDA Adam kernels can square a gradient before applying its
+            # weight, or round a coefficient to one before bias correction.
+            # Use the same weighted tensor update for dense and routed rows.
+            if device.type == "cuda" or self.selected_rows:
+                optimizer_class = (
+                    WeightedAdamW
+                    if optimizer_class is torch.optim.AdamW
+                    else WeightedAdam
+                )
         else:
             options.update(
                 adam_betas=betas,
@@ -251,7 +204,7 @@ class OptimizerPlan:
             local = optimizer.optim
         else:
             optimizer = local = optimizer_class(params, **options)
-        if isinstance(local, _ElementAdam):
+        if isinstance(local, (WeightedAdam, WeightedAdamW)):
             local.selected_rows = self.selected_rows
         checkpoint = self.checkpoint
         if isinstance(local, HybridMuonOptimizer):

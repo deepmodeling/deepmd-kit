@@ -67,6 +67,9 @@ from deepmd.execution.kernels.train.muon import (
     damping,
 )
 
+from .adam import (
+    update_moments,
+)
 from .optimizer_state import (
     checkpoint_scalar,
     validate_moments,
@@ -613,31 +616,6 @@ class HybridMuonOptimizer(Optimizer):
         self._parameters = tuple(parameters)
         self._adam_param_indices = frozenset(adam_indices)
 
-    def _adam_update_moments(
-        self,
-        exp_avgs: list[torch.Tensor],
-        exp_avg_sqs: list[torch.Tensor],
-        grads_fp32: list[torch.Tensor],
-        beta1: float,
-        beta2: float,
-    ) -> None:
-        """Update Adam first/second moment estimates, foreach-accelerated when safe.
-
-        exp_avg  = beta1 * exp_avg  + (1 - beta1) * grad
-        exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * grad^2
-        """
-        # Weight one gradient factor before multiplying. The weighted
-        # second moment can fit in FP32 even when the raw square does not.
-        if len(exp_avgs) > 1:
-            torch._foreach_lerp_(exp_avgs, grads_fp32, 1.0 - beta1)
-            torch._foreach_mul_(exp_avg_sqs, beta2)
-            weighted = torch._foreach_mul(grads_fp32, 1.0 - beta2)
-            torch._foreach_addcmul_(exp_avg_sqs, weighted, grads_fp32)
-        else:
-            for avg, sq, g in zip(exp_avgs, exp_avg_sqs, grads_fp32, strict=True):
-                avg.lerp_(g, 1.0 - beta1)
-                sq.mul_(beta2).addcmul_(g * (1.0 - beta2), g)
-
     def _weight_decay_inplace(
         self,
         params: list[torch.Tensor],
@@ -1029,7 +1007,7 @@ class HybridMuonOptimizer(Optimizer):
             self._advance_clocks(active)
             avg, sq = active.averages, active.squares
             grads = [gradient(p).float() for p in active.adam]
-            self._adam_update_moments(avg, sq, grads, *group["adam_betas"])
+            update_moments(avg, sq, grads, *group["adam_betas"])
             self._adam_apply_updates(active)
         if not active.muon:
             return
