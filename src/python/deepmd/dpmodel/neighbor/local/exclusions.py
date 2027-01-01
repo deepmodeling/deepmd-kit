@@ -266,6 +266,13 @@ class PairExclusions(Module):
         type_j = xp.reshape(type_j, (nf, nloc, nnei))
         return self.type_keep_mask(type_i[:, :, None], type_j)
 
+    def apply_to_rows(self, rows: Array, types: Array) -> Array:
+        """Clear excluded pairs in dense rows indexed into the extended types."""
+        if not self._exclude_types:
+            return rows
+        xp = array_api_compat.array_namespace(rows, types)
+        return xp.where(self(rows, types) == 1, rows, xp.full_like(rows, -1))
+
     def edge_keep_mask(self, edge_index: Array, atype: Array) -> Array:
         """Return the type-pair keep mask for graph edges.
 
@@ -357,8 +364,4 @@ def apply_pair_exclusion_nlist(
     The provider applies model-level exclusions once before conversion to
     graph edges. Descriptor-level exclusions act on the selected slots.
     """
-    if pair_excl is None or pair_excl.excluded_pair_count == 0:
-        return nlist
-    xp = array_api_compat.array_namespace(nlist, atype_ext)
-    pair_mask = pair_excl(nlist, atype_ext)
-    return xp.where(pair_mask == 1, nlist, xp.full_like(nlist, -1))
+    return nlist if pair_excl is None else pair_excl.apply_to_rows(nlist, atype_ext)

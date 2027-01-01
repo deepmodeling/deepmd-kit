@@ -226,7 +226,9 @@ def test_grid_stat_cache(
     target = tmp_path / "statistics.h5"
     update = StatFileSpec(str(target))
     read = StatFileSpec(str(target), "read")
-    atoms = {key: value[:1] for key, value in inputs.items() if key != "grid"}
+    atoms = {key: value[:1].clone() for key, value in inputs.items() if key != "grid"}
+    # Resampling the atoms from the grid batch would change both counts and scales.
+    atoms["coord"][0, 0] += 0.25
     with open_stat_file(update) as path:
         model.compute_or_load_stat(lambda: [atoms], path)
     assert "No grid data" in caplog.text
@@ -234,7 +236,6 @@ def test_grid_stat_cache(
         tensor[:-1].clone()
         for tensor in model.get_descriptor().get_stat_mean_and_stddev()
     ]
-    original = target.read_bytes()
 
     def check_stats(receiver: DPModel) -> None:
         stats = receiver.get_descriptor().get_stat_mean_and_stddev()
@@ -242,31 +243,49 @@ def test_grid_stat_cache(
             torch.testing.assert_close(value[:-1], atom)
             _check(value[-1, 0], query)
 
-    with open_stat_file(read) as path:
-        model.compute_or_load_stat(lambda: [inputs], path)
-    check_stats(model)
-    assert "read-only" in caplog.text
-    assert target.read_bytes() == original
+    def check_repair(error: type[Exception], match: str) -> None:
+        original = target.read_bytes()
+        with open_stat_file(read) as path, pytest.raises(error, match=match):
+            model.compute_or_load_stat(lambda: pytest.fail("Unexpected sampling"), path)
+        assert target.read_bytes() == original
+        with open_stat_file(update) as path:
+            model.compute_or_load_stat(lambda: [inputs], path)
+        check_stats(model)
 
-    with open_stat_file(update) as path:
-        model.compute_or_load_stat(lambda: [inputs], path)
-    check_stats(model)
-    with h5py.File(target, "r+") as cache:
+    check_repair(ValueError, "query")
+    with h5py.File(target, "r") as cache:
         group = cache[" ".join(model.get_type_map())]
         block = next(item for item in group.values() if isinstance(item, h5py.Group))
-        query = model.get_ntypes() - 1
-        # Both frames have identical atoms, so only counts distinguish resampling.
+        name = block.name
+    query = model.get_ntypes() - 1
+    count = inputs["grid"].numel() // 3 * model.get_nnei()
+    with h5py.File(target, "r+") as cache:
+        cache[name][f"r_{query}"][0] = count + 1
+        cache[name][f"a_{query}"][0] = 3 * (count + 1)
+    check_repair(ValueError, f"r_{query}")
+    for invalid in (0, 3 * count + 3):
+        with h5py.File(target, "r+") as cache:
+            cache[name][f"a_{query}"][0] = invalid
+        check_repair(ValueError, f"a_{query}")
+    with h5py.File(target, "r+") as cache:
+        del cache[name][f"r_{query}"]
+    check_repair(FileNotFoundError, f"r_{query}")
+    with h5py.File(target, "r") as cache:
+        block = cache[name]
         for species in range(query):
             slots = (atoms["atype"] == species).sum().item() * model.get_nnei()
             assert block[f"r_{species}"][0] == slots
             assert block[f"a_{species}"][0] == 3 * slots
-        count = inputs["grid"].numel() // 3 * model.get_nnei()
         assert block[f"r_{query}"][0] == count
         assert block[f"a_{query}"][0] == 3 * count
-        block[f"a_{query}"][0] = 0
 
+    # The atom sample alone cannot reproduce the stored query observations.
+    with h5py.File(target, "r+") as cache:
+        del cache[name]["r_0"]
     with open_stat_file(update) as path:
-        model.compute_or_load_stat(lambda: [inputs], path)
+        model.compute_or_load_stat(lambda: [atoms], path)
+    check_stats(model)
+
     restored = reference_model(RECORD, device=env.DEVICE)
     repaired = target.read_bytes()
     with open_stat_file(read) as path:

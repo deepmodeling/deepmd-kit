@@ -245,31 +245,29 @@ def test_frozen_contact_geometry(
         ]
 
     from torch.nn.modules.module import (
-        register_module_forward_hook,
+        register_module_forward_pre_hook,
     )
     from torch.optim.optimizer import (
         register_optimizer_step_pre_hook,
     )
 
-    from deepmd.dpmodel.descriptor.representation.features import (
-        GraphFeatures,
+    from deepmd.dpmodel.fitting.heads.property import (
+        PropertyFittingNet,
     )
 
-    descriptor_type = type(model.get_descriptor())
     features = []
     updates = []
 
-    def observe(
-        module: torch.nn.Module, args: tuple, kwargs: dict, result: GraphFeatures
-    ) -> None:
+    def observe(module: torch.nn.Module, args: tuple) -> None:
+        # The property head receives the invariant features of every physical node.
         if (
-            isinstance(module, descriptor_type)
+            isinstance(module, PropertyFittingNet)
             and torch.is_grad_enabled()
             and len(args[1]) == 16
         ):
             # Restore the requested H, O order from the training type order.
             order = args[1].reshape(8, 2).argsort(dim=1, descending=True)
-            values = result.invariant.detach().reshape(8, 2, -1)
+            values = args[0].detach().reshape(8, 2, -1)
             features.append(
                 values[torch.arange(8), order.T].transpose(0, 1).cpu().numpy()
             )
@@ -284,7 +282,7 @@ def test_frozen_contact_geometry(
         updates.append(len(features))
 
     with (
-        register_module_forward_hook(observe, with_kwargs=True),
+        register_module_forward_pre_hook(observe),
         register_optimizer_step_pre_hook(verify_step),
     ):
         trained = trainer.fit()
@@ -323,6 +321,9 @@ def test_auxiliary_potential(
     )
     from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
+    )
+    from deepmd.execution.geometry.frames import (
+        forward_graph,
     )
     from deepmd.train.prepare.finetune import (
         transfer_finetune_weights,
@@ -415,8 +416,8 @@ def test_auxiliary_potential(
     types = torch.tensor([[0, 1, 0]], device=coords.device)
     if interaction == "atom_ener":
         types = torch.zeros_like(types)
-    expected = original(coords, types)
-    actual = target(coords, types)
+    expected = forward_graph(original, coords, types)
+    actual = forward_graph(target, coords, types)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key])
 

@@ -11,7 +11,6 @@ from dataclasses import (
 )
 from itertools import (
     batched,
-    repeat,
 )
 from math import (
     prod,
@@ -53,6 +52,7 @@ type _Record = dict[str, np.ndarray | float | int]
 
 def _row_costs(
     source: NpySource | LmdbSource,
+    rows: Sequence[int] | np.ndarray,
     read: BatchReader,
     point_columns: dict[str, int],
     hessian: bool,
@@ -62,9 +62,14 @@ def _row_costs(
     if isinstance(source, NpySource):
         offsets = source.frame_offsets
         width = source.slot_counts
-        for index, count in enumerate(np.diff(offsets)):
-            if not count:
+        start = stop = extent = 0
+        for row in rows:
+            if start <= row < stop:
+                yield width, extent, None
                 continue
+            index = int(offsets.searchsorted(row, side="right")) - 1
+            start, stop = offsets[index : index + 2]
+            count = stop - start
             matrix = hessian or (
                 hessian_column is not None
                 and source.column_path(index, read.names[hessian_column]) is not None
@@ -75,17 +80,24 @@ def _row_costs(
                 if path is not None:
                     size = read.dataset._load(path).size
                     extent = max(extent, size // (int(count) * components))
-            yield from repeat((width, extent, None), int(count))
+            yield width, extent, None
         return
 
     if source.slot_counts is not None and not point_columns and hessian_column is None:
-        for slots in source.slot_counts:
-            width = int(slots)
+        for row in rows:
+            width = int(source.slot_counts[row])
             yield width, (3 * width) ** 2 if hessian else 0, None
         return
 
-    for record in source.read_records(range(source.nframes), read.names):
-        width = len(record["atype"])
+    # A scalar-only reader may omit atom types. Decode them only when the
+    # database has no width index, and keep the requested columns unchanged.
+    widths = source.slot_counts
+    sizes_only = widths is None and "atype" not in read.names
+    names = {**read.names, "atype": ("atype",)} if sizes_only else read.names
+    for row, record in zip(rows, source.read_records(rows, names), strict=True):
+        width = int(widths[row]) if widths is not None else len(record["atype"])
+        if sizes_only:
+            del record["atype"]
         matrix = hessian or hessian_column in record
         extent = (3 * width) ** 2 if matrix else 0
         for name, components in point_columns.items():
@@ -94,15 +106,29 @@ def _row_costs(
         yield width, extent, record
 
 
+def _window(
+    selection: FrameSelection | None, occurrence: int, start: int, stop: int
+) -> FrameSelection:
+    """Keep full scans lazy and preserve draw positions for explicit selections."""
+    if selection is None:
+        return FrameSelection(occurrence, range(start, stop))
+    return selection.take(slice(start, stop))
+
+
 def windows(
     index: Sequence[NpySource | LmdbSource],
     read_batch: BatchReader,
     *,
+    selection: FrameSelection | None = None,
     hessian: bool = False,
     hessian_column: str | None = None,
     fixed_frames: int | None = None,
 ) -> Iterator[SampleBatch]:
     """Read bounded consecutive windows without changing source order.
+
+    Without a selection, visit all source occurrences in order. An explicit
+    selection names one occurrence and its original frame indices. Only those
+    draws count toward the budget, including repeats in the requested order.
 
     A requested Hessian costs (3S)² entries for S slots. A reference costs
     the same only where present. Packed frames keep their own slot count.
@@ -122,33 +148,47 @@ def windows(
         if "point" in spec.axes
     }
     packed = read_batch.frames is not None and read_batch.frames.layout == "packed"
-    for occurrence, source in enumerate(index):
+    if selection is None:
+        occurrences = range(len(index))
+    else:
+        if not isinstance(selection.source_index, int):
+            raise ValueError("Window selection requires one source occurrence.")
+        occurrences = (selection.source_index,)
+    for occurrence in occurrences:
+        source = index[occurrence]
         if not source.nframes:
             raise ValueError(f"No frames in source {occurrence} ({source.path}).")
+        rows = range(source.nframes) if selection is None else selection.frame_indices
+        if selection is not None and len(rows):
+            last = max(rows[0], rows[-1]) if isinstance(rows, range) else np.max(rows)
+            if last >= source.nframes:
+                raise IndexError(
+                    f"Frame {last} outside [0, {source.nframes}) in {source.path}"
+                )
+
         if isinstance(source, NpySource) and not points and hessian_column is None:
             limit = frames_per_test_chunk(
                 budget, source.slot_counts, has_hessian=hessian
             )
             step = max(1, limit // group) * group
-            complete = source.nframes - source.nframes % group
+            complete = len(rows) - len(rows) % group
             for start in range(0, complete, step):
-                rows = range(start, min(start + step, complete))
-                yield read_batch(FrameSelection(occurrence, rows))
-            if complete < source.nframes:
-                tail = range(complete, source.nframes)
-                yield read_batch(FrameSelection(occurrence, tail))
+                stop = min(start + step, complete)
+                yield read_batch(_window(selection, occurrence, start, stop))
+            if complete < len(rows):
+                yield read_batch(_window(selection, occurrence, complete, len(rows)))
             continue
 
-        costs = _row_costs(source, read_batch, points, hessian, hessian_column)
+        costs = _row_costs(source, rows, read_batch, points, hessian, hessian_column)
         groups = batched(costs, group)
         pending = None
         start = 0
-        while start < source.nframes:
+        while start < len(rows):
             stop = start
             width = work = 0
             extents = []
             records = {}
-            while stop < source.nframes and work < budget:
+            while stop < len(rows) and work < budget:
                 if pending is None:
                     pending = next(groups)
                 # A fixed-frame entry cannot consume a partial group. Preserve
@@ -164,14 +204,14 @@ def windows(
                     break
                 for _, extra, record in pending:
                     if record is not None:
-                        records[stop] = record
+                        records[rows[stop]] = record
                     if not packed:
                         extents.append(extra)
                     stop += 1
                 pending = None
                 width, work = candidate, used
-            selection = FrameSelection(occurrence, range(start, stop))
-            yield read_batch.assemble(selection, records or None)
+            batch = _window(selection, occurrence, start, stop)
+            yield read_batch.assemble(batch, records or None)
             start = stop
 
 

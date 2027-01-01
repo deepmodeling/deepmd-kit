@@ -343,12 +343,12 @@ def _collect_moments(
     query_type = data.query_type if isinstance(data, StatSampler) else None
     pending = []
     for stat, path in blocks:
-        complete, center_type = stat._load_cached(path, query_type)
-        if not complete:
+        centers = stat._load_cached(path, query_type)
+        if centers:
             totals = np.zeros(
                 (stat.descriptor.get_ntypes(), 1 + 2 * stat.last_dim), dtype=np.float64
             )
-            pending.append((stat, path, center_type, totals))
+            pending.append((stat, path, centers, totals))
     if not pending:
         return
 
@@ -375,13 +375,13 @@ def _collect_moments(
 
     # Identical environment transformations may occupy several blocks.
     saved = set()
-    for stat, path, center_type, totals in pending:
-        if path is not None and path.mode != "r":
-            key = (str(path), center_type)
+    for stat, path, centers, totals in pending:
+        if path is not None:
+            key = (str(path), centers)
             if key in saved:
                 path = None
             saved.add(key)
-        stat._finish_measured(totals, path, center_type)
+        stat._finish_measured(totals, path, centers)
 
 
 def merge_env_stat(
@@ -514,15 +514,12 @@ class EnvMatStat:
     def _moments_from_totals(
         self,
         totals: np.ndarray,
-        *,
-        center_type: int | None = None,
+        centers: tuple[int, ...],
     ) -> dict[str, StatItem]:
         """Convert accumulated counts and sums into radial and angular moments."""
         nsel = self.descriptor.get_nsel()
-        ntypes = self.descriptor.get_ntypes()
         moments = {}
         sums, squares = np.split(totals[:, 1:], 2, axis=1)
-        centers = range(ntypes) if center_type is None else (center_type,)
         for i in centers:
             nslots = totals[i, 0] * nsel
             moments[f"r_{i}"] = StatItem(nslots, sums[i, 0], squares[i, 0])
@@ -532,24 +529,19 @@ class EnvMatStat:
                 )
         return moments
 
-    def _keys(self, center_type: int | None = None) -> list[str]:
-        """Get the dataset names for one center type or all types."""
-        ntypes = self.descriptor.get_ntypes()
-        centers = range(ntypes) if center_type is None else (center_type,)
+    def _load_moments(
+        self, path: StatCache, centers: tuple[int, ...]
+    ) -> dict[str, StatItem] | None:
+        """Validate all components measured from one population of centers."""
         components = ("r", "a") if self.last_dim == 4 else ("r",)
-        return [
-            f"{component}_{type_i}" for type_i in centers for component in components
-        ]
-
-    def _load_moments(self, path: StatCache) -> dict[str, StatItem] | None:
-        """Reject a malformed observation before constructing any defaulted fields."""
-        items = path.load_required_items(self._keys())
+        keys = [f"{component}_{i}" for i in centers for component in components]
+        items = path.load_required_items(keys)
         if items is None:
             return None
         moments = {}
         for key, row in items.items():
             if valid_moments(row, ()):
-                moments[key] = StatItem(*row)
+                moments[key] = StatItem(*row.tolist())
             elif path.mode == "r":
                 raise ValueError(
                     f"Invalid environment statistics {path / key}: expected finite "
@@ -558,46 +550,67 @@ class EnvMatStat:
                 )
             else:
                 return None
+        # Each center contributes a full row of slots, including padding.
+        nsel = self.descriptor.get_nsel()
+        for i in centers:
+            radial = f"r_{i}"
+            slots = moments[radial].number
+            if slots and (nsel == 0 or slots % nsel):
+                if path.mode == "r":
+                    raise ValueError(
+                        f"Invalid environment statistics {path / radial}: "
+                        f"expected {nsel} slots per center, got {slots} total."
+                    )
+                return None
+            angular = f"a_{i}"
+            if self.last_dim == 1 or moments[angular].number == 3 * slots:
+                continue
+            if path.mode == "r":
+                raise ValueError(
+                    f"Invalid environment statistics {path / angular}: "
+                    f"expected three angular components per radial slot in r_{i}."
+                )
+            return None
         return moments
 
     def _load_cached(
-        self,
-        path: StatCache | None,
-        query_type: int | None,
-    ) -> tuple[bool, int | None]:
-        """Load cached moments and report whether measurement is still required."""
+        self, path: StatCache | None, query_type: int | None
+    ) -> tuple[int, ...]:
+        """Restore independent atom and query groups and return centers to measure."""
         if self.stats:
             raise ValueError("The statistics have already been computed.")
-        moments = self._load_moments(path) if path is not None else None
-        if moments is None:
-            return False, None
+        centers = tuple(range(self.descriptor.get_ntypes()))
+        if path is None:
+            return centers
+
+        # Atom rows share a sample. Query points can be supplied independently,
+        # so refreshing either population must preserve the other.
+        atoms = tuple(i for i in centers if i != query_type)
+        moments = self._load_moments(path, atoms) or {}
+        if query_type is not None:
+            query = self._load_moments(path, (query_type,))
+            if query and query[f"r_{query_type}"].number > 0:
+                moments.update(query)
+            elif path.mode == "r":
+                raise ValueError(
+                    f"Read-only statistics cache {path} has no observations "
+                    f"for query type {query_type}."
+                )
         self.stats = moments
-        log.info("Loaded environment statistics from %s.", path)
-        # Only query centers require observations for every component.
-        if query_type is None or all(
-            0 < self.stats[key].number < np.inf for key in self._keys(query_type)
-        ):
-            return True, None
-        return False, query_type
+        if moments:
+            log.info("Loaded environment statistics from %s.", path)
+        return tuple(i for i in centers if f"r_{i}" not in moments)
 
     def _finish_measured(
         self,
         totals: np.ndarray,
         path: StatCache | None,
-        center_type: int | None,
+        centers: tuple[int, ...],
     ) -> None:
-        """Record measured moments and persist them when the cache is writable."""
-        measured = self._moments_from_totals(totals, center_type=center_type)
+        """Record and persist moments of the populations requiring measurement."""
+        measured = self._moments_from_totals(totals, centers)
         self.stats.update(measured)
         if path is None:
-            return
-        if path.mode == "r":
-            log.warning(
-                "Query statistics for type %d were recomputed in memory because "
-                "the statistics cache %s is read-only.",
-                center_type,
-                path,
-            )
             return
         path.save_items(
             {
@@ -614,9 +627,9 @@ class EnvMatStat:
     ) -> None:
         """Restore environment moments or estimate them from the supplied sample.
 
-        A complete group may contain empty rows for a query type. Recompute
-        those rows together and retain the cached moments of the atom types.
-        In read mode the computed rows remain in memory.
+        Atom types may be absent from the sample. A requested query type
+        requires observations in a read-only cache. Update mode repairs
+        the query and atom groups independently.
 
         Parameters
         ----------
@@ -631,7 +644,8 @@ class EnvMatStat:
             If a read-only cache is missing its statistics group or any
             required dataset.
         ValueError
-            If a read-only cache contains malformed moments.
+            If a read-only cache contains malformed moments or lacks
+            query observations.
         """
         _collect_moments([(self, path)], data)
 

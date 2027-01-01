@@ -233,15 +233,6 @@ def check_condition_sources(
         raise ValueError("A target aliases an input condition.")
 
 
-@dataclass
-class _SelectedFrames:
-    """Read budget for a subset of an indexed NPY or LMDB source."""
-
-    path: Path | str
-    nframes: int
-    slot_counts: int | np.ndarray | None
-
-
 def source_batches(
     source: Source,
     dataset: Dataset | None,
@@ -269,24 +260,11 @@ def source_batches(
         order = type_map if src.type_map else unnamed_types or type_map
         read = dataset.reader(type_map=order, frames=requirements, columns=columns)
 
-        # Partition before reading any inputs. Excluded test frames do not
-        # supply conditions, labels or the slot budget of a validation window.
-        index = src
-        selected = None
-        if include is not None:
-            selected = np.flatnonzero(include)
-            widths = src.slot_counts
-            if isinstance(widths, np.ndarray):
-                widths = widths[selected]
-            index = _SelectedFrames(src.path, len(selected), widths)
-
-        def read_window(selection: FrameSelection) -> SampleBatch:
-            rows = selection.frame_indices
-            if selected is not None:
-                rows = selected[rows]
-            return read(FrameSelection(source.dataset_index, rows))
-
-        yield from windows([index], read_window)
+        # Held-out frames supply neither inputs nor work to the validation window.
+        rows = range(source.count) if include is None else np.flatnonzero(include)
+        yield from windows(
+            dataset.index, read, selection=FrameSelection(source.dataset_index, rows)
+        )
         return
 
     # dpdata objects may have been edited in memory. Their original paths

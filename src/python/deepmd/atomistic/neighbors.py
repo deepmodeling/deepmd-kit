@@ -4,6 +4,7 @@
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
+    Protocol,
 )
 
 import numpy as np
@@ -12,18 +13,12 @@ from deepmd.atomistic.quantities import (
     Array,
     QuantitySpec,
 )
-from deepmd.dpmodel.neighbor.local.exclusions import (
-    apply_pair_exclusion_nlist,
-)
 
 if TYPE_CHECKING:
     import torch
 
     from deepmd.atomistic.frames import (
         AtomicFrames,
-    )
-    from deepmd.dpmodel.neighbor.local.exclusions import (
-        PairExclusions,
     )
 
 
@@ -208,6 +203,12 @@ def candidate_specs(*, stable_ids: bool) -> dict[str, QuantitySpec]:
     return specs
 
 
+class _RowExclusions(Protocol):
+    def apply_to_rows(self, rows: Array, types: Array) -> Array:
+        """Clear excluded slots without reordering or backfilling the row."""
+        ...
+
+
 class NeighborList:
     """Strategy that builds the extended neighbor environment from local atoms.
 
@@ -224,7 +225,7 @@ class NeighborList:
         rcut: float,
         sel: list[int],
         *,
-        pair_excl: "PairExclusions | None" = None,
+        pair_excl: _RowExclusions | None = None,
     ) -> tuple[Array, Array, Array, Array]:
         """Build the extended system and a candidate neighbor list.
 
@@ -242,10 +243,8 @@ class NeighborList:
             The mixed limit is the sum of the per-type quotas. Graph
             construction requests candidates without pair exclusions and
             applies the model exclusions after the mixed limit.
-        pair_excl : PairExclusions or None, optional
-            When provided, excluded type pairs are erased from the returned
-            neighbor list (entries set to ``-1``) by calling
-            :func:`~deepmd.dpmodel.neighbor.local.exclusions.apply_pair_exclusion_nlist`.
+        pair_excl
+            Optional model rule that sets excluded slots to ``-1``.
             To preserve vacancies without backfilling, select at most
             ``sum(sel)`` candidates before clearing excluded slots. Providers
             supplying physical slots return a :class:`SelectedSlots` to
@@ -264,8 +263,10 @@ class NeighborList:
             Local owner of each extended atom with shape (nf, nall).
         """
         result = self._build(coord, atype, box, rcut, sel)
+        if pair_excl is None:
+            return result
         positions, types, rows, owners = result
-        rows = apply_pair_exclusion_nlist(rows, types, pair_excl)
+        rows = pair_excl.apply_to_rows(rows, types)
         if isinstance(result, SelectedSlots):
             return result._replace(slots=rows)
         return positions, types, rows, owners

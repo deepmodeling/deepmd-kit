@@ -153,6 +153,32 @@ def test_group_weighting(
     assert scores["pooled"]["r2"] == -3
 
 
+def test_holdout_rows(
+    pretrained: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only retained rows supply regression inputs, observations and masks."""
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "4")
+    path = write_system(
+        tmp_path / "data",
+        nframes=4,
+        gap=np.array([1.0, np.nan, 4.0, 10.0]),
+        fparam=np.array([[0.0], [np.nan], [2.0], [3.0]]),
+        frame_mask=np.array([1, 1, 1, 0]),
+    )
+    (path / "dpa_adapt.json").write_text(json.dumps({"groups": ["A", "T", "B", "A"]}))
+    manifest = tmp_path / "split.json"
+    manifest.write_text(json.dumps({"parts": [["A"], ["B"]], "test": ["T"]}))
+    report = cross_validate(
+        DPARegressor(pretrained, "selected", predictor="ridge", fparam_dim=1),
+        [path, path],
+        label_key="gap",
+        manifest=manifest,
+    )
+    scores = report["scores"]["gap"]
+    np.testing.assert_array_equal(scores["n_valid"], [2, 2])
+    np.testing.assert_allclose(scores["test_mae"], [3.0, 3.0])
+
+
 def test_holdout_and_missing_targets(pretrained: str, tmp_path: Path) -> None:
     values = np.tile(np.array([-1024, -1104], dtype=np.float16), 4)
     paths = [

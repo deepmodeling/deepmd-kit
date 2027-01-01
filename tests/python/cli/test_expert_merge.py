@@ -298,8 +298,8 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     assert len(desc.element_banks()[0]) == len(leaf.element_banks()[0])
 
     state_cs = torch.tensor([[1.0, 2.0], [0.0, 1.0]], device=DEVICE)
-    actual = hybrid(*batch, charge_spin=state_cs)
-    assert_same_output(actual, standalone(*batch, charge_spin=state_cs))
+    actual = forward_graph(hybrid, *batch, charge_spin=state_cs)
+    assert_same_output(actual, forward_graph(standalone, *batch, charge_spin=state_cs))
     assert_predictions("hybrid-experts", {"energy": actual["energy"]})
 
     with pytest.raises(ValueError, match="moe-merge"):
@@ -308,7 +308,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     checkpoint = tmp_path / "hybrid_moe.pt"
     save_checkpoint(checkpoint, hybrid, hybrid_params)
     fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
-    expected_fixed = hybrid(*batch, charge_spin=fixed_cs)
+    expected_fixed = forward_graph(hybrid, *batch, charge_spin=fixed_cs)
 
     merged_all = tmp_path / "hybrid_all.pt"
     moe_merge(str(checkpoint), str(merged_all), ["all"], charge_spin=[1.0, 2.0])
@@ -319,7 +319,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     assert leaf_params["moe"]["n_experts"] == 0
     assert leaf_params["moe"]["element"] == ["H", "C", "O"]
     assert leaf_params["default_chg_spin"] == [1.0, 2.0]
-    assert_same_output(merged(*batch), expected_fixed)
+    assert_same_output(forward_graph(merged, *batch), expected_fixed)
     _check_merged_freeze(merged_all, merged)
 
     merged_plain = tmp_path / "hybrid_plain.pt"

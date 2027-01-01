@@ -21,6 +21,9 @@ from deepmd.data import (
 from deepmd.data.reading.batch import (
     FrameSelection,
 )
+from deepmd.data.reading.windows import (
+    windows,
+)
 from tests.cases.sources.lmdb import (
     training_array,
     write_lmdb,
@@ -253,7 +256,9 @@ def test_invalid_type_width_and_fractional_indices(tmp_path: Path) -> None:
 
 
 @pytest.mark.cpu_ci
-def test_read_indexed_and_unindexed_occurrences(tmp_path: Path) -> None:
+def test_read_indexed_and_unindexed_occurrences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A repeated record and a different-width NPY frame share one row order."""
     arrays = tmp_path / "arrays"
     records = tmp_path / "records.lmdb"
@@ -298,6 +303,21 @@ def test_read_indexed_and_unindexed_occurrences(tmp_path: Path) -> None:
         )
         repeated = read(selection)
         mixed = read(FrameSelection([1, 0, 2], [0, 1, 0]))
+
+        # Widths include vacant slots even for a scalar-only window.
+        monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "5")
+        energy = dataset.reader(columns={"energy": ENERGY})
+        batches = list(
+            windows(dataset.index, energy, selection=FrameSelection(2, range(3, 0, -2)))
+        )
+        assert len(batches) == 2
+        for position, batch in enumerate(batches):
+            assert batch.frames is None and set(batch.columns) == {"energy"}
+            assert batch.selection.source_index == 2
+            np.testing.assert_array_equal(batch.selection.request_positions, [position])
+            np.testing.assert_array_equal(
+                batch.columns["energy"].values, [3 - 2 * position]
+            )
     np.testing.assert_array_equal(
         repeated.frames.positions, coords[[3, 0, 3]].reshape(-1, 3)
     )
@@ -340,9 +360,6 @@ def test_window_budget_follows_supplied_columns(
 
     from deepmd.data.lmdb.source import (
         LmdbIndex,
-    )
-    from deepmd.data.reading.windows import (
-        windows,
     )
 
     types = np.array([0, 0])
@@ -391,3 +408,19 @@ def test_window_budget_follows_supplied_columns(
         assert [list(b.selection.frame_indices) for b in fixed] == [[0, 1], [2, 3], [4]]
         requested = windows(dataset.index, read.subset([]), hessian=True)
         assert [len(b.selection) for b in requested] == [1] * 5
+
+        # With two slots, point counts 1, 3, 1 cost 2 + 3 + 2.
+        draws = FrameSelection(0, [3, 0, 3])
+        with mock.patch.object(
+            LmdbIndex, "read_frame", autospec=True, side_effect=LmdbIndex.read_frame
+        ) as reads:
+            head, tail = windows(
+                dataset.index, read, selection=draws, hessian_column="hessian"
+            )
+            if storage == "lmdb":
+                assert [call.args[-1] for call in reads.call_args_list] == [3, 0, 3]
+        np.testing.assert_array_equal(head.selection.frame_indices, [3, 0])
+        np.testing.assert_array_equal(tail.selection.frame_indices, [3])
+        np.testing.assert_array_equal(head.selection.request_positions, [0, 1])
+        np.testing.assert_array_equal(tail.selection.request_positions, [2])
+        np.testing.assert_array_equal(head.frames.point_offsets, [0, 1, 4])

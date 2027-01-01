@@ -215,10 +215,16 @@ def test_recorded_tasks(
         )
         state[prefix + "_task_bias_atom_e"] = torch.zeros(1)
     torch.save({"model": state}, path)
+    record = torch.load(path, map_location="cpu", weights_only=True)
+    recorded = record["model"]["_extra_state"]["model_params"]["model_dict"]
+    expected = copy.deepcopy(params["model_dict"])
+    for task in expected.values():
+        task["descriptor"].update(precision="float64", set_davg_zero=False)
+    assert recorded == expected
     main(["show", path, "--json"])
     assert json.loads(capsys.readouterr().out) == {
         "multitask": True,
-        "tasks": params["model_dict"],
+        "tasks": recorded,
     }
     main(["show", path, "model-branch", "observed-type", "--json"])
     tasks = json.loads(capsys.readouterr().out)["tasks"]
@@ -229,7 +235,6 @@ def test_recorded_tasks(
     assert json.loads(capsys.readouterr().out)["tasks"] == {
         "second": {"observed-type": None}
     }
-    record = torch.load(path, map_location="cpu", weights_only=True)
     del record["model"]["_extra_state"]["shared_links"]
     torch.save(record, path)
     main(["show", path, "size", "--json"])

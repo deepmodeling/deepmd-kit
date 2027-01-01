@@ -227,8 +227,9 @@ def test_training_result_identity(
         config["training"]["save_ckpt"] = str(directory / "online")
         return resolve(config, **kwargs)
 
-    monkeypatch.setattr(train, "resolve", publish_elsewhere)
-    trained = trainer.fit()
+    with monkeypatch.context() as patch:
+        patch.setattr(train, "resolve", publish_elsewhere)
+        trained = trainer.fit()
     assert trained.checkpoint.path == directory / "online-1.pt"
     assert trained.task is None
     record = directory / "result.json"
