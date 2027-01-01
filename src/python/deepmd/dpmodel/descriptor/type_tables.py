@@ -32,6 +32,9 @@ from deepmd.dpmodel.charge_state import (
     CHARGE_TABLE_ROWS,
     MULTIPLICITY_TABLE_ROWS,
 )
+from deepmd.dpmodel.descriptor.features import (
+    TypeEmbedding,
+)
 from deepmd.dpmodel.elements.prior import (
     ELEMENT_PRIOR_FEATURES,
     element_prior,
@@ -351,6 +354,16 @@ class SeZMTypeEmbedding(NativeOP):
         set_parameter(self, "adam_type_embedding", table, trainable=self.trainable)
         if self.element_prior is not None:
             self.element_prior.remap_types(selection)
+
+    def element_features(self, type_map: tuple[str, ...]) -> TypeEmbedding:
+        """Expose the table used for inference and its fixed input rows separately."""
+        prior = self.element_prior
+        return TypeEmbedding(
+            self(),
+            type_map,
+            padding_row=len(type_map) if self.padding else None,
+            prior=None if prior is None else prior.prior_features,
+        )
 
     def _composed_table(self) -> Array:
         """Add the projected prior after appending its zero padding row."""

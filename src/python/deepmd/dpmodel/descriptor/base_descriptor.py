@@ -39,6 +39,7 @@ from deepmd.dpmodel.descriptor.descriptor import (
 )
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
+    TypeEmbedding,
 )
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
@@ -317,6 +318,12 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
     def calibration_uses_charge_spin(self) -> bool:
         """Whether ``compute_input_stats`` evaluates frame charge and spin states."""
         return False
+
+    def type_embeddings(
+        self, type_map: tuple[str, ...], path: str
+    ) -> dict[str, TypeEmbedding]:
+        """Return the descriptor's learned element tables independently of frames."""
+        return {}
 
     def iter_leaf_descriptors(self) -> Iterator["BaseDescriptor"]:
         """Yield the constituent descriptors, or this descriptor if it is a leaf."""
@@ -620,7 +627,24 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         return config
 
 
-class SelectableDescriptor(BaseDescriptor):
+class ProjectedTypeDescriptor(BaseDescriptor):
+    """Descriptor with a learned projection of the species rows."""
+
+    def type_embeddings(
+        self, type_map: tuple[str, ...], path: str
+    ) -> dict[str, TypeEmbedding]:
+        """Expose the species projection independently of frame conditions."""
+        network = self.type_embedding
+        table = TypeEmbedding(
+            network(),
+            type_map,
+            padding_row=len(type_map) if network.padding else None,
+            prior=network.econf_tebd if network.use_econf_tebd else None,
+        )
+        return {path: table}
+
+
+class SelectableDescriptor(ProjectedTypeDescriptor):
     """Attention descriptors with a choice of full or ranked neighborhoods."""
 
     _ranked_neighbors = False

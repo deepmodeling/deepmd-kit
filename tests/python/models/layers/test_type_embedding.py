@@ -12,7 +12,13 @@ import torch
 from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 
+from ....cases.models.dpa4 import (
+    dpa4_model_config,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
@@ -131,3 +137,38 @@ def test_type_extension_follows_initialization_seed() -> None:
 
     torch.testing.assert_close(extend(17), extend(17), rtol=0, atol=0)
     assert not torch.equal(extend(17), extend(18))
+
+
+def test_element_tables_keep_their_learned_projections() -> None:
+    """Node and edge tables have distinct projections of the same fixed inputs."""
+    definition = dpa4_model_config()
+    definition["descriptor"].update(use_env_seed=True, use_element_prior=True)
+    model = get_model(definition)
+    descriptor = model.get_descriptor()
+    node = descriptor.type_embedding
+    edge = descriptor.env_seed_embedding.env_type_embed
+    with torch.no_grad():
+        node.element_prior.adamw_element_prior.fill_(0.5)
+    tables = model.type_embeddings()
+    assert set(tables) == {"descriptor", "descriptor.env_seed_embedding"}
+    for name, layer in (("descriptor", node), ("descriptor.env_seed_embedding", edge)):
+        table = tables[name]
+        assert table.type_map == ("O", "H")
+        assert table.padding_row == 2
+        prior = layer.element_prior
+        torch.testing.assert_close(table.prior, prior.prior_features)
+        expected = (
+            layer.adam_type_embedding[:-1] + table.prior @ prior.adamw_element_prior
+        )
+        torch.testing.assert_close(table.values[:-1], expected)
+        torch.testing.assert_close(table.values[2], layer.adam_type_embedding[2])
+    with torch.no_grad():
+        node.adam_type_embedding[1].add_(1.0)
+    current = model.type_embeddings()
+    torch.testing.assert_close(
+        current["descriptor"].values[1], tables["descriptor"].values[1] + 1.0
+    )
+    torch.testing.assert_close(
+        current["descriptor.env_seed_embedding"].values,
+        tables["descriptor.env_seed_embedding"].values,
+    )

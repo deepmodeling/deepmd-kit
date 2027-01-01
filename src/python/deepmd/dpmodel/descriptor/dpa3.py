@@ -57,6 +57,7 @@ from deepmd.files.paths import (
 
 from .base_descriptor import (
     BaseDescriptor,
+    ProjectedTypeDescriptor,
 )
 from .features import (
     GraphFeatures,
@@ -198,7 +199,7 @@ class RepFlowArgs(BlockArgs):
 
 
 @BaseDescriptor.register("dpa3")
-class DescrptDPA3(BaseDescriptor):
+class DescrptDPA3(ProjectedTypeDescriptor):
     """The DPA3 descriptor [1]_.
 
     RepFlow updates node, edge and optional angle features. The descriptor

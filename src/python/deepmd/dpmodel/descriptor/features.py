@@ -1,16 +1,47 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     NamedTuple,
+    Self,
 )
 
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_take_rows,
 )
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
+
+
+class TypeEmbedding(NamedTuple):
+    """Learned element features with explicit row identities.
+
+    The rows of ``values`` follow ``type_map``, including any virtual sites.
+    A separate final padding row has no type name. The optional ``prior``
+    contains the fixed input features before their learned transformation,
+    in type order without padding.
+    """
+
+    values: Array
+    type_map: tuple[str, ...]
+    virtual_rows: tuple[int, ...] = ()
+    padding_row: int | None = None
+    prior: Array | None = None
+
+    def select(self, rows: Array, type_map: tuple[str, ...]) -> Self:
+        """Gather the rows used by a composition and retain a distinct padding row."""
+        values = xp_take_rows(self.values, rows)
+        if self.padding_row is not None:
+            xp = array_api_compat.array_namespace(values)
+            values = xp.concat((values, self.values[self.padding_row :]), axis=0)
+        return type(self)(
+            values,
+            type_map,
+            padding_row=None if self.padding_row is None else len(type_map),
+            prior=None if self.prior is None else xp_take_rows(self.prior, rows),
+        )
 
 
 class GraphFeatures(NamedTuple):

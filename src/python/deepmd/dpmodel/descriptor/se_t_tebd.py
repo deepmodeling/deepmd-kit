@@ -61,6 +61,7 @@ from deepmd.files.paths import (
 
 from .base_descriptor import (
     BaseDescriptor,
+    ProjectedTypeDescriptor,
 )
 from .descriptor import (
     neighbor_capacity,
@@ -406,7 +407,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
 
 
 @BaseDescriptor.register("se_e3_tebd")
-class DescrptSeTTebd(BaseDescriptor):
+class DescrptSeTTebd(ProjectedTypeDescriptor):
     r"""Embed the ordered neighbor pairs of each center.
 
     Let :math:`\boldsymbol{u}_{ij}` be the three angular components of

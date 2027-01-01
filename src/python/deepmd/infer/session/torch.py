@@ -17,20 +17,11 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
-)
 from deepmd.dpmodel.atomic_model.geometry import (
     grid_input_coordinates,
 )
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    LinearEnergyAtomicModel,
-)
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
-)
-from deepmd.dpmodel.nn.type_embed import (
-    TypeEmbedNet,
 )
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
@@ -82,35 +73,14 @@ from deepmd.inspection import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Iterator,
-    )
-
     import ase.neighborlist
 
-    from deepmd.dpmodel.atomic_model.base_atomic_model import (
-        BaseAtomicModel,
-    )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
     from deepmd.options import (
         CheckpointHead,
     )
-
-
-def _element_tables(atomic: BaseAtomicModel) -> Iterator[torch.Tensor]:
-    """Yield descriptor tables in the element order of the enclosing model."""
-    if isinstance(atomic, LinearEnergyAtomicModel):
-        for child, mapping in zip(atomic.models, atomic.mapping_list, strict=True):
-            for table in _element_tables(child):
-                # The last row is padding, independent of the child's element set.
-                yield torch.cat((table.index_select(0, mapping), table[-1:]))
-    elif isinstance(atomic, DPAtomicModel):
-        for leaf in atomic.descriptor.iter_leaf_descriptors():
-            embedding = getattr(leaf, "type_embedding", None)
-            if isinstance(embedding, TypeEmbedNet):
-                yield embedding()
 
 
 class InferenceSession(ModelEvaluator):
@@ -473,7 +443,7 @@ class InferenceSession(ModelEvaluator):
         """
         model = self._weights("eval_typeebd")
         with kernel_target(self.device), self.graph.precision.applied(training=False):
-            tables = list(_element_tables(model.atomic_model))
+            tables = [table.values for table in model.type_embeddings().values()]
         if not tables:
             raise KeyError(
                 "No descriptor in this model exposes a species table through eval_typeebd()."

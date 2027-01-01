@@ -88,6 +88,9 @@ if TYPE_CHECKING:
     from deepmd.deploy.package import (
         Package,
     )
+    from deepmd.dpmodel.descriptor.features import (
+        TypeEmbedding,
+    )
     from deepmd.execution.binding import (
         Evaluator,
     )
@@ -190,6 +193,29 @@ class Session:
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         self.close()
+
+    @torch.no_grad()
+    def type_embeddings(self) -> dict[str, TypeEmbedding]:
+        """Return independent snapshots of the learned tables on this device.
+
+        Keys identify model components. Each table records its element order,
+        virtual and padding rows, and the fixed prior when present. The values
+        include the learned projection of that prior.
+        """
+        self._require_open()
+        if self.deployed:
+            raise ValueError("Type embeddings require a source model")
+        with kernel_target(self.device), self._matmul.applied(training=False):
+            tables = self._source.type_embeddings()
+            if not tables:
+                raise ValueError("The selected model has no learned type embeddings")
+            return {
+                name: table._replace(
+                    values=table.values.detach().clone(),
+                    prior=None if table.prior is None else table.prior.detach().clone(),
+                )
+                for name, table in tables.items()
+            }
 
     def prepare(
         self,

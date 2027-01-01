@@ -127,6 +127,37 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
             session.predict(frames, outputs=names)
 
 
+def test_type_embeddings_keep_rows_and_own_their_storage() -> None:
+    """A smaller parent type map selects the same rows in values and priors."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    from ...cases.models.dpa3 import (
+        deployment_config,
+    )
+
+    left, right = deployment_config(), deployment_config()
+    right["type_map"] = ["H", "O", "C"]
+    right["descriptor"]["use_econf_tebd"] = True
+    model = get_model(
+        {"type": "linear_ener", "type_map": ["O", "H"], "models": [left, right]}
+    )
+    projection = model.atomic_model.models[1].descriptor.type_embedding
+    with infer.open_session(model, device="cpu") as session:
+        key = "models.1.descriptor"
+        table = session.type_embeddings()[key]
+        assert table.type_map == ("O", "H") and table.padding_row == 2
+        torch.testing.assert_close(table.values, projection()[[1, 0, 3]])
+        torch.testing.assert_close(table.prior, projection.econf_tebd[[1, 0]])
+        assert not table.values.requires_grad
+        table.values.zero_()
+        table.prior.zero_()
+        actual = session.type_embeddings()[key]
+    torch.testing.assert_close(actual.values, projection()[[1, 0, 3]])
+    torch.testing.assert_close(actual.prior, projection.econf_tebd[[1, 0]])
+
+
 def test_loaded_source_does_not_reopen_the_checkpoint(tmp_path: Path) -> None:
     """An open source retains its selected weights and the original file identity."""
     from deepmd import (

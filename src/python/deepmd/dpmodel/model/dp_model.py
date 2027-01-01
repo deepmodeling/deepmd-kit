@@ -20,6 +20,9 @@ from deepmd.dpmodel.array_api import (
     NativeOP,
     xp_type_indices,
 )
+from deepmd.dpmodel.atomic_model.base_atomic_model import (
+    BaseAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
@@ -33,6 +36,7 @@ from deepmd.dpmodel.atomic_model.geometry import (
     topology_cell,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    LinearEnergyAtomicModel,
     learned_atomic_models,
 )
 from deepmd.dpmodel.computation import (
@@ -49,6 +53,9 @@ from deepmd.dpmodel.conditions import (
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
+)
+from deepmd.dpmodel.descriptor.features import (
+    TypeEmbedding,
 )
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
@@ -110,6 +117,20 @@ def _condition(frames: AtomicFrames, name: str) -> Array | None:
     if observed.frame_present is not None or observed.row_present is not None:
         raise ValueError(f"Resolve missing {name} values before evaluation")
     return observed.values
+
+
+def _element_tables(atomic: BaseAtomicModel) -> dict[str, TypeEmbedding]:
+    """Preserve component positions and apply the same type maps as prediction."""
+    names = tuple(atomic.get_type_map())
+    tables = {}
+    if isinstance(atomic, LinearEnergyAtomicModel):
+        terms = zip(atomic.models, atomic.mapping_list, strict=True)
+        for index, (term, rows) in enumerate(terms):
+            for path, table in _element_tables(term).items():
+                tables[f"models.{index}.{path}"] = table.select(rows, names)
+    elif isinstance(atomic, DPAtomicModel):
+        return atomic.descriptor.type_embeddings(names, "descriptor")
+    return tables
 
 
 class DPModelBase:
@@ -566,6 +587,10 @@ class DPModelBase:
         if fitting is None:
             raise ValueError("The model has no learned fitting network.")
         return fitting
+
+    def type_embeddings(self) -> dict[str, TypeEmbedding]:
+        """Evaluate the current learned tables in model order without a frame."""
+        return _element_tables(self.atomic_model)
 
     def get_descriptor(self) -> BaseDescriptor:
         """Get the descriptor."""

@@ -41,6 +41,7 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
 )
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
+    TypeEmbedding,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -309,6 +310,15 @@ class DescrptHybrid(BaseDescriptor):
         if self.uses_full_neighbors():
             return all(child.supports_graph_vacuum() for child in self.descrpt_list)
         return self.supports_ranked_neighbors() and not self.requires_complete_frames()
+
+    def type_embeddings(
+        self, type_map: tuple[str, ...], path: str
+    ) -> dict[str, TypeEmbedding]:
+        """Retain each descriptor position, including repeated and nested components."""
+        tables = {}
+        for index, child in enumerate(self.descrpt_list):
+            tables.update(child.type_embeddings(type_map, f"{path}.{index}"))
+        return tables
 
     def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
         for descriptor in self.descrpt_list:

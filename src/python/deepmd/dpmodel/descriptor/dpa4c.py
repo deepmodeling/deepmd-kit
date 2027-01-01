@@ -126,6 +126,7 @@ from .dpa4c_nn.utils import (
 )
 from .features import (
     GraphFeatures,
+    TypeEmbedding,
 )
 
 if TYPE_CHECKING:
@@ -2459,6 +2460,12 @@ class DescrptDPA4C(BaseDescriptor):
     def get_ntypes(self) -> int:
         """Return the number of real atom types."""
         return self.ntypes
+
+    def type_embeddings(
+        self, type_map: tuple[str, ...], path: str
+    ) -> dict[str, TypeEmbedding]:
+        """Expose the element rows used by both centers and ordered pairs."""
+        return {path: self.type_embedding.element_features(type_map)}
 
     def get_type_map(self) -> list[str] | None:
         """Return the ordered atom-type names."""

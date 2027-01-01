@@ -151,6 +151,7 @@ from .dpa4_nn.wignerd import (
 )
 from .features import (
     GraphFeatures,
+    TypeEmbedding,
 )
 
 if TYPE_CHECKING:
@@ -2117,6 +2118,17 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             precision=self.compute_precision,
             trainable=self.trainable,
         )
+
+    def type_embeddings(
+        self, type_map: tuple[str, ...], path: str
+    ) -> dict[str, TypeEmbedding]:
+        """Expose both the node table and any independent edge type features."""
+        tables = {path: self.type_embedding.element_features(type_map)}
+        if self.env_seed_embedding is not None:
+            tables[f"{path}.env_seed_embedding"] = (
+                self.env_seed_embedding.env_type_embed.element_features(type_map)
+            )
+        return tables
 
     def get_type_map(self) -> list[str] | None:
         """Return the element names in model order, or None when unspecified."""

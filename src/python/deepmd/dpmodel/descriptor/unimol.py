@@ -37,6 +37,7 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
 )
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
+    TypeEmbedding,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -305,6 +306,13 @@ class DescrptUniMol(BaseDescriptor):
     def get_ntypes(self) -> int:
         """Number of element types."""
         return len(self.type_map)
+
+    def type_embeddings(
+        self, type_map: tuple[str, ...], path: str
+    ) -> dict[str, TypeEmbedding]:
+        """Map physical species to learned vocabulary rows without sequence tokens."""
+        values = xp_take_rows(self.embed_tokens.w, self.type_to_token)
+        return {path: TypeEmbedding(values, type_map)}
 
     def get_type_map(self) -> list[str]:
         """Element names."""

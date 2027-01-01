@@ -96,6 +96,9 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.atomic_model.base_atomic_model import (
         BaseAtomicModel,
     )
+    from deepmd.dpmodel.descriptor.features import (
+        TypeEmbedding,
+    )
 
 
 def _spin_bias_sample(sample: dict[str, Any]) -> dict[str, Any]:
@@ -434,6 +437,14 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
     def atomic_model(self) -> "BaseAtomicModel":
         """Read the registered atomic terms without binding a second copy."""
         return self.backbone_model.atomic_model
+
+    def type_embeddings(self) -> dict[str, "TypeEmbedding"]:
+        """Identify the virtual partner of each real element before any padding row."""
+        virtual = tuple(range(self.ntypes_real, 2 * self.ntypes_real))
+        return {
+            path: table._replace(virtual_rows=virtual)
+            for path, table in self.backbone_model.type_embeddings().items()
+        }
 
     def get_type_map(self) -> list[str]:
         """Return the elements of the physical sites in input order."""
