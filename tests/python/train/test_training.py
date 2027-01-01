@@ -46,12 +46,18 @@ from deepmd.structures import (
 from deepmd.train import (
     run,
 )
+from deepmd.train.batches import (
+    Batch,
+)
 from deepmd.train.loop import (
     Trainer,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
     optimizer_parameters,
+)
+from deepmd.train.update.adam import (
+    WeightedAdam,
 )
 from deepmd.train.update.distributed import (
     run_on_chief,
@@ -153,7 +159,9 @@ def test_property_resume_with_omitted_distinguish_types(
         "full_validation_metric": "e:mae",
         "full_validation_topk_records": [{"metric": 0.25, "step": 2}],
     }
-    optimizer = torch.optim.Adam(source.parameters(), lr=saved_train_infos["lr"])
+    optimizer = WeightedAdam(source.parameters(), lr=saved_train_infos["lr"])
+    table = model.atomic_model.descriptor.type_embedding.adam_type_embedding
+    optimizer.selected_rows = {table: (0, 1)}
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=DEVICE
     )
@@ -184,7 +192,7 @@ def test_property_resume_with_omitted_distinguish_types(
         with closing(Trainer(*resolve_training(config, record))) as writer:
             stored_path = tmp_path / "full.pt"
             writer.wrapper.train_infos = copy.deepcopy(saved_train_infos)
-            writer.scheduler.last_epoch = saved_train_infos["step"]
+            writer.clock.updates_applied = saved_train_infos["step"]
             writer.checkpoints.write_restart_checkpoint(
                 stored_path,
                 step=saved_train_infos["step"],
@@ -489,7 +497,7 @@ def water(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
 def test_zero_start_warmup(
     water: dict, optimizer: str, optimizer_class: type, schedule: str
 ) -> None:
-    """Warmup starts at zero without replacing the optimizer's reference rate."""
+    """Zero-rate warmup advances optimization without moving the parameters."""
     water["training"]["numb_steps"] = 4
     water["optimizer"] = {"type": optimizer}
     water["learning_rate"] = {
@@ -502,10 +510,15 @@ def test_zero_start_warmup(
     trainer = Trainer(config)
     assert isinstance(trainer.optimizer, optimizer_class)
     assert trainer.lr_schedule.value(0) == 0
-    assert trainer.scheduler.get_last_lr() == [0.0] * len(
-        trainer.optimizer.param_groups
-    )
-    assert all(group["initial_lr"] == 1e-3 for group in trainer.optimizer.param_groups)
+    assert trainer.learning_rate == 0
+    task = trainer.select_task()
+    before = [p.detach().clone() for p in trainer.wrapper.parameters()]
+    result = trainer.train_step(task, 0)
+    assert result.step_applied and result.learning_rate == 0
+    assert trainer.optimizer.state
+    for old, new in zip(before, trainer.wrapper.parameters(), strict=True):
+        torch.testing.assert_close(old, new, atol=0, rtol=0)
+    assert trainer.learning_rate == 1e-3
     trainer.close()
 
 
@@ -557,7 +570,7 @@ def test_ema_full_validation_selects_its_own_best(
         assert len(np.loadtxt(path, ndmin=2)) == 2
     records = "full_validation_topk_records"
     (live_record,) = trainer.wrapper.train_infos[records]
-    (ema_record,) = trainer.model_ema.validation_state[records]
+    (ema_record,) = trainer.checkpoints.ema_validation_state[records]
     assert (live_record["metric"], live_record["step"]) == (1.0, 1)
     assert (ema_record["metric"], ema_record["step"]) == (0.5, 2)
     (ema_path,) = Path.cwd().glob("best_ema.ckpt.*.pt")
@@ -621,13 +634,13 @@ def test_ema_full_validation_selects_its_own_best(
     )
     assert ema_path.read_bytes() == saved_ema
     assert resumed.wrapper.train_infos[records] == [{**live_record, "protected": True}]
-    assert resumed.model_ema.validation_state[records] == []
+    assert resumed.checkpoints.ema_validation_state[records] == []
     for validator in (resumed.full_validator, resumed.ema_full_validator):
         validator.batches = (None,)
         validator.compare = Scores(3.0)
     resumed.run()
     assert ema_path.read_bytes() == saved_ema
-    (replacement,) = resumed.model_ema.validation_state[records]
+    (replacement,) = resumed.checkpoints.ema_validation_state[records]
     assert (replacement["metric"], replacement["step"]) == (3.0, 2)
     assert replacement["file_id"] != ema_record["file_id"]
 
@@ -740,6 +753,169 @@ def test_compiled_bridge_records_contacts(water: dict) -> None:
     assert (clamp.edges[:2, :2] < 10.0).all()
     torch.testing.assert_close(clamp.edges[0, 1], clamp.contacts[0, 1, -1])
     assert clamp.edges[0, 1] < 1.2
+
+
+def _decay_config(model: dict, *, force: bool = False) -> dict:
+    config = _make_config("data", "data", numb_steps=1, model=model)
+    config["training"].pop("validation_data")
+    config["training"].update(disp_training=False, enable_compile=False)
+    config["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    config["loss"].update(
+        start_pref_e=int(not force),
+        limit_pref_e=int(not force),
+        start_pref_f=int(force),
+        limit_pref_f=int(force),
+    )
+    return config
+
+
+@pytest.mark.parametrize("family", ["dpa4", "se", "dos"])
+def test_absent_center_state(water: dict, family: str) -> None:
+    """Only H centers participate, including normalized vacant O slots."""
+    _create_small_system("data", natoms_o=0, natoms_h=4, nframes=1)
+    model = dpa4_model_config() if family == "dpa4" else se_a_water_model()
+    model["descriptor"].update(precision="float64")
+    model["fitting_net"].update(precision="float64")
+    model["data_stat_nbatch"] = 1
+    if family == "se":
+        model["descriptor"]["type_one_side"] = False
+    if family == "dos":
+        np.save("data/set.000/atom_dos.npy", np.arange(12.0).reshape(1, 12))
+        model["fitting_net"].update(type="dos", numb_dos=3)
+    else:
+        model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model)
+    if family == "dos":
+        config["loss"] = {
+            "type": "dos",
+            "start_pref_ados": 1,
+            "limit_pref_ados": 1,
+            "start_pref_dos": 0,
+            "limit_pref_dos": 0,
+        }
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        atomic = task.model.atomic_model
+        descriptor = atomic.descriptor
+        before = {p: p.detach().clone() for p in atomic.parameters()}
+        assert trainer.train_step(task, 0).step_applied
+        state = trainer.optimizer.state
+        if family == "dpa4":
+            for table in (
+                descriptor.type_embedding.adam_type_embedding,
+                descriptor.env_seed_embedding.env_type_embed.adam_type_embedding,
+            ):
+                assert state[table]["step"].tolist() == [0, 1, 0]
+                assert torch.equal(table[0], before[table][0])
+                assert not torch.equal(table[1], before[table][1])
+        else:
+            nets = descriptor.embeddings if family == "se" else atomic.fitting_net.nets
+            absent = (0, 2) if family == "se" else (0,)
+            for index in absent:
+                for parameter in nets[index].parameters():
+                    assert parameter not in state
+                    assert torch.equal(parameter, before[parameter])
+            assert nets[1].layers[0].w.grad.abs().max() > 0
+
+
+@pytest.mark.parametrize("family", ["se", "dpa4"])
+def test_force_paths_follow_neighbors(water: dict, family: str) -> None:
+    """Disconnecting a center preserves its parameters, clocks and previous moments."""
+    _create_small_system("data", natoms_o=1, natoms_h=2, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[2.2, 0, 0, 0, 0, 0, 1, 0, 0]])
+    model = dpa4_model_config() if family == "dpa4" else se_a_water_model()
+    model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model, force=True)
+    config["training"]["numb_steps"] = 3
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        task = trainer.tasks["Default"]
+        atomic = task.model.atomic_model
+        batch = trainer.next_batch()
+        with patch.object(trainer, "next_batch", return_value=batch):
+            assert trainer.train_step(task, 0).step_applied
+            parameter = (
+                atomic.descriptor.type_embedding.adam_type_embedding
+                if family == "dpa4"
+                else atomic.fitting_net.nets[0].layers[0].w
+            )
+            state = trainer.optimizer.state[parameter]
+            before = parameter[0].detach().clone()
+            saved = copy.deepcopy(state)
+            batch.inputs["coord"].reshape(-1, 3)[0, 0] = 10
+            assert trainer.train_step(task, 1).step_applied
+            assert torch.equal(parameter[0], before)
+            for name, tensor in saved.items():
+                current = state[name]
+                if family == "dpa4":
+                    assert torch.equal(current[0], tensor[0])
+                else:
+                    assert torch.equal(current, tensor)
+            batch.inputs["coord"].reshape(-1, 3)[2, 0] = -10
+            assert not trainer.train_step(task, 2).step_applied
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+@pytest.mark.parametrize(
+    ("distance", "force", "exact"),
+    [(1.0, False, False), (2.5, True, False), (1.7, True, False), (1.7, True, True)],
+)
+def test_switch_participation(
+    water: dict, distance: float, force: bool, exact: bool
+) -> None:
+    """The additive offset contributes to force only inside the switch."""
+    _create_small_system("data", natoms_o=2, natoms_h=0, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[0, 0, 0, distance, 0, 0]])
+    np.save("data/set.000/force.npy", np.zeros((1, 6)))
+    np.save("data/set.000/energy.npy", [7.0])
+    radius = np.arange(1, 31) * 0.1
+    table = np.column_stack((radius, (3 - radius[:, None]) ** 2 * np.arange(1, 7)))
+    np.savetxt("pair.table", table)
+    model = se_a_water_model()
+    model.update(
+        type_map=["O", "H", "B"],
+        use_srtab="pair.table",
+        sw_rmin=1.2,
+        sw_rmax=2.2,
+        smin_alpha=0.1,
+        descriptor=copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN),
+        preset_out_bias={"energy": [0.0] * 3},
+    )
+    model["fitting_net"]["precision"] = "float64"
+    config = _decay_config(model, force=force)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        net = task.model.atomic_model.models[0].fitting_net.nets[0]
+        bias = net.output_layer.b
+        before = bias.detach().clone()
+        trainer.on_train_begin()
+        batch = trainer.next_batch()
+        labels = dict(batch.labels)
+        if exact:
+            labels["force"] = forward_graph(
+                task.model, **batch.inputs, request=frozenset(("energy", "force"))
+            )["force"].detach()
+        with patch.object(
+            trainer, "next_batch", return_value=Batch(batch.inputs, labels)
+        ):
+            result = trainer.train_step(task, 0)
+        assert result.step_applied == (distance > 1.2)
+        if distance < 1.2:
+            assert not trainer.optimizer.state
+        if distance == 1.7:
+            assert bias in trainer.optimizer.state
+            if exact:
+                assert torch.count_nonzero(bias.grad) == 0
+                torch.testing.assert_close(
+                    bias, before * (1 - 0.5 * result.learning_rate)
+                )
+            else:
+                assert bias.grad.abs().max() > 0
+        else:
+            assert bias not in trainer.optimizer.state
+            assert torch.equal(bias, before)
 
 
 def test_compiled_zbl(water: dict) -> None:
@@ -995,7 +1171,7 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
         )
     )
     assert resumed.start_step == 3
-    assert resumed.scheduler.get_last_lr()[0] == pytest.approx(
+    assert resumed.learning_rate == pytest.approx(
         resumed.lr_schedule.value(3), abs=1e-10
     )
     torch.testing.assert_close(
@@ -1047,7 +1223,7 @@ def test_compiled_restart(water: dict) -> None:
         task = trainer.tasks["Default"]
         assert task.model is trainer.wrapper.model[task.key]
         assert trainer.start_step == step
-        assert trainer.scheduler.get_last_lr()[0] == pytest.approx(
+        assert trainer.learning_rate == pytest.approx(
             trainer.lr_schedule.value(step), abs=1e-10
         )
         trainer.run()
@@ -1144,7 +1320,7 @@ def test_nonfinite_mae_rejected_before_update(water: dict, field: str) -> None:
         if field == "energy":
             assert "Non-finite training loss for energy" in message
         assert not trainer.optimizer.state
-        assert trainer.scheduler.last_epoch == 0
+        assert trainer.clock.updates_applied == 0
     assert not list(Path().glob("*.pt"))
 
 
@@ -1183,7 +1359,7 @@ def test_nonfinite_update_stops_before_ema(
         if failure == "gradient norm":
             assert not trainer.optimizer.state
             torch.testing.assert_close(parameter, before, rtol=0, atol=0)
-        assert trainer.scheduler.last_epoch == 0
+        assert trainer.clock.updates_applied == 0
         torch.testing.assert_close(
             trainer.model_ema.shadow_params, shadows, rtol=0, atol=0
         )

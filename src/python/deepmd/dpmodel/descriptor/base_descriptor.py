@@ -351,6 +351,20 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Whether ``compute_input_stats`` evaluates frame charge and spin states."""
         return False
 
+    def parameter_types(self) -> Iterator[tuple[Any, set[int], set[int]]]:
+        """Yield center types that read each conditional network for values and responses."""
+        return iter(())
+
+    def response_layers(
+        self, graph: NeighborGraph, atype: Array
+    ) -> tuple[Array, tuple[float, ...]] | None:
+        """Return selected edges and successive cutoffs, or None for global dependence."""
+        return None
+
+    def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
+        """Declare input rows, reverse message cutoffs and an optional edge lookup radius."""
+        return []
+
     def type_embeddings(
         self, type_map: tuple[str, ...], path: str
     ) -> dict[str, TypeEmbedding]:

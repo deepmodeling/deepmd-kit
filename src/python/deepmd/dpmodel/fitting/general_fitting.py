@@ -5,6 +5,7 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Iterator,
     Sequence,
 )
 from typing import (
@@ -785,6 +786,14 @@ class GeneralFitting(ExpertComponent, BaseFitting):
     def get_default_fparam(self) -> list[float] | None:
         """Read the current default used for absent frame parameters."""
         return resolve_default_fparam(self.default_fparam, self.default_fparam_tensor)
+
+    def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
+        """A type-specific projection is read only at its selected centers."""
+        selected = set(self.get_sel_type())
+        for index in range(1 if self.mixed_types else self.ntypes):
+            types = selected if self.mixed_types else selected & {index}
+            for parameter in self.nets[index].parameters():
+                yield parameter, types, types
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.

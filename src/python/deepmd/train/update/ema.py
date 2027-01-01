@@ -32,7 +32,6 @@ log = logging.getLogger(__name__)
 
 EMA_DECAY_KEY = "decay"
 EMA_MODEL_STATE_KEY = "model"
-EMA_VALIDATION_STATE_KEY = "validation_state"
 
 
 def _foreach_compatible(shadow: torch.Tensor, param: torch.Tensor) -> bool:
@@ -90,7 +89,6 @@ class ModelEMA:
         state: dict[str, Any] | None = None,
     ) -> None:
         self.decay = float(decay)
-        self.validation_state: dict[str, Any] = {}
         self.shadow_params: dict[str, torch.Tensor] = {}
         self._aliases: dict[str, str] = {}
         self._owners: dict[torch.nn.Parameter, str] = {}
@@ -202,11 +200,10 @@ class ModelEMA:
         return {
             EMA_DECAY_KEY: self.decay,
             EMA_MODEL_STATE_KEY: weights,
-            EMA_VALIDATION_STATE_KEY: deepcopy(self.validation_state),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore EMA shadow parameters and validator state.
+        """Restore EMA shadow parameters.
 
         Restoring the values in place preserves the captured shadow addresses.
         """
@@ -256,16 +253,10 @@ class ModelEMA:
                     f"Conflicting EMA weights for shared parameters {owner!r} and {name!r}."
                 )
 
-        validation_state = state.get(EMA_VALIDATION_STATE_KEY, {})
-        if validation_state is None:
-            validation_state = {}
-        if not isinstance(validation_state, dict):
-            raise TypeError("EMA checkpoint field `validation_state` must be a dict.")
         with torch.no_grad():
             for name, shadow in self.shadow_params.items():
                 if name not in self._aliases:
                     shadow.copy_(model_state[name])
-        self.validation_state = deepcopy(validation_state)
 
     def model_for_validation(self, module: torch.nn.Module) -> torch.nn.Module:
         """Bind an evaluation view to the shadows and the live physical buffers.

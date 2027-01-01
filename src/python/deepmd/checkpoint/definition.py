@@ -45,7 +45,6 @@ from deepmd.dpmodel.options.composition import (
     TASK_OPTIONS,
     descriptor_leaves,
     has_bridging,
-    resolve_spin_protection,
     validate_linear_sharing,
 )
 from deepmd.dpmodel.options.fitting import (
@@ -68,22 +67,18 @@ def _descriptor_settings(
     descriptor: dict[str, Any], version: int, family: str | None = None
 ) -> None:
     """Recover the physical settings of archived descriptors."""
+    if version == 3 and descriptor.get("type") == "hybrid":
+        descriptor["_slot_cutoff"] = "parent"
     for leaf in descriptor_leaves(descriptor):
         kind = canonical_descriptor_type(leaf.get("type", family or ""))
         if kind in DPA4_DESCRIPTOR_TYPES:
             leaf.pop("use_amp", None)
-        if version != 3 or kind not in ("se_atten", "se_atten_v2"):
-            continue
-        # In pt_expt a non-null boolean overrides even the fixed strip
-        # mode of se_atten_v2. Its smooth switch remains active in concat.
-        stripped = leaf.pop("stripped_type_embedding", None)
-        if kind == "se_atten_v2" and stripped is False:
-            kind = "se_atten"
-            leaf["smooth_type_embedding"] = True
-        leaf["type"] = kind
-        if kind == "se_atten" and stripped is not None:
-            leaf["tebd_input_mode"] = "strip" if stripped else "concat"
-    for leaf in descriptor_leaves(descriptor):
+        if version == 3:
+            from deepmd.checkpoint.v3 import (
+                decode_embedding,
+            )
+
+            decode_embedding(leaf, kind)
         leaf.update(descriptor_options(leaf))
 
 
@@ -163,11 +158,7 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
             descriptor = term.get("descriptor")
             if not isinstance(descriptor, dict) or descriptor.get("type") != "hybrid":
                 continue
-            if version == 3:
-                # pt_expt selected slots from the parent before applying each
-                # child's switch, even outside the child's radial cutoff.
-                descriptor["_slot_cutoff"] = "parent"
-            elif "_slot_cutoff" not in descriptor:
+            if "_slot_cutoff" not in descriptor:
                 path = f"models[{index}]." if "models" in branch else ""
                 raise ValueError(
                     f"Task {task!r} lacks {path}descriptor._slot_cutoff "
@@ -339,9 +330,12 @@ def restore_definition(
     return TaskDefinition(definition.record, data)
 
 
-def _property_defaults(
-    model: dict[str, Any], recorded: Mapping[str, Any], *, restart: bool = False
-) -> None:
+def resolve_property_defaults(
+    model: dict[str, Any],
+    recorded: Mapping[str, Any] | None = None,
+    *,
+    inherit_mode: bool = False,
+) -> dict[str, Any]:
     """Resolve property statistics and warn once if an unrecorded mode is used.
 
     Resolve inline heads and ``name:level`` references in each script's own
@@ -383,7 +377,7 @@ def _property_defaults(
             if "distinguish_types" not in saved_head:
                 head["distinguish_types"] = False
                 legacy = True
-            elif restart:
+            elif inherit_mode:
                 head["distinguish_types"] = saved_head["distinguish_types"]
         # Tasks correspond by name, while a composition records its terms in
         # model order. User metadata can contain arbitrary keys and values.
@@ -396,42 +390,11 @@ def _property_defaults(
         ):
             visit(child, saved, shared, archived)
 
-    visit(model, recorded, {}, {})
+    visit(model, model if recorded is None else recorded, {}, {})
     if legacy:
         log.warning(
             "For property heads without a recorded distinguish_types setting, "
             "the default is False. These heads share output statistics across "
             "atom types."
         )
-
-
-def resolve_property_defaults(model_params: dict[str, Any]) -> dict[str, Any]:
-    """Resolve the defaults of a stored model definition in place.
-
-    Property heads without a recorded statistics mode use a common distribution
-    across all types. Fresh training scripts have their own constructor default.
-    """
-    _property_defaults(model_params, model_params)
-    return model_params
-
-
-def apply_checkpoint_defaults(
-    model_params: dict[str, Any],
-    checkpoint_model_params: Mapping[str, Any],
-    *,
-    restart: bool = False,
-) -> dict[str, Any]:
-    """Resolve omitted input settings before applying fresh training defaults.
-
-    Restart retains the recorded property statistics mode. Initialization
-    transfers weights and only needs the default for an unrecorded mode.
-    """
-    _property_defaults(model_params, checkpoint_model_params, restart=restart)
-    if restart:
-        branches = model_params.get("model_dict", {DEFAULT_TASK_KEY: model_params})
-        saved = checkpoint_model_params.get(
-            "model_dict", {DEFAULT_TASK_KEY: checkpoint_model_params}
-        )
-        for key, branch in branches.items():
-            resolve_spin_protection(branch, saved.get(key))
-    return model_params
+    return model

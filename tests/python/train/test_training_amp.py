@@ -184,11 +184,11 @@ def test_fp16_loss_scale_range() -> None:
     scaler.scale(x).backward()
     x.grad.fill_(5.0)
     with pytest.raises(FloatingPointError, match="after FP16 unscaling"):
-        policy.unscale_([x])
+        scaler.unscale_gradients_([x])
     x.grad.fill_(float("inf"))
-    assert policy.record_overflow(policy.unscale_([x]))
+    assert scaler.record_overflow(scaler.unscale_gradients_([x]))
     with pytest.raises(FloatingPointError, match="loss scale"):
-        policy.finish_update()
+        scaler.finish_update()
 
 
 @pytest.mark.cuda_ci
@@ -210,8 +210,8 @@ def test_fp16_scale_saturation() -> None:
     for finite in (False, True, True, False):
         x.grad = None
         scaler.scale(x * (1.0 if finite else float("inf"))).backward()
-        policy.record_overflow(policy.unscale_([x]))
-        applied = policy.finish_update()
+        scaler.record_overflow(scaler.unscale_gradients_([x]))
+        applied = scaler.finish_update()
         if finite:
             assert x.grad.item() == 1.0
         assert applied is finite
@@ -235,7 +235,7 @@ def test_fp16_frozen_task_preserves_progress(
         before = scaler.state_dict()
         result = trainer.train_step(trainer.tasks["model_1"], 0)
         assert not result.step_applied
-        assert trainer.scheduler.last_epoch == 0
+        assert trainer.clock.updates_applied == 0
         assert not trainer.optimizer.state
         assert scaler.state_dict() == before
 
@@ -305,7 +305,7 @@ def test_fp16_skip_and_resume(
         assert not skipped.step_applied and skipped.train_results is None
     assert descriptor_modes and all(descriptor_modes)
     assert fitting_modes and not any(fitting_modes)
-    assert trainer.scheduler.last_epoch == 0
+    assert trainer.clock.updates_applied == 0
     assert trainer.training_amp.scaler.get_scale() < scale
     for param, initial in saved.items():
         torch.testing.assert_close(param, initial, atol=0, rtol=0)
@@ -319,12 +319,12 @@ def test_fp16_skip_and_resume(
     source = TrainingSource.load(restart_model=str(path))
     resumed = Trainer(*resolve_training(deepcopy(cfg), source))
     assert resumed.training_amp.scaler.state_dict() == state["grad_scaler"]
-    assert resumed.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
+    assert resumed.learning_rate == trainer.learning_rate
     resumed.on_train_begin()
     resumed.wrapper.register_forward_pre_hook(record, with_kwargs=True)
     for run in (trainer, resumed):
         assert run.train_step(run.tasks["Default"], 1).step_applied
-        assert run.scheduler.last_epoch == 1
+        assert run.clock.updates_applied == 1
     torch.testing.assert_close(batches, [first, second, second], rtol=0, atol=0)
     assert any(not torch.equal(p, initial) for p, initial in saved.items())
 
@@ -362,11 +362,11 @@ def test_fp16_skip_and_resume(
         skipped = resumed.train_step(resumed.tasks["Default"], 2)
     assert not skipped.step_applied and skipped.train_results is None
     assert resumed.training_amp.scaler.get_scale() < scale
-    assert resumed.scheduler.last_epoch == 1
+    assert resumed.clock.updates_applied == 1
     check_update()
     assert resumed.train_step(resumed.tasks["Default"], 3).step_applied
     assert resumed.training_amp.scaler is None
-    assert resumed.scheduler.last_epoch == 2
+    assert resumed.clock.updates_applied == 2
     resumed.save_checkpoint(4)
     tuned = torch.load(
         tmp_path / "model.ckpt-4.pt", map_location="cpu", weights_only=True
@@ -383,6 +383,6 @@ def test_fp16_skip_and_resume(
         pytest.raises(FloatingPointError, match="after FP16 unscaling"),
     ):
         trainer.train_step(task, 2)
-    assert trainer.scheduler.last_epoch == 1
+    assert trainer.clock.updates_applied == 1
     assert trainer.training_amp.scaler.state_dict() == state
     trainer.close()

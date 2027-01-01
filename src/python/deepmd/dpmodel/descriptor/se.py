@@ -58,6 +58,7 @@ from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
+    ordered_type_mask,
     type_slots,
 )
 from deepmd.dpmodel.nn.module import (
@@ -684,6 +685,26 @@ class RadialEmbeddingSE(SpeciesSE):
     """SE-A and SE-R embed radial inputs indexed by neighbor or center-neighbor type."""
 
     type_one_side: bool
+
+    def response_layers(
+        self, graph: NeighborGraph, atype: Array
+    ) -> tuple[Array, tuple[float, ...]]:
+        """Only occupied slots have a coordinate path after normalization."""
+        keep = ordered_type_mask(graph, atype, self.sel)
+        if self.emask.excluded_pair_count:
+            keep = keep & self.emask.edge_keep_mask(graph.edge_index, atype)
+        return keep, (self.rcut,)
+
+    def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
+        """Select by center, including the normalized vacant rows of each slot block."""
+        centers = set(range(self.ntypes))
+        for neighbor, width in enumerate(self.sel):
+            for center in range(1 if self.type_one_side else self.ntypes):
+                key = (neighbor,) if self.type_one_side else (center, neighbor)
+                selected = centers if self.type_one_side else {center}
+                types = selected if width else set()
+                for parameter in self.embeddings[key].parameters():
+                    yield parameter, types, types
 
     def structure_signature(self) -> dict:
         """Identify the species indices used by each radial embedding."""

@@ -197,7 +197,7 @@ def test_missing_labels_and_zero_residual(
             trainer, "next_batch", return_value=Batch(batch.inputs, labels)
         ):
             assert not trainer.train_step(task, 0).step_applied
-            assert not trainer.optimizer.state and trainer.scheduler.last_epoch == 0
+            assert not trainer.optimizer.state and trainer.clock.updates_applied == 0
             force.fill_(True)
             labels["force"] = forward_graph(
                 task.model, **batch.inputs, request=frozenset(("energy", "force"))
@@ -219,7 +219,7 @@ def test_missing_labels_and_zero_residual(
             energy.fill_(True)
             force.fill_(False)
             fitted = trainer.train_step(task, 2)
-            assert fitted.step_applied and trainer.scheduler.last_epoch == 2
+            assert fitted.step_applied and trainer.clock.updates_applied == 2
             torch.testing.assert_close(
                 bias.grad, torch.zeros_like(bias), atol=0, rtol=0
             )
@@ -575,3 +575,27 @@ def test_multitask_display_preserves_shared_training_stream(
         assert all(math.isfinite(values["rmse"]) for values in valid.values())
     finally:
         trainer.close()
+
+
+def test_no_grad_training(training_config: dict[str, Any]) -> None:
+    """A host's gradient mode must not silently disable optimization."""
+    training_config["training"].update(numb_steps=1)
+    with torch.no_grad(), closing(Trainer(training_config)) as trainer:
+        before = [p.detach().clone() for p in trainer.wrapper.parameters()]
+        result = trainer.run()
+        assert not torch.is_grad_enabled()
+    assert result.batches_consumed == result.updates_applied == 1
+    assert any(
+        not torch.equal(old, new)
+        for old, new in zip(before, trainer.wrapper.parameters(), strict=True)
+    )
+
+
+def test_empty_budget(training_config: dict[str, Any]) -> None:
+    """An empty budget has no learning-rate evaluation or warmup phase."""
+    training_config["training"].update(numb_steps=0)
+    training_config["learning_rate"]["warmup_steps"] = 1
+    with closing(Trainer(training_config)) as trainer:
+        result = trainer.run()
+    assert result.batches_consumed == result.updates_applied == 0
+    assert result.final_checkpoint is None

@@ -137,6 +137,29 @@ def test_large_finite_updates(multiple_tasks: bool) -> None:
             assert opt.state[p]["magma_score"].item() == pytest.approx(score)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("enable_gram", "false"),
+        ("magma_muon", 1),
+        ("magma_score", torch.tensor([float("nan")])),
+        ("magma_score", torch.tensor([1.1])),
+        ("magma_score", None),
+    ],
+)
+def test_reject_invalid_muon_state(field: str, value: object) -> None:
+    """Malformed iteration options and active damping scores cannot be resumed."""
+    params, optimizer = _make()
+    _step(params, optimizer, slice(None))
+    saved = deepcopy(optimizer.state_dict())
+    if field == "magma_score":
+        saved["state"][0][field] = value
+    else:
+        saved["param_groups"][0][field] = value
+    with pytest.raises(ValueError, match=r"Magma|enable_gram|magma_muon"):
+        optimizer.load_state_dict(saved)
+
+
 def test_shared_update_rule_resolved_per_task() -> None:
     """Local declaration priority cannot silently change another task's update."""
 

@@ -36,6 +36,7 @@ from typing import (
 
 from deepmd import (
     checkpoint,
+    sampling_rng,
 )
 from deepmd.checkpoint.archive import (
     write_snapshot,
@@ -98,6 +99,9 @@ if TYPE_CHECKING:
     from deepmd.train.reporting.selection import (
         ValidationProposal,
     )
+    from deepmd.train.tasks import (
+        TrainingTask,
+    )
     from deepmd.train.update.amp import (
         TrainingAmpPolicy,
     )
@@ -110,6 +114,36 @@ log = logging.getLogger(__name__)
 type TrainingMode = Literal["init", "restart", "finetune"]
 
 _TRAINING_VERSION = 4
+
+
+def check_finite_updates(
+    model: dict[str, Any],
+    parameters: list[tuple[list[str], bool]],
+    optimizer: dict[str, Any] | None,
+    shadows: dict[str, torch.Tensor],
+) -> None:
+    """Check trainable weights, EMA shadows and update state at publication.
+
+    Model buffers can contain infinite sentinels. A full snapshot can combine
+    device weights, host moments and scalar counters on either device.
+    """
+    import torch
+
+    from deepmd.train.update.optimizer_state import (
+        nonfinite_flags,
+    )
+
+    weights = [model[names[0]] for names, trainable in parameters if trainable]
+    weights.extend(dict.fromkeys(shadows.values()))
+    if optimizer is not None:
+        for record in (*optimizer["state"].values(), *optimizer["param_groups"]):
+            weights.extend(v for v in record.values() if isinstance(v, torch.Tensor))
+    for invalid in nonfinite_flags(weights):
+        if invalid:
+            raise RuntimeError(
+                "Non-finite weight or optimizer state. Cannot save checkpoint. "
+                "Check the learning rate, gradient_max_norm and training precision."
+            )
 
 
 def optimizer_parameters(wrapper: TaskModels) -> list[tuple[list[str], bool]]:
@@ -317,7 +351,7 @@ class TrainingProgress:
     def restore_display(
         self,
         accumulator: TrainingMetricAccumulator | None,
-        readers: Mapping[str, tuple[Mapping[str, Any], Any]],
+        readers: Mapping[str, tuple[Mapping[str, Any], TrainingTask]],
         *,
         device: torch.device,
     ) -> None:
@@ -330,11 +364,14 @@ class TrainingProgress:
         if accumulator is not None and window:
             accumulator.load_state_dict(window, device=device)
         validation = self.validation_progress
-        for key, (params, reader) in readers.items():
+        for key, (params, task) in readers.items():
             if key in validation:
                 saved, cursor = validation[key]
                 if params == saved:
-                    reader.load_state_dict(cursor)
+                    task.validation_rng.set_state(
+                        sampling_rng.numpy_state(cursor["rng"])
+                    )
+                    task.validation_data.load_state_dict(cursor["reader"])
 
 
 @dataclass(frozen=True)
@@ -736,6 +773,18 @@ class TrainingSource:
 
 
 @dataclass
+class TrainingClock:
+    """Committed batches and successful updates, including restored progress."""
+
+    batches_consumed: int
+    updates_applied: int
+
+    def commit(self, applied: bool) -> None:
+        self.batches_consumed += 1
+        self.updates_applied += int(applied)
+
+
+@dataclass
 class CheckpointWriter:
     """Publish the training state of one update or its EMA weights alone.
 
@@ -749,12 +798,13 @@ class CheckpointWriter:
     shard_optimizer: bool
     rank: int
     amp: TrainingAmpPolicy
-    scheduler: torch.optim.lr_scheduler.LRScheduler
+    clock: TrainingClock
     plan: dict[str, Any]
     stores: tuple[CheckpointStore, ...]
     ema: ModelEMA | None
+    ema_validation_state: dict[str, Any]
     training_metrics: TrainingMetricAccumulator | None = None
-    validation_readers: dict[str, tuple[Mapping[str, Any], Any]] = field(
+    validation_readers: dict[str, tuple[Mapping[str, Any], TrainingTask]] = field(
         default_factory=dict
     )
 
@@ -780,9 +830,6 @@ class CheckpointWriter:
     ) -> None:
         from deepmd.train.update.ema import (
             EMA_MODEL_STATE_KEY,
-        )
-        from deepmd.train.update.optimizer_state import (
-            check_finite_updates,
         )
 
         progress = progress or {}
@@ -827,7 +874,7 @@ class CheckpointWriter:
             "optimizer": optimizer,
             "optimizer_parameters": self.parameters,
             "optimizer_slots": tuple(optimizer["state"]),
-            "scheduler_step": self.scheduler.last_epoch,
+            "scheduler_step": self.clock.updates_applied,
             "grad_scaler": self.amp.scaler.state_dict()
             if self.amp.scaler is not None
             else None,
@@ -837,18 +884,21 @@ class CheckpointWriter:
             if self.training_metrics is not None
             else {},
             "validation_progress": {
-                key: (params, reader.state_dict())
-                for key, (params, reader) in self.validation_readers.items()
+                key: (
+                    params,
+                    {
+                        "reader": task.validation_data.state_dict(),
+                        "rng": sampling_rng.get_state(task.validation_rng),
+                    },
+                )
+                for key, (params, task) in self.validation_readers.items()
             },
         }
-        if ema_validation:
-            from deepmd.train.update.ema import (
-                EMA_VALIDATION_STATE_KEY,
-            )
-
-            progress[EMA_CHECKPOINT_KEY][EMA_VALIDATION_STATE_KEY].update(
-                ema_validation
-            )
+        if self.ema is not None:
+            progress[EMA_CHECKPOINT_KEY]["validation_state"] = {
+                **self.ema_validation_state,
+                **(ema_validation or {}),
+            }
         # A continuation protects the online source while managing prior
         # numbered entries and its paired EMA publication.
         recent = tuple(store.history() for store in self.stores)

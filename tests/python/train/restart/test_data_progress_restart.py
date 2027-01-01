@@ -171,7 +171,7 @@ def test_restart_matches_uninterrupted_training(
     assert restarted.start_step == 5
     actual = _record_training(restarted)
     _assert_records_equal(expected[5:], actual)
-    assert restarted.scheduler.get_last_lr() == uninterrupted.scheduler.get_last_lr()
+    assert restarted.learning_rate == uninterrupted.learning_rate
     torch.testing.assert_close(
         restarted.optimizer.state_dict()["state"],
         uninterrupted.optimizer.state_dict()["state"],
@@ -564,7 +564,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     reference_path = tmp_path / "fresh_sampling.pt"
     torch.save({**state, DATA_PROGRESS_CHECKPOINT_KEY: fresh_progress}, reference_path)
     reference = _resume(config, reference_path)
-    expected_lr = reference.scheduler.get_last_lr()
+    expected_lr = reference.learning_rate
     expected_optimizer = deepcopy(reference.optimizer.state_dict())
     expected_progress = collect_training_data_progress(
         training_readers(reference.tasks)
@@ -579,7 +579,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     assert "Rank-local cursors cannot be remapped" not in caplog.text
     assert reset.start_step == reference.start_step == 3
     assert reset._collect_data_progress()["configured_seed"] == 12
-    assert reset.scheduler.get_last_lr() == expected_lr
+    assert reset.learning_rate == expected_lr
     assert torch.equal(
         torch.get_rng_state(), fresh_progress["ranks"][0]["model_rng"]["cpu"]
     )
@@ -589,12 +589,14 @@ def test_relocated_restart_can_reset_only_data_progress(
     torch.testing.assert_close(
         reset.optimizer.state_dict()["state"], checkpoint_optimizer
     )
-    torch.testing.assert_close(reset.model_ema.state_dict(), state[EMA_CHECKPOINT_KEY])
+    saved_ema = state[EMA_CHECKPOINT_KEY].copy()
+    assert reset.checkpoints.ema_validation_state == saved_ema.pop("validation_state")
+    torch.testing.assert_close(reset.model_ema.state_dict(), saved_ema)
     for key, value in state["model"].items():
         if torch.is_tensor(value):
             torch.testing.assert_close(value, reset.wrapper.state_dict()[key])
     _assert_records_equal(expected, _record_training(reset))
-    assert reset.scheduler.get_last_lr() == reference.scheduler.get_last_lr()
+    assert reset.learning_rate == reference.learning_rate
     torch.testing.assert_close(
         reset.optimizer.state_dict(), reference.optimizer.state_dict()
     )
@@ -944,3 +946,41 @@ def test_restart_preserves_best_directory(
     assert set(directory.glob("best.ckpt.*.pt")) == {best, selected}
     assert not (directory / "model.ckpt.best").exists()
     assert best.read_bytes() == saved
+
+
+def test_sampled_validation_stream(training_config: dict, tmp_path: Path) -> None:
+    """Interleaved displays resume the same source and frame order as one sweep."""
+    other = tmp_path / "other"
+    _write_directory(other)
+    validation = training_config["training"]["validation_data"]
+    validation["systems"].append(str(other))
+    validation["numb_btch"] = 1
+
+    def draws(trainer: Trainer, count: int, *, split: bool) -> list[tuple[int, float]]:
+        reader = trainer.tasks["Default"].validation_data
+        read = reader.get_batch
+        observed = []
+
+        def record() -> dict:
+            batch = read()
+            observed.append((batch["sid"], float(batch["energy"].item())))
+            return batch
+
+        with patch.object(reader, "get_batch", record):
+            for _ in range(count):
+                if split:
+                    trainer._validation_metrics(trainer.learning_rate)
+                else:
+                    trainer.next_batch(is_train=False)
+        return observed
+
+    with closing(Trainer(deepcopy(training_config))) as reference:
+        expected = draws(reference, 12, split=False)
+    assert {sid for sid, _ in expected} == {0, 1}
+    with closing(Trainer(deepcopy(training_config))) as trainer:
+        before = sampling_rng.get_state()
+        assert draws(trainer, 7, split=True) == expected[:7]
+        assert before == sampling_rng.get_state()
+        trainer.save_checkpoint(0)
+    with closing(_resume(training_config, "model.ckpt-0.pt")) as resumed:
+        assert draws(resumed, 5, split=True) == expected[7:]

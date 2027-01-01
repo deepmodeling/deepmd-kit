@@ -2,6 +2,12 @@
 """Validate optimizer slots at update and checkpoint boundaries."""
 
 import math
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    contextmanager,
+)
 from typing import (
     Any,
 )
@@ -19,31 +25,7 @@ def checkpoint_scalar(value: Any, label: str) -> float:
     return float(value)
 
 
-def check_finite_updates(
-    model: dict[str, Any],
-    parameters: list[tuple[list[str], bool]],
-    optimizer: dict[str, Any] | None,
-    shadows: dict[str, torch.Tensor],
-) -> None:
-    """Check trainable weights, EMA shadows and update state at publication.
-
-    Model buffers can contain infinite sentinels. A full snapshot can combine
-    device weights, host moments and scalar counters on either device.
-    """
-    weights = [model[names[0]] for names, trainable in parameters if trainable]
-    weights.extend(dict.fromkeys(shadows.values()))
-    if optimizer is not None:
-        for record in (*optimizer["state"].values(), *optimizer["param_groups"]):
-            weights.extend(v for v in record.values() if isinstance(v, torch.Tensor))
-    for invalid in _nonfinite_flags(weights):
-        if invalid:
-            raise RuntimeError(
-                "Non-finite weight or optimizer state. Cannot save checkpoint. "
-                "Check the learning rate, gradient_max_norm and training precision."
-            )
-
-
-def _nonfinite_flags(weights: list[torch.Tensor]) -> list[torch.Tensor]:
+def nonfinite_flags(weights: list[torch.Tensor]) -> list[torch.Tensor]:
     """Reduce the floating state to one boolean flag per device."""
     by_device: dict[torch.device, list[torch.Tensor]] = {}
     for value in weights:
@@ -62,21 +44,34 @@ def _nonfinite_flags(weights: list[torch.Tensor]) -> list[torch.Tensor]:
     return flags
 
 
-@torch.no_grad()
-def verify_local_update(
-    optimizer: torch.optim.Optimizer,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    *,
-    device: torch.device,
-    synchronize: bool,
-) -> None:
-    """Reject invalid weights or moments before committing the optimizer step.
+@contextmanager
+def agree_on_state(
+    device: torch.device, group: dist.ProcessGroup | None
+) -> Iterator[torch.Tensor]:
+    """Reach one decision before the next transfer, even on a local exception.
 
-    This runs once per local optimizer step on every rank, including ranks
-    with no active parameters. An optimizer owns all mutable state of a
-    parameter, while scalar clocks may reside on the host.
+    Failure of local work takes precedence over a non-finite state. The
+    failing rank retains the original exception. Peers stop before entering
+    any collective that requires its data.
     """
+    status = torch.zeros((), device=device, dtype=torch.uint8)
+    complete = False
+    try:
+        yield status
+        complete = True
+    finally:
+        if not complete:
+            status.fill_(2)
+        dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
+    decision = status.item()
+    if decision == 2:
+        raise RuntimeError("Another training rank failed processing optimizer state.")
+    if decision:
+        raise FloatingPointError("Non-finite weight or optimizer state after update")
+
+
+def update_flags(optimizer: torch.optim.Optimizer) -> list[torch.Tensor]:
+    """Check the weights and state written by this optimizer on each device."""
     tensors = []
     for group in optimizer.param_groups:
         tensors.extend(v for v in group.values() if isinstance(v, torch.Tensor))
@@ -90,15 +85,7 @@ def verify_local_update(
                 if isinstance(value, torch.Tensor)
             )
 
-    flags = _nonfinite_flags(tensors)
-    if synchronize:
-        invalid = torch.zeros((), dtype=torch.uint8, device=device)
-        for flag in flags:
-            invalid |= flag.to(device, non_blocking=True)
-        dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
-        flags = [invalid]
-    if any(flags):
-        raise FloatingPointError("Non-finite weight or optimizer state after update")
+    return nonfinite_flags(tensors)
 
 
 def validate_row_steps(

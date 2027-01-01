@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 __all__ = [
     "clip_grad_norm_",
     "prepare_gradient_scale_",
-    "register_gradient_clone_hooks",
 ]
 
 
@@ -152,23 +151,3 @@ def clip_grad_norm_(
     if grads and scale is not None:
         torch._foreach_mul_(grads, scale)
     return norm
-
-
-def register_gradient_clone_hooks(parameters: Iterable[torch.nn.Parameter]) -> None:
-    """
-    Register one clone hook per distinct trainable parameter supplied by the caller.
-
-    The backward of a sum of two joined arrays hands slices of one buffer to
-    the parameters of both, in eager and in compiled execution, and autograd
-    stores such a slice as the gradient without a copy. The hook copies the
-    gradient of a parameter before it is accumulated; copying one side of every
-    pair suffices.
-
-    Parameters
-    ----------
-    parameters : Iterable[torch.nn.Parameter]
-        Parameters whose gradients may share memory with the gradient of
-        another parameter. Frozen parameters and duplicates are skipped.
-    """
-    for parameter in {id(p): p for p in parameters if p.requires_grad}.values():
-        parameter.register_hook(torch.clone)

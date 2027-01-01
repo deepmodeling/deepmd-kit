@@ -96,7 +96,7 @@ def assert_compiled_training_matches_eager(
     outputs: tuple[str, ...] = _ENERGY_OUTPUTS,
 ) -> None:
     """Compare the training objective, parameter gradients and physical predictions."""
-    lr = eager.scheduler.get_last_lr()[0]
+    lr = eager.learning_rate
 
     def backward(trainer: Trainer) -> torch.Tensor:
         trainer.optimizer.zero_grad(set_to_none=True)

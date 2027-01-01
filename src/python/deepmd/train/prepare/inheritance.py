@@ -29,6 +29,9 @@ from dargs.dargs import (
     ArgumentError,
 )
 
+from deepmd.checkpoint.definition import (
+    resolve_property_defaults,
+)
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
 )
@@ -53,6 +56,7 @@ from deepmd.dpmodel.nn.experts import (
 )
 from deepmd.dpmodel.options.composition import (
     fitting_type_of,
+    resolve_spin_protection,
     resolve_task_options,
 )
 from deepmd.dpmodel.options.descriptor import (
@@ -82,6 +86,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FinetuneRuleItem",
+    "apply_checkpoint_defaults",
     "get_finetune_rules",
     "inherit_task",
     "match_learned_paths",
@@ -99,6 +104,30 @@ _IGNORED_DESCRIPTOR_KEYS = frozenset({"trainable", "moe"})
 _MISSING = object()
 _MAX_DESCRIPTOR_CONFIG_DIFFS = 20
 _MAX_CONFIG_VALUE_LENGTH = 200
+
+
+def apply_checkpoint_defaults(
+    model_params: dict[str, Any],
+    checkpoint_model_params: Mapping[str, Any],
+    *,
+    restart: bool = False,
+) -> dict[str, Any]:
+    """Resolve omitted input settings before applying fresh training defaults.
+
+    Restart retains the recorded property statistics mode. Initialization
+    transfers weights and only needs the default for an unrecorded mode.
+    """
+    resolve_property_defaults(
+        model_params, checkpoint_model_params, inherit_mode=restart
+    )
+    if restart:
+        branches = model_params.get("model_dict", {DEFAULT_TASK_KEY: model_params})
+        saved = checkpoint_model_params.get(
+            "model_dict", {DEFAULT_TASK_KEY: checkpoint_model_params}
+        )
+        for key, branch in branches.items():
+            resolve_spin_protection(branch, saved.get(key))
+    return model_params
 
 
 def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:

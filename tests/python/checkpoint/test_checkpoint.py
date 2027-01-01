@@ -14,9 +14,6 @@ from deepmd.checkpoint import (
     read,
     write,
 )
-from deepmd.checkpoint.definition import (
-    apply_checkpoint_defaults,
-)
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
     decode_group,
@@ -39,6 +36,9 @@ from deepmd.quantities import (
 )
 from deepmd.structures import (
     AtomicFrames,
+)
+from deepmd.train.prepare.inheritance import (
+    apply_checkpoint_defaults,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,

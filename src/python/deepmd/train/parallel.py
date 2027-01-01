@@ -55,6 +55,11 @@ def check_replicas(module: torch.nn.Module, settings: Mapping[str, Any]) -> None
         "parameters": layout(module.named_parameters(remove_duplicate=False)),
         "buffers": layout(module.named_buffers(remove_duplicate=False)),
     }
+    check_settings(local)
+
+
+def check_settings(local: Mapping[str, Any]) -> None:
+    """Reject incompatible decisions before entering conditional collectives."""
     replicas = [None] * dist.get_world_size()
     dist.all_gather_object(replicas, local)
     for rank, other in enumerate(replicas):

@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import json
 import time
 from dataclasses import (
     dataclass,
@@ -16,22 +17,20 @@ from pathlib import (
 import torch
 
 
-def _trace_is_closed(path: Path) -> bool:
-    """Detect a truncated Chrome trace without deserializing the events."""
-    import re
+def _verify_trace(path: Path, target: Path) -> None:
+    """Reject malformed or incomplete Chrome traces before publication."""
+    message = f"Profiler did not write a complete trace for {target}"
 
-    strings = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
-    depth = 0
-    last = b""
+    def invalid_number(value: str) -> None:
+        raise OSError(f"{message}: invalid number {value}")
+
     with path.open("rb") as stream:
-        for line in stream:
-            tokens = strings.sub(b"", line).strip()
-            if b'"' in tokens:
-                return False
-            depth += tokens.count(b"{") - tokens.count(b"}")
-            if tokens:
-                last = tokens[-1:]
-    return depth == 0 and last == b"}"
+        try:
+            trace = json.load(stream, parse_constant=invalid_number)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise OSError(message) from error
+    if not isinstance(trace, dict) or not isinstance(trace.get("traceEvents"), list):
+        raise OSError(f"{message}: expected a traceEvents array")
 
 
 @dataclass(frozen=True)
@@ -120,8 +119,7 @@ class TraceOutput:
         with tempfile.TemporaryDirectory(dir=target.parent) as staging:
             trace = Path(staging) / "trace.json"
             profiler.export_chrome_trace(str(trace))
-            if not _trace_is_closed(trace):
-                raise OSError(f"Profiler did not write a complete trace for {target}")
+            _verify_trace(trace, target)
             if target.suffix == ".gz":
                 compressed = trace.with_suffix(".json.gz")
                 with trace.open("rb") as src, gzip.open(compressed, "wb") as dest:

@@ -11,9 +11,6 @@ from typing import (
 )
 
 import torch
-from torch.distributed.optim import (
-    ZeroRedundancyOptimizer,
-)
 
 from deepmd.config.optimization import (
     validate_adam_coefficients,
@@ -33,12 +30,15 @@ from .hybrid_muon import (
     validate_muon_group,
 )
 from .optimizer_state import (
+    agree_on_state,
     checkpoint_scalar,
     load_local_state,
+    update_flags,
     validate_moments,
     validate_row_steps,
 )
 from .zero import (
+    ShardedOptimizer,
     load_optimizer_state,
 )
 
@@ -198,7 +198,7 @@ class OptimizerPlan:
             )
 
         if shard_optimizer:
-            optimizer = ZeroRedundancyOptimizer(
+            optimizer = ShardedOptimizer(
                 params,
                 parameters_as_bucket_view=uniform,
                 optimizer_class=optimizer_class,
@@ -234,8 +234,6 @@ class OptimizerPlan:
                 load_optimizer_state(optimizer, checkpoint)
             else:
                 load_local_state(optimizer, checkpoint)
-        for group in optimizer.param_groups:
-            group["initial_lr"] = initial_lr
         if (
             isinstance(local, HybridMuonOptimizer)
             and not self.selected_rows
@@ -247,3 +245,21 @@ class OptimizerPlan:
         ):
             return optimizer, local
         return optimizer, None
+
+
+def apply_update(optimizer: torch.optim.Optimizer, *, synchronize: bool) -> None:
+    """Commit an update only after all owners have checked their local state."""
+    if isinstance(optimizer, ShardedOptimizer):
+        optimizer.step()
+    elif synchronize:
+        device = optimizer.param_groups[0]["params"][0].device
+        with agree_on_state(device, None) as status:
+            optimizer.step()
+            for flag in update_flags(optimizer):
+                status |= flag.to(device, non_blocking=True)
+    else:
+        optimizer.step()
+        if any(update_flags(optimizer)):
+            raise FloatingPointError(
+                "Non-finite weight or optimizer state after update"
+            )

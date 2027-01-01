@@ -264,14 +264,18 @@ def _check_moments(
         return
     if "momentum_buffer" not in state or not adam.isdisjoint(state):
         raise ValueError(f"Expected Muon momentum for HybridMuon slot {slot}")
-    score = state.get("magma_score")
-    if score is not None and (
-        not isinstance(score, torch.Tensor) or score.shape != (matrix[0],)
-    ):
-        raise ValueError(
-            f"Expected {matrix[0]} Magma scores for HybridMuon slot {slot}, "
-            f"got {getattr(score, 'shape', type(score))}"
-        )
+    if "magma_score" in state:
+        score = state["magma_score"]
+        if (
+            not isinstance(score, torch.Tensor)
+            or score.shape != (matrix[0],)
+            or not score.is_floating_point()
+            or not ((score >= 0) & (score <= 1)).all()
+        ):
+            raise ValueError(
+                f"Expected {matrix[0]} finite Magma scores in [0, 1] "
+                f"for HybridMuon slot {slot}."
+            )
 
 
 def _route(
@@ -317,6 +321,9 @@ def _validate_options(group: dict[str, Any]) -> None:
     }
     if not required.issubset(group):
         raise ValueError("Expected a HybridMuon optimizer parameter group")
+    for option in ("enable_gram", "magma_muon"):
+        if type(group.get(option)) is not bool:
+            raise ValueError(f"Expected a boolean HybridMuon option {option}")
     _validate_mode(group["muon_mode"])
     validate_update_coefficients(
         momentum=group["momentum"],
@@ -555,8 +562,6 @@ class HybridMuonOptimizer(Optimizer):
         for group, saved in zip(
             self.param_groups, state_dict["param_groups"], strict=True
         ):
-            group.setdefault("enable_gram", True)
-            group.setdefault("magma_muon", True)
             if group["params"]:
                 _restore_clock(group, _POWER_KEYS, group["params"][0].device)
             for p, key in zip(group["params"], saved["params"], strict=True):
@@ -869,19 +874,17 @@ class HybridMuonOptimizer(Optimizer):
         """Bind a matrix to its momentum, slice scores and iteration rule."""
         batch_size, rows, cols = shape
         state = self.state[p]
-        if "momentum_buffer" not in state:
+        if not state:
             state["momentum_buffer"] = torch.zeros_like(
                 p, memory_format=torch.contiguous_format
             )
+            if group["magma_muon"]:
+                state["magma_score"] = p.new_full(
+                    (batch_size,), 0.5, dtype=torch.float32
+                )
         else:
             state["momentum_buffer"] = state["momentum_buffer"].to(p).contiguous()
-        score = None
-        if group["magma_muon"]:
-            score = state.get("magma_score")
-            if score is None or score.shape != (batch_size,):
-                score = p.new_full((batch_size,), 0.5, dtype=torch.float32)
-            score = score.to(dtype=torch.float32, device=p.device)
-            state["magma_score"] = score
+        score = state["magma_score"] if group["magma_muon"] else None
         scale = (
             group["lr_adjust_coeff"] * math.sqrt(max(rows, cols))
             if group["lr_adjust"] <= 0

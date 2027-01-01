@@ -209,8 +209,7 @@ def _resume_on_two_ranks(rank: int, config: dict) -> None:
             rank == 0
         )
         assert (
-            trainer.scheduler.get_last_lr()[0]
-            == source.progress.optimizer["param_groups"][0]["lr"]
+            trainer.learning_rate == source.progress.optimizer["param_groups"][0]["lr"]
         )
         _, gathered = trainer.checkpoints.collect()
         if rank == 0:
@@ -261,14 +260,20 @@ def test_epoch_budget_survives_optimizer_resharding(
     with closing(Trainer(config, TrainingBindings(source=source))) as resumed:
         assert "world size changed from 2 to 1" in caplog.text
         assert "batches may repeat" in caplog.text
-        assert resumed.start_step == resumed.scheduler.last_epoch == 9
+        assert resumed.start_step == resumed.clock.updates_applied == 9
         torch.testing.assert_close(
             resumed.optimizer.state_dict()["state"],
             source.progress.optimizer["state"],
             rtol=0,
             atol=0,
         )
-        torch.testing.assert_close(resumed.model_ema.state_dict(), source.progress.ema)
+        saved_ema = source.progress.ema.copy()
+        assert resumed.checkpoints.ema_validation_state == saved_ema.pop(
+            "validation_state"
+        )
+        torch.testing.assert_close(
+            resumed.model_ema.state_dict(), saved_ema, rtol=0, atol=0
+        )
         for name, value in source.model_state.items():
             if torch.is_tensor(value):
                 torch.testing.assert_close(

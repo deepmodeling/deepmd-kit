@@ -98,9 +98,6 @@ from deepmd.train.tasks import (
     TrainingTask,
     bind_task_data,
 )
-from deepmd.train.update.gradient import (
-    register_gradient_clone_hooks,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -518,11 +515,14 @@ def bind_parameters(
     if wrapper.multi_task:
         # A shared weight and its task increment receive slices of the same
         # backward buffer, but the optimizer updates their gradients separately.
-        register_gradient_clone_hooks(
+        increments = {
             parameter
             for task in wrapper.tasks.values()
             for parameter in branch_local_parameters(task.model)
-        )
+            if parameter.requires_grad
+        }
+        for parameter in increments:
+            parameter.register_hook(torch.clone)
     else:
         # The single-model MoE increment repeats the shared weight's gradient.
         for parameter in branch_local_parameters(wrapper.model[DEFAULT_TASK_KEY]):

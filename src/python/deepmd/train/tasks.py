@@ -156,6 +156,7 @@ class TrainingTask:
     loss: Loss
     training_data: Any = None
     validation_data: Any = None
+    validation_rng: np.random.RandomState = field(init=False, repr=False)
     valid_numb_batch: int = 1
     filter_enabled: bool = False
     probability: float = 1.0

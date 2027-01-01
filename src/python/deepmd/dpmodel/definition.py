@@ -11,12 +11,6 @@ from copy import (
 from dataclasses import (
     dataclass,
 )
-from functools import (
-    cache,
-)
-from inspect import (
-    signature,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,9 +34,6 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.conditions import (
     frame_default_values,
 )
-from deepmd.dpmodel.descriptor.base_descriptor import (
-    BaseDescriptor,
-)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepinitArgs,
 )
@@ -53,8 +44,13 @@ from deepmd.dpmodel.elements.output_bias import (
     remap_preset_out_bias,
 )
 from deepmd.dpmodel.options.composition import (
+    fitting_type_of,
+    has_bridging,
     validate_model_input,
     validate_srtab,
+)
+from deepmd.dpmodel.options.fitting import (
+    fitting_output_kind,
 )
 from deepmd.dpmodel.spin import (
     normalize_spin_scheme,
@@ -87,8 +83,11 @@ def component_records(
     ) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
         types = node.get("type_map", types)
         yield path, node, types
-        # A switching model registers the learned term before the pair table.
-        if "use_srtab" in node:
+        # Energy bridges and switching models register the learned term
+        # before the analytical potential. Property bridges add no term.
+        if "use_srtab" in node or (
+            has_bridging(node) and fitting_output_kind(fitting_type_of(node)) == "ener"
+        ):
             path += "models.0."
         if isinstance(node.get("descriptor"), dict):
             yield from visit(node["descriptor"], f"{path}descriptor.", types)
@@ -105,8 +104,7 @@ def component_records(
             for index, child in enumerate(node.get(key, ())):
                 yield from visit(child, f"{path}{attr}.{index}.", types)
 
-    definition = expand_model_composition(params)
-    yield from visit(definition, "", None)
+    yield from visit(params, "", None)
 
 
 @dataclass(frozen=True)
@@ -132,30 +130,31 @@ class TaskDefinition:
         return cls(deepcopy(components if "preset" in data else data), components)
 
 
-@cache
-def embedding_defaults(kind: str) -> dict[str, Any]:
-    """Read the SE and DPA1 constructor defaults shared by model versions 3 and 4."""
-    component = BaseDescriptor.get_class_by_type(kind)
-    parameters = signature(component.__init__).parameters
-    # The training schema supplies different defaults for these physical fields.
-    fields = (
-        "neuron",
-        "axis_neuron",
-        "type_one_side",
-        "smooth_type_embedding",
-        "set_davg_zero",
-        "use_tebd_bias",
-        "precision",
-    )
-    return {name: parameters[name].default for name in fields if name in parameters}
-
-
 def descriptor_options(child: dict[str, Any]) -> dict[str, Any]:
-    """Resolve settings omitted by programmatic descriptor construction."""
+    """Resolve programmatic SE and DPA constructor defaults in v3 and v4 records.
+
+    The input schema has independent training defaults. Historical records
+    must retain their element indexing even when constructors evolve.
+    """
     kind = canonical_descriptor_type(child.get("type", ""))
     if kind in ("se_e2_a", "se_e2_r", "se_e3", "se_e3_tebd", "se_atten", "se_atten_v2"):
-        defaults = embedding_defaults(kind)
-        return {**deepcopy(defaults), **child}
+        attention = kind in ("se_atten", "se_atten_v2")
+        defaults = {
+            "precision": "float64",
+            "set_davg_zero": kind == "se_e3_tebd",
+            "neuron": [25, 50, 100] if attention else [24, 48, 96],
+        }
+        if kind == "se_e3_tebd":
+            defaults["neuron"] = [2, 4, 8]
+        if attention or kind == "se_e3_tebd":
+            defaults["use_tebd_bias"] = False
+        if attention or kind == "se_e2_a":
+            defaults["axis_neuron"] = 8
+        if attention or kind in ("se_e2_a", "se_e2_r"):
+            defaults["type_one_side"] = not attention
+        if kind == "se_atten":
+            defaults["smooth_type_embedding"] = True
+        return {**defaults, **child}
     if kind == "dpa2":
         repinit = RepinitArgs.deserialize(child["repinit"], name="repinit")
         return {**child, "repinit": repinit.serialize()}

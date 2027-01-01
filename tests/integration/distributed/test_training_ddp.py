@@ -280,7 +280,7 @@ def _worker_partial_update(rank: int, data: str) -> None:
         previous = param.detach().clone()
         result = trainer.train_step(frozen, 2)
         assert not result.step_applied and param.grad is None
-        assert trainer.scheduler.last_epoch == 2
+        assert trainer.clock.updates_applied == 2
         torch.testing.assert_close(param, previous, atol=0, rtol=0)
 
         def reject(types: np.ndarray) -> None:
@@ -293,8 +293,26 @@ def _worker_partial_update(rank: int, data: str) -> None:
             match="invalid frame" if rank else "Another training rank",
         ):
             trainer.train_step(active, 3)
-        assert trainer.scheduler.last_epoch == 2
+        assert trainer.clock.updates_applied == 2
         torch.testing.assert_close(param, previous, atol=0, rtol=0)
+
+    # A throwing local optimizer must reach the same decision as its peers
+    # before any rank attempts to broadcast its parameter shard.
+    with closing(_trainer(config)) as trainer:
+        trainer.on_train_begin()
+        local = trainer.optimizer.optim
+        with (
+            patch.object(
+                local,
+                "step",
+                side_effect=ValueError("local update failed") if rank else local.step,
+            ),
+            pytest.raises(
+                ValueError if rank else RuntimeError,
+                match="local update failed" if rank else "Another training rank",
+            ),
+        ):
+            trainer.train_step(trainer.tasks["model_2"], 0)
 
     # A finite gradient can overflow a second moment on its owner alone.
     config["model"]["shared_dict"]["my_descriptor"]["precision"] = "float32"
@@ -318,7 +336,7 @@ def _worker_partial_update(rank: int, data: str) -> None:
             pytest.raises(FloatingPointError, match="optimizer state"),
         ):
             trainer.train_step(active, 1)
-        assert trainer.scheduler.last_epoch == 1
+        assert trainer.clock.updates_applied == 1
 
 
 def test_partial_update_and_local_failure(
@@ -651,7 +669,7 @@ def _worker_transfer(
     initial = _state(trainer)
     embeddings = _type_embeddings(trainer) if len(trainer.tasks) > 1 else None
     start_step = trainer.start_step
-    lr = float(trainer.scheduler.get_last_lr()[0])
+    lr = float(trainer.learning_rate)
     trainer.run()
     return {
         "initial": initial,
@@ -846,7 +864,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     def record_step(
         optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
     ) -> None:
-        steps.append((_weights(trainer), trainer.scheduler.get_last_lr()[0]))
+        steps.append((_weights(trainer), trainer.learning_rate))
 
     with trainer.optimizer.register_step_pre_hook(record_step):
         batches = _record_training(trainer)
@@ -861,7 +879,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     config["training"]["save_dir"] = "replay"
     resumed = Trainer(config, TrainingBindings(source=source))
     assert resumed.start_step == 2
-    assert resumed.scheduler.get_last_lr()[0] == learning_rate
+    assert resumed.learning_rate == learning_rate
     torch.testing.assert_close(_weights(resumed), trained, rtol=0, atol=0)
     _assert_records_equal(batches[-1:], _record_training(resumed))
     torch.testing.assert_close(counters, before, rtol=0, atol=0)
@@ -928,10 +946,10 @@ def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
             step0 = trainer.train_step(task, 0)
         assert not step0.step_applied
         assert not trainer.optimizer.optim.state
-        assert trainer.scheduler.last_epoch == 0
+        assert trainer.clock.updates_applied == 0
         scale0 = scaler.get_scale()
         assert scale0 == initial_scale / 2
-        lr0 = float(trainer.scheduler.get_last_lr()[0])
+        lr0 = float(trainer.learning_rate)
         torch.testing.assert_close(_weights(trainer), initial_local, rtol=0, atol=0)
         trainer.save_checkpoint(1)
         dist.barrier()
@@ -940,8 +958,8 @@ def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
         assert step1.step_applied
         after_step1 = _weights(trainer)
         scale1 = scaler.get_scale()
-        lr1 = float(trainer.scheduler.get_last_lr()[0])
-        epoch1 = trainer.scheduler.last_epoch
+        lr1 = float(trainer.learning_rate)
+        epoch1 = trainer.clock.updates_applied
         assert any(
             value.numel() and not torch.equal(value, initial_local[name])
             for name, value in after_step1.items()
@@ -952,13 +970,13 @@ def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
         resumed = Trainer(deepcopy(config), TrainingBindings(source=source))
         resumed.on_train_begin()
         assert resumed.start_step == 1
-        assert resumed.scheduler.last_epoch == 0
+        assert resumed.clock.updates_applied == 0
         assert resumed.training_amp.scaler is not None
         assert resumed.training_amp.scaler.get_scale() == scale0
         resumed_step1 = resumed.train_step(resumed.tasks["Default"], 1)
         assert resumed_step1.step_applied
-        assert resumed.scheduler.last_epoch == epoch1
-        assert float(resumed.scheduler.get_last_lr()[0]) == lr1
+        assert resumed.clock.updates_applied == epoch1
+        assert float(resumed.learning_rate) == lr1
         assert resumed.training_amp.scaler.get_scale() == scale1
         torch.testing.assert_close(_weights(resumed), after_step1, atol=1e-6, rtol=1e-6)
 
@@ -977,7 +995,7 @@ def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
             replica.on_train_begin()
             result = replica.train_step(replica.tasks["Default"], 2)
             assert result.step_applied
-            assert replica.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
+            assert replica.learning_rate == trainer.learning_rate
             assert replica.training_amp.scaler.state_dict() == scaler.state_dict()
             torch.testing.assert_close(
                 _weights(replica), _weights(trainer), atol=1e-6, rtol=1e-6
@@ -986,16 +1004,79 @@ def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
             value.numel() and not torch.equal(value, after_step1[name])
             for name, value in after_step2.items()
         )
+        _check_cutoff_restart(rank, make_config())
         return {
             "scales": (scale0, scale1, scaler.get_scale()),
-            "lrs": (lr0, lr1, float(trainer.scheduler.get_last_lr()[0])),
-            "epochs": (0, epoch1, trainer.scheduler.last_epoch),
+            "lrs": (lr0, lr1, float(trainer.learning_rate)),
+            "epochs": (0, epoch1, trainer.clock.updates_applied),
             "weights": {k: v.cpu() for k, v in _weights(trainer).items()},
         }
     finally:
         if resumed is not None:
             resumed.close()
         trainer.close()
+
+
+def _check_cutoff_restart(rank: int, config: dict) -> None:
+    """Resume immediately after a single-rank overflow at the FP16 cutoff."""
+    config["training"].update(
+        numb_steps=10,
+        enable_amp="fp16:0.8",
+        enable_ema=True,
+        save_ckpt="cutoff",
+        disp_training=False,
+    )
+    with closing(Trainer(deepcopy(config))) as trainer:
+        trainer.on_train_begin()
+        task = trainer.tasks["Default"]
+        for step in range(7):
+            assert trainer.train_step(task, step).step_applied
+        rate = trainer.learning_rate
+        prior = _weights(trainer)
+        shadow = trainer.model_ema.state_dict()
+
+        def overflow(grad: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(grad, float("inf")) if rank else grad
+
+        parameter = next(p for p in trainer.wrapper.parameters() if p.requires_grad)
+        with parameter.register_hook(overflow):
+            assert not trainer.train_step(task, 7).step_applied
+        torch.testing.assert_close(_weights(trainer), prior, atol=0, rtol=0)
+        torch.testing.assert_close(
+            trainer.model_ema.state_dict(), shadow, atol=0, rtol=0
+        )
+        assert trainer.clock.batches_consumed == 8
+        assert trainer.clock.updates_applied == 7
+        assert trainer.learning_rate == rate
+        trainer.save_checkpoint(8)
+        source = TrainingSource.load(restart_model="cutoff-8.pt")
+        with closing(Trainer(config, TrainingBindings(source=source))) as resumed:
+            resumed.on_train_begin()
+            assert resumed.start_step == 8
+            assert resumed.clock.updates_applied == 7
+            batches = []
+
+            def record(module: torch.nn.Module, args: tuple, kwargs: dict) -> None:
+                batches.append(kwargs["coord"].detach().clone())
+
+            for run in (trainer, resumed):
+                with run.wrapper.register_forward_pre_hook(record, with_kwargs=True):
+                    result = run.train_step(run.tasks["Default"], 8)
+                assert result.learning_rate == rate and result.step_applied
+                assert run.training_amp.scaler is None
+                assert run.clock.batches_consumed == 9
+                assert run.clock.updates_applied == 8
+            torch.testing.assert_close(batches[0], batches[1], atol=0, rtol=0)
+            for collect in (_weights, _gradients, _local_moments):
+                torch.testing.assert_close(
+                    collect(resumed), collect(trainer), atol=1e-6, rtol=1e-6
+                )
+            torch.testing.assert_close(
+                resumed.model_ema.shadow_params,
+                trainer.model_ema.shadow_params,
+                atol=1e-6,
+                rtol=1e-6,
+            )
 
 
 @pytest.mark.cuda_ci
@@ -1058,6 +1139,8 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
         for param in run.wrapper.parameters():
             if param.requires_grad:
                 param.grad = torch.ones_like(param)
+        for table in run._element_rows.selected:
+            run._element_rows.selected[table] = tuple(range(len(table)))
         run.optimizer.step()
     for a, b in zip(
         trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
@@ -1421,3 +1504,36 @@ def test_gated_scalar_readout(data: tuple[str, str]) -> None:
     )
     config = _make_config(*data, numb_steps=2, model=model)
     _check_updates(config)
+
+
+def _worker_inconsistent_schedule(rank: int, data: str) -> None:
+    """Reject conflicting thresholds before drawing a synchronized task."""
+    config = _make_multitask_config(_descriptor_se_e2_a, data, 2)
+    p = 0.1 if rank else 0.9
+    config["training"]["model_prob"] = {"model_1": p, "model_2": 1 - p}
+    with (
+        patch.object(Trainer, "_prepare_outputs") as prepare,
+        pytest.raises(ValueError, match="task_probabilities"),
+        closing(_trainer(config)),
+    ):
+        pytest.fail("Training accepted incompatible sampling schedules.")
+    prepare.assert_not_called()
+    config["training"]["seed"] = None if rank else 19
+    with pytest.raises(ValueError, match="seed"), closing(_trainer(config)):
+        pytest.fail("Training accepted incompatible task seeds.")
+    config["training"]["seed"] = 19
+    if rank:
+        del config["training"]["model_prob"]
+        config["training"]["model_prob_policy"] = "epoch_length"
+    with (
+        pytest.raises(ValueError, match="model_prob_policy"),
+        closing(_trainer(config)),
+    ):
+        pytest.fail("Training entered an inconsistent epoch-length broadcast.")
+    dist.barrier()
+
+
+def test_inconsistent_schedule(data: tuple[str, str], tmp_path: Path) -> None:
+    spawn_two_ranks(
+        _worker_inconsistent_schedule, tmp_path, data[0], device=DEVICE.type, timeout=30
+    )

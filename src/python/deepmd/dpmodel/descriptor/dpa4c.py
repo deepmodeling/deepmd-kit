@@ -2483,6 +2483,21 @@ class DescrptDPA4C(BaseDescriptor):
         """Return the number of real atom types."""
         return self.ntypes
 
+    def response_layers(
+        self, graph: NeighborGraph, atype: Array
+    ) -> tuple[Array, tuple[float, ...]]:
+        """Follow the descriptor's edge exclusions and block cutoffs."""
+        keep = graph.edge_mask
+        if self.emask.excluded_pair_count:
+            keep = keep & self.emask.edge_keep_mask(graph.edge_index, atype)
+        return keep, tuple(self.block_rcut)
+
+    def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
+        """Trace element lookups through subsequent message passing blocks."""
+        radii = tuple(reversed(self.block_rcut))
+        tables = [(self.type_embedding.adam_type_embedding, radii, None)]
+        return tables
+
     def type_embeddings(
         self, type_map: tuple[str, ...], path: str
     ) -> dict[str, TypeEmbedding]:

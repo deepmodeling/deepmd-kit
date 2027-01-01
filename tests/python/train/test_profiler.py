@@ -168,7 +168,10 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
             profile_log_dir=tmp_path / "events",
         )
         profiler = _trace_exporter(
-            json.dumps({"rank": rank, "label": '{"'}, indent=2 if rank else None)
+            json.dumps(
+                {"rank": rank, "label": '{"', "traceEvents": []},
+                indent=2 if rank else None,
+            )
         )
         trainer.write(profiler)
         outputs.append(
@@ -295,7 +298,17 @@ def profile_outputs(tmp_path, request):
     return trainer
 
 
-@pytest.mark.parametrize("partial", ["", '{"traceEvents": [', '{"traceEvents": [{\n}'])
+@pytest.mark.parametrize(
+    "partial",
+    [
+        "",
+        '{"traceEvents": [',
+        '{"traceEvents": [{\n}',
+        '{"traceEvents": [1,]}',
+        '{"traceEvents": {}}',
+        '{"rank": 0}',
+    ],
+)
 def test_incomplete_export_preserves_previous_trace(profile_outputs, partial):
     profiler = _trace_exporter(partial)
     with pytest.raises(OSError, match="did not write"):

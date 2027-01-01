@@ -13,9 +13,6 @@ from __future__ import (
 from copy import (
     deepcopy,
 )
-from dataclasses import (
-    dataclass,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -23,13 +20,9 @@ from typing import (
 
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
-    learned_contributors,
 )
 from deepmd.dpmodel.descriptor.hybrid import (
     DescrptHybrid,
-)
-from deepmd.dpmodel.elements.type_map import (
-    source_rows_for_target_types,
 )
 
 if TYPE_CHECKING:
@@ -69,64 +62,6 @@ def branch_local_parameters(model: Any) -> list[Any]:
         for component in (atomic_model.descriptor, atomic_model.fitting_net)
         for parameter in component.branch_local_parameters()
     ]
-
-
-@dataclass(frozen=True)
-class ElementBank:
-    """Element increments sharing a slot mapping and a per-frame MAT decision."""
-
-    parameters: list[Any]
-    slots: list[int]
-    term: int
-    mat_prob: float
-    propagated: list[tuple[list[Any], tuple[float, ...]]]
-    exclusions: Any | None
-    frame_wide: bool
-    centers: tuple[bool, ...]
-
-
-def element_banks(model: Any) -> list[ElementBank]:
-    """Return each component's banks and slots in the parent model's type order.
-
-    Only the slot indices change order. Bank rows retain their slot order.
-    Extra types in a child have no physical rows in the parent input.
-    """
-    type_map = model.get_type_map()
-    found = []
-    for term, (atomic_model, included, _) in enumerate(
-        learned_contributors(model.atomic_model)
-    ):
-        own = atomic_model.get_type_map()
-        order = source_rows_for_target_types(own, type_map)
-        for component in (
-            *atomic_model.descriptor.iter_leaf_descriptors(),
-            atomic_model.fitting_net,
-        ):
-            banks, slots = component.element_banks()
-            if not banks:
-                continue
-            # A long-range interaction can mix the descriptor outputs of
-            # distinct centers even after the final local readout.
-            frame_wide = (
-                component is not atomic_model.fitting_net
-                and atomic_model.has_long_range()
-            )
-            paths = [] if frame_wide else component.propagated_element_banks()
-            mapped = [slots[index] if index >= 0 else 0 for index in order]
-            centers = tuple(name in included for name in type_map)
-            found.append(
-                ElementBank(
-                    banks,
-                    mapped,
-                    term,
-                    component.moe["mat_prob"],
-                    paths,
-                    component.emask if paths else None,
-                    frame_wide,
-                    centers,
-                )
-            )
-    return found
 
 
 def check_slot_elements(

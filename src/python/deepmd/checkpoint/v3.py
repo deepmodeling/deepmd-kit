@@ -25,6 +25,21 @@ def resolve_presets(model: dict[str, Any]) -> None:
     model.update(expanded)
 
 
+def decode_embedding(leaf: dict[str, Any], kind: str) -> None:
+    """Restore the effective DPA1 type-embedding mode of a pt_expt record."""
+    if kind not in ("se_atten", "se_atten_v2"):
+        return
+    # A non-null boolean overrides even the fixed strip mode of
+    # se_atten_v2. Its smooth switch remains active in concat mode.
+    stripped = leaf.pop("stripped_type_embedding", None)
+    if kind == "se_atten_v2" and stripped is False:
+        kind = "se_atten"
+        leaf["smooth_type_embedding"] = True
+    leaf["type"] = kind
+    if kind == "se_atten" and stripped is not None:
+        leaf["tebd_input_mode"] = "strip" if stripped else "concat"
+
+
 def merge_network_aliases(state: dict[str, Any]) -> None:
     """Retain one copy of each registered network after checking its aliases.
 

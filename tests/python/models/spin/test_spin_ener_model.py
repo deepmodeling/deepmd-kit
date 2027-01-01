@@ -15,9 +15,6 @@ from deepmd import (
     execution,
     infer,
 )
-from deepmd.checkpoint.definition import (
-    apply_checkpoint_defaults,
-)
 from deepmd.dpmodel import (
     build,
 )
@@ -43,6 +40,9 @@ from deepmd.execution.runtime import (
 )
 from deepmd.structures import (
     AtomicFrames,
+)
+from deepmd.train.prepare.inheritance import (
+    apply_checkpoint_defaults,
 )
 
 from ....cases.models.virtual_spin import (

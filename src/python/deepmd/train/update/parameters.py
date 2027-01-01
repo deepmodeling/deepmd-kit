@@ -11,12 +11,11 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    energy_parameter_types,
-    learned_neighborhoods,
-)
-from deepmd.dpmodel.model.expert_merge import (
+from deepmd.dpmodel.atomic_model.participation import (
     element_banks,
+    learned_contributors,
+    learned_neighborhoods,
+    parameter_types,
 )
 from deepmd.dpmodel.neighbor.graph.graph import (
     apply_pair_exclusion,
@@ -27,6 +26,9 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.graph.graph import (
+        NeighborGraph,
+    )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
     )
@@ -58,6 +60,14 @@ class _Sites:
         frames[self.frame_id.masked_fill(~active, -1)] = True
         return frames[:-1]
 
+    def restore(self, mask: torch.Tensor, batch: BatchGraph) -> torch.Tensor:
+        """Map selected graph centers back to the objective's atom positions."""
+        if batch.node_index is None:
+            return mask.view_as(self.types)
+        restored = self.types.new_zeros(self.types.shape, dtype=torch.bool)
+        restored.view(-1)[batch.node_index] = mask
+        return restored
+
     def selections(
         self,
         positions: dict[str, torch.Tensor | bool],
@@ -84,42 +94,108 @@ class _Sites:
             responses |= self.expand(positions.get(name, False))
         for name in ("force", "force_mag", "hvp"):
             responses |= positions.get(name, False)
-        return direct, self.expand(self.collapse(responses))
+        return direct, responses
+
+    def switch_centers(
+        self,
+        batch: BatchGraph,
+        switches: tuple[tuple[NeighborGraph, torch.Tensor], ...],
+        responses: torch.Tensor,
+        positions: dict[str, torch.Tensor | bool],
+    ) -> torch.Tensor:
+        """Differentiate coefficients on their own edges, independently of child edges."""
+        selected = torch.zeros_like(responses)
+        observed = batch.nodes(responses.flatten())
+        for graph, varying in switches:
+            src, dst = graph.edge_index
+            incident = graph.edge_mask & (observed[src] | observed[dst])
+            if "virial" not in positions:
+                incident &= src != dst
+            reached = observed.new_zeros(observed.numel() + 1)
+            reached[dst.masked_fill(~incident, -1)] = True
+            selected |= self.restore(varying & reached[:-1], batch)
+        return selected
+
+    def response_centers(
+        self,
+        term: torch.nn.Module,
+        batch: BatchGraph,
+        graph: NeighborGraph,
+        types: torch.Tensor,
+        responses: torch.Tensor,
+        positions: dict[str, torch.Tensor | bool],
+    ) -> torch.Tensor:
+        """Propagate derivatives from observed coordinates to affected energy sites.
+
+        An edge reads both endpoints. Each successive message also reads
+        the previous features of its source and retains the center residual.
+        Magnetic responses can read a local moment without an edge.
+        """
+        if term.has_long_range():
+            return self.expand(self.collapse(responses))
+        src, dst = graph.edge_index
+        if batch.node_index is not None:
+            src, dst = batch.node_index[src], batch.node_index[dst]
+        observed = responses.flatten()
+        incident = observed[src] | observed[dst]
+        if "virial" not in positions:
+            incident &= src != dst
+        distance2 = graph.edge_vec.square().sum(dim=1)
+        centers = torch.zeros_like(observed)
+        for descriptor in term.descriptor.iter_leaf_descriptors():
+            layers = descriptor.response_layers(graph, types)
+            if layers is None:
+                return self.expand(self.collapse(responses))
+            valid, cutoffs = layers
+            affected = torch.zeros_like(responses)
+            affected |= positions.get("force_mag", False)
+            affected = affected.flatten()
+            for radius in cutoffs:
+                active = valid & (distance2 < radius**2) & (incident | affected[src])
+                reached = affected.new_zeros(affected.numel() + 1)
+                reached[dst.masked_fill(~active, -1)] = True
+                affected |= reached[:-1]
+            centers |= affected
+        return centers.view_as(responses)
 
 
-class EnergyReadouts:
-    """Bind each energy parameter to its value and response selections."""
+class _Dependencies:
+    """Keep value and response paths separate until each term has selected sites."""
 
     def __init__(self, model: torch.nn.Module) -> None:
         names = model.get_type_map()
-        self._ntypes = len(names)
+        terms = tuple(learned_contributors(model.atomic_model))
+        self.terms = [term for term, _, _ in terms]
+        self.variable = any(variable for _, _, variable in terms)
+        self.width = len(names) + 1
         sources: dict[torch.nn.Parameter, set[int]] = {}
-        for parameter, values, responses in energy_parameter_types(model.atomic_model):
-            if not parameter.requires_grad:
-                continue
-            # The first half of the bitmap represents value dependencies,
-            # the second half the corresponding geometry responses.
-            indices = sources.setdefault(parameter, set())
-            indices.update(i for i, name in enumerate(names) if name in values)
-            indices.update(
-                i + self._ntypes for i, name in enumerate(names) if name in responses
-            )
+        response_parameters = set()
+        self.value_only = set()
+        for index, (term, included, variable) in enumerate(terms):
+            for parameter, values, responses in parameter_types(term, included):
+                if not parameter.requires_grad:
+                    continue
+                if not responses:
+                    self.value_only.add((index, parameter))
+                if responses or (variable and values):
+                    response_parameters.add(parameter)
+                indices = sources.setdefault(parameter, set())
+                for kind, elements in enumerate((values, responses)):
+                    offset = (2 * index + kind) * self.width
+                    indices.update(
+                        offset + i for i, name in enumerate(names) if name in elements
+                    )
+        self.no_response = sources.keys() - response_parameters
         groups: dict[tuple[int, ...], list[torch.nn.Parameter]] = {}
         for parameter, indices in sources.items():
-            if len(indices) < 2 * self._ntypes:
-                groups.setdefault(tuple(sorted(indices)), []).append(parameter)
+            groups.setdefault(tuple(sorted(indices)), []).append(parameter)
         self.inactive = set(groups.pop((), ()))
         self._groups = groups
-        self.count = 2 * (self._ntypes + 1) if groups else 0
-        self.value_only = {
-            p
-            for p, indices in sources.items()
-            if not any(i >= self._ntypes for i in indices)
-        }
+        self.count = 2 * self.width * len(terms) if groups else 0
 
     def discard_inactive_gradients(self, flags: torch.Tensor) -> None:
         """Remove gradients materialized by batched projections on unused sites."""
-        present = flags.view(2, self._ntypes + 1)[:, :-1].flatten().tolist()
+        present = flags.tolist()
         for indices, parameters in self._groups.items():
             if not any(present[i] for i in indices):
                 for parameter in parameters:
@@ -127,53 +203,47 @@ class EnergyReadouts:
 
 
 class _Projection:
-    """Follow selected centers to inputs along the actual edges of each block.
-
-    The cache stores node masks after each distinct suffix of the model.
-    In a finite difference the edge set may change. Each side propagates
-    independently before the participating rows are combined.
-    """
+    """Trace node reads backward through the selected edges of one evaluation."""
 
     def __init__(
         self,
-        model: torch.nn.Module,
-        term: int,
+        graph: NeighborGraph,
+        types: torch.Tensor,
         exclusions: torch.nn.Module,
-        geometries: list[BatchGraph],
+        node_index: torch.Tensor | None,
         centers: torch.Tensor,
     ) -> None:
-        self._edges = []
-        self._sites = []
-        self._centers = centers
-        for batch in geometries:
-            graph, types = tuple(
-                learned_neighborhoods(model, batch.graph, batch.atype)
-            )[term]
-            graph = apply_pair_exclusion(graph, types, exclusions)
-            src, dst = graph.edge_index
-            if batch.node_index is not None:
-                src, dst = batch.node_index[src], batch.node_index[dst]
-            distance2 = graph.edge_vec.detach().square().sum(dim=1)
-            self._edges.append((src, dst, graph.edge_mask, distance2))
-            self._sites.append({(): centers.flatten()})
+        graph = apply_pair_exclusion(graph, types, exclusions)
+        src, dst = graph.edge_index
+        if node_index is not None:
+            src, dst = node_index[src], node_index[dst]
+        self.src, self.dst = src, dst
+        self.valid = graph.edge_mask
+        self.distance2 = graph.edge_vec.detach().square().sum(dim=1)
+        self.centers = centers
+        self.sites = {(): centers.flatten()}
 
-    def sources(self, radii: tuple[float, ...]) -> torch.Tensor:
+    def sources(
+        self, radii: tuple[float, ...], edge_radius: float | None
+    ) -> torch.Tensor:
         """Keep residual paths while traversing one message layer per radius."""
-        result = self._centers.flatten().clone()
-        for (src, dst, valid, distance2), sites in zip(
-            self._edges, self._sites, strict=True
-        ):
-            for i, radius in enumerate(radii):
-                path = radii[: i + 1]
-                if path in sites:
-                    continue
-                active = sites[radii[:i]]
-                edge = valid & (distance2 < radius**2) & active[dst]
-                expanded = active.new_zeros(active.numel() + 1)
-                expanded[src.masked_fill(~edge, -1)] = True
-                sites[path] = active | expanded[:-1]
-            result |= sites[radii]
-        return result.view_as(self._centers)
+        for i, radius in enumerate(radii):
+            path = radii[: i + 1]
+            if path in self.sites:
+                continue
+            active = self.sites[radii[:i]]
+            edge = self.valid & (self.distance2 < radius**2) & active[self.dst]
+            expanded = active.new_zeros(active.numel() + 1)
+            expanded[self.src.masked_fill(~edge, -1)] = True
+            self.sites[path] = active | expanded[:-1]
+        selected = self.sites[radii]
+        if edge_radius is not None:
+            edge = self.valid & (self.distance2 < edge_radius**2) & selected[self.dst]
+            endpoints = selected.new_zeros(selected.numel() + 1)
+            endpoints[self.src.masked_fill(~edge, -1)] = True
+            endpoints[self.dst.masked_fill(~edge, -1)] = True
+            selected = endpoints[:-1]
+        return selected.view_as(self.centers)
 
 
 class ElementRows:
@@ -189,7 +259,7 @@ class ElementRows:
         models: torch.nn.ModuleDict,
         device: torch.device,
     ) -> None:
-        self._readouts = {key: EnergyReadouts(model) for key, model in models.items()}
+        self._readouts = {key: _Dependencies(model) for key, model in models.items()}
         self._models = {}
         self._exclusions = {}
         self._atomic_outputs = {}
@@ -197,9 +267,9 @@ class ElementRows:
         references = {}
         for key, model in models.items():
             banks = element_banks(model)
-            if not banks:
-                continue
-            if not model.atomic_model.fitting_output_def().is_energy():
+            if model.atomic_model.fitting_output_def().is_energy():
+                self._models[key] = model.atomic_model
+            else:
                 self._atomic_outputs[key] = {
                     name
                     for name, spec in model.output_specs.items()
@@ -213,7 +283,9 @@ class ElementRows:
                     for parameter in parameters:
                         # A router reused across layers reaches the union
                         # through the longest path, declared first.
-                        paths.setdefault(parameter, (component, radii))
+                        paths.setdefault(
+                            parameter, (component, radii, bank.edge_radius)
+                        )
                 if not all(bank.centers) and (key, bank.term) not in self._centers:
                     self._centers[key, bank.term] = torch.tensor(
                         [*bank.centers, False], dtype=torch.bool, device=device
@@ -223,7 +295,7 @@ class ElementRows:
                         continue
                     if bank.frame_wide:
                         source = "frame"
-                    elif parameter in self._readouts[key].value_only:
+                    elif (bank.term, parameter) in self._readouts[key].value_only:
                         source = "value"
                     else:
                         source = "site"
@@ -267,17 +339,22 @@ class ElementRows:
         """Check static reachability independently of the next batch's observations."""
         readout = self._readouts[key]
         disabled = readout.inactive
-        if outputs is not None and outputs.isdisjoint({"energy", "atom_energy"}):
-            disabled = readout.value_only
+        if (
+            key not in self._atomic_outputs
+            and outputs is not None
+            and outputs.isdisjoint({"energy", "atom_energy"})
+        ):
+            disabled = readout.no_response
         return any(
             p.requires_grad and p.numel() and p not in disabled
             for p in model.parameters()
         )
 
     def geometries(self, key: str) -> list[BatchGraph] | None:
-        """Collect execution neighborhoods only for routed message passing."""
+        """Collect the selected neighborhoods for switches and message passing."""
         return [] if key in self._models else None
 
+    @torch.no_grad()
     def mark(
         self,
         flags: torch.Tensor | None,
@@ -303,23 +380,50 @@ class ElementRows:
         local = types.new_zeros(local_count, dtype=torch.uint8)
         rows = local[readout.count :] if flags is None else flags
         layout = _Sites(types, n_node)
-        direct, response = layout.selections(positions, self._atomic_outputs.get(key))
-        if readout.count:
-            # The last slot absorbs padding and sites outside each selection.
-            present = local[: readout.count].view(2, -1)
-            present[0, types.masked_fill(~direct, -1)] = 1
-            present[1, types.masked_fill(~response, -1)] = 1
-        if key in self._lookups:
-            self._mark_rows(
-                rows,
-                key,
-                layout,
-                direct,
-                direct | response,
-                positions,
-                draws,
-                geometries,
+        # The first evaluation is the undisplaced frame. Finite differences
+        # supervise HVP only on the two sides of each probe direction.
+        evaluations = geometries or (None,)
+        for index, batch in enumerate(evaluations):
+            observed = positions
+            if len(evaluations) > 1:
+                observed = {
+                    name: mask
+                    for name, mask in positions.items()
+                    if (name == "hvp") == (index > 0)
+                }
+            direct, response = layout.selections(
+                observed, self._atomic_outputs.get(key)
             )
+            neighborhoods = ()
+            if batch is not None:
+                neighborhoods = tuple(
+                    learned_neighborhoods(self._models[key], batch.graph, batch.atype)
+                )
+            selections = {}
+            for term, component in enumerate(readout.terms):
+                value, derivative = direct, response
+                if neighborhoods and key not in self._atomic_outputs:
+                    graph, nodes, enabled, switches = neighborhoods[term]
+                    if observed.keys() - {"energy", "atom_energy"}:
+                        derivative = layout.response_centers(
+                            component, batch, graph, nodes, response, observed
+                        )
+                    if enabled is not None:
+                        active = layout.restore(enabled, batch)
+                        varying = layout.switch_centers(
+                            batch, switches, response, observed
+                        )
+                        derivative = derivative & active
+                        value = (direct | varying) & active
+                selections[term] = value, derivative
+                if readout.count:
+                    present = local[: readout.count].view(-1, 2, readout.width)
+                    present[term, 0, types.masked_fill(~value, -1)] = 1
+                    present[term, 1, types.masked_fill(~derivative, -1)] = 1
+            if key in self._lookups:
+                self._mark_rows(
+                    rows, key, layout, selections, observed, draws, batch, neighborhoods
+                )
         if local_count:
             local = local.cpu()
             if readout.count:
@@ -332,16 +436,18 @@ class ElementRows:
         flags: torch.Tensor,
         key: str,
         layout: _Sites,
-        direct: torch.Tensor,
-        sites: torch.Tensor,
+        selections: dict[int, tuple[torch.Tensor, torch.Tensor]],
         positions: dict[str, torch.Tensor | bool],
         draws: tuple[torch.Tensor | None, ...] | None,
-        geometries: list[BatchGraph] | None,
+        batch: BatchGraph | None,
+        neighborhoods: tuple,
     ) -> None:
         term_sites = {}
-        neighborhoods = {}
+        projections = {}
         for term, probability, source, path, lookup in self._lookups[key]:
+            direct, response = selections[term]
             if term not in term_sites:
+                sites = direct | response
                 centers = self._centers.get((key, term))
                 selected = sites if centers is None else sites & centers[layout.types]
                 term_sites[term] = selected, layout.collapse(selected)
@@ -352,21 +458,24 @@ class ElementRows:
             active = frames if keep is None else frames & keep
             nodes = layout.expand(active)
             if path is not None and (
-                (key, term) in self._centers
-                or "atom_energy" in positions
+                self._readouts[key].variable
+                or path[2] is not None
+                or (key, term) in self._centers
+                or positions.keys() - {"energy"}
                 or key in self._atomic_outputs
             ):
-                component, radii = path
-                if component not in neighborhoods:
-                    neighborhoods[component] = _Projection(
-                        self._models[key],
-                        term,
+                component, radii, edge_radius = path
+                if component not in projections:
+                    graph, types, _, _ = neighborhoods[term]
+                    projections[component] = _Projection(
+                        graph,
+                        types,
                         self._exclusions[key, component],
-                        geometries,
-                        selected,
+                        batch.node_index,
+                        nodes.expand_as(selected) if source == "frame" else selected,
                     )
-                selected = neighborhoods[component].sources(radii)
-            if source != "frame":
+                selected = projections[component].sources(radii, edge_radius)
+            if source != "frame" or path is not None:
                 nodes = nodes & selected
             if source == "value":
                 nodes = nodes & direct

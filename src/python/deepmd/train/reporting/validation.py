@@ -488,8 +488,11 @@ def build_full_validators(
     restart_training: bool,
     checkpoint_dir: Path,
     model_ema: ModelEMA | None = None,
+    ema_validation_state: dict[str, Any] | None = None,
 ) -> tuple[FullValidator | None, FullValidator | None]:
     """Bind both validation flows to the same model and execution resources."""
+    if ema_validation_state is None:
+        ema_validation_state = {}
     start_step, live, ema = full_validation_schedule(
         validating_params, num_steps, enable_ema=model_ema is not None
     )
@@ -549,7 +552,7 @@ def build_full_validators(
             validation_freq=validation_freq,
             save_best=save_best,
             max_best_ckpt=max_best_ckpt,
-            state_store=model_ema.validation_state if averaged else wrapper.train_infos,
+            state_store=ema_validation_state if averaged else wrapper.train_infos,
             num_steps=num_steps,
             start_step=start_step,
             rank=rank,

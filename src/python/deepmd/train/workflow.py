@@ -149,7 +149,7 @@ def resolve_training(
             preserve_descriptor_task=preserve_descriptor_task,
         )
     elif source is not None:
-        from deepmd.checkpoint.definition import (
+        from deepmd.train.prepare.inheritance import (
             apply_checkpoint_defaults,
         )
 

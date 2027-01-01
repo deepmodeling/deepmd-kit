@@ -2170,6 +2170,25 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             trainable=self.trainable,
         )
 
+    def response_layers(
+        self, graph: NeighborGraph, atype: Array
+    ) -> tuple[Array, tuple[float, ...]]:
+        """Follow the descriptor's edge exclusions and block cutoffs."""
+        keep = graph.edge_mask
+        if self.emask.excluded_pair_count:
+            keep = keep & self.emask.edge_keep_mask(graph.edge_index, atype)
+        return keep, tuple(self.block_rcut)
+
+    def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
+        """Trace element lookups through subsequent message passing blocks."""
+        radii = tuple(reversed(self.block_rcut))
+        tables = [(self.type_embedding.adam_type_embedding, radii, None)]
+        if self.env_seed_embedding is not None:
+            # The seed reads both endpoints of each initial environment edge.
+            table = self.env_seed_embedding.env_type_embed.adam_type_embedding
+            tables.append((table, radii, self.block_rcut[0]))
+        return tables
+
     def type_embeddings(
         self, type_map: tuple[str, ...], path: str
     ) -> dict[str, TypeEmbedding]:

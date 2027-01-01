@@ -7,12 +7,14 @@ from __future__ import (
 
 import io
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 
 import torch
 import torch.distributed as dist
+from torch.distributed.optim import (
+    ZeroRedundancyOptimizer,
+)
 from torch.utils._pytree import (
     tree_map_only,
 )
@@ -25,18 +27,26 @@ from .hybrid_muon import (
     HybridMuonOptimizer,
 )
 from .optimizer_state import (
+    agree_on_state,
     load_local_state,
+    update_flags,
 )
-
-if TYPE_CHECKING:
-    from torch.distributed.optim import (
-        ZeroRedundancyOptimizer,
-    )
-
 
 # Each rank allocates at most 64 MiB for its transfer buffer. The writer
 # also accumulates each incoming archive until it can be deserialized.
 _RECEIVE_BYTES = 64 << 20
+
+
+class ShardedOptimizer(ZeroRedundancyOptimizer):
+    """Agree on local updates before ZeRO broadcasts the parameter shards."""
+
+    def _local_step(self, *args: Any, **kwargs: Any) -> float | None:
+        device = self.param_groups[0]["params"][0].device
+        with agree_on_state(device, self.process_group) as status:
+            loss = super()._local_step(*args, **kwargs)
+            for flag in update_flags(self.optim):
+                status |= flag.to(device, non_blocking=True)
+        return loss
 
 
 def optimizer_sharding(training: dict[str, Any], world_size: int) -> bool:
@@ -58,26 +68,28 @@ def _gather_shards(
 ) -> dict[int, Any]:
     """Route variable-length CPU archives only to the checkpoint writer."""
     rank, world = dist.get_rank(group), dist.get_world_size(group)
-    archive = io.BytesIO()
-    if rank and state:
-        torch.save(state, archive)
-    size = archive.tell()
-    data = (
-        torch.frombuffer(archive.getbuffer(), dtype=torch.uint8)
-        if size
-        else torch.empty(0, dtype=torch.uint8, device="cpu")
-    )
-    sizes = torch.empty(world, device=device, dtype=torch.int64)
+    with agree_on_state(device, group):
+        archive = io.BytesIO()
+        if rank and state:
+            torch.save(state, archive)
+        size = archive.tell()
+        data = (
+            torch.frombuffer(archive.getbuffer(), dtype=torch.uint8)
+            if size
+            else torch.empty(0, dtype=torch.uint8, device="cpu")
+        )
+        sizes = torch.empty(world, device=device, dtype=torch.int64)
     dist.all_gather(list(sizes.split(1)), sizes.new_tensor([size]), group=group)
-    remaining = sizes.tolist()
-    streams = (
-        {i: io.BytesIO() for i, n in enumerate(remaining) if n} if rank == 0 else {}
-    )
-    # Each rank either sends or receives. A single allocation suffices
-    # even when the number of active senders changes between rounds.
-    capacity = min(_RECEIVE_BYTES, size if rank else sum(remaining))
-    staging = torch.empty(capacity, dtype=torch.uint8, device=device)
-    offset = 0
+    with agree_on_state(device, group):
+        remaining = sizes.tolist()
+        streams = (
+            {i: io.BytesIO() for i, n in enumerate(remaining) if n} if rank == 0 else {}
+        )
+        # Each rank either sends or receives. A single allocation suffices
+        # even when the number of active senders changes between rounds.
+        capacity = min(_RECEIVE_BYTES, size if rank else sum(remaining))
+        staging = torch.empty(capacity, dtype=torch.uint8, device=device)
+        offset = 0
     while any(remaining):
         # Empty destinations have zero splits. Every rank follows the same
         # schedule, including ranks whose entire shard has already been sent.
@@ -97,18 +109,22 @@ def _gather_shards(
         )
         offset += length
         remaining = [n - c for n, c in zip(remaining, counts, strict=True)]
-        if rank:
-            continue
-        for i, chunk in enumerate(recv.cpu().split(counts)):
-            if not counts[i]:
+        with agree_on_state(device, group):
+            if rank:
                 continue
-            stream = streams[i]
-            stream.write(chunk.numpy())
-            if remaining[i]:
-                continue
-            stream.seek(0)
-            state.update(torch.load(stream, map_location="cpu", weights_only=True))
-            stream.close()
+            for i, chunk in enumerate(recv.cpu().split(counts)):
+                if not counts[i]:
+                    continue
+                stream = streams[i]
+                stream.write(chunk.numpy())
+                if remaining[i]:
+                    continue
+                stream.seek(0)
+                incoming = torch.load(stream, map_location="cpu", weights_only=True)
+                if state.keys() & incoming.keys():
+                    raise ValueError("Multiple owners of a ZeRO optimizer slot")
+                state.update(incoming)
+                stream.close()
     return {} if rank else dict(sorted(state.items()))
 
 
@@ -162,25 +178,31 @@ def load_optimizer_state(
 def collect_optimizer_state(optimizer: ZeroRedundancyOptimizer) -> dict[str, Any]:
     """Collect the live local state under the global optimizer parameter IDs."""
     group = optimizer.process_group
-    # The base serializer supplies the public parameter ordering and all
-    # group options, including scheduler and optimizer-specific scalars.
-    groups = torch.optim.Optimizer.state_dict(optimizer)["param_groups"]
-    indices = _parameter_indices(optimizer, groups)
-    local = optimizer.optim
-    state = {indices[p]: value for p, value in local.state.items()}
-    device = next(iter(indices)).device
-    cpu, groups = tree_map_only(
-        torch.Tensor, lambda t: t.detach().to("cpu", non_blocking=True), (state, groups)
+    parameter_device = optimizer.param_groups[0]["params"][0].device
+    device = (
+        torch.device("cpu") if dist.get_backend(group) == "gloo" else parameter_device
     )
-    if device.type == "cuda":
-        torch.cuda.current_stream(device).synchronize()
-    if dist.get_backend(group) == "gloo":
-        device = torch.device("cpu")
-    if isinstance(local, HybridMuonOptimizer):
-        local.attach_shard_clocks(cpu, groups)
+    with agree_on_state(device, group):
+        groups = torch.optim.Optimizer.state_dict(optimizer)["param_groups"]
+        indices = _parameter_indices(optimizer, groups)
+        local = optimizer.optim
+        owned = {p for live in local.param_groups for p in live["params"]}
+        if not local.state.keys() <= owned:
+            raise ValueError("ZeRO optimizer state contains an unowned parameter")
+        state = {indices[p]: value for p, value in local.state.items()}
+        cpu, groups = tree_map_only(
+            torch.Tensor,
+            lambda t: t.detach().to("cpu", non_blocking=True),
+            (state, groups),
+        )
+        if parameter_device.type == "cuda":
+            torch.cuda.current_stream(parameter_device).synchronize()
+        if isinstance(local, HybridMuonOptimizer):
+            local.attach_shard_clocks(cpu, groups)
     full = _gather_shards(cpu, group, device)
+    with agree_on_state(device, group):
+        if dist.get_rank(group) == 0 and isinstance(local, HybridMuonOptimizer):
+            local.merge_shard_clocks(full, groups)
     if dist.get_rank(group) != 0:
         return {}
-    if isinstance(local, HybridMuonOptimizer):
-        local.merge_shard_clocks(full, groups)
     return {"state": full, "param_groups": groups}

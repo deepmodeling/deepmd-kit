@@ -126,66 +126,6 @@ def learned_atomic_models(atomic_model: BaseAtomicModel | None) -> list[DPAtomic
     ]
 
 
-def learned_neighborhoods(
-    model: BaseAtomicModel, graph: NeighborGraph, types: Array
-) -> Iterator[tuple[NeighborGraph, Array]]:
-    """Project a selected neighborhood to learned terms in their evaluation order."""
-    if isinstance(model, DPAtomicModel):
-        yield graph, types
-    elif isinstance(model, LinearEnergyAtomicModel):
-        inputs = model._child_inputs(graph, types, range(len(model.models)))
-        for child, (subgraph, nodes) in zip(model.models, inputs, strict=True):
-            yield from learned_neighborhoods(child, subgraph, nodes)
-
-
-def learned_contributors(
-    model: BaseAtomicModel,
-) -> Iterator[tuple[DPAtomicModel, set[str], bool]]:
-    """Yield each learned term, its allowed elements and any variable coefficient."""
-    names = model.get_type_map()
-    selected = model.contributing_types()
-    included = set(names) if selected is None else {names[i] for i in selected}
-    if isinstance(model, DPAtomicModel):
-        yield model, included, False
-    elif isinstance(model, LinearEnergyAtomicModel):
-        weights = model.constant_weights()
-        for index, child in enumerate(model.models):
-            allowed = included if weights is None or weights[index] else set()
-            for term, elements, variable in learned_contributors(child):
-                yield term, elements & allowed, variable or weights is None
-
-
-def energy_parameter_types(
-    model: BaseAtomicModel,
-) -> Iterator[tuple[Array, set[str], set[str]]]:
-    """Trace parameter dependencies through the atomic energy sum.
-
-    Element names preserve the association across terms with different type
-    orders. With a geometry-dependent coefficient, differentiating the
-    product also requires the undifferentiated child energy.
-    """
-    terms = tuple(learned_contributors(model))
-    elements = set(model.get_type_map())
-    limited = any(not elements.issubset(centers) for _, centers, _ in terms)
-    for term, included, variable in terms:
-        if not term.fitting_output_def().is_energy():
-            continue
-        names = term.get_type_map()
-        declared = set()
-        for parameter, values, responses in term.fitting_net.parameter_types():
-            declared.add(parameter)
-            direct = {names[i] for i in values} & included
-            response = {names[i] for i in responses} & included
-            yield parameter, direct, response | direct if variable else response
-        if limited:
-            # The rest of the term, including its descriptor, can contribute
-            # only through its own output centers. Include unrestricted terms
-            # in this union to preserve parameters shared across references.
-            for parameter in term.parameters():
-                if parameter not in declared:
-                    yield parameter, included, included
-
-
 def _excluded_pair_names(
     type_map: Sequence[str], pairs: Sequence[Sequence[int]]
 ) -> set[frozenset[str]]:
@@ -1251,9 +1191,9 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """Use the wider child neighborhood, favoring the table for equal widths."""
         return 1 if self.models[1].get_nsel() >= self.models[0].get_nsel() else 0
 
-    def _switch_weights(
+    def _switch_distance(
         self, distance: Array, valid: Array, center: Array, n_centers: int
-    ) -> list[Array]:
+    ) -> Array:
         """Blend using the weighted distance relative to the nearest neighbor.
 
         With d = r - r_min, the soft minimum is r_min + sum(p * d),
@@ -1271,18 +1211,25 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         norm = segment_sum(weights, center, n_centers)
         moment = segment_sum(weights * delta, center, n_centers)
         sigma = origin + moment / xp.where(occupied, norm, 1.0)
-        weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)
-        weight = xp.where(occupied, weight, xp.zeros_like(weight))[..., None]
+        return xp.where(occupied, sigma, self.sw_rmax)
+
+    def _switch_weights(self, sigma: Array) -> list[Array]:
+        weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)[..., None]
         return [1 - weight, weight]
 
     def _graph_weights(self, inputs: list[tuple[NeighborGraph, Array]]) -> list[Array]:
+        return self._switch_weights(self._graph_switch_distance(inputs))
+
+    def _graph_switch_distance(
+        self, inputs: list[tuple[NeighborGraph, Array]]
+    ) -> Array:
         """Differentiate the switch through distances in coordinate precision."""
         graph, types = inputs[self._switch_index()]
         dst = graph.edge_index[1, :]
         vectors = graph.edge_vec
         if graph.selection is not None and graph.selection.displacements is not None:
             vectors = graph.selection.displacements
-        return self._switch_weights(
+        return self._switch_distance(
             pair_distances(vectors), graph.edge_mask, dst, types.shape[0]
         )
 
@@ -1303,10 +1250,10 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
             nf * nloc, dtype=xp.int64, device=array_api_compat.device(nlist)
         )
         center = xp.broadcast_to(centers[:, None], (nf * nloc, width))
-        weights = self._switch_weights(
+        sigma = self._switch_distance(
             xp.reshape(distance, (-1,)),
             xp.reshape(nlist >= 0, (-1,)),
             xp.reshape(center, (-1,)),
             nf * nloc,
         )
-        return [xp.reshape(w, (nf, nloc, 1)) for w in weights]
+        return [xp.reshape(w, (nf, nloc, 1)) for w in self._switch_weights(sigma)]

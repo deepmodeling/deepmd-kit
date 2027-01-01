@@ -494,7 +494,7 @@ def test_expert_checkpoint(
     before = task_state(resumed.tasks)
     resumed.run()
     for trainer in (uninterrupted, resumed):
-        assert trainer.scheduler.last_epoch == 3
+        assert trainer.clock.updates_applied == 3
         assert changed_tasks(before, trainer.tasks) == active
         state = trainer.wrapper.model.state_dict()
         assert any(
