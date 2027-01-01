@@ -25,15 +25,6 @@ __all__ = ["convert_unimol_lmdb", "read_unimol_lmdb"]
 log = logging.getLogger(__name__)
 
 
-def _encode_array(arr: np.ndarray) -> dict[str, Any]:
-    """Encode an array with its dtype, shape and contiguous bytes."""
-    return {
-        "type": arr.dtype.str,
-        "shape": list(arr.shape),
-        "data": arr.tobytes(),
-    }
-
-
 def read_unimol_lmdb(path: str) -> Iterator[dict[str, Any]]:
     """Stream molecules out of a Uni-Mol LMDB file.
 
@@ -130,10 +121,12 @@ def convert_unimol_lmdb(
         Counts of accepted molecules and written frames. ``skipped`` combines
         rejected molecules and conformers with mismatched coordinate counts.
     """
-    import msgpack
-
     from deepmd.data.fields import (
         validate_stored_types,
+    )
+    from deepmd.data.lmdb.codec import (
+        encode_array,
+        pack_record,
     )
     from deepmd.data.lmdb.destination import (
         staged_lmdb,
@@ -178,7 +171,7 @@ def convert_unimol_lmdb(
             types = np.asarray([index_of[a] for a in atoms], dtype=np.int32)
             atom_types = types[selection]
             atom_numbs = np.bincount(atom_types, minlength=len(names)).tolist()
-            encoded_types = _encode_array(atom_types)
+            encoded_types = encode_array(atom_types)
             pool = _conformers(record, add_2d_conformer)
             first_frame = frame_idx
             for coords in islice(pool, max_conformers):
@@ -192,11 +185,11 @@ def convert_unimol_lmdb(
                 frame = {
                     "atom_numbs": atom_numbs,
                     "atom_types": encoded_types,
-                    "coords": _encode_array(coords[selection]),
+                    "coords": encode_array(coords[selection]),
                 }
                 txn.put(
                     format(frame_idx, fmt).encode(),
-                    msgpack.packb(frame, use_bin_type=True),
+                    pack_record(frame),
                 )
                 frame_system_ids.append(molecules)
                 frame_nlocs.append(len(atom_types))
@@ -213,7 +206,7 @@ def convert_unimol_lmdb(
             "frame_nlocs": frame_nlocs,
             "system_info": {"nframes": frame_idx},
         }
-        txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
+        txn.put(b"__metadata__", pack_record(metadata))
         if frame_idx == 0:
             raise ValueError(
                 f"Conversion of {src} produced no usable frames. Check the molecule "

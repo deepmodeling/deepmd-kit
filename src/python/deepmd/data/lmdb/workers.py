@@ -12,6 +12,9 @@ from collections import (
 from concurrent.futures import (
     ProcessPoolExecutor,
 )
+from contextlib import (
+    ExitStack,
+)
 from dataclasses import (
     dataclass,
 )
@@ -33,9 +36,7 @@ from .layout import (
     BatchLayout,
 )
 from .storage import (
-    _close_lmdb,
-    _open_lmdb,
-    _snapshot_id,
+    read_snapshot,
 )
 
 log = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ log = logging.getLogger(__name__)
 _WORKER_CACHE_SIZE = 128
 _WORKER_LMDB_READERS: OrderedDict[
     str,
-    tuple[tuple[int, int, int], lmdb.Transaction],
+    tuple[tuple[int, int, int], lmdb.Transaction, ExitStack],
 ] = OrderedDict()
 
 
@@ -125,16 +126,14 @@ def _decode_lmdb_worker_chunk(
         # even when its transaction number matches that of the replacement.
         if reader is not None or len(readers) >= _WORKER_CACHE_SIZE:
             expired = lmdb_path if reader is not None else next(iter(readers))
-            readers.pop(expired)[1].abort()
-            _close_lmdb(expired)
-        transaction = _open_lmdb(lmdb_path).begin()
-        if _snapshot_id(lmdb_path, transaction) != snapshot_id:
-            transaction.abort()
-            _close_lmdb(lmdb_path)
-            raise RuntimeError(
-                f"LMDB changed while opening a worker reader: {lmdb_path}"
-            )
-        readers[lmdb_path] = snapshot_id, transaction
+            readers.pop(expired)[2].close()
+        with ExitStack() as resources:
+            actual, transaction = resources.enter_context(read_snapshot(lmdb_path))
+            if actual != snapshot_id:
+                raise RuntimeError(
+                    f"LMDB changed while opening a worker reader: {lmdb_path}"
+                )
+            readers[lmdb_path] = snapshot_id, transaction, resources.pop_all()
     batch = decode_lmdb_batch(
         transaction,
         original_keys,

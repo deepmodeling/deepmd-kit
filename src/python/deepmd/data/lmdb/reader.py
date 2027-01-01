@@ -9,6 +9,9 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from contextlib import (
+    ExitStack,
+)
 from functools import (
     cached_property,
 )
@@ -24,7 +27,6 @@ from typing import (
 )
 
 import lmdb
-import msgpack
 import numpy as np
 
 from deepmd.data.config import (
@@ -40,6 +42,10 @@ from deepmd.data.fields import (
 from deepmd.data.lmdb.batch import (
     decode_lmdb_batch,
 )
+from deepmd.data.lmdb.codec import (
+    decode_value,
+    unpack_record,
+)
 from deepmd.data.lmdb.fields import (
     _FRAME_LEVEL_KEYS,
     _RECORD_METADATA,
@@ -49,6 +55,7 @@ from deepmd.data.lmdb.fields import (
     assign_frame_margin,
     decode_lmdb_frame,
     decode_lmdb_geometry,
+    require_geometry,
 )
 from deepmd.data.lmdb.layout import (
     BatchLayout,
@@ -57,11 +64,7 @@ from deepmd.data.lmdb.source import (
     LmdbIndex,
 )
 from deepmd.data.lmdb.storage import (
-    _close_lmdb,
-    _decode_value,
     _group_positions_by_value,
-    _open_lmdb,
-    _snapshot_id,
 )
 from deepmd.data.lmdb.validation import (
     LmdbSelection,
@@ -79,7 +82,7 @@ log = logging.getLogger(__name__)
 
 def _atom_axis(encoded: Any, nloc: int) -> bool:
     """Test whether an undeclared field has one row per atom."""
-    array = _decode_value(encoded, copy_arrays=False)
+    array = decode_value(encoded, copy_arrays=False)
     return isinstance(array, np.ndarray) and array.ndim > 0 and array.shape[0] == nloc
 
 
@@ -136,25 +139,24 @@ class LmdbDataReader:
         self.lmdb_path = str(Path(lmdb_path).resolve())
         # Read large metadata records sequentially before opening the
         # random-read environment for training.
-        index = LmdbIndex.read(self.lmdb_path)
-        self._source = index.source
+        self._source = LmdbIndex.read(self.lmdb_path)
         self._type_map = list(type_map or [])
         self._decode_config = self._source.decoder(self._type_map)
-        self._env = _open_lmdb(self.lmdb_path)
-        self._txn = self._env.begin()
-        self.snapshot_id = _snapshot_id(self.lmdb_path, self._txn)
+        with ExitStack() as resources:
+            self._txn = resources.enter_context(self._source.transaction())
+            self.snapshot_id = self._source.snapshot_id
+            orig_frame_nlocs = self._source.atom_counts(self._txn)
+            self._resources = resources.pop_all()
         self._closed = False
 
         # Filtering changes dataset indices, but system numbers in auto_prob
         # blocks always refer to the original file.
-        orig_frame_nlocs = index.atom_counts(self._env)
-        orig_frame_system_ids = index.system_ids
+        orig_frame_system_ids = self._source.system_ids
         self._nsystems = (
             int(orig_frame_system_ids.max()) + 1
             if orig_frame_system_ids is not None and orig_frame_system_ids.size
             else 1
         )
-        del index
 
         # Dense dataset indices coincide with the original keys until filtering.
         self._retained_keys: np.ndarray | None = None
@@ -199,7 +201,8 @@ class LmdbDataReader:
             mean_nloc = max(1.0, float(self._frame_nlocs.mean()))
             self.batch_size = max(1, int(self.batch_rule.size / mean_nloc))
         else:
-            self.batch_size = self.batch_rule.frames(self._source.natoms)
+            width = int(self._frame_nlocs[0]) if self.nframes else 0
+            self.batch_size = self.batch_rule.frames(width)
 
         self._data_requirements_frozen = False
         self._data_requirements_revision = 0
@@ -220,16 +223,9 @@ class LmdbDataReader:
 
     def close(self) -> None:
         """Release parent-process LMDB resources idempotently."""
-        if getattr(self, "_closed", False):
-            return
-        transaction = getattr(self, "_txn", None)
-        if transaction is not None:
-            transaction.abort()
-            self._txn = None
-        environment = getattr(self, "_env", None)
-        if environment is not None:
-            self._env = None
-            _close_lmdb(self.lmdb_path)
+        if hasattr(self, "_resources"):
+            self._resources.close()
+        self._txn = None
         self._test_views = None
         self._closed = True
 
@@ -262,6 +258,8 @@ class LmdbDataReader:
             self._decode_config,
             copy_arrays=True,
         )
+        require_geometry(frame, original_key, self._decode_config)
+        self._source.check_slot_count(original_key, len(frame["atype"]))
         # A direct read exposes a field-sized default. Only batch consumers
         # expand missing Cartesian matrices to a shared atom width.
         for key, field in self._decode_config.hessians.items():
@@ -411,7 +409,7 @@ class LmdbDataReader:
         raw = self._source.read_optional_frame(
             self._transaction(), self._original_key(index)
         )
-        return _remap_keys(msgpack.unpackb(raw, raw=False)) if raw is not None else {}
+        return _remap_keys(unpack_record(raw)) if raw is not None else {}
 
     def decode_batch(
         self,
@@ -731,6 +729,7 @@ class LmdbDataReader:
             index = int(key)
             raw = self._source.read_frame(transaction, index)
             frame = decode_lmdb_geometry(raw, index, self._decode_config)
+            self._source.check_slot_count(index, len(frame["atype"]))
             if margin is not None:
                 assign_frame_margin(frame, margin)
                 if not pair_margin_frame_mask(frame, True).item():

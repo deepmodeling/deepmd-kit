@@ -6,6 +6,9 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from contextlib import (
+    ExitStack,
+)
 from copy import (
     copy,
 )
@@ -23,7 +26,6 @@ from typing import (
     Any,
 )
 
-import msgpack
 import numpy as np
 
 from deepmd import (
@@ -41,6 +43,10 @@ from deepmd.data.sampling import (
     frames_per_test_chunk,
 )
 
+from .codec import (
+    decode_value,
+    unpack_record,
+)
 from .fields import (
     _STRUCTURAL_KEYS,
     LmdbDecodeConfig,
@@ -56,13 +62,9 @@ from .fields import (
 )
 from .source import (
     LmdbIndex,
-    LmdbSource,
 )
 from .storage import (
-    _close_lmdb,
-    _decode_value,
     _group_positions_by_value,
-    _open_lmdb,
 )
 
 log = logging.getLogger(__name__)
@@ -72,7 +74,7 @@ log = logging.getLogger(__name__)
 class LmdbSelection:
     """Validation fields and original frame keys retained by a training reader."""
 
-    source: LmdbSource
+    source: LmdbIndex
     decoder: LmdbDecodeConfig
     groups: dict[int, np.ndarray]
 
@@ -80,13 +82,18 @@ class LmdbSelection:
 class _ValidationFile:
     """Share an open environment across differently configured evaluation views."""
 
-    def __init__(self, source: LmdbSource) -> None:
+    def __init__(self, source: LmdbIndex) -> None:
         self.source = source
-        self.env = _open_lmdb(source.path, sequential=True)
+        self._resources = ExitStack()
+        self.transaction = self._resources.enter_context(
+            source.transaction(sequential=True)
+        )
+
+    def close(self) -> None:
+        self._resources.close()
 
     def __del__(self) -> None:
-        if hasattr(self, "env"):
-            _close_lmdb(self.source.path)
+        self.close()
 
 
 class LmdbTestData:
@@ -105,7 +112,6 @@ class LmdbTestData:
         max_frames: float | None = None,
     ) -> None:
         if isinstance(lmdb_path, LmdbSelection):
-            index = None
             source = lmdb_path.source
             self.source_name = source.path
             self._decode_config = lmdb_path.decoder
@@ -113,32 +119,35 @@ class LmdbTestData:
             self.nframes = sum(len(group) for group in self._nloc_groups.values())
         else:
             self.source_name = str(lmdb_path)
-            index = LmdbIndex.read(str(Path(lmdb_path).resolve()))
-            source = index.source
+            source = LmdbIndex.read(str(Path(lmdb_path).resolve()))
             self._decode_config = source.decoder(type_map)
             self.nframes = source.nframes
 
         self.lmdb_path = source.path
-        self._file = _ValidationFile(source)
-        if index is not None:
-            self._nloc_groups = self._select_frames(
-                index.atom_counts(self._file.env), shuffle_test, max_frames
-            )
+        with ExitStack() as rollback:
+            self._file = _ValidationFile(source)
+            rollback.callback(self._file.close)
+            if not isinstance(lmdb_path, LmdbSelection):
+                self._nloc_groups = self._select_frames(
+                    source.atom_counts(self._file.transaction), shuffle_test, max_frames
+                )
 
-        # Keep the original box precision for subsequent registrations.
-        self._probe_box = self._read_probe_box()
-        self._refresh_pbc()
+            # Keep the original box precision for subsequent registrations.
+            self._probe_box = self._read_probe_box()
+            self._refresh_pbc()
+            rollback.pop_all()
         self.mixed_type = True
 
     def _read_probe_box(self) -> Any:
         """Read the cell of the first present selected frame for PBC detection."""
-        with self._file.env.begin() as transaction:
-            for indices in self._nloc_groups.values():
-                for index in indices:
-                    raw = self._file.source.read_optional_frame(transaction, int(index))
-                    if raw is not None:
-                        frame = _remap_keys(msgpack.unpackb(raw, raw=False))
-                        return _decode_value(frame.get("box"), copy_arrays=True)
+        for indices in self._nloc_groups.values():
+            for index in indices:
+                raw = self._file.source.read_optional_frame(
+                    self._file.transaction, int(index)
+                )
+                if raw is not None:
+                    frame = _remap_keys(unpack_record(raw))
+                    return decode_value(frame.get("box"), copy_arrays=True)
         return None
 
     def _refresh_pbc(self) -> None:
@@ -169,16 +178,16 @@ class LmdbTestData:
         return groups
 
     def _iter_frames(self, frame_indices: Sequence[int]) -> Iterator[dict[str, Any]]:
-        """Decode selected frames without holding a read transaction across yields."""
+        """Decode selected frames from the same read-only snapshot."""
         for index in frame_indices:
-            with self._file.env.begin() as transaction:
-                raw = self._file.source.read_frame(transaction, int(index))
+            raw = self._file.source.read_frame(self._file.transaction, int(index))
             # The decoded arrays can borrow the unpacked bytes until stacking.
             frame = decode_lmdb_frame(
                 raw, int(index), self._decode_config, copy_arrays=False
             )
             del raw
             require_geometry(frame, int(index), self._decode_config)
+            self._file.source.check_slot_count(int(index), len(frame["atype"]))
             yield frame
 
     def for_evaluation(self, requirements: list[DataRequirementItem]) -> "LmdbTestData":

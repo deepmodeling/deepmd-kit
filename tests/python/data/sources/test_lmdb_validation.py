@@ -389,6 +389,9 @@ def test_invalid_real_coordinates_and_periodic_cells(tmp_path: Path) -> None:
 def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
     path = _create_lmdb(str(tmp_path / "incomplete"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"))
+        meta["frame_nlocs"] = [6] * 3
+        txn.put(b"__metadata__", msgpack.packb(meta))
         for index, key in enumerate(("coords", "atom_types"), start=1):
             frame = water_frame(seed=index)
             del frame[key]
@@ -517,6 +520,12 @@ def test_missing_first_key_preserves_pbc_probe_and_fails_when_selected(
         rf"LMDB frame 0 \(key '000000000000'\) not found in "
         rf"'.*first_missing_{with_table}\.lmdb'"
     )
+    if not with_table:
+        # Grouping by slot count must read the missing key before any draw.
+        for reader in (LmdbDataReader, LmdbTestData):
+            with pytest.raises(IndexError, match=missing_pattern):
+                reader(path, ["O", "H"])
+        return
     data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
     assert data.pbc
     assert data.get_test_by_indices([1, 2])["coord"].shape == (2, 18)

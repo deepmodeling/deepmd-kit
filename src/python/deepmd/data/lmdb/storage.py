@@ -1,20 +1,39 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """LMDB environments, transactions and structural metadata."""
 
-import math
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    contextmanager,
+)
 from pathlib import (
     Path,
+)
+from threading import (
+    RLock,
 )
 from typing import (
     Any,
 )
 
 import lmdb
-import msgpack
 import numpy as np
 
-# python-lmdb permits only one open environment per path in each process.
-_ENV_CACHE: dict[str, tuple[lmdb.Environment, int]] = {}
+from deepmd.files import (
+    FileIdentity,
+    file_identity,
+)
+
+from .codec import (
+    decode_array,
+    is_array,
+    unpack_record,
+)
+
+# python-lmdb permits only one open environment per data file in each process.
+_ENV_CACHE: dict[FileIdentity, tuple[lmdb.Environment, int]] = {}
+_ENV_LOCK = RLock()
 _INT32_MAX = int(np.iinfo(np.int32).max)
 
 
@@ -55,85 +74,48 @@ def _read_frame(
     return raw
 
 
-def _decode_array(obj: dict, *, copy: bool = True) -> np.ndarray:
-    """Decode an array with text or byte keys, optionally borrowing its buffer."""
-    dtype_key = "type" if "type" in obj else b"type"
-    data_key = "data" if "data" in obj else b"data"
-    shape_key = "shape" if "shape" in obj else b"shape"
-    dtype_name = obj[dtype_key]
-    # NumPy interprets None as the host default floating-point dtype.
-    if not isinstance(dtype_name, (str, bytes)):
-        raise ValueError(f"Expected an LMDB array dtype name, got {dtype_name!r}")
-    dtype = np.dtype(dtype_name)
-    data = obj[data_key]
-    array = np.frombuffer(data, dtype=dtype)
-    if shape_key in obj:
-        shape = tuple(obj[shape_key])
-        array = array.reshape(shape)
-        if array.shape != shape:
-            raise ValueError(f"Invalid LMDB array shape {shape}")
-    return array.copy() if copy else array
-
-
-def _is_encoded_array(val: Any) -> bool:
-    """Check if a value is a msgpack-encoded ndarray dict."""
-    if not isinstance(val, dict):
-        return False
-    return ("data" in val and "type" in val) or (b"data" in val and b"type" in val)
-
-
-def _decode_value(val: Any, *, copy_arrays: bool = True) -> Any:
-    """Decode array values or lists of arrays, leaving other fields unchanged."""
-    if _is_encoded_array(val):
-        return _decode_array(val, copy=copy_arrays)
-    if isinstance(val, list) and val and _is_encoded_array(val[0]):
-        return [_decode_array(item, copy=copy_arrays) for item in val]
-    return val
-
-
-def _snapshot_id(path: str, transaction: lmdb.Transaction) -> tuple[int, int, int]:
-    """Identify one local database snapshot across worker processes."""
-    file = (Path(path) / "data.mdb").stat()
-    return file.st_dev, file.st_ino, transaction.id()
-
-
 def _is_lmdb_open(path: str) -> bool:
     """Whether any reader in this process holds the environment."""
-    return str(Path(path).resolve()) in _ENV_CACHE
+    return file_identity(Path(path) / "data.mdb") in _ENV_CACHE
 
 
-def _open_lmdb(path: str, *, sequential: bool = False) -> lmdb.Environment:
-    """Acquire a shared read-only environment until the matching _close_lmdb.
+@contextmanager
+def read_snapshot(
+    path: str, *, sequential: bool = False
+) -> Iterator[tuple[tuple[int, int, int], lmdb.Transaction]]:
+    """Share a read-only mapping and bind the transaction to its file identity.
 
-    Enable readahead for sequential scans and large metadata records. Random
-    draws avoid reading adjacent pages. An open environment keeps the setting
-    chosen by its first reader.
+    A worker can release its last reference after the file has been replaced.
+    The identity from acquisition determines which mapping to close. The first
+    reader selects readahead for the lifetime of the mapping.
     """
-    resolved = str(Path(path).resolve())
-    entry = _ENV_CACHE.get(resolved)
-    if entry is not None:
-        env, refcount = entry
-        _ENV_CACHE[resolved] = (env, refcount + 1)
-        return env
-    env = lmdb.open(
-        path, readonly=True, lock=False, readahead=sequential, meminit=False
-    )
-    _ENV_CACHE[resolved] = (env, 1)
-    return env
-
-
-def _close_lmdb(path: str) -> None:
-    """Decrement the ref-count for *path* and close the env when it hits zero."""
-    resolved = str(Path(path).resolve())
-    entry = _ENV_CACHE.get(resolved)
-    if entry is None:
-        return
-    env, refcount = entry
-    if refcount <= 1:
-        del _ENV_CACHE[resolved]
-        env.close()
-    else:
-        _ENV_CACHE[resolved] = (env, refcount - 1)
+    data = Path(path) / "data.mdb"
+    identity = file_identity(data)
+    if len(identity) != 2:
+        raise FileNotFoundError(f"Missing LMDB data file: {data}")
+    with _ENV_LOCK:
+        entry = _ENV_CACHE.get(identity)
+        if entry is None:
+            env = lmdb.open(
+                path, readonly=True, lock=False, readahead=sequential, meminit=False
+            )
+            refcount = 0
+        else:
+            env, refcount = entry
+        _ENV_CACHE[identity] = (env, refcount + 1)
+    try:
+        with env.begin() as txn:
+            if file_identity(data) != identity:
+                raise RuntimeError(f"LMDB changed while opening {path!r}")
+            yield (*identity, txn.id()), txn
+    finally:
+        with _ENV_LOCK:
+            _, refcount = _ENV_CACHE[identity]
+            if refcount == 1:
+                del _ENV_CACHE[identity]
+                env.close()
+            else:
+                _ENV_CACHE[identity] = (env, refcount - 1)
 
 
 def _read_metadata(txn: lmdb.Transaction) -> dict[str, Any]:
@@ -141,20 +123,7 @@ def _read_metadata(txn: lmdb.Transaction) -> dict[str, Any]:
     raw = txn.get(b"__metadata__")
     if raw is None:
         raise ValueError("LMDB file missing __metadata__ key")
-    meta = msgpack.unpackb(raw, raw=False)
-    if not isinstance(meta, dict):
-        raise ValueError("LMDB __metadata__ must be a mapping")
-    return meta
-
-
-def _read_metadata_of(path: str) -> dict[str, Any]:
-    """Read contiguous metadata pages before opening a random-read mapping."""
-    env = _open_lmdb(path, sequential=True)
-    try:
-        with env.begin() as transaction:
-            return _read_metadata(transaction)
-    finally:
-        _close_lmdb(path)
+    return unpack_record(raw)
 
 
 def _parse_nframes(meta: dict[str, Any], *, source: str | None = None) -> int:
@@ -233,9 +202,9 @@ def _parse_metadata(
         )
     natoms_per_type = []
     for item in raw_natoms:
-        if _is_encoded_array(item):
+        if is_array(item):
             try:
-                array = _decode_array(item, copy=False)
+                array = decode_array(item, copy=False)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
                     f"Invalid LMDB natoms entry{_source_suffix(source)}: {item!r}"
@@ -260,19 +229,6 @@ def _parse_metadata(
     return nframes, frame_fmt, natoms_per_type
 
 
-def _frame_nloc(raw: bytes, fallback: int) -> int:
-    """Read the encoded type-array length without materializing the array."""
-    record = msgpack.unpackb(raw, raw=False)
-    types = record.get("atom_types", record.get("atype"))
-    if isinstance(types, dict):
-        shape = types.get("shape") or types.get(b"shape")
-        if shape:
-            return math.prod(shape)
-        if _is_encoded_array(types):
-            return int(_decode_array(types, copy=False).size)
-    return fallback
-
-
 def _frame_table_values(
     meta: dict[str, Any], key: str, *, source: str | None = None
 ) -> list | np.ndarray | None:
@@ -281,9 +237,9 @@ def _frame_table_values(
     if values is None or isinstance(values, list):
         return values
     suffix = _source_suffix(source)
-    if _is_encoded_array(values):
+    if is_array(values):
         try:
-            return _decode_array(values, copy=False)
+            return decode_array(values, copy=False)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid encoded array for LMDB {key}{suffix}") from exc
     raise ValueError(f"Expected a list or encoded array for LMDB {key}{suffix}")
@@ -325,28 +281,6 @@ def _frame_table(
     if isinstance(values, np.ndarray):
         return values.astype(np.int32, copy=False)
     return np.fromiter(values, dtype=np.int32, count=len(values))
-
-
-def _scan_frame_nlocs(
-    nframes: int, env: lmdb.Environment, frame_format: str, fallback: int
-) -> np.ndarray:
-    """Retain missing keys in the plan so a draw reports the original absent frame."""
-    counts = np.empty(nframes, dtype=np.int32)
-    missing: list[int] = []
-    observed = 0
-    with env.begin() as txn:
-        for index in range(nframes):
-            raw = _read_optional_frame(txn, index, frame_format)
-            if raw is None:
-                missing.append(index)
-                continue
-            nloc = _frame_nloc(raw, fallback)
-            counts[index] = nloc
-            if observed == 0 and nloc > 0:
-                observed = nloc
-    if missing:
-        counts[missing] = observed or fallback
-    return counts
 
 
 def _group_positions_by_value(values: np.ndarray) -> dict[int, np.ndarray]:

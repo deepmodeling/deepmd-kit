@@ -3,6 +3,8 @@
 
 import logging
 import os
+import subprocess
+import sys
 from contextlib import (
     closing,
 )
@@ -41,6 +43,11 @@ from ....cases.data.lmdb import (
 )
 
 
+def _metadata(path: str) -> dict:
+    with lmdb.open(path, readonly=True, lock=False) as env, env.begin() as txn:
+        return msgpack.unpackb(txn.get(b"__metadata__"))
+
+
 def _merge_source(target: Path, *, reverse: bool = False, legacy: bool = False) -> str:
     """Reverse the signature table and leave a missing frame in the second input."""
     rows = [["energy"], ["force"]]
@@ -71,6 +78,52 @@ def _merge_source(target: Path, *, reverse: bool = False, legacy: bool = False) 
     return path
 
 
+def test_dpdata_import_order(tmp_path: Path) -> None:
+    """Importing dpdata must preserve byte-keyed arrays and mixed frame widths."""
+    sources = []
+    for width in (2, 3):
+        frame = water_frame(width)
+        types = (np.arange(width) % 2).astype(">i4")
+        frame["atom_types"] = {
+            b"nd": True,
+            b"type": types.dtype.str,
+            b"shape": types.shape,
+            b"data": types.tobytes(),
+        }
+        metadata = {
+            "nframes": 2,
+            "frame_idx_fmt": "d",
+            "type_map": ["O", "H"],
+        }
+        sources.append(write_lmdb(tmp_path / str(width), metadata, [frame] * 2))
+    script = """
+import sys
+from contextlib import closing
+if sys.argv[1] == "before":
+    import dpdata
+from deepmd.data.lmdb.merge import merge_lmdb
+from deepmd.data.lmdb.reader import LmdbDataReader
+if sys.argv[1] == "after":
+    import dpdata
+
+with closing(LmdbDataReader(sys.argv[2], None, batch_size="filter:2")) as reader:
+    assert reader.frame_nlocs.tolist() == [2, 2]
+output = merge_lmdb(sys.argv[2:4], sys.argv[4], map_size=1 << 22)
+with closing(LmdbDataReader(output, ["H", "O"])) as reader:
+    assert len(reader) == 4
+    assert reader.frame_nlocs.tolist() == [2, 2, 3, 3]
+    assert reader.frame_system_ids.tolist() == [0, 0, 1, 1]
+    assert reader.decode_batch([3, 0, 3])["atype"].tolist() == [
+        [1, 0, 1], [1, 0, -1], [1, 0, 1]
+    ]
+"""
+    for order in ("before", "after"):
+        subprocess.run(
+            [sys.executable, "-c", script, order, *sources, tmp_path / order],
+            check=True,
+        )
+
+
 def test_merge_unnamed_sources_preserves_type_identity(tmp_path: Path) -> None:
     def source(name: str, names: list[str], width: int = 2) -> str:
         frame = water_frame(width)
@@ -78,13 +131,14 @@ def test_merge_unnamed_sources_preserves_type_identity(tmp_path: Path) -> None:
         meta = {
             "nframes": 1,
             "frame_idx_fmt": "012d",
-            "system_info": {"natoms": [1] * width},
+            "system_info": [{"natoms": [1] * width, "nframes": 1, "start_idx": 0}],
         }
         return write_lmdb(tmp_path / name, meta, [frame])
 
     first = source("first", ["O", "H"])
     other = source("other", ["O", "H"])
     dst = merge_lmdb([first, other], str(tmp_path / "target"), map_size=1 << 22)
+    assert _metadata(dst)["system_info"] == {"natoms": [1, 1]}
     with closing(LmdbDataReader(dst, None)) as reader:
         assert reader.get_ntypes() == 2
         for i in range(2):
@@ -113,7 +167,7 @@ def test_bad_label_index_preserves_destination(tmp_path: Path) -> None:
     dst = _create_lmdb(str(tmp_path / "destination"), nframes=3)
     with pytest.raises(ValueError, match="frame_ids"):
         merge_lmdb([src], dst)
-    assert storage._read_metadata_of(dst)["nframes"] == 3
+    assert _metadata(dst)["nframes"] == 3
 
 
 def test_merge_label_availability(
@@ -133,7 +187,12 @@ def test_merge_label_availability(
             and "'000000000000'" in record.getMessage()
             for record in caplog.records
         )
-        assert ("label_availability" in storage._read_metadata_of(dst)) == (not legacy)
+        index = _metadata(dst).get("label_availability")
+        if legacy:
+            assert index is None
+        else:
+            assert index["signatures"] == [["energy"], ["force"]]
+            assert index["frame_ids"] == bytes([0, 1, 1, 0])
         with closing(LmdbDataReader(dst, ["H", "O"])) as reader:
             np.testing.assert_array_equal(reader.frame_nlocs, [6, 6, 3, 3])
             np.testing.assert_array_equal(reader.frame_system_ids, [0, 0, 1, 1])
@@ -258,6 +317,8 @@ def test_invalid_source_precedes_output_staging(
         ("energy", "Duplicate 'energy'"),
         ("forces", "frame 1.*second.*forces"),
         ("dtype", "frame 1.*second.*forces.*dtype name"),
+        ("shape", "frame 1.*second.*forces.*shape"),
+        ("origin", "frame 1.*second.*orig.*numeric array"),
         ("text", "frame 1.*second.*forces.*numeric array"),
         ("singular", "Singular LMDB cell"),
         ("axis", "Cartesian triples"),
@@ -295,6 +356,10 @@ def test_invalid_second_source_preserves_destination(
                 frame[fault]["data"] = frame[fault]["data"][:8]
             elif fault == "dtype":
                 frame["forces"]["type"] = None
+            elif fault == "shape":
+                frame["forces"]["shape"] = [-1, 3]
+            elif fault == "origin":
+                frame["orig"] = {"type": "S1", "data": b"bad"}
             elif fault == "text":
                 frame["forces"] = "corrupted"
             elif fault == "singular":
@@ -355,14 +420,9 @@ def test_merge_rejects_empty_or_unmatched_sources_without_damaging_destination(
 
     if mode == "wrong_format":
         missing = r"LMDB frame 0 \(key '0'\) not found in '.*bad_src'"
-        with closing(LmdbDataReader(src, ["O", "H"], batch_size=1)) as reader:
-            reader.add_data_requirements(
-                [DataRequirementItem("energy", 1)], select_fields=True
-            )
+        for reader in (LmdbDataReader, LmdbTestData):
             with pytest.raises(IndexError, match=missing):
-                reader.decode_batch([0])
-        with pytest.raises(IndexError, match=missing):
-            LmdbTestData(src, ["O", "H"], shuffle_test=False).get_test()
+                reader(src, ["O", "H"])
 
 
 def test_encoded_integer_tables_are_accepted(tmp_path: Path) -> None:
@@ -389,7 +449,7 @@ def test_encoded_integer_tables_are_accepted(tmp_path: Path) -> None:
         "coord"
     ].shape == (2, 18)
     dst = merge_lmdb([src], str(tmp_path / "merged"), map_size=1 << 22)
-    meta = storage._read_metadata_of(dst)
+    meta = _metadata(dst)
     assert meta["frame_nlocs"] == [6, 6]
     assert meta["frame_system_ids"] == [0, 1]
 
@@ -583,8 +643,6 @@ class TestMergeDestination:
 
     @pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
     def test_merge_preserves_junction_chain(self, tmp_path: Path) -> None:
-        import subprocess
-
         dst = tmp_path / "output"
         dst.mkdir()
         sentinel = dst / "sentinel"
@@ -695,14 +753,20 @@ class TestMergeDestination:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert dict(txn.cursor()) == original
 
+    @pytest.mark.parametrize("alias", [False, True])
     def test_active_destination_is_preserved(
-        self, tmp_path: Path, lmdb_dir: str
+        self, tmp_path: Path, lmdb_dir: str, alias: bool
     ) -> None:
         dst = str(tmp_path / "output")
         _create_lmdb(dst, nframes=2)
+        reader_path = Path(dst)
+        if alias:
+            reader_path = tmp_path / "reader"
+            reader_path.mkdir()
+            _symlink(reader_path / "data.mdb", Path(dst) / "data.mdb")
         with (
-            closing(LmdbDataReader(dst, ["O", "H"])),
+            closing(LmdbDataReader(str(reader_path), ["O", "H"])),
             pytest.raises(ValueError, match="open LMDB"),
         ):
             merge_lmdb([lmdb_dir], dst)
-        assert storage._read_metadata_of(dst)["nframes"] == 2
+        assert _metadata(dst)["nframes"] == 2

@@ -8,10 +8,12 @@ from dataclasses import (
 )
 
 import lmdb
-import msgpack
 
 from .availability import (
     _StoredAvailability,
+)
+from .codec import (
+    pack_record,
 )
 from .destination import (
     staged_lmdb,
@@ -21,9 +23,7 @@ from .source import (
 )
 from .storage import (
     _INT32_MAX,
-    _close_lmdb,
     _frame_key,
-    _open_lmdb,
 )
 
 log = logging.getLogger(__name__)
@@ -31,9 +31,8 @@ log = logging.getLogger(__name__)
 
 def _validate_merge_type_maps(sources: list[LmdbIndex]) -> list[str] | None:
     """Require identical source element order when copying raw type indices."""
-    expected = sources[0].source
-    for entry in sources[1:]:
-        source = entry.source
+    expected = sources[0]
+    for source in sources[1:]:
         if source.stored_types != expected.stored_types:
             reason = (
                 "mixed"
@@ -66,20 +65,17 @@ class _MergedFrames:
     atom_names: tuple[str, ...] | None = None
     frame_format = "012d"
 
-    def append_source(self, entry: LmdbIndex, dst_env: lmdb.Environment) -> None:
+    def append_source(self, source: LmdbIndex, dst_env: lmdb.Environment) -> None:
         """Copy existing records in key order and align their output indices."""
-        source = entry.source
-        src_env = _open_lmdb(source.path, sequential=True)
-        try:
-            with src_env.begin() as src_txn, dst_env.begin(write=True) as dst_txn:
-                self._copy(entry, src_txn, dst_txn)
-        finally:
-            _close_lmdb(source.path)
+        with (
+            source.transaction(sequential=True) as src_txn,
+            dst_env.begin(write=True) as dst_txn,
+        ):
+            self._copy(source, src_txn, dst_txn)
 
     def _copy(
-        self, entry: LmdbIndex, src_txn: lmdb.Transaction, dst_txn: lmdb.Transaction
+        self, source: LmdbIndex, src_txn: lmdb.Transaction, dst_txn: lmdb.Transaction
     ) -> None:
-        source = entry.source
         index = source.availability
         merged = self.availability
         remap = (
@@ -96,7 +92,7 @@ class _MergedFrames:
                 if len(missing_keys) < 5:
                     missing_keys.append(source.frame_key(i).decode())
                 continue
-            nloc, periodic, names = entry.frame_structure(raw, i)
+            nloc, periodic, names = source.frame_structure(raw, i)
             if names is not None:
                 if self.atom_names is not None and self.atom_names != names:
                     raise ValueError(
@@ -111,8 +107,8 @@ class _MergedFrames:
                 )
             self.periodic = periodic
             sid = self.system_offset
-            if entry.system_ids is not None:
-                sid += int(entry.system_ids[i])
+            if source.system_ids is not None:
+                sid += int(source.system_ids[i])
             if sid > _INT32_MAX:
                 raise ValueError(
                     f"LMDB frame_system_ids exceeds {_INT32_MAX} after merging "
@@ -153,7 +149,7 @@ class _MergedFrames:
             )
 
         self.system_offset += (
-            1 if entry.system_ids is None else int(entry.system_ids.max()) + 1
+            1 if source.system_ids is None else int(source.system_ids.max()) + 1
         )
 
 
@@ -200,8 +196,8 @@ def merge_lmdb(
     sources = [LmdbIndex.read(path) for path in src_paths]
     merged_type_map = _validate_merge_type_maps(sources)
     merged = _StoredAvailability.for_merge(
-        [entry.source.availability for entry in sources],
-        sum(entry.source.nframes for entry in sources),
+        [entry.availability for entry in sources],
+        sum(entry.nframes for entry in sources),
     )
 
     with staged_lmdb(src_paths, dst_path, map_size) as dst_env:
@@ -218,9 +214,6 @@ def merge_lmdb(
         merged_meta = {
             "nframes": nframes,
             "frame_idx_fmt": frames.frame_format,
-            "system_info": next(
-                (entry.system_info for entry in sources if entry.system_info), {}
-            ),
             "frame_nlocs": frames.nlocs,
             "frame_system_ids": frames.system_ids,
         }
@@ -228,11 +221,12 @@ def merge_lmdb(
             merged_meta["label_availability"] = merged.to_metadata(nframes)
         if merged_type_map is not None:
             merged_meta["type_map"] = merged_type_map
+        else:
+            # An unnamed source needs a type count. Its original frame ranges
+            # and per-system layout no longer describe the merged records.
+            merged_meta["system_info"] = {"natoms": sources[0].atoms_per_type}
         with dst_env.begin(write=True) as transaction:
-            transaction.put(
-                b"__metadata__",
-                msgpack.packb(merged_meta, use_bin_type=True),
-            )
+            transaction.put(b"__metadata__", pack_record(merged_meta))
 
     nloc_counts: dict[int, int] = {}
     for n in frames.nlocs:

@@ -17,7 +17,6 @@ from typing import (
     Any,
 )
 
-import msgpack
 import numpy as np
 
 from deepmd.data.batch import (
@@ -46,9 +45,10 @@ from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
 
-from .storage import (
-    _decode_value,
-    _is_encoded_array,
+from .codec import (
+    decode_value,
+    is_array,
+    unpack_record,
 )
 
 # LMDB key → DeePMD convention
@@ -275,8 +275,8 @@ def _resolve_frame_dtype(config: LmdbDecodeConfig, key: str) -> np.dtype:
 def _frame_source_available(frame: dict[str, Any], key: str) -> bool:
     """Resolve one frame's explicit or inferred source availability."""
     value = frame.get(key)
-    source_present = _is_encoded_array(value) or isinstance(
-        value, (np.ndarray, np.generic, int, float, bool)
+    source_present = is_array(value) or isinstance(
+        value, (np.generic, int, float, bool)
     )
     find_key = f"find_{key}"
     return source_present and bool(frame.get(find_key, True))
@@ -417,7 +417,7 @@ def validate_cells(
 
 def _decode_flag(key: str, value: Any, index: int, dataset: str) -> bool | float:
     """Decode one explicit availability flag or frame mask."""
-    flag = np.asarray(_decode_value(value, copy_arrays=False))
+    flag = np.asarray(decode_value(value, copy_arrays=False))
     if (
         flag.size != 1
         or flag.dtype.kind not in "biuf"
@@ -451,11 +451,7 @@ def _decode_fields(
     for_publication: bool = False,
 ) -> dict[str, Any]:
     """Unpack selected columns and map real atom indices into the model domain."""
-    record = msgpack.unpackb(raw, raw=False)
-    if not isinstance(record, dict):
-        raise ValueError(
-            f"Expected a mapping in LMDB frame {original_key} of {config.dataset}"
-        )
+    record = unpack_record(raw)
     frame = {}
     for source, value in record.items():
         if not isinstance(source, str):
@@ -463,9 +459,11 @@ def _decode_fields(
                 f"Invalid field name {source!r} in LMDB frame {original_key} of {config.dataset}"
             )
         if source in _RECORD_METADATA:
-            if for_publication and source == "atom_names":
+            if not for_publication:
+                continue
+            if source == "atom_names":
                 frame[source] = value
-            continue
+                continue
         key = config.source_names.get(source)
         if key is None:
             key = canonical_data_key(source)
@@ -488,7 +486,7 @@ def _decode_fields(
                 frame[key] = flag
         elif for_publication or selected is None or key in selected:
             try:
-                decoded = _decode_value(value, copy_arrays=copy_arrays)
+                decoded = decode_value(value, copy_arrays=copy_arrays)
                 if (
                     for_publication
                     and key in _STANDARD_LABELS

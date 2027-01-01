@@ -31,9 +31,6 @@ from deepmd.data.lmdb.sampling import (
     LmdbBatchSampler,
     _LmdbBatchPlan,
 )
-from deepmd.data.lmdb.storage import (
-    _read_metadata_of,
-)
 from deepmd.data.lmdb.validation import (
     LmdbTestData,
 )
@@ -96,8 +93,8 @@ def test_close_preserves_other_reader(path: str) -> None:
     assert second[0]["coord"].shape == (6, 3)
     with (
         mock.patch.object(
-            lmdb_source,
-            "_read_metadata_of",
+            lmdb_source.LmdbIndex,
+            "read",
             side_effect=RuntimeError("metadata unreadable"),
         ),
         pytest.raises(RuntimeError, match="metadata unreadable"),
@@ -116,7 +113,7 @@ def test_readahead_follows_the_access_pattern(path: str, tmp_path: Path) -> None
     train = _create_lmdb(str(tmp_path / "train"))
     test = _create_lmdb(str(tmp_path / "test"))
     with mock.patch.object(lmdb, "open", wraps=lmdb.open) as opened:
-        _read_metadata_of(path)
+        lmdb_source.LmdbIndex.read(path)
     assert opened.called
     assert all(call.kwargs["readahead"] for call in opened.call_args_list)
     with mock.patch.object(lmdb, "open", wraps=lmdb.open) as opened:

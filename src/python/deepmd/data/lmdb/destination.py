@@ -24,7 +24,7 @@ from .source import (
 )
 from .storage import (
     _is_lmdb_open,
-    _read_metadata,
+    read_snapshot,
 )
 
 
@@ -40,6 +40,7 @@ def _validate_destination(destination: Path, *, check_records: bool) -> None:
             entry.name not in {"data.mdb", "lock.mdb"}
             or entry.is_symlink()
             or not entry.is_file()
+            or entry.stat().st_nlink > 1
             for entry in destination.iterdir()
         )
         or not (destination / "data.mdb").is_file()
@@ -49,27 +50,16 @@ def _validate_destination(destination: Path, *, check_records: bool) -> None:
         raise ValueError(f"Cannot replace an open LMDB: {dst_path}")
     if not check_records:
         return
-    with (
-        lmdb.open(dst_path, readonly=True, lock=False, readahead=True) as env,
-        env.begin() as txn,
-    ):
-        meta = _read_metadata(txn)
-        index = LmdbIndex.from_metadata(dst_path, meta)
-        source = index.source
-        # An empty database has no identifiable frames. Only an absent table
-        # or the literal integer list written by the dataset writers can grant
-        # replacement of an existing destination.
-        if (
-            not source.nframes
-            or txn.stat()["entries"] != source.nframes + 1
-            or (index.nlocs is not None and not isinstance(meta["frame_nlocs"], list))
-        ):
+    with read_snapshot(dst_path, sequential=True) as (snapshot, txn):
+        source = LmdbIndex.from_transaction(dst_path, snapshot, txn)
+        # Empty databases and extra keys cannot be identified as dataset records.
+        if not source.nframes or txn.stat()["entries"] != source.nframes + 1:
             raise ValueError(f"Unexpected LMDB contents: {dst_path}")
         for i in range(source.nframes):
             raw = source.read_optional_frame(txn, i)
             if raw is None:
                 raise ValueError(f"Unexpected LMDB contents: {dst_path}")
-            index.frame_structure(raw, i)
+            source.frame_structure(raw, i)
 
 
 @contextmanager
