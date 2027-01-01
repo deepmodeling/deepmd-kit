@@ -997,13 +997,20 @@ class Trainer:
     @torch.compiler.disable
     def _optimizer_step(self) -> bool:
         """Unscale the global gradient and advance clocks only on a successful update."""
+        # A replicated gradient of zero counts as participation. A completely
+        # inactive parameter set leaves all optimizer and scaling clocks still.
+        if not any(p.grad is not None and p.numel() for p in self._step_parameters):
+            return False
         scaler = self.training_amp.scaler
         local = self._deferred_optimizer
-        # This choice must be independent of the local ZeRO partition. A
-        # skipped optimizer update still participates in every rank broadcast.
+        # The replicated gradient determines the decision before any rank
+        # selects its local optimizer partition.
         fused = scaler is not None and local is not None
         if scaler is not None and not fused:
-            scaler.unscale_(self.optimizer)
+            overflow = self.training_amp.unscale_(self._step_parameters)
+            self.training_amp.record_overflow(overflow)
+            if not self.training_amp.finish_update():
+                return False
         norm = scale = skip = None
         if local is not None:
             norm, scale = grad_norm_and_scale(
@@ -1012,20 +1019,17 @@ class Trainer:
                 loss_scale=self.training_amp.device_scale() if fused else None,
             )
             if fused:
-                skip = self.training_amp.record_norm(norm, scale)
+                # The fused optimizer consumes the combined scale in FP32.
+                overflow = ~torch.isfinite(norm) | ~torch.isfinite(scale.float())
+                skip = self.training_amp.record_overflow(overflow)
             local.set_next_grad_scale(scale, skip)
         elif self.gradient_max_norm > 0:
             norm = clip_grad_norm_(self._step_parameters, self.gradient_max_norm)
         try:
-            if scaler is None or fused:
-                self.optimizer.step()
-            else:
-                scaler.step(self.optimizer)
+            self.optimizer.step()
         finally:
             if scale is not None:
                 local.set_next_grad_scale(None)
-        if scaler is not None and not fused and not self.training_amp.update_scale():
-            return False
         if self.model_ema is not None:
             self.model_ema.update(skip)
         if fused and not self.training_amp.finish_update():

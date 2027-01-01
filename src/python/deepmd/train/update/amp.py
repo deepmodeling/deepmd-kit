@@ -22,6 +22,9 @@ from deepmd.execution.runtime.precision import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+    )
     from contextlib import (
         AbstractContextManager,
     )
@@ -40,10 +43,10 @@ class TrainingAmpPolicy:
         self.cutoff_step = 0
         self.dtype: torch.dtype | None = None
         self.scaler: torch.amp.GradScaler | None = None
-        self._scale = 1.0
+        self._amplifies_gradients = False
         self._status: torch.Tensor | None = None
         self._skip: torch.Tensor | None = None
-        self._norm_done: torch.cuda.Event | None = None
+        self._decision_ready: torch.cuda.Event | None = None
         mode = self._schedule.mode
         if mode is None:
             return
@@ -70,81 +73,94 @@ class TrainingAmpPolicy:
         if self.dtype is torch.float16:
             if self.scaler is None:
                 self.scaler = torch.amp.GradScaler("cuda")
-                self._scale = self.scaler.get_scale()
         else:
             self.scaler = None
 
     def restore(self, state: dict[str, Any] | None) -> None:
         """Restore the scale only when the resumed step uses FP16."""
         if state is not None and self.scaler is not None:
-            self._accept_scale(state["scale"])
-            self.scaler.load_state_dict({**state, "scale": self._scale})
+            scale = self._bounded_scale(state["scale"])
+            self.scaler.load_state_dict({**state, "scale": scale})
+            self._amplifies_gradients = scale < 1.0
 
     def device_scale(self) -> torch.Tensor:
         """Read the scale after GradScaler has initialized it on the loss device."""
         assert self.scaler is not None
         return self.scaler._check_scale_growth_tracker("unscale")[0]
 
-    def record_norm(self, norm: torch.Tensor, grad_scale: torch.Tensor) -> torch.Tensor:
-        """Queue the native scale update and publish the same-step overflow decision.
+    @torch.no_grad()
+    def unscale_(self, parameters: Iterable[torch.nn.Parameter]) -> torch.Tensor:
+        """Unscale the active gradients and return the device overflow flag.
 
-        The global norm includes every DDP gradient before ZeRO partitions the
-        parameters. Its predicate has a stable address for optimizer graph replay.
+        The loss and its gradients reside on one device. Gradients can have
+        different dtypes, each of which needs a separate multi-tensor launch.
+        The check precedes optimizer entry because even a suppressed fused
+        Adam update can allocate moment and clock tensors.
         """
+        scale = self.device_scale()
+        inverse = scale.double().reciprocal().float()
+        overflow = torch.zeros_like(scale)
+        groups: dict[torch.dtype, list[torch.Tensor]] = {}
+        for param in parameters:
+            if param.grad is not None and param.grad.numel():
+                groups.setdefault(param.grad.dtype, []).append(param.grad)
+        for gradients in groups.values():
+            torch._amp_foreach_non_finite_check_and_unscale_(
+                gradients, overflow, inverse
+            )
+        # The AMP kernel checks inputs before multiplying by the reciprocal.
+        # Only a scale below one can overflow an otherwise finite gradient.
+        if self._amplifies_gradients and groups:
+            peaks = [
+                peak
+                for gradients in groups.values()
+                for peak in torch._foreach_norm(gradients, float("inf"))
+            ]
+            if (overflow == 0) & ~torch.isfinite(torch.stack(peaks)).all():
+                raise FloatingPointError("Non-finite gradient after FP16 unscaling")
+        return overflow
+
+    def record_overflow(self, overflow: torch.Tensor) -> torch.Tensor:
+        """Advance the scale once and publish the decision for optimizer replay."""
         scaler = self.scaler
         assert scaler is not None
         if self._status is None:
             self._status = torch.empty(
                 2, device="cpu", dtype=torch.float32, pin_memory=True
             )
-            self._skip = torch.empty((), device=norm.device, dtype=torch.bool)
-            self._norm_done = torch.cuda.Event()
-        assert self._skip is not None and self._norm_done is not None
+            self._skip = torch.empty((), device=overflow.device, dtype=torch.bool)
+            self._decision_ready = torch.cuda.Event()
+        assert self._skip is not None and self._decision_ready is not None
         scale, growth = scaler._check_scale_growth_tracker("update")
-        # The optimizer consumes the combined multiplier in FP32. Its
-        # conversion can overflow even when the FP64 gradient norm is zero.
-        torch.logical_not(
-            torch.isfinite(norm) & torch.isfinite(grad_scale.float()), out=self._skip
-        )
-        # GradScaler.step would scan every gradient again, including on ranks
-        # that own only one optimizer shard. The norm already supplies its flag.
+        # Replay requires a stable predicate address across steps.
+        self._skip.copy_(overflow)
         torch._amp_update_scale_(
             scale,
             growth,
-            self._skip.float(),
+            overflow.float(),
             scaler.get_growth_factor(),
             scaler.get_backoff_factor(),
             scaler.get_growth_interval(),
         )
         scale.clamp_max_(_MAX_LOSS_SCALE)
         self._status.copy_(torch.stack((self._skip, scale)), non_blocking=True)
-        self._norm_done.record(torch.cuda.current_stream(norm.device))
+        self._decision_ready.record(torch.cuda.current_stream(overflow.device))
         return self._skip
 
     def finish_update(self) -> bool:
-        """Wait only for the norm record while optimizer and EMA work is in flight."""
-        assert self._norm_done is not None and self._status is not None
-        self._norm_done.synchronize()
+        """Read the overflow decision and validate the resulting scale together."""
+        assert self._decision_ready is not None and self._status is not None
+        self._decision_ready.synchronize()
         skip, scale = self._status.tolist()
-        self._accept_scale(scale)
+        self._amplifies_gradients = self._bounded_scale(scale) < 1.0
         return not skip
 
-    def update_scale(self) -> bool:
-        """Return whether the optimizer applied the update, reading the scale once."""
-        if self.scaler is None:
-            return True
-        self.scaler.update()
-        self.device_scale().clamp_max_(_MAX_LOSS_SCALE)
-        return self._accept_scale(self.scaler.get_scale())
-
-    def _accept_scale(self, value: float) -> bool:
+    @staticmethod
+    def _bounded_scale(value: float) -> float:
         limits = torch.finfo(torch.float32)
         if not limits.tiny <= value <= limits.max:
             raise FloatingPointError(f"Invalid FP16 loss scale {value}")
-        value = min(value, _MAX_LOSS_SCALE)
-        applied = value >= self._scale
-        self._scale = value
-        return applied
+        return min(value, _MAX_LOSS_SCALE)
 
     def applied(self) -> AbstractContextManager:
         """Expose the current precision through the training forward and pullback."""

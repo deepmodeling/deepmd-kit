@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
 )
@@ -50,6 +53,10 @@ from ...cases.paths import (
 from ...cases.training.config import (
     _make_config,
     se_a_water_model,
+)
+from ...cases.training.multitask import (
+    _descriptor_se_e2_a,
+    _make_multitask_config,
 )
 
 if TYPE_CHECKING:
@@ -117,7 +124,7 @@ def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @_CUDA
 def test_fp16_loss_scale_range() -> None:
-    """A finite zero norm cannot authorize an overflowing FP32 multiplier."""
+    """Backing off at the minimum scale fails before an optimizer step."""
     if torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 requires compute capability 7.0")
     policy = TrainingAmpPolicy("fp16", torch.device("cuda"))
@@ -132,18 +139,19 @@ def test_fp16_loss_scale_range() -> None:
         policy.restore({**state, "scale": tiny / 2})
     assert scaler.get_scale() == tiny
 
-    norm = torch.zeros((), device="cuda", dtype=torch.float64)
-    scaler.scale(norm)
-    scaler.update(new_scale=tiny / 4)
-    multiplier = policy.device_scale().double().reciprocal()
-    assert policy.record_norm(norm, multiplier)
+    x = torch.zeros((), device="cuda", requires_grad=True)
+    scaler.scale(x).backward()
+    x.grad.fill_(5.0)
+    with pytest.raises(FloatingPointError, match="after FP16 unscaling"):
+        policy.unscale_([x])
+    x.grad.fill_(float("inf"))
+    assert policy.record_overflow(policy.unscale_([x]))
     with pytest.raises(FloatingPointError, match="loss scale"):
         policy.finish_update()
 
 
 @_CUDA
-@pytest.mark.parametrize("fused", [False, True])
-def test_fp16_scale_saturation(fused: bool) -> None:
+def test_fp16_scale_saturation() -> None:
     """A saturated scale stays at the ceiling on success and backs off on overflow."""
     if torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 requires compute capability 7.0")
@@ -157,26 +165,44 @@ def test_fp16_scale_saturation(fused: bool) -> None:
     ceiling = scaler.get_scale()
     assert ceiling == 2.0**20 and state["scale"] == 2.0**122
     x = torch.zeros((), device="cuda", requires_grad=True)
-    optimizer = torch.optim.SGD([x], lr=1.0)
-    updates = 0
     for finite in (False, True, True, False):
-        optimizer.zero_grad(set_to_none=True)
+        x.grad = None
         scaler.scale(x * (1.0 if finite else float("inf"))).backward()
-        if fused:
-            policy.record_norm(x.grad.abs(), policy.device_scale().reciprocal())
-            applied = policy.finish_update()
-        else:
-            scaler.step(optimizer)
-            applied = policy.update_scale()
-            updates += int(finite)
-            assert x.item() == -updates
+        policy.record_overflow(policy.unscale_([x]))
+        applied = policy.finish_update()
+        if finite:
+            assert x.grad.item() == 1.0
         assert applied is finite
         assert scaler.get_scale() == (ceiling if finite else ceiling / 2)
 
 
 @_CUDA
+def test_fp16_frozen_task_preserves_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A frozen readout and shared backbone leave the other task untouched."""
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(_descriptor_se_e2_a)
+    config["model"]["shared_dict"]["my_descriptor"]["trainable"] = False
+    config["model"]["model_dict"]["model_1"]["fitting_net"]["trainable"] = False
+    config["training"].update(enable_amp="fp16", disp_training=False)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        scaler = trainer.training_amp.scaler
+        before = scaler.state_dict()
+        result = trainer.train_step(trainer.tasks["model_1"], 0)
+        assert not result.step_applied
+        assert trainer.scheduler.last_epoch == 0
+        assert not trainer.optimizer.state
+        assert scaler.state_dict() == before
+
+
+@_CUDA
 @pytest.mark.usefixtures("deterministic_reductions")
-def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("optimizer", ["AdamW", "HybridMuon"])
+def test_fp16_skip_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, optimizer: str
+) -> None:
     """An overflow consumes a batch while preserving weights, EMA and learning rate."""
     if torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 requires compute capability 7.0")
@@ -192,7 +218,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         gradient_max_norm=2.0,
         disp_avg=True,
     )
-    cfg["optimizer"] = {"type": "HybridMuon"}
+    cfg["optimizer"] = {"type": optimizer}
     for bound in ("start", "limit"):
         cfg["loss"].update({f"{bound}_pref_e": 0.001, f"{bound}_pref_f": 0.001})
     cfg = resolve_training(cfg)[0]
@@ -244,15 +270,13 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert trainer.training_amp.scaler.get_scale() < scale
     for param, initial in saved.items():
         torch.testing.assert_close(param, initial, atol=0, rtol=0)
-    for slot in trainer.optimizer.state.values():
-        for key in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
-            if key in slot:
-                assert not torch.count_nonzero(slot[key])
+    assert not trainer.optimizer.state
     torch.testing.assert_close(trainer.model_ema.shadow_params, shadow, atol=0, rtol=0)
     trainer.save_checkpoint(1)
     path = tmp_path / "model.ckpt-1.pt"
     state = torch.load(path, map_location="cpu", weights_only=True)
     assert state["scheduler_step"] == 0
+    assert not state["optimizer"]["state"]
     source = TrainingSource.load(restart_model=str(path))
     resumed = Trainer(*resolve_training(deepcopy(cfg), source))
     assert resumed.training_amp.scaler.state_dict() == state["grad_scaler"]
