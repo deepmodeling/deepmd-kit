@@ -5,8 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import hashlib
-import json
 from dataclasses import (
     dataclass,
     field,
@@ -32,15 +30,13 @@ from deepmd.data.fields import (
 )
 from deepmd.data.group import (
     bind_batches,
+    iter_data_sources,
 )
 from deepmd.data.paths import (
-    system_files,
+    source_snapshot,
 )
 from deepmd.data.samples import (
     make_stat_sampler,
-)
-from deepmd.data.sources import (
-    iter_test_systems,
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
@@ -156,35 +152,12 @@ class TrainingTask:
 
     @cached_property
     def validation_snapshot(self) -> str:
-        """Identify the validation sources used by both the sampler and rankings.
-
-        File status changes distinguish in-place rewrites that preserve size
-        and modification time. The LMDB lock follows reader activity, not
-        stored data. No frame values are needed for this comparison.
-        """
-        sources = [
-            system.system_path for system, _ in iter_test_systems(self.validation_data)
-        ]
-        revisions = []
-        for path in system_files(sources):
-            if path.name == "lock.mdb":
-                continue
-            try:
-                stat = path.stat()
-            except FileNotFoundError:
-                # Input protection also enumerates absent optional markers.
-                continue
-            revisions.append(
-                (
-                    str(path),
-                    stat.st_dev,
-                    stat.st_ino,
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                    stat.st_ctime_ns,
-                )
-            )
-        return hashlib.sha256(json.dumps(sorted(revisions)).encode()).hexdigest()
+        """Identify the sampler's retained sources without opening evaluation views."""
+        return source_snapshot(
+            path
+            for source in iter_data_sources(self.validation_data)
+            for path in source.iter_source_paths()
+        )
 
     def validate_batch(self, batch: dict[str, Any]) -> None:
         """Check the host data against this task before any device transfer."""

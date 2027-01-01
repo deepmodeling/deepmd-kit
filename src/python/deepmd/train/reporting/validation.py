@@ -36,9 +36,6 @@ from deepmd.data.fields import (
 from deepmd.data.sampling import (
     test_chunk_atoms,
 )
-from deepmd.data.sources import (
-    iter_test_systems,
-)
 from deepmd.device import (
     to_torch_tensor,
 )
@@ -148,7 +145,7 @@ class _ValidationBatches:
         self.model.eval()
         try:
             with self.matmul_precision.applied(training=False):
-                for system, _ in iter_test_systems(self.validation_data):
+                for system in self.validation_data.data_systems:
                     yield from self._windows(system)
         finally:
             self.model.train(was_training)
@@ -331,7 +328,7 @@ def build_full_validators(
             "Full validation requires `training.validation_data` to be configured."
         )
     distributed = dist.is_available() and dist.is_initialized()
-    sources = tuple(name for _, name in iter_test_systems(task.validation_data))
+    sources = tuple(system.source_name for system in task.validation_data.data_systems)
     included_types = task.model.atomic_model.contributing_types()
     report = task.loss.validation_profile.report(
         str(validating_params.get("validation_metric", "E:MAE")),

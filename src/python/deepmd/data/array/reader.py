@@ -103,7 +103,7 @@ class DeepmdData:
         self.source_index = source_index
         self._source = self._dataset.index[source_index]
         self.system_path = SystemPath(
-            str(self._dataset.paths[source_index]), set_prefix + ".*"
+            str(self._dataset.paths[source_index]), "deepmd", set_prefix + ".*"
         )
         self._set_names = [
             str(Path(self.source_name) / path.name) for path in self._source.set_paths

@@ -45,6 +45,9 @@ from deepmd.data.lmdb.validation import (
 from deepmd.data.lmdb.workers import (
     get_lmdb_num_workers,
 )
+from deepmd.data.paths import (
+    SystemPath,
+)
 
 if TYPE_CHECKING:
     from deepmd.data.dataset import (
@@ -260,6 +263,11 @@ class LmdbDataSystem:
         """Install a per-frame transform on the underlying reader."""
         self._batch_iterator.discard_prefetch()
         self._reader.set_frame_transform(transform)
+
+    def iter_source_paths(self) -> Iterator[SystemPath]:
+        """Yield the database once if the slot budget retains any frames."""
+        if self._reader.nframes:
+            yield SystemPath(self._reader.lmdb_path, "lmdb")
 
     def close(self) -> None:
         """Cancel prefetched work and release decoder processes."""

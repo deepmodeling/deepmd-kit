@@ -2,16 +2,25 @@
 """Selection, aggregation and reporting of full validation metrics."""
 
 import math
+from contextlib import (
+    closing,
+)
 from pathlib import (
     Path,
+)
+from unittest.mock import (
+    patch,
 )
 
 import numpy as np
 import pytest
 import torch
 
+from deepmd.data.lmdb.source import (
+    LmdbIndex,
+)
 from deepmd.data.sources import (
-    iter_test_systems,
+    DataSelection,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -55,6 +64,7 @@ from ...cases.data.columns import (
 )
 from ...cases.data.lmdb import (
     _array,
+    _create_lmdb_with_system_ids,
     write_lmdb,
 )
 from ...cases.models.dpa4c import (
@@ -82,8 +92,41 @@ def energy_model() -> torch.nn.Module:
     return model
 
 
-def test_full_validation_inherits_comparison_and_records_it(
+def test_validation_snapshot_uses_retained_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, energy_model: torch.nn.Module
+) -> None:
+    """Snapshotting the sampled split requires no second LMDB transaction."""
+    monkeypatch.chdir(tmp_path)
+    database = _create_lmdb_with_system_ids("valid.lmdb", [1, 1], [2, 3])
+    small, large = (
+        write_system(
+            tmp_path / str(n),
+            np.zeros(n, dtype=int),
+            [{"coord": np.zeros((1, n, 3))}],
+        )
+        for n in (2, 4)
+    )
+
+    def snapshot(*paths: str) -> str:
+        selection = DataSelection({"systems": list(paths), "batch_size": "filter:3"})
+        with closing(selection.open(["O", "H"], training=False)) as data:
+            task = TrainingTask(
+                "Default", energy_model, EnergyLoss(1.0), validation_data=data
+            )
+            with patch.object(LmdbIndex, "transaction", side_effect=AssertionError):
+                return task.validation_snapshot
+
+    retained = snapshot(small, database)
+    assert retained == snapshot(small, large, str(tmp_path / database))
+    assert retained != snapshot(small)
+    assert retained != snapshot(database)
+
+
+def test_full_validation_inherits_comparison_and_records_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    energy_model: torch.nn.Module,
+    request: pytest.FixtureRequest,
 ) -> None:
     """A missing virial changes neither observed values nor their normalization."""
     bias = energy_model.get_out_bias()
@@ -106,7 +149,8 @@ def test_full_validation_inherits_comparison_and_records_it(
             {**frame, "virials": _array(skew + 3.0)},
         ],
     )
-    ((data, _),) = iter_test_systems(path)
+    data = DataSelection({"systems": path}).open(None, training=False)
+    request.addfinalizer(data.close)
     loss = EnergyLoss(
         1.0,
         start_pref_e=0.0,
@@ -164,7 +208,7 @@ def test_full_validation_inherits_comparison_and_records_it(
     totals = merge_weighted_errors(live.compare(window) for window in live.batches)
     assert totals["mae_s"] == pytest.approx((0.002, 18))
     # A full report must not change how the original reader groups training labels.
-    assert len(list(data.iter_test(chunk_atoms=9))) == 1
+    assert len(list(data.data_systems[0].iter_test(chunk_atoms=9))) == 1
 
 
 def test_full_validation_checks_charge_before_ranking(tmp_path: Path) -> None:
@@ -185,6 +229,7 @@ def test_full_validation_checks_charge_before_ranking(tmp_path: Path) -> None:
         type_map=config["type_map"],
     )
     (Path(data) / "nopbc").touch()
+    data = DataSelection({"systems": data}).open(None, training=False)
     task = TrainingTask("Default", model, EnergyLoss(1.0), validation_data=data)
     task.conditions = tuple(get_additional_data_requirement(model))
     validators = build_full_validators(
@@ -227,6 +272,7 @@ def test_energy_ranking_with_exclusions(
         type_map=["O", "H", "C"],
     )
     (Path(data) / "nopbc").touch()
+    data = DataSelection({"systems": data}).open(None, training=False)
     for enabled in (False, True):
         loss = EnergyLoss(1.0, enable_atom_ener_coeff=enabled)
         task = TrainingTask("Default", energy_model, loss, validation_data=data)

@@ -492,7 +492,7 @@ class LmdbTestDataNlocView:
     @property
     def system_path(self) -> SystemPath:
         """Return the database shared by all atom-count groups."""
-        return SystemPath(self._inner.lmdb_path)
+        return SystemPath(self._inner.lmdb_path, "lmdb")
 
     def for_evaluation(
         self, requirements: list[DataRequirementItem]

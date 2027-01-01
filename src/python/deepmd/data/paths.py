@@ -5,6 +5,8 @@ from __future__ import (
     annotations,
 )
 
+import hashlib
+import json
 import os
 from dataclasses import (
     dataclass,
@@ -65,9 +67,10 @@ _SYSTEM_MARKERS = ("type.raw", "type_map.raw", "nopbc", "data.mdb")
 
 @dataclass(frozen=True)
 class SystemPath:
-    """A physical dataset location and the reader's set naming pattern."""
+    """A dataset location with its storage format and NPY set pattern."""
 
     path: str
+    format: DatasetFormat
     pattern: str = "set.*"
 
 
@@ -120,10 +123,12 @@ def system_files(
     Creating a marker, a set or an array column also changes the input. Only existing outputs can be hard
     links, so new destinations need no per-column metadata lookups.
     """
-    sources = dict.fromkeys(
-        source if isinstance(source, SystemPath) else SystemPath(str(source))
-        for source in systems
-    )
+    sources = [
+        source
+        if isinstance(source, SystemPath)
+        else SystemPath(str(source), "lmdb" if is_lmdb(str(source)) else "deepmd")
+        for source in dict.fromkeys(systems)
+    ]
     patterns = {source.pattern for source in sources}
     include_regular = outputs is None
     columns: dict[FileIdentity, list[Path]] = {}
@@ -143,11 +148,10 @@ def system_files(
             if resolved.exists():
                 include_regular = True
     for source in sources:
-        system = source.path
-        path = Path(system)
+        path = Path(source.path)
         if not path.is_dir():
             yield path
-        elif is_lmdb(system):
+        elif source.format == "lmdb":
             yield path / "data.mdb"
             yield path / "lock.mdb"
         else:
@@ -156,6 +160,34 @@ def system_files(
             yield from _array_inputs(
                 path, source.pattern, columns, include_regular=include_regular
             )
+
+
+def source_snapshot(systems: Iterable[SystemPath]) -> str:
+    """Identify the retained files without reading any frame values.
+
+    File status changes distinguish in-place rewrites that preserve size
+    and modification time. The LMDB lock follows reader activity.
+    """
+    revisions = []
+    for path in system_files(systems):
+        if path.name == "lock.mdb":
+            continue
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            # Input protection also enumerates absent optional markers.
+            continue
+        revisions.append(
+            (
+                str(path),
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+            )
+        )
+    return hashlib.sha256(json.dumps(sorted(revisions)).encode()).hexdigest()
 
 
 def _inside_lmdb(path: Path, root: Path) -> bool:

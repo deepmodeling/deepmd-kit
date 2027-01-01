@@ -42,6 +42,9 @@ from deepmd.data.dataset import (
 from deepmd.data.fields import (
     DataRequirementItem,
 )
+from deepmd.data.paths import (
+    SystemPath,
+)
 from deepmd.data.sampling import (
     compute_total_numb_batch,
     system_probabilities,
@@ -429,6 +432,11 @@ class DeepmdDataSystem:
         if not self.data_systems[systems[0]].pbc:
             batch["box"] = None
         return batch
+
+    def iter_source_paths(self) -> Iterator[SystemPath]:
+        """Yield the systems retained by the slot budget in source order."""
+        for system in self.data_systems:
+            yield system.system_path
 
     def close(self) -> None:
         """Release the underlying source files if this sampler owns the dataset."""
