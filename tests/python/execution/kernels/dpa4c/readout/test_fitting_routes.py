@@ -19,6 +19,9 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -29,9 +32,6 @@ from deepmd.execution.binding.compact import (
 from deepmd.execution.kernels.device.nv.readout import routes as route_tables
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 from deepmd.execution.kernels.matching.compact import (
     resolve_canonical_lower,

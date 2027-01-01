@@ -35,6 +35,9 @@ from deepmd.dpmodel.composition.terms.learned import (
 from deepmd.dpmodel.composition.terms.linear import (
     LinearEnergyAtomicModel,
 )
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    supports_compression_profile,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -49,9 +52,6 @@ from deepmd.execution.kernels.device.nv.readout.dpa4c import (
 )
 from deepmd.execution.kernels.dpa4c.availability import (
     cuda_shape_available,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    supports_compression_profile,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
     compressed_operator_arguments,

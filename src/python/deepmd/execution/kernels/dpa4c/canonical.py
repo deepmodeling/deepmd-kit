@@ -18,8 +18,8 @@ from typing import (
 
 import torch
 
-from deepmd.execution.kernels.dpa4c import (
-    profile,
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    supports_compression_profile,
 )
 from deepmd.execution.kernels.matching.composition import (
     fused_energy_force_enabled,
@@ -145,7 +145,7 @@ def _canonical_layout(
         return "the model excludes type pairs (pair_exclude_types)"
     if getattr(atomic_model, "atom_excl", None) is not None:
         return "the model excludes atom types (atom_exclude_types)"
-    if not profile.supports_compression_profile(descriptor):
+    if not supports_compression_profile(descriptor):
         return "the descriptor does not match a supported DPA4C compression profile"
     if parts.pair is not None and (
         parts.pair.precision != "float32"

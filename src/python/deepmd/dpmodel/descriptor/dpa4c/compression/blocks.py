@@ -38,15 +38,15 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    HEADS,
+    STATE_WIDTH,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.attention import (
     soft_saturate,
 )
 from deepmd.dpmodel.neighbor.environment.cutoff import (
     c3_envelope,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    HEADS,
-    STATE_WIDTH,
 )
 
 if TYPE_CHECKING:
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.execution.kernels.dpa4c.profile import (
+    from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
         DescriptorProfile,
     )
 

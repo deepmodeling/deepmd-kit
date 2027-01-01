@@ -4,23 +4,34 @@
 from collections.abc import (
     Iterator,
 )
+from contextlib import (
+    contextmanager,
+)
 
 import pytest
 
 
-@pytest.fixture
-def deterministic_reductions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+@contextmanager
+def ordered_reductions() -> Iterator[None]:
     """Fix the reference reduction order for numerical comparisons."""
     import torch
 
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     enabled = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
-    torch.use_deterministic_algorithms(True)
-    try:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
+        try:
+            yield
+        finally:
+            torch.use_deterministic_algorithms(enabled, warn_only=warn)
+
+
+@pytest.fixture
+def deterministic_reductions() -> Iterator[None]:
+    """Use ordered reductions throughout the test."""
+    with ordered_reductions():
         yield
-    finally:
-        torch.use_deterministic_algorithms(enabled, warn_only=warn)
 
 
 @pytest.fixture

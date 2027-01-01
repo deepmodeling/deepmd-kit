@@ -10,6 +10,9 @@ from typing import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -24,9 +27,6 @@ from deepmd.execution.kernels.dpa4c.readout import (
 )
 from deepmd.execution.kernels.dpa4c.selection import (
     resolve_fused_energy_force,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 from deepmd.execution.runtime.target import (
     backend_device_type,

@@ -4,25 +4,25 @@
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.features import (
+    _table_lookup,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    descriptor_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    _radial_knots,
+    _radial_tables,
+    build_compression_artifacts,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
 from deepmd.dpmodel.nn.state.module import (
     set_buffer,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
-    _table_lookup,
-)
 from deepmd.execution.kernels.dpa4c.selection import (
     bind_descriptor,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    _radial_knots,
-    _radial_tables,
-    build_compression_artifacts,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.compact_reference import (
     _check_canonical_against_reference,
@@ -338,6 +338,115 @@ def test_compression_info_matches_descriptor_cutoff() -> None:
         parent.load_state_dict({"0.compress_info": bad_tensor}, strict=False)
     torch.testing.assert_close(restored.compress_info, original_info, atol=0, rtol=0)
     assert restored._compression_scalars == original_scalars
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.parametrize("assign", [False, True])
+def test_partial_snapshot_preserves_the_grid_and_charge_state(assign: bool) -> None:
+    """A rejected update cannot modify tables, fixed state or derived edges."""
+
+    def snapshot(stride: float) -> torch.nn.ModuleList:
+        desc = _build_descriptor(
+            16,
+            radial_modes=2,
+            device="cpu",
+            add_chg_spin_ebd=True,
+            default_chg_spin=[2, 3],
+            **_CLAMP,
+        )
+        with torch.no_grad():
+            desc.charge_spin_embedding.network.layers[-1].w.fill_(0.5)
+        desc.enable_compression(0.5, table_stride_1=stride)
+        return torch.nn.ModuleList([desc])
+
+    parent = snapshot(0.25)
+    desc = parent[0]
+    original = {key: value.clone() for key, value in parent.state_dict().items()}
+    scalars = desc._compression_scalars
+    edges = desc.compress_contact_edges
+    data = desc.compress_data
+    graph, atype = _build_graph(desc, canonical=True)
+    before = desc.call_graph(graph, atype).invariant
+    replacement = snapshot(0.26)
+    replacement[0].apply_charge_state([0, 1])
+    state = replacement.state_dict()
+    longer = snapshot(0.24)
+    longer[0].apply_charge_state([0, 1])
+    malformed = replacement.state_dict()
+    del malformed["0.contact_clamp.edges"]
+    partial = replacement.state_dict()
+    for key in list(partial):
+        if key != "0.compress_pair_film":
+            del partial[key]
+    for invalid, error in (
+        ({"0.compress_info": state["0.compress_info"]}, "stride"),
+        ({"0.compress_info": longer[0].compress_info}, "extent"),
+        (longer.state_dict(), "compress_data"),
+        (malformed, "contact clamp"),
+        (partial, "charge state"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            parent.load_state_dict(invalid, strict=False, assign=assign)
+        torch.testing.assert_close(dict(parent.state_dict()), original, atol=0, rtol=0)
+        assert desc._compression_scalars == scalars
+        assert desc.compress_contact_edges is edges
+        assert desc.compress_data is data
+        assert desc.default_chg_spin == [2, 3]
+        torch.testing.assert_close(
+            desc.call_graph(graph, atype).invariant, before, atol=0, rtol=0
+        )
+
+    # An unrelated fragment can retain the source module metadata.
+    del partial["0.compress_pair_film"]
+    partial["0.compress_info"] = desc.compress_info.clone()
+    with torch.inference_mode():
+        parent.load_state_dict(partial, strict=False, assign=assign)
+    assert desc.default_chg_spin == [2, 3]
+    # A copy converts to the destination precision. Assignment preserves
+    # the source dtype, which must already match the compressed layout.
+    # PyTorch stores the assignment flag in the input module metadata.
+    # Give each load its own copy of that metadata.
+    assignment = replacement.state_dict()
+    assignment["0.compress_data"] = state["0.compress_data"].double()
+    with pytest.raises(ValueError, match="dtype"):
+        parent.load_state_dict(assignment, assign=True)
+    assert desc.default_chg_spin == [2, 3]
+    state["0.compress_data"] = assignment["0.compress_data"]
+    parent.load_state_dict(state)
+    assert desc.compress_data.dtype == torch.float32
+    assert desc.default_chg_spin == [0, 1]
+    assert desc._compression_scalars == replacement[0]._compression_scalars
+    torch.testing.assert_close(
+        desc.call_graph(graph, atype).invariant,
+        replacement[0].call_graph(graph, atype).invariant,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.cpu_ci
+def test_partial_snapshot_preserves_the_low_rank_expansion() -> None:
+    """A direct spline and its nonempty low-rank representation change together."""
+
+    def snapshot(stride: float) -> DescrptDPA4C:
+        desc = _build_descriptor(64, radial_modes=2, device="cpu")
+        _restrict_scalar_rank(desc, rank=8)
+        desc.enable_compression(0.5, table_stride_1=stride)
+        assert desc.compress_basis_matrix.numel()
+        return desc
+
+    desc = snapshot(0.05)
+    replacement = snapshot(0.0505)
+    state = replacement.state_dict()
+    radial = ("compress_info", "compress_data")
+    basis = ("compress_basis_table", "compress_basis_matrix")
+    for keys in (radial, basis, (basis[0],), (basis[1],), (*radial, basis[0])):
+        with pytest.raises(ValueError, match="low-rank"):
+            desc.load_state_dict({key: state[key] for key in keys}, strict=False)
+    update = {key: state[key] for key in (*radial, *basis)}
+    desc.load_state_dict(update, strict=False)
+    for key, value in update.items():
+        torch.testing.assert_close(getattr(desc, key), value, atol=0, rtol=0)
 
 
 @pytest.mark.cpu_ci

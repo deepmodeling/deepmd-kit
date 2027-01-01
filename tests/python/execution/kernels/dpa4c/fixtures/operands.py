@@ -13,20 +13,22 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    descriptor_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+    contact_edges_input,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-)
 from deepmd.execution.kernels.dpa4c.tables import (
     OperatorTables,
-    build_compression_artifacts,
     compressed_operator_arguments,
-    contact_edges_input,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.observations import (
     _require_cuda_shape,
@@ -203,22 +205,22 @@ def _arguments(
             stride = 0.002 if graph.edge_vec.is_cuda else 0.01
             artifacts = build_compression_artifacts(descriptor, stride=stride)
         tables = OperatorTables(
-            table=artifacts["data"],
-            basis_table=artifacts["basis_table"],
-            basis_matrix=artifacts["basis_matrix"],
-            pair_film=artifacts["pair_film"],
-            pair_mixing=artifacts["pair_mixing"],
-            type_embedding=artifacts["type_embedding"],
-            readout_matrices=artifacts["readout_matrices"],
-            coupling_meta=artifacts["coupling_meta"],
-            coupling_entry=artifacts["coupling_entry"],
-            coupling_value=artifacts["coupling_value"],
-            output_mean=artifacts["output_mean"],
-            output_inv_std=artifacts["output_inv_std"],
+            compress_data=artifacts["data"],
+            compress_basis_table=artifacts["basis_table"],
+            compress_basis_matrix=artifacts["basis_matrix"],
+            compress_pair_film=artifacts["pair_film"],
+            compress_pair_mixing=artifacts["pair_mixing"],
+            compress_type_embedding=artifacts["type_embedding"],
+            compress_readout_matrices=artifacts["readout_matrices"],
+            compress_coupling_meta=artifacts["coupling_meta"],
+            compress_coupling_entry=artifacts["coupling_entry"],
+            compress_coupling_value=artifacts["coupling_value"],
+            compress_output_mean=artifacts["output_mean"],
+            compress_output_inv_std=artifacts["output_inv_std"],
             spin=artifacts["spin_type"].new_empty(0) if spin is None else spin,
-            spin_pair=artifacts["spin_pair"],
-            spin_type=artifacts["spin_type"],
-            contact_edges=contact_edges_input(descriptor),
+            compress_spin_pair=artifacts["spin_pair"],
+            compress_spin_type=artifacts["spin_type"],
+            compress_contact_edges=contact_edges_input(descriptor),
         )
         scalars = (
             *(float(value) for value in artifacts["info"]),

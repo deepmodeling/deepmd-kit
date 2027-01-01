@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compiled DPA4C descriptor profiles and block dimensions."""
+"""DPA4C compression profiles and block dimensions."""
 
 from dataclasses import (
     dataclass,
@@ -59,7 +59,7 @@ def supports_compression_profile(descriptor: Any) -> bool:
 
 @dataclass(frozen=True)
 class DescriptorProfile:
-    r"""Describe every width the compiled operator derives from its inputs.
+    r"""Describe the widths of the compressed descriptor.
 
     Attributes
     ----------
@@ -96,13 +96,8 @@ class DescriptorProfile:
     basis: int
 
     @property
-    def state_width(self) -> int:
-        """Return the 32-byte aligned stride of the moments and both normalizers."""
-        return (self.moment_width + 2 + 7) // 8 * 8
-
-    @property
     def has_spin(self) -> bool:
-        """Return whether the compiled profile carries the spin families."""
+        """Return whether the compression profile carries the spin families."""
         return self.spin is not None
 
 
@@ -119,7 +114,7 @@ def _geometric_widths(
 
 @cache
 def bispectrum_layout(lmax: int, ranks: tuple[int, ...]) -> BispectrumLayout:
-    """Share the fixed angular coupling and probe layout across compiled profiles."""
+    """Share the fixed angular coupling and probe layout across compression profiles."""
     return build_bispectrum_layout(lmax, ranks)
 
 
@@ -128,10 +123,8 @@ def descriptor_profile(
     lmax: int,
     has_spin: bool = False,
     spin_mode: str = "orbit",
-    *,
-    output_width: int | None = None,
 ) -> DescriptorProfile:
-    """Derive every compiled width from the structural parameters.
+    """Derive the compressed descriptor widths from the structural parameters.
 
     The widths mirror ``Profile<Channels, Lmax, SpinMode>`` on the device side,
     so a mismatch is caught by the operator's own shape validation rather than
@@ -147,9 +140,6 @@ def descriptor_profile(
         Whether the native spin families are present.
     spin_mode
         Spin symmetry, either ``orbit`` or ``exchange``.
-    output_width
-        Calibration width that determines the spin symmetry when reading an
-        operator payload. The operator validates the complete layout.
 
     Returns
     -------
@@ -167,14 +157,7 @@ def descriptor_profile(
 
     spin = None
     if has_spin:
-        # Native payloads encode spin symmetry in the calibration width.
-        mode = "orbit" if output_width is not None else spin_mode
-        spin = SpinLayout(degree_channels, mode)
-        if (
-            output_width is not None
-            and output_width != geometric_width + spin.get_dim_out()
-        ):
-            spin = SpinLayout(degree_channels, "exchange")
+        spin = SpinLayout(degree_channels, spin_mode)
         moment_width += spin.moment_width
     return DescriptorProfile(
         channels=int(channels),

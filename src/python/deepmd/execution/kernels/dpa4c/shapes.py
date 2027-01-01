@@ -5,6 +5,7 @@ import torch
 
 from deepmd.execution.kernels.dpa4c.tables import (
     OperatorTables,
+    state_width,
 )
 
 
@@ -19,7 +20,7 @@ def descriptor_shapes(
     nodes = atype.shape[0]
     return (
         edge_vec.new_empty(nodes, profile.output_width, dtype=torch.float32),
-        edge_vec.new_empty(nodes, profile.state_width, dtype=torch.float32),
+        edge_vec.new_empty(nodes, state_width(profile), dtype=torch.float32),
     )
 
 

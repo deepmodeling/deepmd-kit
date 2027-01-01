@@ -12,10 +12,10 @@ from typing import (
 
 import torch
 
-from deepmd.execution.kernels.dpa4c import compact_ops  # noqa: F401
-from deepmd.execution.kernels.dpa4c import (
-    profile,
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    supports_compression_profile,
 )
+from deepmd.execution.kernels.dpa4c import compact_ops  # noqa: F401
 from deepmd.execution.kernels.dpa4c.reference import (
     pullback_operand,
 )
@@ -210,7 +210,7 @@ def dpa4c_canonical_compress_energy_force(
         operator specializes on, or the fused fitting operator cannot
         reproduce the fitting network.
     """
-    if not profile.supports_compression_profile(descriptor):
+    if not supports_compression_profile(descriptor):
         raise ValueError("model is not eligible for compact canonical DPA4C inference")
     blocks, cutoffs = _attention_arguments(descriptor, border)
     return torch.ops.deepmd.dpa4c_canonical_compress_energy_force(

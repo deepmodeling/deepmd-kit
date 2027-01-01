@@ -9,6 +9,15 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    SUPPORTED_CHANNELS,
+    SUPPORTED_LMAX,
+    descriptor_profile,
+    supports_compression_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    compression_ineligibility_reason,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -18,14 +27,8 @@ from deepmd.dpmodel.descriptor.representation.hybrid import (
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    SUPPORTED_CHANNELS,
-    SUPPORTED_LMAX,
-    descriptor_profile,
-    supports_compression_profile,
-)
 from deepmd.execution.kernels.dpa4c.tables import (
-    compression_ineligibility_reason,
+    operator_profile,
 )
 from deepmd.tensors.device import (
     default_device,
@@ -290,7 +293,7 @@ def test_compression_covers_the_spin_families() -> None:
         default_device()
     )
     assert supports_compression_profile(single)
-    profile = descriptor_profile(
+    profile = operator_profile(
         single.channels, single.lmax, has_spin=True, output_width=single.get_dim_out()
     )
     assert profile.spin is not None
@@ -318,7 +321,7 @@ def test_descriptor_profile_zero_width_collisions() -> None:
                     channels, lmax, has_spin=True, spin_mode=mode
                 )
                 widths.add(profile.output_width)
-                resolved = descriptor_profile(
+                resolved = operator_profile(
                     channels, lmax, has_spin=True, output_width=profile.output_width
                 )
                 assert resolved.spin is not None and resolved.spin.spin_mode == mode

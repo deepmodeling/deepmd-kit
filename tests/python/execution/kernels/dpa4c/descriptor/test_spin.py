@@ -7,6 +7,10 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    descriptor_profile,
+    supports_compression_profile,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -16,15 +20,14 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.dpmodel.nn.state.module import (
     set_buffer,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-    supports_compression_profile,
-)
 from deepmd.execution.kernels.dpa4c.reference import (
     from_graph,
 )
 from deepmd.execution.kernels.dpa4c.selection import (
     bind_descriptor,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    state_width,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.graphs import (
     _build_graph,
@@ -75,7 +78,7 @@ def test_empty_spin_graph_preserves_feature_axes(
         output, state = from_graph(graph.edge_vec, *arguments).forward()
     profile = descriptor_profile(channels, 2, True, spin_mode)
     assert output.shape == (0, profile.output_width)
-    assert state.shape == (0, profile.state_width)
+    assert state.shape == (0, state_width(profile))
     if device == "cuda":
         gradients = _descriptor_backward(
             torch.empty_like(output), state, graph.edge_vec, *arguments

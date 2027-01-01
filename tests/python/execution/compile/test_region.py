@@ -4,16 +4,20 @@ from __future__ import (
 )
 
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 import torch
 
+from deepmd import (
+    execution,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.dpmodel import (
     build,
-)
-from deepmd.dpmodel.composition.evaluation.outputs import (
-    evaluate_property,
 )
 from deepmd.dpmodel.definition.presets import (
     expand_model_preset,
@@ -48,6 +52,14 @@ from tests.python.execution.graph_inputs.differentiable import (
     _h3,
     _ser_model,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.descriptor.representation.features import (
+        GraphFeatures,
+    )
+    from deepmd.execution.binding.evaluator import (
+        Evaluator,
+    )
 
 
 def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
@@ -200,11 +212,13 @@ def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
         torch.testing.assert_close(res_c.force, res_e.force)
         assert not res_c.force.requires_grad
 
-    # Property readout with differentiable fparam and inference_mode -> enable_grad switch.
-    pcfg = expand_model_preset(
+
+def test_compiled_property_readout() -> None:
+    """A cached property graph reads live calibration and preserves input gradients."""
+    cfg = expand_model_preset(
         {
             "preset": "dpa4c-nano-v20261111",
-            "type_map": ["H"],
+            "type_map": ["H", "O", "C"],
             "descriptor": {"rcut": 4.0, "precision": "float64", "seed": 42},
             "fitting_net": {
                 "type": "property",
@@ -216,43 +230,99 @@ def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
             },
         }
     )
-    pmodel = build(pcfg).cpu().train()
-    learned = pmodel.atomic_model
-    pbatch = build_batch_graph(pmodel, "dense", coord, atype, None, None)
-    pregion = CompiledRegion(_fx_identity)
-    desc0 = torch.randn(3, learned.descriptor.get_dim_out(), dtype=torch.float64)
-    fp0 = torch.tensor([[0.4]], dtype=torch.float64)
-    for mode in ("inference", "no_grad", "grad"):
-        ctx = (
-            torch.inference_mode()
-            if mode == "inference"
-            else (torch.no_grad() if mode == "no_grad" else torch.enable_grad())
+    model = build(cfg).cpu().train()
+    learned = model.atomic_model
+    positions = torch.arange(12, dtype=torch.float64).reshape(2, 2, 3) / 5
+    types = torch.tensor([[0, 1], [-1, 2]])
+    live = types >= 0
+    fp = positions.new_tensor([[0.4], [-0.25]], requires_grad=True)
+    frames = AtomicFrames(positions, types, conditions={"fparam": fp})
+    target = execution.Target(positions.device)
+    features = execution.Request(
+        features=("descriptor",), feature_gradients=("descriptor",)
+    )
+    describe = execution.bind(model, features, target)
+    descriptor = describe(AtomicFrames(positions, types))["descriptor"]
+
+    # Each physical site has a distinct type, so the derivative of its additive
+    # offset is exactly the derivative with respect to its descriptor row.
+    backbone = learned.descriptor
+    backbone.offset = torch.nn.Parameter(positions.new_zeros(4, descriptor.shape[-1]))
+
+    def shift(
+        module: torch.nn.Module, args: tuple[Any, ...], values: GraphFeatures
+    ) -> GraphFeatures:
+        return values._replace(invariant=values.invariant + module.offset[args[1]])
+
+    learned.out_std[0] = positions.new_tensor([[2, 1], [1, 3], [4, 2]])
+    hidden, output = learned.fitting_net.nets[0].layers
+    inputs = torch.cat((descriptor, fp[:, None].expand(-1, 2, -1)), dim=-1)
+    raw = torch.tanh(inputs @ hidden.w + hidden.b) @ output.w + output.b
+    sites = torch.where(live[..., None], raw * learned.out_std[0, types], 0.0)
+    names = ("atom_property", "property")
+    captures = []
+    calls = []
+
+    def capture(graph: torch.fx.GraphModule, **kwargs: Any) -> torch.fx.GraphModule:
+        training = kwargs["training"]
+        captures.append(training)
+        graph.register_forward_hook(lambda *args: calls.append(training))
+        return graph
+
+    def bind(gradients: tuple[str, ...]) -> tuple[Evaluator, Evaluator]:
+        request = execution.Request(names, parameter_gradients=gradients)
+        eager = execution.bind(model, request, target, graph_method="dense")
+        compiled = execution.bind(
+            model, request, target, graph_method="dense", compile=True
         )
-        with ctx:
-            de = desc0.clone().requires_grad_(mode == "grad")
-            fe = fp0.clone().requires_grad_(mode == "grad")
-            re = evaluate_property(
-                learned, de, pbatch.graph, pbatch.atype, pbatch.atype >= 0, fe, None
+        compiled.executor._compiler = capture
+        return eager, compiled
+
+    def check(eager: Evaluator, compiled: Evaluator) -> None:
+        count = len(calls)
+        for evaluate in (eager, compiled):
+            result = evaluate(frames)
+            assert tuple(result) == names
+            torch.testing.assert_close(result.valid("atom_property"), live)
+            torch.testing.assert_close(result.contributions("property"), live)
+            torch.testing.assert_close(result["atom_property"], sites)
+            torch.testing.assert_close(result["property"], sites.sum(1))
+            assert result["property"].requires_grad == torch.is_grad_enabled()
+        assert len(calls) > count
+        assert calls[-1] == torch.is_grad_enabled()
+
+    prediction = bind(())
+    for context in (torch.inference_mode(), torch.no_grad()):
+        with context:
+            check(*prediction)
+    assert captures == [False]
+
+    with torch.enable_grad(), backbone.register_forward_hook(shift):
+        eager, compiled = bind(names)
+        check(eager, compiled)
+        assert captures[-1]
+        weights = (fp, backbone.type_embedding.adam_type_embedding, hidden.w, output.w)
+        expected = torch.autograd.grad(sites.square().sum(), (descriptor, *weights))
+        assert all(g.abs().max() > 0 for g in expected)
+        for evaluate in (eager, compiled):
+            value = evaluate(frames)["atom_property"]
+            offsets, *gradients = torch.autograd.grad(
+                value.square().sum(), (backbone.offset, *weights)
             )
-            dc = desc0.clone().requires_grad_(mode == "grad")
-            fc = fp0.clone().requires_grad_(mode == "grad")
-            rc = evaluate_property(
-                learned,
-                dc,
-                pbatch.graph,
-                pbatch.atype,
-                pbatch.atype >= 0,
-                fc,
-                None,
-                compiler=pregion,
-            )
-        for k in re:
-            torch.testing.assert_close(rc[k], re[k])
-        if mode == "grad":
-            name = learned.fitting_net.var_name
-            ge = torch.autograd.grad(re[name].square().sum(), (de, fe))
-            gc = torch.autograd.grad(rc[name].square().sum(), (dc, fc))
-            torch.testing.assert_close(gc, ge)
+            torch.testing.assert_close(offsets[:3], expected[0][live])
+            torch.testing.assert_close(gradients, list(expected[1:]))
+
+    # Replacing the buffer must affect the cached prediction without recapture.
+    learned.out_bias = positions.new_tensor([[[1, -2], [4, 1], [-1, 3]]])
+    sites = sites + torch.where(live[..., None], learned.out_bias[0, types], 0.0)
+    count = len(captures)
+    with torch.no_grad():
+        check(*prediction)
+    assert len(captures) == count
+
+    single = execution.bind(model, execution.Request(("property",)), target)(frames)
+    assert tuple(single) == ("property",)
+    torch.testing.assert_close(single["property"], sites.sum(1))
 
 
 def test_hooks_and_custom_long_range_require_joint_trace() -> None:

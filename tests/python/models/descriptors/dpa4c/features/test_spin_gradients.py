@@ -5,6 +5,9 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    supports_compression_profile,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -13,9 +16,6 @@ from deepmd.dpmodel.neighbor.local.graph import (
 )
 from deepmd.execution.geometry.frames import (
     forward_graph,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    supports_compression_profile,
 )
 from deepmd.execution.search.dense import (
     build_neighbor_graph,

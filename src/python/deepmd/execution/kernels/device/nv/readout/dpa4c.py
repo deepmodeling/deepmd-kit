@@ -29,15 +29,17 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.features import (
+    compressed_features,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    supports_compression_profile,
+)
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
 )
 from deepmd.execution.kernels.dpa4c import (
     availability,
-    profile,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
-    compressed_features,
 )
 from deepmd.execution.kernels.dpa4c.shapes import (
     backward_shapes,
@@ -133,7 +135,7 @@ def all_shapes_available() -> bool:
 def graph_layout_supported(descriptor: Any) -> bool:
     """Check whether a single reduction can evaluate the frozen tables."""
     return (
-        profile.supports_compression_profile(descriptor)
+        supports_compression_profile(descriptor)
         and not descriptor.has_message_passing()
         and not descriptor.has_additive_energy()
     )

@@ -6,20 +6,23 @@ import dataclasses
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    descriptor_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-)
 from deepmd.execution.kernels.dpa4c.reference import (
     from_graph,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
+    state_width,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.graphs import (
     _build_graph,
@@ -92,7 +95,7 @@ def test_forward_backward_parity(
     output, state = torch.ops.deepmd.dpa4c_graph_compress(edge, *arguments)
     assert state.shape == (
         atype.numel(),
-        descriptor_profile(channels, lmax).state_width,
+        state_width(descriptor_profile(channels, lmax)),
     )
     reference_edge = edge.detach().requires_grad_(True)
     reference = from_graph(reference_edge, *arguments).descriptor()

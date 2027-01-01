@@ -8,15 +8,15 @@ from typing import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+    contact_edges_input,
+)
 from deepmd.execution.kernels.device.nv.readout.dpa4c import (
     dpa4c_graph_compress,
 )
 from deepmd.execution.kernels.dpa4c.reference import (
     from_graph,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
-    contact_edges_input,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.graphs import (
     _build_graph,

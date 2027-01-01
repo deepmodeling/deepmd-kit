@@ -12,6 +12,9 @@ from typing import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -20,9 +23,6 @@ from deepmd.execution.kernels.dpa4c.reference import (
 )
 from deepmd.execution.kernels.dpa4c.selection import (
     bind_descriptor,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 from tests.cases.model_inputs.dpa4c import (
     activate_blocks,
@@ -55,6 +55,9 @@ from tests.python.execution.kernels.dpa4c.fixtures.operands import (
     _build_descriptor,
     _energy_fitting,
     _fused_arguments,
+)
+from tests.support.pytest.numerics import (
+    ordered_reductions,
 )
 
 pytestmark = pytest.mark.usefixtures("kernel_device")
@@ -189,14 +192,17 @@ def test_further_blocks_match_the_uncompressed_model(
         ).invariant
         return fitting.call_graph(node_descriptor, atype)[fitting.var_name]
 
-    # Zero-initialized maps leave the first block unchanged.
-    with torch.no_grad():
-        first_energy = uncompressed(neighbor_graph.edge_vec).sum().double()
-    activate_blocks(descriptor, seed=97)
-    edge_vec = neighbor_graph.edge_vec.detach().requires_grad_(True)
-    atom_energy = uncompressed(edge_vec)
-    energy = atom_energy.detach().sum().double()
-    derivatives = _energy_derivatives(neighbor_graph, edge_vec, atom_energy)
+    # Unordered FP32 moment sums in dense rows can vary by more than the
+    # interpolation tolerance. Fix only the uncompressed reference order.
+    with ordered_reductions():
+        # Zero-initialized maps leave the first block unchanged.
+        with torch.no_grad():
+            first_energy = uncompressed(neighbor_graph.edge_vec).sum().double()
+        activate_blocks(descriptor, seed=97)
+        edge_vec = neighbor_graph.edge_vec.detach().requires_grad_(True)
+        atom_energy = uncompressed(edge_vec)
+        energy = atom_energy.detach().sum().double()
+        derivatives = _energy_derivatives(neighbor_graph, edge_vec, atom_energy)
 
     descriptor._set_compression(build_compression_artifacts(descriptor))
     fused = _check_fused(descriptor, fitting, graph, atype, clamped, monkeypatch)

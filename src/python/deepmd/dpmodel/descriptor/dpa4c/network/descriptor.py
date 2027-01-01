@@ -64,6 +64,12 @@ from deepmd.dpmodel.definition.precision import (
 from deepmd.dpmodel.definition.versions import (
     check_version_compatibility,
 )
+from deepmd.dpmodel.descriptor.dpa4c.compression import (
+    tables,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.features import (
+    compressed_features,
+)
 from deepmd.dpmodel.descriptor.dpa4c.embedding.charge_state import (
     ChargeStateEmbedding,
 )
@@ -734,10 +740,6 @@ class DescrptDPA4C(BaseDescriptor):
             charge conditioned with neither ``charge_spin`` nor a default.
         """
         if self.compress and not return_l1 and type_embedding is None:
-            from deepmd.execution.kernels.dpa4c.reference import (
-                compressed_features,
-            )
-
             bind_model_charge_spin(self, graph.n_node.shape[0], charge_spin)
             raw_spin = None if self.spin is None else self.require_spin(spin)
             exchange = None if comm_dict is None else comm_dict.exchange
@@ -1911,11 +1913,9 @@ class DescrptDPA4C(BaseDescriptor):
         )
 
         if self.compress:
-            from deepmd.execution.kernels.dpa4c.tables import (
-                output_calibration,
+            mu, inv_std = tables.output_calibration(
+                self, self.compress_output_mean.device
             )
-
-            mu, inv_std = output_calibration(self, self.compress_output_mean.device)
             set_buffer(self, "compress_output_mean", mu)
             set_buffer(self, "compress_output_inv_std", inv_std)
 
@@ -2459,12 +2459,8 @@ class DescrptDPA4C(BaseDescriptor):
 
     def _load_compression(self, compression: dict) -> None:
         """Restore the compressed payload on the descriptor's device."""
-        from deepmd.execution.kernels.dpa4c.tables import (
-            validate_compression_layout,
-        )
-
         artifacts = self._compression_variables(compression)
-        validate_compression_layout(self, artifacts)
+        tables.validate_compression_layout(self, artifacts)
         self._set_compression(artifacts)
 
     # === Common descriptor ABI ===
@@ -2693,10 +2689,6 @@ class DescrptDPA4C(BaseDescriptor):
 
     def _cache_compression_tables(self) -> None:
         """Derive operator scalars and contact edges from the current snapshot."""
-        from deepmd.execution.kernels.dpa4c.tables import (
-            contact_edges_input,
-        )
-
         self._compression_scalars = (
             *self.compress_info.detach().cpu().tolist(),
             0.0 if self.contact_clamp is None else float(self.contact_clamp.inner),
@@ -2705,7 +2697,7 @@ class DescrptDPA4C(BaseDescriptor):
             set_buffer(
                 self,
                 "compress_contact_edges",
-                contact_edges_input(self),
+                tables.contact_edges_input(self),
                 persistent=False,
             )
 
@@ -2718,17 +2710,13 @@ class DescrptDPA4C(BaseDescriptor):
         **kwargs: Any,
     ) -> None:
         if self.compress:
-            from deepmd.execution.kernels.dpa4c.tables import (
-                validate_compression_layout,
-            )
-
-            validate_compression_layout(self, state_dict, prefix + "compress_")
-            # Without snapshot metadata the configured condition must match
-            # the tables. It cannot be inferred from a learned projection.
-            if "default_chg_spin" in local_metadata:
-                self.default_chg_spin = validate_charge_state(
-                    local_metadata["default_chg_spin"]
+            if self.contact_clamp is not None:
+                self.contact_clamp.validate_state_dict(
+                    state_dict, prefix + "contact_clamp."
                 )
+            self.default_chg_spin = tables.validate_compression_update(
+                self, state_dict, prefix, local_metadata
+            )
         # The angular reduction uses broadcasting and needs no stored gather
         # indices. Accept checkpoints containing these derived tables.
         for name in ("angular_channel_index", "angular_harmonic_index"):
@@ -2790,25 +2778,16 @@ class DescrptDPA4C(BaseDescriptor):
         """Return the folded constants in the order produced by the charge encoder."""
         if not self.compress or self.charge_spin_embedding is None:
             return ()
-        from deepmd.execution.kernels.dpa4c.tables import (
-            CHARGE_STATE_ARTIFACTS,
-        )
-
         return tuple(
-            getattr(self, f"compress_{name}") for name in CHARGE_STATE_ARTIFACTS
+            getattr(self, f"compress_{name}") for name in tables.CHARGE_STATE_ARTIFACTS
         )
 
     def rebuild_charge_state(
         self, charge_spin: torch.Tensor
     ) -> tuple[torch.Tensor, ...]:
         """Compute the tables in charge_state_constants order on the target device."""
-        from deepmd.execution.kernels.dpa4c.tables import (
-            CHARGE_STATE_ARTIFACTS,
-            charge_state_artifacts,
-        )
-
-        artifacts = charge_state_artifacts(self, charge_spin)
-        return tuple(artifacts[name] for name in CHARGE_STATE_ARTIFACTS)
+        artifacts = tables.charge_state_artifacts(self, charge_spin)
+        return tuple(artifacts[name] for name in tables.CHARGE_STATE_ARTIFACTS)
 
     @torch.inference_mode(False)
     @torch.no_grad()
@@ -2844,11 +2823,7 @@ class DescrptDPA4C(BaseDescriptor):
                 "This DPA4C was not built with `add_chg_spin_ebd`, so it has "
                 "no charge state to apply."
             )
-        from deepmd.execution.kernels.dpa4c.tables import (
-            build_charge_state_artifacts,
-        )
-
-        state, artifacts = build_charge_state_artifacts(self, charge_spin)
+        state, artifacts = tables.build_charge_state_artifacts(self, charge_spin)
         for name, value in artifacts.items():
             set_buffer(self, f"compress_{name}", value)
         self.default_chg_spin = state
@@ -2878,11 +2853,7 @@ class DescrptDPA4C(BaseDescriptor):
 
     def validate_compression(self) -> None:
         """Check the descriptor profile and charge state before building tables."""
-        from deepmd.execution.kernels.dpa4c.tables import (
-            compression_ineligibility_reason,
-        )
-
-        reason = compression_ineligibility_reason(self)
+        reason = tables.compression_ineligibility_reason(self)
         if reason is not None:
             raise CompressionUnavailable(reason)
 
@@ -2912,13 +2883,9 @@ class DescrptDPA4C(BaseDescriptor):
     @torch.inference_mode(False)
     @torch.no_grad()
     def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
-        from deepmd.execution.kernels.dpa4c.tables import (
-            build_compression_artifacts,
-        )
-
         return partial(
             self._freeze_compression,
-            build_compression_artifacts(self, settings.stride_1),
+            tables.build_compression_artifacts(self, settings.stride_1),
         )
 
     @torch.inference_mode(False)

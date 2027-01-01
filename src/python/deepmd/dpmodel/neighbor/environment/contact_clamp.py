@@ -619,9 +619,8 @@ class ContactClamp(Module):
         )
         self.edges.copy_(self.edges_of(self.contacts).to(dtype=self.edges.dtype))
 
-    def _load_from_state_dict(
-        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
-    ) -> None:
+    def validate_state_dict(self, state_dict: dict, prefix: str) -> None:
+        """Validate the entire optional contact record before a parent binds it."""
         # An unbridged source has neither tensor. The target retains its
         # initial clamp only when the entire record is absent.
         edges_key, contacts_key = prefix + "edges", prefix + "contacts"
@@ -630,26 +629,33 @@ class ContactClamp(Module):
             raise ValueError(
                 f"Incomplete contact clamp state: missing {missing_key!r}."
             )
-        if contacts_key not in state_dict:
-            state_dict[edges_key] = self.edges.detach().clone()
-            state_dict[contacts_key] = self.contacts.detach().clone()
-        else:
+        if contacts_key in state_dict:
             self._check_record(state_dict[edges_key], state_dict[contacts_key])
-        # A record of another support, such as that of a model fine-tuned with
-        # a different ``bridging_support``, keeps its smallest contacts: it is
-        # cut to the K smallest or padded with unfilled slots, and the edges
-        # follow from it.
-        contacts = state_dict[contacts_key]
-        if contacts.shape[-1] != self.support:
-            kept = contacts[..., : self.support]
-            missing = self.support - kept.shape[-1]
-            if missing > 0:
-                kept = torch.cat(
-                    [kept, kept.new_full((*kept.shape[:-1], missing), float("inf"))],
-                    dim=-1,
+
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        self.validate_state_dict(state_dict, prefix)
+        edges_key, contacts_key = prefix + "edges", prefix + "contacts"
+        # An assigned tensor outlives the caller's inference mode. Keep
+        # synthesized records writable for subsequent ordinary copy loads.
+        with torch.inference_mode(False):
+            if contacts_key not in state_dict:
+                state_dict[edges_key] = self.edges.detach().clone()
+                state_dict[contacts_key] = self.contacts.detach().clone()
+            # A record of another support, such as that of a model fine-tuned with
+            # a different ``bridging_support``, keeps its smallest contacts: it is
+            # cut to the K smallest or padded with unfilled slots, and the edges
+            # follow from it.
+            contacts = state_dict[contacts_key]
+            if contacts.shape[-1] != self.support:
+                kept = contacts[..., : self.support]
+                missing = self.support - kept.shape[-1]
+                if missing > 0:
+                    padding = kept.new_full((*kept.shape[:-1], missing), float("inf"))
+                    kept = torch.cat([kept, padding], dim=-1)
+                state_dict[contacts_key] = kept
+                state_dict[edges_key] = self.edges_of(kept.to(torch.float64)).to(
+                    dtype=self.edges.dtype
                 )
-            state_dict[contacts_key] = kept
-            state_dict[edges_key] = self.edges_of(kept.to(torch.float64)).to(
-                dtype=self.edges.dtype
-            )
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

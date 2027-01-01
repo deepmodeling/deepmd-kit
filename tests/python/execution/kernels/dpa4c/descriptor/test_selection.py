@@ -10,6 +10,12 @@ from typing import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
+    supports_compression_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    build_compression_artifacts,
+)
 from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.device.nv.readout.dpa4c import (
     all_shapes_available,
@@ -20,15 +26,9 @@ from deepmd.execution.kernels.device.nv.readout.dpa4c import (
 from deepmd.execution.kernels.dpa4c.availability import (
     cuda_shape_available,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    supports_compression_profile,
-)
 from deepmd.execution.kernels.dpa4c.selection import (
     bind_descriptor,
     resolve_fused_energy_force,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.graphs import (
     _build_graph,
