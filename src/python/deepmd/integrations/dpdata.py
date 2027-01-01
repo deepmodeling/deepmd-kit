@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""dpdata driver."""
+"""Label fixed-composition dpdata systems in their original atom order."""
 
 # Derived from https://github.com/deepmodeling/dpdata/blob/18a0ed5ebced8b1f6887038883d46f31ae9990a4/dpdata/plugins/deepmd.py#L361-L443
 # under LGPL-3.0-or-later license.
-from contextlib import (
-    ExitStack,
+from __future__ import (
+    annotations,
 )
+
+import weakref
 from copy import (
     deepcopy,
 )
@@ -16,18 +18,27 @@ from typing import (
 import dpdata
 import numpy as np
 
+from deepmd.integrations import (
+    check_potential_outputs,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
+
 if TYPE_CHECKING:
     from pathlib import (
         Path,
     )
 
+    import torch
+
     from deepmd.infer import (
-        DeepPot,
+        Session,
     )
 
 
-_REQUIRED_OUTPUTS = ("energy", "force", "virial")
-_UNSUPPORTED_INPUTS = (
+_LABELS = {"energy": "energies", "force": "forces", "virial": "virials"}
+_CONDITIONS = (
     "real_atom_types",
     "charge_spin",
     "charge",
@@ -36,103 +47,87 @@ _UNSUPPORTED_INPUTS = (
     "aparam",
     "spin",
     "spins",
+    "magnetic_moments",
 )
+
+
+def _geometry(data: dict) -> AtomicFrames:
+    nframes, natoms = data["coords"].shape[:2]
+    for name in _CONDITIONS:
+        value = data.get(name)
+        if value is None:
+            continue
+        if name == "charge":
+            # A site charge is a label. A single column per frame can
+            # instead specify the electronic state, even for one atom.
+            shape = np.shape(value)
+            if shape == (nframes, natoms, 1) or (
+                natoms > 1 and shape == (nframes, natoms)
+            ):
+                continue
+        raise ValueError(
+            "The dpdata driver requires fixed types and geometry only. "
+            f"Use session.predict with AtomicFrames for systems with {name}."
+        )
+
+    types = np.asarray(data["atom_types"])
+    if types.shape != (natoms,) or types.dtype.kind not in "iu" or np.any(types < 0):
+        raise ValueError(
+            f"Expected {natoms} fixed, nonnegative atom type indices. "
+            "Use session.predict with AtomicFrames for variable atom types."
+        )
+    periodic = not data.get("nopbc", False)
+    return AtomicFrames(
+        positions=data["coords"],
+        atom_types=types,
+        type_map=tuple(data["atom_names"]),
+        cell=data["cells"] if periodic else None,
+        pbc=periodic,
+    )
 
 
 @dpdata.driver.Driver.register("dp")
 @dpdata.driver.Driver.register("deepmd")
 @dpdata.driver.Driver.register("deepmd-kit")
 class DPDriver(dpdata.driver.Driver):
-    """DeePMD-kit driver.
+    """Predict frame energies, atomic forces and frame virials for dpdata.
 
     Parameters
     ----------
-    dp : deepmd.infer.DeepPot, str or Path
-        An existing predictor, registered model name or model path.
-
-    Examples
-    --------
-    >>> DPDriver("model.pt2")
+    dp : str, Path, torch.nn.Module or Session
+        Checkpoint, deployed program, selected model or borrowed session.
+        The model must provide all three quantities from geometry and its
+        own default conditions.
+    task : str, optional
+        Task to select when opening a model.
     """
 
-    def __init__(self, dp: "DeepPot | str | Path") -> None:
+    def __init__(
+        self, dp: str | Path | torch.nn.Module | Session, *, task: str | None = None
+    ) -> None:
         from deepmd.infer import (
-            DeepPot,
+            Session,
+            open_session,
         )
 
-        with ExitStack() as cleanup:
-            potential = (
-                dp if isinstance(dp, DeepPot) else cleanup.enter_context(DeepPot(dp))
-            )
-            potential.require_outputs(_REQUIRED_OUTPUTS)
-            cleanup.pop_all()
-        self.dp = potential
+        if isinstance(dp, Session):
+            if task is not None:
+                raise ValueError("A borrowed session already has a selected task.")
+            self.session = dp
+        else:
+            self.session = open_session(dp, task=task)
+            # MultiSystems reuses a driver for every system and provides no
+            # close callback. The session lifetime follows the driver.
+            weakref.finalize(self, self.session.close)
 
     def label(self, data: dict) -> dict:
-        """Predict energies, forces and virials in the system's original order.
+        """Return independent labels in eV, eV/Å and eV, respectively.
 
-        Only the model input uses remapped atom types. The returned system
-        keeps the caller's type map, frame order and atomic indices.
-
-        Raises
-        ------
-        ValueError
-            If the system supplies frame-dependent types or physical conditions
-            that the geometry-only driver cannot represent, or an atom type
-            cannot be mapped to the model.
+        The input type map and all atom and frame axes remain unchanged.
+        A system with missing predictions cannot be labeled.
         """
-        from deepmd.data.fields import (
-            model_indices_for_source_types,
-        )
-
-        nframes, natoms = data["coords"].shape[:2]
-        for name in _UNSUPPORTED_INPUTS:
-            value = data.get(name)
-            if value is None:
-                continue
-            if name == "charge":
-                # Atomic labels have an unambiguous site axis. A single
-                # value per frame can denote the total charge.
-                shape = np.shape(value)
-                if shape == (nframes, natoms, 1) or (
-                    natoms > 1 and shape == (nframes, natoms)
-                ):
-                    continue
-            condition = (
-                " with charge_spin" if name in ("charge", "multiplicity") else ""
-            )
-            raise ValueError(
-                "The dpdata driver requires fixed atom types and geometry only. "
-                f"Use DeepPot.predict{condition} for systems with {name}."
-            )
-        names = data["atom_names"]
-        types = np.asarray(data["atom_types"])
-        if (
-            types.shape != (natoms,)
-            or types.dtype.kind not in "iu"
-            or (types.size and (types.min() < 0 or types.max() >= len(names)))
-        ):
-            raise ValueError(
-                f"Expected {natoms} fixed atom type indices in [0, {len(names)})."
-            )
-        # A system can list unused elements. Only occupied types need model rows.
-        remap = model_indices_for_source_types(names, self.dp.get_type_map())
-        if remap is not None:
-            indices = remap[types]
-            if indices.size and indices.min() < 0:
-                missing = names[types[indices.argmin()]]
-                raise ValueError(f"Atom type {missing!r} is absent from the model.")
-            types = indices
-        outputs = self.dp.predict(
-            coords=data["coords"],
-            cells=None if data.get("nopbc", False) else data["cells"],
-            atom_types=types,
-            output=_REQUIRED_OUTPUTS,
-        )
-        labels = {
-            "energies": outputs["energy"].reshape(nframes),
-            "forces": outputs["force"].reshape(nframes, natoms, 3),
-            "virials": outputs["virial"].reshape(nframes, 3, 3),
-        }
+        result = self.session.predict(_geometry(data), outputs=tuple(_LABELS))
+        check_potential_outputs(result, _LABELS)
+        labels = {label: result[name] for name, label in _LABELS.items()}
         structure = deepcopy({k: v for k, v in data.items() if k not in labels})
         return structure | labels
