@@ -470,11 +470,11 @@ class ModelEvaluator(ModelInfo, ABC):
         )
         return positions, cells, types, fparam, aparam, nframes, natoms
 
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
+    def _eval_func(self, inner_func: Callable, nframes: int, natoms: int) -> Callable:
         """Adapt one batch to an automatically sized frame sequence."""
         if self.auto_batch_size is None:
             return inner_func
-        return partial(self.auto_batch_size.execute_all, inner_func, numb_test, natoms)
+        return partial(self.auto_batch_size.execute_all, inner_func, nframes, natoms)
 
     @abstractmethod
     def close(self) -> None:

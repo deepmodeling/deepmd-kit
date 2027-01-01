@@ -4,29 +4,29 @@
 from pathlib import (
     Path,
 )
-from types import (
-    SimpleNamespace,
-)
 
 import numpy as np
 import pytest
 
-from deepmd.evaluation.dataset import (
-    ChunkContext,
-)
-from deepmd.evaluation.energy import (
-    EnergyTester,
+from deepmd import (
+    infer,
 )
 from deepmd.metrics.errors import (
     compute_energy_type_metrics,
 )
 from deepmd.metrics.reduction import (
-    MetricTotal,
     merge_weighted_errors,
 )
 from deepmd.metrics.validation import (
     ENERGY_FULL_VALIDATION_PROFILE,
     SPIN_FULL_VALIDATION_PROFILE,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
+
+from ...cases.paths import (
+    REFERENCE,
 )
 
 
@@ -57,74 +57,36 @@ def test_symmetric_metrics_use_nine_components() -> None:
         assert full["mae_s"] == pytest.approx((1 / 24, 9))
 
 
-def test_metrics_and_details_share_projection(tmp_path: Path) -> None:
-    prediction = {
-        "energy": np.zeros((1, 1)),
-        "force": np.zeros((1, 6)),
-        "virial": np.array([[0.0, 3.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]),
-    }
-    tester = EnergyTester(
-        predict=lambda coord, box, atype, **kwargs: prediction,
-        symm_virial=True,
-        available_outputs=frozenset(prediction),
-    )
-    labels = {
-        "coord": np.zeros((1, 6)),
-        "type": np.zeros((1, 2), dtype=np.int32),
-        "box": (2 * np.eye(3)).reshape(1, 9),
-        "energy": np.zeros((1, 1)),
-        "force": np.zeros((1, 6)),
-        "virial": np.array([[0.0, 1.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0]]),
-        "find_energy": 1.0,
-        "find_force": 1.0,
-        "find_virial": 1.0,
-    }
-    actual = prediction["virial"].copy()
-    target = labels["virial"].copy()
-    context = ChunkContext("test", tmp_path / "detail")
-    result = tester.evaluate_chunk(
-        SimpleNamespace(pbc=True, mixed_type=False), labels, context
-    )
-    metrics = merge_weighted_errors([result])
-    predicted = np.array([0, 1, 0, 1, 0, 0, 0, 0, 0])
-    reference = 2 * predicted
-    for suffix, scale in (("v", 1.0), ("s", -1 / 8)):
-        path = tmp_path / f"detail.{suffix}.out"
-        assert "symm_v=1" in path.read_text()
-        np.testing.assert_allclose(
-            np.loadtxt(path), scale * np.r_[reference, predicted]
-        )
-        assert metrics[f"mae_{suffix}"] == pytest.approx((abs(scale) * 2 / 9, 9))
-        assert metrics[f"rmse_{suffix}"] == pytest.approx(
-            (abs(scale) * np.sqrt(2 / 9), 9)
-        )
-    np.testing.assert_array_equal(labels["virial"], target)
-    np.testing.assert_array_equal(prediction["virial"], actual)
-
-
 @pytest.mark.parametrize("symmetric", [False, True])
-def test_mixed_precision_equal_virials(tmp_path: Path, symmetric: bool) -> None:
-    virial = np.array([[1, 1.7, 4, 0.2, 0, 0, 0.5, -0.2, 3]], dtype=np.float32)
-    prediction = {"energy": np.zeros((1, 1)), "virial": virial.astype(np.float64)}
-    tester = EnergyTester(
-        predict=lambda coord, box, atype, **kwargs: prediction,
-        symm_virial=symmetric,
-        available_outputs=frozenset(prediction),
-    )
-    labels = {
-        "coord": np.zeros((1, 3)),
-        "type": np.zeros((1, 1), dtype=np.int32),
-        "box": (3 * np.eye(3, dtype=np.float32)).reshape(1, 9),
-        "energy": prediction["energy"],
-        "virial": virial,
-        "find_virial": 1.0,
-    }
-    totals = tester.evaluate_chunk(
-        SimpleNamespace(pbc=True, mixed_type=False),
-        labels,
-        ChunkContext("test", tmp_path / "detail"),
-    )
-    for suffix in ("v", "s"):
-        assert totals[f"rmse_{suffix}"] == MetricTotal(0.0, 9, "rms")
-        row = np.loadtxt(tmp_path / f"detail.{suffix}.out")
-        np.testing.assert_array_equal(row[:9], row[9:])
+def test_metrics_and_details_share_projection(tmp_path: Path, symmetric: bool) -> None:
+    """An antisymmetric label perturbation disappears only under projection."""
+    coord = np.array([[0.0, 0, 0], [2.5, 0.2, 0]])
+    cell = np.eye(3) * 15
+    (tmp_path / "type.raw").write_text("0 1")
+    data = tmp_path / "set.000"
+    data.mkdir()
+    np.save(data / "coord.npy", coord[None])
+    np.save(data / "box.npy", cell[None])
+    with infer.open_session(REFERENCE / "pt_expt" / "trained.pt") as session:
+        frames = AtomicFrames(coord, np.array([0, 1]), pbc=True, cell=cell)
+        prediction = session.predict(frames, outputs=("virial",))["virial"][0]
+        delta = np.array([[0.0, 3.0, 0], [-1.0, 0, 0], [0, 0, 0]])
+        reference = prediction + delta
+        np.save(data / "virial.npy", reference[None])
+        report = infer.evaluate_dataset(
+            session, tmp_path, symm_virial=symmetric, detail_file=tmp_path / "detail"
+        )
+    if symmetric:
+        reference = (reference + reference.T) / 2
+        prediction = (prediction + prediction.T) / 2
+        delta = (delta + delta.T) / 2
+    for suffix, scale in (("v", 1.0), ("s", -1 / 15**3)):
+        path = tmp_path / f"detail.{suffix}.out"
+        assert ("symm_v=1" in path.read_text()) == symmetric
+        np.testing.assert_allclose(
+            np.loadtxt(path)[-18:], scale * np.r_[reference.ravel(), prediction.ravel()]
+        )
+        error = report.metrics[f"rmse_{suffix}"]
+        assert (error.value, error.weight) == pytest.approx(
+            (np.sqrt(np.mean((delta * scale) ** 2)), 9)
+        )

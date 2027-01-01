@@ -52,7 +52,25 @@ def comparable(
     The returned mask has the same shape and device as ``result.valid(name)``.
     A frame flag covers its entire segment of a packed atom or point axis.
     """
+    return _observed_rows(result, name, reference, result.valid(name), eligible_frames)
+
+
+def observed(
+    result: ModelOutputs, name: str, reference: ObservedValues | None
+) -> Array:
+    """Locate recorded values independently of prediction and scoring masks."""
     valid = result.valid(name)
+    domain = array_api_compat.array_namespace(valid).ones_like(valid)
+    return _observed_rows(result, name, reference, domain, True)
+
+
+def _observed_rows(
+    result: ModelOutputs,
+    name: str,
+    reference: ObservedValues | None,
+    valid: Array,
+    eligible_frames: Array | bool,
+) -> Array:
     if reference is None or eligible_frames is False:
         return array_api_compat.array_namespace(valid).zeros_like(valid)
     offsets = result.row_offsets(name)

@@ -23,8 +23,14 @@ if TYPE_CHECKING:
         Session,
         open_session,
     )
+    from .test import (
+        DatasetSplit,
+        evaluate_dataset,
+        iter_predictions,
+    )
 
 __all__ = [
+    "DatasetSplit",
     "DeepDOS",
     "DeepDensity",
     "DeepEval",
@@ -33,6 +39,8 @@ __all__ = [
     "DeepProperty",
     "DeepTensor",
     "Session",
+    "evaluate_dataset",
+    "iter_predictions",
     "open_session",
 ]
 
@@ -43,6 +51,8 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name in {"Session", "open_session"}:
         module = "prediction"
+    elif name in {"DatasetSplit", "evaluate_dataset", "iter_predictions"}:
+        module = "test"
     else:
         module = "api"
     value = getattr(import_module(f".{module}", __name__), name)

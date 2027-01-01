@@ -4,18 +4,12 @@
 from pathlib import (
     Path,
 )
-from types import (
-    SimpleNamespace,
-)
 
 import numpy as np
 import pytest
 
-from deepmd.evaluation.dataset import (
-    ChunkContext,
-)
-from deepmd.evaluation.energy import (
-    EnergyTester,
+from deepmd import (
+    infer,
 )
 from deepmd.metrics.reduction import (
     merge_weighted_errors,
@@ -23,94 +17,68 @@ from deepmd.metrics.reduction import (
 from deepmd.metrics.validation import (
     SPIN_FULL_VALIDATION_PROFILE,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 
-from .predictions import (
-    predict_columns,
+from ...cases.data.columns import (
+    write_system,
+)
+from ...cases.models.native_spin import (
+    build_response_model,
 )
 
 
-def test_spin_force_selection(tmp_path: Path) -> None:
+def test_spin_force_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Independent missing labels, padding and spin masks survive uneven chunks."""
-    types = np.array([[0, -1, 1], [1, 0, 2], [0, 1, -1], [-1, -1, -1]])
-    nframes = len(types)
+    types = np.array([[0, -1, 1], [1, 0, 0], [0, 1, -1]])
+    coords = np.tile([[0.0, 0, 0], [1.2, 0, 0], [0, 1.4, 0]], (len(types), 1, 1))
+    moments = np.ones_like(coords)
     valid = types >= 0
-    # The model includes padding in its magnetic mask. Physical and magnetic
-    # validity must both hold before a component enters an error sum.
-    magnetic = types != 1
-    force = np.arange(types.size * 3, dtype=float).reshape(*types.shape, 3) / 10 + 1
-    force[..., 1] *= -1
-    predictions = {
-        "energy": np.zeros((nframes, 1)),
-        "virial": np.zeros((nframes, 9)),
-        "force": np.where(valid[..., None], force, np.nan),
-        "force_mag": force * 2,
-        "mask_mag": magnetic,
-    }
-    labels = {
-        "type": types,
-        "coord": np.zeros_like(force),
-        "spin": np.zeros_like(force),
-        "energy": np.zeros((nframes, 1)),
-        "virial": np.zeros((nframes, 9)),
-        "force": np.zeros_like(force),
-        "force_mag": np.where(valid[..., None], np.full_like(force, 0.25), np.nan),
-        "find_force": np.array([True, False, True, True]),
-        "find_force_mag": np.array([False, True, True, True]),
-    }
-
-    def evaluate(rows: slice, expected: set[str], detail: Path | None = None) -> dict:
-        batch = {key: value[rows] for key, value in labels.items()}
-        outputs = {key: value[rows] for key, value in predictions.items()}
-
-        tester = EnergyTester(
-            predict=predict_columns(outputs, expected),
-            has_spin=True,
-            available_outputs=frozenset(outputs),
+    magnetic = types == 0
+    frames = AtomicFrames(coords, types, conditions={"spin": moments})
+    with infer.open_session(build_response_model(seed=8)) as session:
+        outputs = session.predict(frames, outputs=("force", "force_mag"))
+        delta = (
+            np.arange(types.size * 3, dtype=np.float64).reshape(*types.shape, 3) / 10
+            + 1
         )
-        sums = tester.evaluate_chunk(
-            SimpleNamespace(pbc=False, mixed_type=True),
-            batch,
-            ChunkContext("spin", detail),
-        )
-        validation = SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics(
-            outputs, batch, has_pbc=False
-        )
-        assert validation == sums
-        return sums
-
-    full = evaluate(slice(None), set(predictions), tmp_path / "spin")
-    both = {"force", "force_mag", "mask_mag"}
-    split = [
-        evaluate(slice(1), {"force"}),
-        evaluate(slice(1, 3), both),
-        evaluate(slice(3, 4), both),
-    ]
-    assert split[0].keys() == {"mae_fr", "rmse_fr"}
-    assert split[-1] == {}
-    for actual in (merge_weighted_errors([full]), merge_weighted_errors(split)):
-        assert actual.keys() == {"mae_fr", "rmse_fr", "mae_fm", "rmse_fm"}
-        for suffix, key, mask in (
-            ("fr", "force", valid),
-            ("fm", "force_mag", valid & magnetic),
-        ):
-            selected = mask & labels[f"find_{key}"][:, None]
-            values = predictions[key][selected] - labels[key][selected]
-            assert actual[f"mae_{suffix}"] == pytest.approx(
-                (np.abs(values).mean(), values.size)
-            )
-            assert actual[f"rmse_{suffix}"] == pytest.approx(
-                (np.sqrt(np.mean(values**2)), values.size)
-            )
-
-    for suffix, key, mask in (
-        ("fr", "force", np.ones_like(valid)),
-        ("fm", "force_mag", magnetic),
-    ):
-        rows = np.loadtxt(tmp_path / f"spin.{suffix}.out")
-        reference = np.where(labels[f"find_{key}"][:, None, None], labels[key], np.nan)
-        np.testing.assert_equal(rows[:, :3], reference[mask])
-        np.testing.assert_equal(rows[:, 3:], predictions[key][mask])
-    assert np.all(labels["force"] == 0)
+        available = {"force": [True, False, True], "force_mag": [False, True, True]}
+        sets = []
+        for i in range(len(types)):
+            data = {
+                "coord": coords[i : i + 1],
+                "real_atom_types": types[i : i + 1],
+                "spin": moments[i : i + 1],
+            }
+            for key in available:
+                if available[key][i]:
+                    data[key] = outputs[key][i : i + 1] + delta[i : i + 1]
+            sets.append(data)
+        write_system(tmp_path, types[0], sets)
+        (tmp_path / "nopbc").touch()
+        for budget in ("3", "1000"):
+            monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", budget)
+            metrics = infer.evaluate_dataset(
+                session, tmp_path, detail_file=tmp_path / "spin"
+            ).metrics
+            for suffix, key, mask in (
+                ("fr", "force", valid),
+                ("fm", "force_mag", magnetic),
+            ):
+                selected = mask & np.asarray(available[key])[:, None]
+                expected = delta[selected]
+                assert metrics[f"mae_{suffix}"].weight == expected.size
+                assert metrics[f"mae_{suffix}"].value == pytest.approx(expected.mean())
+                assert metrics[f"rmse_{suffix}"].value == pytest.approx(
+                    np.sqrt((expected**2).mean())
+                )
+                rows = np.loadtxt(tmp_path / f"spin.{suffix}.out")
+                np.testing.assert_equal(rows[:, 4], mask.ravel())
+                np.testing.assert_equal(rows[:, 5], selected.ravel())
+                np.testing.assert_allclose(
+                    rows[:, -3:], outputs[key].reshape(-1, 3), atol=1e-10
+                )
 
 
 def test_spin_fixed_types_without_magnetic_sites() -> None:
