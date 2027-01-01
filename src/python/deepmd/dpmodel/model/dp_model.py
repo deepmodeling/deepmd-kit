@@ -281,7 +281,7 @@ class DPModelBase:
         if width := atomic.get_dim_aparam():
             conditions["aparam"] = QuantitySpec(("atom", width))
         if atomic.has_chg_spin_ebd():
-            conditions["charge_spin"] = QuantitySpec((2,), value_kind="index")
+            conditions["charge_spin"] = QuantitySpec((2,), "1", value_kind="index")
         if self.has_spin():
             conditions["spin"] = QuantitySpec(("atom", "xyz"), "μB")
         return conditions

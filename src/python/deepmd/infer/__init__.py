@@ -22,6 +22,10 @@ if TYPE_CHECKING:
     from .embed import (
         write_embeddings,
     )
+    from .model_devi import (
+        model_deviation,
+        write_model_deviation,
+    )
     from .prediction import (
         Session,
         open_session,
@@ -44,8 +48,10 @@ __all__ = [
     "Session",
     "evaluate_dataset",
     "iter_predictions",
+    "model_deviation",
     "open_session",
     "write_embeddings",
+    "write_model_deviation",
 ]
 
 
@@ -57,6 +63,8 @@ def __getattr__(name: str) -> Any:
         module = "prediction"
     elif name == "write_embeddings":
         module = "embed"
+    elif name in {"model_deviation", "write_model_deviation"}:
+        module = "model_devi"
     elif name in {"DatasetSplit", "evaluate_dataset", "iter_predictions"}:
         module = "test"
     else:
