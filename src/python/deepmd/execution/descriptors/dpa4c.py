@@ -262,7 +262,8 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         """Build the edge features under the DPA4C mixed-precision policy.
 
         On CUDA, ``training.enable_amp`` selects the autocast dtype for
-        spin-free edge features. Evaluation and inference use ``DP_AMP_INFER``.
+        spin-free edge features. Validation uses ``validating.amp_infer``.
+        Independent inference uses ``DP_AMP_INFER``.
         Spin-conditioned features and Hessian-vector products require full
         precision. Receiver sums and readout retain their working precision.
 

@@ -22,6 +22,7 @@ from deepmd.train.progress.storage import (
 from deepmd.train.reporting.selection import (
     FullValidationResult,
     FullValidator,
+    propose_validations,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -73,7 +74,8 @@ def validate_candidate(
         if validator.report.selected.kind == "RMSE"
         else MetricTotal(metric, 1.0, "mean")
     )
-    validator.batches = [{validator.metric_key: total}]
+    validator.batches = (None,)
+    validator.compare = lambda _: {validator.metric_key: total}
     trainer._finish_step(step)
     return next(
         validator.store.directory.glob(f"{validator.store.prefix}.*-{step}.t-1.pt"),
@@ -86,7 +88,7 @@ def publish_validation(
 ) -> FullValidationResult:
     """Exercise the real ranking and log commit with controlled checkpoint bytes."""
     with ExitStack() as workspace:
-        report = validator.propose(step, workspace)
+        report = propose_validations((validator,), step, workspace)[validator]
         assert report is not None and report.result is not None
         with checkpoint_files((), step, reports=(report,)):
             if report.path is not None:

@@ -8,7 +8,7 @@ Set {ref}`training.validation_data.systems <training/validation_data/systems>` t
 
 Each sampled validation error uses the frames or atoms carrying its labels. The combined `rmse_val` weights each batch objective by the number of real atoms in supervised frames before taking the square root. Regrouping frames can change this value when terms have different label coverage or when frames contain different numbers of atoms, even for a single fully labeled term. Compare the individual errors across batch layouts.
 
-The training columns in `lcurve.out` report successful updates on rank 0. With independent [task sampling](multi-task-training.md), a task can show `nan` here even if it contributes gradients on another rank. A missing reference label can also produce `nan`. Investigate nonfinite losses on labeled training batches separately.
+The training columns in `lcurve.out` report successful updates. When ranks train the same task, each step pools errors and observed counts across ranks before taking a mean or square root. With independent [task sampling](multi-task-training.md), training columns cover rank 0 only. A task can show `nan` here even if it contributes gradients on another rank. A missing reference label can also produce `nan`. Investigate nonfinite losses on labeled training batches separately.
 
 With `training.disp_avg` enabled, each column averages the steps with observations for that quantity. A batch with magnetic force labels but no magnetic sites contributes nothing to the magnetic force average. A measured zero on an active site counts. If the whole interval has no observations, the column shows `nan`.
 
@@ -39,9 +39,7 @@ Per-atom energy errors use the number of atoms contributing to the energy. With 
 
 With `save_best` enabled, training retains up to `max_best_ckpt` files with the lowest errors in each ranking. In `best.ckpt.<id>-<step>.t-<rank>.pt`, rank 1 has the lowest error. Check the paths in `val.log` against the files still present. Later improvements can rename or remove a file within the same ranking.
 
-On restart, point `validating.save_best_dir` to the directory containing the selected files. The checkpoint records the most recent ranking that saved a file. Changing the validation paths or metric starts a separate ranking when the first file is saved under the new settings. For energy ranking, this also applies to changes in the use of atomic coefficients or the contributing types. Use a fresh path for changed validation data.
-
-Keep `loss.symm_virial` unchanged when resuming a recorded full-validation run. Start a separate run to change this convention.
+On restart, point `validating.save_best_dir` to the directory containing the selected files. The checkpoint records the most recent ranking that saved a file. Changing the validation sources or files, precision, ranking metric, use of atomic coefficients, contributing types or `loss.symm_virial` starts a separate ranking. Earlier files remain available. Changing only the learning curve interval preserves the rankings.
 
 With [EMA](training-advanced.md#keep-checkpoints) enabled, set `validating.ema_full_validation` to `true` to rank averaged weights independently. The default log is `val_ema.log` and the selected files use the `best_ema.ckpt` prefix.
 
@@ -58,8 +56,7 @@ In a fresh [water example](training.md), add these fields to the existing `train
 ```json
 {
   "tensorboard": true,
-  "tensorboard_log_dir": "log",
-  "tensorboard_freq": 1
+  "tensorboard_log_dir": "log"
 }
 ```
 
@@ -69,7 +66,7 @@ Run `dp train quickstart/dpa4c.json` from the example root. Once event files app
 tensorboard --logdir log
 ```
 
-Open the local URL shown by TensorBoard. Check `train/learning_rate` and the per-task charts such as `Default/train/rmse_f` for the water example. Training scalars average ranks with observations for that task and quantity. TensorBoard skips a point if no rank has observations. Validation charts use sampled batches and current weights. The full-set and EMA results are in their validation logs.
+Open the local URL shown by TensorBoard. Check `train/learning_rate` and the per-task charts such as `Default/train/rmse_f` for the water example. Training and sampled validation charts follow the learning curve, including its display interval and averaging window. Missing observations leave gaps. Setting `training.disp_training` to `false` disables these reports and sampled validation. On restart, the curve and event stream retain existing rows and mark the checkpoint step. The full-set and EMA results are in their validation logs.
 
 ## Record a trace
 

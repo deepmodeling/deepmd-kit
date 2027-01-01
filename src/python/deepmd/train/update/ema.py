@@ -5,9 +5,6 @@ from __future__ import (
 )
 
 import logging
-from contextlib import (
-    contextmanager,
-)
 from copy import (
     deepcopy,
 )
@@ -270,17 +267,20 @@ class ModelEMA:
                     shadow.copy_(model_state[name])
         self.validation_state = deepcopy(validation_state)
 
-    @contextmanager
-    def apply_shadow(self) -> Iterator[None]:
-        """Temporarily replace each bound parameter with its EMA shadow."""
-        with torch.no_grad():
-            backups = [(param, param.detach().clone()) for param in self._owners]
-        try:
-            with torch.no_grad():
-                for param, owner in self._owners.items():
-                    param.copy_(self.shadow_params[owner])
-            yield
-        finally:
-            with torch.no_grad():
-                for param, backup in backups:
-                    param.copy_(backup)
+    def model_for_validation(self, module: torch.nn.Module) -> torch.nn.Module:
+        """Bind an evaluation view to the shadows and the live physical buffers.
+
+        Each distinct parameter maps to one reference sharing its shadow's
+        storage. Buffer dictionaries remain live so replacing a calibrated
+        bias is visible alongside in-place updates to contact history. The
+        module hierarchy owns its evaluation mode and derived weight caches.
+        """
+        memo: dict[int, Any] = {
+            id(param): torch.nn.Parameter(
+                self.shadow_params[owner], requires_grad=False
+            )
+            for param, owner in self._owners.items()
+        }
+        for layer in module.modules():
+            memo[id(layer._buffers)] = layer._buffers
+        return deepcopy(module, memo).eval()

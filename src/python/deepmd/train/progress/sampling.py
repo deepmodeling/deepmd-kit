@@ -10,7 +10,11 @@ from bisect import (
 )
 from collections.abc import (
     Callable,
+    Iterator,
     Mapping,
+)
+from contextlib import (
+    contextmanager,
 )
 from typing import (
     TYPE_CHECKING,
@@ -161,6 +165,26 @@ def restore_task_rng(
     if per_rank:
         rng.bit_generator.state = records[rank]["task_rng"]
     return rng
+
+
+@contextmanager
+def preserve_training_streams(readers: Mapping[str, Any]) -> Iterator[None]:
+    """Isolate validation and compiler warmup from sampling and model RNGs."""
+    import torch
+
+    from deepmd.data.progress import (
+        preserve_training_data_progress,
+    )
+    from deepmd.execution.runtime import (
+        env,
+    )
+
+    devices = [env.DEVICE] if env.DEVICE.type == "cuda" else []
+    with (
+        preserve_training_data_progress(readers),
+        torch.random.fork_rng(devices=devices),
+    ):
+        yield
 
 
 def capture_model_rng(device: torch.device) -> dict[str, torch.Tensor]:

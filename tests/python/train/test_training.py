@@ -5,9 +5,6 @@ import copy
 import json
 import math
 import platform
-from collections.abc import (
-    Iterator,
-)
 from contextlib import (
     closing,
 )
@@ -510,18 +507,17 @@ def test_ema_full_validation_selects_its_own_best(
     }
     config, _ = resolve_training(water)
     trainer = Trainer(copy.deepcopy(config))
-    for validator in (trainer.full_validator, trainer.ema_full_validator):
-        assert validator.state_store["full_validation_symm_virial"] is True
 
-    class Batches:
+    class Scores:
         def __init__(self, *metrics: float) -> None:
             self.metrics = iter(metrics)
 
-        def __iter__(self) -> Iterator[dict[str, MetricTotal]]:
-            yield {"mae_e_per_atom": MetricTotal(next(self.metrics), 1.0)}
+        def __call__(self, batch: object) -> dict[str, MetricTotal]:
+            return {"mae_e_per_atom": MetricTotal(next(self.metrics), 1.0)}
 
-    trainer.full_validator.batches = Batches(1.0, 3.0)
-    trainer.ema_full_validator.batches = Batches(2.0, 0.5)
+    trainer.full_validator.batches = trainer.ema_full_validator.batches = (None,)
+    trainer.full_validator.compare = Scores(1.0, 3.0)
+    trainer.ema_full_validator.compare = Scores(2.0, 0.5)
     trainer.run()
 
     for path in (Path("val.log"), Path("val_ema.log")):
@@ -548,7 +544,9 @@ def test_ema_full_validation_selects_its_own_best(
             torch.testing.assert_close(best_ema[key], value, rtol=0, atol=0, msg=key)
 
     regular = TrainingSource.load(restart_model="model.ckpt-2.pt")
-    restored = Trainer(*resolve_training(copy.deepcopy(config), regular))
+    replay = copy.deepcopy(config)
+    replay["training"]["disp_freq"] = 7
+    restored = Trainer(*resolve_training(replay, regular))
     try:
         for validator, saved in (
             (restored.full_validator, live_record),
@@ -562,6 +560,20 @@ def test_ema_full_validation_selects_its_own_best(
     finally:
         restored.close()
 
+    # A different virial convention invalidates both rankings without
+    # disowning the retained files from the original run.
+    changed = copy.deepcopy(config)
+    changed["loss"]["symm_virial"] = False
+    alternate = Trainer(
+        *resolve_training(changed, TrainingSource.load(restart_model="model.ckpt-2.pt"))
+    )
+    try:
+        assert not alternate.full_validator.topk_records
+        assert not alternate.ema_full_validator.topk_records
+        assert live_path.is_file() and ema_path.is_file()
+    finally:
+        alternate.close()
+
     # The live snapshot predates eviction of the first EMA checkpoint. Its
     # missing record must leave a vacancy even for a worse validation score.
     saved_ema = ema_path.read_bytes()
@@ -573,7 +585,8 @@ def test_ema_full_validation_selects_its_own_best(
     assert resumed.wrapper.train_infos[records] == [{**live_record, "protected": True}]
     assert resumed.model_ema.validation_state[records] == []
     for validator in (resumed.full_validator, resumed.ema_full_validator):
-        validator.batches = Batches(3.0)
+        validator.batches = (None,)
+        validator.compare = Scores(3.0)
     resumed.run()
     assert ema_path.read_bytes() == saved_ema
     (replacement,) = resumed.model_ema.validation_state[records]

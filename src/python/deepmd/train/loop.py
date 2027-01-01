@@ -8,7 +8,6 @@ from __future__ import (
 import gc
 import json
 import logging
-import math
 import time
 from contextlib import (
     ExitStack,
@@ -51,7 +50,6 @@ from deepmd.data.paths import (
 from deepmd.data.progress import (
     collect_training_data_progress,
     prepare_training_data_schedule,
-    preserve_training_data_progress,
     restore_training_data_progress,
     validate_training_data_progress,
 )
@@ -130,6 +128,7 @@ from deepmd.train.progress.sampling import (
     capture_model_rng,
     make_task_rng,
     model_rng_state,
+    preserve_training_streams,
     restore_model_rng,
     restore_task_rng,
     task_rng_checkpoint,
@@ -149,13 +148,17 @@ from deepmd.train.reporting.curve import (
 )
 from deepmd.train.reporting.metrics import (
     MetricResults,
+    RankMetrics,
     TrainingMetricAccumulator,
+    metric_description,
     metric_values,
-    observed_metrics,
     step_metrics,
 )
 from deepmd.train.reporting.profiling import (
     TraceOutput,
+)
+from deepmd.train.reporting.selection import (
+    propose_validations,
 )
 from deepmd.train.reporting.summary import (
     log_hessian_precision,
@@ -255,27 +258,6 @@ class TrainStepResult:
         if self.train_results is None:
             raise RuntimeError("train_step did not return the metrics for display.")
         return self.train_results
-
-
-def _check_total_rmse(
-    metrics: Mapping[str, tuple[float, float]] | None,
-    *,
-    step: int,
-    task: str,
-    phase: str,
-) -> None:
-    """Check an observed total RMSE independently of optional per-label diagnostics."""
-    if metrics is None or "rmse" not in metrics:
-        return
-    value, count = metrics["rmse"]
-    if count <= 0:
-        return
-    if not math.isfinite(value):
-        reason = "NaN" if math.isnan(value) else "Infinity"
-        raise RuntimeError(
-            f"{reason} detected at batch {step}: {phase} RMSE for task {task!r} "
-            f"is {value}."
-        )
 
 
 def _count_parameters(model: torch.nn.Module) -> tuple[int, int]:
@@ -398,7 +380,7 @@ class Trainer:
             training_params, self.rank, self.world_size
         )
         self.profiler = None
-        self.tensorboard = TensorBoard(training_params, self.rank, self.world_size)
+        self.tensorboard = TensorBoard(training_params)
         self.task_sampling = task_sampling_mode(training_params, num_tasks)
         # Keep task draws separate from rank-local data-loader draws.
         self._task_rng = make_task_rng(
@@ -779,6 +761,17 @@ class Trainer:
                 self.wrapper,
                 {
                     "tasks": tuple(self.tasks),
+                    "task_sampling": self.task_sampling,
+                    "reporting": (
+                        self.display_in_training,
+                        self.disp_freq,
+                        self.disp_avg,
+                        self.save_freq,
+                    ),
+                    "diagnostics": {
+                        key: tuple(task.loss.training_metrics.items())
+                        for key, task in self.tasks.items()
+                    },
                     "element_rows": self._element_rows.layout,
                     "optimizer": plan.config,
                     "roles": plan.roles,
@@ -858,22 +851,24 @@ class Trainer:
     ) -> None:
         """Restore the display window and register its readers for the next save."""
         self._configure_metrics()
+        pending = self.metric_accumulator if self.disp_avg else None
         validation_readers = {}
-        if self.rank == 0 and self.display_in_training:
-            validation_readers = {
-                key: (config.validation_data.config, self.tasks[key].validation_data)
-                for key, config in configs.items()
-                if config.validation_data is not None
-            }
-        if progress.has_display:
+
+        def bind_display() -> None:
+            for key, config in configs.items():
+                if config.validation_data is not None:
+                    task = self.tasks[key]
+                    identity = {
+                        "selection": config.validation_data.config,
+                        "snapshot": task.validation_snapshot,
+                    }
+                    validation_readers[key] = (identity, task.validation_data)
+            if progress.has_display:
+                progress.restore_display(pending, validation_readers, device=env.DEVICE)
+
+        if self.display_in_training:
             self._run_on_chief(
-                partial(
-                    progress.restore_display,
-                    self.metric_accumulator,
-                    validation_readers,
-                    device=env.DEVICE,
-                ),
-                operation="restoring learning curve progress",
+                bind_display, operation="binding learning curve progress"
             )
         self.checkpoints = CheckpointWriter(
             wrapper=self.wrapper,
@@ -886,7 +881,7 @@ class Trainer:
             plan=self._training_plan,
             stores=self._periodic_stores,
             ema=self.model_ema,
-            training_metrics=self.metric_accumulator,
+            training_metrics=pending,
             validation_readers=validation_readers,
         )
 
@@ -925,18 +920,26 @@ class Trainer:
         )
 
     def _configure_metrics(self) -> None:
+        self.rank_metrics = None
         self.metric_accumulator = None
-        if self.rank == 0 and self.display_in_training and self.disp_avg:
+        if not self.display_in_training:
+            return
+        if self.world_size > 1 and self.task_sampling == "synchronized":
+            self.rank_metrics = RankMetrics()
+        if self.rank == 0 and (self.disp_avg or self.rank_metrics is not None):
             self.metric_accumulator = TrainingMetricAccumulator(
                 {k: task.loss.training_metrics for k, task in self.tasks.items()},
                 disp_freq=self.disp_freq,
+                world_size=self.world_size,
+                task_sampling=self.task_sampling,
             )
         self.lcurve_writer = LearningCurveWriter(
-            symm_virial_tasks=[
-                key
-                for key, task in self.tasks.items()
-                if getattr(task.loss, "symm_virial", False)
-            ]
+            named_tasks=self.wrapper.multi_task,
+            description=metric_description(
+                self.tasks,
+                independent=self.task_sampling == "independent",
+                average=self.disp_avg,
+            ),
         )
 
     def next_batch(
@@ -1100,6 +1103,10 @@ class Trainer:
         save_online = periodic or (live is not None and live.path is not None)
         if save_online or (averaged is not None and averaged.path is not None):
             self.ensure_finite_gradients_for_checkpoint()
+        if save_online and self.rank_metrics is not None:
+            self.rank_metrics.collect(
+                self.tasks, self.metric_accumulator, self._run_on_chief
+            )
         return self.checkpoints.publish(
             step,
             self._collect_data_progress() if save_online else None,
@@ -1212,11 +1219,7 @@ class Trainer:
     def _warmup_context(self) -> Iterator[None]:
         """Keep speculative training forwards out of data, random and contact histories."""
         records = [(m, m.contacts.clone()) for m in self._contact_clamps]
-        devices = [env.DEVICE] if env.DEVICE.type == "cuda" else []
-        with (
-            preserve_training_data_progress(training_readers(self.tasks)),
-            torch.random.fork_rng(devices=devices),
-        ):
+        with preserve_training_streams(training_readers(self.tasks)):
             try:
                 yield
             finally:
@@ -1343,13 +1346,13 @@ class Trainer:
         if live is None and averaged is None:
             return self.save_checkpoint(step) if periodic else None
         with ExitStack() as workspace:
+            due = tuple(v for v in (live, averaged) if v is not None)
+            reports = propose_validations(due, step, workspace)
             return self.save_checkpoint(
                 step,
                 periodic=periodic,
-                live=live.propose(step, workspace) if live is not None else None,
-                averaged=averaged.propose(step, workspace)
-                if averaged is not None
-                else None,
+                live=reports.get(live),
+                averaged=reports.get(averaged),
             )
 
     def on_train_begin(self) -> None:
@@ -1417,17 +1420,21 @@ class Trainer:
                 and self._can_prefetch(step)
             ):
                 self._prefetch.submit()
-            report = self.rank == 0 and (
-                self.metric_accumulator is not None or self._should_display(step + 1)
-            )
-            write = self.tensorboard.should_write(step + 1)
+            report = None
+            if self._should_display(step + 1) or (
+                self.display_in_training and self.disp_avg and self.disp_freq > 0
+            ):
+                if self.rank_metrics is not None:
+                    report = "totals"
+                elif self.rank == 0:
+                    report = "step"
             with self._training_context(task_key):
                 loss, train_metrics, diagnostics, positions = self.wrapper(
                     **batch.inputs,
                     cur_lr=cur_lr_sched,
                     label=batch.labels,
                     task_key=task_key,
-                    collect_metrics=report or write,
+                    collect_metrics=report,
                 )
                 scaled = (
                     loss.requires_grad
@@ -1464,29 +1471,26 @@ class Trainer:
         if self.is_distributed and self._contact_clamps:
             synchronize_contact_edges(self._contact_clamps)
         available = None
-        if step_applied and (report or write):
+        if step_applied and report:
             assert diagnostics is not None
-            available = diagnostics.available
-            if write:
-                event = {
-                    key: float(value)
-                    for key, value in train_metrics.items()
-                    if available[key]
-                }
-                self.tensorboard.write_train(task_key, step + 1, event, cur_lr_sched)
+            if self.rank_metrics is not None:
+                self.rank_metrics.add(task_key, diagnostics.totals)
+            else:
+                available = diagnostics.available
         return TrainStepResult(
             task_key=task_key,
             step=step,
             learning_rate=cur_lr_sched,
             step_applied=step_applied,
             available=available,
-            train_results=train_metrics if step_applied and report else None,
+            train_results=train_metrics
+            if step_applied and report and self.rank == 0
+            else None,
         )
 
     def evaluate_validation(
         self,
         task: TrainingTask,
-        step: int,
         learning_rate: float,
     ) -> MetricResults | None:
         """Evaluate validation diagnostics and effective counts for one task."""
@@ -1501,16 +1505,13 @@ class Trainer:
                 cur_lr=learning_rate,
                 label=val_label,
                 task_key=task.key,
-                collect_metrics=True,
+                collect_metrics="totals",
             )
             assert diagnostics is not None
             metrics.merge(diagnostics.totals)
             del loss, diagnostics, val_input, val_label
         valid_results = metrics.result()
         task.loss.finish_validation(valid_results)
-        self.tensorboard.write_validation(
-            task.key, step + 1, observed_metrics(valid_results)
-        )
         return valid_results
 
     def _run_steps(self) -> tuple[int, PublishedCheckpoint | None]:
@@ -1529,7 +1530,11 @@ class Trainer:
         for step in range(start_step, num_steps):
             task = select_task()
             step_result = self.train_step(task, step)
-            if step_result.step_applied and self.metric_accumulator is not None:
+            if (
+                step_result.train_results is not None
+                and self.metric_accumulator is not None
+                and self.rank_metrics is None
+            ):
                 self.metric_accumulator.add(
                     task.key,
                     step_result.display_metrics(),
@@ -1540,6 +1545,10 @@ class Trainer:
                 self._change_bias_after_training()
 
             if self._should_display(display_step):
+                if self.rank_metrics is not None:
+                    self.rank_metrics.collect(
+                        self.tasks, self.metric_accumulator, self._run_on_chief
+                    )
                 self._run_on_chief(
                     partial(self._display, step_result, timer, fout),
                     operation=f"training display at step {display_step}",
@@ -1571,7 +1580,9 @@ class Trainer:
             train_results=train,
             valid_results=valid,
         )
-        log_interval(timer.record(display_step), timing=self.timing_in_training)
+        interval = timer.record(display_step)
+        log_interval(interval, timing=self.timing_in_training)
+        self.tensorboard.write(interval, result.learning_rate, train, valid)
         if fout is None:
             return
         self.lcurve_writer.write_row(
@@ -1586,41 +1597,46 @@ class Trainer:
         self, step_result: TrainStepResult
     ) -> tuple[TaskResults, TaskResults]:
         """Check the observed objectives on the chief at the display boundary."""
-        step = step_result.step
-        train_metrics: dict[str, MetricResults] = {}
+        step = step_result.step + 1
+        train: TaskResults = {}
+        valid: TaskResults = {}
         for key, task in self.tasks.items():
             if self.metric_accumulator is not None:
-                train_metrics[key] = self.metric_accumulator.result(key)
-                continue
-            if key == step_result.task_key and step_result.step_applied:
-                train_metrics[key] = step_metrics(
+                stats = self.metric_accumulator.result(key)
+            elif key == step_result.task_key and step_result.step_applied:
+                stats = step_metrics(
                     task.loss.training_metrics,
                     step_result.display_metrics(),
                     available=step_result.available,
                 )
             else:
-                train_metrics[key] = step_metrics(task.loss.training_metrics)
+                stats = step_metrics(task.loss.training_metrics)
+            train[key] = metric_values(
+                stats,
+                step=step,
+                phase="training",
+                task=key,
+                symm_virial=getattr(task.loss, "symm_virial", False),
+            )
 
-        # Validation samples every configured task, including those with no
+        # Validation covers every configured task, including those with no
         # successful optimizer update in the training window.
-        valid_metrics = self._validation_metrics(step, step_result.learning_rate)
-        for key in self.tasks:
-            _check_total_rmse(
-                train_metrics[key], step=step + 1, task=key, phase="training"
+        for key, results in self._validation_metrics(step_result.learning_rate).items():
+            valid[key] = (
+                None
+                if results is None
+                else metric_values(
+                    results,
+                    step=step,
+                    phase="validation",
+                    task=key,
+                    symm_virial=getattr(self.tasks[key].loss, "symm_virial", False),
+                )
             )
-            _check_total_rmse(
-                valid_metrics[key], step=step + 1, task=key, phase="validation"
-            )
-        return (
-            {key: metric_values(stats) for key, stats in train_metrics.items()},
-            {
-                key: None if stats is None else metric_values(stats)
-                for key, stats in valid_metrics.items()
-            },
-        )
+        return train, valid
 
     def _validation_metrics(
-        self, step: int, learning_rate: float
+        self, learning_rate: float
     ) -> dict[str, MetricResults | None]:
         """Evaluate sampled validation without advancing shared training readers."""
         validation = {
@@ -1638,9 +1654,9 @@ class Trainer:
         was_training = self.wrapper.training
         self.wrapper.eval()
         try:
-            with preserve_training_data_progress(shared):
+            with preserve_training_streams(shared):
                 return {
-                    key: self.evaluate_validation(task, step, learning_rate)
+                    key: self.evaluate_validation(task, learning_rate)
                     for key, task in self.tasks.items()
                 }
         finally:
@@ -1648,24 +1664,24 @@ class Trainer:
 
     def _open_reports(self) -> TextIO | None:
         """Propagate writer failures to every rank before the first forward."""
-        if not self.display_in_training and self.tensorboard.directory is None:
+        if not self.display_in_training:
             return None
         stream = None
 
         def open_writers() -> None:
             nonlocal stream
+            restart_step = self.start_step if self.restart_training else None
             if self.tensorboard.directory is not None:
-                self.tensorboard.open(self.start_step)
                 _close_on_exit(
                     self._step_resources, self.tensorboard.close, "TensorBoard"
                 )
-            if not self.display_in_training:
-                return
+                self.tensorboard.open(restart_step, self.lcurve_writer.description)
             stream = self.lcurve_writer.open(
-                Path(self.disp_file),
-                append=self.restart_training or self.start_step > 0,
+                Path(self.disp_file), restart_step=restart_step
             )
             _close_on_exit(self._step_resources, stream.close, "learning curve")
+            if restart_step is not None:
+                stream.write(f"# Restart from batch {restart_step}\n")
 
         self._run_on_chief(open_writers, operation="opening training reports")
         return stream

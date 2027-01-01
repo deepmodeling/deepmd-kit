@@ -24,6 +24,10 @@ from deepmd.train.loop import (
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
+from deepmd.train.reporting.curve import (
+    DisplayInterval,
+    TaskResults,
+)
 from deepmd.train.reporting.profiling import (
     TraceOutput,
 )
@@ -71,12 +75,14 @@ def test_training_trace(
         enable_profiler=True,
         tensorboard_log_dir="events",
         tensorboard=True,
-        tensorboard_freq=1,
+        disp_freq=1,
     )
     trainer = Trainer(training_config)
 
-    def mark_tail(task_key: str, step: int, metrics: dict, lr: float) -> None:
-        with torch.profiler.record_function(f"train_tail_{step}"):
+    def mark_tail(
+        interval: DisplayInterval, lr: float, train: TaskResults, valid: TaskResults
+    ) -> None:
+        with torch.profiler.record_function(f"train_tail_{interval.display_step}"):
             pass
 
     def mark_checkpoint(step: int) -> None:
@@ -84,7 +90,7 @@ def test_training_trace(
             pass
 
     monkeypatch.setattr(trainer, "save_checkpoint", mark_checkpoint)
-    monkeypatch.setattr(trainer.tensorboard, "write_train", mark_tail)
+    monkeypatch.setattr(trainer.tensorboard, "write", mark_tail)
     trainer.run()
     assert trainer.profiler is None
     trace = Path("trace.json")
@@ -371,9 +377,7 @@ def test_training_resources_close_after_curve_error(
     trainer = Trainer(training_config)
     profiler = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
-    with trainer.lcurve_writer.open(
-        Path(trainer.disp_file), append=False
-    ) as real_curve:
+    with trainer.lcurve_writer.open(Path(trainer.disp_file)) as real_curve:
 
         def fail_close() -> None:
             real_curve.close()
@@ -400,14 +404,14 @@ def test_training_resources_close_after_curve_error(
         assert trainer.tensorboard.writer is None
 
 
-def test_training_tensorboard_frequency(training_config: dict) -> None:
+def test_tensorboard_follows_learning_curve(training_config: dict) -> None:
     accumulator = pytest.importorskip(
         "tensorboard.backend.event_processing.event_accumulator"
     )
     training_config["training"].update(
         numb_steps=3,
         tensorboard=True,
-        tensorboard_freq=2,
+        disp_avg=True,
         tensorboard_log_dir="events",
         disp_freq=3,
     )
@@ -415,7 +419,14 @@ def test_training_tensorboard_frequency(training_config: dict) -> None:
     trainer.run()
     assert trainer.tensorboard.writer is None
     log = accumulator.EventAccumulator("events").Reload()
-    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 3]
+    header, _, *rows = Path("lcurve.out").read_text().splitlines()
+    column = header.split()[1:].index("rmse_f_trn")
+    events = log.Scalars("Default/train/rmse_f")
+    assert [e.step for e in events] == [1, 3]
+    assert [float(row.split()[column]) for row in rows] == pytest.approx(
+        [e.value for e in events], rel=5e-3
+    )
     validation_tag = next(tag for tag in log.Tags()["scalars"] if "/validation/" in tag)
     assert [e.step for e in log.Scalars(validation_tag)] == [1, 3]
     from torch.utils.tensorboard import (
@@ -430,14 +441,16 @@ def test_training_tensorboard_frequency(training_config: dict) -> None:
     restart.run()
     log.Reload()
     rates = log.Scalars("train/learning_rate")
-    assert [e.step for e in rates] == [1, 2, 4, 6]
-    assert all(e.value >= 0 for e in rates)
+    assert [e.step for e in rates] == [1, 3, 4, 6]
+    assert rates[2].value == -1.0
+    assert "# Restart from batch 3" in Path("lcurve.out").read_text()
+    assert [e.step for e in log.Tensors("train/restart/text_summary")] == [3]
     from tensorboard.backend.event_processing import (
         plugin_event_accumulator,
     )
 
     plugin = plugin_event_accumulator.EventAccumulator("events").Reload()
-    assert [e.step for e in plugin.Tensors("train/learning_rate")] == [1, 2, 4, 6]
+    assert [e.step for e in plugin.Tensors("train/learning_rate")] == [1, 3, 4, 6]
     assert [e.step for e in log.Scalars(validation_tag)] == [1, 3, 6]
 
 

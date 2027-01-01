@@ -17,7 +17,19 @@ from deepmd.metrics.reduction import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     import torch
+
+    from deepmd.metrics.reduction import (
+        MetricTotal,
+        Reduction,
+    )
+    from deepmd.train.tasks import (
+        TrainingTask,
+    )
 
 
 MetricResults = dict[str, tuple[float, float]]
@@ -42,14 +54,54 @@ def step_metrics(
     }
 
 
-def metric_values(metrics: Mapping[str, tuple[float, float]]) -> dict[str, float]:
-    """Extract display values from weighted metric results."""
-    return {name: value for name, (value, _) in metrics.items()}
+def _display_name(name: str, symm_virial: bool) -> str:
+    if symm_virial and name in {"rmse_v", "mae_v"}:
+        return name.replace("_v", "_symm_v")
+    return name
 
 
-def observed_metrics(metrics: Mapping[str, tuple[float, float]]) -> dict[str, float]:
-    """Extract values for metrics with at least one effective observation."""
-    return {name: value for name, (value, count) in metrics.items() if count > 0}
+def metric_description(
+    tasks: Mapping[str, "TrainingTask"], *, independent: bool, average: bool
+) -> str:
+    """Describe the observation scope and units in all three reporting outputs."""
+    ranks = "rank 0 only" if independent else "all ranks"
+    window = "mean over successful steps" if average else "current successful step"
+    parts = [f"Training covers {ranks} ({window}). Missing observations give nan."]
+    for key, task in tasks.items():
+        symm = getattr(task.loss, "symm_virial", False)
+        columns = []
+        for name, field in task.loss.training_metrics.items():
+            unit = field.unit or "unit unspecified"
+            if field.sample == "objective":
+                unit = "batch-dependent objective"
+            columns.append(f"{_display_name(name, symm)} ({unit})")
+        parts.append(f"{key} " + ", ".join(columns))
+    return " ".join(parts)
+
+
+def metric_values(
+    metrics: Mapping[str, tuple[float, float]],
+    *,
+    step: int,
+    phase: str,
+    task: str | None = None,
+    symm_virial: bool = False,
+) -> dict[str, float]:
+    """Check every observed diagnostic before exposing the row to any writer."""
+    values = {}
+    for name, (value, count) in metrics.items():
+        name = _display_name(name, symm_virial)
+        if count == 0:
+            value = math.nan
+        elif not math.isfinite(value):
+            reason = "NaN" if math.isnan(value) else "Infinity"
+            source = "" if task is None else f" for task {task!r}"
+            raise RuntimeError(
+                f"{reason} detected at batch {step}: {phase} {name.upper()}"
+                f"{source} is {value}."
+            )
+        values[name] = value
+    return values
 
 
 class TrainingMetricAccumulator:
@@ -66,6 +118,10 @@ class TrainingMetricAccumulator:
     disp_freq : int, optional
         Display interval in training steps. Changing the interval starts
         a fresh accumulation window on restart.
+    world_size : int, optional
+        Rank count for the recorded training interval.
+    task_sampling : str, optional
+        Whether the interval covers all ranks or only the chief's task draws.
     """
 
     def __init__(
@@ -73,8 +129,12 @@ class TrainingMetricAccumulator:
         metrics: Mapping[str, Mapping[str, Diagnostic]],
         *,
         disp_freq: int | None = None,
+        world_size: int = 1,
+        task_sampling: str = "synchronized",
     ) -> None:
         self._disp_freq = disp_freq
+        self._world_size = world_size
+        self._task_sampling = task_sampling
         self._metrics = metrics
         self._totals: dict[str, dict[str, tuple[Any, Any]]] = {
             task: dict.fromkeys(names, (0.0, 0)) for task, names in metrics.items()
@@ -123,22 +183,15 @@ class TrainingMetricAccumulator:
     def _definitions(self, task: str) -> dict[str, tuple]:
         """Store primitive values readable by the checkpoint tensor loader."""
         return {
-            name: (field.sample, field.labels, field.convention, field.reduction)
+            name: (
+                field.sample,
+                field.labels,
+                field.convention,
+                field.reduction,
+                field.unit,
+            )
             for name, field in self._metrics[task].items()
         }
-
-    def _matches_definitions(self, task: str, saved: Mapping[str, Any]) -> bool:
-        """Match saved diagnostic fingerprints with or without an explicit reduction."""
-        current = self._definitions(task)
-        if saved.keys() != current.keys():
-            return False
-        for name, expected in current.items():
-            entry = saved[name]
-            if not isinstance(entry, tuple):
-                return False
-            if entry != (expected[:3] if len(entry) == 3 else expected):
-                return False
-        return True
 
     def state_dict(self) -> dict[str, Any]:
         """Snapshot pending sums, label counts and successful updates."""
@@ -151,6 +204,8 @@ class TrainingMetricAccumulator:
             return {}
         return {
             "disp_freq": self._disp_freq,
+            "world_size": self._world_size,
+            "task_sampling": self._task_sampling,
             "tasks": tasks,
             "definitions": {task: self._definitions(task) for task in tasks},
         }
@@ -159,7 +214,12 @@ class TrainingMetricAccumulator:
         self, state: Mapping[str, Any], *, device: "torch.device"
     ) -> None:
         """Restore matching task windows on the training device."""
-        if not state or state["disp_freq"] != self._disp_freq:
+        if (
+            not state
+            or state["disp_freq"] != self._disp_freq
+            or state.get("world_size") != self._world_size
+            or state.get("task_sampling") != self._task_sampling
+        ):
             return
         import torch
 
@@ -169,10 +229,8 @@ class TrainingMetricAccumulator:
         for key, (steps, totals) in state["tasks"].items():
             if key not in self._totals or totals.keys() != self._totals[key].keys():
                 continue
-            if "definitions" in state:
-                saved = state["definitions"].get(key)
-                if saved is None or not self._matches_definitions(key, saved):
-                    continue
+            if state["definitions"].get(key) != self._definitions(key):
+                continue
             self._counts[key] = steps
             # A saved window may list the same diagnostics in a different order.
             for name in self._totals[key]:
@@ -184,3 +242,74 @@ class TrainingMetricAccumulator:
         for task, totals in self._totals.items():
             self._totals[task] = dict.fromkeys(totals, (0.0, 0))
             self._counts[task] = 0
+
+
+class RankMetrics:
+    """Retain additive diagnostics on device until a display or checkpoint.
+
+    All ranks choose the same tasks in the same order. A single reduction
+    pools unequal local observations within each successful step. Keeping
+    steps separate preserves their equal weights in the display average.
+    """
+
+    def __init__(self) -> None:
+        self._steps: list[str] = []
+        self._rows: list[torch.Tensor] = []
+        self._columns: dict[str, dict[str, Reduction]] = {}
+
+    def add(self, task: str, totals: Mapping[str, "MetricTotal"]) -> None:
+        """Record an independent FP64 row without synchronizing the device."""
+        import torch
+
+        if not totals:
+            return
+        if task not in self._columns:
+            self._columns[task] = {
+                name: item.reduction for name, item in totals.items()
+            }
+        data = []
+        for name in self._columns[task]:
+            item = totals[name]
+            value = item.total
+            weight = item.weight
+            data.append(value)
+            data.append(
+                weight if torch.is_tensor(weight) else value.new_full((), weight)
+            )
+        self._rows.append(torch.stack(data))
+        self._steps.append(task)
+
+    def collect(
+        self,
+        tasks: Mapping[str, "TrainingTask"],
+        accumulator: TrainingMetricAccumulator | None,
+        run_on_chief: "Callable[..., None]",
+    ) -> None:
+        """Merge global per-step statistics into the chief's restartable window."""
+        if not self._rows:
+            return
+        import torch
+        import torch.distributed as dist
+
+        pairs = torch.cat(self._rows).reshape(-1, 2)
+        pairs[:, 0].masked_fill_(pairs[:, 1] == 0, 0)
+        dist.reduce(pairs, dst=0)
+
+        def record() -> None:
+            assert accumulator is not None
+            rows = iter(pairs.tolist())
+            for task in self._steps:
+                results = {
+                    name: finalize_weighted(*next(rows), reduction=reduction)
+                    for name, reduction in self._columns[task].items()
+                }
+                tasks[task].loss.finish_validation(results)
+                accumulator.add(
+                    task,
+                    {key: value for key, (value, _) in results.items()},
+                    available={key: count > 0 for key, (_, count) in results.items()},
+                )
+
+        run_on_chief(record, operation="pooling training observations")
+        self._rows.clear()
+        self._steps.clear()

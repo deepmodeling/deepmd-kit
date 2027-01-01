@@ -19,7 +19,6 @@ from typing import (
 if TYPE_CHECKING:
     from collections.abc import (
         Mapping,
-        Sequence,
     )
     from pathlib import (
         Path,
@@ -198,31 +197,18 @@ class _CurveColumn:
 class LearningCurveWriter:
     """Keep metric order and column names consistent in the log and data file."""
 
-    def __init__(self, *, symm_virial_tasks: Sequence[str] = ()) -> None:
-        self.symm_virial_tasks = frozenset(symm_virial_tasks)
-        self._previous_header: str | None = None
+    def __init__(self, *, named_tasks: bool = False, description: str = "") -> None:
+        self.named_tasks = named_tasks
+        self.description = description
         self._columns: list[_CurveColumn] = []
+        self._write_header = False
 
-    def open(self, path: Path, *, append: bool) -> TextIO:
-        """Compare the first row with the last header when continuing a run."""
+    def open(self, path: Path, *, restart_step: int | None = None) -> TextIO:
+        """Begin a segment using the current columns, units and rank scope."""
         self._columns.clear()
-        self._previous_header = ""
-        if append and path.exists():
-            with path.open() as previous:
-                for line in previous:
-                    if line.startswith("# step"):
-                        self._previous_header = line.rstrip()
-        return path.open("a" if append else "w")
-
-    def _display_name(self, key: str, task: str) -> str:
-        if task in self.symm_virial_tasks and key in {"rmse_v", "mae_v"}:
-            return key.replace("_v", "_symm_v")
-        return key
-
-    def _display_metrics(self, metrics: LossResults, task: str) -> LossResults:
-        if task not in self.symm_virial_tasks:
-            return metrics
-        return {self._display_name(k, task): value for k, value in metrics.items()}
+        self._write_header = True
+        log.info("%s", self.description)
+        return path.open("w" if restart_step is None else "a")
 
     def log_results(
         self,
@@ -236,12 +222,12 @@ class LearningCurveWriter:
         for key, train in train_results.items():
             if train is None:
                 continue
-            prefix = f"{key}_" if len(train_results) > 1 else ""
+            prefix = f"{key}_" if self.named_tasks else ""
             log.info(
                 format_training_message_per_task(
                     batch=step,
                     task_name=f"{prefix}trn",
-                    rmse=self._display_metrics(train, key),
+                    rmse=train,
                     learning_rate=learning_rate,
                 )
             )
@@ -251,7 +237,7 @@ class LearningCurveWriter:
                     format_training_message_per_task(
                         batch=step,
                         task_name=f"{prefix}val",
-                        rmse=self._display_metrics(valid, key),
+                        rmse=valid,
                         learning_rate=None,
                     )
                 )
@@ -262,25 +248,20 @@ class LearningCurveWriter:
         """Bind columns to the loss declarations carried by the first display."""
         columns = []
         for task, train in train_results.items():
-            suffix = f"_{task}" if len(train_results) > 1 else ""
+            suffix = f"_{task}" if self.named_tasks else ""
             for key in train or ():
-                name = self._display_name(key, task)
                 gap = "   "
                 if valid_results.get(task) is not None:
-                    label = f"{name}_val{suffix}"
+                    label = f"{key}_val{suffix}"
                     columns.append(_CurveColumn(task, key, label, True, gap))
                     gap = " "
-                label = f"{name}_trn{suffix}"
+                label = f"{key}_trn{suffix}"
                 columns.append(_CurveColumn(task, key, label, False, gap))
         self._columns = columns
         header = "# {:5s}".format("step")
         header += "".join(f"{c.gap}{c.label:>11s}" for c in columns)
         header += "   {:8s}\n".format("lr")
-        return (
-            header + "# Metrics can be nan when labels are missing. Training metrics "
-            "can also be nan if a task had no successful update in the reported "
-            "batch or averaging interval.\n"
-        )
+        return f"{header}# {self.description}\n"
 
     def write_row(
         self,
@@ -292,14 +273,11 @@ class LearningCurveWriter:
         valid_results: TaskResults,
     ) -> None:
         """Write values in header order, filling missing metrics with NaN."""
-        if not self._columns or self._previous_header is not None:
+        if not self._columns:
             header = self.format_header(train_results, valid_results)
-            if (
-                self._previous_header is not None
-                and header.splitlines()[0].rstrip() != self._previous_header
-            ):
+            if self._write_header:
                 fp.write(header)
-            self._previous_header = None
+                self._write_header = False
         row = f"{step:7d}"
         for column in self._columns:
             results = valid_results if column.validation else train_results

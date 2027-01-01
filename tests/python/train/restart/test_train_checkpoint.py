@@ -376,6 +376,7 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
             report=report,
             ranking_id=report.ranking_id((source,)),
             batches=(scores,),
+            compare=lambda batch: batch,
             start_step=0,
             validation_freq=1,
             save_best=save_best,

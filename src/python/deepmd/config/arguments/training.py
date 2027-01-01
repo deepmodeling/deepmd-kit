@@ -17,7 +17,6 @@ from deepmd.config.training import (
     MODEL_PROB_POLICIES,
     STEP_ALIASES,
     TASK_SAMPLING_MODES,
-    tensorboard_frequency,
     training_budget,
     validate_zero_stage,
 )
@@ -134,11 +133,10 @@ def training_args(multi_task: bool = False) -> Argument:
         "Write profiler data under `tensorboard_log_dir`." + capture_window
     )
     doc_tensorboard = (
-        "Enable TensorBoard. Training scalars are per-task arithmetic means "
-        "of the metrics from participating ranks."
+        "Write training and sampled validation results to TensorBoard "
+        "at each learning curve display."
     )
     doc_tensorboard_log_dir = "Directory for TensorBoard logs."
-    doc_tensorboard_freq = "Training steps between TensorBoard writes."
     doc_gradient_max_norm = "Maximum gradient norm. Set to 0 to disable clipping."
     doc_stat_file = (
         "Path to cached statistics. Use ``.h5`` or ``.hdf5`` for an HDF5 file, "
@@ -380,13 +378,6 @@ def training_args(multi_task: bool = False) -> Argument:
             doc=doc_tensorboard_log_dir,
         ),
         Argument(
-            "tensorboard_freq",
-            int,
-            optional=True,
-            default=1,
-            doc=doc_tensorboard_freq,
-        ),
-        Argument(
             "gradient_max_norm",
             float,
             optional=True,
@@ -455,7 +446,6 @@ def training_args(multi_task: bool = False) -> Argument:
         tasks = data.get("data_dict", {})
         training_budget(data, multi_task=multi_task, tasks=tasks)
         validate_zero_stage(data.get("zero_stage", 0))
-        tensorboard_frequency(data)
         if multi_task:
             for key, task in tasks.items():
                 _validate_stat_file_mode(task, f"training.data_dict[{key!r}]")

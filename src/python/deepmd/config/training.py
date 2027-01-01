@@ -145,16 +145,6 @@ def validate_zero_stage(stage: int) -> None:
         raise ValueError(f"training.zero_stage must be 0 or 1, got {stage!r}")
 
 
-def tensorboard_frequency(training: Mapping[str, Any]) -> int:
-    """Resolve the write interval before opening a TensorBoard writer."""
-    interval = training.get("tensorboard_freq", 1)
-    if training.get("tensorboard") and (
-        isinstance(interval, bool) or not isinstance(interval, Integral) or interval < 1
-    ):
-        raise ValueError("training.tensorboard_freq must be a positive integer")
-    return interval
-
-
 def full_validation_modes(
     validating: Mapping[str, Any], *, enable_ema: bool
 ) -> tuple[bool, bool]:

@@ -858,9 +858,6 @@ def _worker_fp16_overflow(rank: int, data: tuple[str, str]) -> dict[str, Any]:
     resumed = None
     try:
         trainer.on_train_begin()
-        # Exercise TensorBoard's dist.gather_object collective without tensorboard.
-        trainer.tensorboard.directory = str(Path.cwd() / "tb")
-        trainer.tensorboard.frequency = 1
         task = trainer.tasks["Default"]
         scaler = trainer.training_amp.scaler
         assert scaler is not None

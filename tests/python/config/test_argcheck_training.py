@@ -344,8 +344,7 @@ def test_training_coefficients() -> None:
         ("zero_stage", 3),
         ("ema_decay", False),
         ("ema_ckpt_keep", True),
-        ("tensorboard_freq", 0),
-        ("tensorboard_freq", True),
+        ("tensorboard_freq", 1),
     ):
         training = {**source["training"], "tensorboard": True, field: value}
         with pytest.raises((ValueError, ArgumentError), match=field):

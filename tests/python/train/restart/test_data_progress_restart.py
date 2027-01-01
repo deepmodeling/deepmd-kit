@@ -679,15 +679,25 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
     trainer = Trainer(config)
     before = collect_training_data_progress(training_readers(trainer.tasks))
     evaluations = []
+    cpu_rng = torch.get_rng_state()
+
+    reads = []
 
     class Batches:
-        def __iter__(self) -> Iterator[dict[str, MetricTotal]]:
+        def __iter__(self) -> Iterator[object]:
             sampling_rng.random(30)
-            evaluations.append(len(evaluations) + 1)
-            yield {"mae_e_per_atom": MetricTotal(float(evaluations[-1]), 1.0)}
+            torch.rand(1)
+            reads.append(object())
+            yield reads[-1]
 
+    def compare(batch: object) -> dict[str, MetricTotal]:
+        evaluations.append(batch)
+        return {"mae_e_per_atom": MetricTotal(float(len(evaluations)), 1.0)}
+
+    batches = Batches()
     for validator in (trainer.full_validator, trainer.ema_full_validator):
-        monkeypatch.setattr(validator, "batches", Batches())
+        monkeypatch.setattr(validator, "batches", batches)
+        monkeypatch.setattr(validator, "compare", compare)
     with patch.object(
         trainer, "_collect_data_progress", wraps=trainer._collect_data_progress
     ) as collect:
@@ -695,7 +705,9 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
             trainer._finish_step(step)
             assert collect.call_count == int(save_best and step >= 2)
             assert sampling_rng.get_state() == before["rng"]
-    assert len(evaluations) == 4
+            assert torch.equal(cpu_rng, torch.get_rng_state())
+    assert len(reads) == 2
+    assert evaluations == [reads[0], reads[0], reads[1], reads[1]]
     if save_best:
         (live_path,) = tmp_path.glob("best.ckpt.*-2.t-1.pt")
         checkpoint = torch.load(live_path, weights_only=True)

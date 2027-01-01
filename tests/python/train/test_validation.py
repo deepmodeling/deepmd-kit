@@ -36,9 +36,6 @@ from deepmd.train.loss.reduction import (
 from deepmd.train.objective import (
     TrainingObjective,
 )
-from deepmd.train.reporting.metrics import (
-    observed_metrics,
-)
 from deepmd.train.reporting.selection import (
     FullValidator,
 )
@@ -145,6 +142,7 @@ def test_full_validation_inherits_comparison_and_records_it(
     oxygen = energy_model.get_fitting_net().nets[0].layers[-1].b
     with torch.no_grad():
         oxygen.fill_(2.0)
+    online_version = oxygen._version
     for validator, budget, energy in (
         (live, 6, 2.0),
         (averaged, 9, 1.0),
@@ -155,28 +153,18 @@ def test_full_validation_inherits_comparison_and_records_it(
         result = publish_validation(validator, 1)
         assert result.selected_metric_value == 4.0
         assert result.metrics["rmse_e_per_atom"] == energy
-        assert oxygen.item() == 2.0
+        assert oxygen.item() == 2.0 and oxygen._version == online_version
         assert result.metrics["mae_s"] == pytest.approx(0.002)
         assert result.metrics["rmse_v_per_atom"] == pytest.approx(math.sqrt(5) / 3)
-        assert validator.state_store["full_validation_symm_virial"] is True
         content = validator.full_val_file.read_text()
         assert "symm_v=" not in content
         assert "SYMM_S_RMSE" in content
         assert "SYMM_S_MAE" in content
         assert "F_RMSE" in content and "FR_RMSE" not in content
-    assert merge_weighted_errors(live.batches)["mae_s"] == pytest.approx((0.002, 18))
+    totals = merge_weighted_errors(live.compare(window) for window in live.batches)
+    assert totals["mae_s"] == pytest.approx((0.002, 18))
     # A full report must not change how the original reader groups training labels.
     assert len(list(data.iter_test(chunk_atoms=9))) == 1
-    task.loss = EnergyLoss(1.0)
-    with pytest.raises(ValueError, match="different symm_virial"):
-        build_full_validators(
-            validating_params=params,
-            wrapper=wrapper,
-            num_steps=2,
-            rank=0,
-            restart_training=True,
-            checkpoint_dir=tmp_path,
-        )
 
 
 def test_full_validation_checks_charge_before_ranking(tmp_path: Path) -> None:
@@ -396,6 +384,7 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         validation = FullValidator(
             report=ENERGY_FULL_VALIDATION_PROFILE.report(metric),
             batches=run_full(batches),
+            compare=lambda batch: batch,
             validation_freq=1,
             save_best=save_best,
             state_store={},
@@ -438,7 +427,6 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
     # All-missing labels keep zero counts and no observed metrics.
     all_missing = run_sampled([make_batch(b1), make_batch(b2)])
     assert all(math.isnan(v) and c == 0.0 for v, c in all_missing.values())
-    assert observed_metrics(all_missing) == {}
 
     # Observed real-zero errors retain nonzero counts and select cleanly at 0.0.
     zeros = [
@@ -453,7 +441,6 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         (0.0, 12.0),
         (0.0, 6.0),
     )
-    assert observed_metrics(zero_res) == {"rmse": 0.0, "rmse_e": 0.0, "rmse_f": 0.0}
     zero_sel = publish_validation(
         validator(zeros, "E:RMSE", "zero", save_best=True), 1, "ckpt"
     )
@@ -472,5 +459,6 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
             assert count == 1.0
             assert math.isnan(value) if math.isnan(nonfinite) else math.isinf(value)
         assert math.isnan(bad_res["rmse_f"][0]) and bad_res["rmse_f"][1] == 0.0
-        with pytest.raises(RuntimeError, match="Non-finite full validation metric"):
-            publish_validation(validator(bad, "E:RMSE", f"bad_{tag}"), 1)
+        # A finite force score cannot hide a failed energy diagnostic.
+        with pytest.raises(RuntimeError, match="full validation MAE_E_PER_ATOM"):
+            publish_validation(validator([b1_mixed, *bad], "F:RMSE", f"bad_{tag}"), 1)

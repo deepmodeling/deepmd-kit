@@ -131,13 +131,17 @@ def test_multitask_shared_parameters_and_checkpoint() -> None:
     ema.load_state_dict(state)
     assert ids == {name: id(tensor) for name, tensor in ema.shadow_params.items()}
     resumed = ModelEMA(models, decay=0.5, state=state)
-    before = left.weight.detach().clone()
-    with pytest.raises(RuntimeError, match="validation failed"), ema.apply_shadow():
-        torch.testing.assert_close(left.weight, expected["left.weight"])
-        torch.testing.assert_close(right.bias, expected["right.bias"])
-        raise RuntimeError("validation failed")
-    torch.testing.assert_close(left.weight, before)
+    left.register_buffer("history", torch.zeros(1))
+    view = ema.model_for_validation(torch.nn.ModuleDict(models))
+    assert left.training and not view.training
+    assert view["left"].weight is view["right"].weight
+    assert view["left"].weight.is_set_to(ema.shadow_params["left.weight"])
+    torch.testing.assert_close(view["right"].bias, expected["right.bias"])
+    assert not torch.equal(left.weight, view["left"].weight)
+    left.history = torch.ones(1)
+    assert view["left"].history is left.history
     ema.update()
+    torch.testing.assert_close(view["left"].weight, ema.shadow_params["left.weight"])
     resumed.update()
     for name in expected:
         torch.testing.assert_close(ema.shadow_params[name], resumed.shadow_params[name])

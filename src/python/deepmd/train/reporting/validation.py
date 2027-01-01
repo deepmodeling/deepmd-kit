@@ -5,8 +5,8 @@ from __future__ import (
     annotations,
 )
 
-from contextlib import (
-    nullcontext,
+from dataclasses import (
+    dataclass,
 )
 from pathlib import (
     Path,
@@ -41,6 +41,9 @@ from deepmd.device import (
 )
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
+)
+from deepmd.execution.programs.executor import (
+    ModelExecutor,
 )
 from deepmd.execution.programs.graph import (
     forward_graph,
@@ -108,82 +111,69 @@ class _DistributedStage(ValidationStage):
         return error
 
 
+@dataclass(frozen=True)
+class _Window:
+    """One bounded set of reference rows and the corresponding model inputs."""
+
+    reference: dict[str, Any]
+    request: frozenset[str]
+    inputs: dict[str, np.ndarray]
+    has_pbc: bool
+
+
 class _ValidationBatches:
-    """Evaluate a fresh pass over the validation data with live or EMA weights."""
+    """Bind reference columns and prepare inputs once for every set of weights."""
 
     def __init__(
-        self,
-        task: TrainingTask,
-        matmul_precision: MatmulPrecisionPolicy,
-        model_ema: ModelEMA | None,
-        *,
-        included_types: set[int] | None,
+        self, task: TrainingTask, matmul_precision: MatmulPrecisionPolicy
     ) -> None:
         self.validation_data = task.validation_data
+        self.auto_batch_size = AutoBatchSize(silent=True, device=env.DEVICE)
         self.model = task.model
         self.check_preset = task.check_preset
         self.matmul_precision = matmul_precision
-        self.executor = task.executor
-        self.model_ema = model_ema
-        self.auto_batch_size = AutoBatchSize(silent=True, device=env.DEVICE)
-        self.profile = task.loss.validation_profile
-        self.included_types = included_types
         self.conditions = [field for field in task.conditions if field.key != "grid"]
-        self.symm_virial = task.loss.symm_virial
+        self.needs_spin = task.loss.validation_profile.needs_spin
         self.enable_atom_ener_coeff = task.loss.enable_atom_ener_coeff
         # Full reports observe labels independently of their loss prefactors.
         self.requirements = [*self.conditions, *ENERGY_LABELS]
-        if self.profile.needs_spin and self.model.has_spin():
+        if self.needs_spin and self.model.has_spin():
             self.requirements.append(MAGNETIC_FORCE_LABEL)
         if self.enable_atom_ener_coeff:
             self.requirements.append(ATOM_ENER_COEFF)
 
-    def __iter__(self) -> Iterator[dict[str, MetricTotal]]:
-        """Yield each bounded batch and restore live weights before serialization."""
+    def __iter__(self) -> Iterator[_Window]:
+        """Keep only one host window live across the independent predictions."""
         was_training = self.model.training
         self.model.eval()
         try:
-            with (
-                self.matmul_precision.applied(training=False),
-                self.model_ema.apply_shadow()
-                if self.model_ema is not None
-                else nullcontext(),
-            ):
-                if env.DEVICE.type == "cuda":
-                    torch.cuda.empty_cache()
+            with self.matmul_precision.applied(training=False):
                 for system, _ in iter_test_systems(self.validation_data):
-                    yield from self._evaluate_system(system)
+                    yield from self._windows(system)
         finally:
             self.model.train(was_training)
-            if env.DEVICE.type == "cuda":
-                # Release validation workspace before assembling a checkpoint.
-                torch.cuda.empty_cache()
 
-    def _evaluate_system(
-        self, data_system: TestSystem
-    ) -> Iterator[dict[str, MetricTotal]]:
-        """Respect both the reader work budget and the current device capacity."""
+    def _windows(self, system: TestSystem) -> Iterator[_Window]:
+        data = system.for_evaluation(self.requirements)
         budget = min(test_chunk_atoms(), self.auto_batch_size.current_batch_size)
-        data = data_system.for_evaluation(self.requirements)
         for batch in data.iter_test(chunk_atoms=budget):
-            yield self._evaluate_test_data(batch, has_pbc=data.pbc)
+            request = energy_outputs(batch, has_pbc=data.pbc, has_spin=self.needs_spin)
+            if request:
+                yield self._prepare(batch, frozenset(request), data.pbc)
 
-    def _evaluate_test_data(
-        self, test_data: dict[str, Any], *, has_pbc: bool
-    ) -> dict[str, MetricTotal]:
-        """Select only quantities with a valid reference in this reader batch."""
+    def _prepare(
+        self, test_data: dict[str, Any], request: frozenset[str], has_pbc: bool
+    ) -> _Window:
         nframes, natoms = test_data["type"].shape
-        request = energy_outputs(
-            test_data, has_pbc=has_pbc, has_spin=self.profile.needs_spin
-        )
-        if not request:
-            return {}
         if self.check_preset is not None:
             self.check_preset(test_data["type"])
 
         # The reader groups frames by condition availability. A missing
         # optional condition selects the model default, including for spin.
-        inputs = {}
+        inputs = {
+            "coord": test_data["coord"].reshape(nframes, natoms, 3),
+            "atype": test_data["type"],
+        }
         if self.enable_atom_ener_coeff and "energy" in request:
             inputs["atom_ener_coeff"] = test_data["atom_ener_coeff"].reshape(
                 nframes, natoms
@@ -199,16 +189,39 @@ class _ValidationBatches:
             else:
                 axes = (nframes, natoms) if field.atomic else (nframes,)
                 inputs[field.key] = values.reshape(*axes, field.ndof)
-        prediction = self._predict_outputs(
-            request=frozenset(request),
-            coord=test_data["coord"].reshape(nframes, natoms, 3),
-            atype=test_data["type"],
-            **inputs,
-        )
+        return _Window(test_data, request, inputs, has_pbc)
+
+
+class _ValidationModel:
+    """Own the execution resources for one live or averaged model."""
+
+    def __init__(
+        self,
+        task: TrainingTask,
+        model_ema: ModelEMA | None,
+        included_types: set[int] | None,
+        auto_batch_size: AutoBatchSize,
+    ) -> None:
+        self.model = task.model
+        self.executor = task.executor
+        if model_ema is not None:
+            self.model = model_ema.model_for_validation(task.model)
+            self.executor = (
+                ModelExecutor(self.model, task_key=task.key, compile_eval=True)
+                if task.executor is not None and task.executor.compile_eval
+                else None
+            )
+        self.auto_batch_size = auto_batch_size
+        self.profile = task.loss.validation_profile
+        self.included_types = included_types
+        self.symm_virial = task.loss.symm_virial
+
+    def compare(self, window: _Window) -> dict[str, MetricTotal]:
+        prediction = self._predict_outputs(request=window.request, **window.inputs)
         return self.profile.compute_system_metrics(
             prediction,
-            test_data,
-            has_pbc,
+            window.reference,
+            window.has_pbc,
             symm_virial=self.symm_virial,
             energy_counts=prediction.get("energy_counts"),
         )
@@ -312,24 +325,30 @@ def build_full_validators(
         str(validating_params.get("validation_metric", "E:MAE")),
         symm_virial=task.loss.symm_virial,
     )
+    save_best = bool(validating_params.get("save_best", True))
     ranking_id = report.ranking_id(
         sources,
+        snapshot=task.validation_snapshot if save_best else None,
         energy_coefficients=task.loss.enable_atom_ener_coeff,
         included_types=included_types,
+        amp_infer=validating_params.get("amp_infer", False),
+        matmul_precision=wrapper.matmul_precision.eval_precision,
     )
     validation_freq = int(validating_params.get("validation_freq", 5000))
-    save_best = bool(validating_params.get("save_best", True))
     max_best_ckpt = int(validating_params.get("max_best_ckpt", 1))
 
+    batches = _ValidationBatches(task, wrapper.matmul_precision)
+
     def make(log_file: Path, *, averaged: bool) -> FullValidator:
-        batches = _ValidationBatches(
+        model = _ValidationModel(
             task,
-            wrapper.matmul_precision,
-            model_ema if averaged else None,
-            included_types=included_types,
+            model_ema if averaged and rank == 0 else None,
+            included_types,
+            batches.auto_batch_size,
         )
         return FullValidator(
             batches=batches,
+            compare=model.compare,
             report=report,
             ranking_id=ranking_id,
             validation_freq=validation_freq,

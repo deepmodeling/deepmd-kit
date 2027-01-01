@@ -43,6 +43,12 @@ from deepmd.metrics.reduction import (
 from deepmd.metrics.validation import (
     ENERGY_FULL_VALIDATION_PROFILE,
 )
+from deepmd.quantities import (
+    ENERGY,
+    FORCE,
+    MAGNETIC_FORCE,
+    VIRIAL,
+)
 from deepmd.train.loss.base import (
     Loss,
     ScheduledLoss,
@@ -839,6 +845,7 @@ class EnergyLoss(ScheduledLoss):
                 ("energy",),
                 self.enable_atom_ener_coeff,
                 reduction=reduction,
+                unit=f"{ENERGY.unit}/atom",
             )
         if self.has_f:
             metrics[f"{prefix}_{self.force_metric}"] = Diagnostic(
@@ -846,22 +853,34 @@ class EnergyLoss(ScheduledLoss):
                 ("force",),
                 (self.relative_f, self.f_use_norm),
                 reduction=reduction,
+                unit=FORCE.unit if self.relative_f is None else "dimensionless",
             )
         if self.has_fm:
             metrics[f"{prefix}_fm"] = Diagnostic(
-                "magnetic", ("force_mag",), reduction=reduction
+                "magnetic",
+                ("force_mag",),
+                reduction=reduction,
+                unit=MAGNETIC_FORCE.unit,
             )
         if self.has_v:
             metrics[f"{prefix}_v"] = Diagnostic(
-                "populated", ("virial",), self.symm_virial, reduction=reduction
+                "populated",
+                ("virial",),
+                self.symm_virial,
+                reduction=reduction,
+                unit=f"{VIRIAL.unit}/atom",
             )
         if self.has_ae:
             metrics[f"{prefix}_ae"] = Diagnostic(
-                "atom", ("atom_ener",), reduction=reduction
+                "atom", ("atom_ener",), reduction=reduction, unit=ENERGY.unit
             )
         if self.has_pf:
             metrics[f"{prefix}_pf"] = Diagnostic(
-                "atom", self._pf_labels, self.relative_f, reduction=reduction
+                "atom",
+                self._pf_labels,
+                self.relative_f,
+                reduction=reduction,
+                unit=FORCE.unit if self.relative_f is None else "dimensionless",
             )
         if self.has_gf:
             metrics["rmse_gf"] = Diagnostic(
@@ -872,9 +891,11 @@ class EnergyLoss(ScheduledLoss):
             )
         if self.hvp is not None:
             # Projection requires a Hessian on every real frame.
-            metrics["rmse_hvp"] = Diagnostic("populated", reduction="rms")
+            metrics["rmse_hvp"] = Diagnostic("populated", reduction="rms", unit="eV/Å²")
         elif self.has_h:
-            metrics["rmse_h"] = Diagnostic("populated", ("hessian",), reduction="rms")
+            metrics["rmse_h"] = Diagnostic(
+                "populated", ("hessian",), reduction="rms", unit="eV/Å²"
+            )
         return metrics
 
     def frame_transform(

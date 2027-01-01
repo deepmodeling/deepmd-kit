@@ -33,7 +33,6 @@ from deepmd.train.loss.reduction import (
 )
 from deepmd.train.reporting.metrics import (
     TrainingMetricAccumulator,
-    observed_metrics,
     step_metrics,
 )
 
@@ -84,18 +83,9 @@ def test_resume_display_preserves_comparable_tasks() -> None:
     assert current.count("a") == 0
     assert current.result("b")["rmse_f"] == (2.0, 1.0)
 
-    # Saved 3-tuple definitions without a reduction field still resume.
-    legacy = {
-        **saved,
-        "definitions": {
-            task: {name: entry[:3] for name, entry in defs.items()}
-            for task, defs in saved["definitions"].items()
-        },
-    }
-    resumed = TrainingMetricAccumulator({"a": relative, "b": physical, "c": norm})
-    resumed.load_state_dict(legacy, device="cpu")
-    assert resumed.count("a") == 0 and resumed.count("c") == 0
-    assert resumed.result("b")["rmse_f"] == (2.0, 1.0)
+    resized = TrainingMetricAccumulator({"b": physical}, world_size=2)
+    resized.load_state_dict(saved, device="cpu")
+    assert resized.count("b") == 0
 
     linear = TrainingMetricAccumulator({"x": {"err": Diagnostic("atom", ("force",))}})
     linear.add("x", {"err": 2.0})
@@ -209,7 +199,6 @@ def test_interval_average_counts_labeled_steps_per_metric() -> None:
     assert result["rmse_f"] == (0.5, 2.0)
     assert result["rmse_pf"] == pytest.approx((math.sqrt(3), 1.0))
     assert math.isnan(result["rmse_v"][0]) and result["rmse_v"][1] == 0.0
-    assert set(observed_metrics(result)) == {"rmse", "rmse_f", "rmse_pf"}
 
     metrics.add(
         "task",

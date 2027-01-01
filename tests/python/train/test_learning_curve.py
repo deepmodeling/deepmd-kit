@@ -23,19 +23,21 @@ def test_learning_curve_row_uses_training_metric_order() -> None:
     metrics = TrainingMetricAccumulator(
         {"Default": {"rmse": Diagnostic("step"), "mae": Diagnostic("frame")}}
     )
-    metrics.load_state_dict(
-        {
-            "disp_freq": None,
-            "tasks": {"Default": (2, {"mae": (4.0, 2), "rmse": (2.0, 2)})},
-        },
-        device=torch.device("cpu"),
+    previous = TrainingMetricAccumulator(
+        {"Default": {"mae": Diagnostic("frame"), "rmse": Diagnostic("step")}}
     )
+    previous.add("Default", {"mae": 2.0, "rmse": 1.0})
+    metrics.load_state_dict(previous.state_dict(), device=torch.device("cpu"))
     stream = StringIO()
     LearningCurveWriter().write_row(
         stream,
         step=1,
         learning_rate=0.1,
-        train_results={"Default": metric_values(metrics.result("Default"))},
+        train_results={
+            "Default": metric_values(
+                metrics.result("Default"), step=1, phase="training"
+            )
+        },
         valid_results={"Default": {"mae": 3.0}},
     )
     assert stream.getvalue().split() == [
@@ -49,13 +51,19 @@ def test_learning_curve_row_uses_training_metric_order() -> None:
 
 
 def test_symmetric_virial_display_is_task_specific() -> None:
-    writer = LearningCurveWriter(symm_virial_tasks=["a"])
-    values = {"a": {"rmse": 1.0, "mae_v": 2.0}, "b": {"rmse": 3.0, "mae_v": 4.0}}
+    writer = LearningCurveWriter(named_tasks=True)
+    metrics = {"rmse": (1.0, 1), "mae_v": (2.0, 1)}
+    values = {
+        key: metric_values(
+            metrics, step=1, phase="training", task=key, symm_virial=key == "a"
+        )
+        for key in ("a", "b")
+    }
     header = writer.format_header(values, values)
     assert "mae_symm_v_val_a" in header
     assert "mae_symm_v_trn_a" in header
     assert "mae_v_val_b" in header
     assert "mae_v_trn_b" in header
-    assert list(values["a"]) == ["rmse", "mae_v"]
+    assert list(metrics) == ["rmse", "mae_v"]
     single = {"a": values["a"]}
-    assert "mae_symm_v_trn" in writer.format_header(single, single)
+    assert "mae_symm_v_trn_a" in writer.format_header(single, single)

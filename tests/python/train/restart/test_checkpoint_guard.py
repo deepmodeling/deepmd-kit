@@ -354,10 +354,10 @@ def test_joint_final_checkpoint_rolls_back_both_rankings(
     with closing(trainer):
         trainer.on_train_begin()
         for step in (1, 2):
+            scores = [{validators[0].metric_key: MetricTotal(float(3 - step), 1.0)}]
             for validator in validators:
-                validator.batches = [
-                    {validator.metric_key: MetricTotal(float(3 - step), 1.0)}
-                ]
+                validator.batches = scores
+                validator.compare = lambda batch: batch
             trainer.train_step(trainer.tasks["Default"], step - 1)
             with patch.object(
                 trainer.checkpoints, "collect", wraps=trainer.checkpoints.collect

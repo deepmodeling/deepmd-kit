@@ -18,9 +18,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
 )
-from unittest.mock import (
-    patch,
-)
 
 import pytest
 import torch
@@ -256,14 +253,9 @@ def test_fp16_skip_and_resume(
 
     shadow = {k: t.clone() for k, t in trainer.model_ema.shadow_params.items()}
     scale = trainer.training_amp.scaler.get_scale()
-    with (
-        next(iter(saved)).register_hook(overflow),
-        patch.object(trainer.tensorboard, "directory", str(tmp_path)),
-        patch.object(trainer.tensorboard, "write_train") as write,
-    ):
+    with next(iter(saved)).register_hook(overflow):
         skipped = trainer.train_step(task, 0)
         assert not skipped.step_applied and skipped.train_results is None
-        write.assert_not_called()
     assert descriptor_modes and all(descriptor_modes)
     assert fitting_modes and not any(fitting_modes)
     assert trainer.scheduler.last_epoch == 0

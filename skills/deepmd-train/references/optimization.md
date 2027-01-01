@@ -215,7 +215,7 @@ Automatic mixed precision (AMP) is off by default. To keep it off, omit
 | Memory exhaustion                          | Reduce the per-rank batch, then inspect atom counts and the densest neighborhoods. A single large frame can exceed memory even at batch size 1.                 |
 
 For a longer run, enable `training.tensorboard`, set `tensorboard_log_dir`
-to `"log"` and choose `tensorboard_freq`. With the optional TensorBoard
+to `"log"` and choose `disp_freq`. With the optional TensorBoard
 package installed, run `tensorboard --logdir log` in the run directory.
 Inspect `train/learning_rate` and `Default/train/rmse_f` for a single
 ordinary force task. Set `training.profiling` to `true` to record

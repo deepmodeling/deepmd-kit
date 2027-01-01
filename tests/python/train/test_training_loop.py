@@ -86,7 +86,9 @@ def test_skipped_display_step(
             task.key,
             step,
             learning_rate=1e-3,
-            train_results={"rmse": 3.0} if step == 1 else None,
+            train_results=dict.fromkeys(task.loss.training_metrics, 3.0)
+            if step == 1
+            else None,
             step_applied=step == 1,
         )
 
@@ -154,11 +156,13 @@ def test_display_checks_only_observed_metrics(
         trainer.evaluate_validation = Mock(
             side_effect=[
                 {"rmse": (0.0, 1.0)},
-                {"rmse": (validation_failure, 1.0)},
+                {"mae": (validation_failure, 1.0)},
             ]
         )
     else:
-        second = TrainStepResult("Default", 1, 1e-3, train_results={"rmse": math.nan})
+        metrics = dict.fromkeys(trainer.tasks["Default"].loss.training_metrics, 0.0)
+        metrics["rmse_f"] = math.nan
+        second = TrainStepResult("Default", 1, 1e-3, train_results=metrics)
     trainer.train_step = Mock(side_effect=[skipped, second])
     with (
         patch.object(trainer.lcurve_writer, "log_results"),
@@ -372,27 +376,35 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
     ]
     assert len(rows) == 1
     assert all(math.isnan(float(cell)) for cell in rows[0][1:-1])
-    tensorboard_writer.add_scalar.assert_not_called()
+    assert {call.args[0] for call in tensorboard_writer.add_scalar.call_args_list} == {
+        "train/learning_rate",
+        "train/interval_seconds",
+    }
 
     # Mixed missing + real-zero batches retain real effective counts and log 0.0.
     tensorboard_writer.reset_mock()
     trainer = Trainer(training_config)
     try:
-        trainer.tensorboard.open(0)
         trainer.wrapper.eval()
         zero_batches = make_batches(trainer, "zero")
         n_frames_0 = zero_batches[0].inputs["atype"].shape[0]
         n_atoms_0 = int((zero_batches[0].inputs["atype"] >= 0).sum())
         n_atoms_1 = int((zero_batches[1].inputs["atype"] >= 0).sum())
         with patch.object(trainer, "next_batch", side_effect=zero_batches):
-            stats = trainer.evaluate_validation(trainer.tasks["Default"], 0, 1e-3)
+            stats = trainer.evaluate_validation(trainer.tasks["Default"], 1e-3)
         assert stats is not None
         assert stats["rmse_e"] == (0.0, float(n_frames_0))
         assert stats["rmse_f"] == (0.0, float(3 * n_atoms_1))
         assert stats["rmse"] == (0.0, float(n_atoms_0 + n_atoms_1))
+        trainer.train_step = Mock(
+            return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
+        )
+        with patch.object(trainer, "next_batch", side_effect=zero_batches):
+            trainer.run()
         written = {
             call.args[0]: call.args[1]
             for call in tensorboard_writer.add_scalar.call_args_list
+            if "/validation/" in call.args[0]
         }
         assert written == {
             "Default/validation/rmse_e": 0.0,
@@ -402,7 +414,9 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
     finally:
         trainer.close()
 
+    training_config["training"]["save_dir"] = "invalid"
     trainer = Trainer(training_config)
+    tensorboard_writer.reset_mock()
     bad_batches = make_batches(trainer, "nonfinite")
     trainer.train_step = Mock(
         return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
@@ -412,6 +426,8 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
         pytest.raises(RuntimeError, match="NaN detected at batch 1: validation RMSE"),
     ):
         trainer.run()
+    tensorboard_writer.add_scalar.assert_not_called()
+    assert not (tmp_path / "invalid" / "model.ckpt-1.pt").exists()
 
 
 def test_progress_after_losses_and_final_checkpoint(

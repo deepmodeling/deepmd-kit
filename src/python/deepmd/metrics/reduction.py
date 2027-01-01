@@ -53,7 +53,8 @@ class Diagnostic:
     The convention distinguishes quantities sharing a display name, such
     as ordinary and relative force errors. The reduction states whether
     pooled validation averages values linearly (``"mean"``) or pools mean
-    squares before taking one square root at display (``"rms"``).
+    squares before taking one square root at display (``"rms"``). A missing
+    physical unit means the diagnostic has no specified unit.
     """
 
     sample: Literal[
@@ -71,6 +72,7 @@ class Diagnostic:
     labels: tuple[str, ...] = ()
     convention: float | bool | tuple | None = None
     reduction: Reduction = "mean"
+    unit: str | tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _check_reduction(self.reduction)

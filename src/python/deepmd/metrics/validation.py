@@ -127,7 +127,6 @@ class ValidationReport:
     columns: tuple[ValidationColumn, ...]
     header_note: str
     symm_virial: bool = False
-    energy_metric: bool = False
 
     column_width: ClassVar[int] = 10
     column_gap: ClassVar[str] = " "
@@ -143,8 +142,11 @@ class ValidationReport:
         self,
         sources: tuple[str, ...] = (),
         *,
+        snapshot: str | None = None,
         energy_coefficients: bool = False,
         included_types: set[int] | None = None,
+        amp_infer: bool = False,
+        matmul_precision: str = "highest",
     ) -> str:
         """Identify comparable scores without storing local dataset paths.
 
@@ -153,13 +155,18 @@ class ValidationReport:
         """
         identity: dict[str, Any] = {
             "sources": sorted(str(Path(name).resolve()) for name in sources),
+            "snapshot": snapshot,
             "metric": self.metric_name,
+            "quantity": self.metric_key,
+            "unit": (self.selected.unit, self.selected.scale),
+            "symm_virial": self.symm_virial,
+            "amp_infer": amp_infer,
+            "matmul_precision": matmul_precision,
+            "energy_coefficients": energy_coefficients,
+            "included_types": sorted(included_types)
+            if included_types is not None
+            else None,
         }
-        if self.energy_metric:
-            identity["energy_coefficients"] = energy_coefficients
-            identity["included_types"] = (
-                sorted(included_types) if included_types is not None else None
-            )
         return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def format_header(self, step_width: int) -> str:
@@ -286,8 +293,6 @@ class FullValidationMetricProfile:
         key = self.metric_key_map[token]
         columns = self.columns(token, symm_virial=symm_virial)
         selected = next(column for column in columns if column.key == key)
-        family_token = token.split(":")[0]
-        family = next(item for item in self.families if item.token == family_token)
         return ValidationReport(
             metric_name=token,
             metric_key=key,
@@ -295,7 +300,6 @@ class FullValidationMetricProfile:
             columns=columns,
             header_note=self.log_header_note(columns),
             symm_virial=symm_virial,
-            energy_metric=family.observable == "energy_per_atom",
         )
 
     @staticmethod

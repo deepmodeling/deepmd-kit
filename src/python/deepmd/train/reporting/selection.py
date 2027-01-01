@@ -23,20 +23,24 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.progress import (
-    preserve_training_data_progress,
-)
 from deepmd.metrics.reduction import (
-    weighted_average,
+    WeightedMetrics,
+)
+from deepmd.train.progress.sampling import (
+    preserve_training_streams,
 )
 from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
     BestCheckpointRecord,
     BestCheckpointStore,
 )
+from deepmd.train.reporting.metrics import (
+    metric_values,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterable,
         Mapping,
     )
@@ -62,14 +66,6 @@ log = logging.getLogger(__name__)
 TOPK_RECORDS_INFO_KEY = "full_validation_topk_records"
 BEST_METRIC_NAME_INFO_KEY = "full_validation_metric"
 RANKING_ID_INFO_KEY = "full_validation_ranking_id"
-STALE_FULL_VALIDATION_INFO_KEYS = (
-    "full_validation_separate",
-    "full_validation_topk_records_normalization",
-    "full_validation_best_metric",
-    "full_validation_best_step",
-    "full_validation_best_path",
-    "full_validation_best_records",
-)
 
 
 @dataclass(frozen=True)
@@ -112,40 +108,8 @@ class ValidationStage:
         return error
 
 
-def record_virial_convention(
-    state: dict[str, Any],
-    symmetric: bool,
-    restarting: bool,
-) -> None:
-    """Check that restored validation scores use the current virial convention."""
-    key = "full_validation_symm_virial"
-    history_keys = (
-        BEST_METRIC_NAME_INFO_KEY,
-        TOPK_RECORDS_INFO_KEY,
-        *STALE_FULL_VALIDATION_INFO_KEYS,
-    )
-    previous = state.get(key, False)
-    if (
-        restarting
-        and (key in state or any(k in state for k in history_keys))
-        and previous != symmetric
-    ):
-        raise ValueError(
-            "Cannot resume full validation with a different symm_virial: "
-            f"checkpoint={previous}, loss={symmetric}. "
-            "Start a new training run to compare scores under a new convention."
-        )
-    if symmetric or key in state:
-        state[key] = symmetric
-
-
-class FullValidator:
-    """Rank checkpoints at validation intervals.
-
-    Each iteration of ``batches`` must start a fresh evaluation with the
-    current weights and yield additive error totals and their effective
-    counts per batch.
-    """
+class FullValidator[Batch]:
+    """Compare one set of weights and maintain its independent ranking."""
 
     def __init__(
         self,
@@ -155,7 +119,8 @@ class FullValidator:
         num_steps: int,
         rank: int,
         restart_training: bool,
-        batches: Iterable[Mapping[str, MetricTotal]],
+        batches: Iterable[Batch],
+        compare: Callable[[Batch], Mapping[str, MetricTotal]],
         start_step: int,
         full_val_file: str | Path,
         ranking_id: str | None = None,
@@ -169,8 +134,8 @@ class FullValidator:
     ) -> None:
         self.stage = stage
         self.batches = batches
+        self.compare = compare
         self.report = report
-        record_virial_convention(state_store, report.symm_virial, restart_training)
         self.state_store = state_store
         self.rank = rank
         self.emit_best_save_log = emit_best_save_log
@@ -206,54 +171,52 @@ class FullValidator:
                     history, self.max_best_ckpt, source
                 )
         self.topk_records = restored.records
-        for key in STALE_FULL_VALIDATION_INFO_KEYS:
-            self.state_store.pop(key, None)
         # A ranking supersedes the recorded one only on its first publication.
         if self._resume_ranking:
             self.state_store.update(self._ranking_state(self.topk_records))
 
     def should_run(self, display_step: int) -> bool:
         """Check whether the current step should trigger full validation."""
-        if display_step < self.start_step:
+        if display_step <= 0 or display_step < self.start_step:
             return False
         return (display_step - self.start_step) % self.validation_freq == 0
 
-    def propose(self, display_step: int, workspace: ExitStack) -> ValidationProposal:
-        """Agree on the candidate without changing the published ranking."""
-        result = None
-        with self.stage("during evaluation") as selection:
-            if self.rank == 0:
-                result = self._evaluate(display_step)
-                if self.save_best:
-                    self._select_checkpoint(result, selection, workspace)
-                if selection.path is not None:
-                    result = replace(
-                        result,
-                        saved_best_path=str(self.store.directory / selection.path.name),
-                    )
-        return ValidationProposal(self, result, selection.path, selection.records)
+    def select(
+        self,
+        display_step: int,
+        workspace: ExitStack,
+        totals: WeightedMetrics,
+        selection: ValidationStage,
+    ) -> FullValidationResult:
+        """Prepare a candidate without changing the published ranking."""
+        result = self._result(display_step, totals)
+        if self.save_best:
+            self._select_checkpoint(result, selection, workspace)
+        if selection.path is None:
+            return result
+        return replace(
+            result, saved_best_path=str(self.store.directory / selection.path.name)
+        )
 
-    def _evaluate(self, display_step: int) -> FullValidationResult:
+    def _result(
+        self, display_step: int, totals: WeightedMetrics
+    ) -> FullValidationResult:
         """Rank a model only by a finite score from observed validation labels."""
-        # Validation readers can consume the same RNG as the training sampler.
-        with preserve_training_data_progress({}):
-            metrics = weighted_average(self.batches)
+        metrics = metric_values(
+            {key: pair for key, pair in totals.result().items() if pair[1]},
+            step=display_step,
+            phase="full validation",
+        )
         if self.metric_key not in metrics:
             raise RuntimeError(
                 "The selected full validation metric is unavailable on the "
                 f"validation dataset: {self.metric_name.upper()}."
             )
-        value = float(metrics[self.metric_key])
-        if not np.isfinite(value):
-            raise RuntimeError(
-                f"Non-finite full validation metric at batch {display_step}: "
-                f"{self.metric_name.upper()} = {value}."
-            )
         return FullValidationResult(
             display_step=display_step,
             metrics=metrics,
             selected_metric_key=self.metric_key,
-            selected_metric_value=value,
+            selected_metric_value=metrics[self.metric_key],
             saved_best_path=None,
         )
 
@@ -324,6 +287,40 @@ class FullValidator:
             records.append(record)
         records.sort()
         return records
+
+
+def _validation_totals[Batch](
+    validators: tuple[FullValidator[Batch], ...],
+) -> dict[FullValidator[Batch], WeightedMetrics]:
+    """Read a common window once before any evaluator advances the stream."""
+    batches = validators[0].batches
+    if any(validator.batches is not batches for validator in validators):
+        raise ValueError("Joint validation requires a common data selection.")
+    totals = {validator: WeightedMetrics() for validator in validators}
+    with preserve_training_streams({}):
+        for batch in batches:
+            for validator, metrics in totals.items():
+                metrics.merge(validator.compare(batch))
+    return totals
+
+
+def propose_validations[Batch](
+    validators: tuple[FullValidator[Batch], ...], step: int, workspace: ExitStack
+) -> dict[FullValidator[Batch], ValidationProposal]:
+    """Exchange each proposed ranking once, including any shared read failure."""
+    reports = {}
+    totals = None
+    for validator in validators:
+        result = None
+        with validator.stage("during evaluation") as selection:
+            if validator.rank == 0:
+                if totals is None:
+                    totals = _validation_totals(validators)
+                result = validator.select(step, workspace, totals[validator], selection)
+        reports[validator] = ValidationProposal(
+            validator, result, selection.path, selection.records
+        )
+    return reports
 
 
 @dataclass(frozen=True)

@@ -1,21 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""TensorBoard events for distributed training and chief-only validation."""
+"""TensorBoard events for the chief's learning curve."""
 
 from __future__ import (
     annotations,
 )
 
-import time
+import math
 from typing import (
     TYPE_CHECKING,
     Any,
-)
-
-import numpy as np
-import torch.distributed as dist
-
-from deepmd.config.training import (
-    tensorboard_frequency,
 )
 
 if TYPE_CHECKING:
@@ -23,67 +16,56 @@ if TYPE_CHECKING:
         Mapping,
     )
 
+    from deepmd.train.reporting.curve import (
+        DisplayInterval,
+        TaskResults,
+    )
+
 
 class TensorBoard:
-    """Group training metrics by sampled task before writing on rank zero."""
+    """Write the same checked observations and timing as the text report."""
 
-    def __init__(self, training: Mapping[str, Any], rank: int, world_size: int) -> None:
-        self.rank = rank
-        self.world_size = world_size
+    def __init__(self, training: Mapping[str, Any]) -> None:
         self.directory = (
             training.get("tensorboard_log_dir", "log")
-            if training.get("tensorboard")
+            if training.get("tensorboard") and training.get("disp_training", True)
             else None
         )
-        self.frequency = tensorboard_frequency(training)
         self.writer = None
 
-    def open(self, start_step: int) -> None:
-        """Keep events through the last batch consumed before a restart."""
-        if self.directory is None or self.rank != 0:
-            return
+    def open(self, restart_step: int | None, description: str) -> None:
+        """Preserve existing events and mark the checkpoint used to resume."""
         from torch.utils.tensorboard import (
             SummaryWriter,
         )
 
-        self._last_event_time = time.monotonic()
-        self.writer = SummaryWriter(log_dir=self.directory, purge_step=start_step + 1)
+        self.writer = SummaryWriter(log_dir=self.directory)
+        self.writer.add_text("train/metrics", description, restart_step or 0)
+        if restart_step is not None:
+            self.writer.add_text(
+                "train/restart", f"Restart from batch {restart_step}", restart_step
+            )
 
     def close(self) -> None:
         writer, self.writer = self.writer, None
         if writer is not None:
             writer.close()
 
-    def should_write(self, step: int) -> bool:
-        """Decide on every rank before materializing device metrics on the host."""
-        return self.directory is not None and (step == 1 or step % self.frequency == 0)
-
-    def write_train(
-        self, task_key: str, step: int, metrics: dict[str, float], lr: float
+    def write(
+        self,
+        interval: DisplayInterval,
+        learning_rate: float,
+        train: TaskResults,
+        valid: TaskResults,
     ) -> None:
-        records = [(task_key, metrics)]
-        if self.world_size > 1:
-            records = [None] * self.world_size if self.rank == 0 else None
-            dist.gather_object((task_key, metrics), records, dst=0)
+        """Omit unobserved points and retain measured zeros."""
         if self.writer is None:
             return
-        grouped = {}
-        for task, values in records:
-            for key, value in values.items():
-                grouped.setdefault((task, key), []).append(value)
-        for (task, key), samples in grouped.items():
-            self.writer.add_scalar(f"{task}/train/{key}", np.mean(samples), step)
-        self.writer.add_scalar("train/learning_rate", lr, step)
-        now = time.monotonic()
-        self.writer.add_scalar(
-            "train/interval_seconds", now - self._last_event_time, step
-        )
-        self._last_event_time = now
-
-    def write_validation(
-        self, task: str, step: int, metrics: Mapping[str, float]
-    ) -> None:
-        """Write the chief's validation results at each display boundary."""
-        if self.writer is not None:
-            for key, value in metrics.items():
-                self.writer.add_scalar(f"{task}/validation/{key}", value, step)
+        step = interval.display_step
+        self.writer.add_scalar("train/learning_rate", learning_rate, step)
+        self.writer.add_scalar("train/interval_seconds", interval.wall_time, step)
+        for phase, tasks in (("train", train), ("validation", valid)):
+            for task, metrics in tasks.items():
+                for key, value in (metrics or {}).items():
+                    if not math.isnan(value):
+                        self.writer.add_scalar(f"{task}/{phase}/{key}", value, step)

@@ -8,6 +8,7 @@ from __future__ import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 import torch
@@ -135,7 +136,7 @@ class TrainingObjective(ModelState):
         grid: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
         prepared_batch: BatchGraph | None = None,
-        collect_metrics: bool = False,
+        collect_metrics: Literal["step", "totals"] | None = None,
     ) -> tuple[
         torch.Tensor,
         dict[str, torch.Tensor],
@@ -195,8 +196,8 @@ class TrainingObjective(ModelState):
                 prediction["spin"] = spin
             supervised_positions: dict[str, torch.Tensor | bool] = {}
             report = (
-                BatchMetrics(atype, n_node, per_step=self.training)
-                if collect_metrics
+                BatchMetrics(atype, n_node, per_step=collect_metrics == "step")
+                if collect_metrics is not None
                 else None
             )
             loss, metrics = objective(
