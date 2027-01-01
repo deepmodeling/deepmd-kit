@@ -332,6 +332,6 @@ def test_fp16_skip_and_resume(
     tuned = torch.load(
         tmp_path / "model.ckpt-4.pt", map_location="cpu", weights_only=True
     )
-    assert "grad_scaler" not in tuned and tuned["scheduler_step"] == 2
+    assert tuned["grad_scaler"] is None and tuned["scheduler_step"] == 2
     resumed.close()
     trainer.close()

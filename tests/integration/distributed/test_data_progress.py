@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Rank-local task selection, training cursors and metric reduction on Gloo."""
 
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
 )
@@ -22,6 +25,9 @@ from deepmd import (
 from deepmd.data.progress import (
     preserve_training_data_progress,
 )
+from deepmd.train import (
+    run,
+)
 from deepmd.train.batches import (
     Batch,
 )
@@ -36,6 +42,9 @@ from deepmd.train.tasks import (
     training_readers,
 )
 
+from ...cases.data.columns import (
+    write_system,
+)
 from ...cases.training.restart import (
     _assert_records_equal,
     _config,
@@ -184,6 +193,87 @@ def test_two_rank_restart_preserves_each_rank(
     else:
         _write_lmdb(tmp_path / "data.lmdb", mixed=False)
     spawn_two_ranks(_ddp_restart_worker, tmp_path, mode, sampling, seed, timeout=60)
+
+
+def _resume_on_two_ranks(rank: int, config: dict) -> None:
+    torch.manual_seed(29 + rank)
+    source = TrainingSource.load(restart_model="model.ckpt-7.pt")
+    previous = source.progress.data_progress["ranks"][0]
+    with closing(Trainer(config, TrainingBindings(source=source))) as trainer:
+        assert trainer.start_step == 7
+        assert trainer.num_steps == 11
+        assert [task.probability for task in trainer.tasks.values()] == [8 / 11, 3 / 11]
+        assert torch.equal(torch.get_rng_state(), previous["model_rng"]["cpu"]) == (
+            rank == 0
+        )
+        assert (
+            trainer.scheduler.get_last_lr()[0]
+            == source.progress.optimizer["param_groups"][0]["lr"]
+        )
+        _, gathered = trainer.checkpoints.collect()
+        if rank == 0:
+            torch.testing.assert_close(
+                gathered["state"], source.progress.optimizer["state"], rtol=0, atol=0
+            )
+        result = trainer.run()
+        assert result.batches_consumed == result.updates_applied == 11
+        assert result.final_checkpoint.path == Path("two/model.ckpt-11.pt").resolve()
+
+
+def test_epoch_budget_survives_optimizer_resharding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Retain an eleven-batch plan through one, two and one training ranks."""
+    monkeypatch.chdir(tmp_path)
+    rng = np.random.default_rng(24)
+    for name, count in (("first", 8), ("second", 3)):
+        frames = {
+            "coord": rng.uniform(0.5, 2.5, (count, 9)),
+            "box": np.tile(np.eye(3).reshape(1, 9) * 8, (count, 1)),
+            "energy": np.arange(count) * 0.01,
+            "force": rng.normal(size=(count, 9)) * 0.01,
+        }
+        write_system(
+            tmp_path / name, np.array([0, 1, 1]), [frames], type_map=["O", "H"]
+        )
+    config = _config(tmp_path / "first", mode="directory")
+    training = config["training"]
+    del training["numb_steps"], training["model_prob"]
+    training.update(
+        num_epoch_dict={"first": 1.0, "second": 1.0},
+        zero_stage=1,
+        disp_training=False,
+        save_freq=7,
+        enable_ema=True,
+    )
+    training["data_dict"]["second"]["training_data"]["systems"] = [
+        str(tmp_path / "second")
+    ]
+    initial = run(config)
+    assert initial.batches_consumed == 11
+    training.update(save_dir="two", save_freq=9)
+    spawn_two_ranks(_resume_on_two_ranks, tmp_path, config, timeout=60)
+
+    training["save_dir"] = "single"
+    source = TrainingSource.load(restart_model="two/model.ckpt-9.pt")
+    with closing(Trainer(config, TrainingBindings(source=source))) as resumed:
+        assert "world size changed from 2 to 1" in caplog.text
+        assert "batches may repeat" in caplog.text
+        assert resumed.start_step == resumed.scheduler.last_epoch == 9
+        torch.testing.assert_close(
+            resumed.optimizer.state_dict()["state"],
+            source.progress.optimizer["state"],
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(resumed.model_ema.state_dict(), source.progress.ema)
+        for name, value in source.model_state.items():
+            if torch.is_tensor(value):
+                torch.testing.assert_close(
+                    resumed.wrapper.state_dict()[name].cpu(), value
+                )
+        result = resumed.run()
+    assert result.batches_consumed == result.updates_applied == 11
 
 
 def _event_failure_worker(rank: int) -> None:

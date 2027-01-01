@@ -53,6 +53,7 @@ class StepSchedule:
 
     num_steps: int
     model_prob: np.ndarray | None = None
+    epoch_lengths: tuple[int, ...] | None = None
 
 
 def _task_values(keys: Iterable[str], values: Mapping[str, float]) -> np.ndarray:
@@ -98,6 +99,7 @@ def resolve_step_schedule(
     world_size: int = 1,
     broadcast: Callable[[list[int]], Sequence[int]] | None = None,
     rank: int = 0,
+    saved: Mapping[str, Any] | None = None,
 ) -> StepSchedule:
     """Resolve a fixed step budget or a target number of passes over each reader.
 
@@ -107,9 +109,27 @@ def resolve_step_schedule(
     a fixed budget bypass reader size and epoch length calculations.
     """
     field = training_budget(training_params, multi_task=multi_task, tasks=tasks)
+    policy = training_params.get("model_prob_policy", DEFAULT_MODEL_PROB_POLICY)
+    probabilities = training_params.get("model_prob")
+    needs_lengths = field != "numb_steps" or (
+        multi_task and not probabilities and policy == "epoch_length"
+    )
+    lengths = None
+    if saved is not None:
+        lengths = saved["epoch_lengths"]
+        if lengths is not None and (
+            not isinstance(lengths, tuple)
+            or len(lengths) != len(tasks)
+            or any(type(value) is not int or value < 1 for value in lengths)
+        ):
+            raise ValueError("Invalid checkpoint epoch lengths for the training tasks.")
+    if needs_lengths and lengths is None:
+        if saved is not None:
+            raise ValueError("Missing checkpoint epoch lengths for the training tasks.")
+        lengths = tuple(_epoch_lengths(tasks, world_size, broadcast))
     if field != "numb_steps":
         epochs = training_params[field]
-        lengths = _epoch_lengths(tasks, world_size, broadcast)
+        assert lengths is not None
         # Preserve decimal input through the only rounding operation. In
         # binary floating point, 100 * 0.14 is just above the integer 14.
         targets = [
@@ -133,20 +153,17 @@ def resolve_step_schedule(
             np.array([float(target / total) for target in targets])
             if multi_task
             else None,
+            lengths,
         )
 
     steps = int(training_params[field])
     if not multi_task:
-        return StepSchedule(steps)
+        return StepSchedule(steps, epoch_lengths=lengths)
 
-    policy = training_params.get("model_prob_policy", DEFAULT_MODEL_PROB_POLICY)
-    probabilities = training_params.get("model_prob")
     if probabilities:
         weights = _task_values(tasks, probabilities)
     elif policy == "epoch_length":
-        weights = np.asarray(
-            _epoch_lengths(tasks, world_size, broadcast), dtype=np.float64
-        )
+        weights = np.asarray(lengths, dtype=np.float64)
     else:
         if is_node_main_process(rank):
             log.info(
@@ -163,4 +180,4 @@ def resolve_step_schedule(
         raise ValueError(
             "Task weights must be non-negative with a finite, positive sum."
         )
-    return StepSchedule(steps, weights / total)
+    return StepSchedule(steps, weights / total, lengths)

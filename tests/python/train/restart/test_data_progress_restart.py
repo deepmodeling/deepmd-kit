@@ -66,7 +66,7 @@ from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
 from deepmd.train.progress.sampling import (
-    restore_model_rng,
+    model_rng_state,
 )
 from deepmd.train.tasks import (
     training_readers,
@@ -404,20 +404,64 @@ def test_progress_omission_during_restart_init_and_finetune(
     assert DATA_PROGRESS_CHECKPOINT_KEY not in ema_state
     assert "optimizer" not in ema_state
     assert "optimizer_parameters" not in ema_state
-    incomplete = tmp_path / "without_progress.pt"
-    state.pop(DATA_PROGRESS_CHECKPOINT_KEY)
-    torch.save(state, incomplete)
-    restarted = _resume(config, incomplete)
-    assert restarted.start_step == 3
-    restarted.close()
-    # Parameter shapes cannot distinguish reordered element rows. Even an
-    # absent or intentionally discarded data cursor must preserve this check.
-    for source_path, reset in ((incomplete, False), (checkpoint, True)):
+    incomplete = tmp_path / "reference.pt"
+    for key in (
+        "training_version",
+        "training_plan",
+        "scheduler_step",
+        DATA_PROGRESS_CHECKPOINT_KEY,
+        "grad_scaler",
+        EMA_CHECKPOINT_KEY,
+        "training_metrics",
+        "validation_progress",
+    ):
+        torch.save(
+            {name: value for name, value in state.items() if name != key}, incomplete
+        )
+        with pytest.raises(
+            ValueError, match=r"v4 training checkpoint|Missing training state"
+        ):
+            _resume(config, incomplete)
+    with pytest.raises(ValueError, match="v4 training checkpoint"):
+        _resume(config, tmp_path / "model_ema.ckpt-3.pt")
+    torch.save(state["model"], incomplete)
+    with pytest.raises(ValueError, match="v4 training checkpoint"):
+        _resume(config, incomplete)
+    incomplete_state = deepcopy(state)
+    incomplete_state["optimizer"]["state"].popitem()
+    torch.save(incomplete_state, incomplete)
+    with pytest.raises(ValueError, match="Incomplete optimizer slots"):
+        _resume(config, incomplete)
+    torch.save({**state, "scheduler_step": 2}, incomplete)
+    with pytest.raises(ValueError, match="Optimizer step"):
+        _resume(config, incomplete)
+    incomplete_state = deepcopy(state)
+    del incomplete_state[DATA_PROGRESS_CHECKPOINT_KEY]["ranks"][0]["model_rng"]
+    torch.save(incomplete_state, incomplete)
+    with pytest.raises(ValueError, match="model RNG state"):
+        _resume(config, incomplete)
+
+    incomplete_state = deepcopy(state)
+    cursor = incomplete_state[DATA_PROGRESS_CHECKPOINT_KEY]["ranks"][0]["tasks"][
+        "Default"
+    ]
+    del cursor["systems"][0]["next_position"]
+    torch.save(incomplete_state, incomplete)
+    with pytest.raises(ValueError, match="Damaged training data progress"):
+        _resume(config, incomplete)
+    shorter = deepcopy(config)
+    shorter["training"]["numb_steps"] = 2
+    with pytest.raises(ValueError, match="already consumed 3"):
+        _resume(shorter, checkpoint)
+
+    # Parameter shapes cannot distinguish reordered element rows, even if
+    # the caller discards the data cursors.
+    for reset in (False, True):
         reordered = deepcopy(config)
         reordered["model"]["type_map"].reverse()
         reordered["training"]["reset_data_progress"] = reset
         with pytest.raises(ValueError, match="type_map"):
-            _resume(reordered, source_path)
+            _resume(reordered, checkpoint)
     # A different exclusion mask can have exactly the stored parameter shapes.
     changed = deepcopy(config)
     changed["model"]["descriptor"]["exclude_types"] = [[0, 1]]
@@ -492,11 +536,6 @@ def test_relocated_restart_can_reset_only_data_progress(
     state = torch.load(checkpoint, weights_only=True)
     checkpoint_optimizer = state["optimizer"]["state"]
     assert DATA_PROGRESS_CHECKPOINT_KEY in state
-    without_progress_state = deepcopy(state)
-    del without_progress_state[DATA_PROGRESS_CHECKPOINT_KEY]
-    without_progress_path = tmp_path / "without_data_progress.pt"
-    torch.save(without_progress_state, without_progress_path)
-
     relocated = path.with_name("relocated" + path.suffix)
     if mode == "hdf5":
         copyfile(path, relocated)
@@ -512,13 +551,22 @@ def test_relocated_restart_can_reset_only_data_progress(
 
     config["training"]["seed"] = 12
     sampling_rng.seed(9876)
-    without_progress = _resume(config, without_progress_path)
-    expected_lr = without_progress.scheduler.get_last_lr()
-    expected_optimizer = deepcopy(without_progress.optimizer.state_dict())
+    config["training"]["save_dir"] = "reference"
+    # A fresh reader supplies the independent reference for the reset streams.
+    with closing(Trainer(deepcopy(config))) as fresh:
+        fresh_progress = fresh._collect_data_progress()
+    fresh_progress["ranks"][0]["model_rng"] = state[DATA_PROGRESS_CHECKPOINT_KEY][
+        "ranks"
+    ][0]["model_rng"]
+    reference_path = tmp_path / "fresh_sampling.pt"
+    torch.save({**state, DATA_PROGRESS_CHECKPOINT_KEY: fresh_progress}, reference_path)
+    reference = _resume(config, reference_path)
+    expected_lr = reference.scheduler.get_last_lr()
+    expected_optimizer = deepcopy(reference.optimizer.state_dict())
     expected_progress = collect_training_data_progress(
-        training_readers(without_progress.tasks)
+        training_readers(reference.tasks)
     )
-    expected = _record_training(without_progress)
+    expected = _record_training(reference)
     sampling_rng.seed(9876)
     config["training"]["reset_data_progress"] = True
     config["training"]["save_dir"] = "reset"
@@ -526,9 +574,12 @@ def test_relocated_restart_can_reset_only_data_progress(
     assert "training.reset_data_progress is true" in caplog.text
     assert "batches may repeat" in caplog.text
     assert "Rank-local cursors cannot be remapped" not in caplog.text
-    assert reset.start_step == without_progress.start_step == 3
+    assert reset.start_step == reference.start_step == 3
     assert reset._collect_data_progress()["configured_seed"] == 12
     assert reset.scheduler.get_last_lr() == expected_lr
+    assert torch.equal(
+        torch.get_rng_state(), fresh_progress["ranks"][0]["model_rng"]["cpu"]
+    )
     actual_progress = collect_training_data_progress(training_readers(reset.tasks))
     assert actual_progress == expected_progress
     torch.testing.assert_close(reset.optimizer.state_dict(), expected_optimizer)
@@ -540,70 +591,18 @@ def test_relocated_restart_can_reset_only_data_progress(
         if torch.is_tensor(value):
             torch.testing.assert_close(value, reset.wrapper.state_dict()[key])
     _assert_records_equal(expected, _record_training(reset))
-    assert reset.scheduler.get_last_lr() == without_progress.scheduler.get_last_lr()
+    assert reset.scheduler.get_last_lr() == reference.scheduler.get_last_lr()
     torch.testing.assert_close(
-        reset.optimizer.state_dict(), without_progress.optimizer.state_dict()
+        reset.optimizer.state_dict(), reference.optimizer.state_dict()
     )
     torch.testing.assert_close(
-        reset.model_ema.state_dict(), without_progress.model_ema.state_dict()
+        reset.model_ema.state_dict(), reference.model_ema.state_dict()
     )
-    for key, value in without_progress.wrapper.state_dict().items():
+    for key, value in reference.wrapper.state_dict().items():
         if torch.is_tensor(value):
             torch.testing.assert_close(
                 value, reset.wrapper.state_dict()[key], rtol=1e-12, atol=1e-12
             )
-
-
-def test_changed_world_size_preserves_optimizer_without_progress(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A changed topology keeps native restart state, but not saved data order."""
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=3, save_freq=3)
-    original = Trainer(deepcopy(config))
-    original.run()
-    checkpoint = tmp_path / "model.ckpt-3.pt"
-    state = torch.load(checkpoint, weights_only=True)
-    checkpoint_optimizer = state["optimizer"]["state"]
-    progress = state.pop(DATA_PROGRESS_CHECKPOINT_KEY)
-    without_progress_path = tmp_path / "without_data_progress.pt"
-    torch.save(state, without_progress_path)
-    # Exercise the topology fallback at the native checkpoint-load boundary.
-    progress.update(world_size=2, ranks=progress["ranks"] * 2)
-    state[DATA_PROGRESS_CHECKPOINT_KEY] = progress
-    changed_path = tmp_path / "changed-world.pt"
-    torch.save(state, changed_path)
-    config["training"]["numb_steps"] = 6
-
-    sampling_rng.seed(9876)
-    without_progress = _resume(config, without_progress_path)
-    expected_lr = without_progress.scheduler.get_last_lr()
-    expected = _record_training(without_progress)
-    sampling_rng.seed(9876)
-    config["training"]["save_dir"] = "changed"
-    source = TrainingSource.load(restart_model=str(changed_path))
-    initial_slots = deepcopy(source.progress.optimizer["state"])
-    changed = Trainer(*resolve_training(deepcopy(config), source))
-    assert "world size changed from 2 to 1" in caplog.text
-    assert "Rank-local cursors cannot be remapped" in caplog.text
-    assert changed.start_step == 3
-    assert changed.scheduler.get_last_lr() == expected_lr
-    torch.testing.assert_close(
-        changed.optimizer.state_dict()["state"], checkpoint_optimizer
-    )
-    for key, value in state["model"].items():
-        if torch.is_tensor(value):
-            torch.testing.assert_close(value, changed.wrapper.state_dict()[key])
-    _assert_records_equal(expected, _record_training(changed))
-    torch.testing.assert_close(
-        source.progress.optimizer["state"], initial_slots, atol=0, rtol=0
-    )
-    for key, value in without_progress.wrapper.state_dict().items():
-        if torch.is_tensor(value):
-            torch.testing.assert_close(value, changed.wrapper.state_dict()[key])
 
 
 def test_partial_rng_state_cannot_advance_any_rank() -> None:
@@ -618,7 +617,7 @@ def test_partial_rng_state_cannot_advance_any_rank() -> None:
     before = torch.get_rng_state()
     for rank in (0, 1):
         with pytest.raises(ValueError, match="cuda model RNG state for rank 1"):
-            restore_model_rng(progress, torch.device("cpu"), rank=rank, world_size=2)
+            model_rng_state(progress["ranks"], torch.device("cpu"), rank=rank)
         assert torch.equal(before, torch.get_rng_state())
 
 
@@ -709,12 +708,14 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         (live_path,) = tmp_path.glob("best.ckpt.*-2.t-1.pt")
         checkpoint = torch.load(live_path, weights_only=True)
         progress = checkpoint[DATA_PROGRESS_CHECKPOINT_KEY]
+        assert progress["ranks"][0].pop("cursor_digest")
         saved_rng = progress["ranks"][0].pop("model_rng")
         assert torch.equal(saved_rng["cpu"], torch.get_rng_state())
         if DEVICE.type == "cuda":
             assert torch.equal(saved_rng["cuda"], torch.cuda.get_rng_state(DEVICE))
         assert progress == {
             "version": 1,
+            "task_sampling": "synchronized",
             "world_size": 1,
             "configured_seed": config["training"]["seed"],
             "task_rng": trainer._task_rng.bit_generator.state,

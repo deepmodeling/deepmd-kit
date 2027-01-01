@@ -6,7 +6,9 @@ from __future__ import (
 )
 
 import hashlib
+import json
 import logging
+import math
 import os
 from collections.abc import (
     Mapping,
@@ -107,6 +109,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 type TrainingMode = Literal["init", "restart", "finetune"]
+
+_TRAINING_VERSION = 4
 
 
 def _component_path(name: str) -> str:
@@ -232,6 +236,66 @@ def _added_expert_banks(
                 }
 
 
+def progress_digest(value: Any) -> str:
+    """Identify checkpoint metadata without copying device tensors."""
+    import torch
+
+    def tensor_layout(item: Any) -> tuple[tuple[int, ...], str]:
+        if not isinstance(item, torch.Tensor):
+            raise TypeError(
+                f"Invalid checkpoint metadata of type {type(item).__name__}."
+            )
+        return tuple(item.shape), str(item.dtype)
+
+    data = json.dumps(value, separators=(",", ":"), default=tensor_layout)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _progress_digests(
+    progress: Mapping[str, Any], train_infos: Mapping[str, Any]
+) -> dict[str, str]:
+    """Bind optional records to their original contents, including empty states.
+
+    The model and optimizer loaders validate tensor slots against live parameters.
+    The remaining state must be complete even if this run changes its data,
+    discards pending diagnostics or disables a feature.
+    """
+    records = {
+        name: progress[name]
+        for name in (
+            "training_plan",
+            "grad_scaler",
+            "training_metrics",
+            "validation_progress",
+            EMA_CHECKPOINT_KEY,
+        )
+    }
+    records["ranking"] = {
+        key: value
+        for key, value in train_infos.items()
+        if key.startswith("full_validation_")
+    }
+    return {name: progress_digest(value) for name, value in records.items()}
+
+
+def _validate_optimizer_clocks(
+    path: str, slots: dict[int, dict[str, Any]], updates: int
+) -> None:
+    """No parameter or row can have completed more updates than the run."""
+    import torch
+
+    for key, slot in slots.items():
+        if not isinstance(slot, dict):
+            raise ValueError(f"Invalid optimizer slot {key!r} in '{path}'.")
+        if "step" not in slot:
+            continue
+        clock = torch.as_tensor(slot["step"], device="cpu")
+        if not ((clock >= 0) & (clock <= updates)).all():
+            raise ValueError(
+                f"Optimizer step for slot {key!r} in '{path}' must be between 0 and {updates}."
+            )
+
+
 @dataclass(frozen=True)
 class TrainingProgress:
     """Training state recorded alongside the weights of a restart checkpoint."""
@@ -239,6 +303,7 @@ class TrainingProgress:
     optimizer: dict[str, Any] | None = None
     optimizer_parameters: list[tuple[list[str], bool]] | None = None
     scheduler_step: int = 0
+    plan: dict[str, Any] | None = None
     grad_scaler: dict[str, Any] | None = None
     ema: dict[str, Any] | None = None
     data_progress: dict[str, Any] | None = None
@@ -252,22 +317,38 @@ class TrainingProgress:
         run: dict[str, Any] | None,
         train_infos: dict[str, Any] | None,
     ) -> TrainingProgress:
-        """Resolve the update clock and optional records before binding the run."""
+        """Require a complete v4 snapshot before applying any restart policy."""
         if (
             run is None
-            or not isinstance(run.get("optimizer"), dict)
-            or not isinstance(train_infos, dict)
-            or "step" not in train_infos
+            or type(run.get("training_version")) is not int
+            or run["training_version"] != _TRAINING_VERSION
         ):
             raise ValueError(
-                f"Cannot restart from '{path}' without optimizer state and "
-                "training step. Use --init-model for weights alone."
+                f"Cannot restart '{path}'. --restart requires a complete v4 training "
+                "checkpoint. Use --init-model for compatible weights alone."
             )
-        step = train_infos["step"]
-        scheduler_step = run.get("scheduler_step", step)
+        required = {
+            "optimizer",
+            "optimizer_parameters",
+            "progress_digests",
+            "optimizer_slots",
+            "training_plan",
+            "scheduler_step",
+            "grad_scaler",
+            EMA_CHECKPOINT_KEY,
+            DATA_PROGRESS_CHECKPOINT_KEY,
+            "training_metrics",
+            "validation_progress",
+        }
+        if missing := required.difference(run):
+            raise ValueError(
+                f"Cannot restart '{path}'. Missing training state {sorted(missing)}. "
+                "Use --init-model for weights alone."
+            )
+        step = train_infos.get("step") if isinstance(train_infos, dict) else None
+        scheduler_step = run["scheduler_step"]
         if (
             type(step) is not int
-            or step < 0
             or type(scheduler_step) is not int
             or not 0 <= scheduler_step <= step
         ):
@@ -276,20 +357,56 @@ class TrainingProgress:
                 "0 <= scheduler_step <= step, got "
                 f"scheduler_step={scheduler_step!r}, step={step!r}."
             )
-        if not isinstance(run.get("optimizer_parameters"), list):
-            raise ValueError(
-                f"Cannot restart '{path}' without a valid optimizer parameter "
-                "table (optimizer_parameters). Use --init-model for weights alone."
-            )
+        optimizer = run["optimizer"]
+        if (
+            not isinstance(optimizer, dict)
+            or not isinstance(optimizer.get("state"), dict)
+            or not isinstance(run["optimizer_parameters"], list)
+            or tuple(optimizer["state"]) != run["optimizer_slots"]
+        ):
+            raise ValueError(f"Incomplete optimizer slots in '{path}'.")
+        _validate_optimizer_clocks(path, optimizer["state"], scheduler_step)
+        for key in (
+            DATA_PROGRESS_CHECKPOINT_KEY,
+            "training_metrics",
+            "validation_progress",
+        ):
+            if not isinstance(run[key], dict):
+                raise ValueError(f"Invalid {key} in '{path}'.")
+        for key in ("grad_scaler", EMA_CHECKPOINT_KEY):
+            if run[key] is not None and not isinstance(run[key], dict):
+                raise ValueError(f"Invalid {key} in '{path}'.")
+        expected = run["progress_digests"]
+        for name, digest in _progress_digests(run, train_infos).items():
+            if not isinstance(expected, dict) or expected.get(name) != digest:
+                raise ValueError(f"Incomplete or modified {name} in '{path}'.")
+        plan = run["training_plan"]
+        if (
+            not isinstance(plan, dict)
+            or type(plan.get("num_steps")) is not int
+            or plan["num_steps"] < step
+            or "epoch_lengths" not in plan
+            or "enable_amp" not in plan
+            or not isinstance(plan.get("learning_rate"), dict)
+            or not {"start_lr", "type"}.issubset(plan["learning_rate"])
+            or not isinstance(plan.get("task_probabilities"), dict)
+        ):
+            raise ValueError(f"Invalid or incomplete training plan in '{path}'.")
+        probabilities = list(plan["task_probabilities"].values())
+        if not all(
+            type(p) in (int, float) and 0 <= p <= 1 for p in probabilities
+        ) or not math.isclose(sum(probabilities), 1.0, rel_tol=1e-12):
+            raise ValueError(f"Invalid task probabilities in '{path}'.")
         return cls(
-            optimizer=run["optimizer"],
+            optimizer=optimizer,
+            plan=plan,
             optimizer_parameters=run["optimizer_parameters"],
             scheduler_step=scheduler_step,
-            grad_scaler=run.get("grad_scaler"),
-            ema=run.get(EMA_CHECKPOINT_KEY),
-            data_progress=run.get(DATA_PROGRESS_CHECKPOINT_KEY),
-            training_metrics=run.get("training_metrics"),
-            validation_progress=run.get("validation_progress") or {},
+            grad_scaler=run["grad_scaler"],
+            ema=run[EMA_CHECKPOINT_KEY],
+            data_progress=run[DATA_PROGRESS_CHECKPOINT_KEY],
+            training_metrics=run["training_metrics"],
+            validation_progress=run["validation_progress"],
         )
 
     @property
@@ -716,6 +833,7 @@ class CheckpointWriter:
     rank: int
     amp: TrainingAmpPolicy
     scheduler: torch.optim.lr_scheduler.LRScheduler
+    plan: dict[str, Any]
     ema: ModelEMA | None
     training_metrics: TrainingMetricAccumulator | None = None
     validation_readers: dict[str, tuple[Mapping[str, Any], Any]] = field(
@@ -754,7 +872,7 @@ class CheckpointWriter:
         progress = progress or {}
         shadows = (
             progress[EMA_CHECKPOINT_KEY][EMA_MODEL_STATE_KEY]
-            if EMA_CHECKPOINT_KEY in progress
+            if progress.get(EMA_CHECKPOINT_KEY) is not None
             else {}
         )
         check_finite_updates(model, self.parameters, progress.get("optimizer"), shadows)
@@ -763,6 +881,10 @@ class CheckpointWriter:
             **(validation_state or {}),
             "step": step,
         }
+        if progress:
+            progress["progress_digests"] = _progress_digests(
+                progress, model["_extra_state"]["train_infos"]
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({"model": model, **progress}, path)
         # Map the staged file without allocating a second copy of the model
@@ -787,26 +909,28 @@ class CheckpointWriter:
         model, optimizer = snapshot or self.collect()
         if self.rank != 0:
             return
+        # Explicit empty states distinguish inactive features and untouched
+        # optimizer slots from a truncated training record.
         progress = {
+            "training_version": _TRAINING_VERSION,
+            "training_plan": self.plan,
             "optimizer": optimizer,
             "optimizer_parameters": self.parameters,
+            "optimizer_slots": tuple(optimizer["state"]),
+            "scheduler_step": self.scheduler.last_epoch,
+            "grad_scaler": self.amp.scaler.state_dict()
+            if self.amp.scaler is not None
+            else None,
+            EMA_CHECKPOINT_KEY: self.ema.state_dict() if self.ema is not None else None,
             DATA_PROGRESS_CHECKPOINT_KEY: data_progress,
-        }
-        if self.amp.scaler is not None:
-            progress["grad_scaler"] = self.amp.scaler.state_dict()
-        if self.scheduler.last_epoch != step:
-            progress["scheduler_step"] = self.scheduler.last_epoch
-        if self.training_metrics is not None:
-            window = self.training_metrics.state_dict()
-            if window:
-                progress["training_metrics"] = window
-        if self.validation_readers:
-            progress["validation_progress"] = {
+            "training_metrics": self.training_metrics.state_dict()
+            if self.training_metrics is not None
+            else {},
+            "validation_progress": {
                 key: (params, reader.state_dict())
                 for key, (params, reader) in self.validation_readers.items()
-            }
-        if self.ema is not None:
-            progress[EMA_CHECKPOINT_KEY] = self.ema.state_dict()
+            },
+        }
         self._write(
             path, step, model, progress=progress, validation_state=validation_state
         )

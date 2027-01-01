@@ -35,6 +35,7 @@ from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
 )
 from deepmd.train.progress.checkpoint import (
+    TrainingProgress,
     TrainingSource,
     optimizer_parameters,
 )
@@ -97,16 +98,17 @@ def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> Non
     optimizer.step()
 
     saved = optimizer.state_dict()
-    path = tmp_path / "shared.pt"
-    torch.save(
-        {
-            "model": wrapper.state_dict(),
-            "optimizer": saved,
-            "optimizer_parameters": parameters,
-        },
-        path,
+    source = TrainingSource(
+        str(tmp_path / "shared.pt"),
+        "restart",
+        {},
+        wrapper.state_dict(),
+        progress=TrainingProgress(
+            optimizer=saved,
+            optimizer_parameters=parameters,
+            scheduler_step=1,
+        ),
     )
-    source = TrainingSource.load(restart_model=str(path))
     source.validate_parameters(wrapper, parameters)
     slots = source.progress.optimizer["param_groups"][0]["params"]
     assert slots[3] not in source.progress.optimizer["state"]
@@ -131,11 +133,6 @@ def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> Non
     state["model.right.weight"] = state["model.peer.weight"]
     with pytest.raises(ValueError, match="sharing"):
         source.validate_parameters(wrapper, parameters)
-
-    # Model serialization order cannot identify a slot after an alias moves.
-    torch.save({"model": wrapper.state_dict(), "optimizer": saved}, path)
-    with pytest.raises(ValueError, match=r"optimizer_parameters.*--init-model"):
-        TrainingSource.load(restart_model=str(path))
 
 
 @pytest.mark.parametrize("ema", [False, True])

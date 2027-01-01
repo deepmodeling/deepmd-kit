@@ -53,6 +53,7 @@ from deepmd.data.progress import (
     prepare_training_data_schedule,
     preserve_training_data_progress,
     restore_training_data_progress,
+    validate_training_data_progress,
 )
 from deepmd.execution.programs.executor import (
     compile_tasks,
@@ -119,11 +120,13 @@ from deepmd.train.progress.checkpoint import (
     CheckpointWriter,
     TrainingProgress,
     optimizer_parameters,
+    progress_digest,
 )
 from deepmd.train.progress.sampling import (
     bind_task_selection,
     capture_model_rng,
     make_task_rng,
+    model_rng_state,
     restore_model_rng,
     restore_task_rng,
     task_rng_checkpoint,
@@ -459,11 +462,11 @@ class Trainer:
         )
         self.start_step = self.wrapper.train_infos["step"]
 
-        data_progress = self._prepare_data_progress(
+        data_progress, model_rng = self._prepare_data_progress(
             progress.data_progress,
             reset=self._config["training"].get("reset_data_progress", False),
         )
-        self._bind_schedule(data_progress)
+        self._bind_schedule(progress)
         self._best_directory = self.ckpt_store.best_directory(
             (self._config.get("validating") or {}).get("save_best_dir")
         )
@@ -509,9 +512,7 @@ class Trainer:
 
         # === Step 3. Bind all consumers to the live parameters ===
         self._bind_optimizer(progress)
-        self._bind_checkpointing(
-            configs, parameters, progress, resume_readers=data_progress is not None
-        )
+        self._bind_checkpointing(configs, parameters, progress)
         self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
         self._shared_links = bindings.shared_links
@@ -532,12 +533,24 @@ class Trainer:
         # only after every speculative read has completed.
         with self._restore_rank_data(data_progress):
             restore_training_data_progress(training_readers(self.tasks), data_progress)
-        restore_model_rng(
-            progress.data_progress,
-            env.DEVICE,
-            rank=self.rank,
-            world_size=self.world_size,
-        )
+        restore_model_rng(model_rng, env.DEVICE)
+        if (
+            self.rank == 0
+            and progress.data_progress is not None
+            and data_progress is None
+        ):
+            previous = progress.data_progress["world_size"]
+            reason = (
+                f"Checkpoint world size changed from {previous} to {self.world_size}. "
+                "Rank-local cursors cannot be remapped."
+                if previous != self.world_size
+                else "training.reset_data_progress is true."
+            )
+            log.warning(
+                "%s Model weights, optimizer state and step are restored. "
+                "Data order and task sampling start over, so batches may repeat.",
+                reason,
+            )
 
     def _run_files(self, bindings: TrainingBindings) -> list[Path]:
         """Resolve the run outputs independent of the measured step schedule."""
@@ -644,11 +657,17 @@ class Trainer:
         for folder in folders:
             folder.mkdir(parents=True, exist_ok=True)
 
-    def _bind_schedule(self, progress: Mapping[str, Any] | None) -> None:
+    def _bind_schedule(self, state: TrainingProgress) -> None:
         """Choose tasks and reporting clocks against the restored data layout."""
         training_params = self._config["training"]
+        saved = state.plan
+        if saved is not None and tuple(saved["task_probabilities"]) != tuple(
+            self.tasks
+        ):
+            raise ValueError("Checkpoint training plan has a different task order.")
         schedule = resolve_step_schedule(
             training_params,
+            saved=saved,
             multi_task=self.wrapper.multi_task,
             tasks=self.tasks,
             world_size=self.world_size,
@@ -656,16 +675,30 @@ class Trainer:
             rank=self.rank,
         )
         self.num_steps = schedule.num_steps
+        if self.num_steps < self.start_step:
+            raise ValueError(
+                f"Requested {self.num_steps} batches but the restart checkpoint "
+                f"has already consumed {self.start_step}."
+            )
         self.training_amp.bind_steps(self.num_steps)
-        with self._restore_rank_data(progress):
+        with self._restore_rank_data(saved):
             self.select_task = bind_task_selection(
                 self.tasks,
                 schedule.model_prob,
                 self._task_rng,
-                saved=progress.get("task_probabilities")
-                if progress is not None
+                saved=saved["task_probabilities"]
+                if saved is not None and not training_params.get("reset_data_progress")
                 else None,
             )
+        self._training_plan = {
+            "num_steps": self.num_steps,
+            "learning_rate": self._config["learning_rate"],
+            "enable_amp": training_params.get("enable_amp"),
+            "epoch_lengths": schedule.epoch_lengths,
+            "task_probabilities": {
+                key: task.probability for key, task in self.tasks.items()
+            },
+        }
 
         # The retention ratio depends on the resolved step count.
         self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
@@ -677,6 +710,23 @@ class Trainer:
         self.lr_schedule = make_learning_rate_schedule(
             self._config["learning_rate"], self.num_steps
         )
+        if (
+            saved is not None
+            and self.rank == 0
+            and any(
+                saved[name] != self._training_plan[name]
+                for name in ("num_steps", "learning_rate", "enable_amp")
+            )
+        ):
+            log.info(
+                "Recomputed training schedule with %d planned batches and %d requested. "
+                "Learning rate at update %d is %g. AMP cutoff is batch %d.",
+                saved["num_steps"],
+                self.num_steps,
+                state.scheduler_step,
+                self.lr_schedule.value(state.scheduler_step),
+                self.training_amp.cutoff_step,
+            )
 
     def _bind_optimizer(self, progress: TrainingProgress) -> None:
         """Plan the update before sharding and restore the successful-update clock."""
@@ -691,6 +741,15 @@ class Trainer:
             p for p in live_parameters if p.requires_grad and p.numel()
         ]
         self._set_training_precision(self.start_step)
+        if (
+            progress.plan is not None
+            and progress.plan["num_steps"] == self.num_steps
+            and self.training_amp.scaler is not None
+            and progress.grad_scaler is None
+        ):
+            raise ValueError(
+                "Missing FP16 loss scaler state in the restart checkpoint."
+            )
         self.training_amp.restore(progress.grad_scaler)
         self._reduction = None
         if self.is_distributed:
@@ -755,6 +814,12 @@ class Trainer:
 
         # The shadow tracks the raw models, whose parameter tensors the compiled
         # graphs keep sharing, so it is unaffected by compilation below.
+        if self.restart_training and bool(training_params.get("enable_ema")) != (
+            progress.ema is not None
+        ):
+            raise ValueError(
+                "EMA state in the restart checkpoint does not match training.enable_ema."
+            )
         self.model_ema = (
             ModelEMA(
                 self.wrapper.branches,
@@ -770,8 +835,6 @@ class Trainer:
         configs: Mapping[str, TrainingTaskConfig],
         parameters: list[tuple[list[str], bool]],
         progress: TrainingProgress,
-        *,
-        resume_readers: bool,
     ) -> None:
         """Restore the display window and register its readers for the next save."""
         self._configure_metrics()
@@ -787,7 +850,7 @@ class Trainer:
                 partial(
                     progress.restore_display,
                     self.metric_accumulator,
-                    validation_readers if resume_readers else {},
+                    validation_readers,
                     device=env.DEVICE,
                 ),
                 operation="restoring learning curve progress",
@@ -800,6 +863,7 @@ class Trainer:
             rank=self.rank,
             amp=self.training_amp,
             scheduler=self.scheduler,
+            plan=self._training_plan,
             ema=self.model_ema,
             training_metrics=self.metric_accumulator,
             validation_readers=validation_readers,
@@ -919,10 +983,7 @@ class Trainer:
     def _collect_data_progress(self) -> dict[str, Any]:
         """Gather compact rank-local progress only at a checkpoint boundary."""
         local_progress = collect_training_data_progress(training_readers(self.tasks))
-        if len(self.tasks) > 1:
-            local_progress["task_probabilities"] = {
-                key: task.probability for key, task in self.tasks.items()
-            }
+        local_progress["cursor_digest"] = progress_digest(local_progress["tasks"])
         local_progress["model_rng"] = capture_model_rng(env.DEVICE)
         sampling = self.task_sampling
         local_progress.update(task_rng_rank_state(sampling, self._task_rng))
@@ -961,42 +1022,47 @@ class Trainer:
 
     def _prepare_data_progress(
         self, progress: Mapping[str, Any] | None, *, reset: bool = False
-    ) -> Mapping[str, Any] | None:
-        """Bind this rank's initial sampling rules and return its saved cursors.
+    ) -> tuple[Mapping[str, Any] | None, Mapping[str, torch.Tensor] | None]:
+        """Resolve the saved reader cursor separately from the model random stream.
 
         An explicit reset or a topology change keeps all freshly initialized
         streams together. The task RNG is independent of setup and data reads.
         """
         if progress is None:
-            return None
+            return None, None
         sampling = self.task_sampling
         saved_world_size, ranks = validate_task_rng_checkpoint(
             progress, sampling=sampling, reset=reset
         )
-        if reset or saved_world_size != self.world_size:
-            if self.rank == 0:
-                reason = (
-                    "training.reset_data_progress is true."
-                    if reset
-                    else f"Checkpoint world size changed from {saved_world_size} "
-                    f"to {self.world_size}. Rank-local cursors cannot be remapped."
-                )
-                log.warning(
-                    "%s Model weights, optimizer state and step are restored. "
-                    "Data order and task sampling start over, so batches may repeat.",
-                    reason,
-                )
-            return None
+        model_rng = model_rng_state(ranks, env.DEVICE, rank=self.rank)
+        restarting_streams = reset or saved_world_size != self.world_size
         task_rng = restore_task_rng(
             progress,
-            seed=self._configured_data_seed,
-            rank=self.rank,
+            seed=progress.get("configured_seed")
+            if reset
+            else self._configured_data_seed,
+            rank=0 if restarting_streams else self.rank,
         )
+        if restarting_streams:
+            readers = training_readers(self.tasks)
+            for index, record in enumerate(ranks):
+                tasks = validate_training_data_progress(readers, record)
+                if record.get("cursor_digest") != progress_digest(tasks):
+                    raise ValueError(
+                        f"Damaged training data progress for rank {index}."
+                    )
+            return None, model_rng
         local_progress = ranks[self.rank]
         with self._restore_rank_data(local_progress):
             prepare_training_data_schedule(training_readers(self.tasks), local_progress)
+            if local_progress.get("cursor_digest") != progress_digest(
+                local_progress["tasks"]
+            ):
+                raise ValueError(
+                    f"Damaged training data progress for rank {self.rank}."
+                )
         self._task_rng = task_rng
-        return local_progress
+        return local_progress, model_rng
 
     def ensure_finite_gradients_for_checkpoint(self) -> None:
         """Check the accumulated gradient norm on all ranks before publication."""

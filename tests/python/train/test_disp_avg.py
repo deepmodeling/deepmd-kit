@@ -218,14 +218,21 @@ def test_restart_between_displays(
     expected = lines[-1].split()
     assert all(math.isfinite(float(value)) for value in expected)
 
-    # A checkpoint without pending diagnostics starts an empty interval.
     saved = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
-    saved.pop("training_metrics")
-    saved.pop("validation_progress")
-    torch.save(saved, "without_pending_metrics.pt")
-    for checkpoint in ("model.ckpt-2.pt", "without_pending_metrics.pt"):
+    saved["training_metrics"]["tasks"]["a"][1].popitem()
+    torch.save(saved, "partial.pt")
+    with pytest.raises(ValueError, match="training_metrics"):
+        TrainingSource.load(restart_model="partial.pt")
+
+    # Disabled reporting produces no pending sums or validation cursors.
+    silent = deepcopy(config)
+    silent["training"].update(disp_training=False, save_dir="silent")
+    Trainer(silent).run()
+    for checkpoint in ("model.ckpt-2.pt", "silent/model.ckpt-2.pt"):
         curve.write_text("".join(lines[:-1]))
-        config["training"]["save_dir"] = f"replay-{checkpoint}"
+        config["training"]["save_dir"] = (
+            f"replay-{Path(checkpoint).parent.name or 'initial'}"
+        )
         source = TrainingSource.load(restart_model=checkpoint)
         resumed = Trainer(*resolve_training(deepcopy(config), source))
         assert resumed.start_step == 2
@@ -237,9 +244,9 @@ def test_restart_between_displays(
         ]
         assert [int(row[0]) for row in rows] == [1, 3]
         for name, actual, value in zip(columns, rows[-1], expected, strict=True):
-            if checkpoint == "without_pending_metrics.pt" and name.endswith("_trn_a"):
+            if checkpoint.startswith("silent/") and name.endswith("_trn_a"):
                 assert math.isnan(float(actual))
-            elif checkpoint == "without_pending_metrics.pt" and "_val_" in name:
+            elif checkpoint.startswith("silent/") and "_val_" in name:
                 assert math.isfinite(float(actual))
             else:
                 assert actual == value, name

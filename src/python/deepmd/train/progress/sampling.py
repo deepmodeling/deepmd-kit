@@ -92,21 +92,16 @@ def task_rng_checkpoint(
     ranks: list[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Record one synchronized task stream or an independent stream per rank."""
-    if mode == "independent":
-        return {
-            "format": "per_rank_task_rng",
-            "task_sampling": mode,
-            "world_size": len(ranks),
-            "configured_seed": seed,
-            "ranks": ranks,
-        }
-    return {
+    progress = {
         "version": 1,
+        "task_sampling": mode,
         "world_size": len(ranks),
         "configured_seed": seed,
-        "task_rng": rng.bit_generator.state,
         "ranks": ranks,
     }
+    if mode == "synchronized":
+        progress["task_rng"] = rng.bit_generator.state
+    return progress
 
 
 def validate_task_rng_checkpoint(
@@ -115,20 +110,14 @@ def validate_task_rng_checkpoint(
     """Validate the layout and policy before reset or topology fallbacks."""
     if not isinstance(progress, Mapping):
         raise ValueError("Data-progress checkpoint must be a mapping.")
-    if "format" in progress:
-        valid = (
-            progress["format"] == "per_rank_task_rng"
-            and "version" not in progress
-            and progress.get("task_sampling") == "independent"
+    if (
+        type(progress.get("version")) is not int
+        or progress["version"] != 1
+        or progress.get("task_sampling") not in ("synchronized", "independent")
+    ):
+        raise ValueError(
+            "Unsupported distributed data-progress version or sampling mode."
         )
-    else:
-        valid = (
-            type(progress.get("version")) is int
-            and progress["version"] == 1
-            and progress.get("task_sampling", "synchronized") == "synchronized"
-        )
-    if not valid:
-        raise ValueError("Unsupported distributed data-progress version or format.")
     world_size = progress.get("world_size")
     if type(world_size) is not int or world_size < 1:
         raise ValueError("Data-progress checkpoint world size must be positive.")
@@ -137,7 +126,7 @@ def validate_task_rng_checkpoint(
         raise ValueError("Data-progress checkpoint must contain every rank.")
     if not all(isinstance(state, Mapping) for state in ranks):
         raise ValueError("Data-progress checkpoint rank states must be mappings.")
-    if not reset and progress.get("task_sampling", "synchronized") != sampling:
+    if not reset and progress["task_sampling"] != sampling:
         raise ValueError(
             "Task sampling changed; set training.reset_data_progress=true."
         )
@@ -148,13 +137,12 @@ def restore_task_rng(
     progress: Mapping[str, Any], *, seed: int | None, rank: int
 ) -> np.random.Generator:
     """Rebuild the stream without applying any state to a running trainer."""
-    per_rank = progress.get("format") == "per_rank_task_rng"
+    per_rank = progress["task_sampling"] == "independent"
     if "configured_seed" not in progress or (
         not per_rank and "task_rng" not in progress
     ):
         raise ValueError(
-            "Data-progress checkpoint lacks its seed or task RNG identity; "
-            "set training.reset_data_progress=true to restart data sampling."
+            "Data-progress checkpoint lacks its seed or task RNG identity."
         )
     if progress["configured_seed"] != seed:
         raise ValueError(
@@ -185,26 +173,15 @@ def capture_model_rng(device: torch.device) -> dict[str, torch.Tensor]:
     return state
 
 
-def restore_model_rng(
-    progress: Mapping[str, Any] | None,
+def model_rng_state(
+    ranks: list[Mapping[str, Any]],
     device: torch.device,
     *,
     rank: int,
-    world_size: int,
-) -> None:
-    """Resume stochastic forwards independently of any data cursor reset.
-
-    The validated rank records carry generator states alongside their cursors
-    in a single collective. A changed topology has no rank-wise continuation.
-    Checkpoints predating these records keep the initialized generators.
-    """
+) -> Mapping[str, torch.Tensor]:
+    """Validate the forward streams and derive an independent stream for a new rank."""
     import torch
 
-    if progress is None or progress["world_size"] != world_size:
-        return
-    ranks = progress["ranks"]
-    if not any("model_rng" in record for record in ranks):
-        return
     # Require the same streams on every rank. A CPU-only checkpoint has
     # no CUDA stream, even when the target run uses a GPU.
     states = [record.get("model_rng") for record in ranks]
@@ -238,7 +215,30 @@ def restore_model_rng(
                     raise ValueError(
                         f"Invalid {stream} model RNG state for rank {index}."
                     ) from exc
-    state = states[rank]
+    if rank < len(states):
+        return states[rank]
+
+    # The chief's generator state includes its initial seed, even without a
+    # configured sampling seed. New ranks must not share its dropout stream.
+    seed = torch.Generator().set_state(states[0]["cpu"]).initial_seed()
+    sequence = np.random.SeedSequence([seed, rank])
+    rank_seed = int(sequence.generate_state(1, dtype=np.uint64)[0])
+    result = {"cpu": torch.Generator().manual_seed(rank_seed).get_state()}
+    if device.type == "cuda":
+        result["cuda"] = (
+            torch.Generator(device=device).manual_seed(rank_seed).get_state()
+        )
+    return result
+
+
+def restore_model_rng(
+    state: Mapping[str, torch.Tensor] | None, device: torch.device
+) -> None:
+    """Install the validated model streams after the last setup read."""
+    import torch
+
+    if state is None:
+        return
     torch.set_rng_state(state["cpu"])
     if device.type == "cuda" and "cuda" in state:
         torch.cuda.set_rng_state(state["cuda"], device)

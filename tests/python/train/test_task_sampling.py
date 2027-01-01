@@ -100,6 +100,7 @@ def test_task_rng_checkpoint_roundtrip(
         # Synchronized checkpoints store one shared task RNG.
         shared = {
             "version": 1,
+            "task_sampling": "synchronized",
             "world_size": world_size,
             "configured_seed": seed,
             "task_rng": generators[0].bit_generator.state,
@@ -107,8 +108,8 @@ def test_task_rng_checkpoint_roundtrip(
         }
         assert progress == shared
     else:
-        assert progress["format"] == "per_rank_task_rng"
-        assert "version" not in progress
+        assert progress["version"] == 1
+        assert progress["task_sampling"] == "independent"
         assert "task_rng" not in progress
     assert validate_task_rng_checkpoint(progress, sampling=sampling, reset=False) == (
         world_size,
@@ -126,12 +127,9 @@ def test_task_rng_checkpoint_roundtrip(
 @pytest.mark.parametrize(
     "changed,reason",
     [
-        ({"version": 2}, "version or format"),
-        ({"format": "unknown"}, "version or format"),
-        (
-            {"format": "per_rank_task_rng", "task_sampling": "independent"},
-            "version or format",
-        ),
+        ({"version": 2}, "version or sampling mode"),
+        ({"version": True}, "version or sampling mode"),
+        ({"task_sampling": "unknown"}, "version or sampling mode"),
         ({"world_size": 3}, "every rank"),
         ({"world_size": 0}, "world size"),
         ({"world_size": True}, "world size"),
@@ -141,7 +139,12 @@ def test_task_rng_checkpoint_roundtrip(
     ],
 )
 def test_invalid_rank_records_are_rejected(changed: dict, reason: str) -> None:
-    progress = {"version": 1, "world_size": 2, "ranks": [{}, {}]}
+    progress = {
+        "version": 1,
+        "task_sampling": "synchronized",
+        "world_size": 2,
+        "ranks": [{}, {}],
+    }
     for reset in (True, False):
         with pytest.raises(ValueError, match=reason):
             validate_task_rng_checkpoint(
@@ -154,11 +157,7 @@ def test_task_sampling_mode_change_requires_reset(saved_mode: str) -> None:
     """A restart cannot silently switch the meaning of its saved task stream."""
     sampling = "independent" if saved_mode == "synchronized" else "synchronized"
     progress = {
-        **(
-            {"format": "per_rank_task_rng"}
-            if saved_mode == "independent"
-            else {"version": 1}
-        ),
+        "version": 1,
         "task_sampling": saved_mode,
         "world_size": 1,
         "ranks": [{}],
@@ -194,7 +193,7 @@ def test_independent_restart_requires_every_rank_rng(invalid: dict) -> None:
     rng = np.random.default_rng(19).bit_generator.state
     ranks = [{"task_rng": rng}, invalid]
     progress = {
-        "format": "per_rank_task_rng",
+        "version": 1,
         "task_sampling": "independent",
         "configured_seed": 19,
         "world_size": 2,

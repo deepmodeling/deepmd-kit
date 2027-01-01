@@ -174,7 +174,23 @@ def test_property_resume_with_omitted_distinguish_types(
         stored_path,
     )
 
-    record = TrainingSource.load(**{resume_kind: str(stored_path)})
+    record = TrainingSource.load(init_model=str(stored_path))
+    if resume_kind == "restart_model":
+        # An unversioned optimizer payload can only initialize a model. Use
+        # the training writer to construct the full restart fixture.
+        with pytest.raises(ValueError, match="v4 training checkpoint"):
+            TrainingSource.load(restart_model=str(stored_path))
+        with closing(Trainer(*resolve_training(config, record))) as writer:
+            stored_path = tmp_path / "full.pt"
+            writer.wrapper.train_infos = copy.deepcopy(saved_train_infos)
+            writer.scheduler.last_epoch = saved_train_infos["step"]
+            writer.checkpoints.write_restart_checkpoint(
+                stored_path,
+                step=saved_train_infos["step"],
+                data_progress=writer._collect_data_progress(),
+                snapshot=(stored_state, optimizer.state_dict()),
+            )
+        record = TrainingSource.load(restart_model=str(stored_path))
     if resume_kind == "init_model":
         # Named and unnamed Default share weight paths and the same legacy
         # statistics convention when neither input declares the mode.

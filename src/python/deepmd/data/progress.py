@@ -37,11 +37,11 @@ def collect_training_data_progress(
     }
 
 
-def _saved_sources(
+def validate_training_data_progress(
     training_data_by_task: Mapping[str, Any],
     progress: Mapping[str, Any],
-) -> Iterator[tuple[Any, Any]]:
-    """Match saved entries to the same set of stateful training sources."""
+) -> Mapping[str, Any]:
+    """Validate the task cursors and random stream before a possible reset."""
     if progress.get("version") != DATA_PROGRESS_VERSION:
         raise ValueError(
             f"Expected data-progress checkpoint version {DATA_PROGRESS_VERSION}, "
@@ -61,8 +61,10 @@ def _saved_sources(
         sampling_rng.numpy_state(progress["rng"])
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         raise ValueError("Invalid or missing data selection RNG state.") from error
-    for key, data in training_data_by_task.items():
-        yield data, tasks[key]
+    for key, cursor in tasks.items():
+        if not isinstance(cursor, Mapping) or not cursor:
+            raise ValueError(f"Missing data cursor for task {key!r}.")
+    return tasks
 
 
 def prepare_training_data_schedule(
@@ -74,15 +76,16 @@ def prepare_training_data_schedule(
     A pass can change length with the shuffle. The original sampling rules
     apply to epoch zero, irrespective of the checkpoint's consumed position.
     """
-    for data, state in _saved_sources(training_data_by_task, progress):
-        data.prepare_initial_epoch(state)
+    tasks = validate_training_data_progress(training_data_by_task, progress)
+    for key, data in training_data_by_task.items():
+        data.prepare_initial_epoch(tasks[key])
 
 
 def restore_training_data_progress(
     training_data_by_task: Mapping[str, Any],
     progress: Mapping[str, Any] | None,
 ) -> None:
-    """Restore cursors lazily; missing progress preserves legacy restarts.
+    """Restore cursors lazily when continuing an existing sampling stream.
 
     The source implementations validate their sampling configuration and must
     not read or decode data here. Restoring the shared RNG last also isolates
@@ -90,8 +93,9 @@ def restore_training_data_progress(
     """
     if progress is None:
         return
-    for data, state in _saved_sources(training_data_by_task, progress):
-        data.load_state_dict(state)
+    tasks = validate_training_data_progress(training_data_by_task, progress)
+    for key, data in training_data_by_task.items():
+        data.load_state_dict(tasks[key])
     sampling_rng.set_state(progress["rng"])
 
 
