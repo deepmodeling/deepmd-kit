@@ -249,8 +249,6 @@ class EnergyLoss(ScheduledLoss):
         self.has_gf = any(self._gf)
         self.has_h = any(self._h)
         self.requires_force = self.has_f or self.has_pf or self.has_gf
-        # Derivatives alone can omit coordinate-independent energy offsets.
-        self.may_have_unused_parameters = not (self.has_e or self.has_ae)
         self.relative_f = relative_f
         self.numb_generalized_coord = numb_generalized_coord
         self.enable_atom_ener_coeff = enable_atom_ener_coeff

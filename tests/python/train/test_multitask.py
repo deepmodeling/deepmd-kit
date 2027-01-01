@@ -766,7 +766,8 @@ def _gradients_at_fixed_weights(
     modules["descriptor"] = next(iter(trainer.tasks.values())).model.get_descriptor()
     steps = []
 
-    def record() -> bool:
+    def record(*, scaled: bool) -> bool:
+        assert not scaled
         steps.append(
             {
                 key: {

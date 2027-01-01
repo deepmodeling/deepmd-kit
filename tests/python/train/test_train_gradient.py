@@ -3,7 +3,6 @@
 
 import unittest
 from unittest.mock import (
-    Mock,
     patch,
 )
 
@@ -13,8 +12,8 @@ import torch
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
-from deepmd.train.update.distributed import (
-    ElementRowReduction,
+from deepmd.train.parallel import (
+    GradientReduction,
 )
 from deepmd.train.update.gradient import (
     NonFiniteGradGuard,
@@ -23,27 +22,23 @@ from deepmd.train.update.gradient import (
 )
 
 
-def test_failed_gradient_reduction_propagates_to_backward() -> None:
-    """Both packed rows and complete buckets require a successful reduction."""
+def test_failed_gradient_reduction_stops_before_update() -> None:
+    """A failed collective leaves the local gradient available for diagnosis."""
     parameter = torch.nn.Parameter(torch.ones(2, 3))
-    reducer = ElementRowReduction([([parameter], [1, 2])], parameter.device)
-    bucket = Mock()
-    bucket.parameters.return_value = [parameter]
-    for active in (None, torch.tensor([True, False])):
-        if active is not None:
-            reducer._select(active)
-        gradient = torch.ones_like(parameter)
-        bucket.gradients.return_value = [gradient]
-        bucket.buffer.return_value = gradient.reshape(-1)
-        failed = torch.futures.Future()
-        failed.set_exception(RuntimeError("failed all-reduce"))
-        with (
-            patch.object(torch.distributed, "get_world_size", return_value=2),
-            patch.object(torch.distributed, "all_reduce") as reduce,
-            pytest.raises(RuntimeError, match="failed all-reduce"),
-        ):
-            reduce.return_value.get_future.return_value = failed
-            reducer.hook(None, bucket).wait()
+    gradient = parameter.grad = torch.ones_like(parameter)
+    with patch.object(torch.distributed, "get_world_size", return_value=2):
+        reducer = GradientReduction([parameter], 0, parameter.device)
+    with (
+        patch.object(
+            torch.distributed,
+            "all_reduce",
+            side_effect=RuntimeError("failed all-reduce"),
+        ),
+        pytest.raises(RuntimeError, match="failed all-reduce"),
+    ):
+        reducer.average([1], {})
+    assert parameter.grad is gradient
+    torch.testing.assert_close(gradient, torch.ones_like(gradient))
 
 
 class TestClipGradNorm(unittest.TestCase):

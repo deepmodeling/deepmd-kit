@@ -518,10 +518,6 @@ class DPAtomicModel(BaseAtomicModel):
         """Whether the descriptor needs global counts for neutral frames."""
         return self.descriptor.neutral_requires_global_count
 
-    def has_unused_additive_energy(self) -> bool:
-        """Whether a non-energy head leaves descriptor energy parameters unused."""
-        return self.descriptor.has_additive_energy() and not self._has_energy_output
-
     def has_long_range(self) -> bool:
         """Whether this model carries a long-range module."""
         return self.long_range is not None

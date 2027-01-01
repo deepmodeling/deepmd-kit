@@ -40,6 +40,7 @@ class TrainingAmpPolicy:
 
     def __init__(self, spec: str | None, device: torch.device) -> None:
         self._schedule = AmpSchedule.parse(spec)
+        self._device = device
         self.cutoff_step = 0
         self.dtype: torch.dtype | None = None
         self.scaler: torch.amp.GradScaler | None = None
@@ -73,6 +74,8 @@ class TrainingAmpPolicy:
         if self.dtype is torch.float16:
             if self.scaler is None:
                 self.scaler = torch.amp.GradScaler("cuda")
+                # A peer may use FP16 on a step with no local scaled loss.
+                self.scaler._lazy_init_scale_growth_tracker(self._device)
         else:
             self.scaler = None
 

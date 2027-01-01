@@ -124,12 +124,8 @@ def _inductor_autotune_log_options() -> dict[str, Any]:
     }
 
 
-# A compiled region lies inside the DDP model. Splitting it a second time
-# at bucket boundaries can expose symbolic integers to AOTAutograd. Cutoff
-# compaction also produces data-dependent dimensions during Dynamo capture.
-live_graph_tracing = torch._dynamo.config.patch(
-    optimize_ddp=False, capture_dynamic_output_shape_ops=True
-)
+# Cutoff compaction produces data-dependent dimensions during Dynamo capture.
+live_graph_tracing = torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
 
 
 class _DynamicGraphPass(CustomGraphPass):

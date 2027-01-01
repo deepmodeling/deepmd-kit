@@ -20,12 +20,8 @@ from deepmd.dpmodel.descriptor.se import (
 from deepmd.dpmodel.descriptor.se_angular import (
     angular_matrix,
 )
-from deepmd.dpmodel.fitting.base_fitting import (
-    BaseFitting,
-)
 from deepmd.execution.descriptors.base_descriptor import (
     EnvironmentDescriptor,
-    has_trainable_parameters,
 )
 from deepmd.execution.kernels.tabulation import (
     tabulate_points,
@@ -86,12 +82,3 @@ class DescrptSeT(SECommon, dp.DescrptSeT):
 
     _angular = True
     _angular_matrix = staticmethod(angular_matrix)
-
-    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
-        # Each unordered pair uses a single network. The opposite orientation
-        # retains its checkpoint and optimizer slots.
-        return any(
-            has_trainable_parameters(self.embeddings[i, j])
-            for i in range(self.ntypes)
-            for j in range(i)
-        )

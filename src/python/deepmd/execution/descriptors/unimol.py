@@ -6,16 +6,9 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
-from deepmd.dpmodel.fitting.base_fitting import (
-    BaseFitting,
-)
-from deepmd.dpmodel.fitting.unimol_pretrain import (
-    UniMolPretrainFitting,
-)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     check_saved_indices,
-    has_trainable_parameters,
 )
 from deepmd.execution.layers.module import (
     matching_weights,
@@ -65,18 +58,6 @@ class DescrptUniMol(DescriptorModule, DescrptUniMolDP):
     def validate_sharing(self, source: "DescrptUniMol", level: int) -> None:
         """Check the vocabulary and the selected weight slots."""
         matching_weights(*self._shared_modules(source, level))
-
-    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
-        # Only the coordinate head reads normalized pair differences. With no
-        # attention blocks the pair bias cannot reach the token readout.
-        pretrain = isinstance(fitting, UniMolPretrainFitting)
-        if pretrain and fitting.pair2coord_proj is not None:
-            return False
-        return has_trainable_parameters(self.encoder.final_head_layer_norm) or (
-            not self.encoder.layers
-            and (not pretrain or fitting.dist_head is None)
-            and has_trainable_parameters(self.gbf, self.gbf_proj)
-        )
 
     def share_params(
         self,

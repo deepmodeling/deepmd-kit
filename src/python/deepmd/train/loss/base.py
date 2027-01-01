@@ -66,7 +66,6 @@ class Loss(ABC, PluginRegistry, registry="loss"):
     # None requests all model outputs and leaves the curvature method unset.
     required_outputs: frozenset[str] | None = None
     hessian_method: str | None = None
-    may_have_unused_parameters: bool = False
     output_kind: str | None = None
 
     @classmethod

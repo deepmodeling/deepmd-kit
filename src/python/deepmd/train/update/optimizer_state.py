@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Storage requirements of optimizer slots at a checkpoint boundary."""
+"""Validate optimizer slots at update and checkpoint boundaries."""
 
 import math
 from typing import (
@@ -7,6 +7,7 @@ from typing import (
 )
 
 import torch
+import torch.distributed as dist
 
 
 def checkpoint_scalar(value: Any, label: str) -> float:
@@ -34,17 +35,59 @@ def check_finite_updates(
     if optimizer is not None:
         for record in (*optimizer["state"].values(), *optimizer["param_groups"]):
             weights.extend(v for v in record.values() if isinstance(v, torch.Tensor))
-    by_device: dict[torch.device, list[torch.Tensor]] = {}
-    for value in weights:
-        if value.numel() and value.is_floating_point():
-            by_device.setdefault(value.device, []).append(value)
-    for tensors in by_device.values():
-        maxima = torch._foreach_norm(tensors, float("inf"))
-        if not torch.isfinite(torch.stack(maxima)).all():
+    for invalid in _nonfinite_flags(weights):
+        if invalid:
             raise RuntimeError(
                 "Non-finite weight or optimizer state. Cannot save checkpoint. "
                 "Check the learning rate, gradient_max_norm and training precision."
             )
+
+
+def _nonfinite_flags(weights: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Reduce the floating state to one boolean flag per device."""
+    by_device: dict[torch.device, list[torch.Tensor]] = {}
+    for value in weights:
+        if value.numel() and value.is_floating_point():
+            by_device.setdefault(value.device, []).append(value)
+    return [
+        ~torch.isfinite(torch.stack(torch._foreach_norm(group, float("inf")))).all()
+        for group in by_device.values()
+    ]
+
+
+@torch.no_grad()
+def verify_local_update(
+    optimizer: torch.optim.Optimizer,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    device: torch.device,
+) -> None:
+    """Reject invalid weights or moments before the ZeRO parameter broadcast.
+
+    This runs once per local optimizer step on every rank, including ranks
+    with no active parameters. An optimizer owns all mutable state of a
+    parameter, while scalar clocks may reside on the host.
+    """
+    tensors = []
+    for group in optimizer.param_groups:
+        tensors.extend(v for v in group.values() if isinstance(v, torch.Tensor))
+        for param in group["params"]:
+            if param.grad is None:
+                continue
+            tensors.append(param)
+            tensors.extend(
+                value
+                for value in optimizer.state.get(param, {}).values()
+                if isinstance(value, torch.Tensor)
+            )
+
+    invalid = torch.zeros((), dtype=torch.uint8, device=device)
+    for flag in _nonfinite_flags(tensors):
+        invalid |= flag.to(device, non_blocking=True)
+    dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
+    if invalid:
+        raise FloatingPointError("Non-finite weight or optimizer state after update")
 
 
 def validate_moments(

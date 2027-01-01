@@ -186,7 +186,7 @@ class TrainingObjective(ModelState):
                 # predicted magnetic forces and their site mask.
                 prediction["spin"] = spin
             loss, metrics = objective(cur_lr, atype.shape[-1], prediction, label)
-        # Only the loss participates in DDP's traversal of the backward graph.
+        # Diagnostics do not retain the backward graph.
         metrics = {
             key: value.detach() if torch.is_tensor(value) else value
             for key, value in metrics.items()

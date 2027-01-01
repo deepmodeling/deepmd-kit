@@ -130,8 +130,8 @@ class OptimizerPlan:
     ) -> tuple[torch.optim.Optimizer, HybridMuonOptimizer | None]:
         """Return the distributed optimizer and the local consumer of deferred clipping.
 
-        A rank can own only part of the model. All ranks must still agree
-        on loss scaling and participate in the ZeRO broadcast on skipped steps.
+        Each rank owns the complete model. ZeRO partitions optimizer slots
+        and broadcasts updated parameters to the other ranks.
         """
         config = self.config
         optimizer_class = self.optimizer_class

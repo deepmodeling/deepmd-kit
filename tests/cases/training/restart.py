@@ -158,7 +158,7 @@ def _config(
 def _snapshot_update(trainer: Trainer, result: TrainStepResult) -> dict:
     """Match each rank's gradients and optimizer slots by model parameter name."""
     assert result.step_applied
-    model = trainer._unwrapped
+    model = trainer.wrapper
     parameters = dict(model.named_parameters())
     return {
         "learning_rate": result.learning_rate,

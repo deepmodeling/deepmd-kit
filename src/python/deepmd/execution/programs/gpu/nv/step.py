@@ -318,7 +318,7 @@ def _long_range_vjp(
     values: tuple[torch.Tensor | None, ...],
     seeds: tuple[torch.Tensor | None, ...],
 ) -> tuple[torch.Tensor | None, ...]:
-    """Contract the selected partial derivatives without traversing DDP hooks."""
+    """Contract the selected partial derivatives."""
     from deepmd.execution.programs.compiler import (
         retain_saved_tensors,
     )

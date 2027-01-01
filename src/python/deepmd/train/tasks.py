@@ -34,9 +34,6 @@ from deepmd.data.samples import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-    learned_atomic_models,
-)
 from deepmd.dpmodel.elements.output_bias import (
     preset_type_check,
 )
@@ -141,18 +138,6 @@ class TrainingTask:
         if self.check_preset is not None:
             self.check_preset(batch["atype"])
         self.loss.validate_batch(batch)
-
-    @property
-    def may_have_unused_parameters(self) -> bool:
-        """Whether the objective can leave trainable model parameters unused."""
-        return self.loss.may_have_unused_parameters or any(
-            part.has_unused_additive_energy()
-            or any(
-                leaf.may_have_unused_parameters(part.fitting_net)
-                for leaf in part.descriptor.iter_leaf_descriptors()
-            )
-            for part in learned_atomic_models(self.model.atomic_model)
-        )
 
 
 def training_readers(tasks: Mapping[str, TrainingTask]) -> dict[str, Any]:

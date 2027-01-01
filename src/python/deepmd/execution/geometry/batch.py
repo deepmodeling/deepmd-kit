@@ -298,13 +298,6 @@ def build_bounded_batch(
     )
 
 
-def reads_broadcast_buffers(model: torch.nn.Module) -> bool:
-    """Whether neighbor construction reads buffers broadcast during DDP forward."""
-    return model.atomic_model.pair_excl is not None or hasattr(
-        model, "virtual_scale_mask"
-    )
-
-
 def build_batch_graph(
     model: torch.nn.Module,
     method: str | None,

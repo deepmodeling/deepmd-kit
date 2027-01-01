@@ -172,10 +172,10 @@ def test_restart_matches_uninterrupted_training(
         rtol=1e-12,
         atol=1e-12,
     )
-    for key, value in uninterrupted._unwrapped.state_dict().items():
+    for key, value in uninterrupted.wrapper.state_dict().items():
         if torch.is_tensor(value):
             torch.testing.assert_close(
-                value, restarted._unwrapped.state_dict()[key], rtol=1e-12, atol=1e-12
+                value, restarted.wrapper.state_dict()[key], rtol=1e-12, atol=1e-12
             )
 
 
@@ -538,7 +538,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     torch.testing.assert_close(reset.model_ema.state_dict(), state[EMA_CHECKPOINT_KEY])
     for key, value in state["model"].items():
         if torch.is_tensor(value):
-            torch.testing.assert_close(value, reset._unwrapped.state_dict()[key])
+            torch.testing.assert_close(value, reset.wrapper.state_dict()[key])
     _assert_records_equal(expected, _record_training(reset))
     assert reset.scheduler.get_last_lr() == without_progress.scheduler.get_last_lr()
     torch.testing.assert_close(
@@ -547,10 +547,10 @@ def test_relocated_restart_can_reset_only_data_progress(
     torch.testing.assert_close(
         reset.model_ema.state_dict(), without_progress.model_ema.state_dict()
     )
-    for key, value in without_progress._unwrapped.state_dict().items():
+    for key, value in without_progress.wrapper.state_dict().items():
         if torch.is_tensor(value):
             torch.testing.assert_close(
-                value, reset._unwrapped.state_dict()[key], rtol=1e-12, atol=1e-12
+                value, reset.wrapper.state_dict()[key], rtol=1e-12, atol=1e-12
             )
 
 
@@ -596,14 +596,14 @@ def test_changed_world_size_preserves_optimizer_without_progress(
     )
     for key, value in state["model"].items():
         if torch.is_tensor(value):
-            torch.testing.assert_close(value, changed._unwrapped.state_dict()[key])
+            torch.testing.assert_close(value, changed.wrapper.state_dict()[key])
     _assert_records_equal(expected, _record_training(changed))
     torch.testing.assert_close(
         source.progress.optimizer["state"], initial_slots, atol=0, rtol=0
     )
-    for key, value in without_progress._unwrapped.state_dict().items():
+    for key, value in without_progress.wrapper.state_dict().items():
         if torch.is_tensor(value):
-            torch.testing.assert_close(value, changed._unwrapped.state_dict()[key])
+            torch.testing.assert_close(value, changed.wrapper.state_dict()[key])
 
 
 def test_partial_rng_state_cannot_advance_any_rank() -> None:
@@ -645,15 +645,9 @@ def test_ddp_warmup_preserves_training_progress(
 
     trainer.wrapper.register_forward_pre_hook(observe)
 
-    class DDPWrapper:
-        def __init__(self, module: torch.nn.Module) -> None:
-            self.module = module
-
-    trainer.wrapper = DDPWrapper(trainer.wrapper)
     trainer.enable_compile = True
     with (
         patch.object(trainer, "next_batch", wraps=trainer.next_batch) as next_batch,
-        patch.object(torch.nn.parallel, "DistributedDataParallel", DDPWrapper),
         patch.object(dist, "is_initialized", return_value=True),
         patch.object(dist, "get_world_size", return_value=2),
         patch.object(dist.distributed_c10d, "_get_default_store") as store,

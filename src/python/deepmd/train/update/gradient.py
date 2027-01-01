@@ -36,6 +36,9 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.kernels.train import (
     dense_cuda,
 )
+from deepmd.train.parallel import (
+    gradient_peak,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -174,13 +177,9 @@ class NonFiniteGradGuard:
     @torch.no_grad()
     def accumulate_local_max(self, parameters: Iterable[torch.nn.Parameter]) -> None:
         """Accumulate the largest local magnitude without clipping or communication."""
-        gradients = [
-            p.grad for p in parameters if p.grad is not None and p.grad.numel()
-        ]
-        if gradients:
-            self.update(
-                torch.stack(torch._foreach_norm(gradients, float("inf"))).amax()
-            )
+        peak = gradient_peak(parameters)
+        if peak is not None:
+            self.update(peak)
 
     def raise_if_nonfinite(
         self,

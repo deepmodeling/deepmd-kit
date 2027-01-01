@@ -252,7 +252,7 @@ class TestExpertTasks(unittest.TestCase):
         )
         target["training"]["save_dir"] = "tuned"
         trainer = build_trainer(target, finetune_model=checkpoint)
-        state = trainer._unwrapped.state_dict()
+        state = trainer.wrapper.state_dict()
         for name in task_names:
             value = pretrained["model"][name]
             for branch in ("water", "ice"):
@@ -315,7 +315,7 @@ class TestExpertTasks(unittest.TestCase):
         target["training"]["save_ckpt"] = "tuned/model.ckpt"
         trainer = build_trainer(target, finetune_model=checkpoint)
         self.addCleanup(trainer.close)
-        state = trainer._unwrapped.state_dict()
+        state = trainer.wrapper.state_dict()
         networks = [
             name
             for name in pretrained

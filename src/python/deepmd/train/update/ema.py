@@ -79,7 +79,7 @@ class ModelEMA:
 
     Each distinct floating-point parameter has one shadow, including a
     parameter shared by several tasks. Its checkpoint retains all task names.
-    DDP and ZeRO-1 replicate the complete parameters on each rank.
+    Each rank holds a complete replica of the online and averaged weights.
 
     The update plan groups strided tensors by device and precision after
     parameter sharing and distribution. In-place state loads preserve the

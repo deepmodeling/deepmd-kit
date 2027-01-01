@@ -200,10 +200,10 @@ def test_property_resume_with_omitted_distinguish_types(
     assert trainer.start_step == expected_train_infos["step"]
     moments = optimizer.state_dict()["state"] if resume_kind == "restart_model" else {}
     torch.testing.assert_close(trainer.optimizer.state_dict()["state"], moments)
-    assert trainer._unwrapped.train_infos == expected_train_infos
+    assert trainer.wrapper.train_infos == expected_train_infos
     trained = trainer.tasks["Default"].model
     assert trained.atomic_model.fitting_net.get_distinguish_types() is True
-    assert trainer._unwrapped.model_params["fitting_net"]["distinguish_types"] is True
+    assert trainer.wrapper.model_params["fitting_net"]["distinguish_types"] is True
 
     trainer.save_checkpoint(trainer.start_step)
     trainer.close()
@@ -508,7 +508,7 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
     for path in (Path("val.log"), Path("val_ema.log")):
         assert len(np.loadtxt(path, ndmin=2)) == 2
     records = "full_validation_topk_records"
-    (live_record,) = trainer._unwrapped.train_infos[records]
+    (live_record,) = trainer.wrapper.train_infos[records]
     (ema_record,) = trainer.model_ema.validation_state[records]
     assert (live_record["metric"], live_record["step"]) == (1.0, 1)
     assert (ema_record["metric"], ema_record["step"]) == (0.5, 2)
@@ -551,7 +551,7 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
         *resolve_training(config, TrainingSource.load(restart_model=str(live_path)))
     )
     assert ema_path.read_bytes() == saved_ema
-    assert resumed._unwrapped.train_infos[records] == [live_record]
+    assert resumed.wrapper.train_infos[records] == [live_record]
     assert resumed.model_ema.validation_state[records] == []
     for validator in (resumed.full_validator, resumed.ema_full_validator):
         validator.batches = Batches(3.0)
@@ -977,7 +977,7 @@ def test_compiled_restart(water: dict) -> None:
             atol=1e-10,
         )
     with closing(Trainer(reference)) as eager:
-        eager._unwrapped.load_state_dict(actual["model"], strict=True)
+        eager.wrapper.load_state_dict(actual["model"], strict=True)
 
 
 def test_diverged_interval_is_not_checkpointed(water: dict) -> None:

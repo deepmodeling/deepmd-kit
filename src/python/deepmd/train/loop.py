@@ -13,6 +13,7 @@ import time
 from contextlib import (
     ExitStack,
     contextmanager,
+    nullcontext,
 )
 from dataclasses import (
     dataclass,
@@ -94,6 +95,11 @@ from deepmd.train.input import (
 from deepmd.train.objective import (
     TrainingObjective,
 )
+from deepmd.train.parallel import (
+    GradientReduction,
+    check_replicas,
+    gradient_peak,
+)
 from deepmd.train.prepare.bias import (
     change_model_out_bias_by_task,
 )
@@ -173,7 +179,6 @@ from deepmd.train.update.amp import (
 from deepmd.train.update.distributed import (
     active_contact_clamps,
     broadcast_model_stat,
-    distribute,
     run_on_chief,
     synchronize_contact_edges,
 )
@@ -190,6 +195,12 @@ from deepmd.train.update.learning_rate import (
 )
 from deepmd.train.update.optimizer import (
     OptimizerPlan,
+)
+from deepmd.train.update.optimizer_state import (
+    verify_local_update,
+)
+from deepmd.train.update.parameters import (
+    ElementRows,
 )
 from deepmd.train.update.zero import (
     optimizer_sharding,
@@ -514,7 +525,7 @@ class Trainer:
                     key: _count_parameters(task.model)
                     for key, task in self.tasks.items()
                 },
-                multi_task=self._unwrapped.multi_task,
+                multi_task=self.wrapper.multi_task,
             )
 
         # Statistics and setup can read batches. Resume the consumed stream
@@ -675,13 +686,41 @@ class Trainer:
         plan = OptimizerPlan(
             self.wrapper, self._config["optimizer"], checkpoint=progress.optimizer
         )
-        self._element_rows = None
+        live_parameters = list(self.wrapper.parameters())
+        self._step_parameters = [
+            p for p in live_parameters if p.requires_grad and p.numel()
+        ]
+        self._set_training_precision(self.start_step)
+        self.training_amp.restore(progress.grad_scaler)
+        self._reduction = None
         if self.is_distributed:
-            self.wrapper, self._element_rows = distribute(self.wrapper, env.DEVICE)
+            self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
+            scaler = self.training_amp.scaler
+            check_replicas(
+                self.wrapper,
+                {
+                    "tasks": tuple(self.tasks),
+                    "element_rows": self._element_rows.layout,
+                    "optimizer": plan.config,
+                    "roles": plan.roles,
+                    "shard_optimizer": self.shard_optimizer,
+                    "gradient_max_norm": self.gradient_max_norm,
+                    "amp": self.training_amp.dtype,
+                    "cutoff_step": self.training_amp.cutoff_step,
+                    "start_step": self.start_step,
+                    "num_steps": self.num_steps,
+                    "scale": scaler.state_dict() if scaler is not None else None,
+                    "scheduler_step": progress.scheduler_step,
+                    "learning_rate": self._config["learning_rate"],
+                },
+            )
+            broadcast_model_stat(self.wrapper)
+            self._reduction = GradientReduction(
+                self._step_parameters, self._element_rows.count, env.DEVICE
+            )
             if self.shard_optimizer:
                 log.info("ZeRO stage 1 partitions optimizer state across ranks.")
 
-        live_parameters = list(self.wrapper.parameters())
         # LambdaLR multiplies each group's initial rate by the scheduled
         # factor. A warmup can start at zero, so the base must stay nonzero.
         initial_lr = float(self.lr_schedule.start_lr)
@@ -693,9 +732,13 @@ class Trainer:
             gradient_max_norm=self.gradient_max_norm,
             device=env.DEVICE,
         )
-        self._step_parameters = [p for p in live_parameters if p.requires_grad]
-        self._set_training_precision(self.start_step)
-        self.training_amp.restore(progress.grad_scaler)
+        if self.is_distributed:
+            # ZeRO broadcasts after the local optimizer returns. All ranks
+            # must verify their owned moments before that broadcast.
+            local = self.optimizer.optim if self.shard_optimizer else self.optimizer
+            local.register_step_post_hook(
+                partial(verify_local_update, device=env.DEVICE)
+            )
         if self.rank == 0 and env.DEVICE.type == "cuda":
             log_hessian_precision(
                 self.tasks,
@@ -714,7 +757,7 @@ class Trainer:
         # graphs keep sharing, so it is unaffected by compilation below.
         self.model_ema = (
             ModelEMA(
-                self._unwrapped.branches,
+                self.wrapper.branches,
                 decay=float(training_params.get("ema_decay", 0.999)),
                 state=progress.ema,
             )
@@ -750,7 +793,7 @@ class Trainer:
                 operation="restoring learning curve progress",
             )
         self.checkpoints = CheckpointWriter(
-            wrapper=self._unwrapped,
+            wrapper=self.wrapper,
             optimizer=self.optimizer,
             parameters=parameters,
             shard_optimizer=self.shard_optimizer,
@@ -779,7 +822,7 @@ class Trainer:
                 )
         if self.enable_compile:
             executors = compile_tasks(
-                self._unwrapped.model,
+                self.wrapper.model,
                 {key: task.training_plan for key, task in self.tasks.items()},
                 compile_eval=compile_infer,
             )
@@ -787,7 +830,7 @@ class Trainer:
                 self.tasks[key].executor = executor
 
         self.full_validator, self.ema_full_validator = build_full_validators(
-            wrapper=self._unwrapped,
+            wrapper=self.wrapper,
             validating_params=validating_params,
             num_steps=self.num_steps,
             rank=self.rank,
@@ -848,13 +891,6 @@ class Trainer:
             )
         task.validate_batch(batch)
         return to_device(batch)
-
-    @property
-    def _unwrapped(self) -> TrainingObjective:
-        """Return the raw TrainingObjective, unwrapping DDP if active."""
-        if hasattr(self.wrapper, "module"):
-            return self.wrapper.module
-        return self.wrapper
 
     def _run_on_chief(
         self,
@@ -1014,18 +1050,15 @@ class Trainer:
             self._precompile_outside_collectives()
 
     @torch.compiler.disable
-    def _optimizer_step(self) -> bool:
+    def _optimizer_step(self, *, scaled: bool = False) -> bool:
         """Unscale the global gradient and advance clocks only on a successful update."""
         # A replicated gradient of zero counts as participation. A completely
         # inactive parameter set leaves all optimizer and scaling clocks still.
-        if not any(p.grad is not None and p.numel() for p in self._step_parameters):
+        if not any(p.grad is not None for p in self._step_parameters):
             return False
-        scaler = self.training_amp.scaler
         local = self._deferred_optimizer
-        # The replicated gradient determines the decision before any rank
-        # selects its local optimizer partition.
-        fused = scaler is not None and local is not None
-        if scaler is not None and not fused:
+        fused = scaled and local is not None
+        if scaled and not fused:
             overflow = self.training_amp.unscale_(self._step_parameters)
             self.training_amp.record_overflow(overflow)
             if not self.training_amp.finish_update():
@@ -1044,6 +1077,12 @@ class Trainer:
             local.set_next_grad_scale(scale, skip)
         elif self.gradient_max_norm > 0:
             norm = clip_grad_norm_(self._step_parameters, self.gradient_max_norm)
+        if self._reduction is not None:
+            peak = gradient_peak(self._step_parameters) if norm is None else norm
+            if not torch.isfinite(peak):
+                raise FloatingPointError(
+                    "Non-finite averaged gradient or clipping norm"
+                )
         try:
             self.optimizer.step()
         finally:
@@ -1053,12 +1092,26 @@ class Trainer:
             self.model_ema.update(skip)
         if fused and not self.training_amp.finish_update():
             return False
-        if norm is not None:
-            self.nonfinite_grad_guard.update(norm)
-        elif scaler is None:
-            self.nonfinite_grad_guard.accumulate_local_max(self._step_parameters)
+        if self._reduction is None:
+            if norm is not None:
+                self.nonfinite_grad_guard.update(norm)
+            elif not scaled:
+                self.nonfinite_grad_guard.accumulate_local_max(self._step_parameters)
         self.scheduler.step()
         return True
+
+    def _distributed_update(self, reduction: GradientReduction) -> bool:
+        """Average unscaled gradients only after all ranks accept the step."""
+        overflow, active, flags = reduction.decision()
+        if not any(active):
+            return False
+        if overflow is not None:
+            self.training_amp.record_overflow(overflow)
+            if not self.training_amp.finish_update():
+                return False
+        rows = self._element_rows.select(flags)
+        reduction.average(active, rows)
+        return self._optimizer_step()
 
     @contextmanager
     def _warmup_context(self) -> Iterator[None]:
@@ -1078,17 +1131,14 @@ class Trainer:
     def _precompile_outside_collectives(self) -> None:
         """Compile each task before synchronizing gradients across ranks.
 
-        Compilation times vary by rank. Running the inner module with
-        torch.autograd.grad compiles the training backward without accumulating
-        parameter gradients or activating DDP reducer hooks. Waiting through
-        the rendezvous store keeps faster ranks out of timed collectives until
-        all peers are ready.
+        Compilation times vary by rank. Using torch.autograd.grad compiles
+        the training backward without accumulating parameter gradients.
+        The rendezvous store keeps faster ranks out of timed collectives
+        until all peers are ready.
         """
         if not self.enable_compile:
             return
         if not (dist.is_available() and dist.is_initialized()):
-            return
-        if not isinstance(self.wrapper, torch.nn.parallel.DistributedDataParallel):
             return
         tasks = [
             task
@@ -1108,7 +1158,6 @@ class Trainer:
             extra={"rank_scope": "all"},
         )
         start = time.time()
-        inner = self._unwrapped
         key = f"deepmd/precompile/{generation}"
         completed = False
         try:
@@ -1118,15 +1167,16 @@ class Trainer:
                         is_train=True, task_key=task.key
                     )
                     with self._training_context(task.key):
-                        loss, _, _ = inner(
+                        loss, _, _ = self.wrapper(
                             **input_dict,
                             cur_lr=self.scheduler.get_last_lr()[0],
                             label=label_dict,
                             task_key=task.key,
                         )
-                        torch.autograd.grad(
-                            loss, self._step_parameters, allow_unused=True
-                        )
+                        if loss.requires_grad:
+                            torch.autograd.grad(
+                                loss, self._step_parameters, allow_unused=True
+                            )
             if env.DEVICE.type == "cuda":
                 torch.cuda.synchronize(env.DEVICE)
             completed = True
@@ -1225,7 +1275,6 @@ class Trainer:
             self._prefetch = BatchPrefetch(
                 data,
                 task.model,
-                distributed=self.is_distributed,
                 validate_batch=task.validate_batch,
             )
             _close_on_exit(self._step_resources, self._stop_prefetch, "prefetch")
@@ -1258,42 +1307,60 @@ class Trainer:
         if switching:
             self._switch_training_precision(step)
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        batch = self.next_batch(is_train=True, task_key=task_key)
-        if self._prefetch is not None:
-            self._prefetch.prepare(batch)
-        if self._element_rows is not None:
-            self._element_rows.observe(batch.inputs["atype"])
-        if (
-            self._prefetch is not None
-            and not switching
-            and self._prefetch.can_overlap
-            and self._can_prefetch(step)
-        ):
-            self._prefetch.submit()
-        report = self.rank == 0 and (
-            self.metric_accumulator is not None or self._should_display(step + 1)
-        )
-        write = self.tensorboard.should_write(step + 1)
-        with self._training_context(task_key):
-            loss, train_metrics, masks = self.wrapper(
-                **batch.inputs,
-                cur_lr=cur_lr_sched,
-                label=batch.labels,
-                task_key=task_key,
-                return_masks=report or write,
+        reduction = self._reduction
+        context = reduction.local_step() if reduction is not None else nullcontext()
+        with context as row_flags:
+            batch = self.next_batch(is_train=True, task_key=task_key)
+            if self._prefetch is not None:
+                self._prefetch.prepare(batch)
+            if (
+                self._prefetch is not None
+                and not switching
+                and self._prefetch.can_overlap
+                and self._can_prefetch(step)
+            ):
+                self._prefetch.submit()
+            report = self.rank == 0 and (
+                self.metric_accumulator is not None or self._should_display(step + 1)
             )
-            scaler = self.training_amp.scaler
-            (loss if scaler is None else scaler.scale(loss)).backward()
-        if self._prefetch is not None:
-            self._prefetch.mark_backward()
+            write = self.tensorboard.should_write(step + 1)
+            with self._training_context(task_key):
+                loss, train_metrics, masks = self.wrapper(
+                    **batch.inputs,
+                    cur_lr=cur_lr_sched,
+                    label=batch.labels,
+                    task_key=task_key,
+                    return_masks=report or write,
+                )
+                scaled = (
+                    self.training_amp.scaler is not None
+                    and task.loss.hessian_method is None
+                    and loss.requires_grad
+                )
+                if loss.requires_grad:
+                    objective = self.training_amp.scaler.scale(loss) if scaled else loss
+                    objective.backward()
+            if self._prefetch is not None:
+                self._prefetch.mark_backward()
+                if scaled or reduction is not None:
+                    self._prefetch.observe_overlap()
+            if reduction is not None:
+                participating = any(p.grad is not None for p in self._step_parameters)
+                if participating:
+                    self._element_rows.mark(row_flags, task_key, batch.inputs["atype"])
+                overflow = (
+                    self.training_amp.unscale_(self._step_parameters)
+                    if scaled and participating
+                    else None
+                )
+                reduction.prepare(loss, overflow)
 
-        # The scaler reads its updated value on the host. Sample the backward
-        # backlog before that synchronization when FP16 is active.
-        if self._prefetch is not None and scaler is not None:
-            self._prefetch.observe_overlap()
-        step_applied = self._optimizer_step()
-        if self._prefetch is not None and scaler is None:
-            self._prefetch.observe_overlap()
+        if reduction is None:
+            step_applied = self._optimizer_step(scaled=scaled)
+            if self._prefetch is not None and not scaled:
+                self._prefetch.observe_overlap()
+        else:
+            step_applied = self._distributed_update(reduction)
         if self.is_distributed and self._contact_clamps:
             synchronize_contact_edges(self._contact_clamps)
         available = None
@@ -1334,7 +1401,7 @@ class Trainer:
         metrics = ValidationMetricAccumulator(task.loss)
         for _ii in range(task.valid_numb_batch):
             val_input, val_label = self.next_batch(is_train=False, task_key=task.key)
-            _vloss, validation_metrics, masks = self._unwrapped(
+            _vloss, validation_metrics, masks = self.wrapper(
                 **val_input,
                 cur_lr=learning_rate,
                 label=val_label,
@@ -1407,7 +1474,7 @@ class Trainer:
             batches_consumed=display_step,
             updates_applied=self.scheduler.last_epoch,
             final_checkpoint=self._broadcast_value_from_rank0(published),
-            tasks=tuple(self.tasks) if self._unwrapped.multi_task else (None,),
+            tasks=tuple(self.tasks) if self.wrapper.multi_task else (None,),
         )
 
     def _display(

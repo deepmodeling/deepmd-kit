@@ -43,9 +43,6 @@ from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CDP
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
-from deepmd.dpmodel.fitting.base_fitting import (
-    BaseFitting,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -100,12 +97,6 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         """Mark the first radial projection as a sparse-input layer."""
         for parameter in self.radial_embedding.layers[0].parameters():
             yield parameter, "sparse"
-
-    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
-        """Report unused pair-encoder projections retained in legacy records."""
-        del fitting
-        soc = getattr(self.pair_film, "adamw_soc_pair_film", None)
-        return soc is not None and soc.requires_grad
 
     #: Artifacts whose element type is not the ``float32`` the kernel consumes.
     _COMPRESSION_BUFFER_DTYPES: ClassVar[dict[str, torch.dtype]] = {

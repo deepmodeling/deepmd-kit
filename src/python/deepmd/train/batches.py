@@ -24,7 +24,6 @@ from deepmd.data.batch import (
 from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
-    reads_broadcast_buffers,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
@@ -100,15 +99,11 @@ class BatchPrefetch:
         data: Prefetchable,
         model: torch.nn.Module,
         *,
-        distributed: bool = False,
         validate_batch: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.data = data
         self.model = model
         self._validate_batch = validate_batch
-        # Neighbor search must read buffers broadcast by DDP on the
-        # consumer stream. Host decoding and transfers can still overlap.
-        self._stage_geometry = not distributed or not reads_broadcast_buffers(model)
         self._planner = _BatchPlanner(model)
         self._stream = torch.cuda.Stream(device=env.DEVICE)
         self._worker = ThreadPoolExecutor(max_workers=1)
@@ -172,8 +167,7 @@ class BatchPrefetch:
         try:
             with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
                 batch = to_device(normalized, asynchronous=True)
-                if self._stage_geometry:
-                    batch.inputs["prepared_batch"] = batch.geometry(self.model)
+                batch.inputs["prepared_batch"] = batch.geometry(self.model)
                 return batch, self._stream.record_event()
         except torch.cuda.OutOfMemoryError:
             # A failed Future retains the traceback and its device tensors.

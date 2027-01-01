@@ -85,7 +85,7 @@ from .ddp_launcher import (
 
 pytestmark = pytest.mark.skipif(
     DEVICE.type == "cuda" and torch.cuda.device_count() < 2,
-    reason="NCCL DDP tests require at least two GPUs",
+    reason="NCCL training tests require at least two GPUs",
 )
 
 
@@ -105,7 +105,7 @@ def _trainer(
     config: dict, source: TrainingSource | None = None, branch: str = ""
 ) -> Trainer:
     trainer = Trainer(*resolve_training(config, source, model_branch=branch))
-    assert next(trainer._unwrapped.parameters()).device == DEVICE
+    assert next(trainer.wrapper.parameters()).device == DEVICE
     return trainer
 
 
@@ -113,7 +113,7 @@ def _training_weights(rank: int, trainer: Trainer) -> dict[str, torch.Tensor]:
     """Only the chief writes the learning curve and checkpoints."""
     assert Path("lcurve.out").is_file() == (rank == 0)
     assert any(Path.cwd().glob("*.pt")) == (rank == 0)
-    return {name: p.detach().cpu() for name, p in trainer._unwrapped.named_parameters()}
+    return {name: p.detach().cpu() for name, p in trainer.wrapper.named_parameters()}
 
 
 def _worker_epoch_schedule(rank: int, data: tuple[str, str]) -> dict:
@@ -200,7 +200,7 @@ def _gradients(trainer: Trainer) -> dict[str, torch.Tensor]:
     """Copy each available gradient before the next optimizer update."""
     return {
         name: p.grad.detach().cpu().clone()
-        for name, p in trainer._unwrapped.named_parameters()
+        for name, p in trainer.wrapper.named_parameters()
         if p.grad is not None
     }
 
@@ -248,6 +248,77 @@ def _check_updates(config: dict) -> tuple[list[str], list[str]]:
     assert all(first["gradients"])
     torch.testing.assert_close(first["gradients"], second["gradients"], atol=0, rtol=0)
     return first["tasks"], second["tasks"]
+
+
+def _worker_partial_update(rank: int, data: str) -> None:
+    """Exercise a rank with no parameter path and a remote-only gradient."""
+    config = _make_multitask_config(_descriptor_se_e2_a, data, 4)
+    config["model"]["shared_dict"]["my_descriptor"]["trainable"] = False
+    config["model"]["model_dict"]["model_1"]["fitting_net"]["trainable"] = False
+    config["training"].update(zero_stage=1, task_sampling="independent")
+    config["optimizer"] = {"type": "AdamW", "weight_decay": 0.1}
+    with closing(_trainer(config)) as trainer:
+        trainer.on_train_begin()
+        frozen, active = trainer.tasks.values()
+        param = next(p for p in active.model.parameters() if p.requires_grad)
+
+        # One local gradient of six gives three on both ranks.
+        with param.register_hook(lambda g: torch.full_like(g, 6.0)):
+            result = trainer.train_step(active if rank else frozen, 0)
+        assert result.step_applied
+        torch.testing.assert_close(param.grad, torch.full_like(param, 3.0))
+
+        # Cancellation leaves a participating zero gradient with momentum.
+        previous = param.detach().clone()
+        direction = 2.0 if rank else -2.0
+        with param.register_hook(lambda g: torch.full_like(g, direction)):
+            result = trainer.train_step(active, 1)
+        assert result.step_applied
+        torch.testing.assert_close(param.grad, torch.zeros_like(param))
+        assert not torch.equal(param, previous)
+
+        previous = param.detach().clone()
+        result = trainer.train_step(frozen, 2)
+        assert not result.step_applied and param.grad is None
+        assert trainer.scheduler.last_epoch == 2
+        torch.testing.assert_close(param, previous, atol=0, rtol=0)
+
+        def reject(types: np.ndarray) -> None:
+            raise ValueError("invalid frame on rank 1")
+
+        if rank:
+            active.check_preset = reject
+        with pytest.raises(
+            ValueError if rank else RuntimeError,
+            match="invalid frame" if rank else "Another training rank",
+        ):
+            trainer.train_step(active, 3)
+        assert trainer.scheduler.last_epoch == 2
+        torch.testing.assert_close(param, previous, atol=0, rtol=0)
+
+    # A finite gradient can overflow a second moment on its owner alone.
+    config["model"]["shared_dict"]["my_descriptor"]["precision"] = "float32"
+    for model in config["model"]["model_dict"].values():
+        model["fitting_net"]["precision"] = "float32"
+    with closing(_trainer(config)) as trainer:
+        trainer.on_train_begin()
+        active = trainer.tasks["model_2"]
+        param = next(p for p in active.model.parameters() if p.requires_grad)
+        with (
+            param.register_hook(lambda g: torch.full_like(g, 1e21)),
+            pytest.raises(FloatingPointError, match="optimizer state"),
+        ):
+            trainer.train_step(active, 0)
+        assert trainer.scheduler.last_epoch == 0
+
+
+def test_partial_update_and_local_failure(
+    data: tuple[str, str], tmp_path: Path
+) -> None:
+    """Every rank agrees on omitted, canceled and failed gradient updates."""
+    spawn_two_ranks(
+        _worker_partial_update, tmp_path, data[0], device=DEVICE.type, timeout=30
+    )
 
 
 def test_ddp_multitask_gradient(data: tuple[str, str]) -> None:
@@ -341,7 +412,7 @@ def _worker_gradients(rank: int, config: dict) -> dict:
         gradients = _gradients(trainer)
         assert {
             name
-            for name, param in trainer._unwrapped.named_parameters()
+            for name, param in trainer.wrapper.named_parameters()
             if param in trainer.optimizer.state
         } == gradients.keys()
         return {
@@ -354,7 +425,6 @@ def _worker_gradients(rank: int, config: dict) -> dict:
     return {
         "initial": initial,
         "steps": records,
-        "detect_unused": trainer.wrapper.find_unused_parameters,
     }
 
 
@@ -446,16 +516,15 @@ def test_ddp_gradient_equals_average(
 ) -> None:
     config, unused = _gradient_config(data, case)
     first, second = run_two_ranks(_worker_gradients, config)
-    assert first["detect_unused"] == second["detect_unused"] == bool(unused)
     monkeypatch.chdir(tmp_path)
     trainer = _trainer(config)
-    state = trainer._unwrapped.state_dict()
+    state = trainer.wrapper.state_dict()
     state.update(first["initial"])
     assert len(first["steps"]) == 2
     for left, right in zip(first["steps"], second["steps"], strict=True):
         assert not torch.equal(left[1][0]["coord"], right[1][0]["coord"])
         torch.testing.assert_close(left[2], right[2], atol=0, rtol=0)
-        trainer._unwrapped.load_state_dict(state)
+        trainer.wrapper.load_state_dict(state)
         local = []
         for _, (inputs, labels), _ in (left, right):
             local.append(
@@ -474,7 +543,7 @@ def test_ddp_gradient_equals_average(
         torch.testing.assert_close(left[2]["grads"], expected, atol=1e-10, rtol=1e-10)
         missing = {
             name
-            for name, p in trainer._unwrapped.named_parameters()
+            for name, p in trainer.wrapper.named_parameters()
             if p.requires_grad and name not in expected
         }
         assert {
@@ -490,7 +559,7 @@ def test_ddp_gradient_equals_average(
 def _state(trainer: Trainer) -> dict[str, torch.Tensor]:
     return {
         name: value.detach().cpu().clone()
-        for name, value in trainer._unwrapped.state_dict().items()
+        for name, value in trainer.wrapper.state_dict().items()
         if isinstance(value, torch.Tensor)
     }
 
@@ -688,7 +757,7 @@ def _weights(trainer: Trainer) -> dict[str, torch.Tensor]:
     """Retain independent copies of the current parameters on each rank."""
     return {
         name: value.detach().clone()
-        for name, value in trainer._unwrapped.named_parameters()
+        for name, value in trainer.wrapper.named_parameters()
     }
 
 
@@ -703,7 +772,7 @@ def _local_moments(trainer: Trainer) -> dict[str, dict[str, torch.Tensor]]:
             for key, value in optimizer.state[parameter].items()
             if key in ("exp_avg", "exp_avg_sq")
         }
-        for name, parameter in trainer._unwrapped.named_parameters()
+        for name, parameter in trainer.wrapper.named_parameters()
         if parameter in optimizer.state
     }
 
@@ -912,7 +981,6 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
     assert next(trainer.wrapper.parameters()).device == DEVICE
     trainer.on_train_begin()
     if DEVICE.type == "cuda":
-        assert trainer.wrapper.gradient_as_bucket_view
         assert trainer.optimizer.parameters_as_bucket_view
         assert trainer._prefetch is not None
         trainer._prefetch.submit()
@@ -1083,7 +1151,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
     phase2.train_step(phase2.tasks["Default"], 4)
     resumed.train_step(resumed.tasks["Default"], 4)
     for expected, actual in zip(
-        phase2._unwrapped.parameters(), resumed._unwrapped.parameters(), strict=True
+        phase2.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
     ):
         torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
 
@@ -1216,14 +1284,24 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
             inputs["atype"] = torch.zeros_like(inputs["atype"])
         trainer.optimizer.zero_grad(set_to_none=True)
         gradients = torch.autograd.grad(
-            loss(trainer._unwrapped), parameters.values(), allow_unused=True
+            loss(trainer.wrapper), parameters.values(), allow_unused=True
         )
         active = torch.tensor([g is not None for g in gradients], device=DEVICE)
         dist.all_reduce(active, op=dist.ReduceOp.MAX)
         reduced = 0
-        trainer._element_rows.observe(inputs["atype"])
+        reduction = trainer._reduction
+        with (
+            patch.object(dist, "all_reduce", counting_all_reduce),
+            reduction.local_step() as row_flags,
+        ):
+            value = loss(trainer.wrapper)
+            value.backward()
+            trainer._element_rows.mark(row_flags, "Default", inputs["atype"])
+            reduction.prepare(value, None)
         with patch.object(dist, "all_reduce", counting_all_reduce):
-            loss(trainer.wrapper).backward()
+            overflow, used, mask = reduction.decision()
+            assert overflow is None
+            reduction.average(used, trainer._element_rows.select(mask))
         counts.append(reduced)
         for (name, parameter), gradient, used in zip(
             parameters.items(), gradients, active.tolist(), strict=True
@@ -1255,8 +1333,8 @@ def test_element_rows_reduce_to_the_whole_average(data: tuple[str, str]) -> None
         assert 0 < oxygen < both < result["whole"]
 
 
-def _worker_dpa4_gated_fast_path(rank: int, data: tuple[str, str]) -> dict[str, Any]:
-    """Verify last-block gated DPA4 with so3_readout='none' keeps DDP fast path."""
+def test_gated_scalar_readout(data: tuple[str, str]) -> None:
+    """A gated final DPA4 block supports consecutive scalar updates."""
     model = dpa4_model_config()
     model["descriptor"].update(
         lmax=2,
@@ -1269,54 +1347,14 @@ def _worker_dpa4_gated_fast_path(rank: int, data: tuple[str, str]) -> dict[str, 
         random_gamma=False,
     )
     config = _make_config(*data, numb_steps=2, model=model)
-    with closing(_trainer(config)) as trainer:
-        detect_unused = trainer.wrapper.find_unused_parameters
-        trainer.run()
-        return {
-            "detect_unused": detect_unused,
-            "weights": _training_weights(rank, trainer),
-        }
+    _check_updates(config)
 
 
-def test_ddp_dpa4_last_block_gated_uses_fast_path(data: tuple[str, str]) -> None:
-    """Last-block gated activation with scalar readout runs DDP without unused scan."""
-    first, second = run_two_ranks(_worker_dpa4_gated_fast_path, data)
-    assert first["detect_unused"] is False
-    assert second["detect_unused"] is False
-    torch.testing.assert_close(first["weights"], second["weights"])
-
-
-def test_dpa4c_and_les_state_dict_contracts() -> None:
-    """Verify DPA4C unused SOC detection and legacy 0D LES log_alpha loading."""
-    from deepmd.dpmodel.descriptor.dpa4c_nn.pair_film import (
-        OrderedPairFiLM,
-    )
-    from deepmd.execution.descriptors.dpa4c import (
-        DescrptDPA4C,
-    )
-    from deepmd.execution.heads.ener_fitting import (
-        EnergyFittingNet,
-    )
+def test_les_state_dict_contract() -> None:
+    """Load the legacy scalar LES log_alpha into the element axis."""
     from deepmd.execution.layers.radial import (
         LESKernel,
     )
-
-    base = DescrptDPA4C(rcut=4.0, ntypes=2, channels=8, lmax=2, seed=1)
-    fitting = EnergyFittingNet(
-        ntypes=2,
-        dim_descrpt=base.get_dim_out(),
-        neuron=[8],
-        mixed_types=True,
-        seed=1,
-    )
-    assert not base.may_have_unused_parameters(fitting)
-
-    record = base.serialize()
-    record["pair_film"] = OrderedPairFiLM(8, soc_channels=1, seed=11).serialize()
-    with_soc = DescrptDPA4C.deserialize(record)
-    assert with_soc.may_have_unused_parameters(fitting)
-    with_soc.pair_film.adamw_soc_pair_film.requires_grad_(False)
-    assert not with_soc.may_have_unused_parameters(fitting)
 
     kernel = LESKernel(alpha=1.0)
     assert kernel.log_alpha.shape == (1,)

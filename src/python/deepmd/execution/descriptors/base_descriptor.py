@@ -13,9 +13,6 @@ from deepmd.dpmodel.descriptor import BaseDescriptor as BaseDescriptorDP
 from deepmd.dpmodel.descriptor.descriptor import (
     DescriptorOp,
 )
-from deepmd.dpmodel.fitting.base_fitting import (
-    BaseFitting,
-)
 from deepmd.execution.layers.module import (
     Module,
     matching_weights,
@@ -40,24 +37,10 @@ def check_saved_indices(
         )
 
 
-def has_trainable_parameters(*modules: torch.nn.Module | None) -> bool:
-    """Check the bound projections and residuals, including partially frozen layers."""
-    return any(
-        parameter.requires_grad
-        for module in modules
-        if module is not None
-        for parameter in module.parameters()
-    )
-
-
 class DescriptorModule(Module):
     """Run both graph and slot evaluation through the PyTorch module hooks."""
 
     forward = DescriptorOp.__call__
-
-    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
-        """Whether the fitting can bypass trainable descriptor parameters."""
-        return False
 
     def bind_calibration_parameters(self, source: "DescriptorModule") -> None:
         """Environment statistics use the input geometry alone by default."""

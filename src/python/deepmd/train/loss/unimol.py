@@ -255,9 +255,6 @@ class UniMolLoss(Loss):
             raise ValueError(
                 "UniMol training requires at least one positive loss weight."
             )
-        self.may_have_unused_parameters = not (
-            masked_token_loss > 0 and masked_coord_loss > 0 and masked_dist_loss > 0
-        )
 
     def __call__(
         self,

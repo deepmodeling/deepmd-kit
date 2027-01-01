@@ -20,9 +20,6 @@ from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     BaseGridNet,
 )
-from deepmd.dpmodel.fitting.base_fitting import (
-    BaseFitting,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -34,7 +31,6 @@ from deepmd.execution.contract import (
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
-    has_trainable_parameters,
 )
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
@@ -116,27 +112,6 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
             "spin_mode": self.spin_mode,
             "use_spin": self.use_spin,
         }
-
-    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
-        # Without blocks the final depth aggregation is bypassed. The radial
-        # basis can still feed the scalar seed without its learned projection.
-        if not self.blocks:
-            return has_trainable_parameters(
-                self.final_full_attn_res,
-                self.final_block_attn_res,
-                self.radial_embedding if not self.uses_radial_projection else None,
-                self.radial_basis if not self.use_env_seed else None,
-            )
-        # The first attention in each depth history has only one source and
-        # returns it unchanged, bypassing the query and key parameters.
-        first = self.blocks[0]
-        if has_trainable_parameters(first.full_attn_res_so2, first.block_attn_res_so2):
-            return True
-        for block in self.blocks:
-            attention = block.so2_conv.so2_layer_attn_res
-            if attention and has_trainable_parameters(attention[0]):
-                return True
-        return False
 
     def set_export_device(self, device: torch.device) -> None:
         """Select fused edge geometry for the deployed device during tracing."""
