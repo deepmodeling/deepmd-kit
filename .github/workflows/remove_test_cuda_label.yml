@@ -2,9 +2,10 @@ on:
   pull_request_target:
     types:
       - "labeled"
-name: Remove the CUDA request label
+name: CUDA
 jobs:
   remove_label:
+    name: Clear label
     permissions:
       pull-requests: write
     # so one can re-trigger the workflow without manually removing the label

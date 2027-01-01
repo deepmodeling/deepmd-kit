@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   analyze:
-    name: Analyze ${{ matrix.language }}
+    name: ${{ matrix.language == 'python' && 'Python' || 'C++' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     permissions:

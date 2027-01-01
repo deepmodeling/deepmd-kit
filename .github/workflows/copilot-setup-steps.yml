@@ -1,4 +1,4 @@
-name: "Copilot Setup Steps"
+name: Copilot
 
 on:
   workflow_dispatch:
@@ -16,6 +16,7 @@ on:
 jobs:
   # Copilot requires this job ID.
   copilot-setup-steps:
+    name: Setup
     runs-on: ubuntu-latest
 
     permissions:

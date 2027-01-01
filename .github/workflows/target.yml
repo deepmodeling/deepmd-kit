@@ -1,4 +1,4 @@
-name: Build and test one distribution
+name: Distribution
 
 on:
   workflow_call:
@@ -9,9 +9,6 @@ on:
       plan_artifact:
         type: string
         required: true
-      development:
-        type: boolean
-        default: false
       build_sdk:
         type: boolean
         default: false
@@ -24,7 +21,7 @@ permissions:
 
 env:
   TARGET: ${{ inputs.target }}
-  DEVICE: ${{ (inputs.target == 'portable' || inputs.target == 'native-cpu') && 'cpu' || 'cuda' }}
+  DEVICE: ${{ (inputs.target == 'portable') && 'cpu' || 'cuda' }}
   OMP_NUM_THREADS: "1"
   MKL_NUM_THREADS: "1"
   DP_INTRA_OP_PARALLELISM_THREADS: "1"
@@ -33,78 +30,48 @@ env:
 
 jobs:
   build_wheel:
-    name: Build the ${{ inputs.target }} wheel · Linux x86-64
+    name: Wheel
     runs-on: ubuntu-22.04
     outputs:
-      spec: ${{ steps.spec.outputs.value }}
+      spec: ${{ steps.wheel.outputs.spec }}
     steps:
       - &checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - &python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ inputs.plan_artifact }}
-      - name: Read the target obligations
-        id: spec
-        run: echo "value=$(jq -ce --arg target "$TARGET" '.targets[$target] | del(.suites)' plan.json)" >> "$GITHUB_OUTPUT"
-      - &source
-        uses: actions/download-artifact@v8
-        if: inputs.target == 'portable'
-        with:
-          name: ${{ inputs.sdist_artifact }}
-          path: source
-      - uses: ./.github/actions/setup-cuda
-        if: env.DEVICE == 'cuda'
+      - uses: ./.github/actions/build-wheel
+        id: wheel
         with:
           target: ${{ inputs.target }}
-      - name: Select the development architecture set
-        if: inputs.target == 'cuda-wide'
-        run: echo "CUDAARCHS=$(jq -r '.targets.cu130.build.architectures | join(";")' plan.json)" >> "$GITHUB_ENV"
-      - name: Build from the planned source and verify the final bytes
-        run: |
-          . tools/build/build_parallel.sh
-          python -m tools.ci.build "$TARGET"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ inputs.development && 'build' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
-          path: dist
-          if-no-files-found: error
-      - name: Compare CTest execution with native registration
-        if: inputs.target == 'native-cpu'
-        run: tools/ci/test_cc_local.sh build/native
-      - uses: actions/upload-artifact@v7
-        if: always() && inputs.target == 'native-cpu'
-        with:
-          name: native-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
-          path: build/native/reports
-          if-no-files-found: error
+          plan_artifact: ${{ inputs.plan_artifact }}
+          sdist_artifact: ${{ inputs.sdist_artifact }}
       - name: Install the matching SDK from the same native link
-        if: inputs.target != 'portable' && !inputs.development
+        if: inputs.target != 'portable'
         run: cmake --install build/native --component sdk --prefix "$PWD/sdk"
       - uses: actions/upload-artifact@v7
-        if: inputs.target != 'portable' && !inputs.development
+        if: inputs.target != 'portable'
         with: &sdk
           name: sdk-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
           path: sdk
           if-no-files-found: error
       - uses: ./.github/actions/record
-        if: inputs.target != 'portable' && !inputs.development
+        if: inputs.target != 'portable'
         with:
           consumer: sdk
 
   build_sdk:
-    name: Build a relocatable SDK from source · CPU LibTorch
+    name: SDK
     if: inputs.build_sdk
     runs-on: ubuntu-22.04
     steps:
       - *checkout
-      - *python
-      - *source
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.sdist_artifact }}
+          path: source
       - uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.plan_artifact }}
@@ -116,10 +83,9 @@ jobs:
           consumer: sdk
 
   test_install:
-    if: ${{ !inputs.development }}
-    name: Train and predict with the default and offline installs · Linux x86-64
+    name: Install
     needs: build_wheel
-    runs-on: &runner ${{ fromJSON((inputs.target == 'portable' || inputs.target == 'native-cpu') && '["ubuntu-22.04"]' || '["self-hosted","gpu","linux-x64"]') }}
+    runs-on: &runner ${{ fromJSON((inputs.target == 'portable') && '["ubuntu-22.04"]' || '["self-hosted","gpu","linux-x64"]') }}
     steps:
       - *checkout
       - &default
@@ -131,9 +97,31 @@ jobs:
       - uses: ./.github/actions/record
         with:
           consumer: install-ubuntu-22.04
+      - name: Keep the installed checkpoint separate from the client report
+        if: inputs.target != 'portable'
+        run: mv evidence example
+      - uses: ./.github/actions/install-wheel
+        if: inputs.target != 'portable'
+        with:
+          target: ${{ inputs.target }}
+          consumer: water
+          plan: ${{ inputs.plan_artifact }}
+          reuse: "true"
+      - uses: actions/download-artifact@v8
+        if: inputs.target != 'portable'
+        with:
+          name: sdk-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+          path: sdk
+      - name: Water
+        if: inputs.target != 'portable'
+        run: tools/ci/hosts.sh water
+      - uses: ./.github/actions/record
+        if: inputs.target != 'portable'
+        with:
+          consumer: water
 
   test_platforms:
-    name: Train and predict with the portable wheel · ${{ matrix.platform }}
+    name: Install
     needs: build_wheel
     if: inputs.target == 'portable' && contains(fromJSON(needs.build_wheel.outputs.spec).install, 'windows-2022')
     strategy:
@@ -149,12 +137,12 @@ jobs:
           consumer: install-${{ matrix.platform }}
 
   test_water:
-    name: Compare the installed water clients with the checkpoint · ${{ inputs.target == 'portable' && 'CPU' || '1 GPU' }}
+    name: Water
     needs: [build_sdk, build_wheel, test_install]
     if: >-
       always() && !cancelled() && needs.build_wheel.result == 'success' &&
       needs.test_install.result == 'success' &&
-      (inputs.target != 'portable' || needs.build_sdk.result == 'success') &&
+      needs.build_sdk.result == 'success' &&
       contains(fromJSON(needs.build_wheel.outputs.spec).clients, 'water')
     runs-on: *runner
     steps:
@@ -179,7 +167,7 @@ jobs:
           consumer: water
 
   freeze_api:
-    name: Freeze shared ${{ matrix.group }} programs · CPU
+    name: Freeze
     needs: build_wheel
     if: contains(fromJSON(needs.build_wheel.outputs.spec).clients, 'cpu-api')
     strategy:
@@ -207,7 +195,7 @@ jobs:
           consumer: freeze-${{ matrix.group }}
 
   test_api:
-    name: Test installed C and C++ clients · ${{ inputs.target == 'portable' && 'CPU' || '1 GPU' }}
+    name: C and C++
     needs: [build_wheel, build_sdk, freeze_api]
     if: >-
       always() && !cancelled() && needs.build_wheel.result == 'success' &&
@@ -231,6 +219,9 @@ jobs:
           pattern: api-${{ github.run_id }}-${{ github.run_attempt }}-*
           merge-multiple: true
           path: models
+      - name: Verify native registration and SDK preloading
+        if: inputs.target != 'portable'
+        run: python -m tools.ci.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite registration --output evidence
       - run: tools/ci/hosts.sh "$CLIENT"
       - uses: ./.github/actions/record
         with:
@@ -243,7 +234,7 @@ jobs:
           if-no-files-found: error
 
   test_python:
-    name: Test scientific workflows · ${{ inputs.target }} · ${{ (inputs.target == 'portable' || inputs.target == 'native-cpu') && 'CPU' || '1 GPU' }}
+    name: Python
     needs: build_wheel
     runs-on: *runner
     timeout-minutes: 480
@@ -251,36 +242,14 @@ jobs:
       shards: ${{ steps.test.outputs.shards }}
     steps:
       - *checkout
-      - &scientific
-        uses: ./.github/actions/install-wheel
+      - uses: ./.github/actions/python-suite
+        id: test
         with:
           target: ${{ inputs.target }}
-          consumer: scientific
-          plan: ${{ inputs.plan_artifact }}
-      - uses: actions/cache/restore@v6.1.0
-        with:
-          path: history
-          key: timings-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: timings-
-      - name: Run the suite or assign measured work to available workers
-        id: test
-        env:
-          SLOTS: ${{ fromJSON(needs.build_wheel.outputs.spec).slots }}
-        run: |
-          mkdir -p evidence
-          COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.shards test \
-            --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite scientific \
-            --output evidence --history "history/$TARGET/history.json" --slots "$SLOTS"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-scientific
-          path: evidence
-          include-hidden-files: true
-          if-no-files-found: error
+          plan_artifact: ${{ inputs.plan_artifact }}
 
   test_shard:
-    name: Test scientific workflows · ${{ inputs.target }} · ${{ (inputs.target == 'portable' || inputs.target == 'native-cpu') && 'CPU' || '1 GPU' }} · shard ${{ matrix.shard }}/${{ strategy.job-total }}
+    name: Python shard
     needs: test_python
     if: needs.test_python.outputs.shards != '[]'
     runs-on: *runner
@@ -291,30 +260,16 @@ jobs:
         shard: ${{ fromJSON(needs.test_python.outputs.shards) }}
     steps:
       - *checkout
-      - *scientific
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/python-suite
         with:
-          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-scientific
-          path: assignment
-      - name: Collect assigned files and run their planned cases
-        run: |
-          mkdir -p evidence
-          COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.shards run \
-            --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite scientific \
-            --output evidence --assignment assignment/assignment.json --shard ${{ matrix.shard }}
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-scientific-${{ matrix.shard }}
-          path: evidence
-          include-hidden-files: true
-          if-no-files-found: error
+          target: ${{ inputs.target }}
+          plan_artifact: ${{ inputs.plan_artifact }}
+          shard: ${{ matrix.shard }}
 
   test_distributed:
-    if: ${{ !inputs.development }}
-    name: Test distributed training · ${{ inputs.target == 'portable' && 'Gloo' || 'NCCL · 2 GPUs' }}
+    name: Distributed
     needs: build_wheel
-    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.NCCL_RUNNERS || '["self-hosted","gpu","linux-x64"]') }}
+    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.NCCL_RUNNERS || '["self-hosted","gpu-2","linux-x64"]') }}
     timeout-minutes: 120
     steps:
       - *checkout
@@ -333,9 +288,8 @@ jobs:
           if-no-files-found: error
 
   test_applications:
-    name: ${{ inputs.target == 'portable' && 'Test DPA-ADAPT · CPU' || 'Test periodic search and NVALCHEMI · 1 GPU' }}
+    name: ${{ inputs.target == 'portable' && 'DPA-ADAPT' || 'Neighbors' }}
     needs: build_wheel
-    if: ${{ !inputs.development }}
     runs-on: *runner
     env:
       SUITE: ${{ inputs.target == 'portable' && 'applications' || 'neighbors' }}
@@ -346,7 +300,10 @@ jobs:
           target: ${{ inputs.target }}
           consumer: ${{ env.SUITE }}
           plan: ${{ inputs.plan_artifact }}
-      - run: python -m tools.ci.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite "$SUITE" --output evidence
+      - run: |
+          mkdir -p evidence
+          COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.shards test \
+            --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite "$SUITE" --output evidence
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -356,9 +313,9 @@ jobs:
           if-no-files-found: error
 
   test_compiled:
-    name: Train with the tensor compiler · 1 GPU
+    name: Inductor
     needs: build_wheel
-    if: fromJSON(needs.build_wheel.outputs.spec).compiled
+    if: contains(fromJSON(needs.build_wheel.outputs.spec).suites, 'compiled')
     runs-on: [self-hosted, gpu, linux-x64]
     env:
       DEVICE: cuda
@@ -369,27 +326,19 @@ jobs:
           target: portable
           consumer: compiled
           plan: ${{ inputs.plan_artifact }}
-      - name: Check variable-size gradients without native operators
-        run: |
-          python -m pytest -q -rs --junitxml=compiled.xml \
-            tests/python/train/test_training.py::test_compiled_batch_shapes \
-            tests/python/train/test_training.py::test_compiled_varying_nframes_with_params
-          python tools/ci/check_reports.py --strict --count 3 compiled.xml
-      - uses: ./.github/actions/record
-        with:
-          consumer: compiled
+      - run: python -m tools.ci.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite compiled --output evidence
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: compiled-${{ github.run_id }}-${{ github.run_attempt }}
-          path: compiled.xml
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-portable-compiled
+          path: evidence
           if-no-files-found: error
 
   test_mpi:
-    name: Test partition exchange · ${{ inputs.target == 'portable' && '4 CPU ranks' || '4 GPUs' }}
+    name: Exchange
     needs: build_wheel
     if: fromJSON(needs.build_wheel.outputs.spec).mpi
-    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.MPI_GPU_RUNNERS || '["self-hosted","gpu","linux-x64"]') }}
+    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.MPI_GPU_RUNNERS || '["self-hosted","gpu-4","linux-x64"]') }}
     timeout-minutes: 60
     steps:
       - *checkout
@@ -410,7 +359,7 @@ jobs:
           path: evidence
 
   freeze_trained:
-    name: Freeze the trained reference for external clients
+    name: Freeze (trained)
     needs: build_wheel
     if: contains(fromJSON(needs.build_wheel.outputs.spec).clients, 'c')
     runs-on: ubuntu-22.04
@@ -428,7 +377,7 @@ jobs:
           consumer: freeze-trained
 
   test_clients:
-    name: Test the installed ${{ matrix.client == 'c' && 'C API' || 'i-PI driver' }} · CPU
+    name: Client
     needs: [build_sdk, freeze_trained]
     runs-on: ubuntu-22.04
     strategy:
@@ -460,7 +409,7 @@ jobs:
           path: evidence
 
   freeze_domain:
-    name: Prepare the shared MPI and LAMMPS domain program
+    name: Freeze (domain)
     needs: build_wheel
     if: contains(fromJSON(needs.build_wheel.outputs.spec).clients, 'mpi-client')
     runs-on: ubuntu-22.04
@@ -478,7 +427,7 @@ jobs:
           consumer: freeze-domain
 
   test_mpi_client:
-    name: Verify the installed C++ API · 4 CPU ranks
+    name: C++ MPI
     needs: [build_sdk, freeze_domain]
     runs-on: ubuntu-22.04
     steps:
@@ -501,7 +450,7 @@ jobs:
           consumer: mpi-client
 
   freeze_lammps:
-    name: Freeze LAMMPS programs · ${{ inputs.target == 'portable' && 'CPU' || '1 GPU' }}
+    name: Freeze (LAMMPS)
     needs: build_wheel
     if: contains(fromJSON(needs.build_wheel.outputs.spec).clients, 'lammps')
     runs-on: *runner
@@ -520,14 +469,14 @@ jobs:
           consumer: freeze-lammps
 
   test_lammps:
-    name: Test LAMMPS domain migration and pair styles · ${{ inputs.target == 'portable' && 'CPU' || 'Kokkos · 2 GPUs' }}
+    name: ${{ inputs.target == 'portable' && 'LAMMPS' || 'Kokkos' }}
     needs: [build_sdk, freeze_domain, freeze_api, freeze_trained, freeze_lammps]
     if: >-
       always() && !cancelled() && needs.freeze_lammps.result == 'success' &&
       (inputs.target != 'portable' || (needs.build_sdk.result == 'success' &&
       needs.freeze_api.result == 'success' && needs.freeze_domain.result == 'success' &&
       needs.freeze_trained.result == 'success'))
-    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.NCCL_RUNNERS || '["self-hosted","gpu","linux-x64"]') }}
+    runs-on: ${{ fromJSON(inputs.target == 'portable' && '["ubuntu-22.04"]' || vars.NCCL_RUNNERS || '["self-hosted","gpu-2","linux-x64"]') }}
     timeout-minutes: 360
     steps:
       - *checkout

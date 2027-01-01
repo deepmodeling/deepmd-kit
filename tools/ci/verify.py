@@ -8,6 +8,7 @@ from __future__ import (
 import hashlib
 import json
 import math
+import os
 import time
 from collections import (
     Counter,
@@ -32,6 +33,16 @@ _IDENTITY = (
     "attempt",
     "environment",
 )
+
+
+def job_identity() -> dict[str, str]:
+    """Identify a runner invocation independently of its display name."""
+    return {
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "job_id": os.environ.get("GITHUB_JOB", ""),
+        "check_id": os.environ.get("CI_CHECK_ID", ""),
+    }
 
 
 def digest(record: dict) -> str:
@@ -69,6 +80,7 @@ def verify_collection(suite: dict, discovered: dict, collected: dict) -> None:
     """Reconstruct eligibility from unfiltered node IDs and their CI markers."""
     include = set(suite.get("include_markers", ()))
     exclude = set(suite.get("exclude_markers", ()))
+    required = set(suite["required"]) if suite.get("exact") else None
     seen = set()
     eligible = {}
     for path, entries in discovered.items():
@@ -81,6 +93,8 @@ def verify_collection(suite: dict, discovered: dict, collected: dict) -> None:
             tags = set(markers)
             if sum(mark.endswith("_ci") for mark in tags) > 1:
                 raise ValueError(f"{node}: conflicting CI markers {markers}")
+            if required is not None and node not in required:
+                continue
             if (not include or include & tags) and not exclude & tags:
                 eligible.setdefault(path, []).append(node)
     # Fixture grouping can reorder cases between discovery and selection.
@@ -99,8 +113,8 @@ def verify_assignment(plan: dict, artifact: dict, assignment: dict) -> None:
         raise ValueError(f"{name}: different plan, attempt or artifact")
     suite = plan["targets"][identity["target"]]["suites"][name]
     _check_seconds(assignment["collection_seconds"], assignment["independent_seconds"])
-    if assignment["previous_test_seconds"] is not None:
-        _check_seconds(assignment["previous_test_seconds"])
+    if assignment["previous_shard_seconds"] is not None:
+        _check_seconds(*assignment["previous_shard_seconds"])
     if not assignment["collection"]:
         raise ValueError(f"{name}: missing collection identity")
     if assignment["environment"].get("resource") != identity["resource"]:
@@ -175,10 +189,16 @@ def verify_suite(
         elapsed.append(report["elapsed"])
         setup.append(max(0.0, report["elapsed"] - math.fsum(measured.values())))
 
-    previous = assignment["previous_test_seconds"]
-    variation = (
-        abs(math.fsum(seconds.values()) - previous) if previous is not None else 0
-    )
+    previous = assignment["previous_shard_seconds"]
+    variation = 0.0
+    if previous is not None:
+        actual = [
+            math.fsum(seconds[node] for node in nodes) for nodes in assignment["shards"]
+        ]
+        variation = max(
+            abs(measured - estimated)
+            for measured, estimated in zip(actual, previous, strict=True)
+        )
     return {
         "target": assignment["target"],
         "suite": assignment["suite"],

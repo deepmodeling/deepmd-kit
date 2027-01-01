@@ -1,4 +1,4 @@
-name: Mirror to Gitee Repo
+name: Mirror
 
 # Ref creation is also delivered as a push event, but deletion may only emit a
 # delete event. Keep both triggers so removed branches and tags are pruned from
@@ -25,6 +25,7 @@ concurrency:
 
 jobs:
   git-mirror:
+    name: Gitee
     # Delete events use the default branch as `github.ref`, so inspect the
     # payload ref to suppress only ephemeral merge-queue branch deletions.
     if: >-

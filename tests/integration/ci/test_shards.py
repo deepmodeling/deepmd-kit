@@ -12,9 +12,6 @@ from tools.ci.gate import (
     _verify_mpi,
 )
 from tools.ci.shards import (
-    Capacity,
-    Timings,
-    assign_shards,
     run_suite,
 )
 from tools.ci.verify import (
@@ -22,22 +19,6 @@ from tools.ci.verify import (
 )
 
 pytest_plugins = ("pytester",)
-
-
-def test_balance_whole_files_on_the_critical_path() -> None:
-    files = {"a": ["a1", "a2"], "b": ["b"], "c": ["c"], "d": ["d"]}
-    seconds = {"a1": 5, "a2": 4, "b": 8, "c": 4, "d": 3}
-    timings = Timings(seconds, setup=2)
-    assert assign_shards(files, timings, Capacity(2)) == [
-        ["a1", "a2", "d"],
-        ["b", "c"],
-    ]
-    single = [["a1", "a2", "b", "c", "d"]]
-    assert assign_shards(files, Timings({}), Capacity(4)) == single
-    assert assign_shards(files, timings, Capacity(2, queue=(0, 22))) == single
-    assert assign_shards(files, timings, Capacity(2, critical_path=27)) == single
-    costly = Timings(seconds, collection=10, variation=2)
-    assert assign_shards(files, costly, Capacity(2)) == single
 
 
 @pytest.fixture
@@ -216,3 +197,19 @@ def test_collective_reports(tmp_path: Path, suite: tuple[Path, dict, dict]) -> N
         (ranks[3] / name).write_bytes((ranks[1] / name).read_bytes())
     with pytest.raises(ValueError, match="duplicate reports"):
         _verify_mpi(plan, artifact, tmp_path)
+
+
+def test_exact_suite(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
+    root, plan, artifact = suite
+    spec = plan["targets"]["portable"]["suites"]["science"]
+    spec["exact"] = True
+    output = tmp_path / "exact"
+    assert run_suite(root, plan, artifact, "science", output) == 0
+    report = json.loads((output / "report-1.json").read_bytes())
+    assert report["selected"] == spec["required"]
+    assignment = json.loads((output / "assignment.json").read_bytes())
+    other = ["checks/test_force.py::test_force[8]"]
+    assignment["collected"]["checks/test_force.py"] = other
+    assignment["shards"] = [other]
+    with pytest.raises(ValueError, match="selection"):
+        verify_suite(plan, artifact, assignment, [report])

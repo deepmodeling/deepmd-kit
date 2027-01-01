@@ -11,9 +11,6 @@ import sys
 from collections import (
     Counter,
 )
-from datetime import (
-    datetime,
-)
 from pathlib import (
     Path,
 )
@@ -32,6 +29,9 @@ from tools.ci.release import (
     check_files,
     release_files,
     sha256,
+)
+from tools.ci.scheduling.balance import (
+    record_timings,
 )
 from tools.ci.verify import (
     digest,
@@ -122,7 +122,7 @@ def verify_run(
             raise ValueError(
                 f"Windows selection differs from {WINDOWS_CASES}: {windows}"
             )
-    if plan["checks"]["validate_cuda"]:
+    if "cu126" in targets or "cu130" in targets:
         # A marker can exclude a case from every individual suite even when
         # each worker reports its own filtered selection correctly.
         discovered = {
@@ -347,34 +347,36 @@ def _read_all(directory: Path, pattern: str) -> list[dict]:
     ]
 
 
-def _record_timings(history: dict, jobs: list[dict]) -> None:
-    """Measure queue delay after dependencies finish and the competing critical path."""
-    target = history["target"]
-    label = f"Test scientific workflows · {target} · "
-    completed = [job for job in jobs if job["conclusion"] == "success"]
-    builds = [
-        job
-        for job in completed
-        if job["name"].endswith(f"Build the {target} wheel · Linux x86-64")
-    ]
-    workers = [job for job in completed if label in job["name"]]
-    if not workers or len(builds) != 1:
-        return
-    ready = datetime.fromisoformat(builds[0]["completed_at"])
-    parallel = max(
-        datetime.fromisoformat(job["completed_at"])
-        for job in completed
-        if label not in job["name"]
+def incomplete(plan: dict, assignments: list[dict], reports: list[dict]) -> list[str]:
+    """Identify work that cannot be credited, including absent matrix members."""
+    remaining = {
+        (target, suite)
+        for target, spec in plan["targets"].items()
+        for suite in spec["suites"]
+    }
+    details = []
+    observed = set()
+    for report in reports:
+        key = report["target"], report["suite"], report["shard"]
+        observed.add(key)
+        prefix = "/".join(map(str, key))
+        if report["exitstatus"]:
+            details.append(f"{prefix} exited with {report['exitstatus']}")
+        for phase in report["phases"]:
+            if phase["outcome"] != "passed":
+                details.append(
+                    f"{prefix} {phase['phase']} {phase['outcome']} {phase['nodeid']}"
+                )
+    for assignment in assignments:
+        target, suite = assignment["target"], assignment["suite"]
+        remaining.discard((target, suite))
+        for shard in range(1, len(assignment["shards"]) + 1):
+            if (target, suite, shard) not in observed:
+                details.append(f"{target}/{suite}/{shard} missing report")
+    details.extend(
+        f"{name}/{suite} missing collection" for name, suite in sorted(remaining)
     )
-    history["critical_path"] = max(0.0, (parallel - ready).total_seconds())
-    queue = []
-    for job in sorted(workers, key=lambda item: item["started_at"]):
-        start = datetime.fromisoformat(job["started_at"])
-        created = datetime.fromisoformat(job["created_at"])
-        queue.append(max(0.0, (start - max(created, ready)).total_seconds()))
-        if " shard " not in job["name"]:
-            ready = datetime.fromisoformat(job["completed_at"])
-    history["queue"] = queue[1:] if len(queue) > 1 else queue
+    return details
 
 
 def main() -> None:
@@ -389,6 +391,10 @@ def main() -> None:
         key: value["result"] for key, value in json.loads(os.environ["RESULTS"]).items()
     }
     sys.stdout.write(f"Workflow results: {outcomes}\n")
+    summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+    with summary_path.open("a") as stream:
+        for name, outcome in outcomes.items():
+            stream.write(f"- {name} · {outcome}\n")
     if outcomes["plan"] != "success":
         raise ValueError(f"Planning did not succeed: {outcomes['plan']}")
     plan = json.loads(args.plan.read_bytes())
@@ -403,6 +409,12 @@ def main() -> None:
         or batch != f"{plan['run_id']}-{plan['attempt']}"
     ):
         raise ValueError("The plan, revision or workflow attempt changed")
+    evidence = Path("evidence")
+    assignments = _read_all(evidence, "assignment.json")
+    reports = _read_all(evidence, "report-*.json")
+    with summary_path.open("a") as stream:
+        for detail in incomplete(plan, assignments, reports):
+            stream.write(f"- `{detail}`\n")
     _check_jobs(plan, outcomes)
     artifacts = {}
     if plan["checks"]["build_sdist"]:
@@ -426,16 +438,8 @@ def main() -> None:
         ):
             raise ValueError(f"Unexpected development build for {target}")
         artifacts[target] = record
-    reports = Path("evidence")
-    receipts = _read_receipts(reports, artifacts, plan)
-    assignments = _read_all(reports, "assignment.json")
-    summaries = verify_run(
-        plan,
-        artifacts,
-        assignments,
-        _read_all(reports, "report-*.json"),
-        outcomes,
-    )
+    receipts = _read_receipts(evidence, artifacts, plan)
+    summaries = verify_run(plan, artifacts, assignments, reports, outcomes)
     _check_consumers(plan, artifacts, receipts, assignments)
     jobs = []
     if Path("jobs.json").is_file():
@@ -444,15 +448,16 @@ def main() -> None:
             for page in json.loads(Path("jobs.json").read_bytes())
             for job in page["jobs"]
         ]
-    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
+    timings = record_timings(plan, jobs, artifacts, assignments, reports)
+    with summary_path.open("a") as stream:
         stream.write(f"Candidate {revision} · {plan['reason']}\n\n")
         for summary in summaries:
             history = summary.pop("history")
             target = summary["target"]
-            if summary["suite"] == "scientific":
-                _record_timings(history, jobs)
+            if summary["suite"] == "scientific" and timings:
+                history.update(timings[target])
                 path = Path("history") / target
-                path.mkdir(parents=True)
+                path.mkdir(parents=True, exist_ok=True)
                 (path / "history.json").write_text(json.dumps(history))
             queue = f"{history['queue']} s" if "queue" in history else "unavailable"
             stream.write(
@@ -463,6 +468,8 @@ def main() -> None:
                 f"setup {summary['setup_seconds']:.1f} s · "
                 f"queue {queue}\n"
             )
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+        stream.write(f"timings={json.dumps(bool(timings))}\n")
     if plan["release"]:
         approval = {
             "batch": batch,

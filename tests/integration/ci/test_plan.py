@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Exercise change selection, independent targets and the global release gate."""
 
+import tomllib
+
 import pytest
 import yaml
 
 from tools.ci.gate import (
     _check_consumers,
+    incomplete,
     verify_run,
 )
 from tools.ci.plan import (
@@ -23,7 +26,7 @@ from ...cases.paths import (
 
 def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(REPO_ROOT)
-    targets = {"portable": {}, "cu126": {}, "cu130": {}}
+    targets = tomllib.loads((REPO_ROOT / "tools/release/targets.toml").read_text())
     event = {"name": "merge_group", "ref": "refs/heads/merge", "repository": REPOSITORY}
     docs = select_checks(event, ["doc/howto.md"], targets)
     assert {name for name, required in docs["checks"].items() if required} == {
@@ -57,8 +60,12 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     request["label"] = "Test CUDA"
     assert "cu130" in select_checks(request, ["doc/howto.md"], targets)["targets"]
 
+    app = select_checks(event, ["src/python/dpa_adapt/cli.py"], targets)
+    assert app["checks"]["build_docs"]
+    assert list(app["targets"]) == ["portable"]
+
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-    assert jobs["validate_cuda"]["needs"] == "plan"
+    assert jobs["validate_cu126"]["needs"] == "plan"
     assert set(jobs["validate_portable"]["needs"]) == {"plan", "build_sdist"}
     assert set(jobs["verify"]["needs"]) == {"plan", *plan["checks"]}
 
@@ -68,18 +75,41 @@ def test_release_requires_all_targets_and_suites(
 ) -> None:
     monkeypatch.chdir(REPO_ROOT)
     event = {"name": "push", "ref": "refs/tags/v4.0.0", "repository": REPOSITORY}
-    targets = {"portable": {}, "cu126": {}, "cu130": {}}
+    targets = tomllib.loads((REPO_ROOT / "tools/release/targets.toml").read_text())
     plan = select_checks(event, ["doc/intro.md"], targets)
     assert plan["release"] and all(plan["checks"].values())
     artifacts = {name: {} for name in ["sdist", *plan["targets"]]}
     outcomes = dict.fromkeys(["plan", *plan["checks"]], "success")
     with pytest.raises(ValueError, match="one collection per suite"):
         verify_run(plan, artifacts, [], [], outcomes)
-    with pytest.raises(ValueError, match="validate_cuda"):
-        verify_run(plan, artifacts, [], [], {**outcomes, "validate_cuda": "skipped"})
+    with pytest.raises(ValueError, match="validate_cu126"):
+        verify_run(plan, artifacts, [], [], {**outcomes, "validate_cu126": "skipped"})
     del artifacts["cu126"]
     with pytest.raises(ValueError, match="Expected artifacts"):
         verify_run(plan, artifacts, [], [], outcomes)
+
+
+def test_release_obligations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(REPO_ROOT)
+    event = {"name": "push", "ref": "refs/tags/v4.0.0", "repository": REPOSITORY}
+    targets = tomllib.loads((REPO_ROOT / "tools/release/targets.toml").read_text())
+    selected = select_checks(event, None, targets)["targets"]
+    compiled = selected["portable"]["suites"]["compiled"]
+    assert compiled["resource"] == "gpu"
+    assert len(compiled["required"]) == 3
+    for name in ("cu126", "cu130"):
+        suites = selected[name]["suites"]
+        assert {
+            node.split("::")[-1] for node in suites["registration"]["required"]
+        } == {
+            "test_preloaded_sdk",
+            "test_native_operator_registration",
+        }
+        assert "native_ci" in suites["registration"]["include_markers"]
+        targets[name]["kernels"].append("unknown")
+        with pytest.raises(ValueError, match=name):
+            select_checks(event, None, targets)
+        targets[name]["kernels"].pop()
 
 
 def test_sdk_from_checked_source() -> None:
@@ -137,3 +167,21 @@ def test_sdk_from_checked_source() -> None:
     }
     with pytest.raises(ValueError, match="installed environment"):
         _check_consumers(plan, artifacts, [producer, wrong_platform, client], [])
+
+
+def test_failed_attempt_summary() -> None:
+    plan = {"targets": {"cpu": {"suites": {"scientific": {}, "distributed": {}}}}}
+    assignment = {"target": "cpu", "suite": "scientific", "shards": [["a"], ["b"]]}
+    report = {
+        "target": "cpu",
+        "suite": "scientific",
+        "shard": 1,
+        "exitstatus": 1,
+        "phases": [{"nodeid": "a", "phase": "call", "outcome": "failed"}],
+    }
+    assert incomplete(plan, [assignment], [report]) == [
+        "cpu/scientific/1 exited with 1",
+        "cpu/scientific/1 call failed a",
+        "cpu/scientific/2 missing report",
+        "cpu/distributed missing collection",
+    ]

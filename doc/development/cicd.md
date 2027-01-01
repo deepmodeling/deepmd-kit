@@ -14,12 +14,14 @@ An empty or unverifiable comparison selects the full checks available
 to the event. A change confined to unbundled documentation runs a strict
 Sphinx build and checks links. Changes to installation instructions,
 examples, packaged guides and shared interfaces also exercise their
-consumers. A DPA-ADAPT-only change retains the portable science and
-application checks.
+consumers. A DPA-ADAPT-only change builds the CLI reference and runs
+the portable science, application and distributed checks.
 
 Maintainers request accelerator checks in the upstream repository by
 applying the `Test CUDA` label to a pull request. Request another run after
-pushing changes. A manual run and the merge queue use the same planner.
+pushing changes. The CUDA request workflow and the merge queue use the
+same planner. The request has its own result. The CI workflow always
+reports Verify on ordinary pull requests and merge groups.
 A manual request exercises both NVIDIA distributions. Documentation-only
 merge groups can omit them. For a label event, verify the candidate SHA in
 the plan. A successful CPU job gives no evidence about CUDA execution.
@@ -31,8 +33,9 @@ starts consumers from its own build. The portable wheel and the independent
 CPU SDK both start from the checked source distribution. Each NVIDIA wheel
 builds directly from the selected revision with its own matched compiler
 and PyTorch build. Its SDK comes from the same native link. The source
-builds for CPU operators and extended CUDA shapes stay separate from the
-release files.
+builds for CPU operators and extended CUDA shapes use `development.yml`.
+They share the wheel and scientific test actions with the release targets.
+They never enter the approved file list.
 
 The distribution checks and the Linux ARM64 source check use one thread
 per CPU pool in each process. Set the same limits before reproducing a
@@ -88,6 +91,13 @@ device marker when execution depends on a particular build. Keep MPI,
 distributed training and simulation hosts in their dedicated integration
 directories.
 
+The portable GPU compiler run requires each parameterized training case
+listed in the plan. Each NVIDIA wheel must run the checks for its declared
+kernels as well as the operator registration and preloaded SDK tests.
+The coverage report combines the scientific suite with the application
+or neighbor suite when selected. Other suites retain their own execution
+reports.
+
 Without comparable history the suite runs in one process. With
 `--history history.json --slots 2`, the scheduler can put whole files on
 different workers if the predicted saving exceeds the measured overhead
@@ -102,10 +112,18 @@ python -m tools.ci.shards run --plan plan.json --target portable \
 
 The repository variables `CPU_TEST_SLOTS` and `GPU_TEST_SLOTS` give the
 available scientific worker counts after reserving multi-device work.
-The planner divides the available slots among simultaneous suites.
-`NCCL_RUNNERS` and `MPI_GPU_RUNNERS` accept JSON lists of runner labels for
-two-device and four-device hosts. Runners must reserve the required devices
-together. Compare setup, queue time, slowest worker and total worker time
+The planner restores a single successful timing snapshot for the target
+set. The scientific suites compare whole-file assignments on a common
+timeline. A suite already running in place pays no additional queue time.
+A single slot disables splitting while retaining all required jobs.
+
+Use exclusive runner pools. The default GPU labels are `gpu` for one
+device, `gpu-2` for NCCL and Kokkos, and `gpu-4` for MPI. Override the
+multi-device labels with JSON arrays in `NCCL_RUNNERS` and
+`MPI_GPU_RUNNERS`. Each runner must reserve all its devices together.
+The summary matches check IDs within the run attempt. Ambiguous matches
+disable timing updates. A missing creation time leaves the queue estimate
+unavailable. Compare setup, queue time, slowest worker and total worker time
 for the same hardware and tests before changing capacity.
 
 ## Check native programs and hosts

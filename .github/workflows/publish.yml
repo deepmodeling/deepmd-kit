@@ -1,4 +1,4 @@
-name: Publish qualified distributions
+name: Release
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions: {}
 jobs:
   qualify:
     if: github.repository == 'deepmodeling/deepmd-kit' && github.ref_protected
-    name: Validate all release targets
+    name: CI
     permissions:
       contents: read
       actions: read
@@ -19,7 +19,7 @@ jobs:
     needs: qualify
     env:
       APPROVAL: ${{ needs.qualify.outputs.approval }}
-    name: Check the protected tag and approved files
+    name: Inspect
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -130,7 +130,7 @@ jobs:
                   stream.write(f"missing={json.dumps(missing)}\n")
 
   publish_pypi:
-    name: Upload the source distribution and portable wheel to PyPI
+    name: PyPI
     needs: [qualify, inspect]
     environment: pypi
     runs-on: ubuntu-24.04
@@ -175,7 +175,7 @@ jobs:
         if: steps.lookup.outputs.missing != '[]'
 
   publish_cuda:
-    name: Upload the NVIDIA wheels to the project release
+    name: GitHub
     needs: [qualify, inspect]
     environment: github-release
     permissions:
@@ -224,7 +224,7 @@ jobs:
           done
 
   check_pypi:
-    name: Verify public PyPI downloads
+    name: Verify PyPI
     needs: [qualify, publish_pypi]
     runs-on: ubuntu-24.04
     env:
@@ -236,7 +236,7 @@ jobs:
         run: *remote
 
   check_cuda:
-    name: Verify public NVIDIA downloads
+    name: Verify GitHub
     needs: [qualify, publish_cuda]
     runs-on: ubuntu-24.04
     env:

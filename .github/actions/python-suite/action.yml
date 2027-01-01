@@ -1,0 +1,52 @@
+name: Python
+description: Collect or execute the selected scientific suite.
+inputs:
+  target:
+    description: Checked wheel
+    required: true
+  plan_artifact:
+    description: Validation plan
+    required: true
+  shard:
+    description: One-based worker index after independent collection
+    default: ""
+outputs:
+  shards:
+    description: Worker indices for an independent collection
+    value: ${{ steps.test.outputs.shards }}
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/install-wheel
+      with:
+        target: ${{ inputs.target }}
+        consumer: scientific
+        plan: ${{ inputs.plan_artifact }}
+    - uses: actions/download-artifact@v8
+      if: inputs.shard != ''
+      with:
+        name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-scientific
+        path: assignment
+    - id: test
+      shell: bash
+      env:
+        CI_CHECK_ID: ${{ job.check_run_id }}
+        CI_CACHE_STATE: cold
+        TORCHINDUCTOR_CACHE_DIR: ${{ runner.temp }}/inductor
+        TRITON_CACHE_DIR: ${{ runner.temp }}/triton
+        SHARD: ${{ inputs.shard }}
+      run: |
+        mkdir -p evidence
+        args=(test --history history)
+        if [[ -n "$SHARD" ]]; then
+          args=(run --assignment assignment/assignment.json --shard "$SHARD")
+        fi
+        COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.shards "${args[@]}" \
+          --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite scientific --output evidence
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-scientific${{ inputs.shard && format('-{0}', inputs.shard) || '' }}
+        path: evidence
+        include-hidden-files: true
+        if-no-files-found: error

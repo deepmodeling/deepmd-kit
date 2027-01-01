@@ -39,9 +39,6 @@ from itertools import (
 from pathlib import (
     Path,
 )
-from statistics import (
-    median,
-)
 from tempfile import (
     TemporaryDirectory,
 )
@@ -60,8 +57,13 @@ from packaging.utils import (
     canonicalize_name,
 )
 
+from tools.ci.scheduling.balance import (
+    assign_shards,
+    schedule,
+)
 from tools.ci.verify import (
     digest,
+    job_identity,
     suite_identity,
     verify_assignment,
     verify_collection,
@@ -72,94 +74,6 @@ if TYPE_CHECKING:
     from collections.abc import (
         Generator,
     )
-
-
-@dataclass(frozen=True)
-class Timings:
-    """Seconds measured on the same target, resource and dependency set.
-
-    Each node contributes setup, call and teardown. File costs cover local
-    collection. Worker setup includes startup, downloads, install and warm-up.
-    Independent collection and extra aggregation apply only to split runs.
-    """
-
-    seconds: dict[str, float]
-    setup: float = 0
-    collection: float = 0
-    merge: float = 0
-    variation: float = 0
-    files: dict[str, float] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class Capacity:
-    """Concurrent slots after reservations, queue delays and parallel work in seconds."""
-
-    slots: int
-    queue: tuple[float, ...] = ()
-    critical_path: float = 0
-
-
-def assign_shards(
-    collected: dict[str, list[str]], timings: Timings, capacity: Capacity
-) -> list[list[str]]:
-    """Return complete node IDs per shard in their original collection order.
-
-    Keep files together to share fixtures. Compare longest-first assignments
-    against the unsplit suite, charging queue time to the critical path only.
-    The smallest allocation within measured variation of the fastest schedule
-    avoids extra worker setup when another branch limits completion.
-    """
-    nodes = list(chain.from_iterable(collected.values()))
-    if not nodes or len(nodes) != len(set(nodes)) or not all(collected.values()):
-        raise ValueError("expected nonempty files and unique collected test IDs")
-    delays = sorted(capacity.queue) or [0.0] * capacity.slots
-    if capacity.slots < 1 or len(delays) != capacity.slots:
-        raise ValueError("expected at least one slot and one queue delay per slot")
-    costs = (
-        *timings.seconds.values(),
-        *timings.files.values(),
-        timings.setup,
-        timings.collection,
-        timings.merge,
-        timings.variation,
-        *delays,
-        capacity.critical_path,
-    )
-    if any(cost < 0 or not math.isfinite(cost) for cost in costs):
-        raise ValueError("expected finite nonnegative times in seconds")
-    known = [timings.seconds[node] for node in nodes if node in timings.seconds]
-    if not known or capacity.slots == 1:
-        return [nodes]
-
-    estimate = median(known)
-    work = {
-        path: timings.files.get(path, 0)
-        + math.fsum(timings.seconds.get(node, estimate) for node in ids)
-        for path, ids in collected.items()
-    }
-    order = sorted(work, key=lambda path: (-work[path], path))
-    candidates = []
-    for count in range(1, min(len(work), capacity.slots) + 1):
-        finish = delays[:count]
-        owners = {}
-        for path in order:
-            slot = min(range(count), key=finish.__getitem__)
-            owners[path] = slot
-            finish[slot] += work[path]
-        if len(set(owners.values())) != count:
-            continue
-        elapsed = max(finish) + timings.setup
-        if count > 1:
-            elapsed += timings.collection + timings.merge
-        candidates.append((max(elapsed, capacity.critical_path), owners))
-
-    limit = min(elapsed for elapsed, _ in candidates) + timings.variation
-    owners = next(allocation for elapsed, allocation in candidates if elapsed <= limit)
-    shards: list[list[str]] = [[] for _ in set(owners.values())]
-    for path, ids in collected.items():
-        shards[owners[path]].extend(ids)
-    return shards
 
 
 @dataclass(eq=False)
@@ -179,6 +93,16 @@ class _Recorder:
         path = item.path.relative_to(item.config.rootpath).as_posix()
         markers = sorted({mark.name for mark in item.iter_markers()})
         self.discovered.setdefault(path, []).append((item.nodeid, markers))
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item]
+    ) -> None:
+        if self.suite.get("exact"):
+            required = set(self.suite["required"])
+            excluded = [item for item in items if item.nodeid not in required]
+            config.hook.pytest_deselected(items=excluded)
+            items[:] = [item for item in items if item.nodeid in required]
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.skipped:
@@ -278,7 +202,7 @@ def _environment(resource: str, hashes: dict[str, str]) -> dict:
     if device == "cuda":
         import torch
 
-        devices = 2 if resource in {"kokkos", "nccl"} else 1
+        devices = {"kokkos": 2, "nccl": 2, "mpi_cuda": 4}.get(resource, 1)
         available = torch.cuda.device_count()
         if available < devices:
             raise ValueError(f"{resource} needs {devices} GPUs, found {available}")
@@ -293,32 +217,12 @@ def _environment(resource: str, hashes: dict[str, str]) -> dict:
         "resource": resource,
         "hardware": hardware,
         "threads": os.environ.get("OMP_NUM_THREADS"),
+        "cache": os.environ.get("CI_CACHE_STATE"),
         "dependency_hashes": hashes,
         "dependencies": {
             name: metadata.version(name) for name in sorted(names - {"deepmd-kit"})
         },
     }
-
-
-def _schedule(
-    history: Path | None, slots: int, identity: dict
-) -> tuple[Timings, Capacity]:
-    """Only pay for independent collection if previous work predicts a gain."""
-    if slots < 1:
-        raise ValueError("at least one available slot is required")
-    if history is None or not history.is_file():
-        return Timings({}), Capacity(1)
-    sample = json.loads(history.read_bytes())
-    if any(sample[k] != identity[k] for k in ("target", "suite", "environment")):
-        return Timings({}), Capacity(1)
-    timings = Timings(**sample["timings"])
-    queue = sorted(sample.get("queue", ()))[:slots]
-    if queue and len(queue) < slots:
-        queue.extend([median(queue)] * (slots - len(queue)))
-    capacity = Capacity(slots, tuple(queue), sample.get("critical_path", 0))
-    if len(assign_shards(sample["collected"], timings, capacity)) == 1:
-        capacity = Capacity(1)
-    return timings, capacity
 
 
 def _execute(
@@ -409,7 +313,7 @@ def run_suite(
         }
         paths = list(expected)
     else:
-        timings, capacity = _schedule(history, slots, identity)
+        timings, capacity = schedule(history, slots, identity, plan)
         collect_only = capacity.slots > 1
 
     # === Step 2. Fix the selection before any test can execute. ===
@@ -425,11 +329,14 @@ def run_suite(
         shards = assign_shards(recorder.collected, timings, capacity)
         assignment = {
             **identity,
+            "job": job_identity(),
             "collection": uuid4().hex,
             "discovered": recorder.discovered,
             "collected": recorder.collected,
             "shards": shards,
-            "previous_test_seconds": math.fsum(timings.seconds.values())
+            "previous_shard_seconds": [
+                math.fsum(timings.seconds[node] for node in nodes) for nodes in shards
+            ]
             if timings.seconds.keys() == set(recorder.selected)
             else None,
             "collection_seconds": recorder.collected_at - started,
@@ -448,6 +355,7 @@ def run_suite(
     # === Step 3. Preserve unsuccessful phases and propagate pytest failures. ===
     report = {
         **identity,
+        "job": job_identity(),
         "assignment": digest(assignment),
         "shard": shard,
         "exitstatus": int(status),

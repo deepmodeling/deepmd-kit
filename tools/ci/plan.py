@@ -17,6 +17,9 @@ from typing import (
 from tools.ci.programs import (
     API_GROUPS,
 )
+from tools.ci.scheduling.suites import (
+    select_suites,
+)
 from tools.ci.verify import (
     digest,
 )
@@ -56,124 +59,6 @@ def changed_paths(base: str, revision: str) -> list[str] | None:
             return None
         paths.append(os.fsdecode(path))
     return paths
-
-
-def _suites(name: str, *, hosts: bool = False) -> dict[str, dict]:
-    """Assign every test file to an installed environment before collection."""
-    common = []
-    dedicated = {
-        key: []
-        for key in ("distributed", "nvalchemi", "dpa_adapt", "ipi", "lammps", "mpi")
-    }
-    for path in sorted(Path("tests").rglob("test_*.py")):
-        file = path.as_posix()
-        if path.parts[1] not in ("integration", "python"):
-            raise ValueError(f"Test file outside the declared roots: {file}")
-        group = path.parts[2] if path.parts[1] == "integration" else "python"
-        if group in dedicated:
-            dedicated[group].append(file)
-        elif file == "tests/integration/packaging/test_neighbor_search.py":
-            dedicated["nvalchemi"].append(file)
-        elif group != "ci" or name == "portable":
-            common.append(file)
-
-    cuda = name not in ("portable", "native-cpu")
-    excluded = ["windows_ci"]
-    excluded += ["cpu_ci", "native_cpu_ci"] if cuda else ["cuda_ci", "cuda_default_ci"]
-    science = {
-        "resource": "gpu" if cuda else "cpu",
-        "paths": common,
-        "required": [],
-    }
-    suites = {"scientific": science}
-    if name == "native-cpu":
-        science["paths"] += dedicated["nvalchemi"]
-        science["include_markers"] = ["native_ci", "native_cpu_ci"]
-        return suites
-    if name == "cuda-wide":
-        science["exclude_markers"] = [*excluded, "cuda_default_ci"]
-        science["required"] = [
-            "tests/python/execution/kernels/dpa4c/test_selection.py::"
-            f"test_operator_rejects_invalid_launch_inputs[cuda-{width}]"
-            for width in (8, 64)
-        ]
-        return suites
-
-    distributed = {
-        "resource": "nccl" if cuda else "cpu",
-        "paths": dedicated["distributed"],
-        "exclude_markers": excluded,
-        "required": [
-            "tests/integration/distributed/test_training_ddp.py::test_ddp_multitask_gradient"
-        ],
-    }
-    suites["distributed"] = distributed
-    if cuda:
-        science["include_markers"] = ["cuda_default_ci"]
-        science["required"] = [
-            "tests/python/models/composition/test_dpa4c_zbl_bridging.py::TestCompressedDPA4CZBLBridging::test_automatic_compact_export[64]",
-            "tests/integration/packaging/test_cuda_checkpoint.py::test_cuda_checkpoint_workflow",
-            "tests/integration/packaging/test_cuda_execution.py::test_cuda_force_training_and_prediction",
-            "tests/python/execution/kernels/dpa4c/test_selection.py::test_selective_compilation_preset_union_and_fallback[presets]",
-            "tests/python/execution/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected[fp64]",
-        ]
-        distributed["required"].append(
-            "tests/integration/distributed/test_nvalchemi.py::test_repartitioned_frames_match_single_domain"
-        )
-        suites["neighbors"] = {
-            "resource": "gpu",
-            "paths": dedicated["nvalchemi"],
-            "exclude_markers": excluded,
-            "required": [
-                "tests/integration/packaging/test_neighbor_search.py::test_periodic_neighbor_search"
-            ],
-        }
-    else:
-        science["exclude_markers"] = [*excluded, "native_ci", "native_cpu_ci"]
-        science["required"] = [
-            "tests/integration/workflows/test_entrypoint.py::test_train_and_resume_from_prefix"
-        ]
-        suites["applications"] = {
-            "resource": "cpu",
-            "paths": dedicated["dpa_adapt"],
-            "exclude_markers": excluded,
-            "required": [],
-        }
-    if hosts:
-        mpi = "tests/integration/mpi/test_border_exchange.py::"
-        suites["mpi"] = {
-            "resource": "gpu" if cuda else "cpu",
-            "paths": dedicated["mpi"],
-            "include_markers": ["mpi_cuda" if cuda else "mpi_cpu"],
-            "required": [
-                mpi + f"test_relay_and_repeated_images[{transport}]"
-                for transport in ("cuda", "nccl")
-            ]
-            if cuda
-            else [
-                mpi + "test_relay_and_repeated_images[cpu]",
-                mpi + "test_feature_pullback_after_migration",
-                mpi + "test_reject_inconsistent_rounds_before_transfer",
-            ],
-        }
-        communication = "tests/integration/lammps/mpi/test_comm_style.py::"
-        migration = "cuda" if cuda else "host"
-        suites["lammps"] = {
-            "resource": "kokkos" if cuda else "cpu",
-            "paths": dedicated["lammps"],
-            "exclude_markers": excluded if cuda else [*excluded, "kokkos"],
-            "required": [communication + f"test_domain_migration[{migration}]"],
-        }
-        if not cuda:
-            suites["lammps"]["required"].append(communication + "test_first_atom_type")
-            suites["ipi"] = {
-                "resource": "cpu",
-                "paths": dedicated["ipi"],
-                "required": [
-                    "tests/integration/ipi/test_driver_numeric.py::test_interleaved_replicas"
-                ],
-            }
-    return suites
 
 
 def program_groups(client: str, target: str) -> tuple[str, ...]:
@@ -242,7 +127,12 @@ def select_checks(
         selected[name] = {
             "build": config,
             "source": "snapshot" if cuda else "sdist",
-            "suites": _suites(name, hosts=full),
+            "suites": select_suites(
+                name,
+                hosts=full,
+                compiled=gpu and not cuda,
+                kernels=tuple(config.get("kernels", ())),
+            ),
             "install": ["ubuntu-22.04"]
             + (["windows-2022", "macos-15"] if full and not cuda else []),
             "clients": (
@@ -252,7 +142,6 @@ def select_checks(
             )
             if full
             else [],
-            "compiled": gpu and not cuda,
             "mpi": full,
         }
     development = []
@@ -263,18 +152,15 @@ def select_checks(
     for name in development:
         selected[name] = {
             "source": "snapshot",
-            "suites": _suites(name),
+            "suites": select_suites(name),
             "install": [],
             "clients": [],
-            "compiled": False,
             "mpi": False,
         }
     for name, target in selected.items():
         consumers = [f"install-{platform}" for platform in target["install"]]
         if name == "portable" and full:
             consumers.append("source-arm64")
-        if target["compiled"]:
-            consumers.append("compiled")
         if target["mpi"]:
             consumers.append("mpi")
         if target["clients"]:
@@ -290,36 +176,31 @@ def select_checks(
         }
         consumers.extend(sorted(producers))
         target["consumers"] = consumers
-    for resource in ("cpu", "gpu"):
-        consumers = [
-            target
-            for target in selected.values()
-            if target["suites"]["scientific"]["resource"] == resource
-        ]
-        if not consumers:
-            continue
-        slots = int(event.get(f"{resource}_slots") or 1)
-        if slots < 1:
-            raise ValueError(f"Expected at least one {resource} slot, got {slots}")
-        # Runner pools reserve multi-device jobs separately. Divide the remaining
-        # slots across concurrent scientific suites before considering fan-out.
-        for index, consumer in enumerate(consumers):
-            consumer["slots"] = max(1, (slots + index) // len(consumers))
+    event = event.copy()
+    slots = {
+        resource: int(event.pop(f"{resource}_slots", "") or 1)
+        for resource in ("cpu", "gpu")
+    }
+    for resource, count in slots.items():
+        if count < 1:
+            raise ValueError(f"Expected at least one {resource} slot, got {count}")
     return {
         **event,
+        "slots": slots,
         "development": development,
         "reason": reason,
         "release": release,
         "targets": selected,
         "checks": {
-            "build_docs": not isolated or full,
-            "check_sources": code,
+            "build_docs": True,
             "build_sdist": code,
             "test_source": full,
             "test_leaks": full,
-            "validate_development": bool(development),
+            "validate_native_cpu": "native-cpu" in development,
+            "validate_cuda_wide": "cuda-wide" in development,
             "validate_portable": code,
-            "validate_cuda": gpu,
+            "validate_cu126": "cu126" in selected,
+            "validate_cu130": "cu130" in selected,
         },
     }
 
@@ -356,14 +237,11 @@ def main() -> None:
         args.output.write_text(serialized, encoding="utf-8")
     sys.stdout.write(serialized)
     if "GITHUB_OUTPUT" in os.environ:
-        cuda = [
-            name for name in targets if name != "portable" and name in plan["targets"]
-        ]
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+            scope = "-".join(sorted(plan["targets"]))
+            stream.write(f"timing_scope=timings-{scope}-run-\n")
             stream.write(f"digest={digest(plan)}\n")
             stream.write(f"checks={json.dumps(plan['checks'])}\n")
-            stream.write(f"cuda_targets={json.dumps(cuda)}\n")
-            stream.write(f"development={json.dumps(plan['development'])}\n")
             stream.write(f"release={json.dumps(plan['release'])}\n")
             portable = plan["targets"].get("portable")
             sdk = bool(portable and portable["clients"])

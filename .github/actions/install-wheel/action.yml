@@ -10,6 +10,9 @@ inputs:
   plan:
     description: Immutable plan artifact
     required: true
+  reuse:
+    description: Use the plan and wheel already downloaded for this job
+    default: "false"
 runs:
   using: composite
   steps:
@@ -19,9 +22,11 @@ runs:
       with:
         python-version: "3.13"
     - uses: actions/download-artifact@v8
+      if: inputs.reuse != 'true'
       with:
         name: ${{ inputs.plan }}
     - uses: actions/download-artifact@v8
+      if: inputs.reuse != 'true'
       with:
         name: ${{ (inputs.target == 'native-cpu' || inputs.target == 'cuda-wide') && 'build' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
         path: dist

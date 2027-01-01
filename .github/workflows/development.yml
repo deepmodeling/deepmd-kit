@@ -1,0 +1,80 @@
+name: Development
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      plan_artifact:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TARGET: ${{ inputs.target }}
+  DEVICE: ${{ (inputs.target == 'native-cpu') && 'cpu' || 'cuda' }}
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  DP_INTRA_OP_PARALLELISM_THREADS: "1"
+  DP_INTER_OP_PARALLELISM_THREADS: "1"
+  PYTHONNOUSERSITE: "1"
+
+jobs:
+  build_wheel:
+    name: Wheel
+    runs-on: ubuntu-22.04
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-wheel
+        id: wheel
+        with:
+          target: ${{ inputs.target }}
+          plan_artifact: ${{ inputs.plan_artifact }}
+      - name: Compare CTest execution with native registration
+        if: inputs.target == 'native-cpu'
+        run: tools/ci/test_cc_local.sh build/native
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.target == 'native-cpu'
+        with:
+          name: native-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+          path: build/native/reports
+          if-no-files-found: error
+
+  test_python:
+    name: Python
+    needs: build_wheel
+    runs-on: &runner ${{ fromJSON((inputs.target == 'native-cpu') && '["ubuntu-22.04"]' || '["self-hosted","gpu","linux-x64"]') }}
+    timeout-minutes: 480
+    outputs:
+      shards: ${{ steps.test.outputs.shards }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/python-suite
+        id: test
+        with:
+          target: ${{ inputs.target }}
+          plan_artifact: ${{ inputs.plan_artifact }}
+
+  test_shard:
+    name: Python shard
+    needs: test_python
+    if: needs.test_python.outputs.shards != '[]'
+    runs-on: *runner
+    timeout-minutes: 480
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.test_python.outputs.shards) }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/python-suite
+        with:
+          target: ${{ inputs.target }}
+          plan_artifact: ${{ inputs.plan_artifact }}
+          shard: ${{ matrix.shard }}

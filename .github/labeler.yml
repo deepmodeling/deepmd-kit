@@ -22,8 +22,8 @@ build:
           - pyproject.toml
           - tools/{build,ci,release}/**/*
           - .devcontainer/**/*
-          - .github/actions/{setup-cuda,install-wheel,record}/action.yml
-          - .github/workflows/{ci,target,publish}.yml
+          - .github/actions/{setup-cuda,install-wheel,record,build-wheel,python-suite}/action.yml
+          - .github/workflows/{ci,target,development,cuda_request,publish}.yml
 
 C:
   - changed-files:
@@ -57,7 +57,7 @@ CUDA:
           - tests/integration/mpi/**/*.py
           - tools/kernels/**/*.py
           - .github/actions/setup-cuda/action.yml
-          - .github/workflows/target.yml
+          - .github/workflows/{target,development,cuda_request}.yml
 
 LAMMPS:
   - changed-files:

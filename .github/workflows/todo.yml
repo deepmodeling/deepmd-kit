@@ -1,10 +1,11 @@
-name: TODO workflow
+name: TODO
 on:
   push:
     branches:
       - master
 jobs:
   build:
+    name: Issues
     if: github.repository_owner == 'deepmodeling'
     runs-on: ubuntu-slim
     steps:

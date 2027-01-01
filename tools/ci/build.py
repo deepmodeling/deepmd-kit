@@ -42,6 +42,9 @@ def build(target: str, revision: str) -> None:
     from tools.ci.release import (
         sha256,
     )
+    from tools.ci.verify import (
+        job_identity,
+    )
     from tools.release.check_artifacts import (
         check,
     )
@@ -96,6 +99,7 @@ def build(target: str, revision: str) -> None:
         }
     else:
         record = check(candidate, target, revision)
+    record["job"] = job_identity()
     (destination / "artifact.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
