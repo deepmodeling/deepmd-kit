@@ -37,7 +37,8 @@ from deepmd.infer import (
     write_model_deviation,
 )
 from deepmd.loggers import (
-    set_log_handles,
+    activate_file_logging,
+    command_logging,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -326,16 +327,17 @@ def test_python_results_preserve_active_log(
     multi_pt: Path, pair: str, tmp_path: Path
 ) -> None:
     log = tmp_path / "detail.e.out"
-    set_log_handles(logging.INFO, log)
-    logger = logging.getLogger("deepmd")
-    logger.info("begin")
-    alias = tmp_path / "deviation"
-    alias.hardlink_to(log)
-    with pytest.raises(ValueError, match="conflicts"):
-        evaluate_dataset(multi_pt, pair, detail_file=tmp_path / "detail")
-    with pytest.raises(ValueError, match="conflicts"):
-        write_model_deviation([multi_pt], [pair], output=alias)
-    logger.info("end")
+    with command_logging(logging.INFO, log):
+        activate_file_logging()
+        logger = logging.getLogger("deepmd")
+        logger.info("begin")
+        alias = tmp_path / "deviation"
+        alias.hardlink_to(log)
+        with pytest.raises(ValueError, match="conflicts"):
+            evaluate_dataset(multi_pt, pair, detail_file=tmp_path / "detail")
+        with pytest.raises(ValueError, match="conflicts"):
+            write_model_deviation([multi_pt], [pair], output=alias)
+        logger.info("end")
     assert log.samefile(alias)
     text = log.read_text()
     assert "begin" in text and "end" in text and "max_devi" not in text

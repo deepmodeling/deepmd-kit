@@ -20,9 +20,6 @@ from deepmd.citation import (
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.loggers import (
-    is_node_main_process,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -55,7 +52,10 @@ def log_training_summary() -> None:
         env,
     )
 
-    if not is_node_main_process():
+    distributed = (
+        torch.distributed.is_available() and torch.distributed.is_initialized()
+    )
+    if distributed and torch.distributed.get_rank() != 0:
         return
     build_info = {
         "Installed to": "\n".join(deepmd.__path__),
@@ -78,10 +78,7 @@ def log_training_summary() -> None:
     if torch.version.cuda is not None or torch.version.hip is not None:
         build_info["Visible GPU Count"] = str(torch.cuda.device_count())
 
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        world_size = str(torch.distributed.get_world_size())
-    else:
-        world_size = os.environ.get("WORLD_SIZE", "1")
+    world_size = str(torch.distributed.get_world_size()) if distributed else "1"
     processes = f"{world_size} total"
     local_size = os.environ.get("LOCAL_WORLD_SIZE", "1" if world_size == "1" else None)
     if local_size is not None:

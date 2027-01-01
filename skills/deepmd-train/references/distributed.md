@@ -12,13 +12,18 @@ Start in an empty writable directory.
 ```bash
 dp skills example water &&
 cd water &&
-DEVICE=cpu torchrun --standalone --nproc-per-node=2 --no-python dp train quickstart/dpa4c.json
+DEVICE=cpu torchrun --standalone --nproc-per-node=2 --no-python dp train quickstart/dpa4c.json -l train.log
 ```
 
-Check the startup summary for CPU execution and two distributed
-processes. Expect one `lcurve.out` and a single set of checkpoints
-through `model.ckpt-2.pt`. A two-step run checks launch and file
-handling. Use representative data for scaling measurements.
+Global rank 0 writes the summary and appends its diagnostics to the file
+selected with `-l/--log-path`. Check `train.log` for CPU execution and two
+distributed processes. Expect one `lcurve.out` and one set of checkpoints
+through `model.ckpt-2.pt`. Use representative data for scaling measurements.
+
+Keep the launcher’s standard error for diagnostics from every process.
+If training stops on a bad frame, look for its rank, task, source and
+original frame number. Use `-v DEBUG` for more detail. The default level
+is `INFO` or `2`.
 
 ## Select GPUs
 

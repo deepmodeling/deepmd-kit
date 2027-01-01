@@ -12,10 +12,13 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from deepmd.loggers import (
+    command_logging,
+)
+
 from .arguments import (
     command,
     data_options,
-    deferred_logging,
     system_option,
     task_option,
 )
@@ -40,7 +43,9 @@ def _test(args: argparse.Namespace) -> None:
             raise FileNotFoundError(f"Expected a system list at {sources}.")
     else:
         sources = [args.system]
-    with deferred_logging(args, (args.train_json, args.valid_json, args.datafile)):
+    with command_logging(
+        args.log_level, args.log_path, args.train_json, args.valid_json, args.datafile
+    ):
         evaluate_dataset(
             args.model,
             sources,
@@ -57,7 +62,7 @@ def _deviation(args: argparse.Namespace) -> None:
         write_model_deviation,
     )
 
-    with deferred_logging(args, ()):
+    with command_logging(args.log_level, args.log_path):
         write_model_deviation(
             models=args.models,
             systems=[args.system],
@@ -75,7 +80,7 @@ def _embed(args: argparse.Namespace) -> None:
         write_embeddings,
     )
 
-    with deferred_logging(args, [args.datafile]):
+    with command_logging(args.log_level, args.log_path, args.datafile):
         write_embeddings(
             args.model,
             args.datafile or args.system,
@@ -90,7 +95,7 @@ def _neighbors(args: argparse.Namespace) -> None:
         neighbor_stat,
     )
 
-    with deferred_logging(args, ()):
+    with command_logging(args.log_level, args.log_path):
         neighbor_stat(
             system=args.system,
             rcut=args.rcut,

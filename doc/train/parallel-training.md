@@ -9,12 +9,14 @@ Start in an empty directory. The [water example](training.md) can check the laun
 ```bash
 dp skills example water &&
 cd water &&
-DEVICE=cpu torchrun --standalone --nproc-per-node=2 --no-python dp train quickstart/dpa4c.json
+DEVICE=cpu torchrun --standalone --nproc-per-node=2 --no-python dp train quickstart/dpa4c.json -l train.log
 ```
 
-The summary should report two distributed processes. Check that the run writes one learning curve and one set of checkpoints through `model.ckpt-2.pt`. To resume a job, append `--restart model.ckpt.pt` to its training command. Retain the rank count and data settings to [continue the sampling sequence](training-advanced.md#continue-the-sampling-sequence).
+Global rank 0 reports the summary once and appends its diagnostics to `train.log`. Check for two distributed processes, one learning curve and one set of checkpoints through `model.ckpt-2.pt`. Keep the launcher’s standard error as well. If a frame fails on another rank, look there for the rank, task, source and original frame number.
 
-For GPU training, expose the allocated GPUs and set {envvar}`DEVICE` to `cuda` so each process uses its local rank as the GPU index. Set `--nproc-per-node` to the number of GPUs on each node. Check each process's device and the process count in the log before starting a long run.
+To resume a job, append `--restart model.ckpt.pt` to its training command. Retain the rank count and data settings to [continue the sampling sequence](training-advanced.md#continue-the-sampling-sequence).
+
+For GPU training, expose the allocated GPUs and set {envvar}`DEVICE` to `cuda` so each process uses its local rank as the GPU index. Set `--nproc-per-node` to the number of GPUs on each node. Check the process count in the summary and verify placement on each GPU before starting a long run.
 
 ## Launch on two nodes
 

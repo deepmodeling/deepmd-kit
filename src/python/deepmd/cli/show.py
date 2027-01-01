@@ -11,6 +11,9 @@ from deepmd.inspection import (
     checkpoint_report,
     deployment_report,
 )
+from deepmd.loggers import (
+    command_logging,
+)
 from deepmd.pretrained import (
     MODEL_SUFFIXES,
     resolve_model_path,
@@ -18,7 +21,6 @@ from deepmd.pretrained import (
 
 from .arguments import (
     command,
-    configure_logging,
     task_option,
 )
 
@@ -79,13 +81,13 @@ def _display(args: argparse.Namespace) -> None:
     elif "deployment" in requested:
         suffixes = (".pt2",)
     source = resolve_model_path(args.INPUT, suffixes=suffixes)
-    configure_logging(args, [source])
-    if source.endswith(".pt"):
-        if not requested and not args.json:
-            requested.update(_SUMMARY)
-        report = checkpoint_report(source, requested, args.head)
-    else:
-        report = deployment_report(source, requested, args.head)
+    with command_logging(args.log_level, args.log_path, source):
+        if source.endswith(".pt"):
+            if not requested and not args.json:
+                requested.update(_SUMMARY)
+            report = checkpoint_report(source, requested, args.head)
+        else:
+            report = deployment_report(source, requested, args.head)
     result = (
         json.dumps(report, allow_nan=False) if args.json else "\n".join(_lines(report))
     )

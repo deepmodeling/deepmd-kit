@@ -5,15 +5,6 @@ import argparse
 import logging
 from collections.abc import (
     Callable,
-    Iterable,
-    Iterator,
-)
-from contextlib import (
-    ExitStack,
-    contextmanager,
-)
-from pathlib import (
-    Path,
 )
 
 
@@ -38,6 +29,12 @@ def command(
     return parser
 
 
+def _log_path(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("Expected a non-empty log file path.")
+    return value
+
+
 def add_log_arguments(
     parser: argparse.ArgumentParser, *, suppress_defaults: bool = False
 ) -> None:
@@ -53,6 +50,7 @@ def add_log_arguments(
     parser.add_argument(
         "-l",
         "--log-path",
+        type=_log_path,
         default=argparse.SUPPRESS if suppress_defaults else None,
         help="Write logs to this file.",
     )
@@ -63,42 +61,6 @@ def get_ll(log_level: str) -> int:
     if log_level.isdigit():
         return (4 - int(log_level)) * 10
     return getattr(logging, log_level)
-
-
-def configure_logging(
-    args: argparse.Namespace,
-    paths: Iterable[str | Path | None] = (),
-    *,
-    startup: ExitStack | None = None,
-) -> None:
-    """Open the rank log after the command has identified its other files."""
-    from deepmd.loggers import (
-        set_log_handles,
-    )
-
-    set_log_handles(
-        args.log_level,
-        Path(args.log_path) if args.log_path else None,
-        mpi_log=getattr(args, "mpi_log", None),
-        protected_paths=(path for path in paths if path is not None),
-        startup=startup,
-    )
-
-
-@contextmanager
-def deferred_logging(
-    args: argparse.Namespace, paths: Iterable[str | Path | None]
-) -> Iterator[list[Path]]:
-    """Reserve the log while the workflow resolves data-dependent paths."""
-    from deepmd.loggers import (
-        activate_file_logging,
-        log_destinations,
-    )
-
-    with ExitStack() as startup:
-        configure_logging(args, paths, startup=startup)
-        yield log_destinations()
-        activate_file_logging()
 
 
 def task_option(

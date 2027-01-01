@@ -28,9 +28,6 @@ from deepmd.config.training import (
 from deepmd.data.sampling import (
     compute_total_numb_batch,
 )
-from deepmd.loggers import (
-    is_node_main_process,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -140,7 +137,7 @@ def resolve_step_schedule(
         if total > sys.float_info.max:
             raise ValueError("Training step count must be finite and positive.")
         steps = math.ceil(total)
-        if is_node_main_process(rank):
+        if rank == 0:
             log.info(
                 "Computed num_steps=%d from %s=%s and epoch lengths %s.",
                 steps,
@@ -165,7 +162,7 @@ def resolve_step_schedule(
     elif policy == "epoch_length":
         weights = np.asarray(lengths, dtype=np.float64)
     else:
-        if is_node_main_process(rank):
+        if rank == 0:
             log.info(
                 "training.model_prob is not set or empty, defaulting to the "
                 "native data size per task (NPY systems or LMDB frames)."

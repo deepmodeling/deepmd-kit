@@ -505,8 +505,8 @@ class TrainingSource:
                 raise ValueError(f"Expected a {mode} source, got {path.mode}.")
             return path
         source = resolve_model_path(path, suffixes=(".pt",))
-        # The chief checks pending rank logs together, including when the
-        # caller supplied the process group without using torchrun.
+        # In distributed training the chief checks the reserved log as part
+        # of the synchronized output preparation.
         distributed = "LOCAL_RANK" in os.environ or (
             dist.is_available() and dist.is_initialized()
         )

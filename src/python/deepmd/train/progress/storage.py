@@ -51,7 +51,6 @@ from deepmd.files import (
     check_output_paths,
 )
 from deepmd.loggers import (
-    is_node_main_process,
     log_destinations,
 )
 
@@ -739,7 +738,7 @@ def build_checkpoint_stores(
     if keep_ckpt_count is not None:
         max_keep = keep_ckpt_count
         ema_max_keep = keep_ckpt_count
-        if is_node_main_process(rank):
+        if rank == 0:
             log.info(
                 "Resolved checkpoint retention to %d from ckpt_keep_ratio=%s "
                 "(num_steps=%d, save_freq=%d).",

@@ -4,9 +4,12 @@
 import argparse
 import logging
 
+from deepmd.loggers import (
+    command_logging,
+)
+
 from .arguments import (
     command,
-    deferred_logging,
     task_option,
 )
 
@@ -21,7 +24,9 @@ def _freeze(args: argparse.Namespace) -> None:
         log_citations,
     )
 
-    with deferred_logging(args, [args.checkpoint, args.training_script]):
+    with command_logging(
+        args.log_level, args.log_path, args.checkpoint, args.training_script
+    ):
         artifact = deploy.freeze(
             args.checkpoint,
             args.output,

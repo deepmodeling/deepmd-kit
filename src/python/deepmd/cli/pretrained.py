@@ -6,6 +6,9 @@ from pathlib import (
     Path,
 )
 
+from deepmd.loggers import (
+    command_logging,
+)
 from deepmd.pretrained.registry import (
     DEFAULT_CACHE_PATH,
     EMPTY_REGISTRY_MESSAGE,
@@ -15,7 +18,6 @@ from deepmd.pretrained.registry import (
 from .arguments import (
     add_log_arguments,
     command,
-    configure_logging,
 )
 
 
@@ -63,6 +65,7 @@ def _download(args: argparse.Namespace) -> None:
         download_path,
     )
 
-    configure_logging(args, [download_path(args.MODEL, args.cache_dir)])
-    path = download_model(args.MODEL, cache_dir=args.cache_dir)
+    destination = download_path(args.MODEL, args.cache_dir)
+    with command_logging(args.log_level, args.log_path, destination):
+        path = download_model(args.MODEL, cache_dir=args.cache_dir)
     print(path)  # noqa: T201

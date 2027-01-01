@@ -59,18 +59,17 @@ def test_freeze_options() -> None:
 def test_log_levels() -> None:
     for number, name in enumerate(("ERROR", "WARNING", "INFO", "DEBUG")):
         assert get_ll(str(number)) == get_ll(name) == getattr(logging, name)
-    args = parse_args(
-        ["train", "input.json", "--log-level", "1", "--mpi-log", "workers"]
-    )
+    args = parse_args(["train", "input.json", "--log-level", "1"])
     assert args.log_level == logging.WARNING
-    assert args.mpi_log == "workers"
+    with pytest.raises(SystemExit):
+        parse_args(["train", "input.json", "--log-path", ""])
 
 
 @pytest.mark.usefixtures("isolated_logging")
 def test_log_must_not_modify_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A model prefix and the rank's actual log can identify the same inode."""
+    """A model prefix and the requested log can identify the same inode."""
     monkeypatch.chdir(tmp_path)
     source = Path("weights.pt")
     original = b"checkpoint"
@@ -80,9 +79,9 @@ def test_log_must_not_modify_inputs(
     with pytest.raises(ValueError, match="conflicts with input"):
         main(["test", "-m", "weights", "-f", "systems.txt", "-l", "test.log"])
     assert source.read_bytes() == original
-    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", "3")
-    Path("train.rank2.log").symlink_to(source)
+    Path("train.log").symlink_to(source)
     with pytest.raises(ValueError, match="conflicts with input"):
         main(["train", "input.json", "--restart", "weights", "-l", "train.log"])
     assert source.read_bytes() == original

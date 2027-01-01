@@ -299,12 +299,12 @@ def run(
         preserve_descriptor_task=preserve_descriptor_task,
         launch_dir=base,
     )
-    log_training_summary()
     with _training_process_group(process_group):
         from deepmd.train.loop import (
             Trainer,
         )
 
+        log_training_summary()
         trainer = Trainer(
             config,
             replace(

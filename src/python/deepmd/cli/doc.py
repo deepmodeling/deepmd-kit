@@ -11,6 +11,10 @@ from typing import (
     Any,
 )
 
+from deepmd.loggers import (
+    command_logging,
+)
+
 if TYPE_CHECKING:
     import argparse
 
@@ -18,7 +22,6 @@ if TYPE_CHECKING:
 
 from .arguments import (
     command,
-    configure_logging,
 )
 
 
@@ -46,10 +49,9 @@ def add_command(commands: argparse._SubParsersAction) -> None:
 
 
 def _doc(args: argparse.Namespace) -> None:
-    configure_logging(args)
-
     render = {"rst": gen_doc, "json": gen_json, "json_schema": gen_json_schema}
-    print(render[args.out_type](multi_task=args.multi_task))  # noqa: T201
+    with command_logging(args.log_level, args.log_path):
+        print(render[args.out_type](multi_task=args.multi_task))  # noqa: T201
 
 
 def _document_fields(field: Argument) -> None:

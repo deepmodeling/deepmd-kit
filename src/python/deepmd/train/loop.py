@@ -72,9 +72,7 @@ from deepmd.files import (
 )
 from deepmd.loggers import (
     activate_file_logging,
-    is_node_main_process,
     log_destinations,
-    validate_training_ranks,
 )
 from deepmd.metrics.reduction import (
     WeightedMetrics,
@@ -372,7 +370,6 @@ class Trainer:
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
-        validate_training_ranks(self.rank, self.world_size)
         self.shard_optimizer = optimizer_sharding(training_params, self.world_size)
         self.trace_output = TraceOutput.from_config(
             training_params, self.rank, self.world_size
@@ -507,11 +504,10 @@ class Trainer:
         self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
         self._shared_links = bindings.shared_links
-        activate_file_logging()
         for validator in (self.full_validator, self.ema_full_validator):
             if validator is not None:
                 validator.restore(Path(source.path) if self.restart_training else None)
-        if is_node_main_process(self.rank):
+        if self.rank == 0:
             log_parameter_counts(
                 {
                     key: _count_parameters(task.model)
@@ -655,6 +651,7 @@ class Trainer:
             store.check_targets(self.start_step, self.num_steps, self.save_freq)
         for folder in folders:
             folder.mkdir(parents=True, exist_ok=True)
+        activate_file_logging()
 
     def _bind_schedule(self, state: TrainingProgress) -> None:
         """Choose tasks and reporting clocks against the restored data layout."""

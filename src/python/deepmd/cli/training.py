@@ -2,19 +2,17 @@
 """Commands for training and editing checkpoints."""
 
 import argparse
-from contextlib import (
-    ExitStack,
-)
 
+from deepmd.loggers import (
+    command_logging,
+)
 from deepmd.options import (
     RANDOM_HEAD_DOC,
 )
 
 from .arguments import (
     command,
-    configure_logging,
     data_options,
-    deferred_logging,
     task_option,
 )
 
@@ -24,10 +22,7 @@ def _train(args: argparse.Namespace) -> None:
         run,
     )
 
-    # The training chief checks all ranks' logs against the complete output
-    # and data layout before any process activates its file.
-    with ExitStack() as startup:
-        configure_logging(args, startup=startup)
+    with command_logging(args.log_level, args.log_path):
         run(
             args.INPUT,
             init_model=args.init_model,
@@ -45,7 +40,7 @@ def _change_bias(args: argparse.Namespace) -> None:
         change_bias,
     )
 
-    with deferred_logging(args, [args.datafile]):
+    with command_logging(args.log_level, args.log_path, args.datafile):
         change_bias(
             args.INPUT,
             mode=args.mode,
@@ -63,7 +58,7 @@ def _merge(args: argparse.Namespace) -> None:
         moe_merge,
     )
 
-    with deferred_logging(args, ()):
+    with command_logging(args.log_level, args.log_path):
         moe_merge(
             args.INPUT,
             args.output,
@@ -134,14 +129,6 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
             "inherited capacities. Restart can reuse saved capacities. "
             "DPA4 and DPA4C descriptors use the full neighborhood."
         ),
-    )
-    train.add_argument(
-        "-m",
-        "--mpi-log",
-        choices=("master", "collect", "workers"),
-        help="Route MPI logs to the main rank, a shared file or one file per worker. "
-        "Requires mpi4py and matching MPI and training ranks. Under torchrun, "
-        "omit this option to log each rank separately.",
     )
     task_option(
         train,
