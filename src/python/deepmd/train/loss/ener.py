@@ -34,9 +34,6 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
-from deepmd.metrics.errors import (
-    symmetrize_virial,
-)
 from deepmd.metrics.reduction import (
     Diagnostic,
     Reduction,
@@ -64,6 +61,9 @@ from deepmd.train.loss.reduction import (
     observed_mean,
     safe_vector_norm,
     work_precision,
+)
+from deepmd.virial import (
+    symmetric_part,
 )
 
 
@@ -519,7 +519,7 @@ class EnergyLoss(ScheduledLoss):
         diff = xp.reshape(target, (-1, ncomp)) - xp.reshape(prediction, (-1, ncomp))
         if name == "v" and self.symm_virial:
             # Project in the common precision so an exact fit has zero residual.
-            diff = symmetrize_virial(diff)
+            diff = symmetric_part(diff.reshape(-1, 3, 3)).reshape(-1, 9)
         diff = mask_rows(diff, valid)
         if mae or self.loss_func == "mae":
             absolute = xp.mean(absolute_error(diff), axis=1)

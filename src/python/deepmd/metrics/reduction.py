@@ -17,7 +17,7 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
+from deepmd.quantities import (
     Array,
 )
 
@@ -75,14 +75,21 @@ class MetricTotal:
     squared errors and finalization computes ``sqrt(total / weight)``.
     """
 
-    total: float
-    weight: float
+    total: Array | float
+    weight: Array | float
     reduction: Reduction = "mean"
 
     def __post_init__(self) -> None:
         _check_reduction(self.reduction)
+        if array_api_compat.is_torch_array(self.weight):
+            return
         _check_weight(self.weight)
-        if self.reduction == "rms" and self.weight > 0 and self.total < 0:
+        if (
+            self.reduction == "rms"
+            and self.weight > 0
+            and not array_api_compat.is_torch_array(self.total)
+            and self.total < 0
+        ):
             raise ValueError(
                 f"Squared error total must be nonnegative, got {self.total!r}."
             )
@@ -205,15 +212,50 @@ class WeightedMetrics:
                     f"Expected MetricTotal for {name!r}, got {type(entry).__name__}."
                 )
             total, count = self._entry(name, entry.reduction)
-            if entry.weight:
-                total, count = total + entry.total, count + entry.weight
+            value, weight = entry.total, entry.weight
+            if array_api_compat.is_torch_array(
+                value
+            ) or array_api_compat.is_torch_array(weight):
+                # Check each device contribution before summing. A negative
+                # weight or square cannot be canceled by a later window.
+                xp = array_api_compat.array_namespace(value, weight)
+                if not array_api_compat.is_torch_array(weight):
+                    weight = xp.full_like(value, weight, dtype=xp.float64)
+                if not array_api_compat.is_torch_array(value):
+                    value = xp.full_like(weight, value, dtype=xp.float64)
+                value = xp.where(weight != 0, value.double(), 0.0)
+                valid = (weight >= 0) & xp.isfinite(value)
+                if entry.reduction == "rms":
+                    valid = valid & (value >= 0)
+                total = total + value
+                count = count + xp.where(valid, weight.double(), xp.nan)
+            elif weight:
+                total, count = total + value, count + weight
             updates[name] = (total, count, entry.reduction)
         self._entries.update(updates)
 
     def result(self) -> dict[str, tuple[float, float]]:
         """Read the reduced metrics and their denominators at the display boundary."""
+        # Read device scalars together, including when some metrics have
+        # only seen missing batches and still carry host scalars.
+        scalars = [
+            value.double()
+            for total, count, _ in self._entries.values()
+            for value in (total, count)
+            if array_api_compat.is_torch_array(value)
+        ]
+        host = iter(())
+        if scalars:
+            xp = array_api_compat.array_namespace(scalars[0])
+            host = iter(xp.stack(scalars).tolist())
+
+        def read(value: Array | float) -> float:
+            return (
+                next(host) if array_api_compat.is_torch_array(value) else float(value)
+            )
+
         return {
-            name: finalize_weighted(total, count, reduction=reduction)
+            name: finalize_weighted(read(total), read(count), reduction=reduction)
             for name, (total, count, reduction) in self._entries.items()
         }
 
