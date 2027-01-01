@@ -16,6 +16,10 @@ from deepmd import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.geometry.candidates import (
+    build_candidates,
+    with_candidates,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -118,3 +122,27 @@ def test_coincident_sites_and_shared_moments() -> None:
     expected = gradients(reference["force_mag"])
     assert any(g is not None and g.count_nonzero() for g in expected)
     torch.testing.assert_close(gradients(output["force_mag"]), expected)
+
+
+def test_candidates_cover_both_displaced_sites() -> None:
+    """A periodic image 4.4 Å away has a virtual partner only 3.9 Å away."""
+    positions = torch.tensor([[[0.0, 0.0, 0.0], [-5.2, 0.0, 0.0]]], dtype=torch.float64)
+    moments = positions.new_tensor([[-0.25, 0.0, 0.0], [0.25, 0.0, 0.0]]) / 0.314
+    frames = AtomicFrames(
+        positions,
+        torch.tensor([0, 0]),
+        pbc=True,
+        cell=torch.diag(positions.new_tensor([9.6, 8.3, 8.7])),
+        conditions={"spin": moments},
+    )
+    evaluate = execution.bind(
+        _virtual_model(),
+        execution.Request(("energy", "force", "force_mag", "virial")),
+        positions.device,
+    )
+    direct = evaluate(frames)
+    short = with_candidates(evaluate, *build_candidates(frames, 4.0))(frames)
+    assert (short["force_mag"] - direct["force_mag"]).abs().max() > 1e-7
+    expanded = with_candidates(evaluate, *build_candidates(frames, 4.5))(frames)
+    for name in direct:
+        torch.testing.assert_close(expanded[name], direct[name], rtol=1e-12, atol=1e-12)

@@ -38,6 +38,7 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 from deepmd.dpmodel.neighbor.region import (
     cell_indices,
     image_shifts,
+    image_translations,
     inverse_cell,
     normalize_coord,
 )
@@ -143,6 +144,34 @@ class _SitePairs(NamedTuple):
     variation: Array | None = None
 
 
+def _site_variation(
+    coord: Array,
+    offset: Array,
+    index: SiteIndex,
+    src: Array,
+    dst: Array,
+    translation: Array | None,
+) -> Array:
+    """Keep the variation of site displacements at fixed image identity.
+
+    Translation of an atom moves both sites together. Cancel the common
+    position before accumulating gradients because opposite forces at
+    coincident partners can dwarf the entire physical response.
+    """
+    xp = array_api_compat.array_namespace(coord)
+    first, second = index.owner[src], index.owner[dst]
+    positions = xp.reshape(coord, (-1, 3))
+    motion = xp.where(
+        (first != second)[:, None], positions[first] - positions[second], 0.0
+    )
+    if translation is not None:
+        motion = motion + translation
+    shifts = xp.reshape(offset, (-1, 3))
+    delta = xp.where(index.is_virtual[:, None], shifts[index.owner], 0.0)
+    motion = motion + delta[src] - delta[dst]
+    return motion - xp_stop_gradient(motion)
+
+
 def _periodic_images(
     coord: Array,
     offset: Array,
@@ -166,7 +195,7 @@ def _periodic_images(
     extent = rcut * xp.linalg.vector_norm(inverse, axis=1) + span
     bounds = xp.astype(xp.ceil(xp.max(extent, axis=0)), xp.int64)
     shifts = image_shifts(bounds)
-    return coord, xp.astype(shifts, cells.dtype) @ cells
+    return coord, image_translations(shifts, cells[:, None, :, :])
 
 
 def _site_neighbors(
@@ -221,20 +250,8 @@ def _site_neighbors(
     flat = xp.reshape(sites, (-1, 3))
     variation = None
     if array_api_compat.is_torch_array(sites) and sites.requires_grad:
-        # Translation of an atom moves its two sites together. Cancel the
-        # common position before accumulating gradients: the two forces
-        # at coincident sites can dwarf the entire physical response.
-        first, second = index.owner[src], index.owner[dst]
-        positions = xp.reshape(coord, (-1, 3))
-        motion = xp.where(
-            (first != second)[:, None], positions[first] - positions[second], 0.0
-        )
-        if translations is not None:
-            motion = motion + translations[frame, image // width]
-        shifts = xp.reshape(offset, (-1, 3))
-        delta = xp.where(index.is_virtual[:, None], shifts[index.owner], 0.0)
-        motion = motion + delta[src] - delta[dst]
-        variation = motion - xp_stop_gradient(motion)
+        shift = None if translations is None else translations[frame, image // width]
+        variation = _site_variation(coord, offset, index, src, dst, shift)
     return _SitePairs(
         src,
         dst,
@@ -266,15 +283,20 @@ def _candidate_neighbors(
     # Each center sees both sites of every physical neighbor, and its own
     # partner even in an isolated atom. A repeated owner in another image
     # contributes separately to both neighborhoods.
-    keep = xp.nonzero(owned[dst] & (atype[src] >= 0))[0]
+    valid = owned[dst] & (atype[src] >= 0)
+    if candidates.image_shifts is not None:
+        valid &= (src != dst) | xp.any(candidates.image_shifts != 0, axis=-1)
+    keep = xp.nonzero(valid)[0]
     src, dst, images = src[keep], dst[keep], images[keep]
     center = xp.nonzero(owned)[0]
-    neighbor = xp.concat((real[src], virtual[src]))
-    owner = xp.concat((dst, dst))
-    src_site = xp.concat((neighbor, neighbor, virtual[center], real[center]))
-    dst_site = xp.concat((real[owner], virtual[owner], real[center], virtual[center]))
-    source = xp.concat((images, images + offset[src]))
-    source = xp.concat((source, source, sites[virtual[center]], sites[real[center]]))
+    # A stable sort by owner keeps its real site before its virtual one.
+    # Keep the full integer range for externally supplied atom IDs.
+    parent = xp.concat((src, src, center))
+    targets = xp.concat((real[dst], virtual[dst]))
+    src_site = xp.concat((real[parent], virtual[parent]))
+    dst_site = xp.concat((targets, virtual[center], targets, real[center]))
+    origin = xp.concat((images, images, coord[center]))
+    source = xp.concat((origin, origin + offset[parent]))
     distance = xp.linalg.vector_norm(source - sites[dst_site], axis=-1)
 
     inside = xp.nonzero(distance <= rcut)[0]
@@ -291,29 +313,45 @@ def _candidate_neighbors(
         endpoints = xp.stack((images, coord[dst]), axis=1)
         lattice = cell_indices(xp.astype(endpoints, xp.float64, copy=False), cells)
         shifts = xp.astype(lattice[:, 0] - lattice[:, 1], xp.int64)
-    parent = index.owner[src_site]
     if shifts is not None:
+        # Without image shifts the local-then-ghost ordering itself
+        # distinguishes the primary cell from images of an earlier owner.
         if mapping is not None:
             parent = mapping[parent]
         local = xp.zeros(
-            (2 * center.shape[0], 3),
+            (center.shape[0], 3),
             dtype=shifts.dtype,
             device=array_api_compat.device(center),
         )
-        shifts = xp.concat((xp.tile(shifts, (4, 1)), local))[inside]
-    priority = 2 * parent + xp.astype(index.is_virtual[src_site], xp.int64)
-    ids = inside[
-        nearest_neighbors(
-            dst_site[inside],
-            distance[inside],
-            2 * n,
-            limit,
-            owners=priority[inside],
-            shifts=shifts,
+        shifts = xp.tile(xp.concat((shifts, shifts, local)), (2, 1))[inside]
+    if candidates.stable_ids is not None:
+        parent = candidates.stable_ids[parent]
+    priority = xp.concat((parent, parent))
+    order = nearest_neighbors(
+        dst_site[inside],
+        distance[inside],
+        2 * n,
+        limit,
+        owners=priority[inside],
+        shifts=shifts,
+    )
+    ids = inside[order]
+    variation = None
+    if array_api_compat.is_torch_array(sites) and sites.requires_grad:
+        translation = None
+        if box is not None:
+            cells = xp.reshape(box, (-1, 3, 3))
+            frame = xp.searchsorted(
+                xp.cumulative_sum(2 * n_node), dst_site[ids], side="right"
+            )
+            translation = image_translations(shifts[order], cells[frame])
+        variation = _site_variation(
+            coord, offset, index, src_site[ids], dst_site[ids], translation
         )
-    ]
-    origins = xp.concat((images, images, images, images, coord[center], coord[center]))
-    return _SitePairs(src_site[ids], dst_site[ids], origins[ids], source[ids])
+    origins = xp.concat((origin, origin))
+    return _SitePairs(
+        src_site[ids], dst_site[ids], origins[ids], source[ids], variation
+    )
 
 
 def build_site_graph(

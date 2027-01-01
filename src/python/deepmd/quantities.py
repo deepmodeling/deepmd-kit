@@ -207,10 +207,17 @@ class ModelOutputs(Mapping[str, Output]):
             return (value.shape[row],)
         return (value.shape[0], value.shape[row + 1])
 
+    def validity_mask(self, name: str) -> Array | None:
+        """Return the stored mask, or None when every position is valid."""
+        if name not in self._values:
+            raise KeyError(name)
+        return self._validity.get(name)
+
     def valid(self, name: str) -> Array:
         """Return boolean validity per frame, atom or point on the result device."""
-        if name in self._validity:
-            return self._validity[name]
+        mask = self.validity_mask(name)
+        if mask is not None:
+            return mask
         value = self[name]
         shape = self._domain_shape(name)
         if isinstance(value, tuple):

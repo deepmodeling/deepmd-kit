@@ -309,18 +309,21 @@ class NativeLayer(WeightedLayer):
         :math:`\mathbf r` is the configured identity/duplicated residual and
         :math:`\mathbf d=\mathbf 1` when no timestep is used.
         """
+        matrix = x
         if x.ndim == 2 and x.shape[1] == 1:
             # For (N, 1) with strides (1, 1), mm backward tests N == 1 to
             # choose a column-major gradient. N can count selected edges or
             # angles and is unknown during tracing. Give the column strides
             # (1, N) explicitly, including after an autocast dtype conversion.
-            x = x.squeeze(-1).contiguous().unsqueeze(0).mT
+            # Only the matrix product needs the column-major view. The
+            # residual retains the input's original shape and strides.
+            matrix = x.squeeze(-1).contiguous().unsqueeze(0).mT
         # Products of low-precision geometric inputs may require a wider
         # activation range than the stored weights.
         weight = self.w
         if weight.dtype in (torch.float16, torch.bfloat16) and x.dtype == torch.float32:
             weight = weight.float()
-        y = x @ weight
+        y = matrix @ weight
         if self.b is not None:
             y = y + self.b
         return self._activate(x, y)

@@ -118,6 +118,7 @@ class DPModelBase:
     # Physical site geometry constrains eligibility. The head or a saved
     # program selects whether to exercise it for an optional full cutoff.
     allows_full_neighbors = True
+    site_offsets: Callable[[AtomicFrames], Array] | None = None
     full_graph_head = False
     output_kind: str | None = None
     fitting_type: ClassVar[type[BaseFitting] | None] = None
@@ -298,6 +299,7 @@ class DPModelBase:
             neighborhood=self._select_neighborhood(),
             virial_geometry=self._virial_geometry,
             magnetic_mask=self.magnetic_mask if self.has_spin() else None,
+            site_offsets=self.site_offsets,
             observe_contacts=atomic.observe_contacts if observe else None,
         )
 

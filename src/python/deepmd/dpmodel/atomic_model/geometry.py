@@ -11,6 +11,7 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Protocol,
 )
 
 import array_api_compat
@@ -58,6 +59,9 @@ from deepmd.dpmodel.precision import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.graph.builder import (
+        ImageEdges,
+    )
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
@@ -363,9 +367,21 @@ def build_ranked_graph(
     )
 
 
-type CandidateSearch = Callable[
-    ["BaseAtomicModel", Array, Array, Array | None, bool], NeighborGraph
-]
+class CandidateSearch(Protocol):
+    """Select a physical graph or provide its images before site expansion."""
+
+    def __call__(
+        self,
+        atomic: "BaseAtomicModel",
+        positions: Array,
+        types: Array,
+        cell: Array | None,
+        bounded: bool,
+    ) -> NeighborGraph: ...
+
+    def images(
+        self, positions: Array, types: Array, cell: Array | None
+    ) -> "ImageEdges": ...
 
 
 def build_batch_graph(

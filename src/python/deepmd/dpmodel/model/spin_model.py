@@ -46,6 +46,7 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.dpmodel.model.dp_model import (
     ArrayModel,
     DPModelBase,
+    _condition,
 )
 from deepmd.dpmodel.model.edge_transform_output import (
     fit_output_to_model_output_graph,
@@ -211,23 +212,40 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             candidates=candidates,
         )
 
+    def site_offsets(self, frames: AtomicFrames) -> Array:
+        """Return the physical-to-virtual displacements in Å on the input slots."""
+        spin = _condition(frames, "spin")
+        if spin is None:
+            raise ValueError("Virtual sites require spin on the physical atoms")
+        xp = array_api_compat.array_namespace(spin)
+        if frames.positions.ndim == 2 and spin.ndim == 3 and spin.shape[0] == 1:
+            spin = spin[0]
+        offset = self.virtual_displacement(
+            spin, frames.atom_types, self.virtual_scale_mask
+        )
+        return xp.broadcast_to(offset, frames.positions.shape)
+
     def _select_neighborhood(self) -> Neighborhood:
         def neighborhood(
             frames: AtomicFrames, *, candidates: CandidateSearch | None = None
         ) -> tuple[NeighborGraph, Array, Array]:
-            if candidates is not None:
-                raise ValueError(
-                    "Virtual sites require a search over displaced partners"
-                )
             # Cartesian strain acts on the physical positions and cell before
             # adding the unstrained magnetic displacement of each partner.
             types = frames.atom_types
-            spin = frames.conditions["spin"].values
-            offset = self.virtual_displacement(spin, types, self.virtual_scale_mask)
-            graph, sites = self._paired_sites(
-                frames.positions, types, offset, frames.cell if frames.pbc else None
-            )
             xp = array_api_compat.array_namespace(types)
+            offset = self.site_offsets(frames)
+            cell = frames.cell if frames.pbc else None
+            positions = frames.positions
+            images = None
+            if candidates is not None:
+                positions = xp.astype(
+                    positions, xp.result_type(positions, offset), copy=False
+                )
+                if cell is not None:
+                    cell = xp.astype(cell, positions.dtype, copy=False)
+                images = candidates.images(positions, types, cell)
+                positions = images.centers
+            graph, sites = self._paired_sites(positions, types, offset, cell, images)
             slots = xp.arange(
                 array_api_compat.size(types),
                 dtype=xp.int64,

@@ -107,7 +107,9 @@ class Computation:
     physical slot indices after the frames. Contact history observes the
     central neighborhood once, independently of displaced evaluations.
     A magnetic model selects active rows by physical type, including sites
-    where the moment vanishes.
+    where the moment vanishes. A paired-site calculation also provides
+    its Cartesian offsets in Å, with the same shape as the positions,
+    so an external neighbor search can cover both displaced endpoints.
     """
 
     compute: Callable[[AtomicFrames], DirectValues] | GraphComputation
@@ -123,6 +125,7 @@ class Computation:
         | None
     ) = None
     magnetic_mask: Callable[[Array], Array] | None = None
+    site_offsets: Callable[[AtomicFrames], Array] | None = None
     observe_contacts: Callable[["NeighborGraph", Array], None] | None = None
 
 

@@ -90,23 +90,19 @@ class _Candidates:
         )
         return dst
 
-    def __call__(
+    def images(
         self,
-        atomic: BaseAtomicModel,
         positions: torch.Tensor,
         types: torch.Tensor,
         cell: torch.Tensor | None,
-        bounded: bool,
-    ) -> NeighborGraph:
+    ) -> ImageEdges:
+        """Attach each candidate to its current image before any cutoff."""
         nf, width = types.shape
         dst = self._centers(nf, width)
         # The position gather saves source indices for the force pullback.
         # Inference tensors cannot be saved on the differentiation tape.
         src = self.source.clone() if self.source.is_inference() else self.source
         shifts = self.shifts
-        flat = types.flatten()
-        keep = (flat[dst] >= 0) & (flat[src] >= 0)
-        keep = keep & ((src != dst) | shifts.ne(0).any(dim=-1))
         if cell is None:
             xp_check_all(shifts == 0, "Open frames require zero image shifts")
             centers = positions.reshape(-1, 3)
@@ -120,12 +116,30 @@ class _Candidates:
             wraps = wraps.reshape(-1, 3).long()
             shifts = shifts + wraps[src] - wraps[dst]
             images = centers[src] + image_translations(shifts, cell[dst // width])
+        ids = self.stable_ids.flatten() if self.stable_ids is not None else None
+        return ImageEdges(centers, dst, src, images, shifts, ids)
+
+    def __call__(
+        self,
+        atomic: BaseAtomicModel,
+        positions: torch.Tensor,
+        types: torch.Tensor,
+        cell: torch.Tensor | None,
+        bounded: bool,
+    ) -> NeighborGraph:
+        nf, width = types.shape
+        edges = self.images(positions, types, cell)
+        centers, images = edges.centers, edges.images
+        src, dst, shifts = edges.src, edges.dst, edges.image_shifts
+        flat = types.flatten()
+        keep = (flat[dst] >= 0) & (flat[src] >= 0)
+        keep = keep & ((src != dst) | shifts.ne(0).any(dim=-1))
         delta = images - centers[dst]
         distance = torch.linalg.vector_norm(delta.detach(), dim=-1)
         cutoff = atomic.get_rcut()
         selected = torch.nonzero(keep & (distance <= cutoff)).flatten()
         if bounded:
-            owners = src if self.stable_ids is None else self.stable_ids.flatten()[src]
+            owners = src if edges.stable_ids is None else edges.stable_ids[src]
             order = nearest_neighbors(
                 dst[selected],
                 distance[selected],
@@ -173,6 +187,8 @@ def with_candidates(
     distance ties within a frame. By default the input slots supply those
     IDs. The caller must cover every evaluated geometry and supply each
     directed (center, source, image shift) at most once.
+    For paired sites, increase the search radius by twice the largest
+    magnetic displacement before constructing the candidate rows.
     """
     computation = evaluate.computation
     if computation.neighborhood is None:

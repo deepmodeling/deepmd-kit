@@ -569,6 +569,8 @@ class ImageEdges(NamedTuple):
     images: Array
     image_shifts: Array | None = None
     """Integer shifts of source images relative to their wrapped centers."""
+    stable_ids: Array | None = None
+    """Persistent physical atom IDs in flat slot order for resolving ties."""
 
 
 def ranked_image_graph(
