@@ -991,6 +991,7 @@ def test_compiled_restart(water: dict) -> None:
             rtol=1e-10,
             atol=1e-10,
         )
+    reference["training"].update(save_ckpt="reload/eager", disp_file="reload/eager.out")
     with closing(Trainer(reference)) as eager:
         eager.wrapper.load_state_dict(actual["model"], strict=True)
 
