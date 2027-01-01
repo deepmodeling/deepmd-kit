@@ -33,6 +33,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.dpmodel.neighbor.topology.requirements import (
     has_periodic_topology,
 )
+from deepmd.execution.geometry.batch import (
+    require_padded_grid,
+)
 from deepmd.execution.geometry.candidates import (
     local_frames,
 )
@@ -165,8 +168,7 @@ def _prepare_frames(
     if "grid" in requested and (query := conditions.get("grid")) is not None:
         # A flat grid is shared across frames only after point segmentation
         # has been resolved by the caller.
-        if frames.point_offsets is not None:
-            raise ValueError("The selected neighborhood requires padded grids")
+        require_padded_grid(frames)
         conditions = {**conditions, "grid": query.values.to(positions.dtype)}
     if computation.magnetic_mask is not None:
         observed = conditions.get("spin")

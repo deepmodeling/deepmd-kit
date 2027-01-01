@@ -326,6 +326,15 @@ class DescrptHybrid(BaseDescriptor):
         for descriptor in self.descrpt_list:
             yield from descriptor.iter_leaf_descriptors()
 
+    def leaf_graphs(
+        self, graph: NeighborGraph
+    ) -> Iterator[tuple[BaseDescriptor, NeighborGraph]]:
+        """Apply each child's slot layout before tracing its response."""
+        for child, view in zip(
+            self.descrpt_list, self.child_graphs(graph), strict=True
+        ):
+            yield from child.leaf_graphs(view)
+
     def has_experts(self) -> bool:
         """Whether any constituent descriptor has MoE."""
         return any(child.has_experts() for child in self.iter_leaf_descriptors())

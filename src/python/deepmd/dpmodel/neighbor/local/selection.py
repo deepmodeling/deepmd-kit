@@ -588,6 +588,7 @@ def ordered_edge_view(graph: NeighborGraph, ids: Array) -> NeighborGraph:
         selection=replace(
             selection,
             displacements=take(selection.displacements),
+            strain_vectors=take(selection.strain_vectors),
             sources=take(selection.sources),
         ),
         destination_sorted=True,

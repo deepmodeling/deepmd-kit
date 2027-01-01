@@ -69,6 +69,13 @@ log = logging.getLogger(__name__)
 _warned_auto_no_nv = False
 
 
+def requested_graph_method(model: object, method: str | None) -> str | None:
+    """Prefer a call-specific search over the model's configured strategy."""
+    return (
+        method if method is not None else getattr(model, "neighbor_graph_method", None)
+    )
+
+
 def resolve_graph_builder(
     requested: str,
     device: torch.device,

@@ -2178,14 +2178,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             trainable=self.trainable,
         )
 
-    def response_layers(
-        self, graph: NeighborGraph, atype: Array
-    ) -> tuple[Array, tuple[float, ...]]:
+    def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
         """Follow the descriptor's edge exclusions and block cutoffs."""
-        keep = graph.edge_mask
-        if self.emask.excluded_pair_count:
-            keep = keep & self.emask.edge_keep_mask(graph.edge_index, atype)
-        return keep, tuple(self.block_rcut)
+        return self._response_masks(graph, atype, self.emask, tuple(self.block_rcut))
 
     def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
         """Trace element lookups through subsequent message passing blocks."""

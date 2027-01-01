@@ -52,6 +52,12 @@ from deepmd.dpmodel.neighbor.local.sites import (
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_indices,
 )
+from deepmd.execution.geometry.candidates import (
+    search_image_graph,
+)
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
+)
 from deepmd.execution.search import method as graph_builder
 from deepmd.execution.search.dense import (
     build_bounded_graph,
@@ -318,8 +324,16 @@ def check_preparable(frames: "AtomicFrames") -> None:
         )
 
 
+def require_padded_grid(frames: "AtomicFrames") -> None:
+    """Reject segmented points before interpreting the grid as shared."""
+    if frames.point_offsets is not None:
+        raise ValueError("The selected neighborhood requires padded grids")
+
+
 def _geometry_inputs(frames: "AtomicFrames") -> dict[str, torch.Tensor]:
     check_preparable(frames)
+    if "grid" in frames.conditions:
+        require_padded_grid(frames)
     tensors = {"positions": frames.positions, "atom_types": frames.atom_types}
     if frames.pbc is True:
         tensors["cell"] = frames.cell
@@ -524,18 +538,20 @@ def build_batch_graph(
                 "neighbor_list cannot be combined with neighbor_graph_method."
             )
         check_external_neighbors(atomic)
-    elif not model_uses_bounded_neighbors(model):
+    else:
+        method = graph_builder.requested_graph_method(model, method)
+    if method is None:
+        method = "auto"
+    if neighbor_list is None and not model_uses_bounded_neighbors(model):
         return _build_full_batch_graph(
             model,
-            "dense" if method is None else method,
+            method,
             coord,
             atype,
             box,
             n_node,
             with_csr=with_csr,
         )
-    if method is None:
-        method = "auto"
     if model.has_grid() and grid is None:
         raise ValueError("The model requires grid coordinates for prediction.")
     spec = BoundedGeometry.from_atomic(atomic, has_grid=model.has_grid())
@@ -587,6 +603,24 @@ def _build_full_batch_graph(
     """Search on physical nodes before the full graph creates its edge leaves."""
     pair_excl = model.atomic_model.pair_excl
     rcut = model.get_rcut()
+    nf = atype.shape[0] if n_node is None else n_node.numel()
+    if method == "auto" and not atype.numel():
+        method = "dense"
+    method = graph_builder.resolve_graph_builder(method, coord.device, nf=nf)
+    if method in ("ase", "cell", "vesin"):
+        if n_node is not None:
+            coord, atype, _ = graph_builder.pad_frames(coord, atype, n_node)
+        graph = search_image_graph(
+            model.atomic_model,
+            coord.reshape(*atype.shape, 3),
+            atype,
+            None if box is None else box.reshape(nf, 3, 3),
+            method,
+        )
+        if with_csr:
+            graph = attach_edge_csr(graph, atype.numel())
+        graph, types, index = graph_builder.compact_rectangular_graph(graph, atype)
+        return BatchGraph(graph, types, index if n_node is None else None)
     if n_node is not None:
         graph = graph_builder.build_ragged_neighbor_graph(
             method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr

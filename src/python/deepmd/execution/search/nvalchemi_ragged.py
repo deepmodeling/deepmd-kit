@@ -24,6 +24,7 @@ from typing import (
 import torch
 
 from deepmd.atomistic.cell import (
+    image_translations,
     normalize_coord,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
@@ -31,6 +32,11 @@ from deepmd.dpmodel.neighbor.local.graph import (
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     finalize_neighbor_graph,
+)
+from deepmd.execution.geometry.candidates import (
+    full_image_mask,
+    image_search_radius,
+    search_tensors,
 )
 from deepmd.execution.geometry.csr import (
     order_full_neighbors,
@@ -122,8 +128,8 @@ class _SearchResult(NamedTuple):
             count=count,
             batch=batch,
             winding=winding,
-            shift=shifts if winding is not None else None,
-            frame=frames if winding is not None else None,
+            shift=shifts if shifts.ndim == 2 else None,
+            frame=frames if shifts.ndim == 2 else None,
         )
 
 
@@ -133,8 +139,7 @@ def _reconstruct_differentiable_edge_vec(
     pairs: _SearchResult,
 ) -> torch.Tensor:
     """Recompute ``edge_vec`` differentiably with respect to ``coord`` and ``box``."""
-    if cell is not None:
-        assert pairs.winding is not None
+    if cell is not None and pairs.winding is not None:
         # Subtracting lattice shifts in FP64 preserves integer wrap counts
         # beyond the FP32 limit of 2^24 and differentiates both operands.
         batch_idx_i64 = pairs.batch.to(torch.int64)
@@ -148,15 +153,13 @@ def _reconstruct_differentiable_edge_vec(
         coord_norm_grad = coord_flat
 
     src_valid, dst_valid = pairs.edge_index[:, : pairs.count]
-    ev_valid = coord_norm_grad.index_select(
-        0, src_valid
-    ) - coord_norm_grad.index_select(0, dst_valid)
+    images = coord_norm_grad.index_select(0, src_valid)
     if cell is not None:
         assert pairs.shift is not None and pairs.frame is not None
         cell_e = cell.index_select(0, pairs.frame)
-        shift_f = pairs.shift.to(dtype=cell.dtype)
-        ev_valid = ev_valid + (shift_f.unsqueeze(1) @ cell_e).squeeze(1)
+        images = images + image_translations(pairs.shift, cell_e)
 
+    ev_valid = images - coord_norm_grad.index_select(0, dst_valid)
     guard = coord_flat.new_zeros((pairs.edge_index.shape[1] - pairs.count, 3))
     return torch.cat([ev_valid, guard], dim=0)
 
@@ -382,9 +385,7 @@ def build_single_frame_graph_nv(
     """Decode a detached single-frame NV matrix directly on its physical axis."""
     # Both wrapping and the order of (r_j + shift) - r_i in the matrix
     # search affect cutoff ties. Normalize before selecting physical slots.
-    cell = (
-        box.reshape(1, 3, 3).to(coord.dtype).contiguous() if box is not None else None
-    )
+    cell = box.reshape(1, 3, 3).contiguous() if box is not None else None
     positions = coord.reshape(1, -1, 3)
     if cell is not None:
         positions = normalize_coord(positions, cell)
@@ -395,22 +396,22 @@ def build_single_frame_graph_nv(
 
     # One nonempty frame needs no scan to determine its width or offsets.
     pairs = _search_and_decode_nv_matrix(
-        positions.contiguous(),
-        cell,
+        *search_tensors(positions.contiguous(), cell),
         node_index.new_zeros(n, dtype=torch.int32),
         torch.arange(2, device=coord.device, dtype=torch.int32) * n,
         shift_range=None,
         num_half_shifts=None,
         widest=n,
         max_half_sh=0,
-        rcut=rcut,
-        with_images=False,
+        rcut=image_search_radius(rcut, coord.dtype, cell),
+        with_images=cell is not None,
     )
-    assert pairs.edge_vec is not None
     return _finalize_graph(
         node_index.new_full((1,), n),
         pairs,
-        pairs.edge_vec,
+        positions,
+        cell,
+        rcut,
         types,
         pair_excl,
         with_csr=with_csr,
@@ -429,37 +430,51 @@ def try_build_flat_neighbor_graph_nv(
 ) -> NeighborGraph | None:
     """Build on the flat axis or let the caller reuse its original layout."""
     coord_flat = coord.reshape(-1, 3)
-    cell = box.reshape(len(n_node), 3, 3).to(coord.dtype) if box is not None else None
+    cell = box.reshape(len(n_node), 3, 3) if box is not None else None
     need_grad = bool(
         torch.is_grad_enabled()
         and (coord_flat.requires_grad or (cell is not None and cell.requires_grad))
     )
 
-    pairs = _search_pairs(coord_flat, atype, n_node, cell, rcut, need_grad)
+    radius = image_search_radius(rcut, coord.dtype, cell)
+    points, lattice = search_tensors(coord_flat, cell)
+    pairs = _search_pairs(
+        points, atype, n_node, lattice, radius, need_grad or cell is not None
+    )
     if pairs is None:
         return None
-    vectors = pairs.edge_vec
-    if vectors is None:
-        vectors = _reconstruct_differentiable_edge_vec(coord_flat, cell, pairs)
     return _finalize_graph(
-        n_node.to(torch.int64), pairs, vectors, atype, pair_excl, with_csr=with_csr
+        n_node.to(torch.int64),
+        pairs,
+        coord_flat,
+        cell,
+        rcut,
+        atype,
+        pair_excl,
+        with_csr=with_csr,
     )
 
 
 def _finalize_graph(
     n_node: torch.Tensor,
     pairs: _SearchResult,
-    edge_vec: torch.Tensor,
+    coord: torch.Tensor,
+    cell: torch.Tensor | None,
+    rcut: float,
     atype: torch.Tensor,
     pair_excl: PairExclusions | None,
     *,
     with_csr: bool,
 ) -> NeighborGraph:
+    edge_vec = pairs.edge_vec
+    if edge_vec is None:
+        edge_vec = _reconstruct_differentiable_edge_vec(coord, cell, pairs)
+    keep = full_image_mask(edge_vec[: pairs.count], cell, pairs.shift, rcut)
     graph = NeighborGraph(
         n_node=n_node,
         edge_index=pairs.edge_index,
         edge_vec=edge_vec,
-        edge_mask=pairs.mask,
+        edge_mask=torch.cat((keep, pairs.mask[pairs.count :])),
     )
     return finalize_neighbor_graph(
         order_full_neighbors(graph, len(pairs.rows) - 1),
@@ -468,6 +483,5 @@ def _finalize_graph(
         pair_excl=pair_excl,
         compact=False,
         with_csr=with_csr,
-        destination_sorted=True,
-        destination_row_ptr=pairs.rows,
+        canonicalize=with_csr and pair_excl is None,
     )

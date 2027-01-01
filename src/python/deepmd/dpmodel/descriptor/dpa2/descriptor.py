@@ -97,6 +97,7 @@ from deepmd.dpmodel.stats.samples import (
 )
 from deepmd.tensors.array_api import (
     Array,
+    xp_scatter_sum,
     xp_take_first_n,
     xp_take_rows,
 )
@@ -479,6 +480,35 @@ class DescrptDPA2(AttentionDescriptor):
             )
         self.tebd_dim = self.repinit_args.tebd_dim
         self.ntypes = ntypes
+
+    def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
+        """Trace the nested RepInit neighborhoods and each Repformer node read."""
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        graph = self._cast_graph_edges(graph, xp)
+        block = self.repformers
+        # Capacities increase with cutoff. The widest RepInit therefore
+        # covers both initial embeddings and all direct geometry reads.
+        initial, update = self._response_masks(
+            graph, atype, self.repinit.emask, (self.get_rcut(), block.get_rcut())
+        )
+        if graph.selection is not None:
+            slots = mixed_slots(graph, atype.shape[0])
+            prefix = slots.slot < block.get_nsel()
+            update = update & xp_scatter_sum(
+                xp.zeros_like(update), 0, slots.edges, prefix
+            )
+        if (
+            block.update_g1_has_conv
+            or block.update_g1_has_drrd
+            or block.update_g1_has_attn
+        ):
+            hops = block.nlayers
+        elif block.update_g1_has_grrg and block.update_g2_has_g1g1:
+            # A neighbor node enters a pair update, then the next node update.
+            hops = block.nlayers // 2
+        else:
+            hops = 0
+        return (initial,) + (update,) * hops
 
     def get_rcut(self) -> float:
         """Return the largest cutoff required by any active block, in Å."""

@@ -151,6 +151,27 @@ def test_shared_readouts_and_curvature(compile: bool) -> None:
         execution.bind(short, exact, target)(frames)
 
 
+@pytest.mark.parametrize("outputs", [("energy",), ("energy", "force")])
+def test_compiled_feature_gradient_ignores_readout(
+    outputs: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The energy feature depends on a, while the energy output also reads k."""
+    monkeypatch.setattr(torch, "compile", partial(torch.compile, backend="aot_eager"))
+    positions = torch.tensor([[[0, 0, 0], [2, 0, 0]]], dtype=torch.float64)
+    frames = AtomicFrames(positions, torch.tensor([0, 0]))
+    a, k = (torch.nn.Parameter(positions.new_ones(())) for _ in range(2))
+    request = execution.Request(
+        outputs, features=("energy",), feature_gradients=("energy",)
+    )
+    result = execution.bind(
+        Dimer(a, k, False), request, execution.Target(positions.device), compile=True
+    )(frames)
+    assert not any(value.requires_grad for value in result.outputs.values())
+    result.features["energy"].sum().backward()
+    assert a.grad.item() == 4
+    assert k.grad is None
+
+
 def test_analytical_training_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """A complete response reads live weights and accepts independent seeds."""
     from deepmd.execution.binding import tracing as compilers
@@ -407,6 +428,43 @@ def _scaled_pair(variant: str) -> tuple[EnergyModel, EnergyModel]:
     if variant == "hook":
         model.register_forward_hook(lambda module, args, values: twice(values))
     return base, model
+
+
+def test_shared_traces_preserve_requested_gradients() -> None:
+    """A force loss leaves the output bias unused even when energy is returned."""
+    from deepmd.execution.binding.executor import (
+        share_task_graphs,
+    )
+
+    model, _ = _scaled_pair("compute")
+    positions = torch.tensor([[[0, 0, 0], [1, 0, 0]]], dtype=torch.float64)
+    frames = AtomicFrames(positions, torch.tensor([0, 1]))
+    target = execution.Target(positions.device)
+    weights = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def compile_graph(graph: torch.fx.GraphModule, **kwargs: Any) -> Any:
+        return torch.compile(graph, backend="aot_eager", fullgraph=True)
+
+    outputs = ("force", "energy")
+    calls = {}
+    for name in outputs:
+        request = execution.Request(outputs, parameter_gradients=(name,))
+        call = execution.bind(
+            model, request, target, graph_method="dense", compile=True
+        )
+        call.executor._compiler = compile_graph
+        calls[name] = call
+    share_task_graphs({name: call.executor for name, call in calls.items()})
+
+    for name, call in calls.items():
+        eager = execution.bind(model, call.request, target)
+        expected = torch.autograd.grad(
+            eager(frames)[name].square().sum(), weights, allow_unused=True
+        )
+        actual = torch.autograd.grad(
+            call(frames)[name].square().sum(), weights, allow_unused=True
+        )
+        torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("variant", ["compute", "forward", "reduction", "hook"])

@@ -75,6 +75,7 @@ class _TraceKey(NamedTuple):
     differentiable: bool
     path: str
     request: frozenset[str] | None
+    gradients: frozenset[str] | None
     fields: "OutputRequest"
     precision: tuple[torch.dtype | None, torch.dtype | None, str, bool]
     device: torch.device
@@ -198,6 +199,7 @@ class ModelExecutor:
                 differentiable=outer_grad,
                 path=path,
                 request=call.request,
+                gradients=call.gradients,
                 fields=call.fields,
                 precision=trace_precision(graph.edge_vec.device),
                 device=graph.edge_vec.device,

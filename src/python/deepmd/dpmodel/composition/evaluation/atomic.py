@@ -40,6 +40,9 @@ from deepmd.dpmodel.composition.evaluation.model import (
     model_output_kind,
     model_uses_bounded_neighbors,
 )
+from deepmd.dpmodel.composition.evaluation.participation import (
+    response_graphs,
+)
 from deepmd.dpmodel.composition.evaluation.reduction import (
     reduce_atomic_outputs,
 )
@@ -134,12 +137,10 @@ def _edge_geometry(
     component: BaseAtomicModel | BaseDescriptor,
     graph: NeighborGraph,
     types: Array,
+    *,
+    paired: bool,
 ) -> list[tuple[NeighborGraph, str | None]]:
     """Resolve the same local views as the site calculation without evaluating it."""
-    from deepmd.dpmodel.descriptor.representation.hybrid import (
-        DescrptHybrid,
-    )
-
     if isinstance(component, LinearEnergyAtomicModel):
         weights = component.constant_weights()
         indices = [
@@ -149,28 +150,28 @@ def _edge_geometry(
         return [
             view
             for i, (child, nodes) in zip(indices, inputs, strict=True)
-            for view in _edge_geometry(component.models[i], child, nodes)
+            for view in _edge_geometry(component.models[i], child, nodes, paired=paired)
         ]
     if isinstance(component, DPAtomicModel):
         component = component.descriptor
-    if isinstance(component, DescrptHybrid):
-        return [
-            view
-            for leaf, child in zip(
-                component.descrpt_list, component.child_graphs(graph), strict=True
-            )
-            for view in _edge_geometry(leaf, child, types)
-        ]
-    precision = None
-    if isinstance(component, BaseDescriptor):
-        layers = component.response_layers(graph, types)
+    if not isinstance(component, BaseDescriptor):
+        return [(graph, None)]
+    views = []
+    for leaf, child in response_graphs(component, graph, paired=paired):
+        layers = leaf.response_layers(child, types)
         if layers is not None:
-            graph = replace(graph, edge_mask=layers[0])
-        if graph.selection is None:
-            precision = getattr(component, "geometry_precision", None) or getattr(
-                component, "precision", None
+            xp = array_api_compat.array_namespace(child.edge_mask)
+            active = xp.zeros_like(child.edge_mask)
+            for mask in layers:
+                active = active | mask
+            child = replace(child, edge_mask=active)
+        precision = None
+        if child.selection is None:
+            precision = getattr(leaf, "geometry_precision", None) or getattr(
+                leaf, "precision", None
             )
-    return [(graph, precision)]
+        views.append((child, precision))
+    return views
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,7 +453,9 @@ class DPModelBase:
             site_offsets=self.site_offsets,
             observe_contacts=atomic.observe_contacts if observe else None,
             operation_precisions=precisions,
-            edge_geometry=partial(_edge_geometry, atomic),
+            edge_geometry=partial(
+                _edge_geometry, atomic, paired=self.site_offsets is not None
+            ),
         )
 
     def needs_first_atom_type(self) -> bool:

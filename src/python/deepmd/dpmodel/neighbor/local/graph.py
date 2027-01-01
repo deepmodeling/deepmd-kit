@@ -99,6 +99,8 @@ class NeighborSelection:
     """Type at the original first slot, one per supplied physical frame."""
     assigned_slots: tuple[int, ...] | None = None
     """Physical slot layout at this level, cleared when allocating child views."""
+    strain_vectors: Array | None = None
+    """Physical image displacements retained while selecting paired-site responses."""
 
 
 @dataclass

@@ -578,22 +578,27 @@ class Evaluator:
                     raise ValueError(
                         f"{slot.validity} requires {self.target}, got {mask.device}"
                     )
+                if partition is not None and (
+                    mask.shape != (nf, atoms) or mask.dtype != torch.bool
+                ):
+                    raise ValueError(f"Invalid domain mask {slot.validity}")
                 validity[slot.name] = mask
             elif "atom" in slot.axes and slot.quantity.row_axis is not None:
                 validity[slot.name] = types[:, :atoms] >= 0
         if partition is not None:
             from deepmd.execution.exchange.rows import (
+                DomainShares,
                 return_outputs,
             )
 
-            shares = ModelOutputs(
+            shares = DomainShares(
                 {slot.name: values[slot.name] for slot in entry.outputs},
-                entry.output_specs,
                 validity,
+                entry.exchange,
             )
-            values = return_outputs(shares, entry.exchange, owned, partition)
+            values, validity = return_outputs(shares, owned, partition)
             validity = {
-                name: values.valid(name) for name in self.outputs if name in validity
+                name: validity[name] for name in self.outputs if name in validity
             }
         return ModelOutputs(
             {name: values[name] for name in self.outputs},

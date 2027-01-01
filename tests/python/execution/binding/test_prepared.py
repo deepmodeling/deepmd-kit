@@ -20,6 +20,9 @@ from deepmd.dpmodel import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.execution.search.vesin import (
+    is_vesin_torch_available,
+)
 from deepmd.train.session.objective import (
     training_frames,
 )
@@ -36,6 +39,32 @@ from tests.cases.model_inputs.se_a import (
     energy_model_params,
     se_e2_a_child,
 )
+
+
+@pytest.mark.parametrize("method", ["auto", "vesin"])
+def test_prepared_full_cutoff(method: str) -> None:
+    """An exact pair survives the search, but a pair one ulp farther does not."""
+    if method == "vesin" and not is_vesin_torch_available("cpu"):
+        pytest.skip("Vesin is unavailable")
+    model = build(_config()).cpu().eval()
+    evaluate = execution.bind(
+        model,
+        execution.Request(("energy",)),
+        execution.Target(torch.device("cpu"), geometry_dtype=torch.float64),
+        graph_method=method,
+    )
+    coord = torch.zeros((3, 3), dtype=torch.float64)
+    coord[1, 0] = model.get_rcut()
+    coord[2, 0] = -torch.nextafter(coord[1, 0], coord.new_tensor(torch.inf))
+    types = torch.tensor([0, 1, 1])
+    for frames in (
+        AtomicFrames(coord[None], types[None]),
+        training_frames(model, coord, types, n_node=torch.tensor([3])),
+        training_frames(model, coord, types, n_node=torch.tensor([0, 3])),
+    ):
+        graph = evaluate.prepare_graph(frames).batch.graph
+        edges = graph.edge_index[:, graph.edge_mask].T.tolist()
+        assert sorted(edges) == [[0, 1], [1, 0]]
 
 
 def test_prepared_frame_boundaries() -> None:
@@ -165,7 +194,9 @@ def test_density_point_boundaries(method: str | None, compile: bool) -> None:
         graph_method=method,
         compile=compile,
     )
-    segmented = replace(frames, point_offsets=torch.tensor([0, 0, 2]))
+    segmented = replace(
+        frames, conditions={"grid": grid}, point_offsets=torch.tensor([0, 0, 2])
+    )
     with pytest.raises(ValueError, match="padded grids"):
         evaluate(segmented)
     with pytest.raises(ValueError, match="padded grids"):

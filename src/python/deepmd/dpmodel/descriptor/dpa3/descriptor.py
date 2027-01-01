@@ -360,6 +360,14 @@ class DescrptDPA3(ProjectedTypeDescriptor):
 
         self.ntypes = ntypes
 
+    def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
+        """RepFlow reads neighboring node features once per update."""
+        block = self.repflows
+        return (
+            self._response_masks(graph, atype, block.emask, (block.get_rcut(),))
+            * block.nlayers
+        )
+
     def get_rcut(self) -> float:
         """Return the neighbor cutoff in Å."""
         return self.repflows.get_rcut()

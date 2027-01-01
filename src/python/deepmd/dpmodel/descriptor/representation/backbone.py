@@ -51,6 +51,9 @@ from deepmd.dpmodel.descriptor.representation.features import (
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
+from deepmd.dpmodel.neighbor.local.exclusions import (
+    PairExclusions,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
@@ -359,11 +362,34 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Yield center types that read each conditional network for values and responses."""
         return iter(())
 
+    def leaf_graphs(
+        self, graph: NeighborGraph
+    ) -> Iterator[tuple["BaseDescriptor", NeighborGraph]]:
+        """Yield each leaf with the neighborhood used by its forward pass."""
+        yield self, graph
+
     def response_layers(
         self, graph: NeighborGraph, atype: Array
-    ) -> tuple[Array, tuple[float, ...]] | None:
-        """Return selected edges and successive cutoffs, or None for global dependence."""
+    ) -> tuple[Array, ...] | None:
+        """Return one active edge mask per propagation step, or None for global reads."""
         return None
+
+    @staticmethod
+    def _response_masks(
+        graph: NeighborGraph,
+        atype: Array,
+        exclusions: PairExclusions,
+        radii: tuple[float, ...],
+        selected: Array | None = None,
+    ) -> tuple[Array, ...]:
+        """Apply exclusions after slot assignment and reuse equal cutoff masks."""
+        keep = graph.edge_mask if selected is None else selected
+        if exclusions.excluded_pair_count:
+            keep = keep & (exclusions.edge_keep_mask(graph.edge_index, atype) != 0)
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        distance2 = xp.sum(graph.edge_vec**2, axis=-1)
+        masks = {r: keep & (distance2 < r**2) for r in set(radii)}
+        return tuple(masks[r] for r in radii)
 
     def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
         """Declare input rows, reverse message cutoffs and an optional edge lookup radius."""
@@ -751,6 +777,11 @@ class EnvironmentDescriptor(BaseDescriptor):
 
 class ProjectedTypeDescriptor(EnvironmentDescriptor):
     """Descriptor with a learned projection of the species rows."""
+
+    def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
+        """Mixed SE embeddings combine neighbors only within one center."""
+        (block,) = self._environment_blocks()
+        return self._response_masks(graph, atype, block.emask, (self.get_rcut(),))
 
     def type_embeddings(
         self, type_map: tuple[str, ...], path: str

@@ -40,6 +40,12 @@ from deepmd.train.session.loop import (
 from deepmd.train.session.workflow import (
     resolve_training,
 )
+from tests.cases.compositions.virtual_spin import (
+    SPIN_DPA3_DATA,
+)
+from tests.cases.model_inputs.dpa2 import (
+    DPA2_CONFIG,
+)
 from tests.cases.model_inputs.dpa4 import (
     dpa4_model_config,
 )
@@ -112,6 +118,104 @@ def test_absent_center_state(water: dict, family: str) -> None:
                     assert parameter not in state
                     assert torch.equal(parameter, before[parameter])
             assert nets[1].layers[0].w.grad.abs().max() > 0
+
+
+def _paired_config(model: dict, quantity: str) -> dict:
+    model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model)
+    config["loss"] = {
+        "type": "ener_spin",
+        **{
+            f"{stage}_pref_{key}": int(key == quantity)
+            for stage in ("start", "limit")
+            for key in ("e", "fr", "fm", "v")
+        },
+    }
+    return config
+
+
+@pytest.mark.parametrize("quantity", ["fr", "v", "fm"])
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        se_a_water_model()["descriptor"],
+        {"type": "se_e3", "sel": [6, 12, 6, 12], "rcut": 3.0, "seed": 1},
+        {"type": "se_e3_tebd", "sel": 6, "rcut": 3.0, "seed": 1},
+        DPA2_CONFIG["descriptor"],
+        SPIN_DPA3_DATA["descriptor"],
+    ],
+    ids=lambda descriptor: descriptor["type"],
+)
+def test_paired_site_participation(
+    water: dict, quantity: str, descriptor: dict
+) -> None:
+    """An isolated atom's partner moves only under a magnetic variation."""
+    _create_small_system("data", natoms_o=1, natoms_h=0, nframes=1)
+    np.save("data/set.000/spin.npy", np.array([[1.0, 0.0, 0.0]]))
+    np.save("data/set.000/force_mag.npy", np.ones((1, 3)))
+    model = se_a_water_model()
+    model["descriptor"] = deepcopy(descriptor)
+    model["spin"] = {"use_spin": ["O"], "virtual_scale": 0.4}
+    config = _paired_config(model, quantity)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        before = {p: p.detach().clone() for p in task.model.parameters()}
+        applied = trainer.train_step(task, 0).step_applied
+        assert applied == (quantity == "fm")
+        if not applied:
+            for parameter, value in before.items():
+                assert parameter not in trainer.optimizer.state
+                assert torch.equal(parameter, value)
+            return
+        nets = task.model.atomic_model.fitting_net.nets
+        assert nets[0].layers[0].w.grad.abs().max() > 0
+        for net in list(nets)[1:]:
+            assert all(p not in trainer.optimizer.state for p in net.parameters())
+
+
+@pytest.mark.parametrize("quantity", ["fr", "v", "fm"])
+def test_paired_hybrid_cutoff(water: dict, quantity: str) -> None:
+    """Only the short-range child sees the 1 Å virtual O-H interaction."""
+    _create_small_system("data", natoms_o=1, natoms_h=1, nframes=1)
+    np.save("data/set.000/box.npy", (np.eye(3) * 10).reshape(1, 9))
+    np.save("data/set.000/coord.npy", [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]])
+    np.save("data/set.000/spin.npy", [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    np.save("data/set.000/force_mag.npy", np.ones((1, 6)))
+    model = se_a_water_model()
+    short = dict(model["descriptor"], rcut=1.5, exclude_types=[[0, 2]])
+    long = dict(short, rcut=3.0, exclude_types=[[0, 1], [1, 2], [0, 2]])
+    model["descriptor"] = {"type": "hybrid", "list": [short, long]}
+    model["spin"] = {"use_spin": ["O"], "virtual_scale": 1.0}
+    config = _paired_config(model, quantity)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        weight = task.model.atomic_model.fitting_net.nets[1].layers[0].w
+        before = weight.detach().clone()
+        assert trainer.train_step(task, 0).step_applied
+        assert weight.grad.abs().max() > 0
+        assert not torch.equal(weight, before)
+
+
+def test_self_image_virial_selection(water: dict) -> None:
+    """A periodic self-image responds only in the virial-labeled frame."""
+    oxygen, hydrogen = (training_frame(1, seed) for seed in (0, 1))
+    oxygen.update(atom_numbs=[1, 0], atom_types=training_array(np.array([0])))
+    del hydrogen["forces"]
+    hydrogen["virials"] = training_array(np.eye(3))
+    for frame in (oxygen, hydrogen):
+        frame["cells"] = training_array(np.eye(3) * 2.0)
+    write_mixed_lmdb("data.lmdb", [1, 1], [oxygen, hydrogen])
+    model = se_a_water_model()
+    model["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    config = _decay_config(model, force=True)
+    config["training"]["training_data"].update(systems="data.lmdb", batch_size=2)
+    config["loss"].update(start_pref_v=1.0, limit_pref_v=1.0)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        nets = task.model.atomic_model.fitting_net.nets
+        assert trainer.train_step(task, 0).step_applied
+        assert all(p not in trainer.optimizer.state for p in nets[0].parameters())
+        assert nets[1].layers[0].w.grad.abs().max() > 0
 
 
 @pytest.mark.usefixtures("deterministic_reductions")

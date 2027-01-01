@@ -159,9 +159,10 @@ void run(const char* path) {
   int count;
   check(cudaGetDeviceCount(&count));
   check(cudaSetDevice(0));
-  Stream producer, reader;
+  Stream producer, reader, alternate;
   const DP_Stream submit{device, producer.handle};
   const DP_Stream consume{device, reader.handle};
+  const DP_Stream other_producer{device, alternate.handle};
 
   Buffer<double, 9> positions, cell, forces, initial, updated;
   Buffer<int64_t, 3> types;
@@ -253,7 +254,8 @@ void run(const char* path) {
     call.stream = &submit;
   }
   // Exercise both a stream change and repeated submissions on one stream.
-  for (const auto* stream : {&consume, &consume, &submit, &submit, &submit}) {
+  for (const auto* stream :
+       {&other_producer, &other_producer, &submit, &submit, &submit}) {
     call.stream = stream;
     auto warmup = session.evaluate(call);
     warmup.release();
@@ -283,6 +285,9 @@ void run(const char* path) {
   check(cudaMemcpyAsync(positions.data, initial.data, sizeof(xyz),
                         cudaMemcpyDeviceToDevice, producer.handle));
   auto first = session.submit(call);
+  // The alternate producer needs the initial coordinates, independently
+  // of the reader that copies the first result.
+  first.wait(&other_producer);
 
   if (production) {
     first.wait(&consume);
@@ -321,10 +326,12 @@ void run(const char* path) {
   }
   first.release(&consume);
 
+  // Switch producers while the first read is gated.
   // A failed release leaves the result in scope. During stack unwinding
   // its destructor must retain the storage through the queued read, even
   // after a host wait for production.
   const DP_Stream wrong{{DP_CUDA, 1}, reader.handle};
+  call.stream = &other_producer;
   try {
     auto pending = session.submit(call);
     pending.wait(&consume);
@@ -337,6 +344,7 @@ void run(const char* path) {
   } catch (const deepmd::Error& error) {
     require(error.status == DP_INVALID_ARGUMENT, "Unexpected release error.");
   }
+  call.stream = &submit;
   check(cudaMemcpyAsync(positions.data, updated.data, sizeof(xyz),
                         cudaMemcpyDeviceToDevice, producer.handle));
   outputs[1].values_buffer = &force_buffer;
@@ -358,6 +366,7 @@ void run(const char* path) {
   session.close();
   outstanding.open = true;
   require(!outstanding.timeout, "Session close waited for a retained result.");
+  check(cudaStreamSynchronize(reader.handle));
   const auto force = second.get_output("force");
   require(force.values.data == forces.data && force.valid &&
               force.valid->data == mask.data,

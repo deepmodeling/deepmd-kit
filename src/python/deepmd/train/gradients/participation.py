@@ -16,10 +16,14 @@ from deepmd.dpmodel.composition.evaluation.participation import (
     learned_contributors,
     learned_neighborhoods,
     parameter_types,
+    response_graphs,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     apply_pair_exclusion,
     frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    site_indices,
 )
 from deepmd.dpmodel.nn.experts.routing import (
     element_frames,
@@ -28,6 +32,9 @@ from deepmd.dpmodel.nn.experts.routing import (
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
+    )
+    from deepmd.dpmodel.neighbor.local.virtual_sites import (
+        SiteIndex,
     )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
@@ -39,12 +46,38 @@ class _Sites:
 
     def __init__(self, types: torch.Tensor, n_node: torch.Tensor | None) -> None:
         self.types = types
+        self.pairs: SiteIndex | None = None
+        self.magnetic: torch.Tensor | None = None
         self.frames = len(types) if n_node is None else len(n_node)
         self.frame_id = (
             None
             if n_node is None
             else frame_id_from_n_node(n_node, n_total=types.numel())
         )
+
+    @classmethod
+    def paired(
+        cls,
+        batch: BatchGraph,
+        scale: torch.Tensor,
+        positions: dict[str, torch.Tensor | bool],
+    ) -> _Sites:
+        """Bind site edges to their physical owners in each complete frame."""
+        graph = batch.graph
+        layout = cls(batch.atype, graph.n_node)
+        pairs = site_indices(graph.n_node // 2, None, batch.atype.numel() // 2)
+        layout.pairs = pairs
+        if "force_mag" in positions:
+            physical = batch.atype[pairs.real]
+            moving = (physical >= 0) & (scale[physical] != 0)
+            observed = layout.site_mask(positions["force_mag"])
+            layout.magnetic = pairs.is_virtual & moving[pairs.owner] & observed
+        return layout
+
+    def site_mask(self, mask: torch.Tensor | bool) -> torch.Tensor | bool:
+        if self.pairs is None or isinstance(mask, bool) or mask.ndim == 0:
+            return mask
+        return mask.flatten()[self.pairs.owner]
 
     def expand(self, frames: torch.Tensor | bool) -> torch.Tensor | bool:
         """Broadcast one selection per frame to its sites."""
@@ -88,12 +121,18 @@ class _Sites:
                 direct |= mask
             return direct, direct
         direct |= self.expand(positions.get("energy", False))
-        direct |= positions.get("atom_energy", False)
+        direct |= self.site_mask(positions.get("atom_energy", False))
+        if self.pairs is not None:
+            direct &= ~self.pairs.is_virtual
         responses = torch.zeros_like(direct)
         for name in ("virial", "hessian"):
             responses |= self.expand(positions.get(name, False))
-        for name in ("force", "force_mag", "hvp"):
-            responses |= positions.get(name, False)
+        for name in ("force", "hvp"):
+            responses |= self.site_mask(positions.get(name, False))
+        if self.pairs is None:
+            responses |= positions.get("force_mag", False)
+        elif self.magnetic is not None:
+            responses |= self.magnetic
         return direct, responses
 
     def switch_centers(
@@ -105,16 +144,46 @@ class _Sites:
     ) -> torch.Tensor:
         """Differentiate coefficients on their own edges, independently of child edges."""
         selected = torch.zeros_like(responses)
-        observed = batch.nodes(responses.flatten())
         for graph, varying in switches:
             src, dst = graph.edge_index
-            incident = graph.edge_mask & (observed[src] | observed[dst])
-            if "virial" not in positions:
-                incident &= src != dst
-            reached = observed.new_zeros(observed.numel() + 1)
+            if batch.node_index is not None:
+                src, dst = batch.node_index[src], batch.node_index[dst]
+            incident = graph.edge_mask & self.incident_edges(
+                graph, src, dst, responses.flatten(), positions
+            )
+            reached = responses.new_zeros(responses.numel() + 1)
             reached[dst.masked_fill(~incident, -1)] = True
-            selected |= self.restore(varying & reached[:-1], batch)
+            selected |= self.restore(varying, batch) & reached[:-1].view_as(responses)
         return selected
+
+    def incident_edges(
+        self,
+        graph: NeighborGraph,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        observed: torch.Tensor,
+        positions: dict[str, torch.Tensor | bool],
+    ) -> torch.Tensor:
+        """Select edges whose relative displacement varies under supervision."""
+        incident = observed[src] | observed[dst]
+        strain = self.expand(positions.get("virial", False))
+        if isinstance(strain, torch.Tensor) and strain.ndim:
+            strain = strain.expand_as(self.types).flatten()[dst]
+        if self.pairs is None:
+            return incident & ((src != dst) | strain)
+
+        # Common translation cancels between partners. Only virtual
+        # endpoints follow a spin variation, even at zero moment.
+        owner = self.pairs.owner
+        incident &= owner[src] != owner[dst]
+        if self.magnetic is not None:
+            incident |= (src != dst) & (self.magnetic[src] | self.magnetic[dst])
+        if "virial" in positions:
+            # Fixed moments leave only the physical image displacement.
+            selection = graph.selection
+            assert selection is not None and selection.displacements is not None
+            incident |= strain & selection.displacements.ne(0).any(dim=1)
+        return incident
 
     def response_centers(
         self,
@@ -133,25 +202,24 @@ class _Sites:
         """
         if term.has_long_range():
             return self.expand(self.collapse(responses))
-        src, dst = graph.edge_index
-        if batch.node_index is not None:
-            src, dst = batch.node_index[src], batch.node_index[dst]
         observed = responses.flatten()
-        incident = observed[src] | observed[dst]
-        if "virial" not in positions:
-            incident &= src != dst
-        distance2 = graph.edge_vec.square().sum(dim=1)
         centers = torch.zeros_like(observed)
-        for descriptor in term.descriptor.iter_leaf_descriptors():
-            layers = descriptor.response_layers(graph, types)
+        for descriptor, child in response_graphs(
+            term.descriptor, graph, paired=self.pairs is not None
+        ):
+            layers = descriptor.response_layers(child, types)
             if layers is None:
                 return self.expand(self.collapse(responses))
-            valid, cutoffs = layers
+            src, dst = child.edge_index
+            if batch.node_index is not None:
+                src, dst = batch.node_index[src], batch.node_index[dst]
+            incident = self.incident_edges(child, src, dst, observed, positions)
             affected = torch.zeros_like(responses)
-            affected |= positions.get("force_mag", False)
+            if self.pairs is None:
+                affected |= positions.get("force_mag", False)
             affected = affected.flatten()
-            for radius in cutoffs:
-                active = valid & (distance2 < radius**2) & (incident | affected[src])
+            for valid in layers:
+                active = valid & (incident | affected[src])
                 reached = affected.new_zeros(affected.numel() + 1)
                 reached[dst.masked_fill(~active, -1)] = True
                 affected |= reached[:-1]
@@ -163,7 +231,10 @@ class _Dependencies:
     """Keep value and response paths separate until each term has selected sites."""
 
     def __init__(self, model: torch.nn.Module) -> None:
-        names = model.get_type_map()
+        names = model.atomic_model.get_type_map()
+        self.virtual_scale = (
+            model.virtual_scale_mask if model.site_offsets is not None else None
+        )
         terms = tuple(learned_contributors(model.atomic_model))
         self.terms = [term for term, _, _ in terms]
         self.variable = any(variable for _, _, variable in terms)
@@ -379,11 +450,19 @@ class ElementRows:
         local_count = readout.count + (self.count if flags is None else 0)
         local = types.new_zeros(local_count, dtype=torch.uint8)
         rows = local[readout.count :] if flags is None else flags
-        layout = _Sites(types, n_node)
+        if readout.virtual_scale is not None:
+            assert geometries
+            layout = _Sites.paired(geometries[0], readout.virtual_scale, positions)
+        else:
+            layout = _Sites(types, n_node)
         # The first evaluation is the undisplaced frame. Finite differences
         # supervise HVP only on the two sides of each probe direction.
         evaluations = geometries or (None,)
         for index, batch in enumerate(evaluations):
+            if layout.pairs is not None:
+                # The selection already follows the graph's site order.
+                assert batch is not None
+                batch = batch._replace(node_index=None)
             observed = positions
             if len(evaluations) > 1:
                 observed = {
@@ -418,8 +497,8 @@ class ElementRows:
                 selections[term] = value, derivative
                 if readout.count:
                     present = local[: readout.count].view(-1, 2, readout.width)
-                    present[term, 0, types.masked_fill(~value, -1)] = 1
-                    present[term, 1, types.masked_fill(~derivative, -1)] = 1
+                    for kind, mask in enumerate((value, derivative)):
+                        present[term, kind, layout.types.masked_fill(~mask, -1)] = 1
             if key in self._lookups:
                 self._mark_rows(
                     rows, key, layout, selections, observed, draws, batch, neighborhoods

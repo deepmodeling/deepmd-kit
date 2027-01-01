@@ -7,6 +7,7 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -25,6 +26,9 @@ from deepmd.dpmodel.composition.terms.switch import (
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    site_selection,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -34,12 +38,32 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.composition.terms.site import (
         BaseAtomicModel,
     )
+    from deepmd.dpmodel.descriptor.representation.backbone import (
+        BaseDescriptor,
+    )
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
     from deepmd.tensors.array_api import (
         Array,
     )
+
+
+def response_graphs(
+    descriptor: BaseDescriptor, graph: NeighborGraph, *, paired: bool
+) -> Iterator[tuple[BaseDescriptor, NeighborGraph]]:
+    """Select child edges by site distance while preserving physical image shifts."""
+    if not paired:
+        yield from descriptor.leaf_graphs(graph)
+        return
+    selection = graph.selection
+    assert selection is not None
+    sites = replace(site_selection(graph), strain_vectors=selection.displacements)
+    for leaf, child in descriptor.leaf_graphs(replace(graph, selection=sites)):
+        rows = child.selection
+        assert rows is not None
+        physical = replace(rows, displacements=rows.strain_vectors, strain_vectors=None)
+        yield leaf, replace(child, selection=physical)
 
 
 def learned_neighborhoods(
@@ -128,7 +152,8 @@ def element_banks(model: Any) -> list[ElementBank]:
     Only the slot indices change order. Bank rows retain their slot order.
     Extra types in a child have no physical rows in the parent input.
     """
-    type_map = model.get_type_map()
+    # The backbone consumes both real and virtual types in a paired graph.
+    type_map = model.atomic_model.get_type_map()
     found = []
     for term, (atomic_model, included, _) in enumerate(
         learned_contributors(model.atomic_model)

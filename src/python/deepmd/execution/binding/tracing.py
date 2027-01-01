@@ -34,6 +34,9 @@ from deepmd.dpmodel.neighbor.environment.contact_clamp import (
 from deepmd.dpmodel.nn.layers.network import (
     layer_operations,
 )
+from deepmd.execution.binding.evaluator import (
+    select_values,
+)
 from deepmd.execution.binding.samples import (
     build_graph_sample,
 )
@@ -41,6 +44,9 @@ from deepmd.execution.compile.capture import (
     TensorProgram,
     has_module_hooks,
     topology_inputs,
+)
+from deepmd.execution.compile.fx import (
+    stop_gradient,
 )
 from deepmd.execution.compile.state import (
     StateSlot,
@@ -59,6 +65,9 @@ from deepmd.execution.kernels.matching.compact import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.composition.evaluation.computation import (
+        DirectValues,
+    )
     from deepmd.dpmodel.neighbor.topology.requirements import (
         Topology,
     )
@@ -373,6 +382,11 @@ def model_program(
                 n_global=n_global,
                 input_precision=input_precision,
             )
+            if call.gradients is not None and torch.is_grad_enabled():
+                result = {
+                    name: value if name in call.gradients else stop_gradient(value)
+                    for name, value in result.items()
+                }
             if compute_hessian:
                 return result, result.pop("hvp").squeeze(-1)
             return result
@@ -394,21 +408,46 @@ def compile_callable(evaluate: "Evaluator") -> "Evaluator":
     )
 
     if evaluate.plan is None:
-        if evaluate.responses.source is not None:
-            from deepmd.execution.response.differentiate import (
-                frame_response,
+        from deepmd.execution.response.differentiate import (
+            frame_response,
+        )
+
+        request = evaluate.request
+        responses = evaluate.responses
+        differentiate = responses.source is not None
+        operation = frame_response if differentiate else evaluate.computation.compute
+        outputs = tuple(
+            name
+            for name in request.outputs
+            if request.step is None or name != responses.hvp
+        )
+
+        def program(*args: Any, **kwargs: Any) -> "DirectValues":
+            values = operation(*args, **kwargs)
+            if differentiate and not kwargs["center"]:
+                # Displaced forces supply the finite-difference HVP outside the trace.
+                return values
+            # AOTAutograd supplies zero cotangents for unused differentiable
+            # returns. Exclude internal sources and stop unrequested gradients
+            # before it records dependencies on otherwise unused parameters.
+            return replace(
+                values,
+                outputs=select_values(
+                    values.outputs, outputs, request.parameter_gradients
+                ),
+                features=select_values(
+                    values.features, request.features, request.feature_gradients
+                ),
             )
 
+        compiled = torch.compile(program, fullgraph=True, isolate_recompiles=True)
+        if differentiate:
             # An already compiled energy would require a double backward
             # for force supervision. Trace its internal pullbacks first.
-            program = torch.compile(
-                frame_response, fullgraph=True, isolate_recompiles=True
-            )
             trace_gradients = torch._dynamo.config.patch(trace_autograd_ops=True)
-            return replace(evaluate, frame_program=trace_gradients(program))
-        compute = torch.compile(evaluate.computation.compute, fullgraph=True)
+            return replace(evaluate, frame_program=trace_gradients(compiled))
         return replace(
             evaluate,
-            computation=replace(evaluate.computation, compute=compute),
+            computation=replace(evaluate.computation, compute=compiled),
         )
     return replace(evaluate, executor=ModelExecutor(evaluate.model))

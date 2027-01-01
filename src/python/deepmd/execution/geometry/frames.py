@@ -147,6 +147,8 @@ class GraphCall(NamedTuple):
     mask_only: bool = False
     sites: Callable | None = None
     observe: Callable | None = None
+    # An unrestricted pullback shares its trace with a direct graph call.
+    gradients: frozenset[str] | None = None
 
     @classmethod
     def from_model(
@@ -217,10 +219,18 @@ def graph_plan(evaluate: "Evaluator", sites: Callable) -> GraphPlan:
         or (needs.hvp is not None and request.step is None),
     )
     keys = direct.union(model.responses[name].kind for name in names - direct)
+    gradients = frozenset(
+        name if name in direct else model.responses[name].kind
+        for name in request.parameter_gradients
+    )
     if fields.magnetic:
         keys = keys | {"mask_mag"}
     if request.step is not None:
         keys = keys - {"hvp"}
+        gradients = gradients - {"hvp"}
+    # The compiled graph returns a force pullback for each Hessian direction.
+    if "hessian" in gradients:
+        gradients = (gradients - {"hessian"}) | {"hvp"}
     center = GraphCall(
         model,
         keys,
@@ -228,6 +238,7 @@ def graph_plan(evaluate: "Evaluator", sites: Callable) -> GraphPlan:
         mask_only=not needs.center,
         sites=sites,
         observe=evaluate.computation.observe_contacts,
+        gradients=None if gradients == keys else gradients,
     )
     displaced = None
     if request.step is not None:
@@ -244,6 +255,7 @@ def graph_plan(evaluate: "Evaluator", sites: Callable) -> GraphPlan:
                 second=False,
             ),
             sites=sites,
+            gradients=None if needs.hvp in request.parameter_gradients else frozenset(),
         )
     return GraphPlan(model, names, center, displaced)
 
@@ -581,8 +593,6 @@ def _prepare_batch(
     # A displaced frame can change the edge set. An outer potential needs
     # the selected geometry on its autograd tape.
     if batch is None or displaced or batch.requires_rebuild(positions, cells, grid):
-        if method is None and neighbor_list is None:
-            method = getattr(model, "neighbor_graph_method", None)
         batch = build_batch_graph(
             model,
             method,

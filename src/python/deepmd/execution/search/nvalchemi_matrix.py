@@ -24,11 +24,10 @@ from deepmd.dpmodel.neighbor.local.selection import (
 )
 from deepmd.execution.geometry.candidates import (
     ImageCandidates,
+    full_image_graph,
+    image_edges,
     image_search_radius,
-    neighbor_graph_from_ijs,
-)
-from deepmd.execution.geometry.csr import (
-    order_full_neighbors,
+    search_tensors,
 )
 from deepmd.execution.search.nvalchemi_availability import (
     input_device_context,
@@ -229,11 +228,11 @@ def nv_search_matrix(
     nf = coord.shape[0]
     cell = None
     if box is not None:
-        cell = box.reshape(nf, 3, 3).to(device=device, dtype=coord.dtype)
+        cell = box.reshape(nf, 3, 3).to(device=device)
         coord = normalize_coord(coord, cell)
 
     matrix, counts, shifts = _wrapped_matrix(
-        coord, cell, rcut, start_capacity, node_index
+        *search_tensors(coord, cell), rcut, start_capacity, node_index
     )
     return coord, cell, matrix, counts, shifts
 
@@ -446,39 +445,27 @@ def build_neighbor_graph_nv(
         # and width are known without a device reduction.
         if node_index.numel() == atype_flat.numel():
             node_index = None
+        radius = image_search_radius(rcut, coord.dtype, box)
         coord, cell, matrix, counts, shifts = nv_search_matrix(
-            coord, box, rcut, node_index=node_index
+            coord, box, radius, node_index=node_index
         )
-        # Use the search images on the original rectangular batch.
-        center_local, src_local, shift, frame_idx = nv_matrix_to_ijs(
-            matrix, counts, shifts, nloc, node_index=node_index
-        )
+        dst, src, shift = neighbor_matrix_edges(matrix, counts, shifts, node_index)
     else:
-        center_local = src_local = frame_idx = node_index
+        dst = src = node_index
         shift = node_index.reshape(0, 3)
-        cell = None if box is None else box.to(coord)
-
-    graph = neighbor_graph_from_ijs(
-        center_local,
-        src_local,
-        shift,
-        coord,
-        cell,
-        frame_idx,
-        torch.full((nf,), nloc, dtype=torch.int64, device=device),
-        layout=layout,
+        cell = None if box is None else box.reshape(nf, 3, 3)
+    edges = image_edges(coord, cell, dst, src, shift)
+    graph = full_image_graph(
+        rcut, atype_flat.reshape(nf, nloc), cell, edges, layout=layout
     )
-    # Matrix rows and the real-atom indices used to lift their endpoints
-    # both ascend in frame-major order.
     return finalize_neighbor_graph(
-        order_full_neighbors(graph, nf * nloc),
+        graph,
         nf * nloc,
         atype=atype_flat,
         pair_excl=pair_excl,
         compact=compact,
         with_csr=with_csr,
-        canonicalize=canonicalize,
-        destination_sorted=True,
+        canonicalize=canonicalize or (with_csr and pair_excl is None),
     )
 
 

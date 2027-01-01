@@ -420,6 +420,11 @@ class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
         )
         self.sel_cumsum = [0, *np.cumsum(sel).tolist()]
 
+    def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
+        """Only occupied slots have a coordinate path after normalization."""
+        selected = ordered_type_mask(graph, atype, self.sel)
+        return self._response_masks(graph, atype, self.emask, (self.rcut,), selected)
+
     def supports_ranked_neighbors(self) -> bool:
         """Evaluate distance-ranked species slots within the cutoff."""
         return True
@@ -586,15 +591,6 @@ class RadialEmbeddingSE(SpeciesSE):
     """SE-A and SE-R embed radial inputs indexed by neighbor or center-neighbor type."""
 
     type_one_side: bool
-
-    def response_layers(
-        self, graph: NeighborGraph, atype: Array
-    ) -> tuple[Array, tuple[float, ...]]:
-        """Only occupied slots have a coordinate path after normalization."""
-        keep = ordered_type_mask(graph, atype, self.sel)
-        if self.emask.excluded_pair_count:
-            keep = keep & self.emask.edge_keep_mask(graph.edge_index, atype)
-        return keep, (self.rcut,)
 
     def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
         """Select by center, including the normalized vacant rows of each slot block."""

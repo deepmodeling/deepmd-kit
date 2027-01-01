@@ -21,10 +21,6 @@ from typing import (
 
 import torch
 
-from deepmd.atomistic.quantities import (
-    ModelOutputs,
-)
-
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
@@ -179,17 +175,42 @@ def exchange_rules(outputs: tuple[str, ...]) -> dict[str, str]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class DomainShares:
+    """Local tensors before reduction, with owned or full rows per quantity."""
+
+    values: dict[str, torch.Tensor]
+    validity: dict[str, torch.Tensor]
+    rules: Mapping[str, str]
+
+    @classmethod
+    def from_local(
+        cls,
+        values: dict[str, torch.Tensor],
+        validity: dict[str, torch.Tensor],
+        owned: int,
+    ) -> DomainShares:
+        """Take ownership of the local dictionaries and retain only needed rows."""
+        rules = exchange_rules(tuple(values))
+        # Direct outputs belong to centers. Endpoint contributions retain
+        # copies until the reverse transfer reaches the corresponding owners.
+        for name in values.keys() - rules.keys():
+            values[name] = values[name][:, :owned]
+            if name in validity:
+                validity[name] = validity[name][:, :owned]
+        return cls(values, validity, rules)
+
+
 def return_outputs(
-    values: ModelOutputs,
-    rules: Mapping[str, str],
+    shares: DomainShares,
     owned: int,
     partition: Partition,
-) -> ModelOutputs:
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """Return each endpoint contribution once, and replicate each frame sum."""
     result = {}
     validity = {}
-    for name, value in values.items():
-        operation = rules.get(name)
+    for name, value in shares.values.items():
+        operation = shares.rules.get(name)
         if operation == "frame_sum":
             result[name] = frame_sum(value, partition)
             continue
@@ -199,6 +220,6 @@ def return_outputs(
             owners = value[:, :owned]
             value = owners + received.reshape(owners.shape)
         result[name] = value
-        if (mask := values.validity_mask(name)) is not None:
+        if (mask := shares.validity.get(name)) is not None:
             validity[name] = mask[:, :owned]
-    return ModelOutputs(result, values.specs, validity)
+    return result, validity

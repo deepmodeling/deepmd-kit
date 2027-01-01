@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         ModelExecutor,
     )
     from deepmd.execution.exchange.rows import (
+        DomainShares,
         Partition,
     )
     from deepmd.execution.geometry.batch import (
@@ -111,6 +112,16 @@ def _detach(value: Output) -> Output:
     if isinstance(value, tuple):
         return tuple(block.detach() for block in value)
     return value.detach()
+
+
+def select_values(
+    values: dict[str, Output], names: tuple[str, ...], gradients: tuple[str, ...]
+) -> dict[str, Output]:
+    """Expose only requested quantities and their selected outer derivatives."""
+    return {
+        name: values[name] if name in gradients else _detach(values[name])
+        for name in names
+    }
 
 
 def supports_ragged_batches(model: Model) -> bool:
@@ -351,7 +362,6 @@ class Evaluator:
         if partition is not None:
             from deepmd.execution.exchange.rows import (
                 FeatureExchange,
-                exchange_rules,
                 return_outputs,
             )
 
@@ -388,9 +398,8 @@ class Evaluator:
             )
         if partition is None:
             return results
-        return return_outputs(
-            results, exchange_rules(self.request.outputs), exchange.owned, partition
-        )
+        outputs, validity = return_outputs(results, exchange.owned, partition)
+        return ModelOutputs(outputs, self.model.output_specs, validity)
 
     def _local(
         self,
@@ -405,7 +414,7 @@ class Evaluator:
         image_shifts: torch.Tensor | None = None,
         stable_ids: torch.Tensor | None = None,
         exchange: FrameExchange | None = None,
-    ) -> ModelOutputs | Prediction:
+    ) -> ModelOutputs | Prediction | DomainShares:
         """Compute a local share including unreturned endpoint contributions."""
         from deepmd.execution.response.differentiate import (
             evaluate,
@@ -501,23 +510,29 @@ class Evaluator:
             geometries=geometries,
             mat_draws=mat_draws,
         )
-        if exchange is not None and "atom_energy" in self.request.outputs:
-            for fields in (values.outputs, values.output_validity):
-                fields["atom_energy"] = fields["atom_energy"][:, : exchange.owned]
         if self.request.outputs:
+            selected_outputs = select_values(
+                values.outputs,
+                self.request.outputs,
+                self.request.parameter_gradients,
+            )
+            validity = {
+                name: values.output_validity[name]
+                for name in self.request.outputs
+                if name in values.output_validity
+            }
+            if exchange is not None:
+                from deepmd.execution.exchange.rows import (
+                    DomainShares,
+                )
+
+                return DomainShares.from_local(
+                    selected_outputs, validity, exchange.owned
+                )
             outputs = ModelOutputs(
-                {
-                    name: values.outputs[name]
-                    if name in self.request.parameter_gradients
-                    else _detach(values.outputs[name])
-                    for name in self.request.outputs
-                },
+                selected_outputs,
                 self.model.output_specs,
-                {
-                    name: values.output_validity[name]
-                    for name in self.request.outputs
-                    if name in values.output_validity
-                },
+                validity,
                 frames=frames,
                 real_atom_offsets=real_offsets,
                 contributions={
@@ -528,12 +543,11 @@ class Evaluator:
             )
         if self.request.features:
             features = ModelOutputs(
-                {
-                    name: values.features[name]
-                    if name in self.request.feature_gradients
-                    else _detach(values.features[name])
-                    for name in self.request.features
-                },
+                select_values(
+                    values.features,
+                    self.request.features,
+                    self.request.feature_gradients,
+                ),
                 self.model.feature_specs,
                 values.feature_validity,
                 contributions=values.feature_contributions,
@@ -708,6 +722,11 @@ def bind(
         return evaluator
     packed = evaluator.frame_requirements.layout == "packed"
     if evaluator.computation.neighborhood is not None:
+        from deepmd.execution.search.method import (
+            requested_graph_method,
+        )
+
+        graph_method = requested_graph_method(model, graph_method)
         compact = graph_method is not None or compile or packed
         sites = evaluator.compact_sites if compact else None
         if sites is not None:
@@ -729,7 +748,7 @@ def bind(
                 bind_search,
             )
 
-            method = graph_method or ("auto" if compile else None)
+            method = "auto" if compile and graph_method is None else graph_method
             evaluator = bind_search(
                 replace(evaluator, graph_method=method), method=method
             )

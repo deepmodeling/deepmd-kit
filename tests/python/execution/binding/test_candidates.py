@@ -18,6 +18,9 @@ from deepmd.execution.binding.entry import (
     verification_frames,
     verification_neighbors,
 )
+from deepmd.execution.exchange.domain import (
+    SamplePartition,
+)
 from deepmd.execution.geometry.candidates import (
     build_candidates,
     with_candidates,
@@ -72,6 +75,35 @@ def test_reciprocal_cell_precision(monkeypatch: pytest.MonkeyPatch) -> None:
         evaluate.prepare_graph(
             AtomicFrames(positions, types, pbc=True, cell=cell.float())
         )
+
+
+def test_domain_returns_owned_rows() -> None:
+    """A copied endpoint contributes to its owner without adding a center."""
+    model = build(model_params()).to(DEVICE).eval()
+    request = execution.Request(
+        ("energy", "atom_energy", "force", "virial", "atom_virial")
+    )
+    positions = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.9, 0.1, 0.0], [1.0, 0.0, 0.0]]],
+        device=DEVICE,
+        dtype=torch.float64,
+    )
+    types = torch.tensor([[0, 1, -1]], device=DEVICE)
+    whole = execution.bind(model, request, execution.Target(DEVICE))
+    expected = whole(AtomicFrames(positions, types))
+    domain = execution.bind(model, request, execution.Target(DEVICE, "domain"))
+    ids = types.new_tensor([0, 1, 2, 0])
+    actual = domain(
+        AtomicFrames(positions[:, ids], types[:, ids]),
+        offsets=types.new_tensor([0, 1, 2, 2]),
+        source=types.new_tensor([1, 3]),
+        image_shifts=types.new_zeros((2, 3)),
+        stable_ids=ids[None],
+        partition=SamplePartition(3),
+    )
+    for name in request.outputs:
+        torch.testing.assert_close(actual[name], expected[name])
+        torch.testing.assert_close(actual.valid(name), expected.valid(name))
 
 
 def test_periodic_candidates() -> None:

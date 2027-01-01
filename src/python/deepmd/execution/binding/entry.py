@@ -295,6 +295,11 @@ def _compile(
             inputs["exchange"] = DomainProgram(
                 inputs["offsets"].shape[0] - 1, positions.shape[1]
             )
+            shares = evaluate._local(batch, **inputs)
+            return {
+                **shares.values,
+                **{f"valid:{name}": mask for name, mask in shares.validity.items()},
+            }
         outputs = evaluate._local(batch, **inputs)
         masks = {
             f"valid:{name}": mask

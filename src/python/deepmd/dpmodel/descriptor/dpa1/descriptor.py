@@ -280,16 +280,6 @@ class DescrptDPA1(AttentionDescriptor):
         self.geo_compress = False
         self.compress = False
 
-    def response_layers(
-        self, graph: NeighborGraph, atype: Array
-    ) -> tuple[Array, tuple[float, ...]]:
-        """Attention mixes neighbors only within the same center."""
-        keep = graph.edge_mask
-        exclusions = self.se_atten.emask
-        if exclusions.excluded_pair_count:
-            keep = keep & exclusions.edge_keep_mask(graph.edge_index, atype)
-        return keep, (self.get_rcut(),)
-
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
         return self.se_atten.get_rcut()
