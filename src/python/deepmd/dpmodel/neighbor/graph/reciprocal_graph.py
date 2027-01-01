@@ -32,6 +32,7 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
+    inverse_cell,
 )
 
 if TYPE_CHECKING:
@@ -303,28 +304,30 @@ def _enumerate_grid(bounds: np.ndarray) -> np.ndarray:
 
 K_BLOCK = 128
 """Wave numbers per block of a row of a :class:`KGrid`."""
-# A guard point carries a nonzero wave number, whose kernel transform stays
-# finite, and no weight.
-_GUARD_K = (1e-6, 0.0, 0.0)
+# The kernel transform is singular at zero. Padding uses a nonzero
+# lattice index with zero spectral weight.
+_GUARD_MODE = (1, 0, 0)
 # Padding keeps the block and nonempty slot axes independently dynamic.
 _MIN_ENTRIES = 2
 
 
 def _k_blocks(rows: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
-    """Lay the wave numbers of every frame out in blocks, padded with guard points.
+    """Lay the integer lattice indices out in blocks, padded with guard points.
 
-    Returns the wave numbers with shape ``(nf, nb, K_BLOCK, 3)`` and their
+    Returns the indices with shape ``(nf, nb, K_BLOCK, 3)`` and their
     mask with shape ``(nf, nb, K_BLOCK)``.
     """
     longest = max([row.shape[0] for row in rows], default=0)
     blocks = max(-(-longest // K_BLOCK), _MIN_ENTRIES)
-    vec = np.tile(np.asarray(_GUARD_K), (len(rows), blocks * K_BLOCK, 1))
+    modes = np.tile(
+        np.asarray(_GUARD_MODE, dtype=np.float64), (len(rows), blocks * K_BLOCK, 1)
+    )
     mask = np.zeros((len(rows), blocks * K_BLOCK), dtype=bool)
     for f, row in enumerate(rows):
-        vec[f, : row.shape[0]] = row
+        modes[f, : row.shape[0]] = row
         mask[f, : row.shape[0]] = True
     return (
-        vec.reshape(len(rows), blocks, K_BLOCK, 3),
+        modes.reshape(len(rows), blocks, K_BLOCK, 3),
         mask.reshape(len(rows), blocks, K_BLOCK),
     )
 
@@ -339,15 +342,21 @@ def _frame_slots(n_node: Array) -> np.ndarray:
 
 
 def _k_grid(
-    box: Array, vec: np.ndarray, mask: np.ndarray, slot: np.ndarray, coord: Array
+    box: Array, modes: np.ndarray, mask: np.ndarray, slot: np.ndarray, coord: Array
 ) -> KGrid:
     xp = array_api_compat.array_namespace(box)
     device = array_api_compat.device(box)
+    # Only the integer selection is discrete. Both the reciprocal lattice
+    # and the volume must follow a deformation of the supplied cell.
+    basis = 2.0 * math.pi * inverse_cell(xp.astype(box, xp.float64, copy=False))
+    vec = xp.matmul(
+        xp.asarray(modes, device=device), xp.matrix_transpose(basis)[:, None]
+    )
     # Padded slots gather node zero, which requires a nonempty node axis.
     if coord.shape[0] == 0:
         slot = slot[:, :0]
     return KGrid(
-        vec=xp.astype(xp.asarray(vec, device=device), box.dtype),
+        vec=xp.astype(vec, box.dtype, copy=False),
         mask=xp.asarray(mask, device=device),
         slot=xp.asarray(slot, device=device),
         volume=xp.astype(cell_volume(box), box.dtype),
@@ -356,10 +365,11 @@ def _k_grid(
     )
 
 
-def _wave_vectors(cells: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    """Use the same contraction on the cutoff sphere for both grid layouts."""
+def _within_cutoff(cells: np.ndarray, grid: np.ndarray, k_max: float) -> np.ndarray:
+    """Use the same host contraction on the cutoff sphere for both grid layouts."""
     reciprocal = 2.0 * math.pi * np.linalg.inv(cells)
-    return np.einsum("jm,...dm->...jd", grid.astype(np.float64), reciprocal)
+    k = np.einsum("jm,...dm->...jd", grid.astype(np.float64), reciprocal)
+    return np.sum(k * k, axis=-1) <= k_max * k_max
 
 
 def build_k_grid(box: Array, k_max: float, coord: Array, n_node: Array) -> KGrid:
@@ -397,10 +407,10 @@ def build_k_grid(box: Array, k_max: float, coord: Array, n_node: Array) -> KGrid
     bounds = k_grid_bounds_of_cells(cells, k_max)
     rows = []
     for f, cell in enumerate(cells):
-        k = _wave_vectors(cell, enumerate_k_grid_bounds(bounds[f]))
-        rows.append(k[np.sum(k * k, axis=-1) <= k_max * k_max])
-    vec, mask = _k_blocks(rows)
-    return _k_grid(box, vec, mask, _frame_slots(n_node), coord)
+        modes = enumerate_k_grid_bounds(bounds[f])
+        rows.append(modes[_within_cutoff(cell, modes, k_max)])
+    modes, mask = _k_blocks(rows)
+    return _k_grid(box, modes, mask, _frame_slots(n_node), coord)
 
 
 def build_fixed_k_grid(
@@ -455,10 +465,10 @@ def build_fixed_k_grid(
             f"{np.ceil(limits[f]).astype(np.int64).tolist()} to guarantee coverage.",
             stacklevel=2,
         )
-    k = _wave_vectors(cells, n_grid)
-    vec, real = _k_blocks(list(k))
-    mask = real & (np.sum(vec * vec, axis=-1) <= k_max * k_max)
-    return _k_grid(box, vec, mask, _frame_slots(n_node), coord)
+    modes, mask = _k_blocks([n_grid] * len(cells))
+    active = mask.reshape(len(cells), mask.shape[1] * K_BLOCK)
+    active[:, : len(n_grid)] = _within_cutoff(cells, n_grid, k_max)
+    return _k_grid(box, modes, mask, _frame_slots(n_node), coord)
 
 
 def empty_k_grid(nf: int, coord: Array) -> KGrid:
@@ -466,9 +476,9 @@ def empty_k_grid(nf: int, coord: Array) -> KGrid:
     xp = array_api_compat.array_namespace(coord)
     device = array_api_compat.device(coord)
     eye = xp.tile(xp.eye(3, dtype=coord.dtype, device=device)[None, ...], (nf, 1, 1))
-    vec, mask = _k_blocks([np.zeros((0, 3), dtype=np.float64)] * nf)
+    modes, mask = _k_blocks([np.zeros((0, 3), dtype=np.float64)] * nf)
     return _k_grid(
-        eye, vec, mask, np.full((nf, _MIN_ENTRIES), -1, dtype=np.int64), coord
+        eye, modes, mask, np.full((nf, _MIN_ENTRIES), -1, dtype=np.int64), coord
     )
 
 
