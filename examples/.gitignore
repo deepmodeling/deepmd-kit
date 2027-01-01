@@ -30,6 +30,9 @@
 /spin-native.pt2
 /spin-virtual.pt2
 /log.lammps
+/cpu.log
+/cpu.dump
+/check_water.py
 /frame/log.lammps
 /spin-*/log.lammps
 /nio.dump

@@ -91,23 +91,11 @@ expect the following approximate root mean square errors (RMSE).
 
 <!-- /water-rmse -->
 
-## Export and check the first frame
+## Predict one frame in Python
 
-Keep `model.ckpt-2.pt` for further training. Freezing a CPU package
-requires a C++ compiler and can take several minutes. If you already
-exported this checkpoint to `model.pt2`, skip `dp freeze`.
-
-<!-- water-freeze -->
-
-```bash
-dp freeze -c model.ckpt-2.pt -o model.pt2 &&
-dp test -m model.pt2 -s datasets/water/tiny -n 1
-```
-
-<!-- /water-freeze -->
-
-Check the errors against the same table. To check the export itself,
-compare predictions directly. Run both Python blocks in the same session.
+Evaluate `model.ckpt-2.pt` directly in Python without freezing it first.
+The slice `[:1]` selects the first frame of `datasets/water/tiny` while
+retaining the frame axis.
 
 <!-- water-predict -->
 
@@ -124,7 +112,7 @@ cell = np.load(system / "set.000/box.npy")[:1]
 atype = np.loadtxt(system / "type.raw", dtype=int)
 type_map = (system / "type_map.raw").read_text().split()
 
-with DeepPot("model.pt2") as model:
+with DeepPot("model.ckpt-2.pt") as model:
     assert model.get_type_map() == type_map == ["O", "H"]
     energy, force, virial = model.eval(coord, cell, atype)
 
@@ -144,21 +132,43 @@ xx component near −71.12 eV.
 
 <!-- /water-prediction -->
 
-Compare the total energy, all 576 force components and all nine virial
-components. The absolute tolerances for this single-precision model are
-in eV for energy and virial and in eV/Å for forces. Each line reports
-the largest absolute difference for one quantity.
+To request energy alone on a checkpoint without differentiating for forces
+or virial, call `model.predict(coord, cell, atype, output="energy")`.
+
+## Export and check the first frame
+
+Keep `model.ckpt-2.pt` for further training. Freezing a CPU package
+requires a C++ compiler and can take several minutes. If you already
+exported this checkpoint to `model.pt2`, skip `dp freeze`.
+
+<!-- water-freeze -->
+
+```bash
+dp freeze -c model.ckpt-2.pt -o model.pt2 &&
+dp test -m model.pt2 -s datasets/water/tiny -n 1
+```
+
+<!-- /water-freeze -->
+
+Compare the first frame's energy and force errors with the CPU table.
+The water data have no virial labels. Run the Python block in
+[Predict one frame in Python](#predict-one-frame-in-python) and the block
+below in one session to compare total energy, all 576 force components and
+all nine virial components between `model.pt2` and `model.ckpt-2.pt`.
+The absolute tolerances for this single-precision model are in eV for
+energy and virial and in eV/Å for forces. Each line reports the largest
+absolute difference for one quantity.
 
 <!-- water-check -->
 
 ```python
-with DeepPot("model.ckpt-2.pt") as model:
+with DeepPot("model.pt2") as model:
     assert model.get_type_map() == type_map
-    reference = model.eval(coord, cell, atype)
+    exported = model.eval(coord, cell, atype)
 
 tolerances = {"energy": 1e-4, "force": 1e-5, "virial": 1e-4}
 for name, actual, expected in zip(
-    tolerances, (energy, force, virial), reference, strict=True
+    tolerances, exported, (energy, force, virial), strict=True
 ):
     assert np.isfinite(actual).all() and np.isfinite(expected).all(), name
     np.testing.assert_allclose(
@@ -171,20 +181,35 @@ for name, actual, expected in zip(
 
 ## Check the same frame in LAMMPS
 
-With the DeePMD pair style available in LAMMPS, run a single energy and
-force evaluation without advancing the atoms.
+With the DeePMD pair style available in LAMMPS, run a zero-velocity static
+evaluation that writes a matching log and ID-sorted force dump.
 
 ```bash
-lmp -in deployment/lammps/in.lammps
+lmp -var tag cpu -log cpu.log -in deployment/lammps/in.lammps
 ```
 
 `deployment/lammps/water.lmp` stores the first frame in the same atom order.
 The line `pair_coeff * * O H` maps LAMMPS types 1 and 2 to oxygen and
-hydrogen. With `units metal`, check that step 0 reports 192 atoms and
-`PotEng` agrees with the Python total energy in eV.
+hydrogen. With `units metal`, check that step 0 in `cpu.log` reports 192
+atoms and `PotEng` agrees with the Python total energy in eV.
 
-For other clients, see the [C and C++ examples](../deployment/native/README.md)
-and [i-PI simulation](../deployment/ipi/README.md).
+To check the cell, atom IDs, types, coordinates, total energy, all 576
+force components and the six global pressure-derived virial components
+against `DeepPot("model.pt2")`, run the packaged comparison script.
+
+```bash
+dp skills read lammps-deepmd assets/check_water.py > check_water.py
+python check_water.py model.pt2 cpu
+```
+
+The six global pressure components cannot verify the off-diagonal transpose
+of an asymmetric nine-component per-atom virial; see
+`dp skills read lammps-deepmd references/commands-and-workflow.md` for
+per-atom centroid stress checks.
+
+For other clients, see the [C and C++ examples](../deployment/native/README.md),
+[i-PI simulation](../deployment/ipi/README.md) and
+`dp skills read deepmd-simulation` for ASE, dpdata, NVALCHEMI and Node.js.
 
 ## Compare model inputs
 

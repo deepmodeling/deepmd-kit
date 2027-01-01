@@ -37,7 +37,7 @@ Construct an input with the water data and loss. Replace the entire
 networks request the stored settings with `--use-pretrain-script`.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -48,7 +48,7 @@ cfg["training"].update(disp_file="transfer.out", save_ckpt="transfer/model.ckpt"
 with open("transfer.json", "x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
-dp train transfer.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o transfer.out.json
+dp train transfer.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o transfer.out.json &&
 dp test -m transfer/model.ckpt-2.pt -s datasets/water/tiny -n 0
 ```
 
@@ -67,7 +67,7 @@ frames from that task. The shared water frames below only check task
 selection.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -91,9 +91,9 @@ training.update(
 with open("joint.json", "x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
-dp train joint.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o joint.out.json
-dp show joint/model.ckpt-4.pt model-branch --json
-dp test -m joint/model.ckpt-4.pt --task Default -s datasets/water/tiny -n 0
+dp train joint.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o joint.out.json &&
+dp show joint/model.ckpt-4.pt model-branch --json &&
+dp test -m joint/model.ckpt-4.pt --task Default -s datasets/water/tiny -n 0 &&
 dp test -m joint/model.ckpt-4.pt --task target -s datasets/water/tiny -n 0
 ```
 
@@ -127,7 +127,7 @@ To check the selected task in Python, export it from the joint model
 in `selected/`. DPA-3 does not support table compression.
 
 ```bash
-dp freeze -c ../joint/model.ckpt-4.pt --task target -o target.pte
+dp freeze -c ../joint/model.ckpt-4.pt --task target -o target.pte &&
 dp test -m target.pte -s datasets/water/tiny -n 0
 ```
 

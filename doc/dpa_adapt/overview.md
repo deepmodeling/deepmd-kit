@@ -77,7 +77,11 @@ cached rows for matching systems, checkpoint, task, element order,
 conditions and pooling. Set `cache=False` or use `extract-descriptors --no-cache` to compute them afresh.
 
 Choose `rf` for a random forest, `ridge` or `linear` for Ridge regression,
-and `mlp` for a multilayer perceptron. For uncertainty estimates, call
+and `mlp` for a multilayer perceptron. The MLP reserves 10% of each
+training split for early stopping. Use enough frames to leave at least
+two for this check in every fold.
+
+For uncertainty estimates, call
 `predict` with `return_uncertainty=True`. For a random forest this returns
 the mean and standard deviation across trees in the saved forest, even
 after fitting a committee. In that case ordinary prediction uses the
@@ -88,6 +92,9 @@ For an MLP, load a bundle fitted with
 `--predictor mlp` and set `n_committee` greater than one in `DPAPredictor`.
 Before predicting, call `model.fit(train_data, target_key="gap")` or pass
 `labels` instead of `target_key` to fit independently seeded members.
+For multiple targets, supply each saved field name once. `fit` uses the
+saved column order even if you list the names in a different order.
+Arrange unnamed label arrays in that order yourself.
 The spread measures disagreement in label units. Ridge does not provide
 this estimate.
 
@@ -95,12 +102,15 @@ this estimate.
 
 `frozen_head` trains the new fitting network while keeping the source
 descriptor fixed. Choose `finetune` to update both. Supply separate
-validation systems and use a fresh `output_dir` for each experiment. These
-two strategies reuse a matching numbered checkpoint when its step reaches
-or exceeds `max_steps`. Reuse requires the same model, source task,
-training and validation paths, loss and learning schedule. Keep the
-contents of these datasets unchanged. A larger step limit starts a fresh
-fit from the source.
+validation systems and use a fresh `output_dir` for each experiment.
+
+Both strategies reuse the latest numbered checkpoint only at
+`max_steps`. A lower limit raises an error. A higher limit starts a
+fresh fit from the source. Reuse requires a record of the same source
+weights and task, training and validation system lists and training
+settings, including the model, batch size, seed, loss and learning
+schedule. Keep the data unchanged. The check compares system paths,
+so adding a system under a selected parent changes the list.
 
 ```python
 from dpa_adapt import DPAFineTuner
@@ -127,6 +137,27 @@ This writes `adapt-head/model.ckpt-2.pt` and exports the selected task to
 an extensive property that sums atomic contributions. Set `task_dim` to the
 number of columns in a vector-valued label.
 
+After `fit`, evaluation uses the selected checkpoint. To reopen this run,
+construct `DPAFineTuner` as above and call `evaluate` without `fit`.
+Match the output directory, property settings and step. Reopening a run
+requires a checkpoint that records the planned and completed steps.
+Both must match the filename. For a checkpoint without this record,
+evaluate the file directly with `dp test`.
+
+For a single-task property run, `DPATrainer` can read the label
+and width from the latest numbered checkpoint.
+
+```python
+from dpa_adapt import DPATrainer
+
+trainer = DPATrainer(output_dir="adapt-head")
+print(trainer.evaluate("datasets/qm9/gap/test/*"))
+```
+
+Pass `max_steps` and `property_name` to select a specific step and
+check the label. When training with `DPATrainer`, these options default
+to 100,000 steps and `homo`.
+
 ```sh
 dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test
 dp test -m adapt-gap.pte -s datasets/qm9/gap/test
@@ -134,8 +165,9 @@ dp test -m adapt-gap.pte -s datasets/qm9/gap/test
 
 For unlabeled molecules, open `adapt-gap.pte` with
 {py:class}`~deepmd.infer.DeepProperty` and call
-`model.eval(coords, cells, atom_types)` using the
+`(values,) = model.eval(coords, cells, atom_types)` using the
 [model's element order](../inference/python.md#prepare-your-own-frames).
+For the gap example, `values` has shape `(n_frames, 1)` in eV.
 The neural `DPAFineTuner.predict` also reads the property labels.
 Use `dpa-adapt predict` for the scikit-learn bundle.
 
@@ -143,9 +175,11 @@ Use `dpa-adapt predict` for the scikit-learn bundle.
 
 Use `strategy="mft"` to train a shared descriptor on two tasks
 {cite:p}`Zhang_2026_multitaskfinetuning`. This requires an energy
-checkpoint and auxiliary energy and force systems in addition to the
-downstream data. The QM9 property checkpoint alone cannot supply the
-auxiliary potential.
+checkpoint and labeled auxiliary systems in addition to the downstream
+data. The QM9 property checkpoint alone cannot supply the auxiliary
+potential. Both the auxiliary head and any downstream energy head use
+available energy, force and virial labels. Omit unavailable labels.
+A stored zero is a training target.
 
 Pass the auxiliary systems as `aux_data` to `fit` or `--aux-data` on the
 command line. Both tasks use a common element list, inferred from the

@@ -16,7 +16,7 @@ entire `model` object of the water input. This removes the DPA4C preset.
 export DEVICE=cpu
 dp neighbor-stat -s datasets/water/tiny -r 3.0 --mixed-type
 dp neighbor-stat -s datasets/water/tiny -r 2.5 --mixed-type
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -39,7 +39,7 @@ config["training"].update(disp_file="dpa3.out", save_ckpt="dpa3/model.ckpt")
 with open("dpa3.json", "x") as stream:
     json.dump(config, stream, indent=2)
 PY
-dp train dpa3.json -o dpa3.out.json
+dp train dpa3.json -o dpa3.out.json &&
 dp test -m dpa3/model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
@@ -56,11 +56,13 @@ at each proposed radius, including periodic images.
 - `e_rcut` and `e_sel` set the bond radius in Å and maximum bond count.
   `a_rcut` and `a_sel` bound the neighbors used to form angles. Keep
   `a_rcut <= e_rcut` and `a_sel <= e_sel`. The angle limit counts
-  neighbors before forming pairs.
+  neighbors before forming pairs. For $m$ eligible bonds the angle
+  channel uses all $m^2$ ordered pairs, including the diagonal.
 - With the default polynomial switch, `e_rcut_smth` and `a_rcut_smth`
   start smoothing before their cutoffs. With `use_exp_switch` true
   they set decay scales. Check that the weights are negligible at
-  the cutoffs.
+  the cutoffs. Keep `smooth_edge_update` true as in the example to
+  avoid switching abruptly to the bond embedding at the angle cutoff.
 - For widely varying counts, set `use_dynamic_sel` and
   `smooth_edge_update` true. For example, `e_sel: 1200`, `a_sel: 300`
   and `sel_reduce_factor: 10` still cap neighborhoods at 1200 and 300.

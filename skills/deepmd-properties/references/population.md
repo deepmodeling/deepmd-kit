@@ -12,7 +12,7 @@ and forces conditioned on spin vectors, read `dp skills read deepmd-interactions
 Run the preparation block in `dp skills read deepmd-properties` first.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 import numpy as np
@@ -28,7 +28,7 @@ config["model"]["fitting_net"] = {
 config["loss"] = {"type": "population", "loss_func": "mae"}
 Path("population.json").write_text(json.dumps(config, indent=2))
 PY
-dp train population.json
+dp train population.json &&
 dp test -m model.ckpt-2.pt -s molecule -n 1 -d check
 ```
 
@@ -65,11 +65,11 @@ included subset on both sides and skip frames with no included atoms.
 The tuple interface `(pop,) = model.eval(xyz, None, types)` retains the
 atom axis for either value of `atomic`.
 
-For a model with `model.fitting_net.numb_aparam` set to K, supply
-`aparam.npy` with shape `(F, N, K)` and pass those same inputs as
-`aparam=...` to the prediction call. A scalar per atom still needs
-the last axis. These are conditioning inputs, separate from the two
-population targets.
+For `model.fitting_net.numb_aparam` equal to K, store `aparam.npy`
+with shape `(F, N*K)` or `(F, N, K)`. For Python prediction, pass
+these inputs as `aparam` with shape `(F, N, K)`, including the last
+axis when K is 1. Keep the inputs separate from the two population
+targets.
 
 ## Choose the loss terms
 

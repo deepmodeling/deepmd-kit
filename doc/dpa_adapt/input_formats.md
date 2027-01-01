@@ -6,7 +6,9 @@ Run these examples from a fresh copy of `examples/`. For fitting,
 prediction and validation, pass a system directory or quote a glob that
 matches system directories. For example, `'datasets/qm9/gap/train/*'`
 selects five training systems. For `data attach-labels`, pass the parent
-directory itself.
+directory itself. In Python, `dpa_adapt.load_dataset` expands glob
+patterns in strings. Use a `pathlib.Path` for a literal directory name
+such as `Path("sys[01]")`.
 
 Check the structures before fitting.
 
@@ -14,11 +16,18 @@ Check the structures before fitting.
 dpa-adapt data validate --data 'datasets/qm9/gap/train/*' 'datasets/qm9/gap/test/*'
 ```
 
-Validation checks coordinates, atom types, cells and available physical
-labels, including forces in systems without energies.
-It reports nonfinite values, inconsistent frame counts, singular periodic
-cells and unusually large energies or forces. `--strict` treats warnings
-as failures. Neither mode reads `gap.npy`. Check that file separately for
+For validation and fixed descriptors, keep the same physical columns in
+every set of a system. If only some sets have forces, put those sets in
+a separate system. Check [model conditions](#supply-conditions) separately.
+
+Validation checks coordinates, atom types, cells and physical labels,
+including forces in systems without energies. It checks for nonfinite values
+in these fields and in spin and magnetic force arrays. It also reports
+inconsistent frame counts, singular periodic cells and unusually large
+energies or forces. `--strict` treats warnings as failures.
+
+Even with `--strict`, validation skips custom labels such as `gap.npy`.
+Check that file separately for
 one finite value per frame, frame order and units. Verify atom order
 against the original calculation.
 
@@ -44,7 +53,7 @@ uses the supplied training array in sorted system order. The command
 replaces a file with the same label name.
 
 ```sh
-cp -R datasets/qm9/gap/train labeled
+cp -R datasets/qm9/gap/train labeled &&
 dpa-adapt data attach-labels --data labeled --head gap --values datasets/qm9/gap/train_labels.npy
 ```
 
@@ -116,7 +125,8 @@ The converter writes `gap.npy` and the original zero-based row indices in
 `stru_id.npy`. Review the counts of failed, overlapping and zero-coordinate
 structures before using the split. At least two usable molecules are
 required. To use existing coordinates, supply `--mol-dir` and a template
-such as `--mol-template 'id{row}.xyz'`. The row number excludes the header.
+such as `--mol-template 'id{row}.xyz'`. The first row after the header
+uses `id0.xyz`.
 Keep the table and every referenced structure outside the output directory.
 Use a fresh directory or specify `--overwrite` to replace the entire
 directory once both the training and validation partitions are ready.

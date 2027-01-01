@@ -43,8 +43,8 @@ PY
 ### Check the scalar prediction
 
 ```bash
-dp train property.json
-dp test -m model.ckpt-2.pt -s molecule -n 1 -d check
+dp train property.json &&
+dp test -m model.ckpt-2.pt -s molecule -n 1 -d check &&
 python - <<'PY'
 import numpy as np
 from deepmd.infer import DeepProperty
@@ -82,10 +82,6 @@ after any atom-count normalization. Use `mae` if labels can approach
 this value. Set `loss.metric` to
 `["mae", "rmse"]` to track both errors.
 
-For a DPA4.5 or DPA4C preset, keep the preset and place the property
-`fitting_net` directly under `model`. Replace the energy loss with
-`{"type": "property"}`.
-
 ## Fit an electronic density of states
 
 A DOS model predicts values at B fixed energy bins. Choose a common
@@ -99,7 +95,7 @@ that the site projections sum to the total at each bin before supervising
 both. The example uses B = 4.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 import numpy as np
@@ -121,8 +117,8 @@ config["loss"] = {
 }
 Path("dos.json").write_text(json.dumps(config, indent=2))
 PY
-dp train dos.json
-dp test -m model.ckpt-2.pt -s molecule -n 1 -a -d check
+dp train dos.json &&
+dp test -m model.ckpt-2.pt -s molecule -n 1 -a -d check &&
 python - <<'PY'
 import numpy as np
 from deepmd.infer import DeepDOS

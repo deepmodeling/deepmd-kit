@@ -13,7 +13,7 @@ use one MPI rank.
 Use [dpa4spin](in.native) for a 64-atom antiferromagnetic cell.
 
 ```bash
-dp freeze -c spin-native/model.ckpt-2.pt -o spin-native.pt2 --single-rank
+dp freeze -c spin-native/model.ckpt-2.pt -o spin-native.pt2 --single-rank &&
 lmp -log spin-native/log.lammps -in deployment/lammps/spin/in.native
 ```
 
@@ -22,7 +22,7 @@ lmp -log spin-native/log.lammps -in deployment/lammps/spin/in.native
 Use [deepspin](in.virtual) for the four-atom cell.
 
 ```bash
-dp freeze -c spin-virtual/model.ckpt-2.pt -o spin-virtual.pt2 --single-rank
+dp freeze -c spin-virtual/model.ckpt-2.pt -o spin-virtual.pt2 --single-rank &&
 lmp -log spin-virtual/log.lammps -in deployment/lammps/spin/in.virtual
 ```
 

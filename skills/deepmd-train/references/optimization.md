@@ -56,7 +56,9 @@ For ordinary MSE, interpret `lcurve.out` as follows.
   changes with weights and normalization. Compare individual errors
   against physical tolerances when selecting a run.
 - `_val` columns use sampled validation data. `training.disp_avg`
-  averages successful training metrics in the display interval.
+  averages each training metric over successful updates with observations
+  for that quantity. A missing label or an empty selection contributes
+  nothing. A measured zero counts.
   Full-set ranking uses the separate validation log.
 
 ### Change the penalty for a specific reason
@@ -222,11 +224,14 @@ shorter run. The default file is `timeline.json`, or
 `timeline.rank<R>.json` for rank R in a distributed run.
 
 With a suitable compiler, set `training.enable_compile` to `true` to
-compile supported parts of the model during training. Choose the
-device with `DEVICE`. On NVIDIA GPUs with the required operators
+compile supported parts of the model during training. To compile sampled
+and full validation as well, set `validating.compiled_infer` to `true`.
+Validation requires both switches for compilation. Standalone `.pt`
+prediction runs eagerly.
+
+Choose the device with `DEVICE`. On NVIDIA GPUs with the required operators
 installed, `DP_CUDA_TRAIN=1` enables individual CUDA kernels.
-`DP_CUDA_TRAIN=2` also permits whole-model execution when the descriptor
-provides a training engine. Built-in models use the same operators at
-both levels. Confirm actual execution in a trace and
+For built-in models, level `2` uses the same operators as level `1`.
+Confirm actual execution in a trace and
 compare errors, startup, steady step time and memory at the same
 batch size and precision before adopting a change.

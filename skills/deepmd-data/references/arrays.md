@@ -125,7 +125,7 @@ For a mixed-type model such as DPA4.5, choose one of the following arrangements.
 Store water and H₂ in three slots in a fresh `mixed/` directory. The padded position duplicates the first H position. The neighbor search must exclude it.
 
 ```sh
-python - <<'PY'
+python - <<'PY' &&
 from pathlib import Path
 import numpy as np
 
@@ -142,7 +142,6 @@ xyz = np.array([[0, 0, 0, 0.96, 0, 0, -0.24, 0.93, 0],
 np.save(block / "real_atom_types.npy", types)
 np.save(block / "coord.npy", xyz)
 PY
-
 dp neighbor-stat -s mixed -r 3 -t O H --mixed-type
 ```
 

@@ -22,7 +22,7 @@ Choose one package source.
 
 - For a supplied local npm package, set `NODE_PACKAGE` to its absolute
   directory. Keep its linked SDK in place. With local matching Node.js
-  headers this route can run offline. For npm 11, set
+  headers this route can run offline. For npm 11, export
   `npm_package_config_node_gyp_nodedir` to the prefix containing
   `include/node/node.h` and add `--offline` to the install command.
 

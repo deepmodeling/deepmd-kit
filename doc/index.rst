@@ -20,7 +20,8 @@ PyTorch version that matches the wheel.
 If no 4.x wheel matches your platform, check out the source and run
 ``python -m pip install .`` from the repository root.
 See :doc:`installation <install/index>` for build requirements, GPU support
-and simulation software.
+and simulation software. For a supplied wheel, see
+:doc:`local and offline installation <install/easy-install>`.
 
 Check an existing potential
 ---------------------------
@@ -32,10 +33,9 @@ Start with a single-task energy checkpoint named ``model.pt`` and a
 
    dp show model.pt type-map
 
-For NumPy data, every name in ``type_map.raw`` must appear in the model's
-type map. The order may differ. Without ``type_map.raw``, check that the
-nonnegative indices follow the model's element order. Read ``type.raw`` for
-fixed types or ``real_atom_types.npy`` in each set for mixed types.
+Check the :doc:`element mapping <data/system>`. The model must cover
+every name in ``type_map.raw``, in any order. Without that file, the
+data must use the model's type indices.
 
 .. code-block:: bash
 
@@ -63,10 +63,25 @@ not exist. It runs offline.
    :start-after: <!-- water-train -->
    :end-before: <!-- /water-train -->
 
-Check for ``model.ckpt-1.pt`` and ``model.ckpt-2.pt`` after the two DPA4C
-Nano updates. Stay in ``water/`` to :ref:`repeat step 2 <water-restart>`,
-:ref:`check the first frame <water-rmse>` and compare predictions before
-and after export. Both frames belong to the training set.
+After two DPA4C Nano updates, check the element order and test the
+second checkpoint on the first training frame.
+
+.. include:: ../examples/quickstart/README.md
+   :parser: myst
+   :start-after: <!-- water-test -->
+   :end-before: <!-- /water-test -->
+
+Expect ``['O', 'H']``, one 192-atom frame and the following approximate
+root mean square errors on the CPU.
+
+.. include:: ../examples/quickstart/README.md
+   :parser: myst
+   :start-after: <!-- water-rmse -->
+   :end-before: <!-- /water-rmse -->
+
+Stay in ``water/`` to :ref:`repeat step 2 <water-restart>` and
+:ref:`compare predictions before and after export <water-export>`.
+Use independent structures to assess accuracy.
 
 Plan a calculation
 ------------------

@@ -22,14 +22,18 @@ selection rule applies wherever that descriptor runs.
 
 In [the Python package](../../../src/python/deepmd/), the CLI parses requests,
 configuration resolves them and data readers establish sample identity,
-axes and label availability. The model defines the physics, output
-dependencies and NumPy reference. A caller requests observables.
-Execution binds the inputs, derivatives and kernels needed to produce
-them. A force request needs an energy derivative even when the caller
-does not request the energy. Training owns updates and restart. Metrics
-define reductions shared by validation and evaluation. Keep the model
-definition independent of runtime selection. Execution implements the
-model contract, and clients depend on the public API.
+axes and label availability. Models in `dpmodel` define the physical
+equations using the Python Array API and specify how outputs depend on
+one another. NumPy provides reference calculations. DeePMD-kit 4 uses
+PyTorch for training and checkpoint inference.
+
+A caller requests observables. Execution binds the inputs, derivatives
+and kernels needed to produce them. A force request needs an energy
+derivative even when the caller omits the energy from the outputs.
+Training owns updates and restart. Metrics define reductions shared
+by validation and evaluation. Keep the model definition independent of
+runtime selection. Execution implements the model contract, and clients
+depend on the public API.
 
 Export fixes the program and its tensor layout. Writers and readers share
 the format definition. An inference session owns the weights, buffers and

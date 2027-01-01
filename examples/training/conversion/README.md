@@ -5,8 +5,8 @@ and h5py installed. Use a fresh directory for the outputs. The script stops
 if `converted/` already exists.
 
 ```sh
-python training/conversion/convert.py
-dp neighbor-stat -s converted/water -r 3 -t O H
+python training/conversion/convert.py &&
+dp neighbor-stat -s converted/water -r 3 -t O H &&
 dp neighbor-stat -s 'converted/water.hdf5#/H2O' -r 3 -t O H
 ```
 

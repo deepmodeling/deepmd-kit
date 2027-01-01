@@ -35,7 +35,11 @@ in Å. The driver reads the atom order and maps O to 0 and H to 1.
 i-PI initializes the velocities at 300 K and takes two 0.5 fs steps at
 constant volume and energy.
 
+<!-- ipi-result -->
+
 Check `simulation.out` for steps 0, 1 and 2, with potential energy in eV
 and temperature in K. The initial potential energy should be near
 −29888.07 eV. Small differences from the Python value are expected from
 the conversion between eV and atomic units.
+
+<!-- /ipi-result -->

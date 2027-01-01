@@ -75,8 +75,9 @@ types = np.loadtxt(data / "type.raw", dtype=int)
 with DeepPot("model.ckpt-2.pt") as a, DeepPot("dpa4c_explicit/model.ckpt-2.pt") as b:
     left, right = a.eval(xyz, cell, types), b.eval(xyz, cell, types)
 for name, ref, got in zip(("energy", "force", "virial"), left, right, strict=True):
+    assert np.isfinite(ref).all() and np.isfinite(got).all(), name
+    np.testing.assert_allclose(ref, got, rtol=0, atol=1e-5, err_msg=name)
     print(name, ref.shape, np.max(np.abs(ref - got)))
-    np.testing.assert_allclose(ref, got, rtol=0, atol=1e-5, equal_nan=False, err_msg=name)
 PY
 ```
 
@@ -147,7 +148,7 @@ For custom shapes, check the build options in
 A conditioned compressed model needs `default_chg_spin` for the
 initial tables. Group predictions by state. To change states use a
 `.pt2` with table rebuilding support, or an uncompressed model. On CPU,
-use uncompressed export for a conditioned multi-block model.
+use uncompressed export for multi-block models.
 
 Check the fitting network requirements in the same guide. Preserve
 physically required inputs and choose uncompressed export if necessary.

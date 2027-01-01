@@ -23,31 +23,43 @@ For potentials with bounded neighborhoods, use [ASE](ase.md) or
 ## Check a batch before moving the atoms
 
 Continue in the `water` directory of the {doc}`quick start <../getting-started/quick_start>`.
-Use the frozen DPA4C Nano model `model.pt2` and the
-[ASE trajectory](ase.md#run-two-nve-steps) `nve.traj`. It contains the
-initial water cell and the configurations after each of two NVE steps.
+Use the frozen DPA4C Nano model `model.pt2` and the two periodic water
+frames in `datasets/water/tiny/`.
 
-For your own simulations, replace `nve.traj` with an ASE-readable file
-containing periodic frames in Å. Preserve lattice vectors and periodicity.
-Group isolated structures in a separate batch. Long-range models require
-three periodic directions or none.
+For your own simulations, replace the NumPy load below with an ASE-readable
+trajectory such as `ase.io.read("nve.traj", index=":")` containing periodic
+frames in Å. Preserve lattice vectors and periodicity. Group isolated
+structures in a separate batch. Long-range models require three periodic
+directions or none.
 
 Choose the same device type as the compiled model. Use `"cpu"` for a CPU
 export or a CUDA device such as `"cuda:0"` for a GPU export. Fill the batch
 with the same set of input fields for every frame.
 
 ```python
+from pathlib import Path
+
+import numpy as np
 import torch
-from ase.io import read
+from ase import Atoms
 from nvalchemi.data import AtomicData, Batch
 from nvalchemi.neighbors import compute_neighbors
 
 from deepmd.integrations.nvalchemi import DeePMDModelWrapper
 
 device = "cpu"
-frames = read("nve.traj", index=":")
+system = Path("datasets/water/tiny")
+coords = np.load(system / "set.000/coord.npy").reshape(2, -1, 3)
+cells = np.load(system / "set.000/box.npy").astype(float).reshape(2, 3, 3)
+types = np.loadtxt(system / "type.raw", dtype=int)
+symbols = np.asarray((system / "type_map.raw").read_text().split())[types].tolist()
 samples = [
-    AtomicData.from_atoms(frame, device=device, dtype=torch.float64) for frame in frames
+    AtomicData.from_atoms(
+        Atoms(symbols, positions=x, cell=h, pbc=True),
+        device=device,
+        dtype=torch.float64,
+    )
+    for x, h in zip(coords, cells, strict=True)
 ]
 batch = Batch.from_data_list(samples)
 
@@ -67,20 +79,23 @@ For $B$ frames with $N$ atoms in total, the model returns
 | `forces` | `(N, 3)`    | Forces in eV/Å, concatenated in frame and atom order      |
 | `stress` | `(B, 3, 3)` | Symmetric tensile-positive stress in eV/Å³ when requested |
 
-For the water trajectory, expect three energies and three blocks of 192
-force vectors. Compare the first energy, first force and stress against
-the [ASE calculation](ase.md) on `frames[0]` using the same model.
+For the two water frames, expect two energies and two blocks of 192
+force vectors. Compare the first energy, all 192 forces and the stress
+against [Python inference](../inference/python.md) or [ASE](ase.md) using
+the same model.
 The wrapper maps atomic numbers
 to model indices using chemical symbols. For custom type names, pass
 `atomic_number_to_type={8: 0, 1: 1}` if the model uses type 0 for oxygen
 and type 1 for hydrogen.
 
-A stress request requires a cell in each system. A nonperiodic frame
-with a supplied cell returns zero stress. For isolated molecules loaded
-by `AtomicData.from_atoms`, omit `compute_stress=True`. Recompute
-neighbors after editing a cell or moving atoms by hand. On a GPU, update
-atomic numbers, charge or spin with PyTorch operations. After an external
-write, replace the corresponding tensor so the wrapper sees the change.
+A stress request requires a cell in each system. For any frame with a
+periodic axis, the three-dimensional cell volume must be finite and
+nonzero. A nonperiodic frame with a supplied cell returns zero stress.
+For isolated molecules loaded by `AtomicData.from_atoms`, omit
+`compute_stress=True`. Recompute neighbors after editing a cell or
+moving atoms by hand. On a GPU, edit atomic numbers, charge, spin, cells
+and periodicity flags with PyTorch operations. After an external write,
+replace the corresponding tensor to trigger validation.
 
 ```{include} ../../skills/deepmd-simulation/references/nvalchemi.md
 ---
@@ -104,13 +119,16 @@ head. Use the two objects serially and close the wrapper first.
 
 The wrapper also accepts a training checkpoint, portable `.dp` weights,
 a `.pte` program or an in-memory model. Use `head` for a
-multi-task checkpoint. With `freeze=True` and a checkpoint or `.dp` file,
-successful setup writes `<stem>-nvalchemi_single.pt2` next to the resolved source.
-Each export from the same source replaces this file, even when the
-selected head changes. Existing wrappers keep their private copies.
-Save separate files to reuse several heads without recompiling.
-Eligible DPA4C models use compression automatically. For a live model
-the export stays private.
+multi-task checkpoint. Eligible DPA4C models use compression automatically.
+
+With `freeze=True`, an eligible checkpoint or portable model file produces
+`<stem>-nvalchemi_single.pt2` beside the input path. For example,
+`job/multi.pt` produces `job/multi-nvalchemi_single.pt2` even if the input
+is a symbolic link to a checkpoint elsewhere. A repeat export replaces
+the file. Export fails if the input, output or active log paths refer
+to the same file, including through links. Save separate files to reuse several
+heads. Existing wrappers keep their original selection. An in-memory
+model creates no shared file.
 
 Supply model-specific values before computing neighbors or starting MD.
 Use the widths and units from training.

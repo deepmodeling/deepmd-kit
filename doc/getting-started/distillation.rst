@@ -42,13 +42,14 @@ to ``student/quickstart/`` and writes the teacher's predictions to
 
    frames = dpdata.System("datasets/water/tiny", fmt="deepmd/npy")
    labels = frames.predict("dpa4.5/model.ckpt-2.pt", driver="dp")
-   print(labels["energies"].shape, labels["forces"].shape)
+   print(labels["energies"].shape, labels["forces"].shape, labels["virials"].shape)
    Path("student/quickstart").mkdir(parents=True)
    labels.to("deepmd/npy", "student/datasets/water/tiny")
    copyfile("quickstart/dpa4c.json", "student/quickstart/dpa4c.json")
 
-The two frames give energy and force arrays of shapes ``(2,)`` and
-``(2, 192, 3)``. The student input fits these two quantities.
+The teacher supplies energies ``(2,)``, forces ``(2, 192, 3)`` and virials
+``(2, 3, 3)``. The student fits energies and forces. The test also reports
+virial and stress errors.
 
 Train and assess the student
 ----------------------------

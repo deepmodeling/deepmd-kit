@@ -26,7 +26,7 @@ This example has three atoms and four points. The first point coincides
 with oxygen. The last lies beyond the cutoff of every atom.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 import numpy as np
@@ -37,14 +37,19 @@ rho = np.array([[2., 1., 0.3, 0.], [2., 1.1, 0.3, 0.]])
 np.save(data / "grid.npy", np.stack([points, points]))
 np.save(data / "density.npy", rho[..., None])
 config = json.loads(Path("base.json").read_text())
-model = config["model"]
-model["type_map"].append("X")
-model["descriptor"].update(sel=[2, 2, 0], env_protection=0.1)
-model["fitting_net"] = {"type": "density", "neuron": [16, 16], "seed": 2}
+config["model"] = {
+    "type_map": ["O", "H", "X"],
+    "descriptor": {
+        "type": "se_e2_a", "rcut": 4.0, "rcut_smth": 3.5,
+        "sel": [2, 2, 0], "neuron": [8, 16], "axis_neuron": 4,
+        "env_protection": 0.1, "seed": 1,
+    },
+    "fitting_net": {"type": "density", "neuron": [16, 16], "seed": 2},
+}
 config["loss"] = {"type": "grid_density"}
 Path("density.json").write_text(json.dumps(config, indent=2))
 PY
-dp train density.json
+dp train density.json &&
 dp test -m model.ckpt-2.pt -s molecule -n 1 -d check
 ```
 

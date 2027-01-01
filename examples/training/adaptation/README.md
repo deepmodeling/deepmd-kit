@@ -20,17 +20,18 @@ The source model samples one molecule per step from `sys_0000` and
 `adapt-source-2.pt`. The DPA4C Nano model uses zero output biases so the
 network learns a signal even when an element-wise fit could reproduce
 both labels exactly. For research, provide a trained checkpoint that
-covers the symbols in `type_map.raw`. For a multi-task checkpoint,
-select a source task with `--model-branch`.
+covers the symbols in `type_map.raw`.
 
 ## Fit a random forest
+
+For a multi-task source, pass `--model-branch NAME` to `dpa-adapt fit`.
 
 <!-- adapt-fit -->
 
 ```bash
 dpa-adapt fit --pretrained adapt-source-2.pt --predictor rf \
-    --train-data 'datasets/qm9/gap/train/sys_000[23]' --target-key gap --output adapt-gap.pth
-dpa-adapt predict --model adapt-gap.pth --data 'datasets/qm9/gap/test/*' --output adapt-gaps.npy
+    --train-data 'datasets/qm9/gap/train/sys_000[23]' --target-key gap --output adapt-gap.pth &&
+dpa-adapt predict --model adapt-gap.pth --data 'datasets/qm9/gap/test/*' --output adapt-gaps.npy &&
 dpa-adapt evaluate --model adapt-gap.pth --data 'datasets/qm9/gap/test/*'
 ```
 
@@ -50,8 +51,8 @@ same three molecules.
 ```bash
 dpa-adapt fit --strategy frozen_head --pretrained adapt-source-2.pt \
     --train-data 'datasets/qm9/gap/train/sys_000[23]' --valid-data datasets/qm9/gap/train/sys_0004 \
-    --target-key gap --batch-size 1 --max-steps 2 --output-dir adapt-head
-dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test -n 0
+    --target-key gap --batch-size 1 --max-steps 2 --output-dir adapt-head &&
+dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test -n 0 &&
 python training/adaptation/check.py
 ```
 

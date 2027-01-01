@@ -186,10 +186,10 @@ operations, including whole-model energy, force and virial evaluation
 for eligible models.
 
 On NVIDIA GPUs, full-neighborhood exports use level `2` even if you set
-a lower value. The exception is a DPA4 or DPA4.5 `.pt2` export, which
-honors explicit settings and defaults both `DP_CUDA_INFER` and
-{envvar}`DP_TRITON_INFER` to `2`. A combination containing DPA4C follows
-the DPA4C rule. Bounded-neighborhood `.pt2` exports default to level `1`.
+a lower value. This includes combinations containing DPA4C. A `.pt2`
+export with DPA4 or DPA4.5 and no DPA4C honors explicit settings and
+defaults both `DP_CUDA_INFER` and {envvar}`DP_TRITON_INFER` to `2`.
+Bounded-neighborhood `.pt2` exports default to level `1`.
 :::
 
 :::{envvar} DP_TRITON_INFER
@@ -214,8 +214,11 @@ Use level `2` if the range is uncertain or the results are nonfinite.
 
 :::{envvar} DP_FUSION_SIZE
 
-Set a positive integer to limit the number of operations the compiler
-can fuse into a kernel for training and inference. The default is `8`.
+Set a positive integer to limit how many operations the compiler can
+fuse into a kernel. The default is `8`. Set it before [compiling training
+or validation](train/training-advanced.md#compile-training) or freezing
+a `.pt2` package. Standalone `.pt` evaluation and loading an existing
+package do not read this setting.
 :::
 
 ## Load native libraries

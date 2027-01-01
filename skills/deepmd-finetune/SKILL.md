@@ -11,7 +11,9 @@ metadata:
 
 A descriptor turns atomic environments into features. A fitting network
 or *head* maps those features to the desired observable. Choose which
-parts to reuse before preparing the target input.
+parts to reuse before preparing the target input. For a supported model,
+use the PyTorch `.pt` checkpoint directly for prediction or `--finetune`.
+For `--restart`, use the version that saved the full training state.
 
 | Goal                                                          | Option for `dp train input.json` | Required source                                                                          |
 | ------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -55,7 +57,7 @@ dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 0
 ```
 
 Look for the selected `Default` branch, loading of the parent checkpoint,
-a change in the output bias, and batches 1 and 2. Check `out.json` for
+calibration of the energy output and batches 1 and 2. Check `out.json` for
 the effective model, `lcurve.out` for finite energy and force errors and
 the test report for two frames. These frames were used in training.
 
@@ -74,9 +76,8 @@ the test report for two frames. These frames were used in training.
   errors, including performance on any tasks to retain.
 - If the log reports an unexpected `RANDOM` fitting, check the source
   branch order, the spelling of the target task names and the selection
-  options. Compare the logged branch and bias changes with the networks
-  in `out.json`. Resolve mismatches and missing labels before extending
-  the run.
+  options. Compare the logged branch with the networks in `out.json`.
+  Resolve mismatches and missing labels before extending the run.
 
 | Procedure                                                              | Installed guide                                                            |
 | ---------------------------------------------------------------------- | -------------------------------------------------------------------------- |

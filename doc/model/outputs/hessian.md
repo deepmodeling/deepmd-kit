@@ -24,7 +24,7 @@ For full-matrix training, store `set.*/hessian.npy` with shape
 `(nframes, d * d)` for unpadded NumPy or HDF5 frames. In a [mixed-type
 system](../../data/system.md#mixed-type) with padding, allocate three rows
 and columns per atom slot and fill the padded rows and columns with zeros.
-The loss counts only real atoms when computing $d$.
+Retain both axes for every real atom, including types excluded by the model.
 
 Alternatively, store a flattened `hessian` field in each [LMDB frame](../../data/system.md#lmdb-datasets).
 LMDB also accepts a matrix for the real atoms alone. For projected training,
@@ -39,17 +39,17 @@ and omit `hvp`. The alias `ener_hess` accepts the same options. Both
 weights zero disable the curvature term. Like the energy and force terms,
 it follows the [loss weight schedule](energy.md#loss).
 
-For `loss_func` set to `mse`, each frame contributes
-$\|H-H^\ast\|_F^2/d^2$, the mean squared error over all matrix entries.
-Here $H^\ast$ is the reference. With `mae` the loss averages absolute
-errors instead. Padding contributes neither rows nor columns to this
-average. Each frame has equal weight regardless of size. The full-matrix
-term does not support Huber loss.
+Training selects the contributing atoms on both axes, excluding padding
+and `atom_exclude_types`. Let $d_c$ be three times their number and
+$H_c$ and $H_c^\ast$ the corresponding prediction and reference matrices.
+For `loss_func` set to `mse`, the loss averages
+$\|H_c-H_c^\ast\|_F^2/d_c^2$ over frames with contributing atoms.
+With `mae` it averages absolute errors instead. Each such frame has
+equal weight. The full-matrix term does not support Huber loss.
 
-`dp test` pools individual Hessian entries across labeled frames.
-A frame with twice as many real atoms therefore contributes four
-times as many entries to the reported Hessian error. The training
-loss gives those two frames equal weight.
+`dp test` pools entries for all real atoms on both axes across labeled
+frames. For two real atoms with one excluded atom, training uses nine
+entries and testing uses 36. Both omit padding.
 
 Run this DPA4C Nano example from a fresh copy of the source `examples/`
 directory. It uses energy, force and Hessian labels from the same

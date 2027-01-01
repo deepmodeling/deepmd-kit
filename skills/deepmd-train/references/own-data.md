@@ -79,7 +79,7 @@ defer checkpoint selection until you have held-out data.
 ## Inspect the trial
 
 ```bash
-DEVICE=cpu dp train trial.json -o trial.out.json
+DEVICE=cpu dp train trial.json -o trial.out.json &&
 cat lcurve.out
 ```
 
@@ -169,7 +169,7 @@ validation and saving intervals together. For example, these settings
 report at step 1 and every 100 steps, with 10 full validations over 10,000 steps.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 

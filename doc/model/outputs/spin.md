@@ -24,6 +24,10 @@ order and use zero vectors for nonmagnetic types.
 | `spin.npy`      | Input moment         | `(nframes, natoms, 3)` | $\mu_B$             |
 | `force_mag.npy` | Magnetic force label | `(nframes, natoms, 3)` | $\mathrm{eV}/\mu_B$ |
 
+The two trailing axes can be flattened in atom order. The NiO example
+stores 96 values per frame for 32 atoms. Use `.reshape(-1, 32, 3)` to
+recover the vectors before selecting a frame.
+
 Set `model.spin.use_spin` to the magnetic types. For `type_map` ordered
 as `["Ni", "O"]`, any of `["Ni"]`, `[0]` and `[true, false]` selects
 nickel alone. The magnetic mask depends on the type. A magnetic site

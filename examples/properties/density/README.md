@@ -9,7 +9,7 @@ then check the first validation frame.
 <!-- density -->
 
 ```bash
-dp train properties/density/input.json -o density.out.json
+dp train properties/density/input.json -o density.out.json &&
 dp test -m density/model.ckpt-2.pt -s datasets/qm9/density/validation -n 1 -d density/check
 ```
 
@@ -22,6 +22,9 @@ entry `X` for query points. Only atoms contribute as neighbors.
 
 In `set.000`, `grid.npy` has shape `(nframes, 125, 3)` in Å and
 `density.npy` has shape `(nframes, 125, 1)` in the same point order.
+Keep the cell when predicting. Points near a boundary can have neighbors
+in periodic images. The labels include small negative values in both
+splits. Preserve them when comparing against the reference.
 
 Check that `density/check.density.out.0` contains 125 data rows, each
 with a reference density and a prediction. The dataset does not specify

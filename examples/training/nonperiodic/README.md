@@ -5,8 +5,14 @@ empty `nopbc` file beside `type.raw` and `type_map.raw`. This tells
 DeePMD-kit to compute distances without periodic images. The sets
 contain coordinates, energies and forces and need no cell.
 
+The files do not specify molecular charge or spin multiplicity. The
+example uses DPA4C without those inputs. For a conditioned model,
+obtain the electronic states used to compute the labels. Neutral
+`C3H3O4` and `C4H3O1` have odd electron counts and cannot use the
+DPA4.5 neutral-singlet default.
+
 ```sh
-dp train training/nonperiodic/input.json -o nonperiodic.out.json
+dp train training/nonperiodic/input.json -o nonperiodic.out.json &&
 dp test -m nonperiodic/model.ckpt-2.pt -s datasets/combustion -n 1
 ```
 

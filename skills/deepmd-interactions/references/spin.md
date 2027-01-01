@@ -43,6 +43,8 @@ with Cartesian components x, y and z. For LMDB use `spin` and
 | `force_mag.npy` | `(F, N, 3)` | Magnetic force label `−∂E/∂S` in eV/μB. Supply when supervising magnetic forces. |
 | `force.npy`     | `(F, 3*N)`  | Ordinary force label `−∂E/∂r` in eV/Å when supervising positions.                |
 
+NumPy sets can also store the spin vectors as `(F, 3*N)`. Reshape to
+`(F, N, 3)` before indexing by atom.
 Keep rows for nonmagnetic types and use zero vectors for their moments
 and magnetic labels. A torque constrains rotations and lacks the radial
 derivative needed for a three-component magnetic force. Check the sign,
@@ -169,7 +171,7 @@ Use the same real atoms, moment vectors and loss. Supply an SE-A
 model in place of the DPA4C preset, and save its outputs separately.
 
 ```sh
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -186,7 +188,7 @@ cfg["model"] = {
 cfg["training"].update(save_ckpt="virtual/model.ckpt", disp_file="virtual.out")
 Path("virtual.json").write_text(json.dumps(cfg, indent=2))
 PY
-dp train virtual.json -o virtual.out.json
+dp train virtual.json -o virtual.out.json &&
 dp test -m virtual/model.ckpt-2.pt -s check -n 1 -d virtual/check
 ```
 
@@ -207,7 +209,8 @@ including periodic images. The small quotas above serve the dimer only.
 ## Compare with LAMMPS
 
 Use a LAMMPS build with the SPIN package and `atom_style spin`.
-Native `dpa4spin` requires `units metal`. For virtual sites, use
+Native `dpa4spin` requires `units metal`. On one MPI rank, enable an atom
+map with `atom_modify map yes` before `read_data`. For virtual sites, use
 `deepspin`. To compare a single point in metal units, multiply the
 Python magnetic force by `|S|/ℏ` to obtain the LAMMPS spin field
 in ps⁻¹. At zero moment the field is zero for a finite magnetic force.

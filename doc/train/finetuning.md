@@ -1,6 +1,6 @@
 # Fine-tune a pretrained model
 
-Choose the starting point based on the training state you need.
+For a supported model, use its PyTorch `.pt` checkpoint directly for [prediction](../inference/python.md) or fine-tuning. Neither requires the original optimizer state. To resume an interrupted run, use the version that saved the full checkpoint.
 
 | Goal                                                        | Option                                              | Input                                                                                                             |
 | ----------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -25,7 +25,9 @@ dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt
 
 The log should report the energy bias adjustment and start at batch 1. Check for `finetune/model.ckpt-2.pt` under the original water directory. Reusing two training frames demonstrates weight transfer only.
 
-For a target dataset, set the system paths relative to the target directory. Supply the target `type_map` and verify each element name. A transferred energy head adjusts its per-element output biases using prediction errors on the target data. Changing the element set requires support from the descriptor and fitting network. Use compatible model dimensions and check the resolved definition in `out.json`.
+For a target dataset, set the system paths relative to the target directory. Supply the target `type_map` and verify each element name. A transferred energy head adjusts its per-element output biases using prediction errors on the target data.
+
+The descriptor and fitting network must support the requested element mapping. DPA4, DPA4.5 and DPA4C descriptors can reorder the source elements or select a subset. They cannot add elements missing from the source `type_map`. Check the resolved model in `out.json`.
 
 - To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. An inherited fitting also carries its `long_range` settings. The target supplies the data, loss and training schedule.
 - To train a fresh conventional fitting network on the transferred descriptor, add `--task RANDOM`. Configure the target fitting network in the input. Its energy bias is estimated from target labels.
@@ -62,7 +64,7 @@ For a target with several tasks, omit the command-line `--task` and choose a sou
 | Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.                      |
 | `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Take the first source branch's descriptor and initialize the task without a source head. |
 
-For an element absent from the source, check the target's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
+For models that allow new elements, check each new element's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
 
 To select a source by alias, set `finetune_head` explicitly. A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. Task names and aliases reserve `RANDOM` in every capitalization. If an older checkpoint uses that alias, select the source by its task name.
 
@@ -70,9 +72,11 @@ Choose [task probabilities](multi-task-training.md#allocate-the-training-steps) 
 
 ## New tasks of an MoE model
 
-A [mixture-of-experts model](../model/representations/dpa4.md#mixture-of-experts-moe) shares some weights across tasks. A new task inherits those weights and starts without pretrained task-specific increments. With `fitting_net.moe` the fitting network is also shared and inherited. Retain the same order of elements with individual weights in `moe.element`.
+A [mixture-of-experts model](../model/representations/dpa4.md#mixture-of-experts-moe) shares some weights across tasks. A new task inherits those weights and starts without pretrained task-specific increments. With `fitting_net.moe` the fitting network is also shared and inherited. Keep the expert count, `moe.element` order, router layout and conditioning inputs of each inherited expert network. With `--use-pretrain-script`, the source network supplies its `moe` settings.
 
-A model trained without experts, including a merged model, can initialize a compatible model with `moe` enabled on the descriptor or fitting network. Added increments start at zero. Existing expert counts and element assignments must match. With `--use-pretrain-script`, a source network's `moe` settings take precedence when present. Otherwise the target can supply them.
+To transfer ordinary weights from an expert network, run [`dp moe-merge`](../model/representations/dpa4.md#mixture-of-experts-moe) for the intended task and state without `--elements`. If `mat_prob` is zero and the model has element weights, you must retain element weights. The merged component then has `n_experts=0` and needs a matching target layout.
+
+A plain network can initialize a compatible model with `moe` enabled on the descriptor or fitting network. The added task, element and expert contributions start at zero.
 
 ## Initializing native spin from a spin-free checkpoint
 
@@ -80,9 +84,9 @@ For a [DPA4 or DPA4.5](../model/representations/dpa4.md#spin) or [DPA4C](../mode
 
 Match the [spin representation](../model/outputs/spin.md#choose-the-spin-representation) to the reference calculations. Set `model.spin.scheme` to `"native:soc"` with spin–orbit coupling or `"native:nonsoc"` without it. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
 
-For DPA4 and DPA4.5 (`dpa4`), keep `descriptor.use_env_seed` enabled. The fitting network transfers directly because its input width stays the same. Native spin always uses spatial inversion symmetry (`parity: true`). A DPA4.5 source already uses this symmetry, preserving its spin-free geometric weights at zero magnetic moments. For a DPA4 source with `parity: false`, conversion removes reflection-odd couplings from the SO(2) weights and applies the target parity constants. This can change the geometric energy.
+For DPA4 and DPA4.5 (`dpa4`), keep `descriptor.use_env_seed` enabled and match the source geometry settings, including the block count, activation and per-block mixing schedule. The fitting network transfers directly because its input width stays the same. Native spin always uses spatial inversion symmetry (`parity: true`). A DPA4.5 source already uses this symmetry, preserving its spin-free geometric weights at zero magnetic moments. For a DPA4 source with `parity: false`, conversion removes reflection-odd couplings from the SO(2) weights and applies the target parity constants. This can change the geometric energy.
 
-For DPA4C (`dpa4c`), magnetic channels widen the first fitting layer's input. A residual-capable first layer must have no active skip connection at either input width. Its output width must differ from the input width and twice the input width in both models. Check `ener` layers even when `resnet_dt` is `false`.
+For DPA4C (`dpa4c`), magnetic channels widen the first fitting layer's input. If that layer supports a skip connection, avoid output widths equal to either model's input width or twice that width. Check `ener` layers even when `resnet_dt` is `false`.
 
 If the widths are incompatible, configure a fresh fitting network without `fitting_net.moe` and select `--task RANDOM` or set `finetune_head` to `"RANDOM"` for that task. With an expert fitting, `RANDOM` retains the shared weights, so the same width restrictions apply.
 

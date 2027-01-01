@@ -24,26 +24,34 @@ language: lammps
 ```
 
 ```bash
-lmp -in deployment/lammps/in.lammps
+lmp -var style deepmd -var model model.pt2 -var tag cpu -log cpu.log -in deployment/lammps/in.lammps
 ```
 
-`run 0` evaluates the first frame of `datasets/water/tiny/set.000` without moving any
-atoms. After changing `pair_style` or `pair_coeff`, issue `run 0` before
-extracting compute results to refresh values cached for this timestep.
-A warning about the absence of a time integration fix is expected.
-Step 0 should report 192 atoms. Compare `PotEng` in eV with the
+`run 0` evaluates the first frame of `datasets/water/tiny/set.000` at zero
+velocity without moving any atoms. After changing `pair_style` or
+`pair_coeff`, issue `run 0` before extracting compute results to refresh
+values cached for this timestep. A warning about the absence of a time
+integration fix is expected. Step 0 in `cpu.log` should report 192 atoms
+and `PotEng` in eV matching the
 [Python prediction](../inference/python.md#predict-one-periodic-frame).
-To check forces, set a tag to write a dump after `run 0`.
+Setting `tag` writes `cpu.dump` sorted by atom ID, with the final three
+columns giving forces in eV/Å.
+
+Extract and run the packaged comparison script to check the cell, atom IDs,
+types, coordinates, total energy, all 576 force components and the six
+global pressure-derived virial components in `cpu.log` and `cpu.dump`
+against `DeepPot("model.pt2")`:
 
 ```bash
-lmp -var style deepmd -var model model.pt2 -var tag cpu -in deployment/lammps/in.lammps
+dp skills read lammps-deepmd assets/check_water.py > check_water.py
+python check_water.py model.pt2 cpu
 ```
 
-In `cpu.dump`, the final three columns give forces in eV/Å. The rows
-are sorted by atom ID, so the first atom corresponds to Python atom 0.
-Compare all force vectors in this order. Single-precision evaluation
-can change the last digits. For larger differences, check the model,
-element assignments and periodic images.
+Single-precision evaluation can change the last digits. For larger
+differences, check the model, element assignments and periodic images.
+`check_water.py` verifies only the six global pressure components; see
+[Compute per-atom stress and heat flux](#compute-per-atom-stress-and-heat-flux)
+for asymmetric nine-component per-atom virials.
 
 ### Units
 
@@ -57,12 +65,14 @@ physical unit systems. Reduced `lj` units are unsupported.
 | `real`  | Å      | kcal/mol | kcal/(mol Å) | fs   | atm      |
 | `si`    | m      | J        | N            | s    | Pa       |
 
-The water input has zero initial velocities and only the learned potential.
-Its pressure tensor comes entirely from the configurational virial. In
-`metal` units, multiply each pressure component in bar by `Volume` in Å³
-and divide by $1.6021765\times 10^6$ to recover that virial component in eV.
-For a moving system, use `compute p all pressure NULL virial` to exclude
-kinetic pressure. ASE stress uses the opposite sign to pressure.
+```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
+---
+start-after: <!-- global-virial -->
+end-before: <!-- /global-virial -->
+---
+```
+
+ASE stress uses the opposite sign to pressure.
 
 ### Advance the system
 
@@ -104,8 +114,8 @@ $i$ to model index $i-1$. A type beyond every model's map is ignored
 with a warning. A type present in only part of an ensemble causes an error.
 
 A model with a long-range term requires either three periodic axes or
-none, matching the model's boundary conditions. For a nonperiodic ensemble
-containing such a model, use a long-range term in every member.
+none, matching the model's boundary conditions. If one model includes a long-range term, include it in
+every member for nonperiodic systems and for all `deepmd/kk` runs.
 
 ### Supply frame and atom parameters
 
@@ -157,9 +167,14 @@ pair_coeff * * O H
 
 Read `devi.out` at multiples of 10 steps. The defaults are
 `out_file model_devi.out` and `out_freq 100`. Set `out_freq 0` to disable
-reporting. A fresh run replaces the deviation file. A LAMMPS restart
-appends to it. Choose a separate file for each independent run and keep
-the output path distinct from every input model.
+reporting.
+
+```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
+---
+start-after: <!-- deviation-restart -->
+end-before: <!-- /deviation-restart -->
+---
+```
 
 The columns after `step` give the following statistics.
 
@@ -176,8 +191,7 @@ reported deviations.
 In `metal` units, `relative L` divides each force deviation by the norm
 of its ensemble-mean vector plus $L$. For spin models this also applies
 to magnetic forces. `relative_v L` divides each virial deviation by the
-absolute mean of the corresponding component plus $L$. Use positive
-levels to avoid division by zero. Supply levels in the active force
+absolute mean of the corresponding component plus $L$. Supply levels in the active force
 and energy units, respectively. LAMMPS applies the output unit factors
 even to relative deviations. Compare thresholds in the same unit style.
 The [command-line calculation](../test/model-deviation.md#relative-model-deviation)
@@ -272,6 +286,8 @@ the model and target before export.
 - `deepmd/kk` requires full neighborhoods. Use `deepmd` for bounded
   neighborhoods. Ensemble members must agree on cutoff, graph format,
   edge-vector precision and the presence of long-range interactions.
+  For `fparam` or `aparam`, use a standard `graph` export. The compact
+  `dpa_canonical` layout accepts neither parameter.
   Long-range models require a compact graph for periodic systems or
   multiple ranks. With a noncompact long-range package, use one rank
   and select `deepmd` for periodic systems.
@@ -280,29 +296,32 @@ the model and target before export.
   without frame or atom parameters. All cutoffs must agree. Add
   `--compress` only for a [compatible DPA4C spin model](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed).
 
-In the water example directory, export a separate CUDA package. Choose
-unused names for the model, log and dump tag. Keep the same shell for
-the Python comparison so it uses the same GPU.
+In the water example directory, export a separate [compressed CUDA
+package](../model/representations/dpa4c.md#model-compression) for the
+first visible GPU. Choose unused names for the model, log and dump tag.
 
 ```bash
 export DEVICE=cuda:0
-dp freeze -c model.ckpt-2.pt -o water-gpu.pt2 &&
-lmp -k on g 1 -sf kk -pk kokkos gpu/aware off \
-    -var style deepmd/kk -var model water-gpu.pt2 -var tag kk \
-    -log kk.log -in deployment/lammps/in.lammps
+dp freeze -c model.ckpt-2.pt --compress -o water-gpu.pt2
 ```
 
-Check the screen output for `pair deepmd/kk` and `to gpu 0`. Repeat the
-[energy and force checks](#check-one-water-frame) with `kk.dump` and
-`DeepPot("water-gpu.pt2")`.
+```{include} ../../skills/lammps-deepmd/references/gpu.md
+---
+start-after: <!-- kk-device -->
+end-before: <!-- /kk-device -->
+---
+```
+
+Run `python check_water.py water-gpu.pt2 kk` in the same shell to compare
+`kk.log` and `kk.dump` against `DeepPot("water-gpu.pt2")` on the same GPU.
 
 ## compute `deepmd/fparam/dedn`
 
 For a single `deepmd` model with one scalar frame parameter, estimate the
 energy derivative at the value of a variable, compute or fix. The host
 pair style evaluates the energy twice at $x+\delta$ and $x-\delta$ and
-divides the energy difference by the actual separation of those two
-parameter values.
+divides the energy difference by the separation of the two values
+at the model's frame-parameter input precision.
 
 ```lammps
 variable x equal 1.2
@@ -314,7 +333,12 @@ Replace `v_x` with `c_ID` or `f_ID` for a global scalar, or use a one-based
 vector index such as `f_ID[2]`. The last argument is a positive
 perturbation in frame-parameter units. It defaults to `1.0e-6`. Choose
 it large enough that the two finite values lie on opposite sides of $x$
-at the working precision. Check convergence by varying the perturbation.
+after rounding to the model's input precision. For example, with a
+single-precision frame parameter at $x=300$, both default perturbations
+round to 300 and the compute rejects them. The check covers the input to
+the compiled program. A lower-precision layer inside the model can still
+round distinct inputs to the same value. Check convergence over several
+perturbations before interpreting a zero derivative.
 
 ## compute `deeptensor/atom`
 
@@ -359,8 +383,7 @@ retained ghosts.
 ## Compute per-atom stress and heat flux
 
 Use the nine-component [centroid stress](https://docs.lammps.org/compute_stress_atom.html).
-The pair styles reject six-component `stress/atom` requests. The `virial`
-keyword excludes kinetic stress.
+The `virial` keyword excludes kinetic stress.
 
 ```lammps
 compute stress all centroid/stress/atom NULL virial
@@ -370,8 +393,17 @@ compute flux all heat/flux ke pe stress
 thermo_style custom step temp pe etotal c_flux[1] c_flux[2] c_flux[3]
 ```
 
-`c_stress` has components `xx yy zz xy xz yz yx zx zy`, in pressure times
-volume units, with the opposite sign to the atomic virial.
+In the heat-flux example above, `virial` includes all non-kinetic
+contributions; use `pair` to isolate the pair style when verifying
+against `DeepPot`.
+
+```{include} ../../skills/lammps-deepmd/references/commands-and-workflow.md
+---
+start-after: <!-- atomic-virial -->
+end-before: <!-- /atomic-virial -->
+---
+```
+
 [`compute heat/flux`](https://docs.lammps.org/compute_heat_flux.html)
 returns the three components of the total energy current followed by its
 three convective components. Divide by the sampled volume to obtain a flux

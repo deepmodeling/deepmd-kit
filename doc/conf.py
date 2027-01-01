@@ -63,7 +63,7 @@ breathe_doxygen_config_options = {
     "EXCLUDE_PATTERNS": "*/gpu_cuda.h */gpu_rocm.h",
     "TYPEDEF_HIDES_STRUCT": "YES",
     "EXTRACT_ALL": "YES",
-    "PREDEFINED": "DEEPMD_USE_CUDA=1 DEEPMD_TORCH_HAS_CUDA",
+    "PREDEFINED": "DEEPMD_USE_CUDA=1",
 }
 
 html_theme = "sphinx_book_theme"

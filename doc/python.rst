@@ -49,20 +49,30 @@ the density model with ``grid`` and optionally ``grid_batch_size``. Request
 .. autoclass:: deepmd.infer.DeepProperty
    :members: eval, task_dim
 
+Training and evaluation
+-----------------------
+
+Use the same :doc:`training input <train/training>` in Python and
+``dp train``. To :doc:`evaluate a checkpoint <test/test>`, pass the
+model and labeled systems to ``evaluate_dataset``.
+
+.. autofunction:: deepmd.train.workflow.train
+
+.. autofunction:: deepmd.evaluation.compare.evaluate_dataset
+
 Models and checkpoints
 ----------------------
 
-Use :func:`~deepmd.execution.checkpoint.select_checkpoint_head` to select one task
-from a training checkpoint. For portable models, the NumPy interface reads
-the model definition and arrays from a ``.dp`` file.
-
-.. autofunction:: deepmd.execution.checkpoint.load_model_state
-
-.. autofunction:: deepmd.execution.checkpoint.select_checkpoint_head
+For a multi-task checkpoint, pass the task name or alias as ``head``
+when opening a model. A :doc:`frozen model <freeze/freeze>` contains
+one selected task. The NumPy interface reads the model definition and
+weights from a portable ``.dp`` file.
 
 .. autofunction:: deepmd.export.checkpoint.export_checkpoint
 
 .. autofunction:: deepmd.dpmodel.serialization.load_dp_model
+
+.. autofunction:: deepmd.dpmodel.serialization.serialize_model
 
 .. autofunction:: deepmd.export.serialization.serialize_from_file
 

@@ -24,7 +24,7 @@ symbols. A grade such as Nano alone does not establish compatibility.
   in that order. Keep `nopbc` next to `type.raw` for isolated systems.
   Fine-tuning uses the target default after preset expansion. Omitting
   `default_chg_spin` in a DPA4.5 preset selects `[0, 1]`. Setting it
-  to `null` can restore a source default. Check the resolved value in
+  to `null` inherits the source default when available. Check the value in
   `out.json` and verify a charged or nonsinglet frame against
   explicit inputs as in `dp skills read deepmd-data references/molecules.md`.
 - To keep isolated-atom references, supply `model.preset_out_bias.energy`
@@ -80,7 +80,7 @@ This example adds expert weights to the ordinary source. Their additional
 contributions start at zero.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -91,14 +91,16 @@ cfg["training"].update(save_ckpt="experts/model.ckpt", disp_file="experts.out")
 with open("experts.json", "x") as stream:
     json.dump(cfg, stream, indent=2)
 PY
-dp train experts.json --finetune dpa4.5/model.ckpt-2.pt --use-pretrain-script -o experts.out.json
-dp moe-merge experts/model.ckpt-2.pt --elements O H --charge-spin 0 1 -o merged.pt
+dp train experts.json --finetune dpa4.5/model.ckpt-2.pt --use-pretrain-script -o experts.out.json &&
+dp moe-merge experts/model.ckpt-2.pt --elements O H --charge-spin 0 1 -o merged.pt &&
 dp test -m merged.pt -s datasets/water/tiny -n 0
 ```
 
 Check `experts.out.json` for both `moe` sections. When inheriting an
-existing expert network, its settings take precedence. Match the
-expert count and the ordered `moe.element` list. Selecting a source
+expert network, keep the expert count, ordered `moe.element` list,
+router layout and conditioning inputs. With `--use-pretrain-script`,
+the source network supplies its `moe` settings. To transfer ordinary
+weights, merge the experts first. Selecting a source
 head transfers its task-specific increments even when the target has
 a different name. `RANDOM` keeps the shared expert weights and initializes
 fresh task increments. Set `dim_case_embd` to zero for an expert fitting.
@@ -138,7 +140,8 @@ the moments and magnetic force labels. Frame multiplicity alone cannot
 supply atomic moments. Native spin cannot be combined with
 `model.long_range`.
 
-- For **DPA4 and DPA4.5**, native spin keeps the descriptor output width
+- For **DPA4 and DPA4.5**, match the source block count, activation
+  and per-block mixing schedule. Native spin keeps the descriptor output width
   and fitting input width unchanged, so fitting transfer has no
   residual-widening restriction. Native spin always enables
   `descriptor.parity`. A DPA4.5 source already sets `parity: true` and
@@ -174,7 +177,7 @@ source checkpoint has the same filename under `dpa4.5/`. To export the
 merged experts instead, select `merged.pt` and use a separate output.
 
 ```bash
-dp freeze -c downstream/dpa4.5/model.ckpt-2.pt -o downstream/tuned.pt2
+dp freeze -c downstream/dpa4.5/model.ckpt-2.pt -o downstream/tuned.pt2 &&
 dp test -m downstream/tuned.pt2 -s datasets/water/tiny -n 0
 ```
 

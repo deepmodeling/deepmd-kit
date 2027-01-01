@@ -4,7 +4,7 @@ Use a [model compiled for the deployment device](../freeze/freeze.md) with eithe
 
 ## Build and run the examples
 
-Run from the extracted `water/` directory or a writable copy of `examples/` in a source checkout. Keep `model.pt2` beside `deployment/`. Set `deepmd_root` to the SDK installation prefix and make the [model runtime](#model-runtime) available. Use CMake 3.25.2 or later and C and C++ compilers. Both installations support these three clients.
+Run from the extracted `water/` directory or a writable copy of `examples/` in a source checkout. Keep `model.pt2` beside `deployment/`. Set `deepmd_root` to the SDK installation prefix and make the [model runtime](#model-runtime) available. Use CMake 3.25.2 or later and compilers that support C99 and C++11. Both installations support these three clients.
 
 ```{include} ../../examples/deployment/native/README.md
 ---
@@ -24,7 +24,7 @@ end-before: <!-- /native-cpp -->
 
 The programs should agree on the total energy in eV, three force vectors in eV/Å and the three rows of the virial in eV. For the DPA4C Nano CPU run, expect approximately −465.664 eV and a force on the first hydrogen near `[0.07158, 0.19909, 0]` eV/Å.
 
-The shared `water.h` supplies coordinates and cell vectors in Å. The model's 6 Å cutoff excludes all periodic images of these three atoms. The type map is O, H, so the H–O–H input order uses indices `1, 0, 1`.
+The shared `water.h` supplies coordinates and cell vectors in Å. The nearest periodic image is about 8.85 Å away, beyond the model's 6 Å cutoff. The type map is O, H, so the H–O–H input order uses indices `1, 0, 1`.
 
 ```{literalinclude} ../../examples/deployment/native/water.h
 ---
@@ -56,7 +56,7 @@ For $B$ frames and $N$ atoms per frame, reserve $B$ energies, $3BN$ force compon
 
 ### Header-only C++ interface
 
-Use {cpp:class}`deepmd::hpp::DeepPot` with either the full SDK or the standalone C package. The wrapper resizes output vectors.
+Use {cpp:class}`deepmd::hpp::DeepPot` with either the full SDK or the standalone C package. Both C++ interfaces resize output vectors. Use a separate vector for each result and keep output storage distinct from all inputs.
 
 ```{literalinclude} ../../examples/deployment/native/infer_water_hpp.cpp
 ---
@@ -93,9 +93,11 @@ Include every candidate within the cutoff, even beyond a bounded model's [neighb
 
 Allocate per-atom outputs for all input rows, including ghosts. Complete single-domain graphs fold periodic images onto their owners. For bounded or distributed graphs, add any retained ghost forces, magnetic forces and atomic virials to the owners exactly once.
 
-If the model needs atomic parameters, supply one row per owned atom. Include ghost rows when `is_aparam_nall()` returns true. In C, query `DP_DeepPotIsAParamNAll` or `DP_DeepSpinIsAParamNAll`.
+For atomic parameters, the `.pt2` runtime expects one row per owned atom. Native C++ clients can query `is_aparam_nall()`. In C, use `DP_DeepPotIsAParamNAll` or `DP_DeepSpinIsAParamNAll`. Include ghost rows only for a true result. The header-only wrapper checks the array length internally.
 
-Keep the lists and backing arrays alive while in use. Mark the list as rebuilt when its membership or indexing changes.
+Keep the borrowed arrays alive. Use `ago=0` when membership or indexing changes. If the number of center rows or a pointer passed to the constructor changes, recreate the list and restore its mask and mapping.
+
+For distributed frames, set the charge and multiplicity before calling `requires_global_natoms()`. If required, call `set_global_natoms()` on every rank with the global number of mapped physical atoms, excluding ghosts and virtual sites. Pass zero to restore per-frame counting. In C, call `DP_DeepBaseModelRequiresGlobalNatoms` and `DP_DeepBaseModelSetGlobalNatoms` on the borrowed view from `DP_DeepPotGetBase` or `DP_DeepSpinGetBase`.
 
 ## Model runtime
 
@@ -107,9 +109,11 @@ To check which SDK the application loaded, call `deepmd::get_summary("")`, `deep
 
 ## Manage GPU buffers
 
+For a compact graph, include halo nodes in the node count. In C++, `deepmd::canonical_index_width(node_count)` from `deepmd/canonical_graph.h` selects the minimum width for signed source indices. Use 64-bit indices above $2^{31}$ nodes. For graph replay with padding, `deepmd::CanonicalNodeBucket::update(count, limit)` returns a reusable row count between the actual count and the supplied limit. Keep the physical atom count separate.
+
 The device interfaces `DP_DPA4ComputeCanonicalGraphGPU2` and `DP_DPA4SpinComputeCanonicalGraphGPU2` accept a CUDA stream. With `NULL`, the call waits for the current stream before returning. With a caller-supplied stream, evaluation may continue after the call returns. Keep the model and all borrowed buffers alive until the work completes.
 
-Calls on one model execute in call order even across streams. Updating the charge and spin condition waits for that model's earlier work. See the [native API](../native.rst) for graph layout, halo exchange and buffer requirements.
+Serialize each host call and its status check across all views of a handle, including copies of the header-only wrapper. Use separate handles for concurrent host calls. GPU work on one handle executes in submission order across streams. Updating the charge and spin condition waits for that model's earlier work. See the [native API](../native.rst) for graph layout, halo exchange and buffer requirements.
 
 ## Query the loaded model
 

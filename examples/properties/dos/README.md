@@ -7,14 +7,14 @@ After two training steps, spectral values can still be negative.
 <!-- dos -->
 
 ```bash
-dp train properties/dos/input.json -o dos.out.json
+dp train properties/dos/input.json -o dos.out.json &&
 dp test -m dos/model.ckpt-2.pt -s datasets/silicon -n 1 -a -d dos/check
 ```
 
 <!-- /dos -->
 
-The spectral units and energy grid are unspecified. Compare these
-spectra by bin index only.
+Errors use the units of the stored spectra. The spectral units and energy
+grid are undocumented, so compare bins by index.
 
 The model sums the 32 atomic spectra at each of 250 energy bins. The
 reference spectra do not satisfy this sum exactly. For example, in the

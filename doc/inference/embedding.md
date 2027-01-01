@@ -18,7 +18,9 @@ dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
 - `dp eval-desc` writes `desc/tiny.npy` with shape `(2, 192, 70)`. Its axes are frame, atom and descriptor component. The default precision is `native`.
 - `dp embed` creates or replaces `embedding.hdf5` with one group per system. The default feature precision is `fp32`. Check each group's `system` attribute for the source path.
 
-For several systems, pass a parent directory to `-s` or use `-f systems.txt` with one path per line. Output filenames and group names use the final component of each system path. Repeated names receive suffixes such as `_1` and `_2`. Use fresh output paths to keep earlier results.
+For several NumPy systems, pass a parent directory to `-s`. For [HDF5](../data/data-conv.md#hdf5), specify the file or group directly, for example `-s 'converted/water.hdf5#/H2O'`. To combine the formats, use `-f systems.txt` with one system per line.
+
+Output filenames and group names use the final component of each system path. Repeated names receive suffixes such as `_1` and `_2`. Use fresh output paths to keep earlier results.
 
 ```python
 import h5py

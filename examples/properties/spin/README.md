@@ -21,7 +21,7 @@ symmetric cells.
 <!-- spin-native -->
 
 ```bash
-dp train properties/spin/native.json -o spin-native.out.json
+dp train properties/spin/native.json -o spin-native.out.json &&
 dp test -m spin-native/model.ckpt-2.pt -s datasets/nio/validation -n 1 -d spin-native/check
 ```
 
@@ -33,7 +33,7 @@ The [SE-A input](virtual.json) displaces a virtual site along each nickel
 moment by 0.314 Å per μB. The dataset stores only the physical atoms.
 
 ```bash
-dp train properties/spin/virtual.json -o spin-virtual.out.json
+dp train properties/spin/virtual.json -o spin-virtual.out.json &&
 dp test -m spin-virtual/model.ckpt-2.pt -s datasets/nio/validation -n 1 -d spin-virtual/check
 ```
 

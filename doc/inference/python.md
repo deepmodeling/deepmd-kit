@@ -1,12 +1,12 @@
 # Predict energy, forces and virial in Python
 
-Use `DeepPot` with a training checkpoint (`.pt`), an exported program (`.pte`) or a compiled package (`.pt2`). For a multi-task checkpoint, select the task when loading the model, for example `DeepPot("multitask.pt", head="water")`. A [frozen model](../freeze/freeze.md) already selects one task. Use explicit filenames if several models share a prefix.
+Use `DeepPot` with a training checkpoint (`.pt`), an exported program (`.pte`) or a compiled package (`.pt2`). For a multi-task checkpoint, select the task when loading the model, for example `DeepPot("multitask.pt", head="water")`. Omitting `head` selects `Default` by name or alias. Pass `head=0` to evaluate the first recorded task. A [frozen model](../freeze/freeze.md) already selects one task. Use explicit filenames if several models share a prefix.
 
 To select a device for a checkpoint, pass `device` when opening it. For example, `DeepPot("model.pt", device="cuda:1")` uses the second visible GPU. Omit `device` to use the process default set by {envvar}`DEVICE`. A compiled package requires its target device type.
 
 ## Predict one periodic frame
 
-Run the Python blocks in order from the `water` directory of the {ref}`water example <water-example>`. The slice `[:1]` selects the first frame while retaining its frame axis. The example uses 192 atoms and orders its types as oxygen (0) and hydrogen (1).
+Run this block from the `water` directory of the {ref}`water example <water-example>` after training. It evaluates `model.ckpt-2.pt` directly without freezing. The slice `[:1]` selects the first frame while retaining its frame axis. The example uses 192 atoms and orders its types as oxygen (0) and hydrogen (1).
 
 ```{include} ../../examples/quickstart/README.md
 ---
@@ -28,7 +28,7 @@ Use [independent test data](../test/test.md) to assess accuracy.
 
 ## Check the export
 
-Evaluate the same frame with the checkpoint used for freezing. Compare every component in input order. For the DPA4C Nano CPU example, the absolute tolerances below are in eV for energy and virial and in eV/Å for forces. The network weights are single precision.
+After [freezing `model.ckpt-2.pt` to `model.pt2`](../freeze/freeze.md), run the block below in the same Python session to compare every component in input order against the checkpoint prediction above. For the DPA4C Nano CPU example, the absolute tolerances below are in eV for energy and virial and in eV/Å for forces. The network weights are single precision.
 
 ```{include} ../../examples/quickstart/README.md
 ---
@@ -55,18 +55,20 @@ Supply any [model conditions](#supply-model-conditions) required by the selected
 
 ### Supply model conditions
 
-Pass the following keyword arguments to `eval` or `predict` as needed. The model reports the widths $P$ and $Q$ through `get_dim_fparam()` and `get_dim_aparam()`. See [inputs and labels](../data/system.md#inputs-and-labels) for the corresponding on-disk layouts.
+Pass the following keyword arguments to `eval` or `predict` as needed. The model reports the widths $P$ and $A$ through `get_dim_fparam()` and `get_dim_aparam()`. See [inputs and labels](../data/system.md#inputs-and-labels) for the corresponding on-disk layouts.
 
 | Keyword       | Python shape | When required                                                                    |
 | ------------- | ------------ | -------------------------------------------------------------------------------- |
 | `fparam`      | `(B, P)`     | The model takes frame parameters and has no `default_fparam`                     |
-| `aparam`      | `(B, N, Q)`  | The model takes atomic parameters                                                |
+| `aparam`      | `(B, N, A)`  | The model takes atomic parameters                                                |
 | `charge_spin` | `(B, 2)`     | The model takes total charge and spin multiplicity and has no `default_chg_spin` |
 | `spin`        | `(B, N, 3)`  | A spin model requires a magnetic moment in $\mu_B$ per atom                      |
 
-Use `(P,)` to share frame parameters. For atomic parameters, use `(N, Q)` to share a set of rows across frames or `(Q,)` to share one vector across all atoms and frames. Keep the component axis even for a single value, for example `(B, N, 1)`.
+Use `(P,)` to share frame parameters. For atomic parameters, use `(N, A)` to share a set of rows across frames or `(A,)` to share one vector across all atoms and frames. Keep the component axis even for a single value, for example `(B, N, 1)`.
 
-Each `charge_spin` row holds `[charge, multiplicity]` for a whole frame. For a [linear combination](../model/interactions/linear.md#check-compatibility), omit a parameter only if the terms that use it share a default. For [compressed DPA4C](../model/representations/dpa4c.md#model-compression) with fixed tables, omit `charge_spin`. If the package can rebuild its tables, group frames by state and pass one state per call.
+Each `charge_spin` row holds `[charge, multiplicity]` for one frame. Use integer charges from −100 to 99 and integer multiplicities from 0 to 99. Physical multiplicities start at 1. For an explicit PyTorch input, supply one pair per frame, even when the states match. A flat `(2*B,)` array also works in frame order. The NumPy reference accepts one shared pair as well.
+
+For a [linear combination](../model/interactions/linear.md#check-compatibility), omit a parameter only if the terms that use it share a default. For [compressed DPA4C](../model/representations/dpa4c.md#model-compression) with fixed tables, omit `charge_spin`. If the package can rebuild its tables, group frames by state and pass one state per call.
 
 ### Read the results
 
@@ -94,19 +96,39 @@ Use `model.predict(coord, cell, atype, output="energy")` to return a dictionary 
 
 ## Portable weights
 
-For a NumPy reference calculation, save the example's single-task model as a portable `.dp` file. To use YAML, change the destination and the file opened by `DeepPot` to `model.yaml` or `model.yml`. These files contain the model definition and weights without training state.
+A portable `.dp`, `.yaml` or `.yml` file stores the model definition and weights without training state. Converting a `.pt` training checkpoint to a portable file requires PyTorch:
 
 ```python
 from deepmd.dpmodel.serialization import save_dp_model
 from deepmd.export.serialization import serialize_from_file
 
 save_dp_model("model.dp", serialize_from_file("model.ckpt-2.pt"))
+```
+
+Once saved, `DeepPot` evaluates the portable file with the [NumPy reference](../install/install-from-source.md#numpy-reference) without importing PyTorch. Run this block in the same session or in a standalone NumPy environment:
+
+```python
+from pathlib import Path
+
+import numpy as np
+
+from deepmd.infer import DeepPot
+
+system = Path("datasets/water/tiny")
+coord = np.load(system / "set.000/coord.npy")[:1].reshape(1, -1, 3)
+cell = np.load(system / "set.000/box.npy")[:1]
+atype = np.loadtxt(system / "type.raw", dtype=int)
+
 with DeepPot("model.dp") as model:
+    assert model.get_type_map() == ["O", "H"]
     numpy_energy = model.predict(coord, cell, atype, output="energy")["energy"]
 print(numpy_energy[0, 0])
 ```
 
-With portable weights, `eval` fills the unavailable force and virial arrays with `NaN`. Request only `energy` with `predict` as above for a NumPy calculation. Use a checkpoint or exported program for derivatives.
+To use YAML instead of `.dp`, change the filename to `model.yaml` or `model.yml` in both steps. For a live NumPy model, use `serialize_model` from `deepmd.dpmodel.serialization` to record its neighbor selection with its weights.
+Pass the resulting record to `save_dp_model`. Saving only the inner weights from `model.serialize()` omits the selection and can restore legacy neighbor limits.
+
+With portable weights, `eval` fills the unavailable force and virial arrays with `NaN`, and explicit derivative requests raise an error. Request only `energy` with `predict` as above for a NumPy calculation. Use a checkpoint or exported program for derivatives.
 
 ## Choosing a neighbor search
 
@@ -118,12 +140,14 @@ The `"vesin"` and `"nv"` searches require CPU or NVIDIA CUDA tensors and the cor
 
 For models with a neighbor limit such as [SE-A](../model/representations/se-e2-a.md), set `nlist_backend` and leave `neighbor_graph_method` at its default.
 
-| `nlist_backend` | Search                                                                                                                 |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `"auto"`        | Prefer Vesin for one frame and NVALCHEMI for multiple frames. Try the other if unavailable, then use the native search |
-| `"native"`      | Search all pairs, including periodic images. Memory use can grow quadratically                                         |
-| `"vesin"`       | Use Vesin's cell lists through its PyTorch bindings                                                                    |
-| `"nv"`          | Use the CPU or CUDA search provided by `nvalchemi-toolkit-ops`                                                         |
+| `nlist_backend` | Search                                                                                                                  |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `"auto"`        | Prefer Vesin for one frame and NVALCHEMI for multiple frames. Try the other library if the preferred one is unavailable |
+| `"native"`      | Search all pairs, including periodic images. Memory use can grow quadratically                                          |
+| `"vesin"`       | Use Vesin's cell lists through its PyTorch bindings                                                                     |
+| `"nv"`          | Use the CPU or CUDA search provided by `nvalchemi-toolkit-ops`                                                          |
+
+If neither library is available, the automatic search for ordinary bounded models chooses between all pairs and a cell list based on system size and device.
 
 For bounded spin and grid models, leave `nlist_backend` on `"auto"` or set it to `"native"`. Omit `neighbor_list` for grids and for [Uni-Mol](../model/representations/unimol.md) alone. Uni-Mol uses the complete molecule. In a bounded hybrid with Uni-Mol, only the local components use the external list.
 

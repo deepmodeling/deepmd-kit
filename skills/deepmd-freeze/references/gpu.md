@@ -6,8 +6,7 @@ training run in `dp skills read deepmd-train`. Use the versions listed in
 `dp skills read deepmd-install`, a CUDA-enabled build of PyTorch,
 DeePMD-kit CUDA operators, a compatible GPU and a C++ compiler.
 For CUDA 13 builds and the CUDA 12 requirements for a V100, see
-`dp skills read deepmd-install references/packages.md`. For library and
-device checks read `dp skills read deepmd-install references/diagnostics.md`.
+`dp skills read deepmd-install references/packages.md`.
 
 ## Select the physical GPU
 
@@ -40,30 +39,18 @@ export DEVICE=cuda:0
 python - <<'PY'
 import os
 import torch
-from deepmd.build_info import GLOBAL_CONFIG
-from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP, has_op
 
 assert torch.version.cuda and torch.version.hip is None
 gpu = torch.cuda.get_device_properties(os.environ["DEVICE"])
 print(torch.__version__, torch.version.cuda, gpu.name, gpu.uuid)
-print("dp_variant", GLOBAL_CONFIG.get("dp_variant"), "pt_device", GLOBAL_CONFIG.get("pt_device"))
-print(
-    "dpa4c CUDA ops",
-    ENABLE_CUSTOMIZED_OP,
-    has_op("dpa4c_canonical_compress_energy_force", "cuda", allow_composite=False),
-)
 PY
 ```
 
 Match the UUID to the selected card before continuing. PyTorch may
-omit the `GPU-` prefix. ROCm also uses the PyTorch device name `cuda`,
-so the check requires the NVIDIA build explicitly. Confirm that
-`dpa4c CUDA ops` prints `True True`—ordinary GPU PyTorch and
-`dp_variant: cuda` alone do not prove compressed DPA4C CUDA operators
-are registered. If `False`, inspect and rebuild against the matching GPU
-PyTorch with `DP_VARIANT=cuda` as in
-`dp skills read deepmd-install references/diagnostics.md` and
-`dp skills read deepmd-install references/packages.md`.
+omit the `GPU-` prefix. GPU access alone does not establish support for
+compressed DPA4C. Follow “Verify native operators and CUDA registration”
+in `dp skills read deepmd-install references/diagnostics.md`. For Nano,
+check that `dpa4c_canonical_compress_energy_force` reports `CUDA True`.
 
 ## Choose precision and export
 
@@ -154,28 +141,25 @@ or precision. To check LAMMPS in the same shell, follow
 
 ## Optional execution diagnostics
 
-Continue in the same Python session. To check the recorded target and
-layout without profiling, run
+Inspect the deployment settings without opening the model on a GPU.
 
-```python
-with DeepPot("water-gpu.pt2", device=device) as model:
-    meta = model.metadata
-    print(model.session.device, meta["program_layout"]["device"])
-    print(meta["lower_input_kind"], meta.get("canonical_evaluator"))
-    print(meta.get("canonical_has_long_range"), meta["graph_edge_dtype"])
-    print("atomic virial", meta["do_atomic_virial"])
+```sh
+dp show water-gpu.pt2 deployment
+dp show water-gpu.pt2 deployment --json
 ```
 
-Check the selected device against `DEVICE` and the compiled target against
-`cuda`. For compressed Nano expect `dpa_canonical dpa4c`, no long-range
-term, `float32` edge vectors and support for atomic virials. Edge precision
-is independent of the returned array dtypes. For a compact long-range
-package expect `dpa_canonical` and `canonical_has_long_range=True`.
-A generic `graph` layout can be valid for other configurations.
+Check `device` against `cuda`. For compressed Nano expect
+`lower_input_kind=dpa_canonical`, `canonical_evaluator=dpa4c`,
+`canonical_has_long_range=False`, `graph_edge_dtype=float32` and
+`do_atomic_virial=True`. Edge precision is independent of the returned
+array dtypes. For a compact long-range package expect `dpa_canonical`
+and `canonical_has_long_range=True`. A generic `graph` layout can be
+valid for other configurations.
 
-Numerical agreement and the recorded layout cannot identify the kernels
-that ran. If PyTorch supports CUDA profiling and the job has permission
-to collect device events, trace a prediction from the reloaded package.
+Numerical agreement and the recorded declarations cannot identify the
+kernels that ran or confirm GPU placement. If PyTorch supports CUDA
+profiling and the job has permission to collect device events, trace a
+prediction from the reloaded package.
 
 ```python
 from torch.profiler import ProfilerActivity, profile

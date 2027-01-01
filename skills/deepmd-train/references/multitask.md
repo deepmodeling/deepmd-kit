@@ -108,7 +108,9 @@ normalized. Equal probabilities still allow unequal numbers of draws.
 Within each task, its own system probabilities govern batch selection.
 
 Omit `model_prob` and set `training.model_prob_policy` to
-`"epoch_length"` for equal expected passes based on nominal batch counts.
+`"epoch_length"` to give tasks the same expected number of nominal epochs.
+For NumPy and HDF5, changing `numb_copy` can change the draws needed
+to visit every copy without changing the nominal batch count.
 Without either option, task weights count NPY or HDF5 systems and
 retained LMDB frames. These units can differ substantially. For
 different epoch targets, replace `numb_steps` and `model_prob` with

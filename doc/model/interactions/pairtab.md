@@ -18,8 +18,9 @@ With $n$ rows and step $h=(r_{\max}-r_{\min})/(n-1)$, every distance at zero-bas
 Start the grid below the smallest separation you expect. The spline has zero slope at the first knot.
 Values below the first knot can be discontinuous. Compare repulsive forces near the lower end with the original potential.
 Supply a smooth decay of energy and force at the cutoff.
-If the table ends before the cutoff, the model pads it with zeros when every energy in the last row is zero. Otherwise it extrapolates toward zero.
-Check the resulting energy and force near the cutoff.
+If the table ends before the cutoff, the model pads it with zeros when every energy in the last row is zero. Otherwise it extrapolates every pair toward zero. In a mixed table this can give a nonzero tail even to a column that ends at zero.
+The extrapolation uses the difference between the last two energies as its initial slope, so the tail depends on the grid spacing.
+Check the resulting energy and force near the cutoff for each pair.
 
 Let $t_i$ denote the type index of atom $i$. The model interpolates each pair energy $u_{t_i t_j}(r)$ with a cubic spline and assigns half of each directed pair contribution to its center,
 
@@ -84,11 +85,17 @@ np.testing.assert_allclose(force[1, 1, 0], force_fd, rtol=1e-6, atol=1e-6)
 The assertion compares the hydrogen force in eV/Å along the bond to a central difference with oxygen fixed.
 Repeat the check below and above the transition and for each species pair you plan to simulate.
 
+Also check a center with two neighbors. Keep one neighbor in the switching interval and move the other across the cutoff.
+The exponential weight of the departing neighbor can change the mean distance and the switching weight abruptly, even when its pair energy and force decay smoothly to zero.
+Compare the energy and forces on both sides of the cutoff for your chosen `smin_alpha`.
+
 ## Combination with a pairwise potential
 
 From `examples/`, run `dp train training/pairtab/input.json -o pairtab.out.json`. The {download}`dispersion input <../../../examples/training/pairtab/input.json>` adds {download}`dftd3.txt <../../../examples/training/pairtab/dftd3.txt>` with `weights` set to `"sum"`.
 The `pairtab` component uses its own `tab_file`, `rcut` and mixed `sel`.
-Here the table acts out to 10 Å while the learned term has a shorter cutoff.
+Here the learned term ends at 4 Å. The example table extends to 10 Å
+and reaches zero over a steep final interval from 9.9 to 10 Å. Check
+forces near the cutoff before using a table for dynamics.
 
 This short example checks that the two terms run together. Check whether the reference labels include the desired dispersion correction.
 If they exclude D3, train on the uncorrected labels without the table and add D3 once during simulation.

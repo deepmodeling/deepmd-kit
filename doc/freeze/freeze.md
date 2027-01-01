@@ -30,7 +30,9 @@ The first command writes the compiled package and logs the model's citations. If
 
 ## Check the package
 
-Run `dp show model.pt2 type-map` and confirm that O comes before H. Check the single frame from `dp test` against the {ref}`CPU reference errors <water-rmse>`. From `water/`, run both blocks in the [Python example](../inference/python.md#predict-one-periodic-frame) in order in the same session. This checks the energy, all forces and the full virial, including components without reference labels.
+Run `dp show model.pt2 type-map deployment` to confirm that O precedes H and the target device is `cpu`. The [deployment report](../model/selection/inspect.md) reads the archive without running the model.
+
+Check the single frame from `dp test` against the {ref}`CPU reference errors <water-rmse>`. From `water/`, run the checkpoint prediction and [export check](../inference/python.md#check-the-export) in the same Python session to compare the total energy, all forces and the nine virial components.
 
 `dp freeze` includes per-atom virials for energy models. Compare total virials first. Models can distribute the same total differently among atoms.
 

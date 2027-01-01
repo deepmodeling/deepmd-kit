@@ -37,6 +37,10 @@ For a standalone SDK, check `Torch_DIR` and the compiler in the CMake
 configure output. Use a fresh build directory after changing the
 compiler, PyTorch or GPU toolkit.
 
+On macOS, if CPU export reports a missing `omp.h` or `libomp`, check
+that the compiler can find the OpenMP headers and runtime. The macOS
+wheel tests use Homebrew's `libomp`.
+
 ## A frozen model reports a missing operator schema
 
 An error such as `Could not find schema for deepmd::frame_scalar_sum`

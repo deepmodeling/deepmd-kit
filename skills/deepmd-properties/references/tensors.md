@@ -23,7 +23,7 @@ Run the preparation block in `dp skills read deepmd-properties`. Choose
 fresh directory to try the other model.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 import numpy as np
@@ -44,13 +44,20 @@ data = Path("molecule/set.000")
 np.save(data / f"{field}.npy", frame)
 np.save(data / f"atomic_{field}.npy", sites)
 config = json.loads(Path("base.json").read_text())
-config["model"]["atom_exclude_types"] = [1]
-config["model"]["fitting_net"] = {"type": kind, "neuron": [16, 16], "seed": 2}
+config["model"] = {
+    "type_map": ["O", "H"],
+    "descriptor": {
+        "type": "se_e2_a", "rcut": 4.0, "rcut_smth": 3.5,
+        "sel": [2, 2], "neuron": [8, 16], "axis_neuron": 4, "seed": 1,
+    },
+    "atom_exclude_types": [1],
+    "fitting_net": {"type": kind, "neuron": [16, 16], "seed": 2},
+}
 config["loss"] = {"type": "tensor", "pref": 1, "pref_atomic": 1}
 Path("tensor.json").write_text(json.dumps(config, indent=2))
 PY
-dp train tensor.json
-dp test -m model.ckpt-2.pt -s molecule -n 1 -d frame
+dp train tensor.json &&
+dp test -m model.ckpt-2.pt -s molecule -n 1 -d frame &&
 dp test -m model.ckpt-2.pt -s molecule -n 1 -a -d sites
 ```
 

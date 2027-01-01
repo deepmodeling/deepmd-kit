@@ -34,9 +34,15 @@ training, perturb a weight that affects the loss. Set tolerances from
 precision and reference error. Report the worst sample, component and
 error with units.
 
-Compare historical weights with predictions from the original implementation
-at the same entry point. For restart, let both runs select their own next
-batch and compare sample identities, outputs, gradients and updated state.
+Compare predictions from a saved checkpoint with results recorded
+when it was written. Match the task, physical inputs, atom order and
+the client's neighbor construction. The [hybrid checkpoint](../../../tests/cases/reference/pt_expt/README.md)
+written by `pt_expt` tests distances on both sides of a component cutoff.
+For fine-tuning, verify the transferred parameters before the first
+update and exercise a training step with the target data.
+
+For restart, let both runs select their own next batch and compare
+sample identities, outputs, gradients and updated state.
 Agreement between paths that share a kernel establishes consistency within
 that comparison. An independent check is needed to establish accuracy.
 

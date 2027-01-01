@@ -61,7 +61,7 @@ before fitting real data.
 
 ```bash
 export DEVICE=cpu DP_INTERFACE_PREC=high
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -96,7 +96,7 @@ for name, model in models.items():
     with open(f"{name}.json", "x") as stream:
         json.dump(dict(base, model=model, training=run), stream, indent=2)
 PY
-dp train switch.json -o switch.out.json
+dp train switch.json -o switch.out.json &&
 dp train sum.json -o sum.out.json
 ```
 

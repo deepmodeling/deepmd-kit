@@ -30,10 +30,11 @@ and `dp skills read deepmd-freeze`.
 ## Start with a known structure
 
 Start in `water/` with the matching CPU export `model.pt2`. If you have
-only the checkpoint, follow “Export and check the first frame” in
-`quickstart/README.md` with `DEVICE=cpu`. From scratch, use a fresh
-directory and follow “Train the potential”, “Check the checkpoint”
-and “Export and check the first frame” in the printed guide.
+only the checkpoint, follow “Predict one frame in Python” and “Export
+and check the first frame” in `quickstart/README.md` with `DEVICE=cpu`.
+From scratch, use a fresh directory and follow “Train the potential”,
+“Check the checkpoint”, “Predict one frame in Python” and “Export and
+check the first frame” in the printed guide.
 
 ```sh
 dp skills example water &&

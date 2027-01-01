@@ -6,13 +6,15 @@ molecules are in `datasets/qm9/bands/train`. Check one validation molecule.
 <!-- bands -->
 
 ```bash
-dp train properties/bands/input.json -o bands.out.json
+dp train properties/bands/input.json -o bands.out.json &&
 dp test -m bands/model.ckpt-2.pt -s datasets/qm9/bands/validation -n 1 -d bands/check
 ```
 
 <!-- /bands -->
 
-The nonperiodic frames store element indices in `real_atom_types.npy`.
+The training molecules have 20 or 22 atoms. Each validation molecule
+has 24. The nonperiodic frames store element indices in `real_atom_types.npy`.
+Without `charge_spin.npy`, the DPA4.5 preset assumes neutral singlets.
 The three columns of `band_prop.npy` hold the highest occupied molecular
 orbital (HOMO) energy, the lowest unoccupied molecular orbital (LUMO)
 energy and their gap. The network averages atomic contributions to each

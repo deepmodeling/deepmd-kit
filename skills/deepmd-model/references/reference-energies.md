@@ -29,7 +29,7 @@ fitting parameters. A different electronic state or moment can have
 a learned energy difference. Atoms far apart in one molecule still
 share its total charge and multiplicity. Their energy need not approach
 the sum of the separate atomic references. Check any additional energy terms
-separately. When reusing an earlier `pt_expt` checkpoint, check both
+separately. When reusing an earlier checkpoint, check both
 isolated atoms and representative structures. See the padding conventions
 in `dp skills read deepmd-model references/descriptors.md`.
 
@@ -99,7 +99,7 @@ for a physical water fit.
 
 ```bash
 export DEVICE=cpu
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 

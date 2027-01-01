@@ -169,10 +169,10 @@ Batching a small cell with a larger one can refine that mesh and change
 the result slightly. Compare the same frame alone and in a mixed batch
 when establishing the mesh tolerance.
 
-If recalibrating with `dp change-bias --mode set`, check the charge
-network's input statistics and any fixed reciprocal bounds. Calibration
-updates the statistics and can initialize missing bounds. Recheck forces
-and energies across the range of cells.
+For a fixed grid, `dp change-bias --mode set` sizes missing bounds
+from the sampled cells and saves them for the selected task. It keeps
+existing bounds, even if the new cells require a larger grid. Reload
+the checkpoint and check forces and energies across the range of cells.
 
 ## Check combinations and deployment
 
@@ -194,8 +194,9 @@ and energies across the range of cells.
 - In LAMMPS use `pair_style deepmd` with a `.pt2` model, enable
   `atom_modify map yes` before reading the system, and select three
   periodic axes or none. A separate electrostatic solver for these
-  charges would double count the interaction. In a nonperiodic model
-  deviation run, include a long-range term in every model.
+  charges would double count the interaction. For model deviation with
+  a long-range term, include it in every model for nonperiodic `deepmd`
+  runs and all `deepmd/kk` runs.
 
 For a periodic `deepmd/kk` run or multi-rank long-range simulation, use
 a compatible compressed DPA4C CUDA package. Before training, check

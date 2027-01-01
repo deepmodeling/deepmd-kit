@@ -15,8 +15,8 @@ these water frames as neutral singlets.
 
 ```bash
 export DEVICE=cpu
-dp train quickstart/dpa4.5.json -o dpa4.5.out.json
-dp show dpa4.5/model.ckpt-2.pt descriptor fitting-net type-map --json
+dp train quickstart/dpa4.5.json -o dpa4.5.out.json &&
+dp show dpa4.5/model.ckpt-2.pt descriptor fitting-net type-map --json &&
 dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
@@ -103,7 +103,7 @@ The result has no `preset` key. Omitted input fields take their usual
 component defaults.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 from deepmd.config.presets import expand_model_preset
@@ -122,12 +122,16 @@ Before customizing, compare `model.type_map`, `model.descriptor` and
 hand-designed model set both `model.type` and
 `model.descriptor.type` to `dpa4`, `model.fitting_net.type` to
 `dpa4_ener`, and set the desired options explicitly. Starting from just
-these type names leaves `parity` and `add_chg_spin_ebd` off.
+these type names uses bare component defaults rather than `v20261111`
+preset settings, leaving `parity`, `add_chg_spin_ebd`, `readout_norm`
+and `vacuum_ref` off, `basis_type` at `bessel` and `density_floor` unset.
 
 When changing depth or width, update the coupled settings together.
 
-- `l_schedule` sets the degree of each block and the number of blocks.
-  Without it, `n_blocks` repeats `lmax`. Keep each `m_schedule` order
+- `l_schedule` sets the degree of each block and the number of blocks,
+  taking precedence over `n_blocks` and `lmax`. Without it, `n_blocks`
+  repeats `lmax`. On a DPA4.5 preset, override `l_schedule` or set it to
+  `null` to change depth or degree. Keep each `m_schedule` order
   between zero and its block's degree. For increasing degrees, set
   `full_attn_res` and `block_attn_res` to `none`.
 - For `rcut`, `mixing_layers` and `ffn_blocks`, use a single value or one

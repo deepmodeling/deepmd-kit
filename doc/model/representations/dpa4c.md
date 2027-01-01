@@ -63,11 +63,14 @@ In `native:soc`, bond-projected moments describe anisotropic interactions. Produ
 For multi-block DPA4C compression on NVIDIA GPUs, export to `.pt2` and leave `--lower-kind` at `auto`. A `.pte` file or an explicit `--lower-kind graph` cannot supply the required compact graph layout.
 
 - Use a `float32` descriptor with the standard degree profile. Supported `channels` values are 8, 16, 32, 64 and 128, `lmax` is 2, 3 or 4, and `radial_modes` is 0, 2, 4 or 8. Keep `descriptor.exclude_types` empty.
-- If `add_chg_spin_ebd` is enabled, set `default_chg_spin` to the initial [frame charge and multiplicity](../outputs/spin.md#frame-charge-and-spin-multiplicity) for the tables. On CPU, freeze multi-block models with this conditioning without compression.
+- If `add_chg_spin_ebd` is enabled, set `default_chg_spin` to the initial [frame charge and multiplicity](../outputs/spin.md#frame-charge-and-spin-multiplicity) for the tables.
 - Default CUDA builds cover the official preset shapes. For other supported combinations, build with `-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
-- For multi-block CUDA compression, use one `float32` energy network shared across types. Use at least one hidden layer, a common `tanh` or `silu` activation and hidden widths divisible by four. Set `resnet_dt` to false and avoid width-doubling residuals. Leave atom and pair exclusions empty. The exported network must have no frame or atomic parameters and no remaining case embedding. Any long-range term must meet the [CUDA deployment conditions](../interactions/long-range.md#cuda-deployment).
 
-For unsupported combinations, export the uncompressed model. Preserve the exclusions and conditioning required by the training data.
+The compact CUDA program requires a fused energy network for multiple blocks, zone bridging or native spin. Leave atom and pair exclusions empty. For each fused network, use `float32` weights shared across types, at least one hidden layer and a linear scalar output. Choose the same `tanh` or `silu` activation in all hidden layers and widths divisible by four. Set `resnet_dt` to false and avoid width-doubling residuals, including at the first hidden layer.
+
+Fusion excludes prescribed `atom_ener` values and fitting-level `exclude_types`. The exported network must have no frame or atomic parameters, active experts or remaining case embedding. For latent charges, check the [CUDA deployment conditions](../interactions/long-range.md#cuda-deployment).
+
+On CPU, omit `--compress` for multi-block models. Without charge conditioning the program evaluates the network even if the archive stores tables. Charge-conditioned multi-block compression requires CUDA. Preserve the exclusions and conditioning required by the training data.
 
 When the tables depend on the frame state, all frames in one Python call must share the same charge and multiplicity. For fixed tables, omit `charge_spin` and use the stored state. To change the state between calls, use a `.pt2` archive that can rebuild its tables or an uncompressed model.
 
@@ -76,11 +79,11 @@ When the tables depend on the frame state, all frames in one Python call must sh
 From the preset water run directory, export on the intended device type. Choose a fresh output name if `compressed.pt2` already exists. For a multi-task checkpoint, select a single task with `--task`.
 
 ```bash
-dp freeze -c model.ckpt-2.pt -o compressed.pt2 --compress
+dp freeze -c model.ckpt-2.pt -o compressed.pt2 --compress &&
 dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
-Run the [Python example](../../inference/python.md#predict-one-periodic-frame) with `compressed.pt2` in place of `model.pt2`. Compare its energy, forces and virial with those from the same checkpoint on identical frames and electronic states. Similar aggregate errors can hide changes in individual components.
+Run the [Python prediction and export check](../../inference/python.md#check-the-export) with `compressed.pt2` in place of `model.pt2`. Compare its energy, forces and virial with those from the same checkpoint on identical frames and electronic states. Similar aggregate errors can hide changes in individual components.
 
 For an existing uncompressed archive, use [`dp compress`](../../freeze/compress.md) with `--step` to tune the radial spline spacing in Å. Smaller spacing makes the table finer and the archive larger. Check [which programs use the tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference. Keep the checkpoint for [feature extraction](../../inference/embedding.md) and retraining.
 
@@ -88,6 +91,6 @@ For an existing uncompressed archive, use [`dp compress`](../../freeze/compress.
 
 Use the [LAMMPS interface](../../third-party/lammps-command.md) with a `.pt2` compiled for the target device. Map LAMMPS types to elements by name. Use `deepmd` for ordinary energy models and `dpa4spin` with `units metal` and `atom_style spin` for native spin.
 
-The NiO example uses `float64` for both the descriptor and the fitting network. Freeze it without compression for the host `dpa4spin` style. For `dpa4spin/kk`, choose a compressible `float32` descriptor and a compatible `float32` energy network before training. Enable SPIN and KOKKOS in LAMMPS. Use a compressed CUDA archive with a compact graph and no frame or atom parameters. Check the [MPI and CUDA requirements](../../third-party/lammps-command.md#run-on-multiple-ranks-or-cuda-devices) before exporting.
+The NiO example uses `float64` for both the descriptor and the fitting network. Freeze it without compression for the host `dpa4spin` style. For `dpa4spin/kk`, choose a compressible `float32` descriptor and an energy network that meets the [fusion requirements](#check-whether-the-model-can-be-compressed) before training. Enable SPIN and KOKKOS in LAMMPS. Use a compressed CUDA archive with a compact graph and no frame or atom parameters. Check the [MPI and CUDA requirements](../../third-party/lammps-command.md#run-on-multiple-ranks-or-cuda-devices) before exporting.
 
 Keep communication enabled when freezing for multiple MPI ranks. Multi-block CUDA inference requires a globally bidirectional neighbor list. Every directed bond must have a reverse bond with the opposite displacement, including across periodic boundaries. For distributed neighbor lists, the reverse bond can be on a different rank.

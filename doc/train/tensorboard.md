@@ -6,11 +6,11 @@ Set {ref}`training.validation_data.systems <training/validation_data/systems>` t
 
 With [sharding stages 2 and 3](parallel-training.md#shard-training-state), training skips sampled validation. Otherwise, `lcurve.out` adds `_val` columns beside the training errors at each reporting step. Set `training.disp_freq` to the interval in steps. The first step is also reported. {ref}`numb_btch <training/validation_data/numb_btch>` selects how many batches to draw across the validation data. Sampled errors can fluctuate because the frames change.
 
-Each sampled validation error uses the frames or atoms carrying its labels. The combined `rmse_val` weights each batch objective by the number of supervised atoms before taking the square root. Regrouping the same frames can change this value when the terms have different label coverage.
+Each sampled validation error uses the frames or atoms carrying its labels. The combined `rmse_val` weights each batch objective by the number of real atoms in supervised frames before taking the square root. Regrouping frames can change this value when terms have different label coverage or when frames contain different numbers of atoms, even for a single fully labeled term. Compare the individual errors across batch layouts.
 
 The training columns in `lcurve.out` report successful updates on rank 0. With independent [task sampling](multi-task-training.md), a task can show `nan` here even if it contributes gradients on another rank. A missing reference label can also produce `nan`. Investigate nonfinite losses on labeled training batches separately.
 
-With `training.disp_avg` enabled, each training column averages the available step metrics in the display interval. A batch with magnetic force labels but no magnetic sites contributes a zero magnetic force term. Validation counts only the observed magnetic force components on active sites.
+With `training.disp_avg` enabled, each column averages the steps with observations for that quantity. A batch with magnetic force labels but no magnetic sites contributes nothing to the magnetic force average. A measured zero on an active site counts. If the whole interval has no observations, the column shows `nan`.
 
 ## Select a checkpoint using the full validation set
 
@@ -33,7 +33,7 @@ Use `F:RMSE` for the water energy model to rank checkpoints by the root mean squ
 
 This runs a separate pass every 1,000 steps. For the two-step water run, set `validation_freq` to 1. Read `val.log` for the metric values, units and selected checkpoint paths.
 
-Full validation applies the [frame copy counts](../data/system.md#inputs-and-labels). Each reported quantity uses the frames that carry its labels, even when its loss weight is zero. For example, stress errors use periodic frames with virial labels and nonzero volume. Missing labels contribute no observations. Measured zeros count. For RMSE, pool the squared errors and valid counts across batches before taking the square root.
+Full validation applies the [frame copy counts](../data/system.md#inputs-and-labels). Each reported quantity uses the frames that carry its labels, even when its loss weight is zero. Only periodic frames with virial labels contribute to virial and stress errors. Use [nonsingular cells](../test/test.md#evaluate-stress). Missing labels contribute no observations. Measured zeros count. For RMSE, pool the squared errors and valid counts across batches before taking the square root.
 
 Per-atom energy errors use the number of atoms contributing to the energy. With [atomic coefficients](../model/outputs/energy.md#weighted-sums-of-atomic-energies) enabled, full validation compares the weighted sum with the label even in a force-only fit. [`dp test`](../test/test.md#interpret-energy-and-force-errors) evaluates the ordinary total and divides by all real atoms for its per-atom error.
 
@@ -69,7 +69,7 @@ Run `dp train quickstart/dpa4c.json` from the example root. Once event files app
 tensorboard --logdir log
 ```
 
-Open the local URL shown by TensorBoard. Check `train/learning_rate` and the per-task charts such as `Default/train/rmse_f` for the water example. Training scalars average the metrics from ranks running the same task. Validation charts use sampled batches and current weights. The full-set and EMA results are in their validation logs.
+Open the local URL shown by TensorBoard. Check `train/learning_rate` and the per-task charts such as `Default/train/rmse_f` for the water example. Training scalars average ranks with observations for that task and quantity. TensorBoard skips a point if no rank has observations. Validation charts use sampled batches and current weights. The full-set and EMA results are in their validation logs.
 
 ## Record a trace
 

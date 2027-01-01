@@ -68,14 +68,14 @@ expect approximately the following values.
 
 ## Check the compiled model
 
-In `water/`, open the bundled `quickstart/README.md` at “Export and check
-the first frame”. If you already have a CPU `model.pt2` from this
-checkpoint, run just the two Python blocks there in the same session.
-Otherwise follow the export commands first. The comparison checks the
-type maps and reports the largest absolute difference for each of total
-energy, force and virial. If a check fails, verify the checkpoint step,
-task, input conditions, precision and target device. Use independent
-data to assess accuracy.
+In `water/`, open the bundled `quickstart/README.md`. Run the Python
+block under “Predict one frame in Python” and the block under “Export
+and check the first frame” in the same session (follow the export
+commands first if you do not already have a CPU `model.pt2` from this
+checkpoint). The comparison checks the type maps and reports the largest
+absolute difference for each of total energy, force and virial. If a
+check fails, verify the checkpoint step, task, input conditions,
+precision and target device. Use independent data to assess accuracy.
 
 ## Choose the next operation
 

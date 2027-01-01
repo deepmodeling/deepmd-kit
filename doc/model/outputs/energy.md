@@ -124,9 +124,8 @@ accepts one threshold or three thresholds in energy, force, virial order,
 including entries for disabled terms. Energy and virial thresholds apply
 to per-atom residuals. Atomic energy uses the energy threshold.
 
-Huber loss excludes `relative_f`, the `pf` and `gf` terms below and full
-Hessian supervision. These restrictions still apply if both MAE and Huber
-are selected, even though MAE takes precedence. [Hessian-vector products](hessian.md#hessian-vector-products)
+Huber loss excludes MAE, `relative_f`, the `pf` and `gf` terms below and
+full Hessian supervision. [Hessian-vector products](hessian.md#hessian-vector-products)
 use their own squared error.
 
 For MAE or Huber, set `f_use_norm` to `true` to apply the `f` penalty to
@@ -234,11 +233,10 @@ The four UMA tables `omat24`, `omol25`, `omc25` and `odac25` come from
 fairchem, `configs/uma/training_release/element_refs/iso_atom_elem_refs.yaml`
 (MIT license).
 
-The OpenMD table uses `ABACUS_PBE_PW_atom_E0.json`, with ABACUS 3.9.0
-`!FINAL_ETOT_IS` energies, OpenMD UPF pseudopotentials, a 100 Ry cutoff,
-a 30 Å cubic cell, Gamma-point sampling, `nspin=1`, no spin–orbit coupling
-and Gaussian smearing of 0.01 Ry. These references describe non-spin-polarized
-atoms at finite smearing.
+The OpenMD table uses the `!FINAL_ETOT_IS` energies from
+`ABACUS_PBE_PW_atom_E0.json`. These non-spin-polarized ABACUS 3.9.0
+PBE calculations used a 100 Ry plane-wave cutoff, a 30 Å cell and
+Gaussian smearing of 0.01 Ry.
 
 The La calculation did not converge. Verify this reference energy before
 fitting systems that contain La.

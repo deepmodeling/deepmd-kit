@@ -148,7 +148,7 @@ To try centered force differences on the same training examples,
 keep the number of probes and give the run separate outputs.
 
 ```sh
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -171,9 +171,9 @@ With a supported checkpoint and a labeled frame, `dp test` evaluates
 the **full** matrix even after HVP training. Each of `result.h.out`
 and `projected/check.h.out` has 36 data rows for this two-atom frame.
 Columns give reference and predicted entries in row-major order.
-The test pools valid entries, excluding padding on both axes. For
-different-size frames that weighting can differ from the training
-loss, which weights each frame equally. Use a small frame count first
+The test pools entries for all real atoms on both axes. Full-matrix
+training also removes atoms in `atom_exclude_types` from both axes
+and weights each contributing frame equally. Use a small frame count first
 because matrix storage grows quadratically.
 
 Check the predicted matrix against the force response of the *same*

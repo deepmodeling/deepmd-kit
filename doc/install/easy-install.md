@@ -7,30 +7,56 @@ For an unreleased revision or a custom build, [install from source](install-from
 
 ## Install a released wheel
 
-The release build targets Python 3.13 and PyTorch 2.13.0. In a POSIX
-shell, create a fresh environment and install the matching wheel.
+The release wheel targets Python 3.13 and PyTorch 2.13.0. For PyTorch
+2.14.x or another Python version, check the platform dependencies and
+[build from source](install-from-source.md#install-the-python-interface).
+On Linux ARM64, use glibc 2.34 or later for the required Warp wheel.
+
+For a disconnected machine, follow [Install without network access](#install-without-network-access).
+Otherwise, create a fresh environment in a POSIX shell.
 
 ```bash
 python3.13 -m venv deepmd-env
 . deepmd-env/bin/activate
 python -m pip install --upgrade pip
+```
+
+Pip selects a matching PyTorch version. If you need a specific CPU or
+GPU build, install that [PyTorch build](https://pytorch.org/get-started/locally/)
+first. Match the exact patch version used to compile the wheel.
+
+The Linux x86-64 wheel supports GPU tensors with CUDA PyTorch.
+For custom CUDA operators, including DPA4C compression and GPU neighbor
+conversion for NVALCHEMI, [build from source](install-from-source.md#cuda-requirements-for-pytorch)
+with matching CUDA PyTorch and toolkit versions. The release wheel
+targets CUDA 13. For CUDA 12, build from source and use the `cu12` extra.
+
+Install DeePMD-kit from the package index.
+
+```bash
 python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
 ```
 
-To select a CPU or GPU build of PyTorch, install the appropriate
-[PyTorch build](https://pytorch.org/get-started/locally/) first. Match
-the exact patch version used to compile the wheel. To use PyTorch 2.14.x
-or another Python version, check that your platform has the required
-dependencies and [build against your PyTorch installation](install-from-source.md#install-the-python-interface).
+For a supplied wheel, use `python -m pip install ./deepmd_kit-*.whl`
+instead in a directory containing just that build. Pip still needs
+its dependencies.
 
-On Linux ARM64, use glibc 2.34 or later to install the required Warp wheel.
+## Install without network access
 
-The Linux x86-64 wheel targets CUDA 13 for the core library. Its PyTorch
-extension is built with CPU PyTorch. Installing CUDA PyTorch enables GPU
-tensor operations. To use the fused NVIDIA kernels, including DPA4C
-compression on GPU, [build from source](install-from-source.md#cuda-requirements-for-pytorch)
-with matching CUDA PyTorch and toolkit versions. Use the same procedure
-for CUDA 12 and install the `cu12` extra on systems with older drivers.
+On a connected machine matching the target platform, Python version and
+device, follow “Prepare a disconnected installation” in
+{download}`Choose packages <../../skills/deepmd-install/references/packages.md>`.
+You can read the same guide before installation by opening the wheel
+as a ZIP archive at `deepmd/_skills/deepmd-install/references/packages.md`.
+
+Copy the verified `wheelhouse/` directory to the target. In a fresh
+environment, install from that directory using the same version and
+extras you collected.
+
+```bash
+python -m pip install --no-index --find-links wheelhouse --only-binary=:all: 'deepmd-kit>=4,<5'
+python -m pip check
+```
 
 ## Check the installation
 
@@ -52,7 +78,8 @@ To check the first visible GPU, use `export DEVICE=cuda:0` in place of
 `export DEVICE=cpu` before training. PyTorch uses `cuda` for both NVIDIA
 CUDA and AMD ROCm. Check `Computing Device` and `Device Name` in the
 training log, then run the checkpoint's `dp test` command in the same
-shell.
+shell. For compressed DPA4C on NVIDIA GPUs, verify CUDA operator support
+with `dp skills read deepmd-install references/diagnostics.md`.
 
 ## Install simulation tools
 

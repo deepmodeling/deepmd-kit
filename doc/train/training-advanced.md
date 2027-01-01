@@ -24,7 +24,7 @@ Keep the data, paths, HDF5 groups, batching, sampling rules, seed and number of 
 - If you move data, change sampling rules or have an incompatible LMDB sampling record, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
 - Changing the number of processes starts fresh sampling streams. The same applies to checkpoints without saved data positions. Batches may repeat.
 - Older checkpoints may lack the per-process random state for stochastic model operations. In that case the next update can differ even with the same batch.
-- If the checkpoint lacks the optimizer state, its parameter table (`optimizer_parameters`) or the completed step, use `--init-model` to start a separate run with compatible weights. A frozen descriptor that tracks close contacts also needs its saved contact policy (`freeze_descriptor_contacts`) to resume training.
+- Restart needs the optimizer state, its parameter table and the completed step. A frozen descriptor that tracks close contacts also needs the saved contact policy. If any required state is missing, use `--init-model` to start a separate run with compatible weights.
 
 ### Keep checkpoints
 
@@ -63,7 +63,7 @@ An epoch sets a nominal step budget. For each NumPy or HDF5 system with at least
 
 The data summary gives the batch count `n_bch` and system probability `prob`. A [training group](#combine-collections) is chosen once per batch. Within a NumPy or HDF5 group, the system is chosen once per batch or, for `"mixed:N"`, once per frame.
 
-- `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. Indices follow the expansion order after `filter:N`. The ending indices are exclusive.
+- `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. Indices follow the expansion order after `filter:N`. The ending indices are exclusive. NumPy and HDF5 systems outside the ranges receive zero weight.
 - `auto_prob: "prob_uniform"` balances the expected number of sampled frames per retained system. Systems yielding 1 and 10 frames per batch receive batch probabilities of $10/11$ and $1/11$. Actual shares can change if a geometry filter rejects frames.
 - {ref}`sys_probs <training/training_data/sys_probs>` sets explicit system probabilities. When selecting by batch, equal probabilities can give unequal frame counts.
 
@@ -92,7 +92,7 @@ Run `dp train quickstart/dpa4c.json` from the example root. Each batch comes fro
 
 Assigned probabilities must sum to one if every group specifies `prob`. Groups without `prob` divide the remainder in proportion to their batch counts.
 
-A single LMDB can use block weights for its internal system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. Within each block, every retained frame receives the same number of complete copies. Any remaining draws sample uniformly without replacement across the block, independently of frame widths and label groups.
+A single LMDB can use block weights for its original system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. Each retained frame outside the listed blocks appears once per pass before distributed padding. Within each block, every retained frame receives the same number of complete copies. Any remaining draws sample uniformly without replacement across the block, independently of frame widths and label groups.
 
 Omit `sys_probs` in any group containing LMDB. With multiple sources in such a group, use `prob_sys_size` or `prob_uniform`. Give an LMDB its own group to assign a separate weight or use its internal indices.
 

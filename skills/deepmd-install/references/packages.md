@@ -1,8 +1,9 @@
 # Choose packages for the target machine
 
-For supported versions see `dp skills read deepmd-install`. Check the target
-before choosing files. A login node and a compute node can differ in
-operating system libraries and GPU visibility.
+Check the target before choosing files. A login node and a compute node
+can differ in operating system libraries and GPU visibility. For supported
+versions, see the installation guide in `deepmd-install/SKILL.md` or run
+`dp skills read deepmd-install` after installation.
 
 ```bash
 python -c 'import platform, sys; print(sys.version, platform.platform(), platform.machine())'
@@ -34,12 +35,11 @@ build against the installed PyTorch. Keep dependency checks enabled.
 For NVIDIA, choose CUDA 13 where the GPU, driver and PyTorch support it.
 For a V100, use CUDA 12 with `sm_70` support in both PyTorch and the
 DeePMD-kit extensions. Check the actual builds before installing.
-The default Linux x86-64 wheel includes standalone CUDA kernels and
-builds its PyTorch operators against CPU LibTorch (`pt_device: cpu`).
-A GPU PyTorch wheel enables ordinary GPU tensors but cannot supply
-missing CUDA operators such as compressed DPA4C. Check actual
-registration with `dp skills read deepmd-install references/diagnostics.md`,
-or build against the matching GPU PyTorch below.
+The Linux x86-64 release wheel builds its PyTorch operators for CPU
+(`pt_device: cpu`). CUDA PyTorch enables GPU tensors. For custom CUDA
+operators, including compressed DPA4C and GPU neighbor conversion for
+NVALCHEMI, build against CUDA PyTorch as shown below. Check support with
+`dp skills read deepmd-install references/diagnostics.md`.
 When the build requires separate NVIDIA runtime libraries, select the
 matching `cu13` or `cu12` extra, never both. These packages cannot enable
 GPU execution in a CPU-only PyTorch build. PyTorch uses the device name

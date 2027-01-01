@@ -29,10 +29,11 @@ does not affect predictions. Vacant neighbor slots follow the model's
 Training through a derivative requires correct gradients with respect
 to the trainable parameters.
 
-Supported legacy `pt_expt` weights reproduce the original predictions for
-the same entry point, task, atom mapping, neighborhood and conditions.
-Current checkpoints preserve model state across a round trip. Frozen
-models preserve the predictions promised by their export settings.
+PyTorch `.pt` checkpoints preserve the model definition and weights.
+For supported models, checkpoints from earlier runs work directly for
+prediction and fine-tuning. The same task, physical inputs, atom mapping
+and neighbor selection reproduce the original predictions.
+Frozen models preserve the predictions promised by their export settings.
 Portable `.dp` models support reference evaluation with NumPy without
 importing PyTorch. The [native engine interfaces](../../../doc/development/cmake.md#add-a-cuda-training-engine)
 let extensions register a program, accept supported requests and leave
@@ -47,12 +48,12 @@ absent from the loss remains distinct from one whose gradient is zero.
 A skipped update consumes its batch without advancing the learning rate
 or the moving average of the weights.
 
-A full checkpoint restores sampling, random state, model buffers, optimizer,
-schedule and any active scaling or averaging state. With unchanged data,
-settings and process count, restart resumes at the next unconsumed batch,
-including with prefetching. The next update matches uninterrupted training
-under deterministic execution. Otherwise, differences must stay within
-the measured variation of equivalent runs.
+A full checkpoint from the same version restores sampling, random state,
+model buffers, optimizer, schedule and any active scaling or averaging
+state. With unchanged data, settings and process count, restart resumes at
+the next unconsumed batch, including with prefetching. Under deterministic
+execution, the next update matches uninterrupted training. Otherwise,
+differences must stay within the measured variation of equivalent runs.
 
 Initialization loads compatible weights. [Fine-tuning](../../../doc/train/finetuning.md)
 transfers selected parameters to a target task. Both start with a fresh

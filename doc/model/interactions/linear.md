@@ -8,7 +8,7 @@ The {download}`water input <../../../examples/training/linear/input.json>` adds 
 Run it from `examples/` and check that both energy and force errors are finite on a validation frame.
 
 ```sh
-dp train training/linear/input.json -o linear.out.json
+dp train training/linear/input.json -o linear.out.json &&
 dp test -m linear/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 

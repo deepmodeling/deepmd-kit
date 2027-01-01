@@ -123,7 +123,7 @@ A positive integer `batch_size` draws that many frames of a common stored width,
 
 For a variable-size database, `dp test` groups frames by stored width, including padding. Only real atoms count toward the per-atom energy error. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
 
-For custom `auto_prob` blocks, put the database in its own group. Record one system index per frame in `frame_system_ids` in the metadata. If omitted, all frames belong to one system. Choose nonoverlapping ranges of original system indices, then give each nonempty block positive weight after filtering.
+For custom `auto_prob` blocks, put the database in its own group. Record one system index per frame in `frame_system_ids` in the metadata. If omitted, all frames belong to one system. Choose nonoverlapping ranges of original system indices, then give each nonempty block positive weight after filtering. Each retained frame outside those ranges appears once per pass before distributed padding.
 
 ## Optional label index
 

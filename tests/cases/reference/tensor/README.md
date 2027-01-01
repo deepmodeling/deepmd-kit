@@ -7,7 +7,7 @@
 - `dipole.json` uses the weights of `deepdipole_pt.pth` and the coordinates from `test_deepdipole_pt.cc` at the reference revision. The scripted model supplies the values and derivatives through `forward` and `forward_lower` with `do_atomic_virial=True`. Its six atomic vectors and their sum match the C++ test within its absolute tolerance of `1e-6`.
 - `polar.json` uses the untrained `PolarModel` built from the recorded definition, with seed 1 for the descriptor and fitting networks. The two output bias matrices have diagonals (0.5, 1, 1.5) and (0.125, 0.25, 0.375) and zero off-diagonal entries. The fitting network predicts a full matrix. The diagonal shift uses one third of the bias trace times the type scale. This model predicts atomic and global polarizabilities without derivatives.
 
-Both models use a 4 Å cutoff and type order O, H. The atomic tensors include all six atoms in input order. The two oxygen atoms contribute to the global sum. Hydrogen rows are zero, but hydrogen neighbors can have nonzero dipole derivatives. `mask` selects the two oxygen labels. The C++ dipole fixture reports both type indices because the returned array includes every row. The portable model selects type 0 for labels.
+Both models use a 4 Å cutoff and type order O, H. The atomic tensors include all six atoms in input order. The two oxygen atoms contribute to the global sum. Hydrogen rows are zero, but hydrogen neighbors can have nonzero dipole derivatives. In both C++ fixtures, `sel_types()` reports both type indices because the returned array includes every row. The portable models select type 0 for labels, so `mask` selects the two oxygen atoms.
 
 ## Inputs and outputs
 
@@ -25,4 +25,4 @@ For `DeepTensor.eval_full(atomic=True)`, compare `global_dipole`, `force`, `viri
 
 For a deformation matrix F, transform both coordinates and cell rows by right multiplication with Fᵀ. The virial entry at row i, column j is the negative derivative with respect to Fᵢⱼ at the identity. Central differences of all coordinates and deformation entries with steps `1e-5` and `5e-6` check the sign and axis order. Use Å for coordinate steps and dimensionless increments for deformation.
 
-Tensor values use their respective label units. Coordinate derivatives use dipole units per Å, and virials use dipole units. For the LAMMPS distance convention, compare atomic dipole rows indexed by atom ID minus one, multiplying by 1 in metal units or `1e-10` in SI units.
+Tensor values use their respective label units. Coordinate derivatives use dipole units per Å, and virials use dipole units. LAMMPS applies its distance conversion to both dipoles and polarizabilities. Compare atomic rows by atom ID minus one, multiplying the reference by 1 in metal units or `1e-10` in SI units.

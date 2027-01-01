@@ -46,9 +46,11 @@ absolute group path. The following training-data entry selects the
 ```
 
 The atom types are in `/H2O/type.raw` and the forces in
-`/H2O/set.000/force.npy`. Providing the file path alone lets DeePMD-kit
-find the systems in the file. Select groups explicitly when the same file
-also contains validation data.
+`/H2O/set.000/force.npy`. Directory searches skip HDF5 files. Specify
+`converted/water.hdf5` to search the whole file or select a group as
+above to keep training and validation data separate. For commands with
+`-f systems.txt`, list one system per line, including the group path
+for each HDF5 system.
 
 ## Raw text
 
@@ -73,18 +75,12 @@ Use `npy_system` as the system path. Each set holds at most 2,000 frames.
 
 ## LMDB
 
-Run the DPA4.5 example from `examples/` in a fresh source checkout.
-Its training and validation entries point at separate databases in
-`datasets/water/lmdb/`. The validation database contains the first 20
-frames of `datasets/water/train/2`. If you trained on that NumPy system,
-use `datasets/water/validation` for an independent check.
-
-For the LMDB example, evaluate all 20 validation frames after training.
+Run the DPA4.5 example from a fresh copy of `examples/`. It uses
+separate databases for training and validation in `datasets/water/lmdb/`.
 
 ```{include} ../../examples/training/lmdb/README.md
 ---
 start-after: <!-- lmdb -->
-end-before: <!-- /lmdb -->
 ---
 ```
 
@@ -96,6 +92,10 @@ Encode records using MessagePack. Store a metadata mapping at
 each frame in `frame_nlocs`, including any `-1` padding. Use zero-based
 frame keys encoded as bytes. The default
 `frame_idx_fmt` is `"012d"`, so the first key is `b"000000000000"`.
+
+If an existing database omits `type_map`, verify that the stored type
+indices already follow the model's element order. Reading it requires
+the model's type map or one count per type in `system_info.natoms`.
 
 For each frame, store `atom_types` with shape `(N,)`, `coords` with shape
 `(N, 3)` and, for periodic systems, `cells` with shape `(3, 3)`. Omit
@@ -132,7 +132,8 @@ metadata["label_availability"] = {
 }
 ```
 
-Use `force` for `forces` and exclude the flags themselves. Pack the
+Use `energy`, `force` and `virial` for the record keys `energies`,
+`forces` and `virials`. Omit `find_*` flags from the signatures. Pack the
 metadata with `msgpack.packb(metadata, use_bin_type=True)`. Each entry in
 `frame_ids` is a zero-based unsigned signature index in little-endian
 order. Use the smallest width of 1, 2, 4 or 8 bytes that can represent
@@ -147,9 +148,16 @@ keys and index.
 ### Filter or merge records
 
 Merge only sources with matching element names, type order and boundary
-conditions. Frames with missing or all-zero cells are nonperiodic.
-A partially readable source can skip a missing frame key with a warning.
-A malformed frame aborts the merge.
+conditions. If all sources omit `type_map`, use `system_info.natoms`
+to declare the same number of types in each database. Any recorded
+`atom_names` must agree. Frames with missing or
+all-zero cells are nonperiodic. A missing frame key in a partially
+readable source triggers a warning and that frame is skipped.
+
+Before publishing the result, the merger checks geometry, array
+encoding and the numeric types of energy, force and virial labels.
+It leaves task-specific label shapes to the model. Read the required labels
+with the target model before training on the merged database.
 
 When writing a filtered or merged database, number the frames consecutively
 from zero. Rebuild `nframes`, `frame_nlocs` and any `frame_system_ids` in

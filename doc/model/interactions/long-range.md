@@ -7,7 +7,7 @@ Use `model.long_range` with a [DPA4 or DPA4.5](../representations/dpa4.md) or [D
 Run the {download}`periodic water input <../../../examples/training/long_range/input.json>` from a fresh copy of the source tree's `examples/` directory. It uses a DPA4C Nano energy model with a latent Ewald summation kernel and a neutral charge constraint.
 
 ```bash
-dp train training/long_range/input.json
+dp train training/long_range/input.json &&
 dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 
@@ -35,7 +35,7 @@ Choose the {ref}`kernel <model[standard]/long_range[latent_charge]/kernel>` to m
 - Latent Ewald summation (`les`) uses $K(r)=\operatorname{erf}(\alpha r)/r$. The positive inverse width `alpha` is in Å⁻¹. The kernel tends to $2\alpha/\sqrt{\pi}$ at contact and to $1/r$ at large distances.
 - A sum of Gaussians (`sog`) uses $K(r)=\sum_m a_m\exp[-r^2/(2\sigma_m^2)]$. Widths $\sigma_m$ are positive in Å. Amplitudes $a_m$ are in Å⁻¹ and may have either sign.
 
-If you set `width`, supply `amplitude` as one shared value or one value per width. Otherwise the model generates `n_gaussian` widths starting at `base_width` with a common ratio `width_ratio` of $b>1$. For generated widths you can supply `amplitude` or use the default $a_m=\sqrt{2/\pi}\ln(b)/\sigma_m$. With the default amplitudes the initial kernel approximates $1/r$ up to a nearly constant offset, from a few times `base_width` to a fraction of the widest Gaussian.
+If you set `width`, supply `amplitude` as one shared value or one value per width. Otherwise the model generates `n_gaussian` widths starting at `base_width` with a common ratio `width_ratio` of $b>1$. For generated widths you can supply `amplitude` or use the default $a_m=\sqrt{2/\pi}\ln(b)/\sigma_m$. With the default widths and amplitudes the initial kernel follows $1/r$ up to a nearly constant offset from a few times `base_width` to a fraction of the widest Gaussian. If you change the spacing or number of terms, compare the kernel and its derivative with the intended interaction.
 
 ### Total charge
 
@@ -96,10 +96,14 @@ Use the [energy loss](../outputs/energy.md). For periodic models with the PME me
 
 For a multi-rank simulation or a periodic `deepmd/kk` run, export a [compressed DPA4C model](../representations/dpa4c.md#model-compression) to `.pt2` on CUDA. Keep `--lower-kind auto`, `DP_AMP_INFER=0` and `DP_TF32_INFER=0`. The CUDA long-range operator supports LES and SOG with up to 32 Gaussians, B-spline orders up to 12, no pair exclusions and no frame or atomic parameters in the charge network.
 
-A single-block model without bridging can use up to eight charge channels. For bridging or multiple blocks, use one charge channel and a `float32` charge network with `tanh` or `silu` hidden layers of widths divisible by four. Disable `resnet_dt` and avoid residual connections that double the input width, including at the first hidden layer. If a multi-block model cannot meet these requirements, export without compression and run on one rank.
+With a bridge or multiple blocks, use one charge channel. Both `fitting_net` and `long_range.charge_net` must meet the [fused network requirements](../representations/dpa4c.md#check-whether-the-model-can-be-compressed).
+
+A single block without bridging can use up to eight charge channels and run the networks separately from the descriptor. The separate energy network must not require frame or atomic parameters, active experts or an additional vacuum descriptor.
+
+After export, run `dp show model.pt2 deployment` with your archive name. Check that `lower_input_kind` is `dpa_canonical` and `canonical_has_long_range` is true. If the model cannot meet these requirements, export without compression and run on one rank.
 
 ### LAMMPS
 
 Use the [LAMMPS interface](../../third-party/lammps-command.md) with a `.pt2` archive. Set all three boundaries to periodic for a cell, or use only nonperiodic boundaries for the direct sum. Mixed periodic and nonperiodic directions are unsupported. Enable the atom map with `atom_modify map yes` so periodic images can be associated with their owners. A model carrying this interaction already includes the long-range energy. Adding a separate electrostatic solver for the same charges would count it twice.
 
-Without the CUDA long-range operator, use a single MPI rank and the host `deepmd` pair style for periodic systems. With that operator and MPI support, each rank gathers the system's positions and charges and evaluates its share of the interaction. For a nonperiodic model-deviation run with a long-range term, include a long-range module in every model.
+Without the CUDA long-range operator, use a single MPI rank and the host `deepmd` pair style for periodic systems. With that operator and MPI support, each rank gathers the system's positions and charges and evaluates its share of the interaction. For model deviation with a long-range term, include it in every model for nonperiodic `deepmd` runs and all `deepmd/kk` runs.

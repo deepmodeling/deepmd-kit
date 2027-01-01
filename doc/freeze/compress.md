@@ -25,7 +25,7 @@ Without an output suffix, `dp compress` keeps the input archive format (`.pt2` o
 From the `water` directory of the {ref}`water example <water-example>`, use the uncompressed package from the DPA4C Nano run. The command writes a separate compiled package for the current device.
 
 ```sh
-dp compress -i model.pt2 -o compressed.pt2
+dp compress -i model.pt2 -o compressed.pt2 &&
 dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 

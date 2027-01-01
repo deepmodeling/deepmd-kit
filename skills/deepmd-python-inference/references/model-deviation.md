@@ -19,12 +19,16 @@ dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o sprea
 dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o errors.out -f 10 --real_error
 ```
 
-Use a DeePMD array system with the same `fparam`, `aparam`, `charge_spin`
-or `spin` data that the models require for prediction. Each model can use
-its own default for an omitted condition. Check that all members use the
-same electronic state and temperature. To select a
-specific multi-task head, open each checkpoint with `head` in Python
-or freeze the selected tasks first with `dp skills read deepmd-freeze`.
+Directory searches select NumPy systems. For HDF5, pass the file or
+group explicitly with `-s`. This command accepts neither LMDB nor a
+list file. Use `-f` for the step interval.
+
+Supply the `fparam`, `aparam`, `charge_spin` or `spin` data the models
+require for prediction. Each model can use its own default for an
+omitted condition. Check that all members use the same electronic
+state and temperature. To select a specific multi-task head, open
+each checkpoint with `head` in Python or freeze the selected tasks
+first with `dp skills read deepmd-freeze`.
 The command accepts no task selector.
 
 The first command measures dispersion about the ensemble mean. For each

@@ -39,7 +39,7 @@ entire preset model.
 
 ```bash
 export DEVICE=cpu
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -57,7 +57,7 @@ config["training"].update(disp_file="se.out", save_ckpt="se/model.ckpt")
 with open("se.json", "x") as stream:
     json.dump(config, stream, indent=2)
 PY
-dp train se.json -o se.out.json
+dp train se.json -o se.out.json &&
 dp test -m se/model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
@@ -113,7 +113,7 @@ range. The mixed capacity `sel` still enters normalization. A bounded
 export can change predictions even when all neighbors fit because empty
 slots can enter smooth attention.
 
-### Reuse an earlier `pt_expt` checkpoint
+### Reuse an earlier checkpoint
 
 Keep the original atom order when comparing energy, forces and virial.
 In bounded DPA-1, DPA-2's `repinit` and `se_e3_tebd`, vacant slots use
@@ -178,6 +178,9 @@ the cutoff increases, capacity must stay the same or increase.
 This example is bounded. Ordinary
 spin-free energy models use full neighborhoods when `use_three_body`
 is false, `repinit.tebd_input_mode` is `concat` or `strip` and both
-blocks set `set_davg_zero` true. `nsel` still sets a normalization scale.
+blocks set `set_davg_zero` true. Keep these zero means to prevent empty
+slots from contributing. With the default `descriptor.smooth` setting,
+Repformer normalizes neighbor sums using `repformer.nsel`. Disabling
+smoothing uses the valid count and can cause jumps at the cutoff.
 For a separate angle graph at each layer, see
 `dp skills read deepmd-model references/dpa3.md`.

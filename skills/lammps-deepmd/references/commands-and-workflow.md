@@ -68,26 +68,39 @@ The ordinary pair style converts model outputs. Reduced `lj` units are
 unsupported. Use `metal` for direct comparisons with `DeepPot`. See
 `dp skills read deepmd-python-inference` for Python inputs and output axes.
 
+<!-- global-virial -->
+
 Compare total `pe` for a system with only this potential and all Cartesian
 force components. `compute p all pressure NULL pair` excludes kinetic
 pressure and contributions from other interaction classes. The water
 example starts at rest with only one potential, so its ordinary pressure
-tensor gives the same result. In `metal` units, multiply each component
-in bar by the volume in Å³ and divide by `1.6021765e6` to recover eV.
-LAMMPS reports `xx yy zz xy xz yz`. The pair style takes these from the
-row-major Python virial at zero-based indices `0 4 8 3 6 7`. Six pressure
-components cannot verify all nine entries independently.
+tensor gives the same result. In `metal` units, multiply each pressure
+component in bar by the volume in Å³ and divide by `1.6021765e6` to recover
+the global virial component in eV. LAMMPS reports `xx yy zz xy xz yz`. The
+pair style takes these six entries from the row-major Python virial
+(`xx xy xz yx yy yz zx zy zz`) at zero-based indices `0 4 8 3 6 7`, selecting
+the transposed off-diagonal entries `yx zx zy`. Six global pressure
+components cannot verify an asymmetric nine-component per-atom virial.
 
-For per-atom stress, open the export with `DeepPot` and check that
-`model.metadata["do_atomic_virial"]` is true. Otherwise use the pair
-pressure check above. To obtain all nine components per atom, use
-`compute cv all centroid/stress/atom NULL pair`,
-then include `c_cv[*]` in a custom dump during a run. The nine columns
-correspond to model indices `0 4 8 3 6 7 1 2 5`. Divide by
-`-1.6021765e6` in `metal` units because this stress has the opposite sign.
-Check sums against the global virial and compare atoms only within the
-same decomposition convention. The six-component `stress/atom` request
-is unsupported.
+<!-- /global-virial -->
+
+<!-- atomic-virial -->
+
+For per-atom stress, run `dp show model.pt2 deployment` and check that
+`do_atomic_virial` is true. Otherwise use the global pair pressure check.
+To obtain all nine components per atom,
+use `compute cv all centroid/stress/atom NULL pair` and include `c_cv[*]`
+in a custom dump during a run. The nine LAMMPS columns
+`xx yy zz xy xz yz yx zx zy` correspond to row-major model indices
+`0 4 8 3 6 7 1 2 5` (model `xx yy zz yx zx zy xy xz yz`), so off-diagonal
+entries are transposed relative to same-name model components. Divide by
+`-1.6021765e6` in `metal` units because centroid stress has the opposite
+sign to the atomic virial. Verify on a configuration with an asymmetric
+per-atom virial, check sums against the global virial, and compare atoms
+only within the same decomposition convention. The six-component
+`stress/atom` request is unsupported.
+
+<!-- /atomic-virial -->
 
 For your own model, compare several frames against the same export and
 the original checkpoint. Use tolerances appropriate to each quantity,
@@ -115,7 +128,8 @@ when a condition is absent. Verify that all members describe the same state.
 
 For magnetic models, use the SPIN package and `atom_style spin`.
 Select `deepspin` for virtual atoms or `dpa4spin` with `units metal` for
-native moments. Supply the physical atoms and their moments. For moment
+native moments. For `dpa4spin` on one MPI rank, set `atom_modify map yes`
+before `read_data`. Supply the physical atoms and their moments. For moment
 conversions, see `dp skills read deepmd-interactions references/spin.md`.
 Lattice integration alone leaves the moments fixed.
 
@@ -128,6 +142,8 @@ before `pair_style deepmd temperature.pt2 fparam_from_compute bath`.
 
 Let `P` and `Q` be the frame and atomic widths returned by
 `model.get_dim_fparam()` and `model.get_dim_aparam()` in Python.
+For `deepmd/kk`, these parameters require a standard `graph` export.
+Check the layout with `dp show model.pt2 deployment`.
 
 | Option                       | Values used at each force evaluation                                                                     |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -139,6 +155,7 @@ Let `P` and `Q` be the frame and atomic widths returned by
 | `aparam_from_fix ID`         | Per-atom vector or array as for `aparam_from_compute`, for host `dpa4spin`                               |
 | `ttm ID`                     | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build                           |
 
+Use `ttm` only with `deepmd` or `deepspin`.
 With `ttm` and `Q=1`, atoms in the fix group receive their grid cell's
 temperature. Other atoms receive zero. Supply any required frame
 parameters separately. With `Q=0` and `P=1`, the frame input is the mean
@@ -158,8 +175,8 @@ step.
 ## Monitor disagreement during dynamics
 
 Use independently trained models with matching element indices and
-conditions. For an isolated system, if one model includes long-range
-interactions, every member of the ensemble must include them. For
+conditions. If one model includes long-range interactions, all models
+must include them for isolated systems and for any `deepmd/kk` run. For
 `deepmd/kk` restrictions, see `dp skills read lammps-deepmd references/gpu.md`.
 Replace the single-model pair commands with
 
@@ -175,11 +192,32 @@ minimum, mean over atoms) and, with `atomic`, individual force deviations
 in ID order. Model disagreement can flag unusual frames. Check flagged
 structures against independent labels.
 
-Use a new deviation file for each independent run. LAMMPS truncates it
-on a fresh start and appends on restart. The Python `dp model-devi`
-command always appends. Calibrate relative thresholds in the same unit
-style. LAMMPS normalizes each virial component separately and applies
-unit conversions even to relative deviations.
+<!-- deviation-restart -->
+
+Use a separate deviation file for each independent run. In a hybrid
+pair style, give each reporting substyle its own `out_file`. Keep all
+report paths distinct from every input model.
+
+A fresh run replaces the file. After `read_restart`, repeat `pair_style`
+with the original models and options, then restore `pair_coeff` and the parameter
+sources before running. Reusing `out_file` appends rows. Repeating `run 0`
+at a reporting step can repeat that step in the file.
+
+LAMMPS counts all atoms, including types mapped to `NULL`. Their zero
+force deviations enter the minimum and mean. The total atom count also
+sets the divisor for the virial. Account for this when comparing with
+`dp model-devi`, which excludes padding.
+
+Use positive levels for `relative` and `relative_v`. A zero denominator
+stops the run. For example, `relative 0` fails on any atom with zero
+mean force, including a type mapped to `NULL`.
+
+<!-- /deviation-restart -->
+
+The Python `dp model-devi` command always appends. Calibrate relative
+thresholds in the same unit style. LAMMPS normalizes each virial
+component separately and applies unit conversions even to relative
+deviations.
 
 ## Test the integrator
 

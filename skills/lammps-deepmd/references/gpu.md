@@ -25,14 +25,14 @@ for i in range(torch.cuda.device_count()):
     device = torch.cuda.get_device_properties(i)
     print(i, device.name, device.uuid)
 PY
-dp show water-gpu.pt2 type-map
+dp show water-gpu.pt2 type-map deployment
 ```
 
-Confirm the assigned UUIDs and elements O and H. Set `DEVICE=cuda:0`
+Confirm the assigned UUIDs, `cuda` target, `dpa_canonical` layout and
+elements O and H. Set `DEVICE=cuda:0`
 for Python on the first visible GPU. LAMMPS selects a GPU independently.
 The compiled package fixes the device type. Changing `DEVICE` cannot
-move a CPU package to a GPU. Save the screen output because the loader's
-device message can be absent from the LAMMPS log.
+move a CPU package to a GPU.
 
 ## Choose where LAMMPS builds neighbors
 
@@ -47,27 +47,35 @@ lmp -var style deepmd -var model water-gpu.pt2 -var tag gpu \
 python check_water.py water-gpu.pt2 gpu
 ```
 
-Inspect `gpu.screen` for one MPI task, `to gpu 0` at load time and
-`pair deepmd` in the neighbor list.
+Inspect `gpu.screen` for one MPI task, `Model files (1): water-gpu.pt2`
+and `pair deepmd` in the neighbor list. With one visible GPU, its local
+index is zero. To check kernel execution, see the profiling steps below.
 
 For device neighbors, verify CUDA in the Kokkos configuration of
 `lmp -h` and registration of `deepmd/kk`. Use a full-neighborhood CUDA
 package and set `atom_modify map yes` before `read_data`.
 
+<!-- kk-device -->
+
+Run the compressed water example on one rank.
+
 ```sh
 lmp -k on g 1 -sf kk -pk kokkos gpu/aware off \
     -var style deepmd/kk -var model water-gpu.pt2 -var tag kk \
-    -log kk.log -in deployment/lammps/in.lammps > kk.screen 2>&1 &&
-python check_water.py water-gpu.pt2 kk
+    -log kk.log -in deployment/lammps/in.lammps > kk.screen 2>&1
 ```
 
-Check `kk.screen` for one MPI task, Kokkos mode,
-`load model from: water-gpu.pt2 to gpu 0`, `pair deepmd/kk` and
-`kokkos_device`. Explicit `deepmd/kk` makes a missing style an error.
-`-sf kk` also selects supported Kokkos variants of other commands.
-The pair style uses the CUDA device selected by Kokkos. To use the second
-of two visible assigned GPUs on one rank, use `-k on g 1 d 1` and verify
-`to gpu 1`. Set `DEVICE=cuda:1` for the corresponding Python comparison.
+Check `kk.screen` for `pair deepmd/kk` and `kokkos_device`. To use the
+second of two visible GPUs, set `-k on g 1 d 1` and `DEVICE=cuda:1`
+for the Python comparison.
+
+<!-- /kk-device -->
+
+After a successful run, check the same model and frame in Python.
+
+```sh
+python check_water.py water-gpu.pt2 kk
+```
 
 ## Run two ranks on one node
 
@@ -78,18 +86,20 @@ ranks must see the same two assigned GPUs in the same order.
 
 ```sh
 export OMP_NUM_THREADS=1
-mpiexec -n 2 lmp -k on g 2 -sf kk -pk kokkos gpu/aware off \
+trace=$(mktemp -d) &&
+mpiexec -n 2 env DP_PROFILER="$trace/step" lmp -k on g 2 -sf kk -pk kokkos gpu/aware off \
     -var style deepmd/kk -var model water-gpu.pt2 -var tag kk2 \
     -log kk2.log -in deployment/lammps/in.lammps > kk2.screen 2>&1 &&
+grep -H -E 'event=(geometry|replay) ' "$trace"/step.*.log &&
 DEVICE=cuda:0 python check_water.py water-gpu.pt2 kk2
 ```
 
-Verify in `kk2.screen` that a single two-task simulation uses
-`pair deepmd/kk`, `kokkos_device` and one model load on each logical GPU
-0 and 1. For a scheduler that exposes one distinct device per rank, use
-`-k on g 1` instead. Both ranks then report GPU 0. Compare the visible GPU
-UUIDs inside each task using the site's rank-tagged launcher, and verify
-placement during a short run with
+Check `kk2.screen` for one two-task simulation with `pair deepmd/kk` and
+`kokkos_device`. Match each rank's geometry and runtime records by process
+and device. Expect indices 0 and 1. If the scheduler exposes one distinct
+GPU per rank, use `-k on g 1` instead. Both files then end in `.gpu0.log`.
+Compare the visible GPU UUIDs inside each task using the site's
+rank-tagged launcher. Verify placement during a short run with
 `nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv`. If two ranks
 use the same physical GPU, fix the allocation or visibility before timing.
 
@@ -139,7 +149,7 @@ settings. Use fresh log and trajectory names. The input includes the
 same step-zero check and advances two steps.
 
 ```sh
-trace=$(mktemp -d)
+trace=$(mktemp -d) &&
 DP_PROFILER="$trace/kktrace" lmp -k on g 1 -sf kk -pk kokkos gpu/aware off \
     -var style deepmd/kk -var model water-gpu.pt2 -var trajectory replay.lammpstrj \
     -log replay.log -in input.nvt.lammps > replay.screen 2>&1
@@ -158,7 +168,9 @@ alone cannot confirm replay.
   `deepmd/kk/host` cannot run this device path. On other execution spaces
   use the ordinary pair style with a compatible model runtime.
 - For `deepmd/kk` ensembles, match cutoff, graph layout, edge precision and
-  presence of long-range terms. For periodic or multi-rank long-range
+  presence of long-range terms. For `fparam` or `aparam`, use a standard
+  `graph` export. Compact graphs accept neither parameter.
+  For periodic or multi-rank long-range
   runs, `deepmd/kk` needs a compact graph (`lower_input_kind=dpa_canonical`).
   Other long-range packages require one MPI rank, with `deepmd` for
   periodic systems.

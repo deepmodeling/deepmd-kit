@@ -1,19 +1,21 @@
 # Condition DPA4C on electronic temperature
 
 Run from `examples/`. Each system in `datasets/electronic_temperature`
-contains 300 periodic frames of 54 atoms. Type 0 uses the model label
-`Be`. The extra input is the electronic temperature expressed as the
+contains 300 periodic frames of 54 atoms. Neither system has
+`type_map.raw`, so keep `model.type_map` set to `["Be"]` for type 0.
+The extra input is the electronic temperature expressed as the
 thermal energy `k_B T_e` in eV. The two systems use 0.25852028 eV (3000 K)
 and 0.68938740 eV (8000 K).
 
 ## Supply one value per frame
 
 [The frame input](frame.json) sets `numb_fparam` to 1 and reads
-`fparam.npy` from each set. Check the first frame after two training steps.
+`fparam.npy` from each set. Each file stores 100 scalars, one per frame.
+Check the first frame after two training steps.
 
 ```sh
 export DEVICE=cpu
-dp train training/parameters/frame.json -o frame.out.json
+dp train training/parameters/frame.json -o frame.out.json &&
 dp test -m frame/model.ckpt-2.pt -s datasets/electronic_temperature/e3000_i2000 -n 1 -d frame
 ```
 
@@ -27,7 +29,7 @@ energies in eV. This check uses training data.
 temperature here is uniform across each frame.
 
 ```sh
-dp train training/parameters/atomic.json -o atomic.out.json
+dp train training/parameters/atomic.json -o atomic.out.json &&
 dp test -m atomic/model.ckpt-2.pt -s datasets/electronic_temperature/e8000_i2000 -n 1 -d atom
 ```
 
@@ -42,7 +44,7 @@ map so the model can identify periodic images of local atoms.
 
 ```sh
 export DEVICE=cpu
-dp freeze -c frame/model.ckpt-2.pt -o frame.pt2
+dp freeze -c frame/model.ckpt-2.pt -o frame.pt2 &&
 lmp -log frame/log.lammps -in deployment/lammps/fparam.in
 ```
 

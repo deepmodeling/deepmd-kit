@@ -280,12 +280,12 @@ path = "README.md"
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 # links
-pattern = '\[(.+?)\]\(((?!https?://)\S+?)\)'
+pattern = '\[([^\]]+)\]\((?!https?://|#)(?:\./)?([^\s)]+)\)'
 replacement = '[\1](https://github.com/deepmodeling/deepmd-kit/tree/master/\g<2>)'
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 # image
-pattern = '(srcset|src)="((?!https?://)\S+?)"'
+pattern = '(srcset|src)="(?!https?://)(?:\./)?([^"\s]+)"'
 replacement = '\1="https://github.com/deepmodeling/deepmd-kit/raw/master/\g<2>"'
 
 [tool.cibuildwheel]

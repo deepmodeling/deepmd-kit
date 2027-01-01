@@ -33,8 +33,9 @@ dp eval-desc -m model.ckpt-2.pt -s datasets/water/tiny -o descriptors
 dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
 ```
 
-For several systems, give `-s` a parent directory or supply one system
-per line with `-f systems.txt`. Use DeePMD array systems. Group names
+Use `-s` with a directory for NumPy systems or with a file or group for
+HDF5. Directory searches skip HDF5 files. To combine formats, supply
+one system per line with `-f systems.txt`. Group names
 and NumPy filenames use the system basename with suffixes such as `_1`
 for repeated names. For model conditions such as `fparam`, `aparam`
 and `charge_spin`, see

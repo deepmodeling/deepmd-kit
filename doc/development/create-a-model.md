@@ -71,14 +71,16 @@ candidates contribute.
   for statistics. An empty slot can contribute after normalization and a
   nonlinear embedding. Test both a vacancy and an excess of neighbors.
 
-Set `uses_neighbor_slots = True` for a fixed ranked neighborhood.
-Use `mixed_types()` to distinguish a shared limit from per-species limits.
-Return `True` from `requires_full_neighbor_list()` if truncation is
-invalid. For a selectable neighborhood, distinguish the current choice
-in `uses_graph_lower()` from the capability in `supports_graph_lower()`.
-For [DPA-1](../model/representations/dpa1.md#neighbor-selection),
+Override `supports_ranked_neighbors()` to return `True` for a fixed
+ranked neighborhood, and `supports_full_neighbors()` to return `True`
+when the descriptor can evaluate every neighbor inside the cutoff.
+`BaseDescriptor` derives `requires_full_neighbors()` and
+`uses_ranked_neighbors()` from those two capabilities and the active
+selection in `uses_full_neighbors()`. Use `mixed_types()` to distinguish
+a shared limit from per-species limits. For a selectable neighborhood,
 follow `DescrptDPA1` in `dpmodel/descriptor/dpa1.py` and its base class
-`SelectableDescriptor` in `dpmodel/descriptor/base_descriptor.py`.
+`SelectableDescriptor` in `dpmodel/descriptor/base_descriptor.py`, which
+exposes `select_ranked_neighbors()`.
 
 The explicit water input sets `fitting_net.vacuum_ref`. Without reference
 energies, the isolated-atom correction stays disabled. To exercise this
@@ -87,8 +89,10 @@ calculation, use the
 which also sets `model.preset_out_bias.energy`. For a full neighborhood,
 verify this calculation before declaring `supports_graph_vacuum()`.
 
-The explicit neighbor table passed to `call` uses `-1` for a vacancy.
-Select the slots by hand for a small system and compare the result to
+`BaseDescriptor.call` is optional and raises `NotImplementedError` by
+default for graph-only descriptors. When implementing explicit
+neighbor-slot evaluation for reference checks, `-1` marks a vacancy;
+select the slots by hand for a small system and compare the result to
 graph evaluation with identical weights and nonuniform statistics.
 See `tests/python/models/descriptors/descriptor_cases.py` in the repository.
 
@@ -99,10 +103,13 @@ before the DPA4C readout. The zero padding row remains zero. The pair
 network still reads the original type table. This change preserves the
 invariant feature width and uses the existing energy head and loss.
 
-The extension supports the uncompressed PyTorch calculation in this
-example. Compressed kernels can bypass the center feature method.
-The example declines both automatic compression (including during an
-ASE freeze) and an explicit compression request.
+DPA4C can tabulate this transformation because each center feature
+depends only on the atom type at a fixed charge and multiplicity. The
+table builder calls the same method as the uncompressed calculation.
+If your extension changes an equation that a compressed kernel cannot
+represent, override `validate_compression()` to raise `NotImplementedError`
+with the reason. Automatic freezing, explicit compression and compositions
+all respect this check.
 
 In an empty working directory, create `extension/pyproject.toml`. The
 `deepmd.components` entry point name matches the descriptor type in
@@ -127,7 +134,9 @@ py-modules = ["bounded_center"]
 
 Save the following module as `extension/bounded_center.py`. It reuses
 the DPA4C input schema and deserializer. The serialized type identifies
-the extension on reload.
+the extension on reload. This example registers a PyTorch implementation.
+For NumPy evaluation of a portable `.dp` file, also register a definition
+with `deepmd.dpmodel.descriptor.BaseDescriptor`.
 
 ```python
 import torch
@@ -146,12 +155,6 @@ class BoundedCenter(DescrptDPA4C):
     ) -> torch.Tensor:
         centers = super().build_center_type_features(type_embedding, atype, type_shift)
         return torch.tanh(centers)
-
-    def auto_compression_ineligibility_reason(self) -> str:
-        return "The compressed readout omits the center feature transform."
-
-    def enable_compression(self, *args: object, **kwargs: object) -> None:
-        raise NotImplementedError(self.auto_compression_ineligibility_reason())
 
     def serialize(self) -> dict:
         return {**super().serialize(), "type": "bounded_center"}
@@ -179,18 +182,20 @@ exercise plugin discovery.
 
 ```bash
 export DEVICE=cpu
-dp train bounded.json
 model=dpa4c_explicit/model.ckpt-2.pt
-dp show "$model" descriptor --json
-dp test -m "$model" -s datasets/water/tiny -n 1
-dp eval-desc -m "$model" -s datasets/water/tiny -o features
+dp train bounded.json &&
+dp show "$model" descriptor --json &&
+dp test -m "$model" -s datasets/water/tiny -n 1 &&
+dp eval-desc -m "$model" -s datasets/water/tiny -o features &&
+dp freeze -c "$model" --compress -o bounded.pte &&
+dp eval-desc -m bounded.pte -s datasets/water/tiny -o compressed
 ```
 
 After two updates, `dp show` should report `bounded_center`. The
 evaluator should report energy and force errors for one frame.
-`features/tiny.npy` contains both frames in input atom order. This
-short run checks integration. It cannot establish the accuracy of the
-potential.
+`features/tiny.npy` and `compressed/tiny.npy` contain both frames in input
+atom order before and after compression. This short run checks integration.
+It cannot establish the accuracy of the potential.
 
 Check the extension's equation in the same `water/` directory. In this
 one-block input, the last eight columns hold the center type features.
@@ -209,10 +214,11 @@ with DeepPot("dpa4c_explicit/model.ckpt-2.pt") as model, torch.no_grad():
 
 types = np.loadtxt("datasets/water/tiny/type.raw", dtype=int)
 expected = np.tanh(table[types])
-features = np.load("features/tiny.npy")
-assert features.shape[:2] == (2, len(types))
-for frame in features:
-    np.testing.assert_allclose(frame[:, -8:], expected, rtol=1e-6, equal_nan=False)
+for directory in ("features", "compressed"):
+    features = np.load(f"{directory}/tiny.npy")
+    assert features.shape[:2] == (2, len(types))
+    for frame in features:
+        np.testing.assert_allclose(frame[:, -8:], expected, rtol=1e-6, equal_nan=False)
 ```
 
 ## Verify the implementation
@@ -247,6 +253,72 @@ python -m pytest -q -rs \
   and required derivatives before timing. Match weights, graph, precision
   and requests. Separate compilation from steady execution and report
   variation across runs and peak memory.
+
+### Test a compiler on a live model
+
+To replace code generation, pass a callable to `ModelExecutor`. It receives
+a PyTorch FX graph with the requested physical derivatives and returns an
+executable with the same tensor contract. The default compiler uses
+Inductor. This CPU example uses PyTorch's `aot_eager` backend to check
+the predictions and parameter gradients. Run it from the checkout root
+with `DEVICE=cpu`.
+
+```python
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+import torch
+
+from deepmd.execution.bindings.factory import get_model
+from deepmd.execution.programs.executor import ModelExecutor
+from deepmd.execution.programs.graph import forward_graph
+
+
+def compile_fx(
+    graph: torch.fx.GraphModule,
+    *,
+    device: torch.device,
+    training: bool,
+    direction_arg: int | None,
+) -> Callable:
+    if device.type != "cpu" or direction_arg is not None:
+        raise NotImplementedError("Expected a CPU energy and force program.")
+    return torch.compile(graph, backend="aot_eager", dynamic=True)
+
+
+source = Path("examples/quickstart/dpa4c_explicit.json")
+config = json.loads(source.read_text(encoding="utf-8"))
+model = get_model(config["model"]).cpu().train()
+executor = ModelExecutor(model, compiler=compile_fx)
+coord = torch.tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=torch.float64)
+types = torch.tensor([[0, 1, 1]])
+request = frozenset({"energy", "force"})
+expected = forward_graph(model, coord, types, request=request)
+actual = forward_graph(model, coord, types, request=request, executor=executor)
+torch.testing.assert_close(actual, expected)
+weights = tuple(p for p in model.parameters() if p.requires_grad)
+
+
+def gradients(result: dict[str, torch.Tensor]) -> tuple[torch.Tensor | None, ...]:
+    loss = result["energy"].square().sum() + result["force"].square().sum()
+    return torch.autograd.grad(loss, weights, allow_unused=True)
+
+
+torch.testing.assert_close(gradients(actual), gradients(expected))
+```
+
+A runtime extension can stop a gradient inside its equation. The tracer
+differentiates that equation before handing separate forward and backward
+graphs to the compiler. A full Hessian can require a batched force pullback.
+See `GraphCompiler` in `execution/programs/compiler.py` for the direction
+slot and `execution/programs/inductor.py` for the assembly.
+
+For multiple tasks, pass the same callable to `compile_tasks`. The executors
+can share compiled code when the equations and parameter identities agree.
+They read each task's own statistics and biases on every call. A different
+compiler binding starts with a separate cache. To deploy a fixed program,
+follow the [freeze guide](../freeze/freeze.md).
 
 ### Verify tabulated embeddings
 

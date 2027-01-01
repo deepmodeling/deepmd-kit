@@ -81,8 +81,8 @@ Expert fittings retain shared weights even with `RANDOM`. Converting
 a spin-free model to native spin recalibrates the bias even for a
 matching task. See `dp skills read deepmd-finetune references/dpa4.md`.
 
-Check the selected branch and bias changes in the log and the resolved
-networks in `out.json`. With only frame energy labels, H₂O constrains the sum of
+Check the selected branch in the log and the resolved networks in
+`out.json`. With only frame energy labels, H₂O constrains the sum of
 one O and two H offsets. It cannot establish two independent atomic
 energies. For fixed reference energies, see
 `dp skills read deepmd-model references/reference-energies.md`.
@@ -105,15 +105,21 @@ For LMDB data, supply the calibration frames in one of those formats.
 Run this example in `water/finetune`.
 
 ```bash
-dp change-bias ../model.ckpt-2.pt -s datasets/water/tiny -o calibrated.pt
+dp test -m ../model.ckpt-2.pt -s datasets/water/tiny -n 0 &&
+dp change-bias ../model.ckpt-2.pt -s datasets/water/tiny -o calibrated.pt &&
 dp test -m calibrated.pt -s datasets/water/tiny -n 0
 ```
 
-With total energy labels, choose how to fit the biases.
+Compare both water frames before and after calibration. The energy RMSE
+per atom should fall while the force RMSE stays nearly constant.
+
+Both data fits can change biases fixed during training by `preset_out_bias`.
+Recheck any required isolated-atom energies. For frame energies alone,
+choose how to fit the biases.
 
 - The default `--mode change` fits constant offsets to residuals and
   preserves input normalization and forces.
-- `--mode set` fits absolute biases to labels, ignoring `preset_out_bias`.
+- `--mode set` fits absolute biases to labels.
   It recalculates fitting input statistics specific to the selected
   task and preserves those shared with other tasks. Recalibration can
   change energies and forces for models using frame or atomic parameters.
@@ -132,7 +138,7 @@ descriptor fixed, reverses the model type order and leaves the dataset
 unchanged. The data reader can map the local indices using `type_map.raw`.
 
 ```bash
-python - <<'PY'
+python - <<'PY' &&
 import json
 from pathlib import Path
 
@@ -149,10 +155,10 @@ PY
 dp train head.json --finetune ../model.ckpt-2.pt --use-pretrain-script -o head.out.json
 ```
 
-Check for fewer trainable parameters and a bias report in H, O order.
-For direct Python calls, map each atom to the index in each model.
-Compare every atom's descriptor and deliberately repeat the comparison
-with the wrong indices as a control.
+Confirm that the target lists H before O. Keep the coordinates in
+their original order and remap each atom's type index before comparing
+descriptors. Repeat with the original indices to check the effect
+of a wrong mapping.
 
 ```bash
 python - <<'PY'

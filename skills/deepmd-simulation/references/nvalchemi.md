@@ -74,25 +74,18 @@ own, use `ase.io.read("nve.traj", index=":")` and convert each frame with
 `AtomicData.from_atoms`. Keep positions and lattice vectors in Å. Use
 consistent fields across systems. Group isolated molecules separately
 and omit `compute_stress=True` when there is no cell. A nonperiodic
-system with a supplied cell returns zero stress. Use fully periodic or
-fully open systems for long-range models.
+system with a supplied cell returns zero stress. For stress on any frame
+with a periodic axis, supply a cell with finite, nonzero volume. Use fully
+periodic or fully open systems for long-range models.
 
 Keep a full matrix neighbor list with both directions of each pair.
 The model's neighbor configuration supplies the correct cutoff and
 format. Recompute neighbors after editing positions or cells by hand.
 For periodic systems retain the cell and matching image shifts.
 
-If the wrapper reports that `deepmd::nv_matrix_to_canonical_into` is
-unavailable, check the selected device in the same Python environment.
-
-```python
-from deepmd.execution.runtime.cxx_op import has_op
-
-print(device, has_op("nv_matrix_to_canonical_into", device))
-```
-
-Expect `True`. If the result is `False`, inspect the installed libraries
-with `dp skills read deepmd-install references/diagnostics.md`.
+If the wrapper reports a missing neighbor conversion operator, run
+the registration check in `dp skills read deepmd-install references/diagnostics.md`.
+For `nv_matrix_to_canonical_into`, expect `True` on your device.
 
 <!-- nvalchemi-dynamics -->
 
@@ -202,9 +195,11 @@ A PyTorch-backed `DeepPot` can be reused directly. Keep its device and
 head, use it serially with the wrapper, then close the wrapper first.
 
 With `freeze=True` an eligible file-based checkpoint or `.dp` model writes
-`<stem>-nvalchemi_single.pt2` next to the source. Repeated exports replace
-this file. Eligible DPA4C models use automatic compression. Reuse the
-export directly or see `dp skills read deepmd-freeze` for deployment.
+`<stem>-nvalchemi_single.pt2` beside the input path, even when the source
+is a symbolic link. A repeat export replaces the file, even for a
+different head. Keep the input, output and active logs distinct,
+including through links. Eligible DPA4C models use automatic compression.
+Reuse the export directly or see `dp skills read deepmd-freeze`.
 
 The wrapper maps atomic numbers to model indices by chemical symbol. For
 custom type names use, for example, `atomic_number_to_type={8: 0, 1: 1}`
@@ -222,9 +217,9 @@ For fixed charge tables, use the stored state. Omit `batch.charge`,
 `batch.spin` and `default_charge_spin` even when their values match.
 See `dp skills read deepmd-python-inference references/model-artifacts.md`.
 
-On GPU, update atomic numbers, charge or multiplicity with PyTorch
-in-place operations. After an external write, replace the tensor so
-the wrapper reads the new values.
+On GPU, update atomic numbers, charge, multiplicity, cells and periodicity
+flags with PyTorch operations. After an external write, replace the
+tensor to trigger validation.
 
 Match training widths and units. Override parameter field names with
 `fparam_key` and `aparam_key`. For nonmagnetic models retaining descriptor

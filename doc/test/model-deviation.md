@@ -12,7 +12,9 @@ dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o sprea
 
 Use `-m` to list energy models with the same type map. For a multi-task checkpoint, [export each selected task](../freeze/freeze.md) first. Use a fresh output filename for each comparison because the command appends results.
 
-Use a NumPy or HDF5 [system](../data/system.md) with the same [input fields](../inference/python.md#supply-model-conditions) for every model. Supply any required frame parameters, atomic parameters, charge and multiplicity, or magnetic moments. When a condition is absent, each model can use its own default. Check that the defaults agree or the deviation may include a change of electronic state or temperature. For spin models, the force columns describe spatial forces only.
+Directory searches with `-s` select NumPy systems and skip HDF5 files. To read [HDF5](../data/data-conv.md#hdf5), pass the file or group explicitly, for example `-s 'converted/water.hdf5#/H2O'`. This command does not accept LMDB or a list file. The short option `-f` sets `--frequency`.
+
+Use the same [input fields](../inference/python.md#supply-model-conditions) for every model. Supply any required frame parameters, atomic parameters, charge and multiplicity, or magnetic moments. When a condition is absent, each model can use its own default. Check that the defaults agree or the deviation may include a change of electronic state or temperature. For spin models, the force columns describe spatial forces only.
 
 The example produces two data rows in `spread.out`. The first eight columns have fixed meanings. With `--atomic`, another 192 columns give force deviations in atom order.
 

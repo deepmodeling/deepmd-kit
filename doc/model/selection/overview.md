@@ -64,7 +64,7 @@ The source tree includes training tasks beyond the packaged quickstart.
 Start in a fresh copy of `examples/`. The [hybrid example](../representations/hybrid.md) combines two descriptors using the same water data as the quickstart.
 
 ```sh
-dp train training/hybrid/input.json -o hybrid.out.json
+dp train training/hybrid/input.json -o hybrid.out.json &&
 dp test -m hybrid/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 

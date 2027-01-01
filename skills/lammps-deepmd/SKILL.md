@@ -52,24 +52,30 @@ For GPU or Kokkos execution continue with
 
 ```sh
 export DEVICE=cpu
-dp show model.pt2 type-map
+dp show model.pt2 type-map deployment
 lmp -var style deepmd -var model model.pt2 -var tag cpu \
     -log cpu.log -in deployment/lammps/in.lammps > cpu.screen 2>&1 &&
 python check_water.py model.pt2 cpu
 ```
 
-Check `cpu.screen` for `load model from: model.pt2 to cpu` and `pair deepmd`.
+Check `cpu.screen` for `Model files (1): model.pt2` and `pair deepmd`.
+The archive fixes the device type. `dp show model.pt2 deployment`
+reports its recorded target, graph layout, neighborhood, conditions and
+communication support without loading the compiled package or needing
+the target device.
 The warning that atoms will not move is expected for `run 0`. Expect 192
 atoms, `PotEng` near −29888.07 eV for the two-step CPU example, and types
 1 and 2 mapped to O and H in `pair_coeff * * O H`.
 
 `check_water.py` compares `cpu.log` and `cpu.dump` with `DeepPot` on the same
 frame and archive. It checks the cell, IDs, types, coordinates, total energy,
-all forces and six pressure-derived virial components. It locates the largest
-absolute errors by atom ID and force direction or virial component. This
-single-precision example uses limits of 0.0001 eV for energy and virial
+all forces and six global pressure-derived virial components. It locates the
+largest absolute errors by atom ID and force direction or virial component.
+This single-precision example uses limits of 0.0001 eV for energy and virial
 and 0.00001 eV/Å for force. Stop on a failed check and inspect the first
-discrepancy.
+discrepancy. Six global pressure components cannot verify the off-diagonal
+transpose of an asymmetric nine-component per-atom virial; see
+`references/commands-and-workflow.md` for centroid stress checks.
 
 ## Continue to dynamics
 

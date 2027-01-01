@@ -62,10 +62,12 @@ saved predictions on identical frames.
 
 ## Resolve a restart failure
 
-- **Missing optimizer or step.** An exponential moving average (EMA)
-  snapshot such as `model_ema.ckpt.pt` contains averaged weights. Resume
-  from the regular training checkpoint, such as `model.ckpt.pt`.
-  Using `--init-model` starts a separate optimization.
+- **Missing optimizer, parameter table or step.** Resume from a full
+  checkpoint such as `model.ckpt.pt`. The exponential moving average
+  (EMA) snapshot `model_ema.ckpt.pt` contains only averaged weights.
+  A frozen descriptor with a close-contact history needs its saved
+  contact policy. If restart information is missing, use `--init-model`
+  to start a separate optimization.
 - **Task, parameter or element mismatch.** Compare the resolved network
   settings, element order and shared components with the original run.
   To extract one task, use `--finetune` or `dp freeze` with `--task`.
@@ -74,7 +76,7 @@ saved predictions on identical frames.
   restarts the sampling streams. Older checkpoints without saved
   positions can also repeat batches. If model random states are missing,
   stochastic operations can give a different update on the same batch.
-- **Intentional change of data or task sampling.** Set
+- **Changed sampling or an incompatible LMDB sampling record.** Set
   `training.reset_data_progress` to `true` for that restart only.
   This retains the optimizer and step but restarts data and task
   sampling across all tasks. Remove the setting for later restarts.

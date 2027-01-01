@@ -31,6 +31,8 @@ The type order is O, H. The two frames in `datasets/water/tiny` also
 appear in `datasets/water/train/0`. Both [LMDB databases](training/lmdb/README.md)
 draw from the NumPy training systems. Use `datasets/water/validation` as
 a separate evaluation set when training on all of `datasets/water/train`.
+Point to these subdirectories explicitly. The parent `datasets/water/`
+also contains the [tensor systems](properties/tensors/README.md).
 
 ## Prepare data and train
 

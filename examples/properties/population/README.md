@@ -6,7 +6,7 @@ the 50 training frames.
 <!-- population -->
 
 ```bash
-dp train properties/population/input.json -o population.out.json
+dp train properties/population/input.json -o population.out.json &&
 dp test -m population/model.ckpt-2.pt -s datasets/tio2 -n 1 -d population/check
 ```
 

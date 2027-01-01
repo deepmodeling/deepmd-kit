@@ -11,7 +11,7 @@ dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1 -d checkpoint
 dp test -m model.pt2 -s datasets/water/tiny -n 1 -d frozen
 ```
 
-Check for one frame in each report and compare the results with the {ref}`CPU reference errors <water-rmse>`. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components, including the virial, run both [Python blocks](../inference/python.md#predict-one-periodic-frame) from `water/` in order in the same session.
+Check for one frame in each report and compare the results with the {ref}`CPU reference errors <water-rmse>`. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components, including the virial, run the checkpoint prediction and [export check](../inference/python.md#check-the-export) from `water/` in order in the same Python session.
 
 Portable NumPy models can evaluate energy labels and write energy details. Use a checkpoint or an exported program for datasets with force or virial labels.
 
@@ -26,9 +26,15 @@ Use one data source per command. Supply the [input fields](../inference/python.m
 | `--train-data quickstart/dpa4c.json`            | Training systems from a configuration                     |
 | `--valid-data` followed by a configuration path | Validation systems from a configuration that defines them |
 
+A directory search finds NumPy and LMDB systems. For [HDF5](../data/data-conv.md#hdf5), pass the file or group explicitly, for example `-s 'converted/water.hdf5#/H2O'`. List individual paths in `systems.txt` to combine formats. Check the reported paths and frame counts against your selection.
+
 Run configuration-based tests from the same working directory as `dp train`. The configuration supplies paths. Batch filters such as `"filter:128"` and sampling probabilities do not apply. When comparing with [full validation](../train/tensorboard.md#select-a-checkpoint-using-the-full-validation-set), check the frame selection and energy definition. Even with `--valid-data`, `dp test` uses the ordinary model energy and ignores the loss's [atomic coefficients](../model/outputs/energy.md#weighted-sums-of-atomic-energies).
 
-Omit `-n` or use `-n 0` to remove the frame limit. A positive `-n` limits frames per system. For LMDB data with several atom counts, the limit applies separately to each atom-count group. Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. For NumPy and HDF5, shuffling also applies the [frame copy counts](../data/system.md#inputs-and-labels). Keep periodic and nonperiodic data in separate systems.
+Omit `-n` or use `-n 0` to test all frames. A positive limit applies per system. In LMDB it applies separately to each [stored frame width](../data/data-conv.md#write-frame-records), including padding.
+
+For example, two LMDB frames with energy and force labels and types `[0, 1, -1]` and `[0, 1, 1]` both have three slots. In that order, `-n 1 -d sample` writes one energy row and three force rows for the first frame. Only the first two atoms count toward the force error. The energy error per atom uses a divisor of two.
+
+Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. For NumPy and HDF5, shuffling also applies the [frame copy counts](../data/system.md#inputs-and-labels). Keep periodic and nonperiodic data in separate systems.
 
 For a [multi-task model](../train/multi-task-training.md), use `--task` with the checkpoint task name or alias. With a multi-task training or validation configuration, use `--data-task` to select a different data task. If omitted, the data selection follows `--task`. A single-head export already fixes the model task, so only the data need selection.
 
@@ -56,11 +62,13 @@ With `-d frozen`, the reference columns come first, followed by the predictions.
 
 The water example gives one energy row and 192 force rows per command. Check column 2 of each energy file and columns 4–6 of each force file to compare predictions. Restrict error plots to labeled rows and real atoms. Missing reference labels are reported as `NaN`. A measured zero remains a valid label. Frames with no real atoms have undefined per-atom values.
 
-Energy-model detail files combine systems in processing order. For mixed-size LMDB data, groups appear in increasing order of atom count. Within a group, unshuffled frames follow input order. For spin models, `.fr.out` contains spatial forces and `.fm.out` contains magnetic forces on sites selected by the model, including predictions without reference labels.
+Energy-model detail files combine systems in processing order. For mixed-size LMDB data, groups appear in increasing order of stored frame width. Within a group, unshuffled frames follow input order. For spin models, `.fr.out` contains spatial forces and `.fm.out` contains magnetic forces on sites selected by the model, including predictions without reference labels.
 
 ## Evaluate stress
 
-For periodic systems with virial labels, `dp test` reports virial errors in eV and stress errors in eV/Å³. It uses $\sigma=-\Xi/V$, where $\Xi$ is the virial and $V$ is the absolute cell volume. Positive stress denotes tension. A singular cell contributes no stress components.
+Only periodic frames with virial labels contribute to virial errors in eV and stress errors in eV/Å³. For isolated frames, the virial reference columns contain `NaN` even if labels are present.
+
+Supply a nonsingular cell for every periodic frame. A singular cell can stop neighbor construction before evaluation. For stress, `dp test` uses $\sigma=-\Xi/V$, where $\Xi$ is the virial and $V$ is the absolute cell volume. Positive stress denotes tension.
 
 For periodic systems, `-d frozen` writes stress to `frozen.s.out`. The water example has nine `NaN` reference entries followed by nine predicted components. The virial and stress files use `xx xy xz yx yy yz zx zy zz` for each tensor. All nine components count in the errors.
 

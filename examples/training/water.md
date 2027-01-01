@@ -11,7 +11,7 @@ before using it for simulations.
 For example, fit a DPA4C model with periodic long-range electrostatics.
 
 ```sh
-dp train training/long_range/input.json -o long_range.out.json
+dp train training/long_range/input.json -o long_range.out.json &&
 dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 
@@ -40,7 +40,7 @@ keeps the initial thresholds.
 In the `zbl` example, all separations in the two training frames and the
 first validation frame exceed 0.8 Å. To exercise the switch, compare
 the O–H force at 0.65 Å with a central energy difference as shown in
-the [pair potential guide](https://docs.deepmodeling.com/projects/deepmd/en/latest/model/interactions/pairtab.html#interpolation-with-a-short-range-pairwise-potential).
+the [pair potential guide](../../doc/model/interactions/pairtab.md#interpolation-with-a-short-range-pairwise-potential).
 Repeat at 0.4 Å, where only the table contributes
 to the force. The hydrogen force along the bond should equal the negative
 slope of the O–H table, about 314.70 eV/Å.
@@ -51,8 +51,10 @@ energy convention as the training data.
 
 The [repulsion](zbl/H2O_tab_potential.txt) and [dispersion](pairtab/dftd3.txt)
 tables give distance in Å followed by O–O, O–H and H–H energies in eV.
-These tables illustrate the input format. Use independently validated
-pair energies for simulation. The D3 table uses a coarse 0.1 Å grid.
+These tables illustrate the input format. The D3 table spans 0.1 to
+10 Å in 0.1 Å steps. Its last step to zero produces a sharp change
+in force near the cutoff. The file does not identify the reference
+functional. Use independently validated pair energies for simulation.
 You can generate D3 data with
 [simple-dftd3](https://github.com/dftd3/simple-dftd3). Check how the
 reference labels were generated. If they exclude D3, train on those labels
@@ -67,8 +69,8 @@ The first task trains on `datasets/water/train/0` and `train/1`, and
 the second on `train/2`. Evaluate both on the same validation frame.
 
 ```sh
-dp train training/experts/input.json -o experts.out.json
-dp test -m experts/model.ckpt-4.pt --task water_1 -s datasets/water/validation -n 1
+dp train training/experts/input.json -o experts.out.json &&
+dp test -m experts/model.ckpt-4.pt --task water_1 -s datasets/water/validation -n 1 &&
 dp test -m experts/model.ckpt-4.pt --task water_2 -s datasets/water/validation -n 1
 ```
 
@@ -81,7 +83,7 @@ Merge `water_1` at its default charge and spin multiplicity. The option
 `experts/model.ckpt-4.pt` checkpoint to resume training.
 
 ```sh
-dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements all -o experts/water_1.pt
+dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements all -o experts/water_1.pt &&
 dp test -m experts/water_1.pt -s datasets/water/validation -n 1
 ```
 

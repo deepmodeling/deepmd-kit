@@ -1,11 +1,14 @@
 # Label a trajectory with dpdata
 
 Install dpdata in the same environment as DeePMD-kit. Its `dp` driver
-reads positions in Å, cells and a fixed atom type sequence. Check that
-any model defaults describe every frame. The driver rejects systems
-with per-frame types, charge and multiplicity, spin vectors or frame
-or atomic parameters. For these inputs use `DeepPot.predict` as in
-`dp skills read deepmd-python-inference`.
+reads positions in Å, cells and a fixed atom type sequence. Check the
+source files before loading. A reader can omit `charge_spin.npy` or
+other conditions. The driver can reject unsupported fields only when
+they reach `frames.data`. Verify that any defaults describe every frame.
+
+For per-frame types, charge and multiplicity, spin vectors or frame
+or atomic parameters, load the arrays explicitly in trajectory order
+and use `DeepPot.predict` as in `dp skills read deepmd-python-inference`.
 
 ```sh
 python -m pip install 'dpdata>=0.2.7'

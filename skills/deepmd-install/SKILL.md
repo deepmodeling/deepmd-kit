@@ -91,16 +91,8 @@ table under “Check the checkpoint” in the bundled `quickstart/README.md`.
 This checks execution on a training frame. Use independent data to assess
 prediction accuracy.
 
-Stay in the same `water/` directory to verify restart next with
-**Resume from step 1** in `dp skills read deepmd-train` (and
-`dp skills read deepmd-train references/restart.md` for recovery rules).
-Back up `model.ckpt-2.pt`, `out.json` and `lcurve.out` first if you need
-to preserve the uninterrupted run—replaying step 2 overwrites the first
-two files and appends to `lcurve.out`.
-
 For GPU installations, verify the device and required operators with
 `dp skills read deepmd-install references/diagnostics.md`.
-Continue with `dp skills read deepmd-freeze` for export and same-frame
-comparison (compiling `.pt2` requires a C++ compiler). All packaged
-guides and examples run offline through `dp skills` without a repository
-checkout. Verify each requested simulator with a real model as well.
+Stay in `water/` to check restart with `dp skills read deepmd-train`
+or export with `dp skills read deepmd-freeze`. Compiling `.pt2` requires
+a C++ compiler. Check each requested simulator on the same frame.

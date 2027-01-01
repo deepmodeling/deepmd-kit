@@ -158,9 +158,11 @@ print(opt.run(fmax=0.05, steps=2))
 
 - A checkpoint such as `DP(model="multi.pt", head="water")` runs directly.
   For repeated single-process calculations, `freeze=True` on an eligible
-  full-neighborhood checkpoint writes `multi-ase_single.pt2` beside it.
-  Eligible DPA4C models use automatic compression. Another export replaces
-  that file, even for a different head. Reuse the file directly or choose
+  full-neighborhood checkpoint writes `multi-ase_single.pt2` beside the
+  input path, even when `multi.pt` is a symbolic link. Eligible DPA4C
+  models use automatic compression. A repeat export replaces the file,
+  even for a different head. Keep the input, output and active logs
+  distinct, including through links. Reuse the file directly or choose
   distinct output paths with `dp skills read deepmd-freeze`.
 - To reuse a configured `DeepPot`, pass `DP(model=potential)` and keep
   `potential` open. Set the device, head and neighbor search on that

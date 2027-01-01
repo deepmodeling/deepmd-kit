@@ -51,11 +51,15 @@ def calculate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="A directory that does not exist.")
+    parser.add_argument(
+        "output", type=Path, help="An unused path inside an existing directory."
+    )
     output = parser.parse_args().output
+    if not output.parent.is_dir():
+        parser.error(f"Expected an existing parent directory. Got {output.parent}.")
     if output.exists() or output.is_symlink():
         parser.error(f"Choose an unused output path. Found {output}.")
-    source = Path(__file__).resolve().parents[2] / "datasets" / "hessian"
+    source = Path(__file__).resolve().parents[2] / "datasets" / "hessian-rhf"
     with TemporaryDirectory(dir=output.parent) as directory:
         stage = Path(directory) / "hessian-rhf"
         for name in ("H8C4N2O", "H10C5N2O"):

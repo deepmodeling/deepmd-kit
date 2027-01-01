@@ -100,9 +100,9 @@ The first two probabilities must sum to at most one.
 | `delta_pair_repr_norm_loss` | 0.01    | Pair feature change norm penalty                                    |
 
 A distance row has `max_atoms + 2` slots. It includes the atom itself
-and both boundary tokens. Padding never supplies a target. Raw distances
-in Å are centered at 6.312581655 and divided by 3.389926466 for this
-objective. The logged distance loss is dimensionless.
+and both boundary tokens. Padding never supplies a target. The objective
+standardizes distances in Å using fixed Uni-Mol v1 statistics.
+The logged distance loss is dimensionless.
 
 ## Convert Uni-Mol v1 data
 
@@ -136,7 +136,7 @@ conformer and have RDKit installed.
 In a fresh directory, run the preparation block in
 `dp skills read deepmd-properties` and **Prepare the scalar labels and
 input** in `dp skills read deepmd-properties references/properties-and-dos.md`.
-In `property.json`, replace only `model.descriptor` with the `unimol`
+In `property.json`, remove `model.preset` and replace `model.descriptor` with the `unimol`
 descriptor above. Omit `virtual_token_position` to use the default
 `centroid` and preserve translation invariance. Keep the real elements
 in `type_map` and the labeled nonperiodic NPY system. Follow **Check the

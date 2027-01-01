@@ -45,7 +45,8 @@ dp test -m multitask/model.ckpt-4.pt --task water_2 -s datasets/water/tiny -n 1
 
 Open `DeepPot("multitask/model.ckpt-4.pt", head="water_2")` in Python.
 Without a selector, multi-task prediction needs a task or alias named
-`Default`. A frozen file contains one selected task. Open it without
+`Default`. Pass `head=0` to evaluate the first recorded task.
+A frozen file contains one selected task. Open it without
 `head`. Use `DeepEval` from `deepmd.infer` if you want to detect the
 output kind automatically. Check `model.output_kind` before interpreting
 the fields. Read `dp skills read deepmd-properties` for other quantities.
@@ -93,7 +94,9 @@ with the same units and order used for training.
 
 If `model.has_chg_spin_ebd()` is true, check `model.get_dim_chg_spin()`.
 
-- A positive width accepts a state per frame. For isolated molecules
+- For a positive width, give one pair per frame, even for repeated
+  states. Use integer charges from −100 to 99 and multiplicity indices
+  from 0 to 99. Physical multiplicities start at 1. For isolated molecules
   call `model.predict(coords, None, types, charge_spin=states)`. Each
   frame in the batch can have a different state. Omitting `charge_spin`
   selects `default_chg_spin`, for example `[0, 1]` for a neutral singlet.
@@ -158,17 +161,27 @@ For magnetic forces, Hessians and their units, read
 
 ## Check portable weights
 
-Continue in the Python session from “Predict the first water frame” in
-`dp skills read deepmd-python-inference`. Choose an unused destination.
-For a single-task checkpoint, `serialize_from_file` extracts the model
-definition and weights. `save_dp_model` writes the portable record without
-optimizer or exponential moving average (EMA) state.
+Choose an unused destination. Converting a single-task `.pt` checkpoint
+to a portable `.dp` record uses PyTorch (`serialize_from_file` extracts
+the model definition and weights, and `save_dp_model` writes them without
+optimizer or exponential moving average (EMA) state):
 
 ```python
 from deepmd.dpmodel.serialization import save_dp_model
 from deepmd.export.serialization import serialize_from_file
 
 save_dp_model("water.dp", serialize_from_file("model.ckpt-2.pt"))
+```
+
+Once saved, `DeepPot` evaluates `water.dp` with the NumPy reference
+without importing PyTorch. Run this block in the same session from
+“Predict the first water frame” in `dp skills read deepmd-python-inference`,
+or in a standalone NumPy environment after loading `coords`, `cells`,
+`types` and `order`:
+
+```python
+from deepmd.infer import DeepPot
+
 with DeepPot("water.dp") as model:
     assert model.get_type_map() == order
     print(model.available_outputs)
@@ -184,10 +197,16 @@ checkpoint or exported program for derivatives.
 ## Control memory and device placement
 
 Reuse an open model across frames and release it with `with` or `close()`.
-Give each concurrent worker its own instance. For PyTorch models, select the
-device explicitly, for example `device="cuda:0"` for the first visible
-GPU, or use the process default set by `DEVICE`. Check
-`dp skills read deepmd-install` for device and library diagnostics.
+Give each concurrent worker its own instance. For PyTorch models,
+`device="cuda:0"` selects the first visible GPU. Without `device`, a
+`.pt` or `.pte` model follows `DEVICE`. A CPU `.pt2` package stays on CPU.
+A CUDA package uses `DEVICE` to select the default GPU. Loading a `.pt2`
+package on a different device type fails before execution with an error
+naming the compiled target. Run `dp show model.pt2 deployment` to
+inspect the recorded target, graph layout and `do_atomic_virial`
+without loading the program. To check which GPU executes a prediction,
+follow “Optional execution diagnostics” in
+`dp skills read deepmd-freeze references/gpu.md`.
 
 If the batch exhausts device memory, set `DP_INFER_BATCH_SIZE` before
 running Python. For this water system, `DP_INFER_BATCH_SIZE=192` targets

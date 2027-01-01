@@ -34,11 +34,11 @@ total energies in eV as an example scalar label. The two training
 frames serve only to check the data flow. A research evaluation needs independent systems.
 
 ```bash
-dpa-adapt data validate --data datasets/water/tiny
+dpa-adapt data validate --data datasets/water/tiny &&
 dpa-adapt fit --pretrained model.ckpt-2.pt --train-data datasets/water/tiny \
-    --target-key energy --predictor rf --pooling sum --output total.pth
-dpa-adapt predict --model total.pth --data datasets/water/tiny --output total.npy
-dpa-adapt evaluate --model total.pth --data datasets/water/tiny
+    --target-key energy --predictor rf --pooling sum --output total.pth &&
+dpa-adapt predict --model total.pth --data datasets/water/tiny --output total.npy &&
+dpa-adapt evaluate --model total.pth --data datasets/water/tiny &&
 python - <<'PY'
 import numpy as np
 
@@ -84,16 +84,18 @@ source, use a sum of one DPA term and one `inner_potential` with the
 same ordered type map. Define exclusions on the composition.
 
 Use a fresh output directory when changing data, settings or source
-weights. Both `frozen_head` and `finetune` require validation data and
-can reuse a numbered checkpoint at or beyond `--max-steps`. Check
-its task, target label and element order before reuse. Raising the
-limit above the latest checkpoint starts a fresh fit from the source.
+weights. Both `frozen_head` and `finetune` require validation data.
+They reuse the latest numbered checkpoint only if its step equals
+`--max-steps` and the recorded model, source task, system paths and
+training settings match. These include batch size, seed, loss and
+learning schedule. A lower limit raises an error. A higher limit starts
+a fresh fit from the source.
 
 ```bash
-dpa-adapt data validate --data 'train/*' 'valid/*'
+dpa-adapt data validate --data 'train/*' 'valid/*' &&
 dpa-adapt fit --strategy frozen_head --pretrained source.pt \
     --train-data 'train/*' --valid-data 'valid/*' --target-key gap \
-    --batch-size 1 --max-steps 2 --disp-freq 1 --output-dir gap-head
+    --batch-size 1 --max-steps 2 --disp-freq 1 --output-dir gap-head &&
 dp test -m gap-head/model.ckpt-2.pt -s valid -n 0
 ```
 
@@ -121,17 +123,19 @@ output directory and compare on the same validation systems.
 
 ## Share the descriptor with an auxiliary potential
 
-For `mft` supply an energy checkpoint and auxiliary systems with energy
-and force labels. A property-only source cannot supply this task.
+For `mft` supply an energy checkpoint and labeled auxiliary systems.
+Even with a downstream property task, the auxiliary head fits available
+energy, force and virial labels. Omit missing labels. Stored zeros count
+as targets.
 The following fit starts from a single-task energy model.
 
 ```bash
 dpa-adapt fit --strategy mft --pretrained source.pt --aux-data 'aux/*' \
     --train-data 'train/*' --valid-data 'valid/*' --target-key gap \
     --aux-prob 0.5 --aux-batch-size 1 --downstream-batch-size 1 \
-    --max-steps 4 --disp-freq 1 --output-dir joint-gap
-dp show joint-gap/model.ckpt-4.pt model-branch --json
-cat joint-gap/lcurve.out
+    --max-steps 4 --disp-freq 1 --output-dir joint-gap &&
+dp show joint-gap/model.ckpt-4.pt model-branch --json &&
+cat joint-gap/lcurve.out &&
 dp test -m joint-gap/model.ckpt-4.pt --task property -s valid -n 0
 ```
 

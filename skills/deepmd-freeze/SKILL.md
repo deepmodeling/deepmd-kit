@@ -39,13 +39,12 @@ Otherwise choose a fresh filename. Check that the command succeeded
 before testing the file. A failed export can leave an older file in place.
 
 Follow “Export and check the first frame” in `quickstart/README.md`.
-
-1. Skip `dp freeze` if you have the matching CPU `model.pt2`. Compare the
-   one-frame `dp test` errors with the table under “Check the checkpoint”.
-   These are errors against training labels. Water has no virial labels.
-1. Run both Python blocks in one session. They compare the checkpoint
-   and the reloaded archive on the same frame, including total energy,
-   every force and all nine virial components. Stop if a check fails.
+Skip `dp freeze` if you already have the matching CPU `model.pt2`.
+Run `dp show model.pt2 type-map deployment` to confirm the element order,
+target device and output fields. Compare the energy and force errors with
+the CPU table. The water data have no virial labels. Run the two Python
+blocks in the same session to compare energy, all 576 force components
+and all nine virial components before and after export.
 
 ## Adapt the export
 

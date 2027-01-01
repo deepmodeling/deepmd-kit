@@ -13,7 +13,7 @@ The same convention applies in `src/python/deepmd/execution/kernels/`.
 
 ## Run the algorithm tests
 
-Use CMake 3.25.2 or later, Ninja and C and C++ compilers. Configure the
+Use CMake 3.25.2 or later, Ninja and a C++ compiler. Configure the
 CPU tests in a separate build directory. CMake looks for GoogleTest
 and can fetch it when missing. For an offline build, point `GTest_DIR` at the directory containing
 `GTestConfig.cmake` if it is outside the normal search path.
@@ -21,7 +21,7 @@ and can fetch it when missing. For an offline build, point `GTest_DIR` at the di
 ```bash
 build=$(mktemp -d)
 cmake -S . -B "$build" -G Ninja -DBUILD_TESTING=ON \
-    -DCMAKE_BUILD_TYPE=Debug -DENABLE_PYTORCH=OFF
+    -DCMAKE_BUILD_TYPE=Debug -DENABLE_PYTORCH=OFF -DDEEPMD_INSTALL_SDK=OFF
 cmake --build "$build" --target runUnitTests_lib
 ctest --test-dir "$build" -R '^runUnitTests_lib$' --no-tests=error --output-on-failure
 ```
@@ -65,8 +65,8 @@ outputs and required derivatives with the reference implementation.
 
 ### Add a CUDA training engine
 
-A CUDA build includes the standalone training graph operators. To add a
-whole-model program, open `src/cpp/ops/torch/CMakeLists.txt`. After the
+The standalone training graph operators require CUDA-enabled PyTorch
+and `DEEPMD_PT_CUDA`. To add a whole-model program, open `src/cpp/ops/torch/CMakeLists.txt`. After the
 includes for `long_range/sources.cmake` and `train/sources.cmake`, use
 `if(DEEPMD_PT_CUDA)` to guard the program sources and the call to
 `deepmd_training_sources()` that adds the traversal engine to
@@ -77,8 +77,9 @@ In `src/python/deepmd/execution/programs/training.py`,
 `resolve_training_engine` passes a `TrainingRequest` to the module
 returned by the descriptor's `training_engine()`. Implement
 `bind_training(task)` on that module. Pass the kernel module and the
-request to `bind_training(engine, task)` in `gpu/nv/engine.py` to select
-a native model or a native descriptor with a separate readout.
+request to `bind_training(engine, task)` in
+`src/python/deepmd/execution/programs/gpu/nv/engine.py`. It selects a
+native model or a native descriptor with a separate readout.
 Return `None` for an unsupported request. `CUDATrainingEngine.accepts`
 checks the actual batch layout before execution.
 
@@ -92,6 +93,17 @@ builds independently of these training sources. Build the operator
 library with the consuming program, exercise the field interfaces it
 uses, such as `prepare_field` and `NetworkReader`, and verify outputs and
 parameter gradients against the reference calculation.
+
+### Verify compact CUDA inference
+
+Follow the descriptor's `canonical_engine()` through
+`resolve_canonical_lower` in `src/python/deepmd/execution/contract.py`.
+A `SELECTED` result with `engine=None` uses the generic `graph` evaluator.
+For a specialized engine, check the fitting and readout modes. Trace the
+dispatched operators for a fused case and a composed case from
+`tests/python/export/test_long_range.py`.
+Compare energies, forces and virials with the tensor implementation at
+the same precision and with the same long-range summation method.
 
 ## Check DPA4 kernel launch settings
 

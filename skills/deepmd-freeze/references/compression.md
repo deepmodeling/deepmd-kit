@@ -69,9 +69,12 @@ profile. Supported `channels` are 8, 16, 32, 64 and 128. Use 2, 3 or 4 for
 the preset shapes. For another supported shape, check for a build
 with `DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
 
+On CPU, omit `--compress` for multi-block DPA4C. Without charge
+conditioning, the program evaluates the network even if the archive
+stores tables. With charge conditioning, the export fails.
+
 For charge-conditioned tables, set `default_chg_spin` in training.
-On CPU, keep a charge-conditioned multi-block model uncompressed. If you
-need to change states, use a `.pt2` that can rebuild its tables or keep
+To change states, use a `.pt2` that can rebuild its tables or keep
 the uncompressed model. Check each target state separately. See
 `dp skills read deepmd-python-inference references/model-artifacts.md`
 for fixed tables, state selection and batching. For training settings,
@@ -81,12 +84,15 @@ see `dp skills read deepmd-model references/dpa4c.md`.
 
 For multiple blocks use `--lower-kind auto` and `.pt2`. The compact CUDA
 path requires an eligible descriptor and no atom or pair exclusions.
-For a fused energy network, use a shared scalar `fitting_net` with
-`float32` weights, at least one hidden layer and `resnet_dt` false. Use
+Multiple blocks, zone bridging and native spin require a fused energy
+network. Use a shared `fitting_net` with `float32` weights, at least one
+hidden layer, a linear scalar output and `resnet_dt` false. Use
 the same `tanh` or `silu` activation in all hidden layers and make each
 hidden width divisible by four. Avoid width-doubling residuals,
-including from the input to the first hidden layer. Frame or atomic
-parameters, active experts or a remaining case embedding prevent fusion.
+including from the input to the first hidden layer. Omit prescribed
+`atom_ener` values and leave `fitting_net.exclude_types` empty. Frame
+or atomic parameters, active experts or a remaining case embedding
+prevent fusion.
 
 For a latent-charge long-range term, the compact path also requires LES
 or SOG with at most 32 Gaussians, spline order at most 12 and no frame
@@ -102,9 +108,10 @@ or atomic parameters in `long_range.charge_net`.
   channel. The charge network must meet the same fused network
   requirements as `fitting_net`.
 
-Keep `DP_AMP_INFER=0` and `DP_TF32_INFER=0`. Check the reloaded
-`lower_input_kind` and `canonical_has_long_range`, then inspect device
-events as shown in `dp skills read deepmd-freeze references/gpu.md`.
+Keep `DP_AMP_INFER=0` and `DP_TF32_INFER=0`. Inspect `lower_input_kind`
+and `canonical_has_long_range` with `dp show MODEL.pt2 deployment --json`,
+then inspect device events as shown in
+`dp skills read deepmd-freeze references/gpu.md`.
 For the physical settings and MPI restrictions, see
 `dp skills read deepmd-interactions references/long-range.md`. For spin
 models see `dp skills read deepmd-interactions references/spin.md`.
@@ -143,25 +150,27 @@ different model substitute its output file, evaluation data and task
 conditions.
 
 ```sh
-dp show compressed.pt2 serialization-tree
+dp show compressed.pt2 deployment serialization-tree
 dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
-Look for the stored `compress` data. In the archive metadata, a true `auxiliary_tables` flag
-marks conversion-only tables. A missing or false flag cannot confirm
-interpolation. Check both the predictions and the operations that ran.
+Look for the stored `compress` data. In `deployment`, a true
+`auxiliary_tables` flag marks conversion-only tables. A missing or false
+flag cannot confirm interpolation. Check both the predictions and the
+operations that ran.
 
 For NVIDIA GPUs follow the comparison and trace in
 `dp skills read deepmd-freeze references/gpu.md` with your archive name.
-For CPU water run both Python blocks under “Export and check the first
-frame” in `quickstart/README.md`, replacing `model.pt2` with
-`compressed.pt2`. The force and virial can be `float32` while total
-energy is `float64`. Continue in the same session.
+For CPU water run the Python blocks under “Predict one frame in Python”
+and “Export and check the first frame” in `quickstart/README.md` in one
+session, replacing `model.pt2` with `compressed.pt2`. The exported force
+and virial can be `float32` while total energy is `float64`. Continue in
+the same session.
 
 ```python
 from torch.profiler import ProfilerActivity, profile
 
-print(energy.dtype, force.dtype, virial.dtype)
+print(exported[0].dtype, exported[1].dtype, exported[2].dtype)
 with DeepPot("compressed.pt2", device="cpu") as model:
     print(model.metadata.get("auxiliary_tables", False))
     with profile(activities=[ProfilerActivity.CPU]) as trace:

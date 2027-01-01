@@ -70,9 +70,9 @@ build LAMMPS as follows.
 ```bash
 cmake -S "$lammps_root/cmake" -B "$lammps_build" \
     -DPKG_PLUGIN=ON -DBUILD_SHARED_LIBS=ON -DLAMMPS_INSTALL_RPATH=ON \
-    -DCMAKE_INSTALL_PREFIX="$HOME/lammps" -DCMAKE_INSTALL_LIBDIR=lib
-cmake --build "$lammps_build" --parallel 4
-cmake --install "$lammps_build"
+    -DCMAKE_INSTALL_PREFIX="$HOME/lammps" -DCMAKE_INSTALL_LIBDIR=lib &&
+cmake --build "$lammps_build" --parallel 4 &&
+cmake --install "$lammps_build" &&
 export PATH="$HOME/lammps/bin:$PATH"
 ```
 
@@ -90,8 +90,8 @@ cmake -S . -B build/plugin \
     -DDEEPMD_C_ROOT="$deepmd_root" \
     -DLAMMPS_SOURCE_ROOT="$lammps_root" \
     -DLAMMPS_DIR="$lammps_build" \
-    -DCMAKE_INSTALL_PREFIX="$plugin_root"
-cmake --build build/plugin --parallel 4
+    -DCMAKE_INSTALL_PREFIX="$plugin_root" &&
+cmake --build build/plugin --parallel 4 &&
 cmake --install build/plugin --component sdk
 ```
 
@@ -115,9 +115,9 @@ include("$ENV{deepmd_source_dir}/src/integrations/lammps/builtin.cmake")
 ```bash
 cmake -S "$lammps_root/cmake" -B "$lammps_build" \
     -DBUILD_SHARED_LIBS=ON -DLAMMPS_INSTALL_RPATH=ON \
-    -DCMAKE_INSTALL_PREFIX="$HOME/lammps" -DCMAKE_PREFIX_PATH="$deepmd_root"
-cmake --build "$lammps_build" --parallel 4
-cmake --install "$lammps_build"
+    -DCMAKE_INSTALL_PREFIX="$HOME/lammps" -DCMAKE_PREFIX_PATH="$deepmd_root" &&
+cmake --build "$lammps_build" --parallel 4 &&
+cmake --install "$lammps_build" &&
 export PATH="$HOME/lammps/bin:$PATH"
 ```
 
@@ -193,11 +193,14 @@ Run the following command from the `water/` directory of the
 `model.pt2` in that directory.
 
 ```bash
-lmp -in deployment/lammps/in.lammps
+lmp -var tag cpu -log cpu.log -in deployment/lammps/in.lammps
 ```
 
-Check that `PotEng` at step zero for 192 atoms agrees with the
-[Python energy](../inference/python.md#predict-one-periodic-frame) in eV. The input uses
+Check that `PotEng` at step zero for 192 atoms in `cpu.log` agrees with the
+[Python energy](../inference/python.md#predict-one-periodic-frame) in eV,
+then follow [Check one water frame](../third-party/lammps-command.md#check-one-water-frame)
+to verify all force components and the six global pressure-derived virial
+components with `check_water.py`. The input uses
 `units metal` and maps types 1 and 2 to O and H. It evaluates a single
 configuration without advancing the atoms, so a warning about missing
 integration fixes is expected.

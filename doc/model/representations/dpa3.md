@@ -49,7 +49,9 @@ Use {ref}`repflow <model[standard]/descriptor[dpa3]/repflow>` to select both nei
 | `n_dim`, `e_dim`, `a_dim`        | Widths of atom, bond and angle features.                                   |
 | `nlayers`                        | Number of message-passing layers.                                          |
 
-Keep `a_rcut` at most `e_rcut` and `a_sel` at most `e_sel`. The angle count grows quadratically with the number of eligible bonds per center. Check [neighbor counts](../selection/neighbors.md) for both cutoffs before increasing `a_sel`. With the polynomial switch, smoothing starts at the corresponding `*_rcut_smth` value. With `use_exp_switch` enabled, that value sets the exponential decay scale. Choose it so the weight is negligible at the cutoff.
+Keep `a_rcut` at most `e_rcut` and `a_sel` at most `e_sel`. With angle features enabled, $m$ eligible bonds at one center give $m^2$ ordered pairs, including $j=k$. The angle embedding takes the regularized cosine divided by $\sqrt{\pi}$. Check [neighbor counts](../selection/neighbors.md) for both cutoffs before increasing `a_sel`.
+
+For dynamics, set `smooth_edge_update` to true as in the example. With the default false setting, the bond update can jump at the angle cutoff. The polynomial switch starts smoothing at `*_rcut_smth` and reaches zero at the cutoff. With `use_exp_switch` enabled, `*_rcut_smth` sets a decay scale. Choose it so the remaining weight at the cutoff is negligible.
 
 To enable dynamic selection, set both `use_dynamic_sel` and `smooth_edge_update` to true. Dynamic selection still respects both upper bounds. It uses `e_sel / sel_reduce_factor` and `a_sel / sel_reduce_factor` as the neighbor counts for normalization. For the input above, raising the bounds from 48 and 24 to 480 and 240 and setting the reduction factor to 10 preserves the normalization scales.
 
@@ -58,5 +60,7 @@ To enable dynamic selection, set both `use_dynamic_sel` and `smooth_edge_update`
 A RepFlow layer updates bonds from their endpoint atoms and, with `update_angle` enabled, from the angles they form with nearby bonds. Atomic features combine messages from neighboring atoms and bonds. By default these updates all use the incoming features. With `sequential_update`, the layer updates bonds first, then angles, then bonds from angles, then atoms. Set `update_angle` to true and `update_style` to `res_residual` for sequential updates.
 
 The final invariant feature vector for each atom has width `n_dim`. Turning on `concat_output_tebd` appends the type embedding, also of width `n_dim`. To distinguish identical geometries in different electronic states, enable `add_chg_spin_ebd` and supply the [frame charge and spin multiplicity](../outputs/spin.md#frame-charge-and-spin-multiplicity). Supply `default_chg_spin` only when a missing state has a known interpretation.
+
+Set `model.descriptor.trainable` to `false` to freeze the type and electronic state embeddings and the RepFlow projections. With `update_style` set to `res_residual`, the residual scales remain trainable. They start at zero in a freshly initialized descriptor with frozen projections.
 
 The `a_compress_rate` setting reduces feature widths inside angular messages. For deployment, [freeze](../../freeze/freeze.md) DPA-3 without `--compress`. It does not support tabulated inference.

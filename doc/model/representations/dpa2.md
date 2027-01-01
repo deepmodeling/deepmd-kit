@@ -52,8 +52,12 @@ Set `rcut` and `rcut_smth` in Å in both blocks. Smoothing starts at `rcut_smth`
 
 The neighborhood depends on the model.
 
-- An ordinary spin-free energy model uses every eligible neighbor within each cutoff when `repinit.use_three_body` is false, `repinit.tebd_input_mode` is `concat` or `strip` and both blocks set `set_davg_zero` to true. Keep `nsel` fixed when reproducing a model. It still enters the normalization of Repformer messages.
+- An ordinary spin-free energy model uses every eligible neighbor within each cutoff when `repinit.use_three_body` is false, `repinit.tebd_input_mode` is `concat` or `strip` and both blocks set `set_davg_zero` to true.
 - The three-body water example uses bounded neighborhoods. Each block keeps at most `nsel` neighbors in distance order. The three-body term has its own `three_body_rcut`, `three_body_rcut_smth` and `three_body_sel`. Choose capacities that do not decrease as the corresponding cutoffs increase. Check [neighbor counts](../selection/neighbors.md) on dense configurations to detect truncation.
+
+Keep the default `model.descriptor.smooth` setting to weight Repformer neighbor sums by the cutoff switch and normalize them using `repformer.nsel`. With `smooth` disabled, the normalization uses the valid neighbor count. The energy can jump when a neighbor leaves the cutoff.
+
+For training, keep `repinit.set_davg_zero` true. A nonzero mean can make vacant slots contribute in bounded neighborhoods. In `concat` mode or with unsmoothed type gates, the result can then depend on the first atom's type. When checking [earlier weights](../../troubleshooting/model-compatibility.md#reproduce-an-earlier-prediction), preserve the recorded settings. Before dynamics, compare energies and forces under atom permutations and on both sides of each cutoff.
 
 [Freezing](../../freeze/freeze.md) preserves the trained neighborhood by default. Requesting `--lower-kind nlist` bounds neighbor counts even for a full-neighborhood model. Truncation can change energies, forces and virials. Check atomic virials separately if you use them, because their allocation can change even when the same neighbors are retained.
 

@@ -1,6 +1,8 @@
 # Check a pretrained model on your system
 
-Start from a local model whose training domain, reference method and intended outputs are documented. A {ref}`model preset <model-presets>` supplies an architecture. To reuse learned parameters, supply the model file itself.
+Choose a model whose training domain, reference method and intended outputs are documented. A {ref}`model preset <model-presets>` supplies an architecture. To reuse learned parameters, supply the model file itself.
+
+This release has no built-in pretrained model names. In installations that register models, a matching name takes precedence over a local filename. To select the local file, use `./model.pt` or pass `pathlib.Path("model.pt")` in Python.
 
 ## Inspect the model before preparing data
 

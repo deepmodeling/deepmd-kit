@@ -23,9 +23,11 @@ Run this block once in a fresh directory for each task. It writes the
 element order, coordinates and a partial input, `base.json`. Complete
 the input with the chosen recipe before training.
 
-For supervised tasks, the recipe adds synthetic labels, a fitting
-network and a loss. Check the saved model against those labels and
-the expected output shapes. Assess accuracy on independent systems.
+The scalar, DOS and population examples use DPA4C Nano. The tensor
+and grid examples use SE-A. Each supervised example adds synthetic
+labels, a fitting network and a loss. Check the saved model against
+those labels and the expected output shapes. Assess accuracy on
+independent systems.
 Uni-Mol pretraining uses only elements and coordinates. Convert them
 to LMDB and evaluate validation losses as shown in `unimol.md`.
 
@@ -47,10 +49,8 @@ np.save(data / "coord.npy", [
 config = {
     "model": {
         "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "se_e2_a", "rcut": 4.0, "rcut_smth": 3.5,
-            "sel": [2, 2], "neuron": [8, 16], "axis_neuron": 4, "seed": 1,
-        },
+        "preset": "dpa4c-nano-v20261111",
+        "descriptor": {"seed": 1},
     },
     "learning_rate": {
         "type": "exp", "start_lr": 0.001, "stop_lr": 0.0001, "decay_steps": 1,
@@ -67,10 +67,10 @@ PY
 ## Adapt the example to your data
 
 Set `training.training_data.systems` to your systems and match the model
-type map to their elements. The example's neighbor capacities apply only
-to this molecule. Recalculate them for your training set. Store the labels
-in each `set.*` directory in coordinate order. An observed zero is a
-training target. Omit unavailable optional label files.
+type map to their elements. For SE-A, recalculate the neighbor capacities
+for your training set. Store the labels in each `set.*` directory in
+coordinate order. An observed zero is a training target. Omit
+unavailable optional label files.
 
 For predictions, let F count frames and N count atom slots. Pass coordinates
 in Å with shape `(F, N, 3)`, type indices in model order with shape `(N,)`

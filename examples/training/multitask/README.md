@@ -8,9 +8,9 @@ trains on `datasets/water/train/0`, the second on
 `datasets/water/train/2`. Each system contains 80 frames.
 
 ```sh
-dp train training/multitask/input.json -o multitask.out.json
-dp show multitask/model.ckpt-4.pt --json
-dp test -m multitask/model.ckpt-4.pt --task water_1 -s datasets/water/validation -n 1
+dp train training/multitask/input.json -o multitask.out.json &&
+dp show multitask/model.ckpt-4.pt --json &&
+dp test -m multitask/model.ckpt-4.pt --task water_1 -s datasets/water/validation -n 1 &&
 dp test -m multitask/model.ckpt-4.pt --task Water2 -s datasets/water/validation -n 1
 ```
 

@@ -78,7 +78,7 @@ The preset `dpa4.5-nano-v20261111` enables `model.descriptor.add_chg_spin_ebd` a
 For your own data, match each stored pair to the source record by frame ID before shuffling. Form the array with `np.column_stack((total_charges, multiplicities))` and check the values before converting to integers. Repeat for every set of every split. A range check cannot detect a valid pair attached to the wrong frame. If you use isolated-atom reference energies, supply the state of each reference as described in `dp skills read deepmd-model references/reference-energies.md`.
 
 ```sh
-dp train molecules.json -o molecules/expanded.json
+dp train molecules.json -o molecules/expanded.json &&
 dp test -m molecules/model.ckpt-2.pt -s molecules/test -n 0 -d molecules/check
 ```
 

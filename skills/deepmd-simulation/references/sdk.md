@@ -9,14 +9,14 @@ Start in `water/` with the CPU `model.pt2` from
 
 ## Build the packaged clients
 
-Use CMake 3.25.2 or newer and C and C++ compilers. Run these commands
-with either a full SDK or a standalone C package.
+Use CMake 3.25.2 or newer and compilers supporting C99 and C++11.
+Run these commands with either a full SDK or a standalone C package.
 
 ```sh
-cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root"
-cmake --build native-build
-./native-build/infer_water_c model.pt2
-./native-build/infer_water_hpp model.pt2
+cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root" &&
+cmake --build native-build &&
+./native-build/infer_water_c model.pt2 &&
+./native-build/infer_water_hpp model.pt2 &&
 ./native-build/infer_water_nlist model.pt2
 ```
 
@@ -47,11 +47,12 @@ print(e.item(), f[0], w.reshape(3, 3))
 If configuration fails, check the installed CMake package and start
 with a fresh build directory after switching SDKs. If the program links
 but cannot load a model, check `libdeepmd_runtime`, `libdeepmd_op_pt` and
-their dependencies as described in the installation guide. The load
-message identifies the CPU or the process-local GPU index. A GPU export
-requires a compatible device. Select a visible device with the constructor's
-GPU rank or expose one GPU per process before launch. The default rank
-is zero.
+their dependencies as described in the installation guide.
+
+Expect `['O', 'H']` and a `cpu` target in `dp show model.pt2 deployment`. A CUDA
+package requires a compatible GPU. The SDK uses the constructor's GPU rank
+(default zero) modulo the number of visible devices. Check the visible GPU
+order in each process and compare predictions with Python on that device.
 
 ## Choose an interface
 
@@ -71,7 +72,8 @@ Cartesian coordinates in Å, `N` integer types and `9B` cell components in
 or an empty vector in C++. Force components follow input atom order
 with `x y z` for each atom. Virials use `xx xy xz yx yy yz zx zy zz`.
 
-The C++ clients resize output vectors. In C, allocate space for `B`
+The C++ clients resize output vectors. Keep each output separate
+from the inputs and other outputs. In C, allocate space for `B`
 energies in eV, `3BN` force components in eV/Å and `9B` virial components
 in eV. Optional atomic energy and atomic virial buffers take `BN` and
 `9BN` values. Pass `NULL` for each unwanted atomic field. Request atomic
@@ -90,9 +92,10 @@ and set the charge and multiplicity with `DP_DeepPotSetChargeSpin` in C
 or `set_charge_spin` in C++. A model with the state folded into its tables,
 such as compressed DPA4C, serves one state at a time. Group frames by state
 and call the setter before each change if the archive can rebuild its
-tables. For a fixed table use only its stored state. Only models that
-read charge and multiplicity as runtime inputs accept different per-frame
-conditions in `DP_DeepPotCompute3`.
+tables. For fixed tables, the query returns zero and the model serves
+only the stored state. Only models that read charge and multiplicity
+as runtime inputs accept different per-frame conditions in
+`DP_DeepPotCompute3`.
 
 Magnetic models use `DeepSpin` with one moment vector per atom, including
 zeros on nonmagnetic atoms. For units and conversions, see
@@ -109,7 +112,9 @@ For an external list, evaluate one frame per call. Keep the center indices,
 counts and neighbor rows alive. Include every candidate within the cutoff,
 even if a model applies a smaller quota. Append any required image atoms
 as ghosts and supply their owner mapping. Use `ago=0` whenever membership
-or indexing changes.
+or indexing changes. This rereads the list at its original addresses.
+If the number of center rows or a pointer supplied to the constructor
+changes, recreate the list handle and restore its mask and mapping.
 
 Allocate every per-atom output for all input rows, including ghosts.
 Complete single-domain graphs already fold periodic images onto owners.
@@ -119,6 +124,14 @@ forces, magnetic forces and atomic virials to their owners exactly once.
 If the model uses atomic parameters, supply one row per owned atom.
 Include ghost rows as well if `DP_DeepPotIsAParamNAll(dp)` returns true.
 For `DeepSpin`, query `DP_DeepSpinIsAParamNAll` instead.
+
+For a distributed frame, install any charge and multiplicity with the
+setter before querying `DP_DeepBaseModelRequiresGlobalNatoms` on the
+`GetBase` view. A per-call condition leaves the query unchanged.
+If required, use `DP_DeepBaseModelSetGlobalNatoms` on every rank with
+the global count of mapped physical atoms. Exclude ghosts and virtual
+sites. Repeat the query after a state change. Pass zero to restore
+per-frame counting for complete frames.
 
 To batch frames, let the model build the lists internally. For distributed
 dynamics, see `dp skills read lammps-deepmd`.
@@ -131,4 +144,6 @@ buffer requirements in `deepmd/c_api.h`. For
 `DP_DPA4SpinComputeCanonicalGraphGPU2`, passing a null stream waits for
 the current stream before return. With an external stream, keep the
 model and borrowed buffers alive until the submitted work finishes.
-Calls on one model execute in call order across streams.
+Serialize each host call and its status check across all views of one
+handle. Use separate handles for concurrent host calls. GPU work on
+one handle runs in submission order across streams.

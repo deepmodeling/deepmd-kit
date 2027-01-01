@@ -79,7 +79,9 @@ print("PyTorch", torch.__version__, torch.__file__, int(torch.compiled_with_cxx1
 from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP, has_op
 
 print("Operators loaded", ENABLE_CUSTOMIZED_OP)
+print("nv_matrix_to_canonical_into", "CPU", has_op("nv_matrix_to_canonical_into", "cpu"))
 for op in (
+    "nv_matrix_to_canonical_into",
     "dpa4c_canonical_compress",
     "dpa4c_canonical_compress_energy_force",
     "dpa4c_canonical_compress_long_range_energy_force",
@@ -92,25 +94,15 @@ If `enable_pytorch` is 0 or `ENABLE_CUSTOMIZED_OP` is `False`, install a
 wheel with native operators or rebuild with `DP_ENABLE_PYTORCH=1`. See
 `dp skills read deepmd-install references/packages.md`.
 
-Distinguish three capabilities.
+The default Linux x86-64 wheel reports `dp_variant cuda` for the
+standalone libraries and `pt_device cpu` for PyTorch operators. With
+CUDA PyTorch, the GPU tensor test can pass while a required
+operator reports `CUDA False`. In that case rebuild with
+`DP_VARIANT=cuda` against matching CUDA PyTorch.
 
-- **PyTorch GPU support:** `torch.version.cuda` (or `torch.version.hip`)
-  and a GPU tensor test check only ordinary PyTorch execution.
-- **SDK device libraries (`dp_variant`):** identifies whether standalone
-  SDK numerical libraries were compiled with CUDA or ROCm support. A
-  wheel can report `dp_variant: cuda` and a `cuda_version` while linking
-  `libdeepmd_op_pt.so` against a CPU-only LibTorch (`pt_device: cpu`), as
-  default Linux x86-64 release wheels do.
-- **Registered PyTorch CUDA operators (`pt_device` and `has_op`):**
-  compressed DPA4C CUDA operators are compiled into `libdeepmd_op_pt.so`
-  only when built with `DP_VARIANT=cuda` against a matching CUDA PyTorch.
-  Installing a GPU PyTorch wheel after installing a `pt_device: cpu`
-  wheel cannot supply operators that were omitted at build time.
-  `has_op(..., "cuda", allow_composite=False)` checks the live PyTorch
-  `CUDA` dispatch key directly (even on a login node without a visible
-  GPU). If any required operator prints `False`, rebuild against the
-  matching GPU PyTorch with `DP_VARIANT=cuda`. To confirm execution, use
-  `dp skills read deepmd-freeze references/gpu.md`.
+The registration check also works without a visible GPU. To confirm
+execution on the selected GPU, follow
+`dp skills read deepmd-freeze references/gpu.md`.
 
 Compare the PyTorch release before any local suffix such as `+cu130` and
 check the ABI flag (`pt_cxx11_abi_flag`). A version or ABI mismatch calls

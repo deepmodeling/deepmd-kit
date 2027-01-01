@@ -18,7 +18,7 @@ Check for two training steps in `dpa4.5.out` and finite energy and force errors 
 
 The water example sets `model.preset` to `dpa4.5-nano-v20261111` and `type_map` to `["O", "H"]`. See the {ref}`preset catalog and override rules <model-presets>` for other architectures and the {download}`shared water model <../../../examples/training/multitask/input.json>` for [multi-task training](../../train/multi-task-training.md). To initialize learned weights, use a [pretrained model](../selection/pretrained.md).
 
-Without a preset, provide `model.type_map`, set `model.type` to `dpa4` and include both `descriptor` and `fitting_net` in `model`. Empty objects (`{}`) select the default `dpa4` descriptor and `dpa4_ener` fitting. For a property target, choose a `property` fitting and the matching loss, as in the {download}`orbital energy example <../../../examples/properties/bands/input.json>`. A property fit can use the same close-contact geometry as an energy fit. Only the energy fit adds analytical repulsion or supports [long-range latent charges](../interactions/long-range.md).
+Without a preset, provide `model.type_map`, set `model.type` to `dpa4` and include both `descriptor` and `fitting_net` in `model`. Empty objects (`{}`) select the default `dpa4` descriptor and `dpa4_ener` fitting. Those bare defaults differ from the `dpa4.5-*-v20261111` presets (leaving `parity`, `add_chg_spin_ebd`, `readout_norm` and `vacuum_ref` off, `basis_type` at `bessel`, `density_floor` at `null` and `l_schedule` unset). To write an explicit DPA4.5 input without `model.preset`, start from `dpa4.5.out.json` or expand the preset with `expand_model_preset` from `deepmd.config.presets`. For a property target, choose a `property` fitting and the matching loss, as in the {download}`orbital energy example <../../../examples/properties/bands/input.json>`. A property fit can use the same close-contact geometry as an energy fit. Only the energy fit adds analytical repulsion or supports [long-range latent charges](../interactions/long-range.md).
 
 ### Frame state and energy reference
 
@@ -41,7 +41,7 @@ The {ref}`descriptor reference <model[dpa4]/descriptor[dpa4]>` gives all fields 
 
 DPA4 and DPA4.5 never request a [neighbor survey](../selection/neighbors.md). Even `"sel": "auto"` leaves the neighborhood and its normalization unchanged.
 
-DPA4.5 sets `l_schedule` in the preset. When raising the degree between blocks, leave `full_attn_res` and `block_attn_res` at `none`. If you change the depth, update all per-block lists together.
+DPA4.5 sets `l_schedule` in the preset, which takes precedence over `n_blocks` and `lmax`; to change depth or degree, override `l_schedule` (together with per-block lists such as `mixing_layers`) or set `l_schedule` to `null`. When raising the degree between blocks, leave `full_attn_res` and `block_attn_res` at `none`. If you change the depth, update all per-block lists together.
 
 ## Zone bridging
 
@@ -54,9 +54,9 @@ E = E_{\rm learned}(\{\tilde r_{ij},\hat{\mathbf r}_{ij}\})
 
 Here $Z_i$ is the atomic number and $\hat{\mathbf r}_{ij}$ is the unchanged bond direction. Select `zbl` for universal Ziegler–Biersack–Littmark screening or `nlh` for pair-specific screening. Each potential subtracts its cubic Taylor polynomial at the end radius, so its value and first three derivatives vanish there. The end radius is `bridging_truncation` times the pair's covalent bond length.
 
-Before evaluating a training batch, each trainable descriptor updates its record of close contacts. For every frame in the batch, it records each element pair's shortest separation below the covalent bond length. Separations in the same $10^{-6}$ Å interval count once, using the smallest value in that interval.
+Before evaluating a training batch, each trainable descriptor updates its record of close contacts. For every frame in the batch, it records each element pair's shortest separation below the covalent bond length. Within the batch, only the smallest separation in each $10^{-6}$ Å interval contributes to the record.
 
-Set `bridging_support` to the number $K$ of occupied intervals to retain per pair (default 3). The checkpoint stores the minima of up to $K$ occupied intervals, starting with the shortest distances. Once $K$ intervals are occupied, the largest retained minimum sets the data edge $e$ for the learned term. Until then, $e$ is the covalent bond length.
+Set `bridging_support` to the number $K$ of minima to retain per pair (default 3). The checkpoint stores up to $K$ minima in increasing order. Distinct saved minima remain separate even if rounding places them in the same interval. Once the record contains $K$ minima, the largest sets the data edge $e$ for the learned term. Until then, $e$ is the covalent bond length.
 
 With `bridging_clamp` equal to $a$, the descriptor reads the physical distance above $e$. Below $e$ it transitions smoothly to the constant $(1+a)e/2$ at and below $r=ae$. Set `bridging_clamp` to `null` to disable this transformation.
 
@@ -81,8 +81,8 @@ To resume training, keep the full checkpoint with its active router, the trainin
 Run the {download}`two-task example <../../../examples/training/experts/input.json>` from a fresh copy of the source tree's `examples/` directory. The example trains for four steps.
 
 ```bash
-dp train training/experts/input.json -o experts.out.json
-dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements O H --charge-spin 0 1 -o experts/water_1.pt
+dp train training/experts/input.json -o experts.out.json &&
+dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements O H --charge-spin 0 1 -o experts/water_1.pt &&
 dp test -m experts/water_1.pt -s datasets/water/validation -n 1
 ```
 

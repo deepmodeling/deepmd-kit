@@ -50,7 +50,7 @@ In the application directory, install the module.
 npm install --prefix . --install-links "$NODE_PACKAGE"
 ```
 
-For an offline build with npm 11, set
+For an offline build with npm 11, export
 `npm_package_config_node_gyp_nodedir` to the Node.js prefix containing
 `include/node/node.h` and add `--offline` to the install command.
 

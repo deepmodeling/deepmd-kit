@@ -6,7 +6,7 @@ frames from one trajectory can be highly correlated. Define the required
 observables and acceptable errors for the intended application before
 opening the test set.
 
-## Run every system
+## Select the test systems
 
 Start in a directory containing the chosen checkpoint `selected.pt` and
 a labeled system `held_out/system_000/`. Substitute your own names. Check
@@ -14,11 +14,17 @@ the model task, units, reference method, energy zero, element names and
 boundary conditions against the labels. For the file layout and required
 conditions, read `dp skills read deepmd-data`.
 
-Run all systems together for per-system and pooled errors.
+To evaluate the NumPy and LMDB systems under `held_out`, run
 
 ```bash
 dp test -m selected.pt -s held_out -n 0
 ```
+
+Directory searches skip HDF5 files. Select a file or group explicitly,
+for example `-s 'converted/water.hdf5#/H2O'`. To combine formats, list
+each system, including its HDF5 group if applicable, in `systems.txt`
+and use `-f systems.txt`. Compare the reported paths and frame counts
+with your list.
 
 With `--atomic`, atomic energy errors are reported per system only.
 To save separate detail files, start with one system.
@@ -40,17 +46,18 @@ system list, command, exit status and log. Give each model and task
 a separate output directory.
 
 Use one data source per command. The default `-n 0` evaluates all frames.
-A positive `-n` limits each system, or each atom-count group in a mixed-size
-LMDB. For a reproducible sample add `--shuffle-test --rand-seed 7`.
+A positive `-n` limits each system or, in LMDB, each group of frames
+with the same number of atom slots, including padding.
+For a reproducible sample add `--shuffle-test --rand-seed 7`.
 For NPY and HDF5, shuffling applies `numb_copy` before selection.
 Omit shuffling when matching details to stored frames.
 
-| Option                    | Data source                                                                                                  |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `-s held_out`             | Recursively discover DeePMD systems, including LMDB. Check for unintended training data under the same root. |
-| `-f systems.txt`          | Read one system path per line in the given order. Avoid duplicates.                                          |
-| `--train-data input.json` | Use the training systems from the input.                                                                     |
-| `--valid-data input.json` | Use the configured validation systems. Run from the original training directory for relative paths.          |
+| Option                    | Data source                                                                                                |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `-s held_out`             | Search for NumPy and LMDB directories recursively. Check for unintended training data under the same root. |
+| `-f systems.txt`          | Read one system path per line in the given order. Avoid duplicates.                                        |
+| `--train-data input.json` | Use the training systems from the input.                                                                   |
+| `--valid-data input.json` | Use the configured validation systems. Run from the original training directory for relative paths.        |
 
 The input-file options select paths without replaying batch filters or
 sampling probabilities. Check frame identities before comparing with
@@ -111,7 +118,7 @@ from zero. Keep the unrounded values for comparisons.
 
 Each row starts with the reference columns followed by the predictions.
 Energy-model files combine systems in processing order. For mixed-size
-LMDB, groups appear in increasing order of atom count.
+LMDB, groups appear in increasing order of stored frame width.
 
 | Suffix                     | Quantity                                            | Rows and columns                                          |
 | -------------------------- | --------------------------------------------------- | --------------------------------------------------------- |
@@ -122,7 +129,7 @@ LMDB, groups appear in increasing order of atom count.
 
 Use `xx xy xz yx yy yz zx zy zz` for each tensor. Tensile-positive stress
 equals the negative virial divided by absolute cell volume. A singular
-cell has undefined stress. Stress and virial errors require periodic
+cell can stop neighbor construction. Stress and virial errors require periodic
 frames with virial labels. For symmetric labels use `--symm-virial`
 to compare half the sum of each matrix and its transpose. This affects
 details and errors and is off by default.

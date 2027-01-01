@@ -33,9 +33,11 @@ print(atoms.get_stress(voigt=False))
 ```
 
 Expect `H128O64` and three periodic axes. Compare the total potential
-energy in eV, the first force in eV/Å and the virial in eV with
-[Python inference](../inference/python.md). Forces have shape `(N, 3)`
-in ASE atom order. The calculator maps chemical symbols to zero-based
+energy in eV, all force components in eV/Å and the virial in eV with
+[Python inference](../inference/python.md) (for an automated assertion
+check against a saved reference file, see `dp skills read deepmd-simulation`
+and `dp skills read deepmd-simulation references/ase.md`). Forces have shape
+`(N, 3)` in ASE atom order. The calculator maps chemical symbols to zero-based
 model types. For custom type names, supply `type_dict` explicitly,
 for example `DP(model="model.pt2", type_dict={"O": 0, "H": 1})`.
 
@@ -55,16 +57,22 @@ settings. Keep it open while the calculator is in use.
 
 ### Freeze a PyTorch checkpoint
 
-For a checkpoint with a full neighborhood, `DP(model="multi.pt", head="water", freeze=True)`
-compiles the chosen head for one process. Successful setup writes
-`multi-ase_single.pt2` beside the resolved checkpoint. Load that file
-directly to reuse it. Exporting a different head to the same path replaces
-the shared file while existing calculators keep their original selection.
+For an eligible energy checkpoint with a full neighborhood,
+`DP(model="job/multi.pt", head="water", freeze=True)` compiles the chosen
+head for one process. It writes `job/multi-ase_single.pt2` even if
+`job/multi.pt` is a symbolic link to a checkpoint elsewhere.
+Loading the exported file directly avoids recompiling.
+
+Another export replaces that file, even for a different head. Existing
+calculators keep their original selection. Export fails if the input,
+output or active log paths refer to the same file, including through
+hard links or symbolic links.
 
 Eligible DPA4C models use compression automatically. Check the log for
 the output path and any reason for using an uncompressed model. The default
-`freeze=False` loads the checkpoint directly. For frozen inputs and bounded
-neighborhoods, `freeze` has no effect.
+`freeze=False` loads the checkpoint directly. Frozen inputs, bounded
+neighborhoods, active expert routers and external neighbor lists skip
+automatic export. When passing an existing `DeepPot`, omit `freeze=True`.
 
 ### Choose a neighbor search
 

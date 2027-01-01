@@ -9,13 +9,12 @@ At fixed composition this shift has zero coordinate and strain derivatives. It c
 After training, run these commands from the `water/` directory created by the {ref}`quickstart <water-example>`.
 
 ```bash
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2
-dp change-bias model.ckpt-2.pt -s datasets/water/tiny --mode change -o calibrated.pt
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2 &&
+dp change-bias model.ckpt-2.pt -s datasets/water/tiny --mode change -o calibrated.pt &&
 dp test -m calibrated.pt -s datasets/water/tiny -n 2
 ```
 
-The command reports the original and fitted biases in type order and writes a separate checkpoint.
-Compare the energy RMSE per atom over both frames before and after fitting.
+`dp change-bias` reports the residual fit and writes `calibrated.pt`. Compare the energy RMSE per atom over the same two frames.
 In the CPU example with `quickstart/dpa4c.json`, it falls from about 0.286 eV to 0.00524 eV. The force RMSE stays at about 0.859 eV/Å.
 This example reuses training frames to demonstrate the operation. Use separate calibration and validation sets to estimate transfer accuracy.
 
@@ -40,7 +39,7 @@ To fit composition offsets alone, use a separate calibration dataset with only f
 
 With `--bias-value`, supply the final biases even when the mode is `change`. For example, to raise a stored bias of −8 eV by 0.1 eV, supply −7.9 eV for that type.
 
-Only a data fit with `--mode set` recalculates the normalization of fitting inputs such as `fparam` and `aparam`. A selected task keeps the input statistics it shares with other tasks. If normalization changes, recheck forces and virials as well as energies.
+Only a data fit with `--mode set` recalculates the normalization of fitting inputs such as `fparam` and `aparam`. A selected task keeps the input statistics it shares with other tasks. For a [fixed reciprocal grid](long-range.md), this mode also sets missing bounds from the sampled cells. It leaves existing bounds unchanged. Recheck forces and virials as well as energies after calibration.
 
 For water with only frame energies, the fit determines $b_{\rm O}+2b_{\rm H}$ per molecule. Independent elemental references require independent compositions or known offsets.
-For a model with `vacuum_ref`, changing the bias also changes the isolated-atom energy. Verify any prescribed references after calibration.
+Both data fits can change biases fixed during training by `preset_out_bias`. With `vacuum_ref`, changing the bias also changes the isolated-atom energy. Verify any prescribed references after calibration.

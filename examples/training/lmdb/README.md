@@ -10,7 +10,7 @@ The type map is O, H.
 <!-- lmdb -->
 
 ```bash
-dp train training/lmdb/input.json -o lmdb.out.json
+dp train training/lmdb/input.json -o lmdb.out.json &&
 dp test -m lmdb/model.ckpt-2.pt -s datasets/water/lmdb/validation.lmdb -n 0
 ```
 
@@ -22,5 +22,5 @@ The test reads all 20 validation frames and reports energy and force errors.
 The training database contains all 80 frames from `datasets/water/train/0`.
 This run uses one frame per update for two updates. The validation database
 contains the first 20 frames from `datasets/water/train/2`. If you trained
-on that NumPy system, use `datasets/water/validation` for an independent
-check.
+on that NumPy system, use `datasets/water/validation` for a separate
+check. To assess generalization, reserve independent trajectories.

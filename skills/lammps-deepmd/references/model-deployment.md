@@ -85,9 +85,10 @@ grep -E 'calling init: .*(dpplugin|deepmd|liblammps|libmpi\.|libtorch\.)' "$trac
 Inspect the initialized library paths for the process that opened the model.
 Look for the intended plugin, `libdeepmd_runtime`, `libdeepmd_op_pt`, LibTorch
 and MPI. A split install can have separate plugin and SDK prefixes. Confirm
-they belong to the same build set. Check `trace.screen` for the model name,
-target, cutoff and type count. Compare `SDK library path` with the
-loaded SDK directory. A CUDA build can load a CPU model.
+they belong to the same build set. Check `trace.screen` for the model
+filename, cutoff and type count. Compare `SDK library path` with the
+loaded SDK directory. A CUDA build can load a CPU model. Check the archive's recorded target
+and communication support with `dp show model.pt2 deployment`.
 
 Check dependencies with `ldd` on the file that this job loaded.
 

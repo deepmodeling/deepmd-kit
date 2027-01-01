@@ -37,12 +37,18 @@ end-before: <!-- /ipi-driver -->
 ---
 ```
 
-Both processes should exit after two steps. Check `simulation.out` for
-steps 0, 1 and 2, potential energy in eV and temperature in K. Compare
-the first energy with the [Python prediction](../inference/python.md#predict-one-periodic-frame)
-for the same 192-atom cell. Small differences can arise from the
-conversion between eV and Hartree. Use a validated potential
-for physical sampling.
+Both processes should exit after two steps. Compare the first energy
+with the [Python prediction](../inference/python.md#predict-one-periodic-frame)
+for the same 192-atom cell.
+
+```{include} ../../examples/deployment/ipi/README.md
+---
+start-after: <!-- ipi-result -->
+end-before: <!-- /ipi-result -->
+---
+```
+
+Use a validated potential for physical sampling.
 
 ## Match the client to your simulation
 

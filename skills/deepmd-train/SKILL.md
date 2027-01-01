@@ -20,9 +20,9 @@ metadata:
 
 ## Train DPA4C Nano on water
 
-If you already trained the water model, stay in `water/` and proceed to
-**Check the checkpoint and export** below. Otherwise, start in a writable
-directory without a `water/` entry and extract the two periodic frames.
+If you already have `model.ckpt-2.pt`, stay in `water/` and check the
+checkpoint below. Otherwise, start in a writable directory without a
+`water/` entry.
 
 ```bash
 dp skills example water &&
@@ -30,42 +30,29 @@ cd water &&
 cat quickstart/README.md
 ```
 
-Follow **Train the potential** in `quickstart/README.md`. Keep `water/`
-as the working directory. Check for CPU execution, 192 atoms, two
-single-frame batches, finite energy and force errors in `lcurve.out`
-and both numbered checkpoints. Keep the original input and the resolved
-settings in `out.json`. DPA4C and DPA4.5 include all eligible neighbors
-within the cutoff. Training computes model statistics without a
-preliminary neighbor scan.
+Follow **Train the potential** in `quickstart/README.md` from `water/`.
+Check for CPU execution, two single-frame batches of 192 atoms and
+finite energy and force errors in `lcurve.out`. Keep the original input,
+`out.json` and both numbered checkpoints.
 
-### Resume from step 1
+To verify restart, follow **Resume from step 1** in the same guide.
+Replaying step 2 replaces `model.ckpt-2.pt` and `out.json` and appends
+to `lcurve.out`. Save the originals first if needed.
 
-To repeat the second update, follow **Resume from step 1** in
-`quickstart/README.md`. Save `model.ckpt-2.pt`, `out.json` and `lcurve.out`
-first if you need the original results. Replay replaces the checkpoint
-and input and appends to the curve. Check that the two step 2 rows agree.
-
-### Check the checkpoint and export
-
-Check the network precision separately from the coordinate and force
-precision in the training summary.
+### Check the checkpoint
 
 ```bash
 dp show model.ckpt-2.pt descriptor fitting-net type-map --json
 ```
 
 Expect `dpa4c`, element order O, H and `float32` for both networks.
-In **Check the checkpoint** in `quickstart/README.md`, run `dp test`
-and compare its first-frame energy and force errors with the table.
-The learning curve measures the batch before the update. The test
-evaluates the saved weights on a training frame.
-Assess accuracy on independent systems.
+Coordinate and force precision can differ. Run `dp test` under
+**Check the checkpoint** in `quickstart/README.md` and compare the
+first-frame errors with the table. Assess accuracy on independent data.
 
-For CPU deployment, follow **Export and check the first frame**.
-Keep `DEVICE=cpu` and use a C++ compiler. Reuse `model.pt2` if you
-already exported this checkpoint. The example has no virial labels.
-Compare the predicted energy, forces and virial directly as shown there.
-For compression or a different target, use `dp skills read deepmd-freeze`.
+Continue in the same guide to predict directly from the checkpoint.
+For deployment, use `dp skills read deepmd-freeze` to export and compare
+energy, forces and virial on the same frame.
 
 ## Choose another starting point
 

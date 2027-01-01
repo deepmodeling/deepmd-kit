@@ -22,17 +22,17 @@ dp --version
 
 If no 4.x wheel matches your platform, [build from source][install] with
 a C++ compiler. Run `python -m pip install .` from the repository root.
-For help before installation, open the [installation guide](skills/deepmd-install/SKILL.md).
+For a local wheel or an offline installation, use the
+[installation guide](skills/deepmd-install/SKILL.md).
 After installation, run `dp skills list` for offline guides or
 `dp COMMAND --help` for options. Without a model or data, start with the
 [water example](#train-a-water-potential).
 
 ## Check an existing potential
 
-Use a [compatible energy checkpoint](doc/troubleshooting/model-compatibility.md)
-from DeePMD-kit 4 or `pt_expt`. This example evaluates the first frame
-of one labeled [NumPy system][data] in `data/` with a single-task
-checkpoint named `model.pt`. Check the element order first.
+Use a [single-task energy checkpoint](doc/troubleshooting/model-compatibility.md)
+named `model.pt`. This example evaluates the first frame of a labeled
+[NumPy system][data] in `data/`. Check the element order first.
 
 ```bash
 dp show model.pt type-map
@@ -61,15 +61,18 @@ offline.
 dp skills example water &&
 cd water &&
 export DEVICE=cpu &&
-dp train quickstart/dpa4c.json
+dp train quickstart/dpa4c.json &&
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
-The two DPA4C Nano updates produce `model.ckpt-1.pt` and `model.ckpt-2.pt`.
-If you already have these files, stay in `water/` and follow
-[Check the checkpoint](examples/quickstart/README.md#check-the-checkpoint).
-The [water tutorial][water] also covers restarting, freezing the model
-and comparing predictions in [Python] and [LAMMPS].
-The two training frames cannot establish simulation accuracy.
+After two DPA4C Nano updates, expect one 192-atom frame in the test
+report. Compare `Energy RMSE/Natoms` and `Force RMSE`
+with the [CPU results](examples/quickstart/README.md#check-the-checkpoint)
+in `water/quickstart/README.md`. This frame belongs to the training set.
+
+Stay in `water/` to follow the [water tutorial][water] on restarting,
+predicting in [Python], freezing the model and comparing predictions
+in Python and [LAMMPS].
 
 For your own dataset, [choose a model][models], [train it][train] and
 [measure its errors][test] on held-out structures.

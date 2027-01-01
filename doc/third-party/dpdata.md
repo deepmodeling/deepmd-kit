@@ -5,9 +5,11 @@ the DeePMD-kit environment. Use `System.predict` to make a separate labeled
 system while keeping the input frames and any reference labels intact.
 
 The `dp` driver passes only coordinates, the cell and fixed atom types.
-Use it when any model defaults describe every frame. For per-frame
-types, charge and multiplicity, magnetic moments or other model inputs,
-use [`DeepPot.predict`](../inference/python.md#supply-model-conditions).
+Check the source files before loading. A reader can omit conditions such
+as `charge_spin.npy` from `frames.data`. Use the driver only when the
+defaults describe every frame. For per-frame types, charge and multiplicity,
+magnetic moments or other model inputs, load the arrays explicitly in
+frame order and use [`DeepPot.predict`](../inference/python.md#supply-model-conditions).
 
 ## Predict the water frames
 
