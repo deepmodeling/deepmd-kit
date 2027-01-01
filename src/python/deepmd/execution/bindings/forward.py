@@ -247,11 +247,10 @@ class GraphModel(Module):
             nodes per physical atom.
         do_atomic_virial
             Whether to also return the per-atom virial ``<var>_derv_c``.
-            Single-hop relative graphs require no redistribution and keep
-            exact, translation-invariant derivatives. Multihop and Cartesian
-            site-centered atomic virials hold the first energy moment fixed
-            during differentiation and can depend on the coordinate origin;
-            use the frame virial for training.
+            Single-hop relative graphs require no redistribution. Multihop
+            and Cartesian site-centered decompositions use three moment
+            pullbacks per component and retain their parameter dependence
+            when the requested response participates in training.
         comm_dict
             Border plan or communication tensors for cross-rank exchange.
             Virtual sites require a tensor dictionary indexed by physical atoms.

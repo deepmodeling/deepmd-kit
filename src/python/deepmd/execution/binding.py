@@ -148,6 +148,10 @@ class Evaluator:
 def _resolve(model: Model, request: Request, target: torch.device) -> Evaluator:
     needs = requirements(model, request)
     selected = model.select_computation(needs.direct_outputs, request.features)
+    if needs.atom_virial is not None and (
+        selected.neighborhood is None or selected.virial_geometry is None
+    ):
+        raise ValueError(f"No atomic virial decomposition for {needs.source!r}")
     if request.step is not None and not selected.deterministic:
         raise ValueError("Force differences require a deterministic computation")
     precision = None

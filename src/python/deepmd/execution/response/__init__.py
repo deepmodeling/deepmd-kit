@@ -80,6 +80,8 @@ class Requirements:
     force: str | None
     force_mag: str | None
     virial: str | None
+    atom_virial: str | None
+    site: str | None
     hessian: str | None
     hvp: str | None
     center: bool
@@ -97,6 +99,7 @@ def requirements(model: Model, request: Request) -> Requirements:
     direct = {}
     derivatives = {}
     source = None
+    site = None
     for name in request.outputs:
         derivative = model.responses.get(name)
         if derivative is None:
@@ -106,7 +109,10 @@ def requirements(model: Model, request: Request) -> Requirements:
             raise ValueError("Joint derivatives require a common source")
         source = derivative.source
         axes = model.output_specs[source].axes
-        if axes and (axes != ("xyz",) or derivative.kind not in ("force", "virial")):
+        if axes and (
+            axes != ("xyz",)
+            or derivative.kind not in ("force", "virial", "atom_virial")
+        ):
             raise ValueError(
                 f"Unsupported source axes {axes} for {derivative.kind!r} of {source!r}"
             )
@@ -114,6 +120,11 @@ def requirements(model: Model, request: Request) -> Requirements:
             raise ValueError(f"Duplicate response {derivative.kind!r} of {source!r}")
         derivatives[derivative.kind] = name
         direct[source] = None
+        if derivative.kind == "atom_virial":
+            site = derivative.site
+            if site not in model.output_specs:
+                raise ValueError(f"Missing atomic decomposition for {source!r}")
+            direct[site] = None
     hvp = derivatives.get("hvp")
     if request.step is not None and hvp is None:
         raise ValueError("A force-difference step requires a Hessian-vector product")
@@ -123,6 +134,8 @@ def requirements(model: Model, request: Request) -> Requirements:
         derivatives.get("force"),
         derivatives.get("force_mag"),
         derivatives.get("virial"),
+        derivatives.get("atom_virial"),
+        site,
         derivatives.get("hessian"),
         hvp,
         request.step is None or bool(request.features) or request.outputs != (hvp,),

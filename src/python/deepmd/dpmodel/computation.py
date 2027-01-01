@@ -11,6 +11,7 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     Protocol,
 )
@@ -39,7 +40,8 @@ class Response:
     """Identify the source of a negative first derivative or energy curvature."""
 
     source: str
-    kind: Literal["force", "force_mag", "virial", "hessian", "hvp"]
+    kind: Literal["force", "force_mag", "virial", "atom_virial", "hessian", "hvp"]
+    site: str | None = None
 
 
 @dataclass(slots=True)
@@ -81,6 +83,20 @@ class Neighborhood(Protocol):
     ) -> tuple["NeighborGraph", Array, Array]: ...
 
 
+class GraphComputation(Protocol):
+    """Evaluate the graph with optional differentiable interaction geometry."""
+
+    def __call__(
+        self,
+        frames: AtomicFrames,
+        graph: "NeighborGraph",
+        nodes: Array,
+        index: Array,
+        *,
+        bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> DirectValues: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Computation:
     """The selected function reads current model state on every call.
@@ -94,14 +110,18 @@ class Computation:
     where the moment vanishes.
     """
 
-    compute: (
-        Callable[[AtomicFrames], DirectValues]
-        | Callable[[AtomicFrames, "NeighborGraph", Array, Array], DirectValues]
-    )
+    compute: Callable[[AtomicFrames], DirectValues] | GraphComputation
     frame_requirements: FrameRequirements = field(default_factory=FrameRequirements)
     deterministic: bool = False
     type_map: tuple[str, ...] | None = None
     neighborhood: Neighborhood | None = None
+    virial_geometry: (
+        Callable[
+            [AtomicFrames, "NeighborGraph", Array],
+            tuple["NeighborGraph", Array | None, Array | None],
+        ]
+        | None
+    ) = None
     magnetic_mask: Callable[[Array], Array] | None = None
     observe_contacts: Callable[["NeighborGraph", Array], None] | None = None
 

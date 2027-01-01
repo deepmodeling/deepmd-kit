@@ -304,10 +304,10 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                 torch.testing.assert_close(
                     result["energy_derv_c_redu"], expected.sum(0, keepdim=True)
                 )
-                # The center moment is fixed on the parameter backward.
-                # Only F_2 x_2 contributes, giving -3 * 5.
+                # Both the edge and its center moment depend linearly on weight.
+                # Differentiating the two contributions gives -9.
                 (dw,) = torch.autograd.grad(result["energy_derv_c"][2, 0, 0], weight)
-                torch.testing.assert_close(dw, weight.new_tensor(-15.0))
+                torch.testing.assert_close(dw, weight.new_tensor(-9.0))
 
     def test_single_hop_coordinate_virial_is_translation_invariant(self) -> None:
         """Single-hop relative graphs omit redistribution and keep exact derivatives."""

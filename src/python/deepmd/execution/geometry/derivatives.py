@@ -414,7 +414,9 @@ def fit_output_to_model_output_graph(
                     topologies=geometry,
                     node_mask=mask if mask is not None else fit_ret.get("mask"),
                     spin_leaf=spin_leaf,
-                    project=coordinate_virial.component(graph, atomic, column)
+                    project=coordinate_virial.component(
+                        graph, atomic, column, create_graph=force_graph
+                    )
                     if atomic is not None and coordinate_virial is not None
                     else None,
                 )

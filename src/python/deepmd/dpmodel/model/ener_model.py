@@ -59,6 +59,7 @@ class EnergyOutput:
         "atom_energy": QuantitySpec(("atom",), "eV"),
         "force": FORCE,
         "virial": VIRIAL,
+        "atom_virial": QuantitySpec(("atom", "xyz", "xyz"), "eV"),
         "hessian": QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²"),
         "hvp": QuantitySpec(("real_atom", "xyz", "probe"), "eV/Å²"),
     }
@@ -72,6 +73,7 @@ class EnergyOutput:
     responses: ClassVar[dict[str, Response]] = {
         "force": Response("energy", "force"),
         "virial": Response("energy", "virial"),
+        "atom_virial": Response("energy", "atom_virial", "atom_energy"),
         "hessian": Response("energy", "hessian"),
         "hvp": Response("energy", "hvp"),
     }

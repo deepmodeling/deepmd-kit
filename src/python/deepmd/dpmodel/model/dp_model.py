@@ -200,6 +200,9 @@ class DPModelBase:
             name = f"{atomic}_virial"
             self.output_specs[name] = QuantitySpec((*axes, "xyz", "xyz"))
             self.responses[name] = Response(frame, "virial")
+            name = f"{atomic}_atom_virial"
+            self.output_specs[name] = QuantitySpec((*axes, "atom", "xyz", "xyz"))
+            self.responses[name] = Response(frame, "atom_virial", atomic)
 
     def _reduce_outputs(
         self,
@@ -293,6 +296,7 @@ class DPModelBase:
             ),
             type_map=tuple(self.get_type_map()),
             neighborhood=self._select_neighborhood(),
+            virial_geometry=self._virial_geometry,
             magnetic_mask=self.magnetic_mask if self.has_spin() else None,
             observe_contacts=atomic.observe_contacts if observe else None,
         )
@@ -314,6 +318,14 @@ class DPModelBase:
             )
 
         return neighborhood
+
+    def _virial_geometry(
+        self, frames: AtomicFrames, graph: NeighborGraph, index: Array
+    ) -> tuple[NeighborGraph, Array | None, Array | None]:
+        """Identify the physical endpoints and the centers for a moment correction."""
+        if graph.selection is not None and self.atomic_model.uses_multihop_geometry():
+            return graph, graph.selection.centers, None
+        return graph, None, None
 
     def _site_outputs(
         self,
@@ -348,6 +360,7 @@ class DPModelBase:
         *,
         outputs: tuple[str, ...],
         features: tuple[str, ...],
+        bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> DirectValues:
         """Read features and calibrated site predictions on a single neighborhood."""
         atomic = self.atomic_model
@@ -384,6 +397,8 @@ class DPModelBase:
             # contain placeholders that must not enter the hidden layers.
             xp = array_api_compat.array_namespace(nodes)
             aparam = xp.where(nodes[:, None] >= 0, aparam, xp.zeros_like(aparam))
+        if topologies and bind_topologies is not None:
+            topologies = bind_topologies(topologies)
         site, counts = self._site_outputs(
             graph,
             nodes,

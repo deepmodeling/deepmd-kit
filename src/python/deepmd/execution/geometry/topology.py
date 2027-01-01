@@ -25,8 +25,15 @@ from deepmd.execution.runtime.fx import (
 
 def releaf_topologies(
     topologies: dict[str, PairGraph | KGrid | MeshGrid],
+    *,
+    link_inputs: bool = False,
 ) -> dict[str, PairGraph | KGrid | MeshGrid]:
-    """Make the geometry fields of every topology autograd leaves.
+    """Expose independent partial derivatives for every topology.
+
+    A pair displacement and a reciprocal coordinate can originate at
+    the same position. Distinct views isolate their partial derivatives.
+    Link these views to the input geometry for a simultaneous total force
+    or virial. A lower with explicit endpoint assembly takes detached leaves.
 
     The leaves are made from the inputs of a traced graph lower, so that the
     backward roots at its inputs: a leaf created inside a ``make_fx`` trace
@@ -36,7 +43,8 @@ def releaf_topologies(
     def make_leaf(tensor: torch.Tensor) -> torch.Tensor:
         if tensor.is_inference():
             tensor = tensor.clone()
-        return stop_gradient(tensor).requires_grad_(True)
+        value = tensor.view_as(tensor) if link_inputs else stop_gradient(tensor)
+        return value.requires_grad_(True)
 
     return {
         name: dataclasses.replace(

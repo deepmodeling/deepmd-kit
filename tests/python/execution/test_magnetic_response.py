@@ -52,7 +52,7 @@ def test_spin_and_strain_derivatives(native: bool) -> None:
         coord, types[0], pbc=True, cell=cell, conditions={"spin": moments}
     )
     with infer.open_session(model) as session:
-        result = session.predict(frames, outputs=("force_mag", "virial"))
+        result = session.predict(frames, outputs=("force_mag", "virial", "atom_virial"))
 
         def magnetic_energy(spin: np.ndarray) -> np.ndarray:
             batch = AtomicFrames(
@@ -79,6 +79,9 @@ def test_spin_and_strain_derivatives(native: bool) -> None:
         virial = -_finite_difference(deformed_energy, np.eye(3)[None], 5e-6)
         assert_derivative("force_mag", result["force_mag"], magnetic, atol=1e-7)
         assert_derivative("virial", result["virial"], virial, atol=1e-7)
+        assert_derivative(
+            "virial", result["atom_virial"].sum(axis=1), virial, atol=1e-7
+        )
         np.testing.assert_array_equal(result.valid("force_mag"), types == 0)
 
 

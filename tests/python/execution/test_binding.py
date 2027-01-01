@@ -145,14 +145,17 @@ def test_joint_checkpoint_prediction() -> None:
         expected_force = reference["force"][-1, 1, 0]
     frames = AtomicFrames(positions, torch.tensor([[0, -1, 1]]))
     features = ("descriptor", "atomic_feature", "structural_feature")
-    request = execution.Request(("force", "virial"), features=features)
+    request = execution.Request(("force", "virial", "atom_virial"), features=features)
     evaluate = execution.bind(model, request, positions.device)
     calls = []
     with model.get_descriptor().register_forward_hook(lambda *args: calls.append(1)):
         with torch.no_grad():
             prediction = evaluate(frames)
     assert calls == [1]
-    assert tuple(prediction.outputs) == ("force", "virial")
+    assert tuple(prediction.outputs) == ("force", "virial", "atom_virial")
+    torch.testing.assert_close(
+        prediction.outputs["atom_virial"].sum(1), prediction.outputs["virial"]
+    )
     assert prediction.outputs.valid("force").tolist() == [[True, False, True]]
     assert prediction.outputs["force"][0, 2, 0].item() == pytest.approx(
         expected_force, abs=1e-11
@@ -196,3 +199,18 @@ def test_reciprocal_virial() -> None:
     torch.testing.assert_close(
         result["virial"][:, 0, 0], difference / (2 * step), atol=2e-8, rtol=1e-8
     )
+
+
+def test_open_pair_virial_with_periodic_model() -> None:
+    """An inactive reciprocal term must not count the explicit pair gradient."""
+    positions, types = _batch()
+    model = _periodic_model("sog", "ragged")
+    frames = AtomicFrames(positions, types)
+    single = execution.bind(
+        model, execution.Request(("atom_virial",)), positions.device
+    )(frames)
+    joint = execution.bind(
+        model, execution.Request(("force", "atom_virial", "virial")), positions.device
+    )(frames)
+    torch.testing.assert_close(joint["atom_virial"], single["atom_virial"])
+    torch.testing.assert_close(joint["atom_virial"].sum(1), joint["virial"])

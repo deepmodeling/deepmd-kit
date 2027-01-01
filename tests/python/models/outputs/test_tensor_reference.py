@@ -86,6 +86,7 @@ def test_tensor_prediction(task: str) -> None:
         assert result.valid("dipole_force").all()
         check("force", result["dipole_force"][0])
         check("virial", result["dipole_virial"][0].reshape(3, 9))
+        check("atom_virial", result["dipole_atom_virial"][0].reshape(3, owned, 9))
 
     for values, mask in (
         (result[task][0], result.valid(task)[0]),

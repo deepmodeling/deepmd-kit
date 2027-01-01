@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Site-centered atomic virials for Cartesian and relative coordinates.
 
-Single-hop relative graphs already assign each edge virial to its source
-without redistribution, so their atomic virials and all geometric and
-parameter derivatives are exact and translation invariant. Cartesian and
-multihop decompositions hold the first energy moments constant during
-differentiation to avoid three extra second-order pullbacks; their
-atomic virial gradients can depend on the coordinate origin, so training
-should use the frame virial where the redistribution cancels.
+A fixed center supplies the upstream weight of a first-moment pullback.
+The pullback remains differentiable whenever a later loss depends on the
+resulting site contribution.
 """
 
+import math
 from collections.abc import (
     Callable,
 )
@@ -20,15 +17,22 @@ from dataclasses import (
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
+    KGrid,
+    MeshGrid,
     NeighborGraph,
+    PairGraph,
+    edge_force_virial,
+    expand_node_values,
     frame_id_from_n_node,
     segment_sum,
 )
+from deepmd.execution.geometry.topology import (
+    active_topology_leaves,
+    releaf_topologies,
+    topology_force_virial,
+)
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.execution.runtime.fx import (
-    stop_gradient,
 )
 
 
@@ -36,6 +40,8 @@ def center_gradient(
     atomic: torch.Tensor,
     leaf: torch.Tensor,
     centers: torch.Tensor,
+    *,
+    create_graph: bool,
 ) -> torch.Tensor:
     """Differentiate the three first moments of atomic energies at fixed centers.
 
@@ -45,21 +51,19 @@ def center_gradient(
     the shape of the geometry leaf, including extended or ghost rows.
     """
     weights = centers.to(atomic.dtype)
-    gradient = torch.stack(
+    return torch.stack(
         [
             torch.autograd.grad(
                 atomic,
                 leaf,
                 grad_outputs=weights[..., b],
-                create_graph=False,
+                create_graph=create_graph,
                 retain_graph=True,
             )[0]
             for b in range(3)
         ],
         dim=-1,
     )
-    # The moment contributes its value but has no parameter pullback.
-    return stop_gradient(gradient)
 
 
 def coordinate_force_virial(
@@ -116,10 +120,25 @@ def coordinate_force_virial(
     )
     if atomic is None:
         return force, None, virial
-    correction = center_gradient(atomic, coord, coord.detach())
+    correction = molecular_correction(
+        atomic, coord, n_node, frame, create_graph=create_graph
+    )
+    return force, outer + correction, virial
+
+
+def molecular_correction(
+    atomic: torch.Tensor,
+    coord: torch.Tensor,
+    n_node: torch.Tensor,
+    frame: torch.Tensor,
+    *,
+    create_graph: bool,
+) -> torch.Tensor:
+    """Remove the common translational moment within each molecule."""
+    correction = center_gradient(atomic, coord, coord, create_graph=create_graph)
     count = n_node.clamp_min(1)[:, None, None]
     mean = segment_sum(correction, frame, n_node.shape[0]) / count
-    return force, outer + (correction - mean[frame]), virial
+    return correction - mean[frame]
 
 
 @dataclass(frozen=True)
@@ -145,6 +164,8 @@ class CoordinateVirial:
         graph: NeighborGraph,
         values: torch.Tensor,
         column: int,
+        *,
+        create_graph: bool = False,
     ) -> Callable[[torch.Tensor], torch.Tensor] | None:
         """Bind the energy component whose sites define the projection."""
         # For single-hop relative graphs with target centers at dst, each edge
@@ -155,7 +176,7 @@ class CoordinateVirial:
         atoms = values.flatten(start_dim=1)[:, column]
 
         def project(gradient: torch.Tensor) -> torch.Tensor:
-            return self._redistribute(graph, gradient, atoms)
+            return self._redistribute(graph, gradient, atoms, create_graph=create_graph)
 
         return project
 
@@ -164,6 +185,8 @@ class CoordinateVirial:
         graph: NeighborGraph,
         gradient: torch.Tensor,
         atomic: torch.Tensor,
+        *,
+        create_graph: bool,
     ) -> torch.Tensor:
         """Redistribute the edge virial with zero net change per frame.
 
@@ -173,9 +196,9 @@ class CoordinateVirial:
         """
         coord = self.centers
         n = coord.shape[0]
-        weighted = center_gradient(atomic, graph.edge_vec, coord.detach()).to(
-            gradient.dtype
-        )
+        weighted = center_gradient(
+            atomic, graph.edge_vec, coord, create_graph=create_graph
+        ).to(gradient.dtype)
 
         # Every rank participates in the moment pullbacks, including a rank
         # where all edges are guards and no center can be indexed.
@@ -192,3 +215,108 @@ class CoordinateVirial:
         # Masked endpoints coincide, so guard rows also transfer nothing.
         delta = torch.where((src != dst)[:, None, None], weighted - local, 0.0)
         return segment_sum(delta, src, n) - segment_sum(delta, dst, n)
+
+
+class SiteVirial:
+    """Distribute the partial derivatives of a single frame quantity to its atoms.
+
+    The physical graph and the differentiated graph have identical edge order.
+    They may differ in ownership and in the vectors that follow a deformation
+    when a magnetic moment places a second site on each atom.
+    """
+
+    def __init__(
+        self,
+        graph: NeighborGraph,
+        centers: torch.Tensor | None,
+        edge_centers: torch.Tensor | None,
+        *,
+        index: torch.Tensor,
+        shape: tuple[int, int],
+    ) -> None:
+        self.graph = graph
+        self.centers = (
+            CoordinateVirial(centers, True, edge_centers)
+            if centers is not None
+            else None
+        )
+        self.index = index
+        self.shape = shape
+        self.leaves = (graph.edge_vec if graph.coord is None else graph.coord,)
+        self.topologies = ()
+
+    @property
+    def needs_moments(self) -> bool:
+        return self.graph.coord is not None or self.centers is not None
+
+    def bind_topologies(
+        self, interactions: dict[str, PairGraph | KGrid | MeshGrid]
+    ) -> dict[str, PairGraph | KGrid | MeshGrid]:
+        """Include the explicit position, strain and pair dependence of each term."""
+        interactions = releaf_topologies(interactions, link_inputs=True)
+        self.topologies, leaves = active_topology_leaves(
+            tuple(interactions.values()), compute_virial=True
+        )
+        self.leaves += leaves
+        return interactions
+
+    def distribute(
+        self,
+        gradients: tuple[torch.Tensor, ...],
+        values: torch.Tensor,
+        valid: torch.Tensor,
+        column: int,
+        *,
+        create_graph: bool,
+    ) -> torch.Tensor:
+        """Assemble one Cartesian component in source slot order."""
+        graph = self.graph
+        n = self.index.shape[0]
+        nf, width = self.shape
+        if self.needs_moments:
+            rows = values.reshape(nf * width, math.prod(values.shape[2:]))[self.index]
+        gradient = gradients[0]
+        if graph.coord is not None:
+            frame = frame_id_from_n_node(graph.n_node, n)
+            correction = molecular_correction(
+                rows[:, column],
+                graph.coord,
+                graph.n_node,
+                frame,
+                create_graph=create_graph,
+            )
+            result = -gradient[:, :, None] * graph.coord[:, None, :] + correction
+        else:
+            vector = graph.edge_vec
+            if (
+                graph.selection is not None
+                and graph.selection.displacements is not None
+            ):
+                vector = graph.selection.displacements
+                gradient = gradient.to(vector.dtype)
+            _, result, _ = edge_force_virial(
+                gradient,
+                vector,
+                graph.edge_index,
+                graph.edge_mask,
+                graph.n_node,
+                node_capacity=n,
+            )
+            if self.centers is not None:
+                project = self.centers.component(
+                    graph, rows, column, create_graph=create_graph
+                )
+                result = result + project(gradient).to(result.dtype)
+        if self.topologies:
+            _, direct, _ = topology_force_virial(
+                self.topologies,
+                gradients[1:],
+                graph.n_node,
+                n,
+                node_mask=valid.reshape(-1)[self.index],
+                do_atomic_virial=True,
+            )
+            result = result + direct.to(result.dtype)
+        if n != nf * width:
+            result = expand_node_values(result, self.index, nf * width)
+        return result.reshape(nf, width, 3, 3)

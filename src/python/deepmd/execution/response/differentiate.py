@@ -23,6 +23,12 @@ from deepmd.dpmodel.computation import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.execution.geometry.derivatives import (
+    differentiable_geometry,
+)
+from deepmd.execution.geometry.virial import (
+    SiteVirial,
+)
 from deepmd.execution.response import (
     Request,
     Requirements,
@@ -149,6 +155,9 @@ def _gradients(
     create_graph: bool,
     retain_graph: bool,
     packed: bool,
+    sites: SiteVirial | None,
+    atomic: torch.Tensor | None,
+    valid: torch.Tensor | None,
 ) -> dict[str, torch.Tensor]:
     """Return negative derivatives with the source components before atom rows.
 
@@ -157,26 +166,49 @@ def _gradients(
     the same forward graph.
     """
     inputs = tuple(variables.values())
+    if sites is not None:
+        inputs += sites.leaves
 
-    def pullback(value: torch.Tensor, last: bool) -> tuple[torch.Tensor, ...]:
-        return torch.autograd.grad(
+    def pullback(
+        value: torch.Tensor, column: int, last: bool
+    ) -> dict[str, torch.Tensor]:
+        gradients = torch.autograd.grad(
             value,
             inputs,
             create_graph=create_graph,
-            retain_graph=create_graph or retain_graph or not last,
+            retain_graph=create_graph
+            or retain_graph
+            or not last
+            or (sites is not None and sites.needs_moments),
         )
+        result = {
+            name: -grad
+            for name, grad in zip(variables, gradients[: len(variables)], strict=True)
+        }
+        if sites is not None:
+            result["atom_virial"] = sites.distribute(
+                gradients[len(variables) :],
+                atomic,
+                valid,
+                column,
+                create_graph=create_graph,
+            )
+        return result
 
     total = source.sum(dim=0)
     if total.ndim == 0:
-        gradients = pullback(total, True)
-        return {name: -grad for name, grad in zip(variables, gradients, strict=True)}
+        return pullback(total, 0, True)
 
     components = [
-        pullback(value, i == len(total) - 1) for i, value in enumerate(total.unbind())
+        pullback(value, i, i == len(total) - 1)
+        for i, value in enumerate(total.unbind())
     ]
     return {
-        name: -torch.stack(rows, dim=0 if packed and name == "force" else 1)
-        for name, rows in zip(variables, zip(*components, strict=True), strict=True)
+        name: torch.stack(
+            [component[name] for component in components],
+            dim=0 if packed and name == "force" else 1,
+        )
+        for name in components[0]
     }
 
 
@@ -189,6 +221,7 @@ def _evaluate_at(
     coordinates: bool,
     deformation: bool,
     magnetic: bool,
+    site: str | None = None,
     create_graph: bool,
     retain_graph: bool,
 ) -> tuple[DirectValues, dict[str, torch.Tensor]]:
@@ -204,8 +237,28 @@ def _evaluate_at(
         frames = _deform(frames, strain)
         variables["virial"] = strain
     local = _neighborhood(computation, frames, center=center)
-    values = computation.compute(frames, *local)
-    if not variables:
+    sites = None
+    if site is not None:
+        graph, nodes, index = local
+        # The mixed-precision endpoint binding freezes lookup coordinates.
+        # The moment weights retain their original geometry for outer gradients.
+        physical, centers, edge_centers = computation.virial_geometry(
+            frames, graph, index
+        )
+        graph = differentiable_geometry(graph)
+        sites = SiteVirial(
+            replace(physical, edge_vec=graph.edge_vec, coord=graph.coord),
+            centers,
+            edge_centers,
+            index=index,
+            shape=frames.atom_types.shape,
+        )
+        values = computation.compute(
+            frames, graph, nodes, index, bind_topologies=sites.bind_topologies
+        )
+    else:
+        values = computation.compute(frames, *local)
+    if not variables and sites is None:
         return values, {}
     return values, _gradients(
         values.outputs[source],
@@ -213,6 +266,9 @@ def _evaluate_at(
         create_graph=create_graph,
         retain_graph=retain_graph,
         packed=frames.slot_offsets is not None,
+        sites=sites,
+        atomic=values.outputs.get(site),
+        valid=values.output_validity.get(site),
     )
 
 
@@ -373,10 +429,16 @@ def evaluate(
                 coordinates=needs.force is not None or exact,
                 deformation=needs.virial is not None,
                 magnetic=needs.force_mag is not None,
+                site=needs.site,
                 create_graph=exact
                 or any(
                     name in outer
-                    for name in (needs.force, needs.force_mag, needs.virial)
+                    for name in (
+                        needs.force,
+                        needs.force_mag,
+                        needs.virial,
+                        needs.atom_virial,
+                    )
                 ),
                 retain_graph=retain,
             )
@@ -390,6 +452,9 @@ def evaluate(
                 )[..., 0]
             if needs.virial is not None:
                 results.outputs[needs.virial] = derivatives["virial"]
+            if needs.atom_virial is not None:
+                results.outputs[needs.atom_virial] = derivatives["atom_virial"]
+                results.output_validity[needs.atom_virial] = frames.atom_types >= 0
         else:
             results = DirectValues()
             if computation.observe_contacts is not None:

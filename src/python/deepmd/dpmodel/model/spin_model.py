@@ -60,6 +60,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.builder import (
     ImageEdges,
 )
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
+)
 from deepmd.dpmodel.neighbor.spin import (
     SiteIndex,
     build_site_graph,
@@ -233,6 +236,30 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             return graph, sites, slots
 
         return neighborhood
+
+    def _virial_geometry(
+        self, frames: AtomicFrames, graph: NeighborGraph, index: Array
+    ) -> tuple[NeighborGraph, Array | None, Array | None]:
+        """Associate both sites with their parent and hold their offsets fixed."""
+        sites = site_indices(graph.n_node // 2, None, index.shape[0])
+        physical = sites.physical_graph(graph)
+        if not self.atomic_model.uses_multihop_geometry():
+            return physical, None, None
+        xp = array_api_compat.array_namespace(index)
+        delta = self.virtual_displacement(
+            frames.conditions["spin"].values, frames.atom_types, self.virtual_scale_mask
+        )
+        delta = xp.reshape(delta, (-1, 3))
+        virtual = xp_take_rows(graph.selection.centers, sites.virtual)
+        # A wrapped virtual center can lie in a different image from its parent.
+        if frames.pbc:
+            virtual = normalize_coord(
+                xp.reshape(virtual, frames.positions.shape), frames.cell
+            )
+            virtual = xp.reshape(virtual, (-1, 3))
+        centers = sites.pack(physical.selection.centers, virtual - delta)
+        edge_centers = xp_take_rows(centers, graph.edge_index[1])
+        return physical, physical.selection.centers, edge_centers
 
     def _site_outputs(
         self,
