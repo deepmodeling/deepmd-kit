@@ -14,7 +14,7 @@ from deepmd.device import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     SpinModel,
 )
 

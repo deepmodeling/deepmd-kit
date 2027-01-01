@@ -6,14 +6,14 @@ import dataclasses
 import pytest
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
 from deepmd.dpmodel.neighbor.graph import (
     attach_edge_csr,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA3,

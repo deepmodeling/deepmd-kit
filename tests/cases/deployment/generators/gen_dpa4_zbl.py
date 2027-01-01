@@ -39,7 +39,7 @@ def gas_phase_energy(record: dict) -> float:
     """Compare the gas-phase energy increment with an independent pair sum."""
     import torch
 
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         EnergyModel,
         NativeSpinEnergyModel,
     )

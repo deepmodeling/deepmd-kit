@@ -12,12 +12,12 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    build_neighbor_graph,
-)
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     BaseModel,
     EnergyModel,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
 )
 from deepmd.execution.runtime import (
     env,

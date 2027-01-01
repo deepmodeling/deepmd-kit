@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import torch
 
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     DPModel,
 )
 from deepmd.execution.descriptors import (

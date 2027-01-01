@@ -7,7 +7,7 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.execution.descriptors import (

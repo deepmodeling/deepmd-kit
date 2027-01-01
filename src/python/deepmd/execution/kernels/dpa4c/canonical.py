@@ -97,6 +97,9 @@ def _canonical_layout(
         The source ordering and fitting networks consumed by the operator,
         or the first condition that prevents the model from using it.
     """
+    from deepmd.dpmodel.composition import (
+        BUILTIN_MODELS,
+    )
     from deepmd.execution.contract import (
         CanonicalRoute,
         CanonicalStatus,
@@ -121,7 +124,7 @@ def _canonical_layout(
             "and an optional pair potential"
         )
     if (
-        type(model) not in getattr(model, "_implementations", {}).values()
+        type(model) not in BUILTIN_MODELS
         or type(atomic_model)
         not in getattr(atomic_model, "_implementations", {}).values()
         or type(parts.learned)

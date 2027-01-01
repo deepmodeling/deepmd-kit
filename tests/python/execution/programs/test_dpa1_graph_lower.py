@@ -4,11 +4,11 @@
 import pytest
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,

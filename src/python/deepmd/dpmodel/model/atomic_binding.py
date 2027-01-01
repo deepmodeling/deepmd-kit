@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Atomic model state and input precision shared by NumPy and PyTorch."""
+"""Atomic model state and input precision."""
 
 from collections.abc import (
     Callable,
@@ -49,8 +49,8 @@ from deepmd.files.paths import (
 class AtomicModelBinding:
     """Manage atomic model state, statistics, precision and output definitions.
 
-    The class binding supplies the backend implementation for construction
-    and deserialization. Compositions may instead supply a live instance.
+    The composition declares its atomic model class for construction and
+    deserialization. A caller can also supply a live instance.
     """
 
     atomic_model_cls: type[BaseAtomicModel]

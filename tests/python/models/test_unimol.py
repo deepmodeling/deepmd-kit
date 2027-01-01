@@ -20,6 +20,10 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+    UniMolPretrainModel,
+)
 from deepmd.execution import (
     Request,
     Target,
@@ -27,10 +31,6 @@ from deepmd.execution import (
 )
 from deepmd.execution.bindings.atomic_model import (
     BaseAtomicModel,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
-    UniMolPretrainModel,
 )
 from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,

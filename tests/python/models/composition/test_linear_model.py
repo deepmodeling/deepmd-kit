@@ -22,6 +22,9 @@ from deepmd.checkpoint.tasks import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    LinearEnergyModel,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -33,9 +36,6 @@ from deepmd.dpmodel.stats import (
 )
 from deepmd.dpmodel.tasks import (
     TaskModels,
-)
-from deepmd.execution.bindings.models import (
-    LinearEnergyModel,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,

@@ -22,14 +22,14 @@ from deepmd.deploy.compression import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,

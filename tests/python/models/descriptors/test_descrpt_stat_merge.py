@@ -9,6 +9,9 @@ from deepmd.config.multi_task import (
     SharedGroup,
     SharedReference,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -21,9 +24,6 @@ from deepmd.dpmodel.stats import (
 )
 from deepmd.dpmodel.tasks import (
     TaskModels,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,

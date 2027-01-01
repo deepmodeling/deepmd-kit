@@ -11,6 +11,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.composition import (
+    SpinModel,
+)
 from deepmd.dpmodel.model.spin_graph import (
     build_spin_graph,
 )
@@ -19,9 +22,6 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 )
 from deepmd.dpmodel.neighbor.spin import (
     build_site_graph,
-)
-from deepmd.execution.bindings.models import (
-    SpinModel,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,

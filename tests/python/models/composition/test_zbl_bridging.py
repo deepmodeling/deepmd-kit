@@ -18,18 +18,18 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+    EnergyModel,
+    LinearEnergyModel,
+    NativeSpinEnergyModel,
+)
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
     DEFAULT_TRUNCATION,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
-    EnergyModel,
-    LinearEnergyModel,
-    NativeSpinEnergyModel,
 )
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,

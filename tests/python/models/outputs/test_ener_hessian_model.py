@@ -16,11 +16,11 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,

@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tensor state and graph evaluation for physical model definitions."""
+"""Physical model compositions and their registered output types."""
 
 from typing import (
     Any,
-    Self,
 )
 
 import torch
 
-from deepmd.dpmodel import model as dp
-from deepmd.dpmodel.definition import (
-    record_definition,
+from deepmd.dpmodel.model.base_model import (
+    BaseModel,
 )
-from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.density_model import (
     DensityModelBase,
 )
@@ -29,7 +26,6 @@ from deepmd.dpmodel.model.unimol_pretrain_model import (
     UniMolPretrainOutput,
 )
 from deepmd.execution.bindings.atomic_model import (
-    BaseAtomicModel,
     DPAtomicModel,
     DPUniMolAtomicModel,
     DPZBLLinearEnergyAtomicModel,
@@ -41,12 +37,6 @@ from deepmd.execution.bindings.forward import (
 from deepmd.execution.bindings.spin import (
     VirtualSiteEnergy,
 )
-from deepmd.execution.descriptors import (
-    BaseDescriptor,
-)
-from deepmd.execution.heads import (
-    BaseFitting,
-)
 from deepmd.execution.programs.canonical import (
     CanonicalEnergy,
 )
@@ -55,52 +45,7 @@ from deepmd.execution.programs.graph import (
 )
 
 
-class BaseModel(BaseModelDP, registry=BaseModelDP):
-    """Bind physical model definitions to PyTorch modules."""
-
-    _descriptor_base = BaseDescriptor
-    _fitting_base = BaseFitting
-
-    @property
-    def definition(self) -> dict[str, Any]:
-        """Return the construction options in the current element order."""
-        return record_definition(self, self._definition)
-
-    @definition.setter
-    def definition(self, value: dict[str, Any]) -> None:
-        self._definition = value
-        if (names := (value.get("info") or {}).get("observed_type")) is not None:
-            self.atomic_model.observed_type = names
-
-    @classmethod
-    @torch.inference_mode(False)
-    def deserialize(cls, data: dict) -> Self:
-        """Restore tensors usable by the force and virial autograd graph."""
-        return super().deserialize(data)
-
-    @staticmethod
-    def _validate_plugin(cls: type) -> None:
-        """Require a model to implement the graph lower."""
-        graph = getattr(cls, "forward_common_lower_graph", None)
-        if (
-            not callable(graph)
-            or getattr(graph, "__isabstractmethod__", False)
-            or any(
-                callable(getattr(cls, method, None))
-                for method in (
-                    "call_lower",
-                    "call_common_lower",
-                    "forward_lower",
-                    "forward_common_lower",
-                )
-            )
-        ):
-            raise TypeError(
-                f"Model {cls.__name__} must implement forward_common_lower_graph "
-                "without a fixed-width neighbor-list lower."
-            )
-
-
+@BaseModel.register("standard")
 class DPModel(DPModelBase, TorchModel, BaseModel):
     """Evaluate a fitted quantity on rectangular or frame-segmented inputs."""
 
@@ -152,43 +97,95 @@ class DPModel(DPModelBase, TorchModel, BaseModel):
         )
 
 
+@BaseModel.register("ener")
 class EnergyModel(CanonicalEnergy, DPModel):
-    """Evaluate energies, Cartesian derivatives and compact deployment graphs."""
+    r"""Predict atomic energies and their sum :math:`E = \sum_i E_i`.
+
+    Forces and virials are derivatives of the same total energy. For a
+    uniform deformation
+    :math:`\mathbf r \mapsto (I + \epsilon)\mathbf r` applied to positions
+    and cell vectors, the conventions are
+
+    .. math::
+
+        \mathbf F_i = -\frac{\partial E}{\partial \mathbf r_i},
+        \qquad
+        \Xi_{ab} = -\left.\frac{\partial E}{\partial \epsilon_{ab}}\right|_{\epsilon=0}.
+
+    When the energy depends on the deformation only through Cartesian
+    coordinates, :math:`\boldsymbol{\Xi} = \sum_i \mathbf F_i \otimes \mathbf r_i`.
+    """
 
 
+@BaseModel.register("linear_ener")
+@BaseModel.register("linear")
 class LinearEnergyModel(EnergyModel):
-    """Register additive terms under their ordered checkpoint keys."""
+    """Combine atomic energies from components sharing one neighbor graph.
+
+    Each atomic energy is a weighted sum of component energies. Each component
+    selects its neighborhood from the shared graph. All terms contribute
+    to the gradient of the same edge vectors. An analytical bridge, for
+    example, adds an inner potential to a learned energy.
+    """
 
     atomic_model_cls = LinearEnergyAtomicModel
 
 
+@BaseModel.register("zbl")
 class DPZBLModel(EnergyOutput, DPModel):
-    """Bind the learned and tabulated atomic modules to the switching potential."""
+    r"""Combine DP and ZBL atomic energies by a short-range switch.
+
+    For the soft minimum neighbor distance :math:`\sigma_i`, define
+    :math:`u_i=(\sigma_i-r_{\min})/(r_{\max}-r_{\min})` and
+
+    .. math::
+
+       s_i=\begin{cases}
+       1,&\sigma_i<r_{\min},\\
+       1-10u_i^3+15u_i^4-6u_i^5,
+       &r_{\min}\leq\sigma_i<r_{\max},\\
+       0,&\sigma_i\geq r_{\max}.
+       \end{cases}
+
+    The total energy and forces are
+
+    .. math::
+
+       E=\sum_i\left[(1-s_i)E_i^{\mathrm{DP}}+s_iE_i^{\mathrm{ZBL}}\right],
+       \qquad
+       \mathbf F_i=-\nabla_{\mathbf r_i}E.
+
+    Thus the force also contains derivatives of the coordinate-dependent
+    switching weights in the interpolation region.
+    """
 
     full_graph_head = False
     atomic_model_cls = DPZBLLinearEnergyAtomicModel
 
 
+@BaseModel.register("unimol_pretrain")
 class UniMolPretrainModel(UniMolPretrainOutput, DPModel):
     """Register the token backbone and its pretraining heads."""
 
     atomic_model_cls = DPUniMolAtomicModel
 
 
+@BaseModel.register("density")
 class DensityModel(DensityModelBase, DPModel):
     """Use query coordinates at the PyTorch forward boundary."""
 
     forward = DensityModelBase.call
 
 
+@BaseModel.register("spin_ener")
 class SpinModel(VirtualSiteEnergy, BaseModel):
     """Restore the virtual-site backbone with differentiable components."""
 
 
+@BaseModel.register("native_spin")
 class NativeSpinEnergyModel(NativeSpinModelBase, EnergyModel):
     """Differentiate the graph energy with respect to positions and native spins."""
 
-    _atomic_base = BaseAtomicModel
     forward = NativeSpinModelBase.call
 
     def forward_ragged(
@@ -220,13 +217,6 @@ class NativeSpinEnergyModel(NativeSpinModelBase, EnergyModel):
         )
 
 
-BaseModel._implementations = {
-    dp.DPModel: DPModel,
-    dp.EnergyModel: EnergyModel,
-    dp.LinearEnergyModel: LinearEnergyModel,
-    dp.DPZBLModel: DPZBLModel,
-    dp.UniMolPretrainModel: UniMolPretrainModel,
-    dp.DensityModel: DensityModel,
-    dp.SpinModel: SpinModel,
-    dp.NativeSpinEnergyModel: NativeSpinEnergyModel,
-}
+# Extensions can inherit a built-in class while changing its equation.
+# Only the exact registered types support the built-in trace and fusion rules.
+BUILTIN_MODELS = frozenset(BaseModel.get_plugins().values())

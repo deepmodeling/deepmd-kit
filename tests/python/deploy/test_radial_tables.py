@@ -11,11 +11,11 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,

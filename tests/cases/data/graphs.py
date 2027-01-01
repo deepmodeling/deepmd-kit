@@ -21,6 +21,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -30,9 +33,6 @@ from deepmd.dpmodel.neighbor.neighbor_list import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 
 

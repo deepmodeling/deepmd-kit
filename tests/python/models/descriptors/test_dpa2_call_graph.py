@@ -14,6 +14,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -29,9 +32,6 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors.dpa2 import (
     DescrptBlockRepformers,

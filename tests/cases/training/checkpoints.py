@@ -12,11 +12,11 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.tasks import (
     TaskModels,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,

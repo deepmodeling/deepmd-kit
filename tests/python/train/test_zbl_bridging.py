@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     LinearEnergyModel,
 )
 from deepmd.options import (

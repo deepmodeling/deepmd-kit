@@ -107,7 +107,11 @@ def needs_joint_trace(model: torch.nn.Module) -> bool:
     It does not establish that two tasks use the same equation or that
     parameter derivatives can be reconstructed from a forward trace.
     """
-    if type(model) not in getattr(model, "_implementations", {}).values():
+    from deepmd.dpmodel.composition import (
+        BUILTIN_MODELS,
+    )
+
+    if type(model) not in BUILTIN_MODELS:
         return True
     for term in model.modules():
         if has_module_hooks(term):

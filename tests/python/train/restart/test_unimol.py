@@ -17,7 +17,7 @@ import torch
 from deepmd.data.lmdb.unimol import (
     convert_unimol_lmdb,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     UniMolPretrainModel,
 )
 from deepmd.train.loop import (

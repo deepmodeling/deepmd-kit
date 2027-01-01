@@ -7,7 +7,7 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     NativeSpinEnergyModel,
 )
 

@@ -21,7 +21,6 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     CandidateSearch,
-    restore_model_output,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -33,9 +32,6 @@ from deepmd.dpmodel.computation import (
     RowExchange,
     SiteExchange,
 )
-from deepmd.dpmodel.conditions import (
-    bind_model_conditions,
-)
 from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
 )
@@ -46,12 +42,8 @@ from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
 from deepmd.dpmodel.model.dp_model import (
-    ArrayModel,
     DPModelBase,
     _condition,
-)
-from deepmd.dpmodel.model.edge_transform_output import (
-    fit_output_to_model_output_graph,
 )
 from deepmd.dpmodel.model.ener_model import (
     EnergyOutput,
@@ -91,10 +83,6 @@ from deepmd.structures import (
 )
 
 if TYPE_CHECKING:
-    from ase.neighborlist import (
-        NewPrimitiveNeighborList,
-    )
-
     from deepmd.dpmodel.atomic_model.base_atomic_model import (
         BaseAtomicModel,
     )
@@ -619,142 +607,4 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         return cls(
             backbone_model=cls._registry_owner.deserialize(data["backbone_model"]),
             spin=Spin.deserialize(data["spin"]),
-        )
-
-
-@BaseModel.register("spin_ener")
-class SpinModel(SpinModelBase, ArrayModel):
-    """NumPy energy predictions on paired spin sites."""
-
-    def forward_common_atomic_graph(
-        self,
-        graph: NeighborGraph,
-        atype: Array,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        comm_dict: dict | None = None,
-        charge_spin: Array | None = None,
-        spin: Array | None = None,
-        topologies: dict[str, Any] | None = None,
-        *,
-        embedding_output: str | None = None,
-    ) -> dict[str, Array | None]:
-        """Evaluate selected sites and reduce physical energies over owned atoms.
-
-        The graph, its counts and types describe sites. Spins, atom
-        parameters and all per-atom outputs use the physical atom axis.
-        """
-        if embedding_output is not None:
-            raise ValueError("Virtual sites do not provide embedding outputs.")
-        index = self._site_index(graph, atype, spin, topologies)
-        sites = replace(graph, selection=site_selection(graph))
-        physical = self._physical_predictions(
-            sites, index, atype, fparam, aparam, charge_spin, comm_dict
-        )
-        result = fit_output_to_model_output_graph(
-            physical,
-            self.atomic_output_def(),
-            index.physical_graph(graph),
-        )
-        result["mask_mag"] = self.magnetic_mask(xp_take_rows(atype, index.real))
-        return result
-
-    def call_common(
-        self,
-        coord: Array,
-        atype: Array,
-        spin: Array,
-        box: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        *,
-        neighbor_list: "NewPrimitiveNeighborList | None" = None,
-    ) -> dict[str, Array | None]:
-        """Evaluate physical frames with a bounded search over paired sites."""
-        xp = array_api_compat.array_namespace(coord)
-        nf, nloc = atype.shape
-        fparam, charge_spin = bind_model_conditions(
-            self.atomic_model,
-            atype,
-            nf,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            spin=spin,
-        )
-        spin = xp.reshape(spin, (nf, nloc, 3))
-        offset = self.virtual_displacement(spin, atype, self.virtual_scale_mask)
-        # Rounding an owner before adding its displacement can change ties.
-        coord = xp.astype(coord, xp.result_type(coord, offset), copy=False)
-        _, box, fparam, aparam, charge_spin, _, input_prec = (
-            self.backbone_model._input_type_cast(
-                coord, box, fparam, aparam, charge_spin
-            )
-        )
-        candidates = None
-        if neighbor_list is not None:
-            from deepmd.dpmodel.neighbor.graph.ase_builder import (
-                ase_image_edges,
-            )
-
-            candidates = ase_image_edges(
-                neighbor_list,
-                coord,
-                atype,
-                box,
-                self.get_rcut(),
-                displacement=offset,
-            )
-            coord = candidates.centers
-        graph, types = self._paired_sites(coord, atype, offset, box, candidates)
-        device = array_api_compat.device(atype)
-        if aparam is not None:
-            aparam = xp.reshape(aparam, (nf * nloc, self.get_dim_aparam()))
-        result = self.forward_common_atomic_graph(
-            graph,
-            types,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            spin=xp.reshape(spin, (-1, 3)),
-        )
-        index = xp.arange(nf * nloc, dtype=xp.int64, device=device)
-        result = restore_model_output(result, self.model_output_def(), index, nf, nloc)
-        return self.backbone_model._output_type_cast(result, input_prec)
-
-    def call(
-        self,
-        coord: Array,
-        atype: Array,
-        spin: Array,
-        box: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        *,
-        neighbor_list: "NewPrimitiveNeighborList | None" = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Return physical energies and masks in the input atom order.
-
-        Coordinates and spins have shape (nf, nloc, 3) or (nf, 3 * nloc).
-        Negative types mark padding. An optional ASE search supplies the
-        physical images needed by the displaced sites.
-        """
-        model_ret = self.call_common(
-            coord,
-            atype,
-            spin,
-            box,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            do_atomic_virial=do_atomic_virial,
-            neighbor_list=neighbor_list,
-        )
-        return self._translate_eager_call(
-            model_ret, atype, do_atomic_virial=do_atomic_virial, request=request
         )

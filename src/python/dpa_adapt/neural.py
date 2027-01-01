@@ -45,7 +45,7 @@ from dpa_adapt.scoring import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         BaseModel,
     )
 

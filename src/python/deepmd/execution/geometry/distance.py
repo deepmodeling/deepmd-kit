@@ -29,7 +29,7 @@ from deepmd.structures import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         BaseModel,
     )
 

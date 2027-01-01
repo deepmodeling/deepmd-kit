@@ -93,7 +93,7 @@ def test_shorthand_matches_explicit_composition() -> None:
 @pytest.mark.parametrize("scheme", ["native:orbit", "native:exchange"])
 def test_canonical_native_spin_composition(scheme: str) -> None:
     """A top-level native-spin section wraps the canonical composition."""
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         NativeSpinEnergyModel,
     )
 
@@ -127,11 +127,11 @@ def test_canonical_child_gets_dpa4_defaults() -> None:
 
 def test_bridge_uses_the_learned_neighborhood() -> None:
     """A full neighborhood and its inner potential need no training survey."""
+    from deepmd.dpmodel.composition import (
+        BaseModel,
+    )
     from deepmd.dpmodel.options.model import (
         model_args,
-    )
-    from deepmd.execution.bindings.models import (
-        BaseModel,
     )
     from deepmd.execution.neighbor.statistics import (
         UpdateSel,

@@ -24,6 +24,9 @@ from deepmd.config.presets import (
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.definition import (
     TaskDefinition,
 )
@@ -71,9 +74,6 @@ from deepmd.execution.bindings.atomic_model import (
     InnerPotentialAtomicModel,
     LinearEnergyAtomicModel,
     PairTabAtomicModel,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 from deepmd.execution.descriptors import (
     BaseDescriptor,

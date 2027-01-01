@@ -22,6 +22,9 @@ from deepmd.device import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
@@ -31,9 +34,6 @@ from deepmd.dpmodel.options.model import (
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 
 from ...cases.data.graphs import (

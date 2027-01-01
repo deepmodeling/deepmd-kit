@@ -6,25 +6,15 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     xp_check_all,
 )
-from deepmd.dpmodel.atomic_model import (
-    DPUniMolAtomicModel,
-)
 from deepmd.dpmodel.computation import (
     Computation,
     DirectValues,
-)
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
 )
 from deepmd.quantities import (
     QuantitySpec,
 )
 from deepmd.structures import (
     AtomicFrames,
-)
-
-from .dp_model import (
-    DPModel,
 )
 
 
@@ -107,10 +97,3 @@ class UniMolPretrainOutput:
             deterministic=not getattr(self, "training", False),
             type_map=tuple(self.get_type_map()),
         )
-
-
-@BaseModel.register("unimol_pretrain")
-class UniMolPretrainModel(UniMolPretrainOutput, DPModel):
-    """Predict masked elements, clean positions and standardized distances."""
-
-    atomic_model_cls = DPUniMolAtomicModel

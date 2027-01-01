@@ -21,12 +21,12 @@ from deepmd.checkpoint.definition import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.neighbor.spin import (
-    site_indices,
-)
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     BaseModel,
     SpinModel,
+)
+from deepmd.dpmodel.neighbor.spin import (
+    site_indices,
 )
 from deepmd.execution.geometry.spin import (
     build_spin_graph,

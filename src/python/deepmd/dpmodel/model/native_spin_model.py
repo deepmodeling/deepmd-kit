@@ -9,17 +9,10 @@ from typing import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.atomic_model import (
-    BaseAtomicModel,
-)
 from deepmd.dpmodel.binding import (
     set_buffer,
 )
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
-)
 from deepmd.dpmodel.model.ener_model import (
-    EnergyModel,
     MagneticEnergyOutput,
 )
 from deepmd.dpmodel.output_def import (
@@ -28,6 +21,9 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.spin import (
     Spin,
 )
+from deepmd.execution.bindings.atomic_model import (
+    BaseAtomicModel,
+)
 
 
 class NativeSpinModelBase(MagneticEnergyOutput):
@@ -35,8 +31,7 @@ class NativeSpinModelBase(MagneticEnergyOutput):
 
     The physical atom types, neighborhood and ownership stay unchanged.
     Magnetic forces are derivatives of the same complete energy as the
-    Cartesian response. Both array and differentiable models use this
-    definition and record format.
+    Cartesian response.
     """
 
     def __init__(self, *args: Any, spin: Spin, **kwargs: Any) -> None:
@@ -138,17 +133,5 @@ class NativeSpinModelBase(MagneticEnergyOutput):
         data = data.copy()
         spin = Spin.deserialize(data.pop("spin"))
         data["type"] = data.pop("backbone_type", "standard")
-        atomic = cls._atomic_base.deserialize(data)
+        atomic = BaseAtomicModel.deserialize(data)
         return cls(atomic_model_=atomic, spin=spin)
-
-
-@BaseModel.register("native_spin")
-class NativeSpinEnergyModel(NativeSpinModelBase, EnergyModel):
-    """Evaluate the native-spin energy and spin activity on physical atoms.
-
-    The descriptor requires every neighbor inside its cutoff. NumPy returns
-    the atomic and total energy and a magnetic activity mask. Derivatives
-    remain unset until evaluated by a differentiable backend.
-    """
-
-    _atomic_base = BaseAtomicModel

@@ -9,15 +9,15 @@ import torch
 from deepmd import (
     execution,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
 )
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors.dpa2 import (
     DescrptDPA2,
@@ -504,7 +504,7 @@ class TestDpa2GraphLower:
             deepcopy,
         )
 
-        from deepmd.execution.bindings.models import (
+        from deepmd.dpmodel.composition import (
             DPModel,
         )
         from deepmd.execution.contract import (

@@ -17,15 +17,15 @@ from deepmd.device import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.options.model import (
     model_args,
 )
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 
 

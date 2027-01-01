@@ -16,15 +16,15 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.runtime import (
     env,

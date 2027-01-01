@@ -50,11 +50,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         DPAtomicModel,
     )
+    from deepmd.dpmodel.composition import (
+        BaseModel,
+    )
     from deepmd.dpmodel.descriptor.base_descriptor import (
         BaseDescriptor,
-    )
-    from deepmd.execution.bindings.models import (
-        BaseModel,
     )
 
 log = logging.getLogger(__name__)

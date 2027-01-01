@@ -27,12 +27,12 @@ from deepmd.config.presets import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     K_GRID,
     canonicalize_neighbor_graph,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.contract import (
     ReadoutMode,

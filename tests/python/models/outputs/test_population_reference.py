@@ -46,7 +46,7 @@ if TYPE_CHECKING:
         Path,
     )
 
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         DPModel,
     )
 

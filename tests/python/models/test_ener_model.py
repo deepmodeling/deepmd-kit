@@ -12,7 +12,7 @@ from deepmd import (
     execution,
     infer,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.execution.descriptors import (

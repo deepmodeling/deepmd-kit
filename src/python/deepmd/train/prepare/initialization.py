@@ -33,6 +33,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
@@ -52,9 +55,6 @@ from deepmd.dpmodel.stats.cache import (
 from deepmd.dpmodel.tasks import (
     assign_case_codes,
     eligible_owners,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 from deepmd.execution.neighbor.statistics import (
     UpdateSel,

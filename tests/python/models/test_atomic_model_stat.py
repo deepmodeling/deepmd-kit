@@ -24,6 +24,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
@@ -37,9 +40,6 @@ from deepmd.dpmodel.stats.samples import (
 )
 from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,

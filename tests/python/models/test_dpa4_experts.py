@@ -37,6 +37,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
     element_banks,
@@ -52,9 +55,6 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 from deepmd.dpmodel.tasks import (
     TaskModels,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 from deepmd.execution.programs.tracing import (
     model_structure_key,

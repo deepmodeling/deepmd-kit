@@ -10,15 +10,17 @@ from typing import (
     Self,
 )
 
+import torch
+
 from deepmd.components import (
     PluginRegistry,
     PluginVariant,
     model_components,
 )
-from deepmd.dpmodel.descriptor.base_descriptor import (
-    BaseDescriptor,
+from deepmd.dpmodel.definition import (
+    record_definition,
 )
-from deepmd.dpmodel.fitting.base_fitting import (
+from deepmd.execution.heads import (
     BaseFitting,
 )
 
@@ -82,13 +84,43 @@ def model_output_kind(model: Any) -> str:
 
 
 class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
-    """Public model operations shared by reference and production implementations."""
+    """Public model operations and the component registry for physical outputs."""
 
     # Charge and multiplicity used to fold a state-dependent expert router.
     fixed_charge_spin: tuple[float, float] | None = None
 
-    _descriptor_base = BaseDescriptor
-    _fitting_base = BaseFitting
+    @property
+    def definition(self) -> dict[str, Any]:
+        """Return the construction options in the current element order."""
+        return record_definition(self, self._definition)
+
+    @definition.setter
+    def definition(self, value: dict[str, Any]) -> None:
+        self._definition = value
+        if (names := (value.get("info") or {}).get("observed_type")) is not None:
+            self.atomic_model.observed_type = names
+
+    @staticmethod
+    def _validate_plugin(cls: type) -> None:
+        """Require a model to implement the graph lower."""
+        graph = getattr(cls, "forward_common_lower_graph", None)
+        if (
+            not callable(graph)
+            or getattr(graph, "__isabstractmethod__", False)
+            or any(
+                callable(getattr(cls, method, None))
+                for method in (
+                    "call_lower",
+                    "call_common_lower",
+                    "forward_lower",
+                    "forward_common_lower",
+                )
+            )
+        ):
+            raise TypeError(
+                f"Model {cls.__name__} must implement forward_common_lower_graph "
+                "without a fixed-width neighbor-list lower."
+            )
 
     @classmethod
     def for_fitting(cls, fitting: BaseFitting) -> type:
@@ -185,6 +217,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         """
 
     @classmethod
+    @torch.inference_mode(False)
     def deserialize(cls, data: dict) -> Self:
         """Restore a portable model with the fitting and geometry it records."""
         if cls is not cls._registry_owner:
@@ -194,7 +227,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
             return cls.get_class_by_type(kind).deserialize(data)
         # A learned head declares its geometry. Select and restore it once,
         # then let the matching atomic model bind that same instance.
-        fitting = cls._fitting_base.deserialize(data["fitting"])
+        fitting = BaseFitting.deserialize(data["fitting"])
         return cls.for_fitting(fitting).deserialize({**data, "fitting": fitting})
 
     model_def_script: str

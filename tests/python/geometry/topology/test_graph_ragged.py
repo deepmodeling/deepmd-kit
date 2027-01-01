@@ -7,12 +7,12 @@ import torch
 from deepmd.dpmodel.atomic_model.geometry import (
     extend_graph_aparam,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     compact_nodes,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors.dpa1 import (
     DescrptDPA1,

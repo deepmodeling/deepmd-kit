@@ -92,6 +92,10 @@ def _fused_energy_force_graph(
     spin: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor] | None:
     """Evaluate fused inference with the atomic masks and folded reference bias."""
+    from deepmd.dpmodel.composition import (
+        BUILTIN_MODELS,
+    )
+
     am = model.atomic_model
     parts = ModelParts.resolve(am)
     if parts is None or parts.learned.has_long_range():
@@ -99,7 +103,7 @@ def _fused_energy_force_graph(
         return None
     learned, pair_potential = parts
     if (
-        type(model) not in getattr(model, "_implementations", {}).values()
+        type(model) not in BUILTIN_MODELS
         or type(am) not in getattr(am, "_implementations", {}).values()
         or type(learned) not in getattr(learned, "_implementations", {}).values()
         or has_module_hooks(*model.modules())

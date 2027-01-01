@@ -14,6 +14,9 @@ from deepmd.device import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    LinearEnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
@@ -24,9 +27,6 @@ from deepmd.execution.bindings.atomic_model import (
     InnerPotentialAtomicModel,
     LinearEnergyAtomicModel,
     PairTabAtomicModel,
-)
-from deepmd.execution.bindings.models import (
-    LinearEnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,

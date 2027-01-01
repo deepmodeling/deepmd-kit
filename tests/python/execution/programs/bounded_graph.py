@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -13,9 +16,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     format_nlist,
     nlist_distinguish_types,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,

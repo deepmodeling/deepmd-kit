@@ -34,6 +34,9 @@ from deepmd.config.multi_task import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    LinearEnergyModel,
+)
 from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
 )
@@ -45,9 +48,6 @@ from deepmd.dpmodel.neighbor.short_range import (
 )
 from deepmd.dpmodel.tasks import (
     TaskModels,
-)
-from deepmd.execution.bindings.models import (
-    LinearEnergyModel,
 )
 from deepmd.execution.contract import (
     CanonicalStatus,

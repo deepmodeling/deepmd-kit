@@ -12,7 +12,7 @@ import torch
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.execution.descriptors import (

@@ -14,6 +14,9 @@ from deepmd.checkpoint import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -22,9 +25,6 @@ from deepmd.dpmodel.neighbor.default import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,

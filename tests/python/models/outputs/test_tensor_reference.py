@@ -20,12 +20,12 @@ def test_tensor_prediction(task: str) -> None:
     """Preserve site order and image contributions for both neighbor sources."""
     import torch
 
+    from deepmd.dpmodel.composition import (
+        BaseModel,
+    )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
         NeighborSelection,
-    )
-    from deepmd.execution.bindings.models import (
-        BaseModel,
     )
     from deepmd.execution.programs.graph import (
         GraphInputs,

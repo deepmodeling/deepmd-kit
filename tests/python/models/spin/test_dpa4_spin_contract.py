@@ -10,13 +10,13 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.spin import (
-    Spin,
-)
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     LinearEnergyModel,
     NativeSpinEnergyModel,
     SpinModel,
+)
+from deepmd.dpmodel.spin import (
+    Spin,
 )
 from deepmd.execution.runtime import (
     env,

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from deepmd.deploy.freezer import (
         Artifact,
     )
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         BaseModel,
     )
     from deepmd.infer import (
@@ -74,7 +74,7 @@ def model_record(config: dict, *, jitter_seed: int | None = None) -> dict:
 
 def source_model(record: dict, *, bounded: bool | None = None) -> BaseModel:
     """Bind weights and the source neighbor policy before freezing."""
-    from deepmd.execution.bindings.models import (
+    from deepmd.dpmodel.composition import (
         BaseModel,
     )
 

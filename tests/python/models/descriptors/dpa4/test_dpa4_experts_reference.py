@@ -23,6 +23,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
+from deepmd.dpmodel.composition import (
+    BaseModel,
+)
 from deepmd.dpmodel.model.expert_merge import (
     check_slot_elements,
     merge_experts,
@@ -34,9 +37,6 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 from deepmd.execution.bindings.atomic_model import (
     DPAtomicModel,
-)
-from deepmd.execution.bindings.models import (
-    BaseModel,
 )
 
 from .....cases.models.dpa4 import (

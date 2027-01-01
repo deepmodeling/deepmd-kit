@@ -20,14 +20,14 @@ from deepmd.device import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.bindings.atomic_model import (
-    InnerPotentialAtomicModel,
-    LinearEnergyAtomicModel,
-)
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     BaseModel,
     EnergyModel,
     LinearEnergyModel,
+)
+from deepmd.execution.bindings.atomic_model import (
+    InnerPotentialAtomicModel,
+    LinearEnergyAtomicModel,
 )
 from deepmd.structures import (
     AtomicFrames,

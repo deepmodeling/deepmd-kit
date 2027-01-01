@@ -100,7 +100,7 @@ def class_registry(kind: str) -> type["PluginRegistry"]:
     elif kind == "fitting":
         from deepmd.dpmodel.fitting import BaseFitting as base
     elif kind == "model":
-        from deepmd.dpmodel.model import BaseModel as base
+        from deepmd.dpmodel.composition import BaseModel as base
     elif kind == "long_range":
         from deepmd.dpmodel.long_range import BaseLongRange as base
     elif kind == "interaction_kernel":

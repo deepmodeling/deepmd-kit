@@ -8,7 +8,7 @@ from copy import (
 import pytest
 import torch
 
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.execution.runtime import (

@@ -11,7 +11,7 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.atomic_model.geometry import (
     build_batch_graph,
 )
-from deepmd.execution.bindings.models import (
+from deepmd.dpmodel.composition import (
     BaseModel,
     NativeSpinEnergyModel,
 )

@@ -6,6 +6,9 @@ import torch
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
     from_dense_quartet,
@@ -13,9 +16,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,

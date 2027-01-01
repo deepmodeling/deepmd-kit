@@ -15,11 +15,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,

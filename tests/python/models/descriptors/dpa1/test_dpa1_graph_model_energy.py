@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors.dpa1 import (
     DescrptDPA1,

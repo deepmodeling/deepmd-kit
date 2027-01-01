@@ -17,11 +17,11 @@ from deepmd.checkpoint import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.tasks import (
     TaskModels,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 
 from ....cases.paths import (

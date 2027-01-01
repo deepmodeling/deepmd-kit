@@ -12,14 +12,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.composition import (
+    EnergyModel,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-)
-from deepmd.execution.bindings.models import (
-    EnergyModel,
 )
 from deepmd.execution.descriptors import (
     DescrptSeA,
@@ -335,15 +335,22 @@ def test_nv_single_frame_preserves_periodic_cutoff() -> None:
 
 def test_dpmodel_rejects_device_builders() -> None:
     """NumPy rejects graph builders that require Torch."""
-    from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
+    from deepmd.dpmodel.atomic_model.geometry import build_batch_graph as build_geometry
 
-    model = DPEnergyModel.deserialize(_make_model().serialize())
+    model = _make_model()
     coord = np.random.default_rng(0).random((1, 6, 3)) * 4.0
     atype = np.array([[0, 1, 1, 0, 1, 1]], dtype=np.int64)
     box = (np.eye(3) * 6.0).reshape(1, 3, 3)
     for method in ("vesin", "nv"):
         with pytest.raises(ValueError, match=method):
-            model.call_common(coord, atype, box, neighbor_graph_method=method)
+            build_geometry(
+                model.atomic_model,
+                coord,
+                atype,
+                box,
+                bounded_neighbors=False,
+                method=method,
+            )
 
 
 def test_bounded_search_methods() -> None:

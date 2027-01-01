@@ -32,9 +32,6 @@ from deepmd.dpmodel.elements import (
 from deepmd.dpmodel.fitting.density import (
     DensityFittingNet,
 )
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     prepare_grid,
@@ -53,7 +50,6 @@ from deepmd.structures import (
 )
 
 from .dp_model import (
-    DPModel,
     _condition,
 )
 
@@ -243,8 +239,3 @@ class DensityModelBase:
             grid=grid,
         )
         return self._translate_eager_call(result, atype, request=request)
-
-
-@BaseModel.register("density")
-class DensityModel(DensityModelBase, DPModel):
-    """Predict one scalar per grid point using only real atoms as neighbors."""

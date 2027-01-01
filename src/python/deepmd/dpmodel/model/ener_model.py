@@ -20,9 +20,6 @@ from deepmd.dpmodel.computation import (
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
 )
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
-)
 from deepmd.dpmodel.model.edge_transform_output import (
     reduce_atomic_outputs,
 )
@@ -39,10 +36,6 @@ from deepmd.quantities import (
 )
 from deepmd.structures import (
     AtomicFrames,
-)
-
-from .dp_model import (
-    DPModel,
 )
 
 
@@ -157,23 +150,3 @@ class MagneticEnergyOutput:
         mask = xp.asarray(self.spin_mask, device=array_api_compat.device(atype))
         active = xp.reshape(xp_take_rows(mask, indices), atype.shape)
         return (real & (active != 0))[..., None]
-
-
-@BaseModel.register("ener")
-class EnergyModel(EnergyOutput, DPModel):
-    r"""Predict atomic energies and their sum :math:`E = \sum_i E_i`.
-
-    The reference model returns atomic and total energies. A differentiable
-    backend also evaluates forces and virials. For a uniform deformation
-    :math:`\mathbf r \mapsto (I + \epsilon)\mathbf r` applied to positions
-    and cell vectors, the conventions are
-
-    .. math::
-
-        \mathbf F_i = -\frac{\partial E}{\partial \mathbf r_i},
-        \qquad
-        \Xi_{ab} = -\left.\frac{\partial E}{\partial \epsilon_{ab}}\right|_{\epsilon=0}.
-
-    When the energy depends on the deformation only through Cartesian
-    coordinates, :math:`\boldsymbol{\Xi} = \sum_i \mathbf F_i \otimes \mathbf r_i`.
-    """
