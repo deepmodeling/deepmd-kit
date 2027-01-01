@@ -126,10 +126,12 @@ successfully converted system and the batch manifest. This discards labels
 stored in those sets. Keep input files and logs outside the output systems
 and choose a log path that does not match the input glob.
 
-For molecules, provide a CSV with one SMILES string and one scalar target
+For molecules, provide a CSV or the first sheet of an XLSX workbook with one SMILES string and one scalar target
 per row. The `--property-col` name must match exactly one header after
 trimming surrounding spaces and ignoring case. Supply one finite scalar
-per row in the desired units. The converter preserves its value. Set
+per row in the desired units. The converter preserves its value. A suffix such as `eV` declares a
+unit for the column. Bare numbers use that unit. Conflicting unit suffixes
+stop conversion and identify the row. Set
 `--train-ratio` strictly between 0 and 1. RDKit generates the
 three-dimensional structures with the specified chirality constraints.
 Inspect optimization warnings. Unconverged conformers can still enter the
@@ -145,11 +147,26 @@ dpa-adapt data validate --data 'molecules/train/*' 'molecules/valid/*'
 ```
 
 The converter writes `gap.npy` and the original zero-based row indices in
-`stru_id.npy`. Review the counts of failed, overlapping and zero-coordinate
-structures before using the split. At least two usable molecules are
-required. To use existing coordinates, supply `--mol-dir` and a template
+`stru_id.npy`. The root `manifest.json` records each row's destination or
+reason for exclusion, the generation seed, hydrogen convention and
+optimization result. A single atom at the origin is valid. Distinct atoms
+with coincident positions are excluded.
+
+RDKit identifies each molecule by canonical SMILES for both generated
+and supplied conformers. For example, `CO` and `OC` stay together.
+Supply `--group-col` to group records by study object. Assigning the
+same molecule or structure file to conflicting groups raises an error.
+`--test-ratio` reserves whole groups before `--train-ratio` splits
+the remainder. Leave at least one group in each requested partition.
+The `dpa_adapt.json` file in each system preserves the group for each
+frame and the declared label units. Keep it with the system.
+
+To use existing coordinates, supply `--mol-dir` and a template
 such as `--mol-template 'id{row}.xyz'`. The first row after the header
-uses `id0.xyz`.
+uses `id0.xyz`. With no usable SMILES, grouping defaults to the
+referenced structure file. Identify related files with `--group-col`.
+For MOL or XYZ files without RDKit, omit the SMILES column and pass
+`--fmt smiles`. SDF and PDB files require RDKit.
 Keep the table and every referenced structure outside the output directory.
 Use a fresh directory or specify `--overwrite` to replace the entire
-directory once both the training and validation partitions are ready.
+directory after staging the manifest and all requested partitions.

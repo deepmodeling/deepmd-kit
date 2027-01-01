@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Molecular table detection and explicit conversion formats."""
 
+import json
 import sys
 from pathlib import (
     Path,
@@ -59,28 +60,40 @@ def _write_xlsx(path: Path, rows: list[list]) -> None:
 
 
 def test_xlsx_with_coordinates(tmp_path: Path) -> None:
+    pytest.importorskip("rdkit")
     table = tmp_path / "labels.xlsx"
-    _write_xlsx(table, [["SMILES", "Property"], ["O", 0], ["N", 2]])
-    for index, symbol in enumerate(["O", "N"]):
-        (tmp_path / f"id{index}.xyz").write_text(f"1\n\n{symbol} 1 0 0\n")
+    rows = [
+        ["SMILES", "Property", "id"],
+        ["CO", 0, "a"],
+        ["OC", 2, "b"],
+        ["CC", 3, "c"],
+    ]
+    _write_xlsx(table, rows)
+    for index, symbol in enumerate(["O", "O", "C"]):
+        (tmp_path / f"id{index}.xyz").write_text(
+            f"2\n\nC 0 0 0\n{symbol} {1.4 + index * 0.01} 0 0\n"
+        )
     output = tmp_path / "data"
-    result = convert(
-        str(table),
-        str(output),
-        mol_dir=str(tmp_path),
-        mol_template="id{row}.xyz",
-        type_map=["O", "N"],
-    )
-    assert result["samples_used"] == 2
-    assert result["type_map"] == ["O", "N"]
-    folders = list(output.glob("*/*/set.000"))
-    assert len(folders) == 2
-    labels = {}
-    for folder in folders:
-        assert (folder.parent / "type_map.raw").read_text().split() == ["O", "N"]
-        row = np.load(folder / "stru_id.npy").item()
-        labels[row] = np.load(folder / "Property.npy").item()
-    assert labels == {0: 0, 1: 2}
+    options = {
+        "mol_dir": str(tmp_path),
+        "mol_template": "id{row}.xyz",
+        "type_map": ["O", "C"],
+    }
+    result = convert(table, str(output), **options)
+    assert result["samples_used"] == 3
+    assert result["type_map"] == ["O", "C"]
+    entries = json.loads(Path(result["manifest"]).read_text())["rows"]
+    assert entries[0]["group"] == entries[1]["group"] == "CO"
+    assert entries[0]["system"] == entries[1]["system"] != entries[2]["system"]
+    for index, entry in enumerate(entries):
+        root = output / entry["system"]
+        assert (root / "type_map.raw").read_text().split() == ["O", "C"]
+        folder = root / "set.000"
+        frame = entry["frame"]
+        assert np.load(folder / "stru_id.npy")[frame, 0] == index
+        assert np.load(folder / "Property.npy")[frame, 0] == rows[index + 1][1]
+    with pytest.raises(ValueError, match="Conflicting groups"):
+        convert(table, str(output), group_col="id", overwrite=True, **options)
     _write_xlsx(table, [["SMILES", "gap", "gap"], ["O", 1, 2]])
     with pytest.raises(ValueError, match="Ambiguous column"):
         convert(str(table), str(output), property_col="gap", overwrite=True)
@@ -94,7 +107,8 @@ def test_molecular_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     )
 
     table = tmp_path / "labels.csv"
-    table.write_text("SMILES,gap\nC,1.5\nN,0.0\n")
+    table.write_text("id,gap\ncarbon,1.5\nnitrogen,0.0\n")
+    monkeypatch.setitem(sys.modules, "rdkit", None)
     raw = tmp_path / "raw"
     raw.mkdir()
     structures = {"id0.xyz": "1\n\nC 1 0 0\n", "id1.xyz": "1\n\nN 2 0 0\n"}
@@ -105,6 +119,10 @@ def test_molecular_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "convert",
         "--input",
         str(table),
+        "--fmt",
+        "smiles",
+        "--group-col",
+        "id",
         "--mol-dir",
         str(tmp_path),
         "--mol-template",
@@ -140,7 +158,11 @@ def test_molecular_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(SystemExit) as done:
         main([*options, "--output", str(output)])
     assert done.value.code == 0
-    assert {path.name for path in output.iterdir()} == {"train", "valid"}
+    assert {path.name for path in output.iterdir()} == {
+        "train",
+        "valid",
+        "manifest.json",
+    }
 
 
 @pytest.mark.parametrize("suffix", [".csv", ".xlsx"])
@@ -198,6 +220,45 @@ def test_explicit_smiles_format(tmp_path: Path, fmt: str) -> None:
     assert result["samples_used"] == 2
     (failed,) = result["failed_rows"]
     assert failed[:2] == (1, "bad")
-    assert result["skipped_zero"] == result["skipped_overlap"] == 0
     systems = load_data(result["train_systems"] + result["valid_systems"])
     np.testing.assert_array_equal(np.sort(load_labels(systems, "homo").ravel()), [1, 2])
+
+
+def test_workbook_conformers_and_units(tmp_path: Path) -> None:
+    pytest.importorskip("rdkit")
+    table = tmp_path / "structures.xlsx"
+    output = tmp_path / "out"
+    rows = [
+        ["SMILES", "gap"],
+        ["CCO", "1 eV"],
+        ["bad", 9],
+        ["O", 0],
+        ["OCC", "2 eV"],
+        ["N", 3],
+        ["[He]", 4],
+    ]
+    _write_xlsx(table, rows)
+    with pytest.warns(RuntimeWarning, match="Skipping row 1"):
+        result = convert(table, str(output), property_col="gap", test_ratio=0.2)
+    report = json.loads(Path(result["manifest"]).read_text())
+    assert report["unit"] == "eV" and report["sheet_index"] == 0
+    entries = report["rows"]
+    assert "structure_error" in entries[1] and entries[1]["seed"] == 43
+    assert entries[0]["group"] == entries[3]["group"]
+    assert entries[0]["system"] == entries[3]["system"]
+    assert {e["system"].split("/")[0] for e in entries if "system" in e} == {
+        "train",
+        "valid",
+        "test",
+    }
+    for row, value in ((0, 1), (2, 0), (3, 2), (4, 3), (5, 4)):
+        entry = entries[row]
+        folder = output / entry["system"] / "set.000"
+        frame = entry["frame"]
+        assert np.load(folder / "stru_id.npy")[frame, 0] == row
+        assert np.load(folder / "Property.npy")[frame, 0] == value
+    rows[3][1] = "100 meV"
+    _write_xlsx(table, rows)
+    with pytest.raises(ValueError, match="eV at row 2, got meV"):
+        convert(table, str(output), property_col="gap", overwrite=True)
+    assert json.loads(Path(result["manifest"]).read_text()) == report

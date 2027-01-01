@@ -23,10 +23,9 @@ _LAZY = {
     "DPADataError": ".errors",
     "SmilesDataResult": ".smiles",
     "read_mol_coords": ".smiles",
-    "smiles_to_3d_coords": ".smiles",
+    "generate_conformer": ".smiles",
     "smiles_to_npy": ".smiles",
     "predict_records_from_data": ".smiles",
-    "records_from_direct_data": ".smiles",
 }
 
 __all__ = list(_LAZY)

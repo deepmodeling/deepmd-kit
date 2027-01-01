@@ -385,6 +385,8 @@ def _cmd_data_convert(args: argparse.Namespace) -> int:
         property_name=args.property_name or args.property_col,
         property_col=args.property_col,
         train_ratio=args.train_ratio,
+        test_ratio=args.test_ratio,
+        group_col=args.group_col,
         split_seed=args.split_seed,
         conformer_seed=args.conformer_seed,
         overwrite=args.overwrite,
@@ -398,8 +400,8 @@ def _cmd_data_convert(args: argparse.Namespace) -> int:
         _LOG.info("Type map     : %s", result["type_map"])
         _LOG.info("Samples used : %s", result["samples_used"])
         _LOG.info("Failed rows  : %s", len(result["failed_rows"]))
-        _LOG.info("Skipped zero : %s", result["skipped_zero"])
-        _LOG.info("Skipped overlap: %s", result["skipped_overlap"])
+        _LOG.info("Test systems: %s", len(result["test_systems"]))
+        _LOG.info("Row manifest: %s", result["manifest"])
     elif result["method"] == "batch_dpdata":
         _LOG.info("Output dirs  : %s", len(result["output_dirs"]))
         _LOG.info("Manifest     : %s", result["manifest"])
@@ -690,7 +692,21 @@ def get_parser() -> argparse.ArgumentParser:
         default="id{row}.mol",
         help="Template under --mol-dir. Use {row} for the zero-based data row index.",
     )
-    parser_data_convert.add_argument("--train-ratio", type=float, default=0.9)
+    parser_data_convert.add_argument(
+        "--train-ratio",
+        type=float,
+        default=0.9,
+        help="Training fraction of non-test groups.",
+    )
+    parser_data_convert.add_argument(
+        "--test-ratio",
+        type=float,
+        default=0,
+        help="Reserve a fraction of molecular groups for testing.",
+    )
+    parser_data_convert.add_argument(
+        "--group-col", help="Table column identifying each molecule across conformers."
+    )
     parser_data_convert.add_argument(
         "--split-seed",
         type=int,
