@@ -222,6 +222,8 @@ def test_property_head_restores_only_omitted_settings(
         selected = source.tasks.definition(source.tasks.resolve("water"))
 
     assert selected["task"] == "inline"
+    assert "model_branch_alias" not in selected
+    assert source.tasks.resolve("water") == "inline"
     assert selected["fitting_net"]["distinguish_types"] is False
     assert source.definition["shared_dict"]["properties"]["distinguish_types"] is False
     branches = source.definition["model_dict"]
@@ -368,7 +370,7 @@ def test_pt_expt_shared_tasks(tmp_path: Path) -> None:
     params["fitting_net"]["vacuum_ref"] = True
     tasks = {
         "assigned": {**params, "preset_out_bias": {"energy": [1.0, 2.0]}},
-        "fitted": params,
+        "fitted": {**params, "model_branch_alias": ["Default"], "task": None},
     }
     models = ModelState({name: get_model(data) for name, data in tasks.items()})
     shared = SharedGroup(tuple(SharedReference(key, "descriptor") for key in tasks))
@@ -387,6 +389,8 @@ def test_pt_expt_shared_tasks(tmp_path: Path) -> None:
     restored = read(current)
     assert restored.tasks.names == source.tasks.names
     assert restored.shared_links == source.shared_links
+    assert restored.tasks.resolve() == "fitted"
+    assert "task" not in restored.definition["model_dict"]["fitted"]
     for name, model in restored.restore_tasks().items():
         assert model.get_fitting_net().vacuum_ref == (name == "assigned")
 

@@ -9,7 +9,6 @@ from collections.abc import (
     Mapping,
 )
 from copy import (
-    copy,
     deepcopy,
 )
 from dataclasses import (
@@ -95,8 +94,10 @@ if TYPE_CHECKING:
     )
 
 
-def _multi_model_args(model: Argument) -> Argument:
-    model_dict = copy(model)
+def _training_model_args(multi_task: bool) -> Argument:
+    if not multi_task:
+        return model_args()
+    model_dict = model_args(multi_task=True)
     model_dict.name = "model_dict"
     model_dict.repeat = True
     model_dict.fold_subdoc = True
@@ -122,9 +123,8 @@ def _multi_model_args(model: Argument) -> Argument:
 @argument_scope()
 def training_arguments(multi_task: bool = False) -> list[Argument]:
     """Declare training inputs in the same order for validation and documentation."""
-    model = model_args()
     return [
-        _multi_model_args(model) if multi_task else model,
+        _training_model_args(multi_task),
         learning_rate_args(fold_subdoc=multi_task),
         optimizer_args(fold_subdoc=multi_task),
         loss_args(multi_task=multi_task),
@@ -178,9 +178,7 @@ def check_model_overrides(requested: dict[str, Any], effective: dict[str, Any]) 
     model = _copy_input(requested)
     for task in model.get("model_dict", {"": model}).values():
         resolve_task_options(task)
-    schema = model_args()
-    if "model_dict" in model:
-        schema = _multi_model_args(schema)
+    schema = _training_model_args("model_dict" in model)
     data = {"model": model}
     schema.traverse(data, key_hook=explicit, variant_hook=component)
     schema.normalize(

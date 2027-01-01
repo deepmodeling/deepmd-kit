@@ -349,12 +349,31 @@ def test_linear_children_use_the_parent_interaction_settings(
         assert not validators[False].is_valid(_input({**model, "models": [child]}))
 
 
-def test_reserved_task_names(validators: dict[bool, Draft202012Validator]) -> None:
-    for settings in ({"task": "Random"}, {"model_branch_alias": ["random"]}):
-        data = _input({"preset": "dpa4c-nano-v20261111", **settings})
-        assert not validators[False].is_valid(data)
+def test_task_name_fields(validators: dict[bool, Draft202012Validator]) -> None:
+    preset = {"preset": "dpa4c-nano-v20261111"}
+    for multi_task in (False, True):
+        entry = preset.copy()
+        model = {"model_dict": {"a": entry}} if multi_task else entry
+        data = _input(model, multi_task)
+        validator = validators[multi_task]
+        config = resolve_training(data)[0]["model"]
+        if multi_task:
+            config = config["model_dict"]["a"]
+        misplaced = "task" if multi_task else "model_branch_alias"
+        assert misplaced not in config
+        entry[misplaced] = "other" if multi_task else ["other"]
+        assert not validator.is_valid(data)
+        with pytest.raises(ArgumentKeyError, match=misplaced):
+            resolve_training(data)
+        del entry[misplaced]
+        if multi_task:
+            entry["model_branch_alias"] = ["random"]
+        else:
+            entry["task"] = "Random"
+        assert not validator.is_valid(data)
         with pytest.raises(ValueError, match="RANDOM"):
             resolve_training(data)
+
     for name in ("", "a.b", "RANDOM", "random"):
         data = _input(
             {"preset": "dpa4c-nano-v20261111", "model_dict": {name: {}}}, True

@@ -711,10 +711,9 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
         coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         with DeepPot(path) as frozen, DeepPot(self.model_b) as source:
             self.assertEqual(frozen.head, "head_b")
-            self.assertEqual(
-                frozen.get_model_def_script(),
-                {**self.model_params["model_dict"]["head_b"], "task": "head_b"},
-            )
+            definition = {**self.model_params["model_dict"]["head_b"], "task": "head_b"}
+            del definition["model_branch_alias"]
+            self.assertEqual(frozen.get_model_def_script(), definition)
             actual = frozen.eval(coords, None, [0, 1])
             reference = source.eval(coords, None, [0, 1])
             for value, expected in zip(actual, reference, strict=True):

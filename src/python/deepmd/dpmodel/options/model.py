@@ -211,7 +211,7 @@ def _stat_protection(*, default: float | None = None) -> Argument:
     )
 
 
-def _model_fields() -> list[Argument]:
+def _model_fields(*, multi_task: bool) -> list[Argument]:
     """A task owns sampling, fine-tuning, spin and switching options."""
     defaults = learned_model_defaults()
     return [
@@ -280,17 +280,6 @@ def _model_fields() -> list[Argument]:
             ),
         ),
         Argument(
-            "task",
-            str,
-            optional=True,
-            default=defaults["task"],
-            doc=(
-                "Single-task name for fine-tuning. Defaults to ``Default``. "
-                "For a multi-task model, the branch key names the task. "
-                "All spellings of ``RANDOM`` are reserved for fine-tuning."
-            ),
-        ),
-        Argument(
             "model_branch_alias",
             list[str],
             optional=True,
@@ -300,16 +289,28 @@ def _model_fields() -> list[Argument]:
                 "Case-insensitive matches must select a single task. "
                 "All spellings of ``RANDOM`` are reserved for fine-tuning."
             ),
+        )
+        if multi_task
+        else Argument(
+            "task",
+            str,
+            optional=True,
+            default=defaults["task"],
+            doc=(
+                "Name of the single-task source for fine-tuning. "
+                "The name ``Default`` also selects this model. "
+                "All spellings of ``RANDOM`` are reserved for fine-tuning."
+            ),
         ),
     ]
 
 
 @argument_scope()
-def model_args() -> Argument:
+def model_args(*, multi_task: bool = False) -> Argument:
     return Argument(
         "model",
         dict,
-        _model_fields(),
+        _model_fields(multi_task=multi_task),
         [ComponentVariant(model_fields, default_tag="standard")],
     )
 

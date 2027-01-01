@@ -307,12 +307,13 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
     terms["minItems"] = 1
     terms["items"]["properties"]["type_map"] = model["properties"]["type_map"]
     # Task settings on a child apply only to the unique learned term.
+    task_fields = {
+        key: value for key, value in model["properties"].items() if key in TASK_OPTIONS
+    }
     terms["items"].update(
         {
             "if": {"required": ["descriptor"]},
-            "then": {
-                "properties": {key: model["properties"][key] for key in TASK_OPTIONS}
-            },
+            "then": {"properties": task_fields},
         }
     )
     terms["if"] = {
@@ -320,7 +321,7 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
         "minContains": 2,
     }
     terms["then"] = {
-        "items": {"not": {"anyOf": [{"required": [key]} for key in TASK_OPTIONS]}}
+        "items": {"not": {"anyOf": [{"required": [key]} for key in task_fields]}}
     }
     fields["weights"]["oneOf"] = [
         {"enum": ["sum", "mean"]},
@@ -380,10 +381,9 @@ def with_model_presets(
     base["properties"]["type_map"].update(
         items={"type": "string"}, minItems=1, uniqueItems=True
     )
-    base["properties"]["task"]["not"] = {"type": "string", **reserved}
-    base["properties"]["model_branch_alias"]["not"] = {"contains": reserved}
     _linear_model_schema(base)
     if multi_task:
+        base["properties"]["model_branch_alias"]["not"] = {"contains": reserved}
         _shared_child_schema(base)
         branches = {
             "type": "object",
@@ -392,6 +392,8 @@ def with_model_presets(
             "description": model["properties"]["model_dict"].get("description", ""),
         }
         model["properties"]["model_dict"] = branches
+    else:
+        base["properties"]["task"]["not"] = {"type": "string", **reserved}
 
     names = sorted(MODEL_PRESETS)
     definitions = {

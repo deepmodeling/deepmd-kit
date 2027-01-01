@@ -162,6 +162,7 @@ def _decode_model_options(
             if isinstance(entry, dict):
                 _descriptor_settings(entry, version)
         for branch in model["model_dict"].values():
+            branch.pop("task", None)
             _decode_model_options(branch, version, shared)
         return
 
@@ -208,6 +209,8 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
         )
 
         resolve_presets(model)
+    # Branch aliases apply only to members of a named collection.
+    model.pop("model_branch_alias", None)
     _decode_model_options(model, version)
     branches = model.get("model_dict", {DEFAULT_TASK_KEY: model})
     for task, branch in branches.items():

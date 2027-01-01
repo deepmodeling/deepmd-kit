@@ -58,27 +58,29 @@ class TaskDirectory:
         self, task: CheckpointHead = None, *, require_explicit: bool = False
     ) -> str | None:
         """Resolve a name or alias. An ordinary model has no named branch."""
-        origin = self.script.get("task")
-        if (
-            not self.named
-            and isinstance(task, str)
-            and isinstance(origin, str)
-            and task.casefold() == origin.casefold()
-        ):
-            return None
         return resolve_checkpoint_head(
-            self.script.get("model_dict"), task, require_head=require_explicit
+            self.script.get("model_dict"),
+            task,
+            require_head=require_explicit,
+            source_task=self.script.get("task"),
         )
 
+    def branch(self, name: str | None) -> dict[str, Any]:
+        """Return the recorded branch, retaining its aliases within the collection."""
+        branches = self.script.get("model_dict", {})
+        if name not in branches:
+            raise ValueError(
+                f"Expected a formal task from {list(branches)}, got {name!r}."
+            )
+        return branches[name]
+
     def definition(self, name: str | None) -> dict[str, Any]:
-        """Return a selected definition with its original formal task identity."""
+        """Project a task into an ordinary model with its original formal name."""
         if not self.named and name is None:
             return self.script
-        if name not in self.names:
-            raise ValueError(
-                f"Expected a formal task from {list(self.names)}, got {name!r}."
-            )
-        return {**self.script["model_dict"][name], "task": name}
+        definition = {**self.branch(name), "task": name}
+        definition.pop("model_branch_alias", None)
+        return definition
 
 
 def shared_links(state: Mapping[str, Any]) -> dict[str, SharedGroup] | None:
@@ -157,9 +159,14 @@ def task_state(
 ) -> dict[str, Any]:
     """Select one branch, retaining its name for task-specific transfer rules."""
     extra = state["_extra_state"]
+    tasks = TaskDirectory(script)
+    if preserve_name and name is not None:
+        definition = {**script, "model_dict": {name: tasks.branch(name)}}
+    else:
+        definition = tasks.definition(name)
     if name is None:
         weights = copy(state)
-        weights["_extra_state"] = {**extra, "model_params": script}
+        weights["_extra_state"] = {**extra, "model_params": definition}
         return weights
 
     selected = {
@@ -172,12 +179,7 @@ def task_state(
         selected["srtab_vacuum_ref"] = {
             name if preserve_name else DEFAULT_TASK_KEY: references[name]
         }
-    branch = script["model_dict"][name]
-    selected["model_params"] = (
-        {**script, "model_dict": {name: branch}}
-        if preserve_name
-        else {**branch, "task": name}
-    )
+    selected["model_params"] = definition
     prefix = f"model.{name}."
     target = prefix if preserve_name else f"model.{DEFAULT_TASK_KEY}."
 

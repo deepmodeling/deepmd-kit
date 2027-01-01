@@ -364,7 +364,7 @@ def test_finetune_names_single_task_pretrained_by_task() -> None:
     target = {
         "model_dict": {
             "omat24": _model_config(["O", "H"]),
-            "omol25": {**_model_config(["O", "H"]), "finetune_head": "omat24"},
+            "omol25": {**_model_config(["O", "H"]), "finetune_head": "OMAT24"},
             "matpes": _model_config(["O", "H"]),
         }
     }
@@ -389,7 +389,7 @@ def test_finetune_rejects_unknown_pretrained_task() -> None:
 
 
 def test_finetune_rejects_unknown_branch_from_single_task() -> None:
-    with pytest.raises(ValueError, match=r"Single-task pretrained models.*typo"):
+    with pytest.raises(ValueError, match=r"Unknown task 'typo'.*Default"):
         _rules(
             _model_config(["O", "H"]),
             _model_config(["O", "H"], descriptor_sel=[1, 1]),

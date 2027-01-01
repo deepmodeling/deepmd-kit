@@ -872,8 +872,8 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         fitting = config["model"]["model_dict"][key]["fitting_net"]
         fitting.update(seed=index + 1, numb_fparam=2, numb_aparam=3)
 
-    config, bindings = resolve_training(config)
-    multi = Trainer(deepcopy(config), bindings)
+    branches, _ = preprocess_shared_params(config["model"])
+    multi = Trainer(*resolve_training(config))
     first, second = (task.model.get_descriptor() for task in multi.tasks.values())
     for name, parameter in first.named_parameters():
         assert second.get_parameter(name) is parameter
@@ -889,12 +889,12 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         workdir.mkdir()
         monkeypatch.chdir(workdir)
         single_config = {
-            "model": deepcopy(config["model"]["model_dict"][key]),
-            "learning_rate": deepcopy(config["learning_rate"]),
-            "loss": deepcopy(config["loss_dict"][key]),
+            "model": branches["model_dict"][key],
+            "learning_rate": config["learning_rate"],
+            "loss": config["loss_dict"][key],
             "training": {
-                "training_data": deepcopy(tasks[key]["training_data"]),
-                "validation_data": deepcopy(tasks[key]["validation_data"]),
+                "training_data": tasks[key]["training_data"],
+                "validation_data": tasks[key]["validation_data"],
                 "numb_steps": 1,
                 "seed": 10,
             },

@@ -29,6 +29,9 @@ from dargs.dargs import (
     ArgumentError,
 )
 
+from deepmd.checkpoint.tasks import (
+    TaskDirectory,
+)
 from deepmd.config.factory import (
     resolve_fitting_widths,
 )
@@ -61,7 +64,6 @@ from deepmd.options import (
     DEFAULT_TASK_KEY,
     RANDOM_HEAD,
     is_reserved_task,
-    resolve_task,
     task_aliases,
 )
 
@@ -99,6 +101,7 @@ def _inherited_heads(
     model_branch: str,
 ) -> dict[str, str]:
     """Resolve retained readouts by task identity, leaving new ones unassigned."""
+    directory = TaskDirectory(source.model_params)
     branches = source.model_params.get("model_dict")
     # A single-task checkpoint stores its weights under Default even when
     # the training script names the task.
@@ -129,16 +132,7 @@ def _inherited_heads(
             if not multitask and branches is not None:
                 continue
             requested = key
-        if branches is None:
-            if requested not in names:
-                raise ValueError(
-                    "Single-task pretrained models only provide the "
-                    f"{' or '.join(repr(n) for n in names if n)} branch, "
-                    f"got {requested!r}."
-                )
-            heads[key] = DEFAULT_TASK_KEY
-        else:
-            heads[key] = resolve_task(branches, requested).name
+        heads[key] = directory.resolve(requested) or DEFAULT_TASK_KEY
     return heads
 
 

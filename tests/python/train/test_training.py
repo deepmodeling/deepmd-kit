@@ -140,6 +140,7 @@ def test_property_resume_with_omitted_distinguish_types(
         "distinguish_types": True,
     }
     config["loss"] = {"type": "property"}
+    named = copy.deepcopy(config)
     config = resolve_training(config)[0]
 
     stored_params = copy.deepcopy(config["model"])
@@ -194,8 +195,7 @@ def test_property_resume_with_omitted_distinguish_types(
     if resume_kind == "init_model":
         # Named and unnamed Default share weight paths and the same legacy
         # statistics convention when neither input declares the mode.
-        named = _make_config()
-        branch = copy.deepcopy(config["model"])
+        branch = named["model"]
         del branch["fitting_net"]["distinguish_types"]
         named["model"] = {"model_dict": {"Default": branch}}
         del named["loss"]

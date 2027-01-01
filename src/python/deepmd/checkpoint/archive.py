@@ -102,7 +102,6 @@ class Checkpoint:
 
     def restore(self, name: str | None = None) -> torch.nn.Module:
         """Restore the ordinary model or one explicitly resolved formal task."""
-        self.tasks.definition(name)
         model = restore_task(task_state(self.state, self.definition, name))
         model.source_file = self.source_file
         return model
@@ -120,7 +119,7 @@ class Checkpoint:
             result.source_file = self.source_file
             return result
         selected = self.tasks.names if names is None else tuple(names)
-        branches = {key: self.tasks.definition(key) for key in selected}
+        branches = {key: self.tasks.branch(key) for key in selected}
         validate_tasks(branches)
         models = {key: self.restore(key) for key in selected}
         result = TaskModels(

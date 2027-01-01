@@ -148,11 +148,13 @@ def resolve_checkpoint_head(
     head: CheckpointHead,
     *,
     require_head: bool = False,
+    source_task: str | None = None,
 ) -> str | None:
     """Resolve a task name or alias, returning None for a single-task model.
 
     A task selected from another definition constrains the identity of a
-    multi-task branch. A single-task model has no branch to select.
+    multi-task branch. A single-task source can be addressed by its
+    recorded task name or by ``Default``, both identifying the same weights.
     An omitted head selects the task named or aliased ``Default``.
     The value 0 explicitly selects the first recorded task in insertion order.
     When ``require_head`` is set, multi-task models require an explicit
@@ -172,10 +174,12 @@ def resolve_checkpoint_head(
             )
         head = next(iter(branches)) if branches else None
     if branches is None:
-        if head is not None and head.casefold() != DEFAULT_TASK_KEY.casefold():
+        names = [DEFAULT_TASK_KEY]
+        if isinstance(source_task, str) and source_task != DEFAULT_TASK_KEY:
+            names.append(source_task)
+        if head is not None and not any(head.casefold() == n.casefold() for n in names):
             raise ValueError(
-                f"Unknown task {head!r}. A single-task checkpoint only provides "
-                f"{DEFAULT_TASK_KEY!r}."
+                f"Unknown task {head!r}. This single-task checkpoint provides {names}."
             )
         return None
     name = resolve_task(branches, head).name
