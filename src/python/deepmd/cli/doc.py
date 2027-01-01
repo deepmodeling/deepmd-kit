@@ -144,36 +144,11 @@ def gen_json(multi_task: bool = False) -> str:
 
 def gen_json_schema(multi_task: bool = False) -> str:
     """Generate a JSON Schema that accepts unexpanded presets and data groups."""
-    from dargs import (
-        Argument,
-    )
-    from dargs.json_schema import (
-        generate_json_schema,
-    )
-
-    from deepmd import (
-        __version__,
-    )
     from deepmd.config.schema import (
-        with_loss_schema,
-        with_model_presets,
-        with_training_schema,
+        training_schema,
     )
     from deepmd.train.input import (
         training_arguments,
     )
 
-    arg = Argument(
-        "DeePMD-kit",
-        dict,
-        training_arguments(multi_task),
-        doc=f"DeePMD-kit {__version__}",
-    )
-    schema = with_loss_schema(
-        with_training_schema(generate_json_schema(arg), multi_task),
-        multi_task,
-    )
-    model_schema = schema["properties"]["model"]
-    if multi_task:
-        model_schema = model_schema["properties"]["model_dict"]["items"]
-    return json.dumps(with_model_presets(schema, model_schema, multi_task))
+    return json.dumps(training_schema(training_arguments(multi_task)))

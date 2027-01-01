@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""JSON Schema for model presets and grouped data input forms."""
+"""JSON Schema for training inputs before preset expansion."""
 
 import json
 import re
@@ -7,6 +7,16 @@ from typing import (
     Any,
 )
 
+from dargs import (
+    Argument,
+)
+from dargs.json_schema import (
+    generate_json_schema,
+)
+
+from deepmd import (
+    __version__,
+)
 from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
 )
@@ -35,14 +45,18 @@ from deepmd.options import (
 )
 
 
-def _repeat_dict_values(section: dict[str, Any]) -> dict[str, Any]:
-    """Move a repeated dictionary's value schema from ``items`` to ``additionalProperties``."""
-    # dargs describes the values of a repeated argument under ``items``,
-    # which JSON Schema applies to arrays only. The values of a repeated
-    # dictionary are constrained by ``additionalProperties``.
-    if "items" in section:
-        section["additionalProperties"] = section.pop("items")
-    return section["additionalProperties"]
+def training_schema(sections: list[Argument]) -> dict[str, Any]:
+    """Build a JSON Schema from the single-task or multi-task training declarations."""
+    root = Argument("DeePMD-kit", dict, sections, doc=f"DeePMD-kit {__version__}")
+    schema = generate_json_schema(root)
+    _section_schema(schema)
+    fields = schema["properties"]
+    fields["$schema"] = {"type": "string"}
+    multi_task = "model_dict" in fields["model"]["properties"]
+    _training_options(fields["training"], multi_task)
+    _loss_options(fields, multi_task)
+    _model_presets(schema, multi_task)
+    return schema
 
 
 def _section_schema(section: dict[str, Any], *, variant: bool = False) -> None:
@@ -67,15 +81,19 @@ def _section_schema(section: dict[str, Any], *, variant: bool = False) -> None:
         _section_schema(clause["then"], variant=True)
     for field in section.get("properties", {}).values():
         _section_schema(field)
-    if "items" in section:
-        _section_schema(section["items"])
+    # dargs can emit a repeated mapping's value under ``items``. A declaration
+    # accepting both arrays and mappings shares one value schema.
+    value = section.get("items", section.get("additionalProperties"))
+    if value is not None:
+        _section_schema(value)
+        if "object" in section["type"]:
+            section["additionalProperties"] = value
+        if "array" not in section["type"]:
+            section.pop("items", None)
 
 
-def with_training_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
+def _training_options(training: dict[str, Any], multi_task: bool) -> None:
     """Describe scalar budgets, per-task values and training data groups."""
-    _section_schema(schema)
-    schema["properties"]["$schema"] = {"type": "string"}
-    training = schema["properties"]["training"]
     options = training["properties"]
     options["zero_stage"].update(type="integer", enum=list(ZERO_STAGES))
     options["acc_freq"]["const"] = 1
@@ -87,7 +105,7 @@ def with_training_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, 
             "type": "number",
             "exclusiveMinimum": 0,
         }
-        training = _repeat_dict_values(options["data_dict"])
+        training = options["data_dict"]["additionalProperties"]
     else:
         for key in ("numb_epoch", *EPOCH_ALIASES):
             options[key]["exclusiveMinimum"] = 0
@@ -103,17 +121,16 @@ def with_training_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, 
             minItems=1,
             items={"type": "integer", "minimum": 1},
         )
-    return schema
 
 
-def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
+def _loss_options(sections: dict[str, Any], multi_task: bool) -> None:
     """Validate loss entries in single-task and keyed multi-task schemas."""
     if multi_task:
-        loss_dict = schema["properties"]["loss_dict"]
+        loss_dict = sections["loss_dict"]
         loss_dict["minProperties"] = 1
-        loss = _repeat_dict_values(loss_dict)
+        loss = loss_dict["additionalProperties"]
     else:
-        loss = schema["properties"]["loss"]
+        loss = sections["loss"]
     for clause in loss["allOf"]:
         kind = clause["if"]["properties"]["type"]["enum"][0]
         if kind not in ENERGY_LOSS_FUNCTIONS:
@@ -127,7 +144,6 @@ def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
                 maxItems=3,
                 items={"type": "number", "exclusiveMinimum": 0},
             )
-    return schema
 
 
 def _name_pattern(names: list[str]) -> str:
@@ -350,26 +366,14 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
     }
 
 
-def with_model_presets(
-    schema: dict[str, Any], model_schema: dict[str, Any], multi_task: bool
-) -> dict[str, Any]:
-    """Add raw preset input forms to a generated training schema.
-
-    Parameters
-    ----------
-    schema : dict
-        Training schema generated from the argument definitions, updated in place.
-    model_schema : dict
-        Schema of one non-repeating model argument.
-    multi_task : bool
-        Whether model entries live in a multi-task ``model_dict``.
-
-    Returns
-    -------
-    dict
-        Schema accepting presets and partial overrides alongside ordinary inputs.
-    """
+def _model_presets(schema: dict[str, Any], multi_task: bool) -> None:
+    """Accept preset names and partial overrides alongside ordinary models."""
     model = schema["properties"]["model"]
+    model_schema = (
+        model["properties"]["model_dict"]["additionalProperties"]
+        if multi_task
+        else model
+    )
     # A model selector also evaluates the preset and inherited fields.
     # Check unknown fields on the selector, after those choices are made.
     base = {
@@ -423,7 +427,7 @@ def with_model_presets(
         schema["properties"]["model"] = _model_selector(
             choices, {"$ref": "#/$defs/model"}
         )
-        return schema
+        return
 
     # A task can inherit a whole field from the parent. Explicit components
     # retain their own variant constraints or name a shared component.
@@ -475,4 +479,3 @@ def with_model_presets(
         "allOf": variants,
     }
     model.update(_when_preset(inherited, fallback))
-    return schema

@@ -107,6 +107,11 @@ def test_training_group_schema(
         {"systems": ["second.lmdb", "third.lmdb"], "prob": 0.4},
     ]
     _assert_valid(validators[multi_task], data)
+    task["batch_size"] = 2
+    assert not validators[multi_task].is_valid(data)
+    with pytest.raises(ArgumentKeyError, match="batch_size"):
+        resolve_training(copy.deepcopy(data))
+    del task["batch_size"]
 
     group = task["training_data"][1]
     task["validation_data"] = {"systems": ["first.lmdb", "second.lmdb"]}
