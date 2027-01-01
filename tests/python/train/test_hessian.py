@@ -8,11 +8,11 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.execution.programs.graph import (
     forward_graph,
+)
+from deepmd.train.input import (
+    normalize,
 )
 from deepmd.train.run import (
     Trainer,
@@ -42,9 +42,6 @@ from ...cases.training.restart import (
 )
 def test_projected_hessian_training(preset: str) -> None:
     """Joint supervision preserves the center and the projected Hessian gradients."""
-    from deepmd.config.branches import (
-        DEFAULT_TASK_KEY,
-    )
     from deepmd.config.presets import (
         expand_model_preset,
     )
@@ -53,6 +50,9 @@ def test_projected_hessian_training(preset: str) -> None:
     )
     from deepmd.execution.neighbor.graph_builder import (
         build_neighbor_graph_for_method,
+    )
+    from deepmd.options import (
+        DEFAULT_TASK_KEY,
     )
     from deepmd.train.loss import (
         EnergyLoss,

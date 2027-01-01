@@ -1,0 +1,320 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Training input sections, defaults and task associations."""
+
+from __future__ import (
+    annotations,
+)
+
+from collections.abc import (
+    Mapping,
+)
+from copy import (
+    copy,
+    deepcopy,
+)
+from dataclasses import (
+    dataclass,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+from dargs import (
+    Argument,
+    Variant,
+)
+
+from deepmd.config.arguments.data import (
+    validate_training_groups,
+)
+from deepmd.config.arguments.loss import (
+    loss_args,
+)
+from deepmd.config.arguments.model import (
+    model_args,
+)
+from deepmd.config.arguments.model_checks import (
+    check_model_config,
+)
+from deepmd.config.arguments.optimization import (
+    learning_rate_args,
+    optimizer_args,
+)
+from deepmd.config.arguments.plugin import (
+    argument_scope,
+)
+from deepmd.config.arguments.training import (
+    training_args,
+)
+from deepmd.config.arguments.validation import (
+    validate_full_validation_config,
+    validating_args,
+)
+from deepmd.config.learning_rate import (
+    training_stop_lr,
+)
+from deepmd.config.model import (
+    resolve_spin_protection,
+    resolve_task_options,
+)
+from deepmd.config.output_bias import (
+    resolve_preset_out_bias_tables,
+)
+from deepmd.config.training import (
+    check_task_names,
+)
+from deepmd.dpmodel.stats.cache import (
+    StatFileSpec,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+    normalize_choice,
+    normalize_field,
+    task_aliases,
+    validate_tasks,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    from deepmd.config.multi_task import (
+        SharedGroup,
+    )
+    from deepmd.data.sources import (
+        DataSelection,
+    )
+
+
+def _multi_model_args(model: Argument) -> Argument:
+    model_dict = copy(model)
+    model_dict.name = "model_dict"
+    model_dict.repeat = True
+    model_dict.fold_subdoc = True
+    model_dict.doc = (
+        "Model definitions keyed by task name. Use nonempty names without dots. "
+        "The name ``RANDOM`` is reserved in every capitalization."
+    )
+    doc_shared_dict = (
+        "Named components and settings referenced by the tasks in `model_dict`."
+    )
+    return Argument(
+        "model",
+        dict,
+        [
+            model_dict,
+            Argument(
+                "shared_dict", dict, optional=True, default={}, doc=doc_shared_dict
+            ),
+        ],
+    )
+
+
+@argument_scope()
+def training_arguments(multi_task: bool = False) -> list[Argument]:
+    """Declare training inputs in the same order for validation and documentation."""
+    model = model_args()
+    return [
+        _multi_model_args(model) if multi_task else model,
+        learning_rate_args(fold_subdoc=multi_task),
+        optimizer_args(fold_subdoc=multi_task),
+        loss_args(multi_task=multi_task),
+        training_args(multi_task=multi_task),
+        validating_args(),
+    ]
+
+
+def _copy_default(argument: Argument, record: dict[str, Any], path: list[str]) -> None:
+    """Give repeated tasks and hybrid components independent mutable defaults."""
+    value = record.get(argument.name)
+    if value is argument.default and isinstance(value, (list, dict)):
+        record[argument.name] = deepcopy(value)
+
+
+def _copy_input(value: Any) -> Any:
+    """Give each occurrence of a reused Python container its own defaults."""
+    if isinstance(value, dict):
+        return {key: _copy_input(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_input(item) for item in value]
+    return value
+
+
+def check_model_overrides(requested: dict[str, Any], effective: dict[str, Any]) -> None:
+    """Check explicit model fields that checkpoint inheritance can replace.
+
+    The source can supply required fields, including the component type
+    that determines which settings a partial descriptor accepts.
+    """
+
+    def explicit(field: Argument, values: dict[str, Any], path: list[str]) -> None:
+        field.optional = True
+        normalize_field(field, values, path)
+
+    def component(variant: Variant, values: dict[str, Any], path: list[str]) -> None:
+        flag = variant.flag_name
+        if flag not in values:
+            inherited: Any = effective
+            for key in path[1:]:
+                if isinstance(inherited, list) and int(key) < len(inherited):
+                    inherited = inherited[int(key)]
+                elif isinstance(inherited, dict):
+                    inherited = inherited.get(key)
+                else:
+                    break
+            if isinstance(inherited, dict) and flag in inherited:
+                values[flag] = inherited[flag]
+        normalize_choice(variant, values, path)
+
+    model = _copy_input(requested)
+    for task in model.get("model_dict", {"": model}).values():
+        resolve_task_options(task)
+    schema = model_args()
+    if "model_dict" in model:
+        schema = _multi_model_args(schema)
+    data = {"model": model}
+    schema.traverse(data, key_hook=explicit, variant_hook=component)
+    schema.normalize(
+        data, inplace=True, do_alias=False, do_default=False, trim_pattern="_*"
+    )
+    schema.check(data, strict=True)
+
+
+@argument_scope()
+def normalize(
+    data: dict[str, Any],
+    *,
+    pretrained: bool = False,
+    bias_files: set[str] | None = None,
+    recorded: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize training options, preserving pretrained expert slots on transfer."""
+    data = _copy_input(data)
+    model = data.get("model")
+    multi_task = isinstance(model, dict) and "model_dict" in model
+    if multi_task:
+        validate_tasks(model["model_dict"])
+    if isinstance(model, dict):
+        model = resolve_preset_out_bias_tables(
+            model, recorded=recorded, files=bias_files
+        )
+        data["model"] = model
+        tasks = model.get("model_dict", {"": model})
+        saved = (recorded or {}).get("model_dict", {"": recorded})
+        for key, task in tasks.items():
+            resolve_task_options(task)
+            resolve_spin_protection(task, saved.get(key))
+    if multi_task:
+        training = data.get("training")
+        data.setdefault("loss_dict", {key: {} for key in tasks})
+        check_task_names(tasks, "loss_dict", data["loss_dict"])
+        if isinstance(training, Mapping):
+            check_task_names(tasks, "training.data_dict", training.get("data_dict", {}))
+    else:
+        data.setdefault("loss", {})
+
+    base = Argument("base", dict, training_arguments(multi_task))
+    # Component checks can run without a schedule. A training run requires
+    # its starting rate before opening any datasets.
+    base.sub_fields["learning_rate"].optional = True
+    base.traverse_value(data, key_hook=normalize_field, variant_hook=normalize_choice)
+    base.normalize_value(data, inplace=True, do_alias=False, trim_pattern="_*")
+    base.traverse_value(data, key_hook=_copy_default)
+    learning_rate = data.get("learning_rate")
+    if isinstance(learning_rate, dict):
+        learning_rate["stop_lr"] = training_stop_lr(learning_rate)
+    base.check_value(data, strict=True)
+    if multi_task:
+        task_aliases(tasks)
+    validate_training_groups(data["training"], multi_task=multi_task)
+    validate_full_validation_config(data, multi_task=multi_task)
+    check_model_config(data, pretrained=pretrained)
+    return data
+
+
+@dataclass(frozen=True)
+class TrainingTaskConfig:
+    """Normalized config view for one training task."""
+
+    key: str
+    model_params: Mapping[str, Any]
+    loss_params: Mapping[str, Any]
+    training_data: DataSelection
+    validation_data: DataSelection | None
+    stat_file_spec: StatFileSpec
+    valid_numb_batch: int
+    min_nbor_dist: float | None = None
+
+    def pair_tables(self) -> Iterator[str]:
+        """Yield files used to construct a switching or linear pair potential."""
+        if "use_srtab" in self.model_params:
+            yield self.model_params["use_srtab"]
+        for term in self.model_params.get("models", ()):
+            if term.get("type") == "pairtab":
+                yield term["tab_file"]
+
+
+def bind_tasks(
+    config: Mapping[str, Any],
+) -> Iterator[TrainingTaskConfig]:
+    """Pair normalized models with their losses and data in model order."""
+    from deepmd.data.sources import (
+        DataSelection,
+    )
+
+    model = config["model"]
+    training = config["training"]
+    if "model_dict" in model:
+        models = model["model_dict"]
+        data = training["data_dict"]
+        losses = config["loss_dict"]
+    else:
+        models = {DEFAULT_TASK_KEY: model}
+        data = {DEFAULT_TASK_KEY: training}
+        losses = {DEFAULT_TASK_KEY: config["loss"]}
+
+    for name, definition in models.items():
+        task = data[name]
+        validation = task.get("validation_data")
+        yield TrainingTaskConfig(
+            key=name,
+            model_params=definition,
+            loss_params=losses[name],
+            training_data=DataSelection(task["training_data"]),
+            validation_data=DataSelection(validation)
+            if validation is not None
+            else None,
+            stat_file_spec=StatFileSpec(task.get("stat_file"), task["stat_file_mode"]),
+            valid_numb_batch=validation["numb_btch"] if validation is not None else 1,
+        )
+
+
+def resolved_input(
+    config: dict[str, Any], shared_links: Mapping[str, SharedGroup] | None
+) -> dict[str, Any]:
+    """Represent effective shared parameters by references in the training JSON.
+
+    Equal inline definitions are independent. Only an explicit parameter
+    group identifies a common component. Context-dependent defaults that
+    differ between tasks must remain implicit in a shared declaration.
+    """
+    model = config["model"]
+    if "model_dict" not in model:
+        return config
+    tasks = deepcopy(model["model_dict"])
+    shared = {}
+    for name, group in (shared_links or {}).items():
+        parts = [ref.recorded_value(tasks) for ref in group.links]
+        declared = model.get("shared_dict", {}).get(name, {})
+        component = {}
+        for key, value in parts[0].items():
+            if all(key in part and part[key] == value for part in parts[1:]):
+                component[key] = value
+            elif key in declared:
+                component[key] = declared[key]
+        shared[name] = component
+        for ref in group.links:
+            ref.assign(tasks, f"{name}:{ref.level}" if ref.level else name)
+    return {**config, "model": {"model_dict": tasks, "shared_dict": shared}}

@@ -84,14 +84,14 @@ if TYPE_CHECKING:
 
     import ase.neighborlist
 
-    from deepmd.config.branches import (
-        CheckpointHead,
-    )
     from deepmd.dpmodel.atomic_model.base_atomic_model import (
         BaseAtomicModel,
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
+    )
+    from deepmd.options import (
+        CheckpointHead,
     )
 
 

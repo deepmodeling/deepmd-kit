@@ -20,8 +20,21 @@ from typing import (
 )
 
 from deepmd.components import (
+    DPA4_DESCRIPTOR_TYPES,
     DPA4_TYPES,
     canonical_descriptor_type,
+)
+from deepmd.config.bridging import (
+    BRIDGING_OPTIONS,
+)
+from deepmd.config.model import (
+    TASK_OPTIONS,
+    descriptor_leaves,
+    has_bridging,
+    validate_linear_sharing,
+)
+from deepmd.config.multi_task import (
+    split_shared_reference,
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
@@ -40,6 +53,9 @@ from deepmd.dpmodel.descriptor.hybrid import (
 )
 from deepmd.dpmodel.descriptor.type_tables import (
     TypeSelection,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
 )
 
 if TYPE_CHECKING:
@@ -82,10 +98,65 @@ def _hybrid_child(child: dict[str, Any]) -> dict[str, Any]:
     return child
 
 
-def decode_definitions(branches: dict[str, dict[str, Any]], version: int) -> None:
+def _descriptor_settings(descriptor: dict[str, Any], family: str | None = None) -> None:
+    """Keep the model definition independent of the training precision policy."""
+    for leaf in descriptor_leaves(descriptor):
+        if leaf.get("type", family) in DPA4_DESCRIPTOR_TYPES:
+            leaf.pop("use_amp", None)
+
+
+def _decode_model_options(
+    model: dict[str, Any], shared: dict[str, Any] | None = None
+) -> None:
+    """Keep the effective model definition from an archived training record."""
+    if model.pop("lora", None) is not None:
+        raise ValueError("The checkpoint contains unsupported LoRA parameters.")
+    model.pop("data_bias_nsample", None)
+    if "model_dict" in model:
+        shared = model.get("shared_dict", {})
+        # A saved preset can contain both the resolved tasks and the original
+        # declarations used when rebuilding shared components.
+        for entry in shared.values():
+            if isinstance(entry, dict):
+                _descriptor_settings(entry)
+        for branch in model["model_dict"].values():
+            _decode_model_options(branch, shared)
+        return
+
+    descriptor = model.get("descriptor")
+    if isinstance(descriptor, str) and shared:
+        descriptor = shared.get(split_shared_reference(descriptor)[0])
+    if isinstance(descriptor, dict):
+        _descriptor_settings(descriptor, model.get("type"))
+
+    for key in ("data_stat_full", "srtab_add_bias"):
+        if isinstance(model.get(key), bool):
+            del model[key]
+    if model.get("type") in DPA4_TYPES:
+        for key in ("use_compile", "enable_tf32"):
+            if isinstance(model.get(key), bool):
+                del model[key]
+
+    if model.get("type") == "linear_ener":
+        validate_linear_sharing(model)
+        model.pop("shared_dict", None)
+        for child in model.get("models", []):
+            # A stored task owns its sampling and source settings. A learned
+            # term can also carry inactive defaults from a standalone model.
+            for key in TASK_OPTIONS:
+                child.pop(key, None)
+            if not has_bridging(child):
+                for key in BRIDGING_OPTIONS:
+                    child.pop(key, None)
+            _decode_model_options(child, shared)
+
+
+def decode_definitions(model: dict[str, Any], version: int) -> None:
     """Resolve archived defaults once, before projecting or transferring tasks."""
     if version not in (3, MODEL_VERSION):
         raise ValueError(f"Unsupported checkpoint model version {version!r}.")
+    _decode_model_options(model)
+    branches = model.get("model_dict", {DEFAULT_TASK_KEY: model})
     for task, branch in branches.items():
         for index, term in enumerate(branch.get("models", [branch])):
             descriptor = term.get("descriptor")

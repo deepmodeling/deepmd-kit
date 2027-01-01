@@ -53,6 +53,9 @@ from deepmd.execution.bindings.state import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.options import (
+    read_json,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
     optimizer_parameters,
@@ -636,8 +639,15 @@ def test_partial_sharing_checks_owner_before_statistics(
     assert script == original
     assert resolve_training(script)[1].shared_links == bindings.shared_links
     expected = tuple(reversed(bindings.shared_links["my_descriptor"].links))
-    bindings = replace(bindings, shared_links={"my_descriptor": SharedGroup(expected)})
+    bindings = replace(
+        bindings,
+        shared_links={"my_descriptor": SharedGroup(expected)},
+        output="out.json",
+    )
     Trainer(deepcopy(config), bindings).run()
+    resolved, links = resolve_training(read_json("out.json"))
+    assert resolved["model"]["model_dict"] == config["model"]["model_dict"]
+    assert links.shared_links["my_descriptor"].links == tuple(reversed(expected))
     saved = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
     assert saved["model"]["_extra_state"]["shared_links"]["my_descriptor"] == {
         "type": "DescrptDPA1",

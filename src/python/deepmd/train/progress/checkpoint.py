@@ -29,16 +29,11 @@ from typing import (
     Literal,
 )
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-    resolve_checkpoint_head,
-)
 from deepmd.config.factory import (
     expand_model_composition,
 )
 from deepmd.config.multi_task import (
     SharedGroup,
-    validate_tasks,
 )
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
@@ -65,6 +60,11 @@ from deepmd.files import (
 from deepmd.loggers import (
     log_destinations,
 )
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+    resolve_checkpoint_head,
+    validate_tasks,
+)
 from deepmd.pretrained import (
     resolve_model_path,
 )
@@ -83,11 +83,11 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.config.branches import (
-        CheckpointHead,
-    )
     from deepmd.execution.bindings.state import (
         ModelState,
+    )
+    from deepmd.options import (
+        CheckpointHead,
     )
     from deepmd.train.progress.storage import (
         CheckpointStore,

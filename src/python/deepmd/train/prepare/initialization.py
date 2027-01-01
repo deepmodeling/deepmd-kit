@@ -21,9 +21,6 @@ from typing import (
 import torch
 import torch.distributed as dist
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -65,6 +62,13 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.precision import (
     precision_scope,
 )
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+)
+from deepmd.train.input import (
+    TrainingTaskConfig,
+    bind_tasks,
+)
 from deepmd.train.loss import (
     EnergyLoss,
     build_loss,
@@ -84,9 +88,7 @@ from deepmd.train.prepare.spin import (
 )
 from deepmd.train.tasks import (
     TrainingTask,
-    TrainingTaskConfig,
     bind_task_data,
-    iter_training_task_configs,
 )
 from deepmd.train.update.distributed import (
     broadcast_model_stat,
@@ -146,7 +148,7 @@ def prepare_task_configs(
                     f"model.model_dict.{name} conflicts with a PyTorch module attribute."
                 )
     tasks = {}
-    for task in iter_training_task_configs(config):
+    for task in bind_tasks(config):
         if not task.model_params.get("type_map"):
             raise ValueError(
                 f"Training task {task.key!r} requires a nonempty model.type_map."

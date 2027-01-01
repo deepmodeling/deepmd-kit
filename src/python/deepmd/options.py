@@ -1,12 +1,25 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""JSON input, option spellings and task names."""
+
+import json
 import logging
 from dataclasses import (
     dataclass,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
 )
+
+if TYPE_CHECKING:
+    from dargs import (
+        Argument,
+        Variant,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -18,9 +31,68 @@ RANDOM_HEAD_DOC = (
 )
 
 
+def read_json(filename: str | Path) -> dict[str, Any]:
+    """Read a configuration object without resolving its resources or defaults."""
+    path = Path(filename)
+    if path.suffix != ".json":
+        raise ValueError(f"Expected a .json input file, got {str(path)!r}.")
+    with path.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {str(path)!r}.")
+    return data
+
+
+def normalize_field(field: "Argument", record: dict[str, Any], path: list[str]) -> None:
+    """Merge equal spellings before a default can hide which ones were supplied."""
+    if not field.alias:
+        return
+    names = [name for name in (field.name, *field.alias) if name in record]
+    if not names:
+        return
+    first = names[0]
+    value = record[first]
+    for name in names[1:]:
+        other = record[name]
+        # Integer literals can denote a real coefficient, but JSON booleans
+        # cannot stand in for the numbers zero and one.
+        numeric = float in field.dtype and {type(value), type(other)} <= {int, float}
+        if other != value or (not numeric and type(other) is not type(value)):
+            left = ".".join((*path, first))
+            right = ".".join((*path, name))
+            raise ValueError(f"Conflicting values for {left} and {right}.")
+        del record[name]
+    if first != field.name:
+        record[field.name] = record.pop(first)
+
+
+def normalize_choice(
+    variant: "Variant", record: dict[str, Any], path: list[str]
+) -> None:
+    """Use the declared component name when selecting its fields."""
+    tag = record.get(variant.flag_name)
+    if isinstance(tag, str) and tag in variant.choice_alias:
+        record[variant.flag_name] = variant.choice_alias[tag]
+
+
 def is_reserved_task(name: str | None) -> bool:
     """A fresh fitting must not shadow a task selected by case-insensitive lookup."""
     return isinstance(name, str) and name.casefold() == RANDOM_HEAD.casefold()
+
+
+def validate_tasks(branches: Any) -> None:
+    """Task names become keys in the model state and must be unambiguous."""
+    if not isinstance(branches, dict) or not branches:
+        raise ValueError("model.model_dict must be a nonempty mapping of tasks.")
+    for task, branch in branches.items():
+        if not isinstance(task, str) or not task or "." in task:
+            raise ValueError(
+                f"model.model_dict requires nonempty task names without dots, got {task!r}."
+            )
+        if is_reserved_task(task):
+            raise ValueError("The task name 'RANDOM' is reserved for fine-tuning.")
+        if not isinstance(branch, dict):
+            raise ValueError(f"model.model_dict.{task} must be a mapping.")
 
 
 def task_aliases(model_dict: dict[str, Any]) -> dict[str, str]:

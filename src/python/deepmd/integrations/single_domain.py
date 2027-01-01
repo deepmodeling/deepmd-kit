@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.config.branches import (
+    from deepmd.options import (
         CheckpointHead,
     )
 

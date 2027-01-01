@@ -10,9 +10,6 @@ from typing import (
 from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
 )
-from deepmd.config.branches import (
-    RANDOM_HEAD,
-)
 from deepmd.config.loss import (
     ENERGY_LOSS_FUNCTIONS,
 )
@@ -31,6 +28,9 @@ from deepmd.config.training import (
     STEP_ALIASES,
     ZERO_STAGES,
 )
+from deepmd.options import (
+    RANDOM_HEAD,
+)
 
 
 def _repeat_dict_values(section: dict[str, Any]) -> dict[str, Any]:
@@ -43,30 +43,40 @@ def _repeat_dict_values(section: dict[str, Any]) -> dict[str, Any]:
     return section["additionalProperties"]
 
 
-def _normalize_default_variant_clauses(section: dict[str, Any]) -> None:
-    """Match aliased default variant tags when the flag key is omitted.
+def _section_schema(section: dict[str, Any], *, variant: bool = False) -> None:
+    """Restrict each structured input to the fields of its selected variant.
 
-    dargs emits ``oneOf`` over each alias with ``required: []``. When the flag
-    key is absent, every alias branch matches vacantly, so ``oneOf`` fails and
-    the default branch's ``then`` schema is skipped.
+    Variant clauses contribute fields to their parent object. Only that
+    object can reject unevaluated keys. Mappings without declared fields
+    hold user-defined names and remain open.
     """
+    if not variant and section.get("properties"):
+        section.update(patternProperties={"^_": {}}, unevaluatedProperties=False)
     for clause in section.get("allOf", ()):
-        condition = clause.get("if")
-        if not isinstance(condition, dict):
+        if "if" not in clause:
             continue
-        cases = condition.get("oneOf")
-        if not cases or condition.get("required") != [] or len(cases) < 2:
-            continue
+        condition = clause["if"]
+        # When the tag is omitted, all spellings of the default choice
+        # match. Group them so the default fields remain active.
+        cases = condition.pop("oneOf")
         flag = next(iter(cases[0]["properties"]))
         tags = [case["properties"][flag]["const"] for case in cases]
-        clause["if"] = {"properties": {flag: {"enum": tags}}, "required": []}
+        condition["properties"] = {flag: {"enum": tags}}
+        _section_schema(clause["then"], variant=True)
+    for field in section.get("properties", {}).values():
+        _section_schema(field)
+    if "items" in section:
+        _section_schema(section["items"])
 
 
 def with_training_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
     """Describe scalar budgets, per-task values and training data groups."""
+    _section_schema(schema)
+    schema["properties"]["$schema"] = {"type": "string"}
     training = schema["properties"]["training"]
     options = training["properties"]
     options["zero_stage"].update(type="integer", enum=list(ZERO_STAGES))
+    options["acc_freq"]["const"] = 1
     for key in ("numb_steps", *STEP_ALIASES):
         options[key].update(type="integer", minimum=0)
     if multi_task:
@@ -80,13 +90,7 @@ def with_training_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, 
         for key in ("numb_epoch", *EPOCH_ALIASES):
             options[key]["exclusiveMinimum"] = 0
     data = training["properties"]["training_data"]
-    data["items"] = {
-        "type": "object",
-        "properties": data["properties"],
-        "required": data["required"],
-    }
-    if "allOf" in data:
-        data["items"]["allOf"] = data["allOf"]
+    data["items"] = {**data, "type": "object"}
     data["minItems"] = 1
     data["properties"]["prob"].update(minimum=0, maximum=1)
     for name in ("training_data", "validation_data"):
@@ -108,9 +112,8 @@ def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
         loss = _repeat_dict_values(loss_dict)
     else:
         loss = schema["properties"]["loss"]
-    loss.update(patternProperties={"^_": {}}, unevaluatedProperties=False)
     for clause in loss["allOf"]:
-        kind = clause["if"]["oneOf"][0]["properties"]["type"]["const"]
+        kind = clause["if"]["properties"]["type"]["enum"][0]
         if kind not in ENERGY_LOSS_FUNCTIONS:
             continue
         fields = clause["then"]["properties"]
@@ -122,7 +125,6 @@ def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
                 maxItems=3,
                 items={"type": "number", "exclusiveMinimum": 0},
             )
-    _normalize_default_variant_clauses(loss)
     return schema
 
 
@@ -158,8 +160,10 @@ def _shared_hybrid_schema(model: dict[str, Any]) -> None:
         fields = variant.get("then", {}).get("properties", {})
         descriptor = fields.get("descriptor", {})
         for clause in descriptor.get("allOf", ()):
-            cases = clause.get("if", {}).get("oneOf", ())
-            if any(case["properties"]["type"]["const"] == "hybrid" for case in cases):
+            if (
+                "if" in clause
+                and "hybrid" in clause["if"]["properties"]["type"]["enum"]
+            ):
                 children = clause["then"]["properties"]["list"]
                 children["items"] = _allow_reference(children["items"], "descriptor")
 
@@ -206,12 +210,11 @@ def _with_defaults(
         pointer = f"{ref}/allOf/{index}"
         if "if" in clause:
             condition = clause["if"]
-            cases = condition["oneOf"]
-            flag = next(iter(cases[0]["properties"]))
+            flag = next(iter(condition["properties"]))
             if flag in defaults:
-                tags = [case["properties"][flag]["const"] for case in cases]
+                tags = condition["properties"][flag]["enum"]
                 condition = {
-                    "properties": {flag: {"enum": tags}},
+                    **condition,
                     "required": [] if defaults[flag] in tags else [flag],
                 }
             conditions.append(
@@ -234,7 +237,6 @@ def _with_defaults(
             conditions.append({"$ref": pointer})
     if conditions:
         result["allOf"] = conditions
-        _normalize_default_variant_clauses(result)
     return result
 
 
@@ -272,6 +274,8 @@ def _model_selector(
     return {
         "type": "object",
         "properties": {"preset": {"$ref": "#/$defs/model_preset_name"}},
+        "patternProperties": {"^_": {}},
+        "unevaluatedProperties": False,
         **_when_preset(choices, fallback),
     }
 
@@ -295,8 +299,6 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
     # Task settings on a child apply only to the unique learned term.
     terms["items"].update(
         {
-            "patternProperties": {"^_": {}},
-            "unevaluatedProperties": False,
             "if": {"required": ["descriptor"]},
             "then": {
                 "properties": {key: model["properties"][key] for key in TASK_OPTIONS}
@@ -357,10 +359,12 @@ def with_model_presets(
         Schema accepting presets and partial overrides alongside ordinary inputs.
     """
     model = schema["properties"]["model"]
+    # A model selector also evaluates the preset and inherited fields.
+    # Check unknown fields on the selector, after those choices are made.
     base = {
         key: value
         for key, value in model_schema.items()
-        if key not in ("$schema", "$id", "title")
+        if key not in ("patternProperties", "unevaluatedProperties")
     }
     reserved = {"pattern": _name_pattern([RANDOM_HEAD])}
     base["properties"]["type_map"].update(
@@ -449,6 +453,14 @@ def with_model_presets(
     shared = {
         name: _allow_reference({"type": "object"}, name) for name in SHARED_COMPONENTS
     }
-    fallback = {"properties": {**plain["properties"], **shared}, "allOf": variants}
+    inherited_fields = {
+        name: {}
+        for clause in base["allOf"]
+        for name in clause.get("then", {}).get("properties", {})
+    }
+    fallback = {
+        "properties": {**inherited_fields, **plain["properties"], **shared},
+        "allOf": variants,
+    }
     model.update(_when_preset(inherited, fallback))
     return schema

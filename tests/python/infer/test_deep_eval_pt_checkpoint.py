@@ -15,9 +15,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.branches import (
-    resolve_checkpoint_head,
-)
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -54,6 +51,9 @@ from deepmd.infer.graph.neighbors import (
 )
 from deepmd.infer.session.torch import (
     InferenceSession,
+)
+from deepmd.options import (
+    resolve_checkpoint_head,
 )
 
 from ...cases.paths import (

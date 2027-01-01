@@ -14,10 +14,6 @@ import torch
 from deepmd.checkpoint.definition import (
     restore_definition,
 )
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-    CheckpointHead,
-)
 from deepmd.config.factory import (
     ModelFactory,
     prepare_model_config,
@@ -43,6 +39,10 @@ from deepmd.execution.checkpoint import (
 )
 from deepmd.execution.programs.archive import (
     read_archive,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+    CheckpointHead,
 )
 from deepmd.pretrained import (
     is_portable_model,

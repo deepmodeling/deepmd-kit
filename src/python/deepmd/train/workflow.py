@@ -21,14 +21,6 @@ from typing import (
     Any,
 )
 
-from deepmd.config.compat import (
-    migrate_training_input,
-    training_model,
-)
-from deepmd.config.input import (
-    j_loader,
-    normalize,
-)
 from deepmd.config.presets import (
     resolve_model_input,
 )
@@ -38,6 +30,13 @@ from deepmd.config.training import (
 from deepmd.execution.checkpoint import (
     apply_pt_checkpoint_defaults,
     normalize_pt_model_params,
+)
+from deepmd.options import (
+    read_json,
+)
+from deepmd.train.input import (
+    check_model_overrides,
+    normalize,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -92,55 +91,58 @@ def resolve_training(
         initializing=mode == "init",
         finetuning=mode == "finetune",
     )
-    config = deepcopy(config)
+    if not isinstance(config, dict):
+        raise ValueError("Training requires a JSON object.")
+    config = config.copy()
     inherited = mode == "init" and use_pretrain_script
     restarting = mode == "restart"
-    recorded = shared_links = finetune_links = None
+    model = config.get("model", {} if inherited else None)
+    if not isinstance(model, dict):
+        raise ValueError(
+            "Training requires a model section. Provide model.type_map or a model preset."
+        )
+    recorded = source.model_defaults(model) if restarting else None
+    requested, shared_links = resolve_model_input(model, recorded=recorded)
+    finetune_links = None
     if inherited:
         if not source.model_params:
             raise ValueError(
                 f"Cannot use --use-pretrain-script without model parameters "
                 f"in '{source.path}'."
             )
-        shared_links = source.shared_links
-        # Expanded checkpoints can depend on the input references for
-        # sharing groups and levels omitted from the recorded definition.
-        model = config.get("model")
-        if shared_links is None and isinstance(model, dict) and "model_dict" in model:
-            _, shared_links = resolve_model_input(model)
+        # Expanded checkpoints can omit links supplied by the input.
+        if source.shared_links is not None:
+            shared_links = source.shared_links
         config["model"] = normalize_pt_model_params(deepcopy(source.model_params))
-    else:
-        model = training_model(config)
-        if restarting:
-            recorded = source.model_defaults(model)
-        config["model"], shared_links = resolve_model_input(model, recorded=recorded)
-        if mode == "finetune":
-            from deepmd.train.prepare.inheritance import (
-                get_finetune_rules,
-            )
+    elif mode == "finetune":
+        from deepmd.train.prepare.inheritance import (
+            get_finetune_rules,
+        )
 
-            config["model"], finetune_links = get_finetune_rules(
-                source,
-                config["model"],
-                model_branch=model_branch,
-                change_model_params=use_pretrain_script,
-                shared_links=shared_links,
-                preserve_descriptor_task=preserve_descriptor_task,
-            )
-        elif source is not None:
-            defaults = (
-                recorded if restarting else source.model_defaults(config["model"])
-            )
-            apply_pt_checkpoint_defaults(config["model"], defaults, restart=restarting)
-            if restarting and not shared_links:
-                shared_links = source.shared_links
+        config["model"], finetune_links = get_finetune_rules(
+            source,
+            requested,
+            model_branch=model_branch,
+            change_model_params=use_pretrain_script,
+            shared_links=shared_links,
+            preserve_descriptor_task=preserve_descriptor_task,
+        )
+    elif source is not None:
+        defaults = recorded if restarting else source.model_defaults(requested)
+        config["model"] = deepcopy(requested)
+        apply_pt_checkpoint_defaults(config["model"], defaults, restart=restarting)
+        if restarting and not shared_links:
+            shared_links = source.shared_links
+    else:
+        config["model"] = requested
+    if use_pretrain_script:
+        check_model_overrides(requested, config["model"])
 
     bias_files: set[str] = set()
-    config = migrate_training_input(config, recorded=recorded, bias_files=bias_files)
     require_learning_rate(config)
     config = normalize(
         config,
-        multi_task="model_dict" in config["model"],
+        bias_files=bias_files,
         pretrained=source is not None,
         recorded=recorded,
     )
@@ -199,7 +201,7 @@ def train(
     Parameters
     ----------
     input_file : str
-        Path to a JSON or YAML training input.
+        Path to a JSON training input.
     init_model : str or None
         Path to a checkpoint used to initialize weights.
     restart : str or None
@@ -231,7 +233,7 @@ def train(
             restart_model=restart,
             finetune_model=finetune,
         ),
-        config=j_loader(input_file),
+        config=read_json(input_file),
         model_branch=model_branch,
         use_pretrain_script=use_pretrain_script,
         skip_neighbor_stat=skip_neighbor_stat,

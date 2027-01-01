@@ -12,9 +12,6 @@ import pytest
 from deepmd.cli.neighbor_stat import (
     neighbor_stat,
 )
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.data.sources import (
     DataSelection,
 )
@@ -26,6 +23,9 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
+)
+from deepmd.train.input import (
+    normalize,
 )
 
 

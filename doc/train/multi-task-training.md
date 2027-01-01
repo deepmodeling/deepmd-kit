@@ -83,6 +83,6 @@ See the [single-task fields](train-input.rst) for settings shared with an ordina
 
 ```{eval-rst}
 .. dargs::
-   :module: deepmd.config.input
+   :module: deepmd.cli.doc
    :func: gen_args_multi_task
 ```

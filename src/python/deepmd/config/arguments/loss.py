@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Loss functions and their target weights."""
 
-from copy import (
-    deepcopy,
-)
 from typing import (
     Any,
 )
@@ -537,8 +534,3 @@ def loss_args(*, multi_task: bool = False) -> Argument:
         optional=True,
         doc=doc_loss,
     )
-
-
-def default_loss_config() -> dict[str, Any]:
-    """Return an independent normalized configuration for the default ``ener`` loss."""
-    return deepcopy(loss_args().normalize_value({}))

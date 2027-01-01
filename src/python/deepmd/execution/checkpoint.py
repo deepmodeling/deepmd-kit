@@ -19,20 +19,17 @@ from typing import (
     NamedTuple,
 )
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-    CheckpointHead,
-    resolve_checkpoint_head,
-)
-from deepmd.config.compat import (
-    drop_inert_checkpoint_options,
-)
 from deepmd.config.model import (
     fitting_output_kind,
     resolve_spin_protection,
 )
 from deepmd.config.multi_task import (
     split_shared_reference,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+    CheckpointHead,
+    resolve_checkpoint_head,
 )
 
 log = logging.getLogger(__name__)
@@ -140,8 +137,7 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
             raise ValueError(
                 f"Expected a dictionary of model branches in '{filename}'."
             )
-        drop_inert_checkpoint_options(params)
-        decode_definitions(branches, extra.get("model_version", 3))
+        decode_definitions(params, extra.get("model_version", 3))
         frozen = {name for name, cfg in branches.items() if cfg.get("type") == "frozen"}
 
     return project_checkpoint_state(

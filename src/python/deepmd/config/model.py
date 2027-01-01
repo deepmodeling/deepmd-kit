@@ -181,8 +181,10 @@ def _check_floor(options: dict, field: str) -> None:
 
 
 def validate_model_input(data: dict) -> None:
-    """Check user-supplied type orders and normalization floors before binding."""
+    """Check user-supplied settings on the model and each constituent term."""
     for part in (data, *data.get("models", ())):
+        if "lora" in part:
+            raise NotImplementedError("`lora` is not supported.")
         if "type_map" in part:
             validate_type_map(part["type_map"])
         _check_floor(part, "data_stat_protect")
@@ -340,7 +342,7 @@ def validate_linear_model(data: dict) -> None:
                 "`bridging_method` is not supported on a linear_ener sub-model. "
                 "Add an `inner_potential` child to the composition."
             )
-        for option in ("lora", *LINEAR_PARENT_OPTIONS):
+        for option in LINEAR_PARENT_OPTIONS:
             if child.get(option) is not None:
                 raise NotImplementedError(
                     f"`{option}` is not supported on a linear_ener sub-model."

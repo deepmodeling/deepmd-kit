@@ -20,6 +20,9 @@ def test_training_input_json(
     if multi_task:
         args.append("--multi-task")
     main(args)
-    fields = {arg["name"]: arg for arg in json.loads(capsys.readouterr().out)}
+    reference = capsys.readouterr().out
+    assert "numb_steps" in reference and "num_steps" not in reference
+    assert "momentum" in reference and "muon_momentum" not in reference
+    fields = {arg["name"]: arg for arg in json.loads(reference)}
     assert ("model_dict" in fields["model"]["sub_fields"]) == multi_task
     assert ("data_dict" in fields["training"]["sub_fields"]) == multi_task

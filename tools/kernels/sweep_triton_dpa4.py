@@ -231,15 +231,15 @@ _TRAINING_SWEEPS = {
 
 def _checkpoint_shapes(filename: str) -> list[SweepShape]:
     """Recover shape-defining tables and priors before releasing the CPU weights."""
-    from deepmd.config.branches import (
-        DEFAULT_TASK_KEY,
-    )
     from deepmd.execution.bindings.factory import (
         get_model,
     )
     from deepmd.execution.checkpoint import (
         checkpoint_model_params,
         load_model_state,
+    )
+    from deepmd.options import (
+        DEFAULT_TASK_KEY,
     )
 
     state = load_model_state(filename)

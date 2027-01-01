@@ -33,14 +33,14 @@ if TYPE_CHECKING:
     from deepmd.batch_size import (
         AutoBatchSize,
     )
-    from deepmd.config.branches import (
-        CheckpointHead,
-    )
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
     from deepmd.infer.session.base import (
         ModelEvaluator,
+    )
+    from deepmd.options import (
+        CheckpointHead,
     )
 
     ModelInput = str | PathLike[str] | BaseModel | torch.nn.Module | dict[str, Any]

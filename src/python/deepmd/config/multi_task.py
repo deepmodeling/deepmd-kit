@@ -19,8 +19,8 @@ from typing import (
     NamedTuple,
 )
 
-from deepmd.config.branches import (
-    is_reserved_task,
+from deepmd.options import (
+    validate_tasks,
 )
 
 # References to a component in ``shared_dict`` bind its parameters across
@@ -63,6 +63,14 @@ class SharedReference(NamedTuple):
                 f"index {self.index}."
             )
         return children[self.index]
+
+    def assign(self, tasks: dict[str, Any], value: Any) -> None:
+        """Set the component or reference at this task's declared position."""
+        branch = tasks[self.task]
+        if self.index is None:
+            branch[self.field] = value
+        else:
+            branch[self.field]["list"][self.index] = value
 
     def link(self) -> dict[str, Any]:
         """Encode the component location and sharing level for the model state."""
@@ -171,23 +179,12 @@ def parse_shared_type(name: str) -> tuple[str, int | None]:
     raise ValueError(f"Unknown shared component {name!r}.")
 
 
-def validate_tasks(branches: Any) -> None:
-    """Task names become keys in the model state and must be unambiguous."""
-    if not isinstance(branches, dict) or not branches:
-        raise ValueError("model.model_dict must be a nonempty mapping of tasks.")
-    for task, branch in branches.items():
-        if not isinstance(task, str) or not task or "." in task:
-            raise ValueError(
-                f"model.model_dict requires nonempty task names without dots, got {task!r}."
-            )
-        if is_reserved_task(task):
-            raise ValueError("The task name 'RANDOM' is reserved for fine-tuning.")
-        if not isinstance(branch, dict):
-            raise ValueError(f"model.model_dict.{task} must be a mapping.")
-
-
 def task_models(model_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Resolve defaults into independent branches, including YAML aliases."""
+    """Resolve task ownership and aliases without loading any model resources."""
+    from deepmd.config.model import (
+        resolve_task_options,
+    )
+
     branches = model_config["model_dict"]
     validate_tasks(branches)
     defaults = {
@@ -195,7 +192,10 @@ def task_models(model_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for key, value in model_config.items()
         if key not in ("model_dict", "shared_dict")
     }
-    return {task: deepcopy(defaults | branch) for task, branch in branches.items()}
+    tasks = {task: deepcopy(defaults | branch) for task, branch in branches.items()}
+    for model in tasks.values():
+        resolve_task_options(model)
+    return tasks
 
 
 def preprocess_shared_params(
@@ -247,12 +247,7 @@ def preprocess_shared_params(
                 "missing from shared_dict."
             )
         for ref in references:
-            branch = branches[ref.task]
-            value = deepcopy(shared_dict[name])
-            if ref.index is None:
-                branch[field] = value
-            else:
-                branch[field]["list"][ref.index] = value
+            ref.assign(branches, deepcopy(shared_dict[name]))
         if field not in SHARED_COMPONENTS:
             continue
         levels = (0,)

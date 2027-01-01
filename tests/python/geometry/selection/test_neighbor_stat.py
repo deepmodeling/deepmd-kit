@@ -18,9 +18,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
@@ -35,6 +32,9 @@ from deepmd.dpmodel.neighbor.update_sel import (
 )
 from deepmd.execution.neighbor.statistics import NeighborStat as DeviceStat
 from deepmd.execution.neighbor.statistics import UpdateSel as DeviceUpdateSel
+from deepmd.train.input import (
+    normalize,
+)
 
 from .neighbor_batches import (
     SKEW_CELL,

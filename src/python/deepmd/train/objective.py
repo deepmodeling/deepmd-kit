@@ -12,9 +12,6 @@ from typing import (
 
 import torch
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
@@ -27,6 +24,9 @@ from deepmd.execution.runtime import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
 )
 
 if TYPE_CHECKING:

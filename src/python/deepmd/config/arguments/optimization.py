@@ -12,7 +12,6 @@ from dargs import (
 
 from deepmd.config.learning_rate import (
     WSD_DECAY_TYPES,
-    training_stop_lr,
     validate_exp_decay,
     validate_lr_options,
     validate_wsd_decay,
@@ -22,41 +21,26 @@ from deepmd.config.optimization import (
     validate_update_coefficients,
 )
 
-from .plugin import (
-    ArgsPlugin,
-    ComponentVariant,
-)
-
-lr_args_plugin = ArgsPlugin()
-
 
 def _check_lr_args(data: dict[str, Any]) -> bool:
     """Check the supplied fields without deriving a step count or mutating input."""
     target = validate_lr_options(
         start_lr=data.get("start_lr"),
-        stop_lr=training_stop_lr(data),
-        stop_lr_ratio=data.get("stop_lr_ratio"),
-        warmup_steps=data.get("warmup_steps", 0),
-        warmup_ratio=data.get("warmup_ratio"),
-        warmup_start_factor=data.get("warmup_start_factor", 0.0),
+        stop_lr=data["stop_lr"],
+        stop_lr_ratio=data["stop_lr_ratio"],
+        warmup_steps=data["warmup_steps"],
+        warmup_ratio=data["warmup_ratio"],
+        warmup_start_factor=data["warmup_start_factor"],
     )
-    kind = data.get("type", "exp")
+    kind = data["type"]
     if kind == "exp":
-        validate_exp_decay(data.get("decay_steps", 5000), data.get("decay_rate"))
+        validate_exp_decay(data["decay_steps"], data["decay_rate"])
     elif kind == "wsd":
-        validate_wsd_decay(
-            target,
-            data.get("decay_phase_ratio", 0.1),
-            data.get("decay_type", "inverse_linear"),
-        )
+        validate_wsd_decay(target, data["decay_phase_ratio"], data["decay_type"])
     return True
 
 
-@lr_args_plugin.register(
-    "exp",
-    doc="After warmup, multiply the learning rate by a constant factor per interval.",
-)
-def learning_rate_exp() -> list[Argument]:
+def _exponential_fields() -> list[Argument]:
     doc_decay_steps = (
         "Number of steps per decay interval. Let D be the number of steps "
         "after warmup. If ``decay_rate`` is omitted and the interval is at least D, "
@@ -86,20 +70,7 @@ def learning_rate_exp() -> list[Argument]:
     ]
 
 
-@lr_args_plugin.register(
-    "cosine",
-    doc="After warmup, follow a half cosine from ``start_lr`` to the target rate.",
-)
-def learning_rate_cosine() -> list[Argument]:
-    return []
-
-
-@lr_args_plugin.register(
-    "wsd",
-    doc="After warmup, keep the learning rate at ``start_lr`` until the final "
-    "decay phase. Choose a positive target rate.",
-)
-def learning_rate_wsd() -> list[Argument]:
+def _wsd_fields() -> list[Argument]:
     doc_decay_phase_ratio = (
         "Fraction of all training steps used for decay, in (0, 1]. The decay "
         "phase lasts at least one step and at most the steps remaining after warmup."
@@ -121,14 +92,6 @@ def learning_rate_wsd() -> list[Argument]:
             doc=f"Decay rule for the final phase. Choose from {options}.",
         ),
     ]
-
-
-def learning_rate_variant_type_args() -> Variant:
-    return ComponentVariant(
-        lr_args_plugin,
-        default_tag="exp",
-        doc="Learning rate schedule after warmup.",
-    )
 
 
 def learning_rate_args(fold_subdoc: bool = False) -> Argument:
@@ -199,11 +162,37 @@ def learning_rate_args(fold_subdoc: bool = False) -> Argument:
         ),
     ]
 
+    schedule = Variant(
+        "type",
+        [
+            Argument(
+                "exp",
+                dict,
+                _exponential_fields(),
+                doc="After warmup, multiply the learning rate by a constant factor per interval.",
+            ),
+            Argument(
+                "cosine",
+                dict,
+                doc="After warmup, follow a half cosine from ``start_lr`` to the target rate.",
+            ),
+            Argument(
+                "wsd",
+                dict,
+                _wsd_fields(),
+                doc="After warmup, keep the learning rate at ``start_lr`` until the final "
+                "decay phase. Choose a positive target rate.",
+            ),
+        ],
+        optional=True,
+        default_tag="exp",
+        doc="Learning rate schedule after warmup.",
+    )
     return Argument(
         "learning_rate",
         dict,
         common_args,
-        [learning_rate_variant_type_args()],
+        [schedule],
         doc=doc_lr,
         fold_subdoc=fold_subdoc,
         extra_check=_check_lr_args,
@@ -324,11 +313,10 @@ def _muon_arguments() -> list[Argument]:
     ]
 
 
-def _check_optimizer(choice: Argument, data: dict[str, Any]) -> bool:
-    """Validate a complete set of coefficients, including omitted defaults."""
-    data = choice.normalize_value(data)
+def _check_optimizer(data: dict[str, Any]) -> bool:
+    """Check coefficients after the selected optimizer supplies its defaults."""
     betas = (data["adam_beta1"], data["adam_beta2"])
-    if choice.name == "HybridMuon":
+    if data["type"] == "HybridMuon":
         validate_update_coefficients(
             momentum=data["momentum"],
             weight_decay=data["weight_decay"],
@@ -382,7 +370,7 @@ def optimizer_args(fold_subdoc: bool = False) -> Argument:
         [optimizer],
         optional=True,
         default={"type": optimizer.default_tag},
-        extra_check=lambda data: _check_optimizer(optimizer.get_choice(data), data),
+        extra_check=_check_optimizer,
         doc="The optimizer definition.",
         fold_subdoc=fold_subdoc,
     )

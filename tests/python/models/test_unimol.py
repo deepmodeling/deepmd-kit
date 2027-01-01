@@ -12,9 +12,6 @@ import numpy as np
 import torch
 
 from deepmd.config.factory import get_model as reference_model
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
 from deepmd.dpmodel.model import BaseModel as ReferenceModel
 from deepmd.execution.bindings.atomic_model import (
@@ -43,6 +40,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.export.serialization import (
     export_model_record,
+)
+from deepmd.train.input import (
+    normalize,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,

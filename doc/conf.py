@@ -22,7 +22,7 @@ from pathlib import (
 )
 
 import deepmd
-from deepmd.config.input import (
+from deepmd.cli.doc import (
     gen_preset_doc,
 )
 

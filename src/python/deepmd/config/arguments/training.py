@@ -257,6 +257,15 @@ def training_args(multi_task: bool = False) -> Argument:
             doc=doc_numb_steps,
             alias=STEP_ALIASES,
         ),
+        Argument(
+            "acc_freq",
+            int,
+            optional=True,
+            default=1,
+            extra_check=lambda value: type(value) is int and value == 1,
+            extra_check_errmsg="must be 1",
+            doc="Each process contributes one batch per update attempt. Only 1 is supported.",
+        ),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
         Argument(
             "disp_file", str, optional=True, default="lcurve.out", doc=doc_disp_file

@@ -20,10 +20,6 @@ from typing import (
     Any,
 )
 
-from deepmd.config.branches import (
-    CheckpointHead,
-    resolve_checkpoint_head,
-)
 from deepmd.execution.bindings.records import (
     restore_feature_model,
 )
@@ -68,6 +64,10 @@ from deepmd.infer.graph.program import (
 )
 from deepmd.infer.session.charge_state import (
     ChargeStateFold,
+)
+from deepmd.options import (
+    CheckpointHead,
+    resolve_checkpoint_head,
 )
 
 if TYPE_CHECKING:

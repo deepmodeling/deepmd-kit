@@ -14,9 +14,6 @@ from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
     DPA4_ENERGY_FITTINGS,
 )
-from deepmd.config.branches import (
-    RANDOM_HEAD_DOC,
-)
 from deepmd.config.model import (
     LINEAR_MODEL_TYPES,
     learned_model_defaults,
@@ -45,6 +42,9 @@ from deepmd.dpmodel.neighbor.short_range import (
 )
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
+)
+from deepmd.options import (
+    RANDOM_HEAD_DOC,
 )
 
 from .common import (

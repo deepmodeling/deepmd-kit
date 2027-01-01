@@ -109,8 +109,6 @@ def prepare_model_config(
     # named rows. New definitions must identify each row uniquely.
     if not recorded:
         validate_model_input(data)
-    if data.get("lora") is not None:
-        raise NotImplementedError("`lora` is not supported.")
     return resolve_preset_out_bias_tables(data)
 
 

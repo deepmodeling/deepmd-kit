@@ -14,9 +14,6 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
@@ -42,6 +39,9 @@ from deepmd.dpmodel.stats.cache import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
+)
+from deepmd.train.input import (
+    normalize,
 )
 
 from ...cases.models.dpa4 import (

@@ -35,9 +35,6 @@ from typing import (
 import torch
 import torch.distributed as dist
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.config.training import (
     require_learning_rate,
     task_sampling_mode,
@@ -83,10 +80,16 @@ from deepmd.loggers import (
     log_destinations,
     validate_training_ranks,
 )
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+)
 from deepmd.train.batches import (
     Batch,
     BatchPrefetch,
     to_device,
+)
+from deepmd.train.input import (
+    resolved_input,
 )
 from deepmd.train.objective import (
     TrainingObjective,
@@ -196,7 +199,7 @@ if TYPE_CHECKING:
         TracebackType,
     )
 
-    from deepmd.train.tasks import (
+    from deepmd.train.input import (
         TrainingTaskConfig,
     )
 
@@ -480,6 +483,7 @@ class Trainer:
         )
         self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
+        self._shared_links = bindings.shared_links
         self._run_on_chief(
             partial(self._prepare_outputs, bindings, protected, systems),
             operation="preparing training outputs",
@@ -1133,7 +1137,9 @@ class Trainer:
             if self._resolved_input_path is not None:
                 self._run_on_chief(
                     lambda: Path(self._resolved_input_path).write_text(
-                        json.dumps(self._config, indent=4)
+                        json.dumps(
+                            resolved_input(self._config, self._shared_links), indent=4
+                        )
                     ),
                     operation="writing the training configuration",
                 )

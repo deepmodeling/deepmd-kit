@@ -11,9 +11,6 @@ from pathlib import (
 import numpy as np
 import torch
 
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -22,6 +19,9 @@ from deepmd.execution.bindings.state import (
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.train.input import (
+    normalize,
 )
 from deepmd.train.prepare.finetune import (
     prepare_finetune_layout,

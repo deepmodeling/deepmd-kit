@@ -412,7 +412,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
 
         # === Step 1. Compose each operand block with its branch projection ===
         # Output columns of ``so3_linear_1`` are ordered (operand, frame, channel).
-        weight = to_numpy_array(self.so3_linear_1.degree_weights())
+        weight = to_numpy_array(self.so3_linear_1.weight)
         dtype = weight.dtype
         weight = weight.astype(np.float64).reshape(
             self.lmax + 1, self.channels, 2, n_frames, hidden

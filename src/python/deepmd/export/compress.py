@@ -328,12 +328,6 @@ def _resolve_min_nbor_dist(
 def _measure_min_nbor_dist(
     training_script: str, statistics: type[NeighborStat], output: str
 ) -> float:
-    from deepmd.config.compat import (
-        data_sections,
-    )
-    from deepmd.config.input import (
-        j_loader,
-    )
     from deepmd.config.presets import (
         expand_model_preset,
     )
@@ -343,8 +337,11 @@ def _measure_min_nbor_dist(
     from deepmd.data.sources import (
         DataSelection,
     )
+    from deepmd.options import (
+        read_json,
+    )
 
-    config = data_sections(j_loader(training_script))
+    config = read_json(training_script)
     training = config["training"]
     if "data_dict" in training:
         raise ValueError(

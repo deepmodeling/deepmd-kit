@@ -7,11 +7,11 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.dpmodel.model.spin_model import (
     SpinModel,
+)
+from deepmd.train.input import (
+    normalize,
 )
 
 

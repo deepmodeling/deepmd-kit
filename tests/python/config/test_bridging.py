@@ -8,28 +8,27 @@ from dargs.dargs import (
     ArgumentKeyError,
 )
 
-from deepmd.config.branches import (
-    resolve_task,
-)
 from deepmd.config.bridging import (
     expand_bridging_method,
     resolve_bridging_options,
 )
-from deepmd.config.compat import (
-    drop_retired_window_options,
-    migrate_training_input,
-)
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.config.input import (
-    normalize,
+from deepmd.config.multi_task import (
+    task_models,
 )
 from deepmd.config.presets import (
     resolve_model_input,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
+)
+from deepmd.options import (
+    resolve_task,
+)
+from deepmd.train.input import (
+    normalize,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -212,37 +211,11 @@ _RETIRED_MODEL_WINDOW = {
 }
 
 
-def test_retired_windows_only_matter_for_active_bridges() -> None:
-    model = {**_flag_config(), **_RETIRED_MODEL_WINDOW}
-    config = _training_input(model)
+@pytest.mark.parametrize("method", ["ZBL", "none"])
+def test_retired_windows_are_not_training_fields(method: str) -> None:
+    model = {**_flag_config(), **_RETIRED_MODEL_WINDOW, "bridging_method": method}
     with pytest.raises(ArgumentKeyError, match="bridging_fraction_inner"):
-        normalize(migrate_training_input(config, warning=False))
-    plain = _training_input({**model, "bridging_method": "none"})
-    result = normalize(migrate_training_input(plain, warning=False))
-    assert _RETIRED_MODEL_WINDOW.keys().isdisjoint(result["model"])
-
-
-def test_every_branch_of_a_multi_task_section_is_filtered_on_its_own() -> None:
-    plain = {"type": "dpa4", "bridging_method": "None", **_RETIRED_MODEL_WINDOW}
-    bridged = {**_flag_config(), **_RETIRED_MODEL_WINDOW}
-    config = {"model_dict": {"a": plain, "b": bridged}}
-    original = copy.deepcopy(config)
-    branches = drop_retired_window_options(config)["model_dict"]
-    assert branches["a"] == {"type": "dpa4", "bridging_method": "None"}
-    assert branches["b"] == original["model_dict"]["b"]
-    assert config == original
-
-
-@pytest.mark.parametrize("bridged", [False, True])
-def test_retired_windows_in_compositions(bridged: bool) -> None:
-    plain = {"type": "dpa4", "bridging_method": "None"}
-    sibling = {"type": "inner_potential", "mode": "ZBL"} if bridged else plain
-    child = {**plain, **_RETIRED_MODEL_WINDOW}
-    composition = {"type": "linear_ener", "models": [child, sibling]}
-    original = copy.deepcopy(composition)
-    out = drop_retired_window_options(composition)
-    assert out["models"] == [child if bridged else plain, sibling]
-    assert composition == original
+        normalize(_training_input(model))
 
 
 def test_explicit_bridge_task_settings() -> None:
@@ -260,15 +233,22 @@ def test_explicit_bridge_task_settings() -> None:
             "data_dict": {"task": {"training_data": {"systems": "dataset"}}},
         },
     }
-    normalized = normalize(config, multi_task=True)
+    # Dataset selection reads aliases directly from the input.
+    assert resolve_task(task_models(config["model"]), "alias").name == "task"
+    normalized = normalize(config)
     tasks = normalized["model"]["model_dict"]
     assert resolve_task(tasks, "alias").name == "task"
     assert tasks["task"]["data_stat_nbatch"] == 20
     assert tasks["task"]["finetune_head"] == "source"
-    assert normalize(normalized, multi_task=True) == normalized
+    assert normalize(normalized) == normalized
+    config["learning_rate"] = {"start_lr": 1e-3}
+    source = TrainingSource(
+        "", "finetune", {"model_dict": {"source": tasks["task"]}}, {}
+    )
+    inherited, _ = resolve_training(config, source, use_pretrain_script=True)
+    assert inherited["model"]["model_dict"]["task"] == tasks["task"]
     source = TrainingSource("", "restart", {"model_dict": tasks}, {})
     child.update(data_stat_nbatch=17, model_branch_alias=["target"])
-    config["learning_rate"] = {"start_lr": 1e-3}
     restarted = resolve_training(copy.deepcopy(config), source)[0]["model"][
         "model_dict"
     ]
@@ -276,11 +256,11 @@ def test_explicit_bridge_task_settings() -> None:
     assert restarted["task"]["data_stat_nbatch"] == 17
     model["data_stat_nbatch"] = 10
     with pytest.raises(ValueError, match=r"models\[1\]\.data_stat_nbatch"):
-        normalize(config, multi_task=True)
+        normalize(config)
     del model["data_stat_nbatch"]
     model["finetune_head"] = "other"
     with pytest.raises(ValueError, match=r"models\[1\]\.finetune_head"):
-        normalize(config, multi_task=True)
+        normalize(config)
 
 
 @pytest.mark.parametrize(

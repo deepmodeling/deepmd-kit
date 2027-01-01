@@ -247,10 +247,15 @@ def test_auto_selection_uses_selected_device(
             "fitting_net": {"type": "ener"},
         },
         "training": {
-            "training_data": {"systems": [str(tmp_path / "system")], "batch_size": 1}
+            "numb_steps": 1,
+            "training_data": {"systems": [str(tmp_path / "system")], "batch_size": 1},
         },
+        "learning_rate": {"start_lr": 1e-3},
     }
-    if model_type is not None:
+    config, _ = resolve_training(config)
+    if model_type is None:
+        del config["model"]["type"]
+    else:
         config["model"]["type"] = model_type
     with pytest.raises(ValueError, match="--skip-neighbor-stat"):
         prepare_task_configs(config, compute_neighbor_stats=False)
@@ -296,6 +301,7 @@ def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
     data["full"] = {"training_data": {"systems": ["unopened"], "batch_size": 1}}
     config = {
         "model": {
+            "fitting_net": {"type": "ener"},
             "model_dict": {
                 "estimate": {
                     "type_map": ["H"],
@@ -309,11 +315,13 @@ def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
                     "type_map": ["H"],
                     "descriptor": {"type": "se_e2_a", "rcut": 2.0, "sel": "auto"},
                 },
-            }
+            },
         },
         "loss_dict": {key: {"type": "ener"} for key in data},
-        "training": {"data_dict": data},
+        "training": {"numb_steps": 1, "data_dict": data},
+        "learning_rate": {"start_lr": 1e-3},
     }
+    config, _ = resolve_training(config)
     tasks = prepare_task_configs(config, compute_neighbor_stats=True)
     assert tasks["full"].min_nbor_dist is None
     for key, distance in distances.items():

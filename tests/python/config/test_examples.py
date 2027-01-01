@@ -11,11 +11,11 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.config.input import (
-    j_loader,
-)
 from deepmd.data.config import (
     data_group_configs,
+)
+from deepmd.options import (
+    read_json,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -43,7 +43,7 @@ def test_training_example(
 ) -> None:
     """Resolve each recipe and locate every task's training and validation data."""
     monkeypatch.chdir(EXAMPLES)
-    config = j_loader(path)
+    config = read_json(path)
     tf32 = config["training"].get("enable_tf32", False)
     normalized, _ = resolve_training(config)
     training = normalized["training"]
@@ -84,8 +84,8 @@ def test_explicit_dpa4c_matches_preset() -> None:
         DEVICE,
     )
 
-    preset = j_loader(_QUICKSTART / "dpa4c.json")
-    explicit = j_loader(_QUICKSTART / "dpa4c_explicit.json")
+    preset = read_json(_QUICKSTART / "dpa4c.json")
+    explicit = read_json(_QUICKSTART / "dpa4c_explicit.json")
     assert "preset" not in explicit["model"]
     reference = resolve_training(preset)[0]
     actual = resolve_training(explicit)[0]

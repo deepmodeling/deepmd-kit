@@ -5,12 +5,6 @@ from __future__ import (
     annotations,
 )
 
-from collections.abc import (
-    Mapping,
-)
-from copy import (
-    deepcopy,
-)
 from dataclasses import (
     dataclass,
     field,
@@ -21,17 +15,8 @@ from typing import (
     Any,
 )
 
-from deepmd.config.arguments.loss import (
-    default_loss_config,
-)
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.config.model import (
     DEFAULT_STAT_NBATCH,
-)
-from deepmd.config.training import (
-    check_task_names,
 )
 from deepmd.data.batch import (
     is_reserved_label,
@@ -46,9 +31,6 @@ from deepmd.data.group import (
 from deepmd.data.samples import (
     make_stat_sampler,
 )
-from deepmd.data.sources import (
-    DataSelection,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -62,15 +44,12 @@ from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
     parse_spin_scheme,
 )
-from deepmd.dpmodel.stats.cache import (
-    StatFileSpec,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterable,
-        Iterator,
+        Mapping,
     )
 
     import numpy as np
@@ -90,6 +69,9 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.programs.training import (
         TrainingPlan,
+    )
+    from deepmd.train.input import (
+        TrainingTaskConfig,
     )
     from deepmd.train.loss import (
         Loss,
@@ -130,94 +112,6 @@ class TrainingBindings:
             raise ValueError(
                 "Fine-tuning requires transfer rules from resolve_training."
             )
-
-
-@dataclass(frozen=True)
-class TrainingTaskConfig:
-    """Normalized config view for one training task."""
-
-    key: str
-    model_params: Mapping[str, Any]
-    loss_params: Mapping[str, Any]
-    training_data: DataSelection
-    validation_data: DataSelection | None
-    stat_file_spec: StatFileSpec
-    valid_numb_batch: int
-    min_nbor_dist: float | None = None
-
-    def pair_tables(self) -> Iterator[str]:
-        """Yield files used to construct a switching or linear pair potential."""
-        if "use_srtab" in self.model_params:
-            yield self.model_params["use_srtab"]
-        for term in self.model_params.get("models", ()):
-            if term.get("type") == "pairtab":
-                yield term["tab_file"]
-
-
-def _resolve_task_losses(
-    config: Mapping[str, Any],
-    tasks: Mapping[str, Any],
-    *,
-    named: bool,
-) -> Mapping[str, Mapping[str, Any]]:
-    if named:
-        if "loss_dict" not in config:
-            default = default_loss_config()
-            return {key: deepcopy(default) for key in tasks}
-        losses = config["loss_dict"]
-        check_task_names(tasks, "loss_dict", losses)
-        return losses
-    if "loss" not in config:
-        return {DEFAULT_TASK_KEY: default_loss_config()}
-    loss = config["loss"]
-    if not isinstance(loss, Mapping):
-        raise ValueError("loss must be a mapping.")
-    return {DEFAULT_TASK_KEY: loss}
-
-
-def iter_training_task_configs(
-    config: Mapping[str, Any],
-) -> Iterator[TrainingTaskConfig]:
-    """Yield task configs, treating single-task input as one ``Default`` task."""
-    model_params = config["model"]
-    training_params = config["training"]
-    named = "model_dict" in model_params
-    models = model_params["model_dict"] if named else {DEFAULT_TASK_KEY: model_params}
-    if named:
-        check_task_names(models, "training.data_dict", training_params.get("data_dict"))
-    losses = _resolve_task_losses(config, models, named=named)
-    for task_key, task_model_params in models.items():
-        task_data_params = (
-            training_params["data_dict"][task_key] if named else training_params
-        )
-        scope = f"training.data_dict[{task_key!r}]" if named else "training"
-        if not isinstance(task_data_params, Mapping):
-            raise ValueError(f"{scope} must be a mapping.")
-        training_data_params = task_data_params.get("training_data")
-        if training_data_params is None:
-            raise ValueError(f"{scope}.training_data is required.")
-        loss_params = losses[task_key]
-        if not isinstance(loss_params, Mapping):
-            loss_scope = f"loss_dict[{task_key!r}]" if named else "loss"
-            raise ValueError(f"{loss_scope} must be a mapping.")
-        validation_data_params = task_data_params.get("validation_data")
-        cache = StatFileSpec(
-            task_data_params.get("stat_file"),
-            task_data_params.get("stat_file_mode", StatFileSpec.mode),
-        )
-        yield TrainingTaskConfig(
-            key=task_key,
-            model_params=task_model_params,
-            loss_params=loss_params,
-            training_data=DataSelection(training_data_params),
-            validation_data=(
-                DataSelection(validation_data_params)
-                if validation_data_params is not None
-                else None
-            ),
-            stat_file_spec=cache,
-            valid_numb_batch=_valid_numb_batch(validation_data_params),
-        )
 
 
 @dataclass(eq=False)
@@ -406,9 +300,3 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
         filter_enabled=task.filter_enabled,
         labels=labels,
     )
-
-
-def _valid_numb_batch(validation_data_params: Mapping[str, Any] | None) -> int:
-    if validation_data_params is None:
-        return 1
-    return int(validation_data_params.get("numb_btch", 1))

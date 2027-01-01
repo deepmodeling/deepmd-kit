@@ -19,9 +19,6 @@ from torch.fx.experimental.proxy_tensor import (
 from deepmd.cli.main import (
     main,
 )
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.config.multi_task import (
     preprocess_shared_params,
 )
@@ -73,6 +70,9 @@ from deepmd.export.serialization import (
 )
 from deepmd.infer import (
     DeepPot,
+)
+from deepmd.train.input import (
+    normalize,
 )
 from deepmd.train.prepare.bias import (
     change_bias,

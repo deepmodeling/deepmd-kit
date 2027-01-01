@@ -38,14 +38,14 @@ if TYPE_CHECKING:
     from deepmd.batch_size import (
         AutoBatchSize,
     )
-    from deepmd.config.branches import (
-        CheckpointHead,
-    )
     from deepmd.infer.session import (
         ModelInput,
     )
     from deepmd.infer.session.base import (
         ModelEvaluator,
+    )
+    from deepmd.options import (
+        CheckpointHead,
     )
 
 

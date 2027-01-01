@@ -29,11 +29,11 @@ from typing import (
     Any,
 )
 
-from deepmd.config.branches import (
-    resolve_checkpoint_head,
-)
 from deepmd.dpmodel.elements import (
     sort_element_type,
+)
+from deepmd.options import (
+    resolve_checkpoint_head,
 )
 from deepmd.pretrained import (
     is_portable_model,

@@ -2,6 +2,10 @@
 """Tests for normalized training arguments."""
 
 import copy
+import json
+from pathlib import (
+    Path,
+)
 from typing import (
     Any,
 )
@@ -23,13 +27,6 @@ from deepmd.config.arguments.plugin import (
 from deepmd.config.arguments.training import (
     training_args,
 )
-from deepmd.config.compat import (
-    drop_inert_checkpoint_options,
-    migrate_training_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.config.multi_task import (
     SharedGroup,
     SharedReference,
@@ -44,8 +41,12 @@ from deepmd.config.training import (
 from deepmd.dpmodel.descriptor import (
     BaseDescriptor,
 )
-from deepmd.train.tasks import (
-    iter_training_task_configs,
+from deepmd.options import (
+    read_json,
+)
+from deepmd.train.input import (
+    bind_tasks,
+    normalize,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -83,8 +84,10 @@ def test_amp_schedule() -> None:
         "bf16:1.01",
         True,
     ):
-        with pytest.raises(ValueError, match=r"training\.enable_amp"):
-            normalize({"training": {"enable_amp": invalid}})
+        source = _training_input({"systems": "dataset"})
+        source["training"]["enable_amp"] = invalid
+        with pytest.raises((ValueError, ArgumentError), match="enable_amp"):
+            normalize(source)
 
 
 def test_checkpoint_defaults() -> None:
@@ -153,7 +156,7 @@ def test_task_sampling_requires_multiple_tasks(mode: str) -> None:
         "task_sampling": mode,
     }
     with pytest.raises(ValueError, match="at least two tasks"):
-        normalize(config, multi_task=True)
+        normalize(config)
 
 
 def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
@@ -168,7 +171,7 @@ def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, An
 
 
 def test_multitask_descriptor_defaults() -> None:
-    """YAML aliases preserve sharing links and independent task defaults."""
+    """Explicit links determine sharing even when Python reuses a container."""
     tasks = ("first", "second")
     template = {"type_map": ["H"], "descriptor": "radial", "fitting_net": {}}
     config = {
@@ -183,13 +186,13 @@ def test_multitask_descriptor_defaults() -> None:
     }
     config["model"], links = preprocess_shared_params(config["model"])
     assert [ref.task for ref in links["radial"].links] == list(tasks)
-    models = normalize(config, multi_task=True)["model"]["model_dict"]
+    models = normalize(config)["model"]["model_dict"]
     models["first"]["descriptor"]["exclude_types"].append([0, 0])
     second = models["second"]["descriptor"]
     assert second["exclude_types"] == []
     assert BaseDescriptor(ntypes=1, **second).get_ntypes() == 1
 
-    # YAML aliases share containers, but the model type determines each head.
+    # The model type determines the head of each shared Python dictionary.
     first, second = config["model"]["model_dict"].values()
     first.update(type="dpa4", descriptor={"type": "dpa4"})
     second["fitting_net"] = first["fitting_net"]
@@ -197,46 +200,52 @@ def test_multitask_descriptor_defaults() -> None:
         config["model"]["model_dict"] = {
             key: config["model"]["model_dict"][key] for key in order
         }
-        models = normalize(config, multi_task=True)["model"]["model_dict"]
+        models = normalize(config)["model"]["model_dict"]
         assert models["first"]["fitting_net"]["type"] == "dpa4_ener"
         assert models["second"]["fitting_net"]["type"] == "ener"
     assert first["fitting_net"] == {}
     first["model_branch_alias"] = ["second"]
     with pytest.raises(ValueError, match="already belongs"):
-        normalize(config, multi_task=True)
+        normalize(config)
 
 
-def test_stored_dpa4_input_preserves_training_controls() -> None:
-    """Discard inert defaults from saved inputs without changing training precision."""
-    defaults = {
-        "data_stat_full": False,
-        "srtab_add_bias": True,
-        "use_compile": False,
-        "enable_tf32": True,
-        "lora": None,
-    }
-    source = _training_input({"systems": "dataset"})
-    source["model"].update(type="dpa4", descriptor={"type": "dpa4"}, **defaults)
-    source["training"].update(acc_freq=1, enable_tf32=False)
+def test_training_input_and_checkpoint_precision(tmp_path: Path) -> None:
+    """An archived execution option is invalid in a training definition."""
+    import torch
 
-    normalized = normalize(source)
-    assert defaults.keys().isdisjoint(normalized["model"])
-    assert "acc_freq" not in normalized["training"]
-    assert normalized["training"]["enable_tf32"] is False
+    from deepmd.execution.checkpoint import (
+        read_checkpoint,
+    )
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
+    )
 
-    source["model"]["enable_tf32"] = False
-    source["training"]["enable_tf32"] = True
-    with pytest.raises(ArgumentKeyError, match="enable_tf32"):
-        normalize(source)
+    data = _training_input({"systems": "dataset"})
+    data["model"].update(type="dpa4", descriptor={"type": "dpa4", "use_amp": False})
+    data["training"].update(enable_tf32=False, enable_amp="bf16")
+    data["learning_rate"] = {"start_lr": 1e-3}
+    with pytest.raises(ArgumentKeyError, match="use_amp"):
+        normalize(data)
 
-    drop_inert_checkpoint_options(source["model"])
-    inherited = normalize(source)
-    assert inherited["model"] == normalized["model"]
-    assert inherited["training"]["enable_tf32"] is True
-
-    source["training"]["acc_freq"] = 2
-    with pytest.raises(ArgumentKeyError, match="acc_freq"):
-        normalize(source)
+    model = copy.deepcopy(data["model"])
+    model.update(use_compile=False, enable_tf32=True, data_stat_full=False, lora=None)
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"_extra_state": {"model_params": model}}, checkpoint)
+    state, _ = read_checkpoint(str(checkpoint))
+    archived = state["_extra_state"]["model_params"]
+    for mode in ("init", "finetune"):
+        source = TrainingSource(str(checkpoint), mode, archived, state)
+        with pytest.raises(ArgumentKeyError, match="use_amp"):
+            resolve_training(data, source, use_pretrain_script=True)
+    del data["model"]["descriptor"]["use_amp"]
+    assert archived == data["model"]
+    settings = normalize(data)["training"]
+    assert settings["enable_tf32"] is False
+    assert settings["enable_amp"] == "bf16"
+    model["lora"] = {"rank": 2}
+    torch.save({"_extra_state": {"model_params": model}}, checkpoint)
+    with pytest.raises(ValueError, match="LoRA"):
+        read_checkpoint(str(checkpoint))
 
 
 @pytest.mark.parametrize(
@@ -261,27 +270,59 @@ def test_optimizer_round_trip(
     assert normalize({**source, "validating": {}}) == normalized
 
 
-def test_optimizer_defaults_and_training_overrides() -> None:
-    """Explicit optimizer settings survive input migration and normalization."""
+def test_training_sections_own_their_settings() -> None:
     source = _training_input({"systems": "dataset"})
-    defaults = normalize(source)["optimizer"]
-    assert defaults == {
+    source["learning_rate"] = {"start_lr": 1e-3}
+    assert resolve_training(source)[0]["optimizer"] == {
         "type": "Adam",
         "adam_beta1": 0.9,
         "adam_beta2": 0.999,
         "adam_eps": 1e-8,
         "weight_decay": 0.0,
     }
-    source["optimizer"] = {"adam_beta1": 0.8, "adam_eps": 1e-6}
-    source["training"].update(opt_type="AdamW", adam_beta1=0.95)
-    migrated = migrate_training_input(source, warning=False)
-    assert {"opt_type", "adam_beta1"}.isdisjoint(migrated["training"])
-    assert normalize(migrated)["optimizer"] == {
-        **defaults,
-        "type": "AdamW",
-        "adam_beta1": 0.95,
-        "adam_eps": 1e-6,
-    }
+    source["optimizer"] = {"type": "AdamW", "adam_beta1": 0.8}
+    for name, value in (
+        ("opt_type", "Adam"),
+        ("adam_beta1", 0.95),
+        ("warmup_steps", 1),
+        ("systems", "other"),
+    ):
+        training = {**source["training"], name: value}
+        with pytest.raises(ArgumentKeyError, match=name):
+            resolve_training({**source, "training": training})
+
+
+def test_training_aliases_and_conflicts(tmp_path: Path) -> None:
+    source = _training_input({"systems": "dataset"})
+    source["learning_rate"] = {"start_lr": 1e-3}
+    source["training"]["num_steps"] = source["training"].pop("numb_steps")
+    source["optimizer"] = {"type": "HybridMuon", "muon_momentum": 0.7}
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(source))
+    result = resolve_training(read_json(path))[0]
+    assert result == resolve_training(source)[0]
+    assert read_json(path) == source
+    for section, field, alias in (
+        ("training", "numb_steps", "num_steps"),
+        ("optimizer", "momentum", "muon_momentum"),
+    ):
+        value = source[section][alias]
+        assert result[section][field] == value
+        assert alias not in result[section]
+        source[section][field] = value
+        assert resolve_training(source)[0] == result
+        source[section][field] = 0
+        with pytest.raises(ValueError) as error:
+            resolve_training(source)
+        assert f"{section}.{field}" in str(error.value)
+        assert f"{section}.{alias}" in str(error.value)
+        del source[section][field]
+
+    source["optimizer"].update(momentum=0, muon_momentum=0.0)
+    assert resolve_training(source)[0]["optimizer"]["momentum"] == 0
+    source["optimizer"]["muon_momentum"] = False
+    with pytest.raises(ValueError, match=r"optimizer\.muon_momentum"):
+        resolve_training(source)
 
 
 def test_training_coefficients() -> None:
@@ -418,7 +459,8 @@ def test_data_layout_preserves_decay_schedule() -> None:
         for budget in ("stop_batch", "numb_steps"):
             source = _training_input({"systems": "dataset"})
             source["learning_rate"] = rates
-            source["training"] = {"systems": "dataset", budget: 100}
+            del source["training"]["numb_steps"]
+            source["training"][budget] = 100
             config, _ = resolve_training(source)
             options = config["learning_rate"]
             assert options.pop("type") == "exp"
@@ -460,20 +502,6 @@ def test_training_groups_normalize_aliases_without_mutating_input() -> None:
     assert "_comment" not in groups[1]
     assert groups[0]["batch_size"] == groups[1]["batch_size"] == "auto"
     assert [group["prob"] for group in groups] == [0.6, 0.4]
-
-
-def test_legacy_training_data_preserves_sampling_weights() -> None:
-    config = _training_input({"systems": "dataset"})
-    training = config["training"]
-    del training["training_data"]
-    training.update(systems=["a", "b"], sys_prob=[0.8, 0.2])
-    group = normalize(migrate_training_input(config, warning=False))["training"][
-        "training_data"
-    ]
-    assert group["systems"] == ["a", "b"]
-    assert group["sys_probs"] == [0.8, 0.2]
-    assert group["auto_prob"] == "prob_sys_size"
-    assert group["batch_size"] == "auto"
 
 
 @pytest.mark.parametrize(
@@ -529,7 +557,7 @@ def test_named_data_group_error_path() -> None:
         with pytest.raises(
             ArgumentError, match=f"training/data_dict/second/training_data/1.*{field}"
         ):
-            normalize(source, multi_task=True)
+            normalize(source)
 
 
 def test_nested_plugin_defaults() -> None:
@@ -598,7 +626,7 @@ def test_omitted_loss_resolves_independent_energy_defaults(
     expected, _ = resolve_training(explicit)
     assert resolved == expected
 
-    tasks = list(iter_training_task_configs(resolved))
+    tasks = list(bind_tasks(resolved))
     assert [task.key for task in tasks] == list(task_names or ("Default",))
     for task in tasks:
         assert task.loss_params["type"] == "ener"
@@ -658,9 +686,7 @@ def test_explicit_loss_dict_must_still_cover_every_task(
     ):
         cfg = {**copy.deepcopy(base), "loss_dict": bad_loss_dict}
         with pytest.raises(ValueError, match=message):
-            normalize(cfg, multi_task=True)
-        with pytest.raises(ValueError, match=message):
-            list(iter_training_task_configs(cfg))
+            normalize(cfg)
 
 
 @pytest.mark.parametrize(
@@ -696,33 +722,3 @@ def test_missing_training_data_is_diagnosed_upfront(
 
     with pytest.raises(ArgumentKeyError, match=expected_location):
         resolve_training(copy.deepcopy(config))
-    with pytest.raises(ValueError, match="training_data is required"):
-        list(iter_training_task_configs(config))
-
-    # Partial inputs without a learning rate keep normalizing when data is present,
-    # and unchecked normalization still handles fragments without training_data.
-    del config["learning_rate"]
-    unchecked = normalize(
-        copy.deepcopy(config), multi_task=task_names is not None, check=False
-    )
-    if task_names is None:
-        assert unchecked["loss"]["type"] == "ener"
-    else:
-        assert list(unchecked["loss_dict"]) == list(task_names)
-
-
-def test_direct_task_iteration_resolves_omitted_multi_task_losses() -> None:
-    """Direct task iteration resolves independent ener losses for named branches."""
-    config = {
-        "model": {"model_dict": {"first": {}, "second": {}}},
-        "training": {
-            "data_dict": {
-                "first": {"training_data": {"systems": "a"}},
-                "second": {"training_data": {"systems": "b"}},
-            }
-        },
-    }
-    tasks = list(iter_training_task_configs(config))
-    assert [task.key for task in tasks] == ["first", "second"]
-    assert tasks[0].loss_params["type"] == tasks[1].loss_params["type"] == "ener"
-    assert tasks[0].loss_params is not tasks[1].loss_params

@@ -121,7 +121,7 @@ class _AffineMap(NativeOP):
         restore_weights(self, variables, *names)
 
     def serialize(self) -> dict[str, Any]:
-        """Store the plain affine map before any expert or adapter terms."""
+        """Store the base affine map without expert contributions."""
         variables = {"weight": to_numpy_array(self.weight)}
         if self.bias is not None:
             variables["bias"] = to_numpy_array(self.bias)
@@ -409,10 +409,6 @@ class SO3Linear(_AffineMap):
         # === Step 3. Precompute expand_index for weight lookup ===
         set_buffer(self, "expand_index", map_degree_idx(self.lmax))
 
-    def degree_weights(self) -> Any:
-        """Return the effective channel map for each degree."""
-        return self.weight
-
     def call(self, x: Any) -> Any:
         """
         Parameters
@@ -428,7 +424,7 @@ class SO3Linear(_AffineMap):
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
         weight = xp.reshape(
-            xp_asarray_nodetach(xp, self.degree_weights()[...], device=device),
+            xp_asarray_nodetach(xp, self.weight[...], device=device),
             (self.lmax + 1, self.in_channels, self.n_focus, self.out_channels),
         )
         expand_index = xp_asarray_nodetach(xp, self.expand_index, device=device)

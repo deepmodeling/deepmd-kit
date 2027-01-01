@@ -9,6 +9,12 @@ from pathlib import (
     Path,
 )
 
+import pytest
+
+from deepmd.cli.main import (
+    main,
+)
+
 from ...cases.models.dpa4 import (
     single_block_config,
 )
@@ -16,6 +22,15 @@ from ...cases.training.config import (
     _create_small_system,
     minimal_input,
 )
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_training_requires_json(tmp_path: Path) -> None:
+    for suffix in (".yaml", ".notjson"):
+        path = tmp_path / f"input{suffix}"
+        path.write_text("{}")
+        with pytest.raises(ValueError, match=r"\.json input"):
+            main(["train", str(path)])
 
 
 def test_pair_warning_with_default_filters(tmp_path: Path) -> None:

@@ -49,9 +49,6 @@ if TYPE_CHECKING:
 
     import torch
 
-    from deepmd.config.branches import (
-        CheckpointHead,
-    )
     from deepmd.evaluation.dataset import (
         DetailFiles,
         EvaluationSource,
@@ -62,6 +59,9 @@ if TYPE_CHECKING:
     )
     from deepmd.infer.session import (
         ModelInput,
+    )
+    from deepmd.options import (
+        CheckpointHead,
     )
 
 __all__ = [

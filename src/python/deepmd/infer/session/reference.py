@@ -19,10 +19,6 @@ import numpy as np
 from deepmd.batch_size import (
     AutoBatchSize,
 )
-from deepmd.config.branches import (
-    CheckpointHead,
-    resolve_checkpoint_head,
-)
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
 )
@@ -42,6 +38,10 @@ from deepmd.infer.session.base import (
 )
 from deepmd.inspection import (
     observed_types,
+)
+from deepmd.options import (
+    CheckpointHead,
+    resolve_checkpoint_head,
 )
 
 if TYPE_CHECKING:

@@ -29,9 +29,6 @@ import torch.distributed as dist
 from deepmd import (
     sampling_rng,
 )
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.data.batch import (
     next_training_batch,
 )
@@ -54,6 +51,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.metrics.reduction import (
     MetricTotal,
+)
+from deepmd.train.input import (
+    normalize,
 )
 from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
@@ -265,7 +265,7 @@ def test_restart_preserves_spin_elements(
     tasks["second"] = _native_spin_config("dpa4c", [False, True])
     tasks["second"]["type_map"] = ["O", "H"]
     config["training"].update(numb_steps=1, save_freq=1)
-    config = normalize(config, multi_task=True)
+    config = normalize(config)
     Trainer(deepcopy(config)).run()
     checkpoint = str(tmp_path / "model.ckpt-1.pt")
 

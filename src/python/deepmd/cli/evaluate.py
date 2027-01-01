@@ -27,11 +27,11 @@ from .arguments import (
 if TYPE_CHECKING:
     import argparse
 
-    from deepmd.config.branches import (
-        CheckpointHead,
-    )
     from deepmd.data.paths import (
         DatasetFormat,
+    )
+    from deepmd.options import (
+        CheckpointHead,
     )
 
 log = logging.getLogger(__name__)
@@ -71,33 +71,23 @@ def _configured_systems(
     data_task: str | None,
 ) -> tuple[list[str], CheckpointHead]:
     """Resolve relative paths from the working directory used for training."""
-    from deepmd.config.branches import (
-        resolve_task,
-    )
-    from deepmd.config.compat import (
-        data_sections,
-    )
-    from deepmd.config.input import (
-        j_loader,
-    )
-    from deepmd.config.model import (
-        resolve_task_options,
-    )
     from deepmd.config.multi_task import (
         task_models,
     )
     from deepmd.data.sources import (
         DataSelection,
     )
+    from deepmd.options import (
+        read_json,
+        resolve_task,
+    )
 
-    config = data_sections(j_loader(source))
+    config = read_json(source)
     training = config.get("training", {})
     model_head: CheckpointHead = head
     selected = None
     if "data_dict" in training:
         branches = task_models(config["model"])
-        for branch in branches.values():
-            resolve_task_options(branch)
         requested = data_task if data_task is not None else head
         selected = resolve_task(branches, requested)
         training = training["data_dict"].get(selected.name, {})
@@ -256,14 +246,14 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--train-data",
         dest="train_json",
         metavar="INPUT",
-        help="Read training system paths from a JSON or YAML input, relative to "
+        help="Read training system paths from a JSON input, relative to "
         "the working directory. Training batch-size filters do not apply.",
     )
     data.add_argument(
         "--valid-data",
         dest="valid_json",
         metavar="INPUT",
-        help="Read validation system paths from a JSON or YAML input, relative to "
+        help="Read validation system paths from a JSON input, relative to "
         "the working directory. Training batch-size filters do not apply.",
     )
     task_option(test)

@@ -32,13 +32,6 @@ from dargs.dargs import (
 from deepmd.config.arguments.descriptor import (
     descrpt_variant_type_args,
 )
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-    RANDOM_HEAD,
-    is_reserved_task,
-    resolve_task,
-    task_aliases,
-)
 from deepmd.config.factory import (
     resolve_fitting_widths,
 )
@@ -58,6 +51,13 @@ from deepmd.dpmodel.nn.experts import (
 )
 from deepmd.dpmodel.spin import (
     spin_selection,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+    RANDOM_HEAD,
+    is_reserved_task,
+    resolve_task,
+    task_aliases,
 )
 
 if TYPE_CHECKING:

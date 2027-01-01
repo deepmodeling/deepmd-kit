@@ -40,8 +40,7 @@ symbols. A grade such as Nano alone does not establish compatibility.
   all required charges, cells and frame or atomic parameters.
 - For a fixed descriptor set `model.descriptor.trainable` to `false`
   while keeping the fitting trainable. Check the feature comparison in
-  `dp skills read deepmd-finetune references/transfer.md`. Training
-  with LoRA adapters is unsupported.
+  `dp skills read deepmd-finetune references/transfer.md`.
 
 ## Fine-tune one task
 

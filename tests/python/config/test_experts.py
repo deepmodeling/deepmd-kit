@@ -9,14 +9,14 @@ from dargs.dargs import (
     ArgumentTypeError,
 )
 
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.config.presets import (
     expand_model_preset,
 )
 from deepmd.dpmodel.nn.experts import (
     normalize_moe,
+)
+from deepmd.train.input import (
+    normalize,
 )
 
 from ...cases.training.config import (

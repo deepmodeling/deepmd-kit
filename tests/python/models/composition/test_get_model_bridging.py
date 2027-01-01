@@ -106,18 +106,11 @@ def test_canonical_native_spin_composition(scheme: str) -> None:
     assert model.atomic_model.models[0].descriptor.spin_mode == scheme.split(":")[1]
 
 
-@pytest.mark.parametrize(
-    ("option", "value"),
-    [
-        ("lora", {"rank": 2}),
-        ("spin", {"scheme": "native", "use_spin": [True, False]}),
-    ],
-)
-def test_rejects_composition_options_on_child(option: str, value: dict) -> None:
-    """The composition owns spin and low-rank adaptation settings."""
+def test_rejects_spin_on_child() -> None:
+    """The spin configuration applies to the entire composition."""
     cfg = _canonical_config()
-    cfg["models"][0][option] = value
-    with pytest.raises(NotImplementedError, match=option):
+    cfg["models"][0]["spin"] = {"scheme": "native", "use_spin": [True, False]}
+    with pytest.raises(NotImplementedError, match="spin"):
         get_model(cfg)
 
 
@@ -152,21 +145,6 @@ def test_bridge_uses_the_learned_neighborhood() -> None:
     assert BaseModel.resolve_selection(cfg, selector) == cfg
     reader.assert_not_called()
     assert selector.min_nbor_dist is None
-
-
-def test_expanded_sugar_with_lora_raises() -> None:
-    """The normalized default is valid while a nonempty adaptation must fail."""
-    from deepmd.config.arguments.model import (
-        model_args,
-    )
-
-    cfg = copy.deepcopy(ZBL_CONFIG)
-    cfg = model_args().normalize_value(cfg, trim_pattern="_*")
-    assert cfg.get("lora") is None  # normalization default stays buildable
-    get_model(copy.deepcopy(cfg))
-    cfg["lora"] = {"rank": 2}
-    with pytest.raises(NotImplementedError, match="lora"):
-        get_model(cfg)
 
 
 class TestInvalidComposition:

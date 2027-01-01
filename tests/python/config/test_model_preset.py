@@ -6,12 +6,6 @@ import logging
 
 import pytest
 
-from deepmd.config.compat import (
-    migrate_training_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.config.multi_task import (
     SharedReference,
     preprocess_shared_params,
@@ -24,6 +18,9 @@ from deepmd.config.presets import (
 )
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
+)
+from deepmd.train.input import (
+    normalize,
 )
 
 from ...cases.training.config import (
@@ -346,7 +343,7 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
         assert branch["fitting_net"]["neuron"] == nano["fitting_net"]["neuron"]
     config = _multi_task_input(processed, {"type": "ener"})
     config["training"]["model_prob"] = {"water_1": 0.5, "water_2": 0.5}
-    normalized = normalize(config, multi_task=True)
+    normalized = normalize(config)
     assert set(normalized["model"]["model_dict"]) == {"water_1", "water_2"}
 
 
@@ -552,8 +549,7 @@ def test_multi_task_shared_settings_match_inline_entries() -> None:
 
     def normalized_branches(model: dict) -> dict:
         config = _multi_task_input(model, {})
-        config = migrate_training_input(config, warning=False)
-        return normalize(config, multi_task=True)["model"]["model_dict"]
+        return normalize(config)["model"]["model_dict"]
 
     shared, shared_links = preprocess("spin", "bias")
     inline, _ = preprocess(spin, bias)
@@ -586,7 +582,7 @@ def test_multi_task_bridging_overrides() -> None:
     assert set(shared_links) == {"descriptor"}
     config = _multi_task_input(processed, {"type": "ener"})
     config["training"]["model_prob"] = dict.fromkeys(processed["model_dict"], 1.0 / 3.0)
-    normalized = normalize(config, multi_task=True)["model"]["model_dict"]
+    normalized = normalize(config)["model"]["model_dict"]
     for key, method in (("default", "nlh"), ("none", "none"), ("zbl", "zbl")):
         assert expanded["model_dict"][key]["bridging_method"] == method
         assert normalized[key]["bridging_method"] == method

@@ -6,7 +6,7 @@ from contextlib import (
     ExitStack,
 )
 
-from deepmd.config.branches import (
+from deepmd.options import (
     RANDOM_HEAD_DOC,
 )
 
@@ -89,7 +89,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     train.add_argument(
         "INPUT",
-        help="Training configuration in JSON or YAML. Run from the directory "
+        help="Training configuration in JSON. Run from the directory "
         "used for relative data paths.",
     )
     source = train.add_mutually_exclusive_group()

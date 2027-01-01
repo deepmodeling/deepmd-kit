@@ -10,16 +10,19 @@ from typing import (
 import pytest
 from dargs.dargs import (
     ArgumentKeyError,
+    ArgumentValueError,
 )
 from jsonschema import (
     Draft202012Validator,
 )
 
+from deepmd.cli.doc import (
+    gen_json_schema,
+)
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.config.input import (
-    gen_json_schema,
+from deepmd.train.input import (
     normalize,
 )
 from deepmd.train.workflow import (
@@ -65,6 +68,13 @@ def test_budget_schema(
     data = _input(model, multi_task)
     training = data["training"]
     training["numb_steps"] = 0
+    for invalid in (True, 2):
+        training["acc_freq"] = invalid
+        assert not validators[multi_task].is_valid(data)
+        with pytest.raises(ArgumentValueError, match="acc_freq"):
+            resolve_training(data)
+    training["acc_freq"] = 1
+    assert resolve_training(data)[0]["training"]["acc_freq"] == 1
     for invalid in (-1, 2, 3, 4, True):
         training["zero_stage"] = invalid
         assert not validators[multi_task].is_valid(data)
@@ -118,6 +128,19 @@ def test_training_group_schema(
     assert not validators[multi_task].is_valid(data)
 
 
+def test_training_sections_reject_misplaced_options(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    data = _input({"preset": "dpa4c-nano-v20261111"})
+    for name, value in (
+        ("opt_type", "Adam"),
+        ("warmup_steps", 1),
+        ("systems", "other"),
+    ):
+        training = {**data["training"], name: value}
+        assert not validators[False].is_valid({**data, "training": training})
+
+
 def test_preset_user_example(validators: dict[bool, Draft202012Validator]) -> None:
     data = _input(
         {
@@ -129,6 +152,7 @@ def test_preset_user_example(validators: dict[bool, Draft202012Validator]) -> No
             "_comment": "that's all",
         }
     )
+    data["$schema"] = "./deepmd.json"
     del data["learning_rate"]
     assert not validators[False].is_valid(data)
     data["learning_rate"] = {
@@ -164,6 +188,7 @@ def test_compact_preset_with_overrides(
         {"preset": "dpa4.5-nano-v20261111\n"},
         {"preset": 42},
         {"descriptor": {"seed": "forty-two"}},
+        {"descriptor": {"use_amp": False}},
         {"descriptor": {"type": "unknown"}},
         {"fitting_net": {"neuron": "wide"}},
         {"fitting_net": {"type": "unknown"}},
@@ -212,6 +237,32 @@ def test_explicit_types_and_aliases(
     _assert_valid(validators[False], data)
     normalized = resolve_training(data)[0]
     assert normalized["model"]["fitting_net"]["type"] == fitting["type"]
+
+
+def test_implicit_component_types_use_the_selected_model(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    model = {
+        "type": "dpa4",
+        "type_map": ["O"],
+        "descriptor": {"rcut": 5.5},
+        "fitting_net": {"seed": 10},
+    }
+    _assert_valid(validators[False], _input(model))
+    model["descriptor"]["use_amp"] = False
+    for target in (
+        model,
+        {"type": "linear_ener", "type_map": ["O"], "weights": "sum", "models": [model]},
+        {
+            "type_map": ["O"],
+            "descriptor": {
+                "type": "hybrid",
+                "list": [{"type": "se_e2_a", "sel": [4], "use_amp": False}],
+            },
+            "fitting_net": {},
+        },
+    ):
+        assert not validators[False].is_valid(_input(target))
 
 
 def test_plain_models_keep_required_fields(

@@ -351,37 +351,6 @@ class SO2Linear(NativeOP):
             )
         return out
 
-    def _order_weights(
-        self, xp: Any = None, device: Any = None
-    ) -> tuple[Array, list[Array]]:
-        """Return the weights of the order ``m = 0`` and of every order ``m > 0``.
-
-        Every reader of the map, the dense assembly, the parity path and the
-        fused kernels, takes the weights from here, so an adapter that changes
-        them (LoRA) reaches all of them.
-
-        Parameters
-        ----------
-        xp : Any, optional
-            The array namespace. When ``None``, both the namespace and device
-            are derived from ``self.weight_m0``.
-        device : Any, optional
-            The target device. ``None`` uses the array namespace default.
-
-        Returns
-        -------
-        tuple[Array, list[Array]]
-            ``weight_m0`` with shape ``(num_in_m0, F*num_out_m0)`` and one
-            weight per order ``m > 0`` with the shape of ``weight_m[i]``.
-        """
-        if xp is None:
-            xp = array_api_compat.array_namespace(self.weight_m0[...])
-            device = array_api_compat.device(self.weight_m0[...])
-        return xp_asarray_nodetach(xp, self.weight_m0[...], device=device), [
-            xp_asarray_nodetach(xp, weight[...], device=device)
-            for weight in self.weight_m
-        ]
-
     def _parity_linear(self, x: Array) -> Array:
         """Apply shared reflection-preserving weights to stacked +/-m rows."""
         xp = array_api_compat.array_namespace(x)
@@ -411,15 +380,20 @@ class SO2Linear(NativeOP):
         Compact parity storage omits the repeated real block of a
         reflection-preserving map. Both signs then use the same matrix.
         """
-        weight_m0, weights_m = self._order_weights(xp, device)
+        weight_m0 = self.weight_m0[...]
         if xp is None:
             xp = array_api_compat.array_namespace(weight_m0)
+            device = array_api_compat.device(weight_m0)
+        weight_m0 = xp_asarray_nodetach(xp, weight_m0, device=device)
         _, rows, _, cols = self._block_diag_slices[0]
         blocks = [xp.reshape(weight_m0, (rows, self.n_focus, cols))]
-        for (_, count), weight in zip(self._m_ranges, weights_m, strict=True):
+        for (_, count), weight in zip(self._m_ranges, self.weight_m, strict=True):
             rows = count * self.in_channels
             cols = count * self.out_channels
-            neg = xp.reshape(weight, (rows, self.n_focus, -1))
+            neg = xp.reshape(
+                xp_asarray_nodetach(xp, weight[...], device=device),
+                (rows, self.n_focus, -1),
+            )
             if self.parity and compact_parity:
                 blocks.append(neg)
                 continue

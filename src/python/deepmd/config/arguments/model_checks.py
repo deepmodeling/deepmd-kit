@@ -6,9 +6,6 @@ from typing import (
     Any,
 )
 
-from deepmd.config.branches import (
-    is_reserved_task,
-)
 from deepmd.config.bridging import (
     bridge_index,
     concise_bridging_options,
@@ -42,6 +39,9 @@ from deepmd.dpmodel.fitting.general_fitting import (
 )
 from deepmd.dpmodel.fitting.property_fitting import (
     check_property_name,
+)
+from deepmd.options import (
+    is_reserved_task,
 )
 
 from .experts import (

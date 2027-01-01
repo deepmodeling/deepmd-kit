@@ -13,14 +13,14 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.bindings.models import (
     NativeSpinEnergyModel,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
 )
 from deepmd.train.run import (
     Trainer,

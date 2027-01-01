@@ -12,11 +12,11 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
 )
 from deepmd.train.run import (
     Trainer,

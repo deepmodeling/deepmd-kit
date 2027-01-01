@@ -17,9 +17,6 @@ from deepmd.checkpoint.definition import (
     MODEL_VERSION,
     record_definition,
 )
-from deepmd.config.branches import (
-    DEFAULT_TASK_KEY,
-)
 from deepmd.config.multi_task import (
     SHARED_COMPONENTS,
     SharedGroup,
@@ -36,6 +33,9 @@ from deepmd.dpmodel.sharing import (
 )
 from deepmd.execution.neighbor.contact_clamp import (
     require_checkpoint_contact_records,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
 )
 
 log = logging.getLogger(__name__)

@@ -1,7 +1,7 @@
 Training input reference
 ========================
 
-Use a JSON or YAML file with :doc:`dp train </cli>`. This page lists the
+Use a JSON file with :doc:`dp train </cli>`. This page lists the
 fields of a single-task input. For the task dictionaries and sharing options,
 see :doc:`multi-task-training`.
 
@@ -30,20 +30,17 @@ Code, add the following mapping to ``.vscode/settings.json``.
      ]
    }
 
-The schema supports model presets and their overrides. Regenerate it when
-you change installations. In the multi-task schema, a task with a local or
-inherited preset validates its overrides and accepts string references for
-shareable entries without checking that the referenced key exists in
-``model.shared_dict``. Without a local or inherited preset, an explicit
-``type: "linear_ener"`` task still checks its composition fields, while
-other task entries check only that they are objects. The schema checks
-each loss in ``loss_dict``. Run ``dp train`` to verify shared components and
-match task names across the model, loss, data and sampling settings. Inspect ``out.json`` after training resolves presets, shared
-references and inherited settings. A schema check cannot verify dataset
-paths, available labels or compatibility with a checkpoint.
+The schema checks the structure of the original input, including model
+presets, overrides and the fields in each loss definition. Regenerate
+it after changing installations. Run ``dp train`` to check shared references,
+match task names, resolve data paths and check any checkpoint used to
+start the run. The trainer checks explicitly supplied model fields even
+when ``--use-pretrain-script`` takes the network definition from a checkpoint.
 
-For an interactive editor, install the optional ``dpgui`` package and run
-``dp gui``.
+Set the optimizer in ``optimizer``, warmup in ``learning_rate`` and training
+precision in ``training.enable_amp``. Use one spelling per field. If two
+spellings specify different values, the trainer reports both paths.
+Inspect ``out.json`` for the effective settings and shared components.
 
 .. _model-presets:
 
@@ -58,5 +55,5 @@ Single-task fields
 ------------------
 
 .. dargs::
-   :module: deepmd.config.input
+   :module: deepmd.cli.doc
    :func: gen_args
