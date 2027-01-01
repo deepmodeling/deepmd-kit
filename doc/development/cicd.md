@@ -175,9 +175,11 @@ containing the unpacked `api-` artifacts from the same attempt. Each CPU
 model group has one independent freezing job. Pass `--programs` to the
 registration check to require the frame, density, tensor, condition,
 spin and exclusion cases. The CPU LAMMPS job reuses those programs and
-merges both host-specific artifacts from the same attempt. The DPA3
-domain programs compile separately from the other host programs.
-Each NVIDIA target produces its own single LAMMPS artifact.
+merges four host-specific artifacts from the same attempt. The DPA-3
+domain programs, lattice ensembles and compressed long-range models
+each compile separately from the remaining host programs. Ordinary
+pair styles use CPU programs. Each NVIDIA target produces one LAMMPS
+artifact for Kokkos with CUDA programs from the same model definitions.
 Each model group includes checksums for its
 programs and numerical references. The producer records the declared
 device, layout, boundary and outputs of each deployment entry.
@@ -188,9 +190,14 @@ native build ID. Linux client jobs check the dynamic loader's initialization
 records for each required executable or plugin and report the loaded
 library digest. The C client, i-PI and the CPU LAMMPS migration test
 use the same trained reference.
-The four-rank C++ client and the CPU LAMMPS plugin both load the same
-periodic pair program. The Kokkos migration case uses a separate CUDA
-program. The plugin builds against its matching host. The LAMMPS and
+The four-rank C++ client, the CPU LAMMPS plugin and its two-rank
+`lammps.submission` retry test load the same periodic pair program.
+The loader checks both ranks of the retry test. The Kokkos migration
+case uses a separate CUDA program. Multi-rank Kokkos simulations share
+two GPUs on one host. The launcher passes MPICH's local rank to LAMMPS
+when no recognized mapping is available.
+
+The plugin builds against its matching host. The LAMMPS and
 i-PI jobs use the same collection and execution checks as the scientific
 suites. A missing migration case, a skipped test or an interrupted host
 process fails the attempt. MPI checks compare the ordered collection

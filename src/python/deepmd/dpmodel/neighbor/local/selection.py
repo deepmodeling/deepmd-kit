@@ -35,6 +35,7 @@ from deepmd.execution.geometry.csr import (
 from deepmd.tensors.array_api import (
     xp_index_iota,
     xp_prefix_sum,
+    xp_scatter_sum,
     xp_take_along_axis,
     xp_take_first_n,
     xp_take_rows,
@@ -513,6 +514,29 @@ def _masked_positions(mask: Array, rows: Array) -> tuple[Array, Array]:
     xp = array_api_compat.array_namespace(mask)
     prefix = xp_prefix_sum(xp.astype(mask, xp.int64))
     return prefix[:-1], xp_take_rows(prefix, rows)
+
+
+def mixed_slot_ranks(
+    graph: NeighborGraph, n_nodes: int, *, preserve_holes: bool = False
+) -> Array:
+    """Return mixed slot ranks in payload order without compacting masked edges.
+
+    Only ranks at valid edges are meaningful. Keeping the input length avoids
+    synchronizing the device for an occupied count during gradient selection.
+    """
+    xp = array_api_compat.array_namespace(graph.edge_index)
+    dst, valid, _, order = _center_order(graph, None)
+    rows = _center_rows(graph, dst, n_nodes)
+    if preserve_holes or (
+        graph.selection is not None and graph.selection.preserve_holes
+    ):
+        position = xp_index_iota(dst)
+    else:
+        position, rows = _masked_positions(valid, rows)
+    rank = position - xp_take_rows(rows, dst)
+    if order is None:
+        return rank
+    return xp_scatter_sum(xp.zeros_like(rank), 0, order, rank)
 
 
 def mixed_slots(

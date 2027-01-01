@@ -161,7 +161,7 @@ def _graph_models(directory: Path) -> None:
 
 
 def _compressed_models(directory: Path) -> None:
-    """Generate the three fixed-state CUDA programs."""
+    """Generate the three fixed-state programs for the target device."""
     for suffix, config in (
         ("", COMPRESSED_CONFIG),
         ("_periodic", _periodic(COMPRESSED_CONFIG)),
@@ -175,12 +175,6 @@ TASKS = {"graph": _graph_models, "compressed": _compressed_models}
 
 
 def main(task: str) -> None:
-    from deepmd.tensors.device import (
-        resolve_device,
-    )
-
-    if task == "compressed" and resolve_device().type != "cuda":
-        raise ValueError("Compressed generation requires a CUDA device")
     TASKS[task](model_dir(create=True))
 
 
@@ -192,6 +186,6 @@ if __name__ == "__main__":
         "--task",
         choices=TASKS,
         required=True,
-        help=("Periodic models use a mesh. Compressed models require a CUDA device."),
+        help="Periodic models use a mesh. Compressed models fix the charge state.",
     )
     main(parser.parse_args().task)

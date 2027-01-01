@@ -205,6 +205,8 @@ def attempt(
                 positions,
                 draws,
                 geometries,
+                charge_spin=batch.inputs.get("charge_spin"),
+                grid=batch.inputs.get("grid"),
             )
         if reduction is not None:
             participating = any(p.grad is not None for p in trainer._step_parameters)

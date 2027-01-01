@@ -16,9 +16,9 @@ import numpy as np
 import torch
 
 from deepmd.dpmodel.conditions.charge_state import (
-    CHARGE_OFFSET,
     CHARGE_TABLE_ROWS,
     MULTIPLICITY_TABLE_ROWS,
+    frame_table_indices,
 )
 from deepmd.dpmodel.definition.precision import (
     DEFAULT_PRECISION,
@@ -551,8 +551,7 @@ def frame_embedding_features(
 ) -> Array:
     """Concatenate the embeddings of each frame's total charge and multiplicity."""
     xp = array_api_compat.array_namespace(charge_spin)
-    charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
-    multiplicity = xp.astype(charge_spin[:, 1], xp.int64)
+    charge, multiplicity = frame_table_indices(charge_spin)
     return xp.concat((charge_embedding(charge), spin_embedding(multiplicity)), axis=-1)
 
 

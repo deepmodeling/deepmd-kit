@@ -10,6 +10,10 @@ from dataclasses import (
 )
 from functools import (
     cached_property,
+    reduce,
+)
+from operator import (
+    or_,
 )
 from typing import (
     TYPE_CHECKING,
@@ -19,15 +23,26 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.composition.evaluation.participation import (
+    condition_banks,
     element_banks,
     learned_contributors,
     learned_neighborhoods,
     parameter_paths,
     response_graphs,
 )
+from deepmd.dpmodel.conditions.charge_state import (
+    canonicalize_charge_spin,
+    frame_table_indices,
+)
+from deepmd.dpmodel.descriptor.representation.backbone import (
+    ProjectedTypeDescriptor,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     apply_pair_exclusion,
     frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.local.selection import (
+    mixed_slot_ranks,
 )
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_indices,
@@ -65,6 +80,21 @@ class _Neighborhood:
     @cached_property
     def leaves(self) -> tuple[tuple[torch.nn.Module, NeighborGraph], ...]:
         return tuple(response_graphs(self.descriptor, self.graph, paired=self.paired))
+
+    @cached_property
+    def layers(self) -> tuple[tuple[torch.Tensor, ...] | None, ...]:
+        """Share the selected layer masks between forward and reverse traversal."""
+        return tuple(
+            descriptor.response_layers(child, self.types)
+            for descriptor, child in self.leaves
+        )
+
+
+def _reached(index: torch.Tensor, valid: torch.Tensor, size: int) -> torch.Tensor:
+    """Collect sites reached by any valid edge, with a sink for masked indices."""
+    reached = valid.new_zeros(size + 1)
+    reached[index.masked_fill(~valid, -1)] = True
+    return reached[:-1]
 
 
 class _Sites:
@@ -266,7 +296,7 @@ class _Sites:
         neighborhood: _Neighborhood,
         responses: torch.Tensor,
         positions: dict[str, torch.Tensor | bool],
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, ...]:
         """Propagate derivatives from observed coordinates to affected energy sites.
 
         An edge reads both endpoints. Each successive message also reads
@@ -274,11 +304,15 @@ class _Sites:
         Magnetic responses can read a local moment without an edge.
         """
         observed = responses.flatten()
-        centers = torch.zeros_like(observed)
-        for descriptor, child in neighborhood.leaves:
-            layers = descriptor.response_layers(child, neighborhood.types)
+        centers = []
+        for (_, child), layers in zip(
+            neighborhood.leaves, neighborhood.layers, strict=True
+        ):
             if layers is None:
-                return self.expand(self.collapse(responses))
+                centers.append(
+                    self.expand(self.collapse(responses)).expand_as(responses)
+                )
+                continue
             src, dst = child.edge_index
             if batch.node_index is not None:
                 src, dst = batch.node_index[src], batch.node_index[dst]
@@ -289,11 +323,9 @@ class _Sites:
             affected = affected.flatten()
             for valid in layers:
                 active = valid & (incident | affected[src])
-                reached = affected.new_zeros(affected.numel() + 1)
-                reached[dst.masked_fill(~active, -1)] = True
-                affected |= reached[:-1]
-            centers |= affected
-        return centers.view_as(responses)
+                affected |= _reached(dst, active, affected.numel())
+            centers.append(affected.view_as(responses))
+        return tuple(centers)
 
 
 class _Selection(NamedTuple):
@@ -302,6 +334,7 @@ class _Selection(NamedTuple):
     value: torch.Tensor
     response: torch.Tensor
     interaction: torch.Tensor | None
+    leaf_responses: tuple[torch.Tensor, ...]
 
 
 class _Dependencies:
@@ -316,6 +349,7 @@ class _Dependencies:
         terms = tuple(learned_contributors(model.atomic_model))
         self.terms = [term for term, _, _ in terms]
         self.variable = any(variable for _, _, variable in terms)
+        self.query_type = len(names) - 1 if model.has_grid() else None
         self.width = len(names) + 1
         self.kinds = 3 if any(term.has_long_range() for term in self.terms) else 2
         self.site_count = self.kinds * self.width * len(terms)
@@ -385,12 +419,21 @@ class _Dependencies:
         selections = []
         for term, component in enumerate(self.terms):
             value, derivative = direct, response
+            leaf_responses = ()
             if batch is not None and atomic_outputs is None:
                 neighborhood = neighborhoods[term]
                 if observed.keys() - {"energy", "atom_energy"}:
-                    derivative = layout.response_centers(
+                    responses = layout.response_centers(
                         batch, neighborhood, response, observed
                     )
+                    derivative = reduce(or_, responses)
+                    # An affine readout differentiates each branch independently.
+                    # A nonlinear readout also reads the other branches' values.
+                    if (
+                        len(responses) > 1
+                        and component.fitting_net._affine_descriptor()
+                    ):
+                        leaf_responses = responses
                 if neighborhood.enabled is not None:
                     active = layout.restore(neighborhood.enabled, batch)
                     varying = layout.switch_centers(
@@ -407,11 +450,11 @@ class _Dependencies:
                     value | response,
                     derivative,
                 )
-            selection = _Selection(value, derivative, interaction)
+            selection = _Selection(value, derivative, interaction, leaf_responses)
             selections.append(selection)
             if not self.count:
                 continue
-            for kind, mask in enumerate(selection):
+            for kind, mask in enumerate(selection[: self.kinds]):
                 if mask is not None:
                     present[term, kind, layout.types.masked_fill(~mask, -1)] = 1
             if term in self.blocks:
@@ -484,6 +527,74 @@ class _Dependencies:
                     parameter.grad = None
 
 
+def _projected_sources(
+    neighborhood: _Neighborhood,
+    leaf: int,
+    batch: BatchGraph,
+    centers: torch.Tensor,
+    masks: _Selection,
+    fitting: torch.nn.Module,
+) -> torch.Tensor:
+    """Follow node updates, then resolve the initial type lookups in graph order."""
+    descriptor, graph = neighborhood.leaves[leaf]
+    types = neighborhood.types
+    layers = neighborhood.layers[leaf]
+    assert layers is not None
+    node_input, blocks = descriptor.type_inputs()
+    selected = centers.flatten()
+    values = (centers & masks.value).flatten()
+    if batch.node_index is not None:
+        selected = selected[batch.node_index]
+        values = values[batch.node_index]
+    src, dst = graph.edge_index
+    active = selected
+    updates = layers[1:] if blocks else layers
+    for valid in reversed(updates):
+        edge = valid & active[dst]
+        active = active | _reached(src, edge, active.numel())
+    if not blocks:
+        return active
+
+    # RepInit and mixed SE read all neighbor types, but only two-sided
+    # embeddings read the center type. The final concatenation is local.
+    reads = active.clone() if node_input else torch.zeros_like(active)
+    if descriptor.concat_output_tebd:
+        # An additive center feature disappears from an affine response.
+        if fitting._affine_descriptor() and masks.interaction is None:
+            if not fitting.needs_vacuum_descriptor():
+                reads |= values
+        else:
+            reads |= selected
+    ranks = None
+    if graph.selection is not None:
+        ranks = mixed_slot_ranks(
+            graph,
+            len(types),
+            preserve_holes=not descriptor.need_sorted_nlist_for_lower(),
+        )
+    for block in blocks:
+        valid, vacant, isolated = block.type_slot_support(graph, types, ranks)
+        valid = valid & active[dst]
+        reads |= _reached(src, valid, active.numel())
+        if vacant is not None:
+            empty = active & vacant
+            frames = frame_id_from_n_node(graph.n_node, n_total=len(types))
+            end = graph.n_node.cumsum(0)
+            # Query grids reserve a type for all vacancies. Each frame
+            # ends in a query site, whereas physical frames use the first atom.
+            vacancy = (
+                end - 1 if graph.selection.vacant_type >= 0 else end - graph.n_node
+            )
+            reads |= _reached(vacancy[frames], empty, active.numel())
+            if not block.type_one_side:
+                reads |= empty
+            if fitting.needs_vacuum_descriptor():
+                reads |= values & isolated
+        if not block.type_one_side:
+            reads |= _reached(dst, valid, active.numel())
+    return reads
+
+
 class _Projection:
     """Trace node reads backward through the selected edges of one evaluation."""
 
@@ -515,9 +626,7 @@ class _Projection:
                 continue
             active = self.sites[radii[:i]]
             edge = self.valid & (self.distance2 < radius**2) & active[self.dst]
-            expanded = active.new_zeros(active.numel() + 1)
-            expanded[self.src.masked_fill(~edge, -1)] = True
-            self.sites[path] = active | expanded[:-1]
+            self.sites[path] = active | _reached(self.src, edge, active.numel())
         selected = self.sites[radii]
         if edge_radius is not None:
             edge = self.valid & (self.distance2 < edge_radius**2) & selected[self.dst]
@@ -528,8 +637,21 @@ class _Projection:
         return selected.view_as(self.centers)
 
 
+class _ConditionPath(NamedTuple):
+    leaf: int
+    column: int
+
+
+class _ConditionLookup(NamedTuple):
+    """Frame column, first row flag and per-element isolated state indices."""
+
+    column: int
+    start: int
+    reference: torch.Tensor | None
+
+
 class ElementRows:
-    """Bind element rows to their actual model, task and MAT selections.
+    """Bind element and condition rows to model, task and MAT selections.
 
     All components of one learned term consume the same frame draws. Their
     thresholds and slot mappings can differ. A bank shared between tasks
@@ -557,7 +679,7 @@ class ElementRows:
                 self._atomic_outputs[key] = {
                     name
                     for name, spec in model.output_specs.items()
-                    if "atom" in spec.axes
+                    if "atom" in spec.axes or "point" in spec.axes
                 }
             for bank in banks:
                 paths = {}
@@ -582,6 +704,14 @@ class ElementRows:
                         tuple(bank.slots),
                     )
                     references.setdefault(parameter, []).append(route)
+            for term, leaf, column, parameter, order in condition_banks(model):
+                if not parameter.requires_grad:
+                    continue
+                sources = self._readouts[key].routes.get((term, parameter), ())
+                path = _ConditionPath(leaf, column)
+                route = key, term, 0.0, tuple(sorted(sources)), path, order
+                references.setdefault(parameter, []).append(route)
+                self._models[key] = model.atomic_model
         groups = {}
         for param, refs in references.items():
             groups.setdefault((len(param), tuple(refs)), []).append(param)
@@ -592,12 +722,26 @@ class ElementRows:
         )
         self._groups = []
         self._lookups = {}
+        self._conditioned = set()
         self.count = 0
         for (size, refs), banks in groups.items():
             for key, term, prob, source, path, slots in refs:
-                # Slot zero and atom padding both address the reserved last byte.
-                indices = [self.count + z - 1 if z else -1 for z in slots]
-                lookup = torch.tensor([*indices, -1], dtype=torch.int64, device=device)
+                if isinstance(path, _ConditionPath):
+                    component = self._readouts[key].terms[term]
+                    reference = None
+                    if component.fitting_net.needs_vacuum_descriptor():
+                        states = component.vacuum_charge_spin
+                        if states is not None:
+                            indices = frame_table_indices(states)[path.column]
+                            reference = indices[list(slots)]
+                    self._conditioned.add(key)
+                    lookup = _ConditionLookup(path.column, self.count, reference)
+                else:
+                    # Slot zero and padding both address the reserved last byte.
+                    indices = [self.count + z - 1 if z else -1 for z in slots]
+                    lookup = torch.tensor(
+                        [*indices, -1], dtype=torch.int64, device=device
+                    )
                 self._lookups.setdefault(key, []).append(
                     (term, prob, source, path, lookup)
                 )
@@ -638,6 +782,9 @@ class ElementRows:
         positions: dict[str, torch.Tensor | bool],
         draws: tuple[torch.Tensor | None, ...] | None,
         geometries: list[BatchGraph] | None,
+        *,
+        charge_spin: torch.Tensor | None = None,
+        grid: torch.Tensor | None = None,
     ) -> None:
         """Intersect real element routes with the frames and sites in the loss.
 
@@ -653,11 +800,32 @@ class ElementRows:
         local_count = readout.count + (self.count if flags is None else 0)
         local = types.new_zeros(local_count, dtype=torch.uint8)
         rows = local[readout.count :] if flags is None else flags
+        if grid is not None:
+            # The query graph appends points after the physical atoms in each
+            # frame. Only the appended centers have density observations.
+            assert readout.query_type is not None
+            shape = grid.reshape(len(types), -1, 3).shape[:2]
+            width = types.shape[1]
+            query = types.new_full(shape, readout.query_type)
+            types = torch.cat((types, query), dim=1)
+            selected = torch.zeros_like(types, dtype=torch.bool)
+            selected[:, width:] = positions.get("density", False)
+            positions = {"density": selected}
         if readout.virtual_scale is not None:
             assert geometries
             layout = _Sites.paired(geometries[0], readout.virtual_scale, positions)
         else:
             layout = _Sites(types, n_node)
+        conditions = None
+        if key in self._conditioned:
+            states = canonicalize_charge_spin(
+                charge_spin,
+                self._models[key].get_default_chg_spin(),
+                nf=layout.frames,
+                ref=types,
+                cast=False,
+            )
+            conditions = frame_table_indices(states)
         # The first evaluation is the undisplaced frame. Finite differences
         # supervise HVP only on the two sides of each probe direction.
         evaluations = geometries or (None,)
@@ -692,7 +860,15 @@ class ElementRows:
             )
             if key in self._lookups:
                 self._mark_rows(
-                    rows, key, layout, selections, observed, draws, batch, neighborhoods
+                    rows,
+                    key,
+                    layout,
+                    selections,
+                    observed,
+                    draws,
+                    batch,
+                    neighborhoods,
+                    conditions,
                 )
         if local_count:
             local = local.cpu()
@@ -711,46 +887,76 @@ class ElementRows:
         draws: tuple[torch.Tensor | None, ...] | None,
         batch: BatchGraph | None,
         neighborhoods: tuple[_Neighborhood, ...],
+        conditions: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> None:
         term_sites = {}
         projections = {}
         for term, probability, source, path, lookup in self._lookups[key]:
-            if (term, source) not in term_sites:
-                if not source:
-                    continue
-                masks = selections[term]
+            if not source:
+                continue
+            masks = selections[term]
+            branch = path[0] if path is not None and masks.leaf_responses else None
+            route = term, source, branch
+            if route not in term_sites:
+                if branch is not None:
+                    masks = masks._replace(
+                        response=masks.response & masks.leaf_responses[branch]
+                    )
                 selected = masks[source[0]]
                 for kind in source[1:]:
                     selected = selected | masks[kind]
                 centers = self._readouts[key].centers.get(term)
                 if centers is not None:
                     selected = selected & centers[layout.types]
-                term_sites[term, source] = selected, layout.collapse(selected)
-            selected, frames = term_sites[term, source]
+                selected = selected & (layout.types >= 0)
+                term_sites[route] = selected, layout.collapse(selected)
+            selected, frames = term_sites[route]
+            if isinstance(lookup, _ConditionLookup):
+                assert conditions is not None
+                indices = lookup.start + conditions[lookup.column]
+                flags[indices.masked_fill(~frames, -1)] = 1
+                # Fixed reference states disappear from coordinate derivatives.
+                if lookup.reference is not None:
+                    direct = selected & selections[term].value
+                    indices = lookup.start + lookup.reference[layout.types]
+                    flags[indices.masked_fill(~direct, -1)] = 1
+                continue
             keep = element_frames(
                 draws[term] if draws is not None else None, probability
             )
             active = frames if keep is None else frames & keep
             nodes = layout.expand(active)
-            if path is not None and (
-                self._readouts[key].variable
-                or path[2] is not None
-                or term in self._readouts[key].centers
-                or positions.keys() - {"energy"}
-                or key in self._atomic_outputs
-            ):
+            if path is not None:
+                assert batch is not None
                 leaf, radii, edge_radius = path
-                route = term, leaf, source
-                if route not in projections:
-                    descriptor, graph = neighborhoods[term].leaves[leaf]
-                    projections[route] = _Projection(
-                        graph,
-                        neighborhoods[term].types,
-                        descriptor.emask,
-                        batch.node_index,
+                descriptor, graph = neighborhoods[term].leaves[leaf]
+                if isinstance(descriptor, ProjectedTypeDescriptor):
+                    reads = _projected_sources(
+                        neighborhoods[term],
+                        leaf,
+                        batch,
                         selected,
+                        selections[term],
+                        self._readouts[key].terms[term].fitting_net,
                     )
-                selected = projections[route].sources(radii, edge_radius)
+                    selected = layout.restore(reads, batch)
+                elif (
+                    self._readouts[key].variable
+                    or edge_radius is not None
+                    or term in self._readouts[key].centers
+                    or positions.keys() - {"energy"}
+                    or key in self._atomic_outputs
+                ):
+                    route = term, leaf, source
+                    if route not in projections:
+                        projections[route] = _Projection(
+                            graph,
+                            neighborhoods[term].types,
+                            descriptor.emask,
+                            batch.node_index,
+                            selected,
+                        )
+                    selected = projections[route].sources(radii, edge_radius)
             nodes = nodes & selected
             flags[lookup[layout.types.masked_fill(~nodes, -1)]] = 1
 

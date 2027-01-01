@@ -65,7 +65,9 @@ def changed_paths(base: str, revision: str) -> list[str] | None:
 
 
 def _lammps_groups(target: str) -> tuple[str, ...]:
-    return ("lammps-domain", "lammps") if target == "portable" else ("lammps",)
+    if target == "portable":
+        return ("lammps-domain", "lammps-lattice", "lammps-long-range", "lammps")
+    return ("lammps",)
 
 
 def program_groups(client: str, target: str) -> tuple[str, ...]:

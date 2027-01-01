@@ -5,6 +5,9 @@ Multi-block models exchange halo features. Single-block models can use the
 same partition to return ghost forces without exchanging model features.
 """
 
+from dataclasses import (
+    replace,
+)
 from pathlib import (
     Path,
 )
@@ -16,6 +19,7 @@ from deepmd.deploy.package import (
     inspect,
 )
 from tests.integration.lammps.fixtures.launch import (
+    kokkos_devices,
     run_mpi,
     run_pair,
 )
@@ -26,6 +30,10 @@ from tests.integration.lammps.fixtures.models import (
 from tests.integration.lammps.fixtures.systems import (
     write_lmp_data,
     write_migrating_lattice,
+)
+from tests.integration.lammps.kokkos.submissions import (
+    observe_submissions,
+    submissions,
 )
 from tests.support.deployment.artifacts.expected import (
     read_expected_ref,
@@ -88,20 +96,11 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     )
 
 
-def _profile_events(directory: Path, event: str) -> list[dict[str, str]]:
-    return [
-        dict(field.split("=", 1) for field in line.split())
-        for trace in directory.glob("trace.*.log")
-        for line in trace.read_text().splitlines()
-        if line.startswith(f"event={event} ")
-    ]
-
-
 @pytest.mark.parametrize("wide", [False, True], ids=["ghost-only", "wide-row"])
 def test_mixed_halo_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wide: bool
 ) -> None:
-    """The partition needs per-step checks if either rank counts its edges."""
+    """Check both ranks across neighbor reuse and a fresh rebuild."""
     model = MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2"
     # A 4 Å cutoff and 5 Å skin put all 799 other lattice sites in a
     # central row. The isolated pair straddles the partition at x = 32 Å.
@@ -114,22 +113,28 @@ def test_mixed_halo_layout(
     write_lmp_data(
         [0, 64, 0, 24, 0, 24, 0, 0, 0], coord, [1] * (len(coord) - 1) + [2], data
     )
-    monkeypatch.setenv("DP_PROFILER", str(tmp_path / "trace"))
+    observe_submissions(tmp_path, monkeypatch)
     run_mpi("domains", 2, data, model, "--mixed", timeout=180)
-    geometry = _profile_events(tmp_path, "geometry")
-    fixed = {g["rank"]: int(g["fixed"]) for g in geometry}
-    assert fixed == {"0": int(not wide), "1": int(wide)}
-    assert all(g["fixed_plan"] == "0" for g in geometry)
-    if not wide:
-        assert any(g["owned"] == "0" and g["nodes"] == "2" for g in geometry)
-    assert not _profile_events(tmp_path, "retry")
+    expected = [(801, 802), (1, 2)] if wide else [(2, 2), (0, 2)]
+    for rank, layout in enumerate(expected):
+        initial, reused, rebuilt = submissions(rank)
+        assert (initial.owned, initial.rows) == layout
+        assert initial.device == rank % kokkos_devices(2)
+        assert initial == reused
+        assert rebuilt.generation > initial.generation
+        assert replace(rebuilt, generation=initial.generation) == initial
+        if wide and rank == 0:
+            # The lattice alone exceeds 512 candidates per center on average.
+            assert initial.edges > 800 * 512
+        else:
+            assert initial.edges == initial.owned
 
 
-@pytest.mark.parametrize("retry_at", [1, 12])
-def test_collective_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_at: int
+@pytest.mark.parametrize("close_at", [1, 12])
+def test_halo_cutoff_crossing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close_at: int
 ) -> None:
-    """Both ranks repeat the step when only the first outgrows its edge storage."""
+    """Reuse the candidate list while one rank gains interacting pairs."""
     model = MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2"
     # Closing the gap from 4.25 to 3.65 Å adds 576 directed edges within
     # the 4 Å cutoff on rank zero. Only the final pair spans the rank boundary.
@@ -146,21 +151,24 @@ def test_collective_retry(
         [1] * len(sheets) + [1, 2],
         data,
     )
-    monkeypatch.setenv("DP_PROFILER", str(tmp_path / "trace"))
-    run_mpi("domains", 2, data, model, "--retry-at", str(retry_at), timeout=180)
-    retries = _profile_events(tmp_path, "retry")
-    assert sorted(r["rank"] for r in retries) == ["0", "1"]
-    geometry = _profile_events(tmp_path, "geometry")
-    assert geometry and all(g["fixed_plan"] == "1" for g in geometry)
-    # A device transport can capture before or after the overflow. Only
-    # the rejected attempt leaves the fixed layout for the repeated call.
-    for event in _profile_events(tmp_path, "replay"):
-        if event["scope"] == "halo" and event["state"] == "graph":
-            assert event["fixed"] == "1"
+    observe_submissions(tmp_path, monkeypatch)
+    run_mpi("domains", 2, data, model, "--close-at", str(close_at), timeout=180)
+    for rank in range(2):
+        initial, *reused, rebuilt = submissions(rank)
+        assert initial.device == rank % kokkos_devices(2)
+        assert len(reused) == close_at + 12
+        assert all(call == initial for call in reused)
+        assert rebuilt.generation > initial.generation
+        if rank == 0:
+            assert rebuilt.edges > initial.edges
+        else:
+            assert rebuilt.edges == initial.edges == 1
 
 
 @pytest.mark.parametrize("every", [1, 2])
-def test_single_block_force_return(tmp_path: Path, every: int) -> None:
+def test_single_block_force_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, every: int
+) -> None:
     model = MODEL_DIR / "deeppot_dpa4c_canonical.pt2"
     system = read_expected_ref(model.with_suffix(".expected"))["system"]
     lx, ly, lz = np.diag(system["box"].reshape(3, 3))
@@ -171,6 +179,7 @@ def test_single_block_force_return(tmp_path: Path, every: int) -> None:
         system["atype"].astype(int) + 1,
         data,
     )
+    observe_submissions(tmp_path, monkeypatch)
     run_mpi(
         "domains",
         2,

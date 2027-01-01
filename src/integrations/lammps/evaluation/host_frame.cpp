@@ -199,7 +199,7 @@ deepmd::Result HostFrame::evaluate(Model& model,
   if (nc) {
     inputs.charge = array_view(parameters.charge_spin.data(), DP_INT64, 1, &nc);
   }
-  return inputs.evaluate(model, request, list, exchange.partition());
+  return inputs.evaluate(*model.session, request, list, exchange.partition());
 }
 
 void HostFrame::read(const deepmd::Result& result,

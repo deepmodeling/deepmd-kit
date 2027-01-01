@@ -26,6 +26,8 @@ def required_clients(client: str, target: str) -> Counter[str]:
         return Counter(case.replace("api.", "test_") for case in cases)
     if client == "water" and target != "portable":
         return Counter(deepmd_cuda_consumer=1)
+    if client == "lammps" and target == "portable":
+        return Counter({"dpplugin.so": 1, "test_submission": 2})
     return Counter(
         {
             "water": {"infer_water_c": 1, "infer_water_hpp": 1, "infer_water_nlist": 1},

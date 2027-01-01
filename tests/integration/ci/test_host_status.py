@@ -19,13 +19,23 @@ from tests.cases.data.paths import (
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")
 @pytest.mark.parametrize(
-    ("suite", "status"),
-    [("ipi", 143), ("lammps", 17), ("lammps", 143), ("lammps", 0)],
+    ("suite", "status", "ctest_status"),
+    [
+        ("ipi", 143, 0),
+        ("lammps", 17, 0),
+        ("lammps", 143, 0),
+        ("lammps", 0, 0),
+        ("lammps", 0, 8),
+    ],
 )
-def test_host_exit_status(tmp_path: Path, suite: str, status: int) -> None:
+def test_host_exit_status(
+    tmp_path: Path, suite: str, status: int, ctest_status: int
+) -> None:
     """A repeat would pass even though the selected workload never completed."""
-    for command in ("cmake", "ctest"):
-        (tmp_path / command).symlink_to(shutil.which("true"))
+    (tmp_path / "cmake").symlink_to(shutil.which("true"))
+    ctest = tmp_path / "ctest"
+    ctest.write_text(f'#!/bin/bash\necho "$@" >> native\nexit {ctest_status}\n')
+    ctest.chmod(0o755)
     models = tmp_path / "models"
     models.mkdir()
     (models / "program").touch()
@@ -52,6 +62,7 @@ def test_host_exit_status(tmp_path: Path, suite: str, status: int) -> None:
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "DEVICE": "cpu",
             "VIRTUAL_ENV": str(tmp_path),
+            "MPI_HOME": str(tmp_path),
             "TORCH_ROOT": str(tmp_path),
             "TARGET": "portable",
             "WHEEL": "candidate.whl",
@@ -61,6 +72,13 @@ def test_host_exit_status(tmp_path: Path, suite: str, status: int) -> None:
         text=True,
         check=False,
     )
-    assert result.returncode == status, result.stderr
+    assert result.returncode == (ctest_status or status), result.stderr
+    (native,) = (tmp_path / "native").read_text().splitlines()
+    assert "--no-tests=error" in native
+    if suite == "lammps":
+        assert "/submission" in native
+    if ctest_status:
+        assert not (tmp_path / "calls").exists()
+        return
     (command,) = (tmp_path / "calls").read_text().splitlines()
     assert f"--suite {suite}" in command

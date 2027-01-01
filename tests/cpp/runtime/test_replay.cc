@@ -5,12 +5,8 @@
 
 #include "runtime/session/replay.h"
 
-int main() {
-  if (!c10::cuda::device_count()) {
-    return 77;
-  }
+void check_replay(c10::cuda::CUDAStream stream) {
   using namespace deepmd::runtime;
-  const auto stream = c10::cuda::getStreamFromPool();
   const c10::cuda::CUDAStreamGuard guard(stream);
   const auto options = at::TensorOptions().device(at::kCUDA);
   auto launches = at::zeros({}, options);
@@ -39,6 +35,7 @@ int main() {
     Tensors arguments{at::ones({1, slots, 3}, options), types,
                       at::full({edges}, value, options.dtype(at::kLong))};
     auto output = replay.run(runner, arguments, active.stream(), previous);
+    TORCH_CHECK(c10::cuda::getCurrentCUDAStream() == active);
     previous.record(active);
     return output.at(0);
   };
@@ -60,4 +57,17 @@ int main() {
   previous.block(stream);
   TORCH_CHECK(run(3, 2, 7).item<int>() == 13);
   TORCH_CHECK(evaluations == 7 && launches.item<int>() == 7);
+}
+
+int main() {
+  if (!c10::cuda::device_count()) {
+    return 77;
+  }
+  check_replay(c10::cuda::getStreamFromPool());
+  // Kokkos can submit on a stream that synchronizes with the legacy stream.
+  cudaStream_t stream;
+  C10_CUDA_CHECK(cudaStreamCreate(&stream));
+  check_replay(
+      c10::cuda::getStreamFromExternal(stream, c10::cuda::current_device()));
+  C10_CUDA_CHECK(cudaStreamDestroy(stream));
 }

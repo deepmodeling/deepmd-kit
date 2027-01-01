@@ -93,6 +93,12 @@ lammps)
 		host_args+=(-DPKG_KOKKOS=ON -DKokkos_ENABLE_CUDA=ON -DKokkos_ENABLE_SERIAL=ON)
 		plugin_args+=(-DDEEPMD_LAMMPS_KOKKOS=ON "-DKokkos_DIR=$host/lib/kokkos")
 		export DEEPMD_KOKKOS_LMP="$host/lmp" DEEPMD_KOKKOS_TWO_GPUS_REQUIRED=1
+	else
+		cmake -S tests/integration/lammps/mpi -B "$work/submission" "${common[@]}" \
+			-DMPI_CXX_COMPILER="$MPI_HOME/bin/mpicxx" -DMPIEXEC_EXECUTABLE="$MPI_HOME/bin/mpiexec" \
+			-DDEEPMD_TEST_PROGRAMS="$models"
+		cmake --build "$work/submission"
+		run_client ctest --test-dir "$work/submission" --no-tests=error --output-on-failure
 	fi
 	cmake -S "$source_dir/cmake" -B "$host" "${common[@]}" "${host_args[@]}" \
 		-DBUILD_SHARED_LIBS=ON -DBUILD_MPI=ON -DBUILD_OMP=OFF \

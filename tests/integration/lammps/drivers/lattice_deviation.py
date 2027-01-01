@@ -183,7 +183,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     work = args.output.parent
-    with LammpsRuntime(1 if args.style.endswith("/kk") else None) as runtime:
+    with LammpsRuntime(kokkos=args.style.endswith("/kk")) as runtime:
         session = _Session(args, runtime)
         # Every run writes a deviation row at step zero and needs a separate file.
         results = {

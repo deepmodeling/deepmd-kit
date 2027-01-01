@@ -2182,6 +2182,15 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """Follow the descriptor's edge exclusions and block cutoffs."""
         return self._response_masks(graph, atype, self.emask, tuple(self.block_rcut))
 
+    def condition_tables(self) -> tuple[Array, ...]:
+        embedding = self.charge_spin_embedding
+        if embedding is None:
+            return ()
+        return (
+            embedding.charge_embedding.adam_type_embedding,
+            embedding.spin_embedding.adam_type_embedding,
+        )
+
     def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
         """Trace element lookups through subsequent message passing blocks."""
         radii = tuple(reversed(self.block_rcut))

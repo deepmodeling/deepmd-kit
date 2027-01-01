@@ -25,6 +25,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.conditions.charge_state import (
+    CHARGE_OFFSET,
+)
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
@@ -46,6 +49,9 @@ from tests.cases.compositions.virtual_spin import (
 )
 from tests.cases.model_inputs.dpa2 import (
     DPA2_CONFIG,
+)
+from tests.cases.model_inputs.dpa3 import (
+    deployment_config,
 )
 from tests.cases.model_inputs.dpa4 import (
     dpa4_model_config,
@@ -70,6 +76,145 @@ from tests.cases.training.multitask import (
     _descriptor_se_e2_a,
     _make_multitask_config,
 )
+
+
+@pytest.mark.parametrize("family", ["dpa2", "dpa3", "dpa4"])
+def test_embedding_row_clocks(water: dict, family: str) -> None:
+    """A measured zero residual advances a row, a missing observation preserves it."""
+    _create_small_system("data", natoms_o=2, natoms_h=2, nframes=2)
+    model = {
+        "dpa2": deepcopy(DPA2_CONFIG),
+        "dpa3": deployment_config(),
+        "dpa4": dpa4_model_config(),
+    }[family]
+    if family != "dpa2":
+        model["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
+    model.update(preset_out_bias={"energy": [0.0, 0.0]}, data_stat_nbatch=1)
+    config = _decay_config(model)
+    config["training"]["training_data"]["batch_size"] = 2
+    config["training"]["numb_steps"] = 3
+    config["loss"].update(start_pref_f=1, limit_pref_f=1)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        task = trainer.tasks["Default"]
+        batch = trainer.next_batch()
+        inputs = batch.inputs
+        types = inputs["atype"]
+        types[0].fill_(0)
+        types[1].fill_(1)
+        descriptor = task.model.atomic_model.descriptor
+        tables = []
+        if family != "dpa4":
+            tables.append((descriptor.type_embedding.embedding_net[0].w, 0, 1))
+        if family != "dpa2":
+            inputs["charge_spin"] = types.new_tensor([[1, 2], [0, 1]])
+            if family == "dpa3":
+                charge = descriptor.chg_embedding.embedding_net[0].w
+                spin = descriptor.spin_embedding.embedding_net[0].w
+            else:
+                condition = descriptor.charge_spin_embedding
+                charge = condition.charge_embedding.adam_type_embedding
+                spin = condition.spin_embedding.adam_type_embedding
+            tables.extend([(charge, CHARGE_OFFSET + 1, CHARGE_OFFSET), (spin, 2, 1)])
+        labels = batch.labels
+        with patch.object(trainer, "next_batch", return_value=Batch(inputs, labels)):
+            assert trainer.train_step(task, 0).step_applied
+            output = forward_graph(
+                task.model, **inputs, request=frozenset(("energy", "force"))
+            )
+            measured = torch.tensor(
+                [True, False], dtype=torch.bool, device=types.device
+            )
+            labels.update(
+                find_energy=measured,
+                find_force=~measured,
+                energy=output["energy"].detach(),
+            )
+            assert trainer.train_step(task, 1).step_applied
+            before = {p: p.detach().clone() for p, _, _ in tables}
+            state = trainer.optimizer.state
+            saved = {p: deepcopy(state[p]) for p in before}
+            measured.fill_(False)
+            assert trainer.train_step(task, 2).step_applied
+            for p, absent, active in tables:
+                expected = torch.zeros(len(p), dtype=torch.float32)
+                expected[absent], expected[active] = 2, 3
+                assert torch.equal(state[p]["step"], expected)
+                assert saved[p]["exp_avg"][absent].abs().max() > 0
+                assert torch.equal(p[absent], before[p][absent])
+                assert not torch.equal(p[active], before[p][active])
+                for name in ("exp_avg", "exp_avg_sq"):
+                    assert torch.equal(state[p][name][absent], saved[p][name][absent])
+
+
+@pytest.mark.parametrize(
+    ("oxygen_x", "zero_mean", "active"),
+    [
+        (0.0, True, False),
+        (0.0, False, True),
+        (3.0, True, False),
+        (3.0, False, True),
+        (5.9, True, True),
+    ],
+)
+def test_repinit_neighbor_and_vacancy_rows(
+    water: dict, oxygen_x: float, zero_mean: bool, active: bool
+) -> None:
+    """An excluded center can supply the neighbor type of a real or vacant slot."""
+    _create_small_system("data", natoms_o=1, natoms_h=2, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[oxygen_x, 0, 0, 7, 0, 0, 8.1, 0, 0]])
+    model = deepcopy(DPA2_CONFIG)
+    model["descriptor"]["repinit"].update(
+        set_davg_zero=zero_mean, tebd_input_mode="concat"
+    )
+    model.update(atom_exclude_types=[0], preset_out_bias={"energy": [0.0, 0.0]})
+    with closing(Trainer(*resolve_training(_decay_config(model)))) as trainer:
+        task = trainer.tasks["Default"]
+        table = task.model.atomic_model.descriptor.type_embedding.embedding_net[0].w
+        before = table[0].detach().clone()
+        batch = trainer.next_batch()
+        if oxygen_x == 3.0:
+            # At the 4 Å cutoff, a nonzero mean retains the occupied
+            # embedding. Put H first so vacancies cannot read the O row.
+            for name in ("atype", "coord"):
+                value = batch.inputs[name]
+                batch.inputs[name] = value.reshape(1, 3, -1).flip(1).reshape_as(value)
+        with patch.object(trainer, "next_batch", return_value=batch):
+            assert trainer.train_step(task, 0).step_applied
+        assert bool(table.grad[0].count_nonzero()) == active
+        assert torch.equal(before, table[0]) != active
+        assert trainer.optimizer.state[table]["step"].tolist() == [int(active), 1]
+
+
+@pytest.mark.parametrize("activation", ["linear", "tanh"])
+def test_hybrid_embedding_response(water: dict, activation: str) -> None:
+    """Only a nonlinear readout mixes the short branch into the long-range force."""
+    _create_small_system("data", natoms_o=0, natoms_h=2, nframes=1)
+    Path("data/nopbc").touch()
+    np.save("data/set.000/coord.npy", [[0.0, 0.0, 0.0, 1.1, 0.0, 0.0]])
+    model = deployment_config()
+    short = model["descriptor"]
+    short["repflow"].update(e_rcut=0.8, e_rcut_smth=0.5, a_rcut=0.7, a_rcut_smth=0.5)
+    model["descriptor"] = {
+        "type": "hybrid",
+        "list": [deepcopy(_DESCRIPTOR_DPA1_NO_ATTN), short],
+    }
+    model["fitting_net"].update(activation_function=activation)
+    model.update(preset_out_bias={"energy": [0.0, 0.0]})
+    config = _decay_config(model, force=True)
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        task = trainer.tasks["Default"]
+        _, branch = task.model.atomic_model.descriptor.iter_leaf_descriptors()
+        table = branch.type_embedding.embedding_net[0].w
+        before = table.detach().clone()
+        assert trainer.train_step(task, 0).step_applied
+        if activation == "linear":
+            assert torch.equal(before, table)
+            assert table not in trainer.optimizer.state
+        else:
+            assert table.grad[1].count_nonzero() > 0
+            assert trainer.optimizer.state[table]["step"].tolist() == [0, 1]
 
 
 @pytest.mark.parametrize("family", ["dpa4", "se", "dos"])

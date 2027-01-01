@@ -31,6 +31,9 @@ from tests.integration.lammps.fixtures.pair import (
     CENTROID_ORDER,
     atomic_lammps_commands,
 )
+from tests.integration.lammps.kokkos.submissions import (
+    submissions,
+)
 from tests.support.deployment.artifacts.expected import (
     read_expected_ref,
 )
@@ -45,35 +48,28 @@ comm = MPI.COMM_WORLD
 
 def check_domain_rows(lmp: lammps, model: Path, reusable: bool) -> None:
     """Check the force return and the associated node extent on this rank."""
-    import torch
-
     ref = read_expected_ref(model.with_suffix(".expected"))["default_state"]
     lmp.command("unfix 1")  # Keep the reference coordinates through the rebuild.
     lmp.command("compute p all pressure NULL pair")
     lmp.command("thermo_style custom step pe c_p[1] c_p[2] c_p[3] c_p[4] c_p[5] c_p[6]")
     lmp.command("thermo 1")
     for step, command in enumerate(("run 0", "run 1 pre no post no")):
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
-        ) as prof:
-            lmp.command(command)
+        lmp.command(command)
         assert lmp.extract_setting("neigh_ago") == (step if reusable else 0)
         if step == 1:
             assert lmp.get_thermo("nbuild") == int(not reusable)
-        nodes = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
-        padded = (nodes + 255) // 256 * 256
-        assert padded > nodes and lmp.extract_setting("nghost") > 0
-        expected = nodes if reusable else padded
-        if step == 0:
-            folded = any(e.name == "deepmd::border_accumulate_" for e in prof.events())
-            assert folded == reusable
-        # The atype tensor has one entry for each model row supplied by deepmd/kk.
-        rows = [
-            event.input_shapes[7][0]
-            for event in prof.events()
-            if event.name == "deepmd::dpa4c_canonical_compress_energy_force"
-        ]
-        assert rows == [expected], (rows, expected, nodes)
+        owned = lmp.extract_setting("nlocal")
+        ghosts = lmp.extract_setting("nghost")
+        assert ghosts > 0
+        calls = submissions(comm.rank)
+        assert len(calls) == step + 1
+        assert calls[-1].owned == owned
+        assert calls[-1].rows == owned + ghosts
+        if step == 1:
+            if reusable:
+                assert calls[1] == calls[0]
+            else:
+                assert calls[1].generation > calls[0].generation
         np.testing.assert_allclose(
             lmp.get_thermo("pe"), ref["expected_e"].sum(), rtol=1e-5, atol=1e-5
         )
@@ -122,10 +118,10 @@ def check_ghost_regrowth(lmp: lammps, shift: float) -> None:
     np.testing.assert_allclose(final["pe"], initial["pe"], rtol=1e-5, atol=1e-5)
 
 
-def check_collective_reuse(lmp: lammps, retry_at: int | None) -> None:
-    """Compare a reused or retried step with a rebuild at the same positions."""
+def check_collective_reuse(lmp: lammps, close_at: int | None) -> None:
+    """Compare neighbor reuse with a rebuild at the same positions."""
     lmp.command("unfix 1")
-    if retry_at is not None:
+    if close_at is not None:
         lmp.commands_list(
             [
                 "neighbor 1.0 bin",
@@ -133,7 +129,7 @@ def check_collective_reuse(lmp: lammps, retry_at: int | None) -> None:
                 "group right id 65:128",
                 # Hold both sheets still before and after the selected step.
                 "variable zero equal 0.0",
-                f"variable dl equal 0.3*(step>={retry_at})",
+                f"variable dl equal 0.3*(step>={close_at})",
                 "variable dr equal -v_dl",
                 "fix l left move variable v_dl v_zero v_zero NULL NULL NULL units box",
                 "fix r right move variable v_dr v_zero v_zero NULL NULL NULL units box",
@@ -159,9 +155,14 @@ def check_collective_reuse(lmp: lammps, retry_at: int | None) -> None:
         assert np.isfinite(fields["virial"]).all()
         return fields
 
-    steps = retry_at or 1
+    if close_at is not None:
+        initial = np.array(lmp.gather_atoms("x", 1, 3)).reshape(-1, 3)
+        np.testing.assert_allclose(initial[64:128, 0] - initial[:64, 0], 4.25)
+    steps = close_at or 1
     reused = [evaluate(f"run {steps} pre no post no", steps)]
-    if retry_at is not None:
+    if close_at is not None:
+        moved = np.array(lmp.gather_atoms("x", 1, 3)).reshape(-1, 3)
+        np.testing.assert_allclose(moved[64:128, 0] - moved[:64, 0], 3.65)
         reused.append(evaluate("run 12 pre no post no", steps + 12))
     rebuilt = evaluate("run 0", 0)
     for frame in reused:
@@ -179,7 +180,7 @@ def main() -> None:
     scenario.add_argument("--domain-rows", type=int, choices=(1, 2), metavar="EVERY")
     scenario.add_argument("--ghost-regrowth", type=float, metavar="SHIFT")
     scenario.add_argument("--mixed", action="store_true")
-    scenario.add_argument("--retry-at", type=int, choices=(1, 12))
+    scenario.add_argument("--close-at", type=int, choices=(1, 12))
     args = parser.parse_args()
     assert comm.size == 2
     with graph_instance(kokkos=True) as lmp:
@@ -196,8 +197,8 @@ def main() -> None:
         lmp.command("pair_coeff * *")
         if args.domain_rows:
             check_domain_rows(lmp, args.model, args.domain_rows > 1)
-        elif args.mixed or args.retry_at:
-            check_collective_reuse(lmp, args.retry_at)
+        elif args.mixed or args.close_at:
+            check_collective_reuse(lmp, args.close_at)
         else:
             check_ghost_regrowth(lmp, args.ghost_regrowth)
     MPI.Finalize()

@@ -117,7 +117,7 @@ assert metrics.n_frames == 3
 ```
 
 Set `intensive=False` to sum atomic contributions. Set `task_dim` to
-the width of a vector-valued label. To train a DPA3 descriptor and
+the width of a vector-valued label. To train a DPA-3 descriptor and
 property head from scratch, omit `pretrained` and `freeze_backbone`
 and supply `type_map` in the element order of the target model.
 

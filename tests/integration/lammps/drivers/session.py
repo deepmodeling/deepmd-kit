@@ -22,6 +22,7 @@ from mpi4py import (
 )
 
 from tests.integration.lammps.fixtures.launch import (
+    kokkos_devices,
     kokkos_options,
 )
 from tests.integration.lammps.fixtures.pair import (
@@ -38,8 +39,8 @@ if TYPE_CHECKING:
 class LammpsRuntime(AbstractContextManager):
     """Finalize Kokkos once after the last instance closes and before MPI exits."""
 
-    def __init__(self, devices: int | None, *, suffix: bool = False) -> None:
-        self.devices = devices
+    def __init__(self, *, kokkos: bool, suffix: bool = False) -> None:
+        self.devices = kokkos_devices(MPI.COMM_WORLD.size) if kokkos else None
         self.suffix = suffix
         self.library = None
 

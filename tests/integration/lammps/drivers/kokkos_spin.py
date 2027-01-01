@@ -171,7 +171,7 @@ def main() -> None:
         f"{MPI.Get_library_version()}"
     )
     results = {}
-    with LammpsRuntime(1) as runtime:
+    with LammpsRuntime(kokkos=True) as runtime:
         cases = [("pair", False, False)]
         if not args.cadence:
             cases.append(("overlay", True, False))

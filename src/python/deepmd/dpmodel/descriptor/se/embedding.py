@@ -79,6 +79,7 @@ from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
     xp_prefix_sum,
+    xp_scatter_sum,
     xp_take_along_axis,
     xp_take_rows,
 )
@@ -104,6 +105,47 @@ class TypeEmbeddingBlock(DescriptorBlock):
     """Shared scalar and type networks of attention and three-body blocks."""
 
     _vacancy_channels = slice(None)
+
+    def type_slot_support(
+        self, graph: NeighborGraph, atype: Array, ranks: Array | None
+    ) -> tuple[Array, Array | None, Array | None]:
+        """Trace type reads on occupied slots, vacancies and isolated atoms.
+
+        At the cutoff the switch and its derivative vanish. A normalized
+        row can still read an embedding through the subtracted mean, unless
+        a smooth strip gate also multiplies the type feature by the switch.
+        Descriptor exclusions erase a row without vacating its slot.
+        """
+        xp = array_api_compat.array_namespace(atype)
+        vectors = xp.astype(graph.edge_vec, self.mean.dtype, copy=False)
+        distance = xp.linalg.vector_norm(vectors, axis=-1)
+        occupied = graph.edge_mask & (distance <= self.rcut)
+        if ranks is not None:
+            occupied = occupied & (ranks < self.nnei)
+        keep = occupied
+        if self.emask.excluded_pair_count:
+            keep = keep & (self.emask.edge_keep_mask(graph.edge_index, atype) != 0)
+        reads = distance < self.rcut
+        if self.tebd_input_mode == "strip" and self.smooth:
+            return keep & reads, None, None
+        if self.attn_layer and not self.smooth:
+            # An unswitched key can affect the normalization of other queries.
+            reads = keep
+
+        vacant = xp.any(self.mean[..., self._vacancy_channels] != 0, axis=-1)
+        centers = xp.where(atype >= 0, atype, 0)
+        dst = graph.edge_index[1]
+        owners = xp_take_rows(centers, dst)
+        if ranks is None:
+            nonzero = xp_take_rows(vacant[:, 0], owners)
+            return keep & (reads | nonzero), None, None
+
+        index = owners * self.nnei + xp.where(occupied, ranks, 0)
+        replaced = xp_take_rows(xp.reshape(vacant, (-1,)), index) & occupied
+        counts = xp_take_rows(xp.sum(xp.astype(vacant, xp.int64), axis=1), centers)
+        isolated = counts > 0
+        remaining = xp_scatter_sum(counts, 0, dst, -xp.astype(replaced, xp.int64))
+        return keep & (reads | replaced), remaining > 0, isolated
 
     def uses_first_atom_type(self) -> bool:
         """Whether a mixed vacancy reads a type with a nonzero coefficient.

@@ -160,6 +160,8 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
 
     # Only the angular channels enter the three-body dot products.
     _vacancy_channels = slice(1, None)
+    type_one_side = True
+    attn_layer = 0
 
     def __init__(
         self,

@@ -34,10 +34,27 @@ inline uint64_t element_bytes(int32_t dtype) {
   }
 }
 
+// Report the first shortage only after validating all output descriptors.
+// A short buffer still owns its accessible prefix for overlap checks.
+struct Shortage {
+  const char* name = nullptr;
+  uint64_t bytes = 0;
+
+  void check() const {
+    if (bytes) {
+      throw Failure(DP_INSUFFICIENT_CAPACITY,
+                    std::string(name) + " requires " + std::to_string(bytes) +
+                        " accessible bytes.",
+                    bytes);
+    }
+  }
+};
+
 inline Span validate_layout(const void* data,
                             const DP_Layout& layout,
                             const char* name,
-                            bool writable) {
+                            bool writable,
+                            Shortage* shortage = nullptr) {
   require(layout.rank <= 64, "Array rank exceeds the tensor runtime limit.");
   require(layout.rank == 0 || layout.shape, "A layout is missing its shape.");
   const auto itemsize = element_bytes(layout.dtype);
@@ -75,12 +92,17 @@ inline Span validate_layout(const void* data,
     require(stride >= slab, "Output layout does not guarantee unique writes.");
     slab += stride * n;
   }
-  const auto bytes = span * itemsize;
+  auto bytes = span * itemsize;
   if (bytes > layout.accessible_bytes) {
-    throw Failure(DP_INSUFFICIENT_CAPACITY,
-                  std::string(name) + " requires " + std::to_string(bytes) +
-                      " accessible bytes.",
-                  bytes);
+    if (!shortage) {
+      Shortage{name, bytes}.check();
+    } else if (!shortage->bytes) {
+      *shortage = {name, bytes};
+    }
+    bytes = layout.accessible_bytes;
+    if (!bytes) {
+      return {0, 0};
+    }
   }
   const auto begin = reinterpret_cast<uintptr_t>(data);
   require(begin && begin % itemsize == 0, "Null or misaligned array.");

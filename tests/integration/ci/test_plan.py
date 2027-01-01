@@ -9,6 +9,9 @@ import yaml
 from tests.cases.data.paths import (
     REPO_ROOT,
 )
+from tools.ci.clients.loader import (
+    required_clients,
+)
 from tools.ci.results.gate import (
     incomplete,
     verify_run,
@@ -47,8 +50,17 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
         api = set(portable["api_groups"])
         host = set(portable["lammps_groups"])
         assert {"se-tensor-three-body", "dpa2-dpa4-zbl"} <= api
-        assert host == {"lammps", "lammps-domain"}
+        assert host == {
+            "lammps",
+            "lammps-domain",
+            "lammps-lattice",
+            "lammps-long-range",
+        }
         assert api.isdisjoint(host)
+        assert required_clients("lammps", "portable") == {
+            "dpplugin.so": 1,
+            "test_submission": 2,
+        }
         assert set(program_groups("cpu-api", "portable")) == api
         assert set(program_groups("lammps", "portable")) == api | host | {
             "domain",
@@ -66,6 +78,7 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
             assert host["resource"] == "kokkos"
             assert plan["targets"][target]["lammps_groups"] == ["lammps"]
             assert program_groups("lammps", target) == ("lammps",)
+            assert required_clients("lammps", target) == {"dpplugin.so": 1}
             assert host["required"][0].endswith("test_domain_migration[cuda]")
             assert {"mpi", "cuda-api"} <= set(plan["targets"][target]["consumers"])
     request = {**event, "name": "pull_request"}

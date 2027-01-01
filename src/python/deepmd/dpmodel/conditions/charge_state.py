@@ -47,6 +47,14 @@ CHARGE_TABLE_ROWS = CHARGE_RANGE[1] - CHARGE_RANGE[0]
 MULTIPLICITY_TABLE_ROWS = MULTIPLICITY_RANGE[1]
 
 
+def frame_table_indices(charge_spin: Array) -> tuple[Array, Array]:
+    """Map frame conditions to charge and multiplicity embedding rows."""
+    xp = array_api_compat.array_namespace(charge_spin)
+    charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
+    multiplicity = xp.astype(charge_spin[:, 1], xp.int64)
+    return charge, multiplicity
+
+
 def canonicalize_charge_spin(
     charge_spin: Array | None,
     default: list[float] | None,

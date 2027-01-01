@@ -16,6 +16,7 @@ from tests.integration.lammps.fixtures import (
     constants,
 )
 from tests.integration.lammps.fixtures.launch import (
+    kokkos_devices,
     kokkos_options,
     read_force_dump,
     run_lmp,
@@ -26,6 +27,7 @@ from tests.integration.lammps.fixtures.models import (
 )
 
 pytestmark = pytest.mark.mpi
+_BRICK_REQUIRED = "DeePMD domain entries require comm_style brick."
 
 
 @pytest.mark.cpu_ci
@@ -175,7 +177,7 @@ def test_two_rank_graph_communication(
         tmp_path,
         commands,
         ranks=2,
-        diagnostic=None if comm == "brick" else "require comm_style brick",
+        diagnostic=None if comm == "brick" else _BRICK_REQUIRED,
         timeout=180,
     )
     if comm == "brick":
@@ -192,22 +194,20 @@ def test_two_rank_graph_communication(
     [(False, "host"), (True, "device")],
     ids=["newton_off_host_reverse", "newton_on_device_reverse"],
 )
-def test_single_block_kokkos_tiled(
+def test_single_block_kokkos_communication(
     tmp_path: Path, spin: bool, newton: bool, pair_reverse: str
 ) -> None:
-    import torch
-
     model = MODEL_DIR / (
         "deeppot_dpa4c_spin_lmp_kokkos.pt2" if spin else "deeppot_dpa4c_canonical.pt2"
     )
     snapshots = []
-    for comm in ("brick", "tiled"):
-        dump = tmp_path / f"{comm}.dump"
-        devi = tmp_path / f"{comm}.devi"
+    for ranks, comm in ((1, "brick"), (2, "brick"), (2, "tiled")):
+        dump = tmp_path / f"{comm}-{ranks}.dump"
+        devi = tmp_path / f"{comm}-{ranks}.devi"
         cv_cols = " ".join(f"c_cv[{k}]" for k in range(1, 10))
         commands = f"""units metal
 comm_style {comm}
-processors 2 1 1
+processors {ranks} 1 1
 atom_style {"spin" if spin else "atomic"}/kk
 atom_modify map yes
 region cell block 0 13 0 13 0 13 units box
@@ -230,30 +230,29 @@ run 0
         output = run_lmp(
             tmp_path,
             commands,
-            ranks=2,
+            ranks=ranks,
+            diagnostic=_BRICK_REQUIRED if comm == "tiled" else None,
             kokkos=[
-                *kokkos_options(min(torch.cuda.device_count(), 2), newton=newton),
+                *kokkos_options(kokkos_devices(ranks), newton=newton),
                 "comm/pair/reverse",
                 pair_reverse,
             ],
             timeout=180,
         )
+        if comm == "tiled":
+            assert "Loop time" not in output
+            continue
         lines = output.splitlines()
         line = next(
             i for i, text in enumerate(lines) if text.split() == ["Step", "PotEng"]
         )
         energy = float(lines[line + 1].split()[1])
         assert np.isfinite(energy), comm
-        dump_lines = dump.read_text().splitlines()
-        start = next(
-            i for i, text in enumerate(dump_lines) if text.startswith("ITEM: ATOMS")
-        )
-        rows = np.array(
-            [
-                [float(x) for x in row.split()[1:]]
-                for row in dump_lines[start + 1 : start + 3]
-            ]
-        )
+        atoms = np.loadtxt(dump, skiprows=9, ndmin=2)
+        assert atoms.shape == (2, 16 if spin else 13)
+        np.testing.assert_array_equal(atoms[:, 0], [1, 2])
+        rows = atoms[:, 1:]
+        assert np.isfinite(rows).all()
         assert np.any(rows[:, :3]), comm
         if spin:
             assert np.any(rows[:, 3:6]), comm
@@ -269,11 +268,10 @@ run 0
 
 @pytest.mark.kokkos
 def test_multiblock_kokkos_rejects_tiled(tmp_path: Path) -> None:
-    import torch
-
     model = MODEL_DIR / "deeppot_dpa4c_canonical_multiblock.pt2"
-    commands = f"""units metal
-comm_style tiled
+    for comm in ("brick", "tiled"):
+        commands = f"""units metal
+comm_style {comm}
 processors 2 1 1
 atom_style atomic/kk
 atom_modify map yes
@@ -286,11 +284,12 @@ pair_style deepmd/kk "{model}"
 pair_coeff * *
 run 0
 """
-    run_lmp(
-        tmp_path,
-        commands,
-        ranks=2,
-        kokkos=kokkos_options(min(torch.cuda.device_count(), 2)),
-        diagnostic="Kokkos brick communication",
-        timeout=180,
-    )
+        output = run_lmp(
+            tmp_path,
+            commands,
+            ranks=2,
+            kokkos=kokkos_options(kokkos_devices(2)),
+            diagnostic=_BRICK_REQUIRED if comm == "tiled" else None,
+            timeout=180,
+        )
+        assert ("Loop time" in output) == (comm == "brick")

@@ -58,7 +58,7 @@ section are relative to `src/python/deepmd/`.
    defines it. Call the component through its module interface so hooks run.
 1. Express array operations using the input array namespace and device.
    Use NumPy to check individual equations. Construct learned layers such
-   as `NativeLayer` directly from `dpmodel/nn/network.py`. Each PyTorch
+   as `NativeLayer` directly from `dpmodel/nn/layers/network.py`. Each PyTorch
    module owns its parameters, including weights with gradients disabled.
    Use `set_buffer` from `dpmodel/nn/state/module.py` for descriptor state such as
    DPA4C's feature means and standard deviations.
@@ -93,9 +93,9 @@ when the descriptor can evaluate every neighbor inside the cutoff.
 `uses_ranked_neighbors()` from those two capabilities and the active
 selection in `uses_full_neighbors()`. Use `mixed_types()` to distinguish
 a shared limit from per-species limits. For a selectable neighborhood,
-follow `DescrptDPA1` in `dpmodel/descriptor/dpa1.py` and its base class
-`SelectableDescriptor` in `dpmodel/descriptor/representation/backbone.py`, which
-exposes `select_ranked_neighbors()`.
+follow `DescrptDPA1` in `dpmodel/descriptor/dpa1/descriptor.py`. It inherits
+`select_ranked_neighbors()` through `AttentionDescriptor` from
+`SelectableDescriptor` in `dpmodel/descriptor/representation/backbone.py`.
 
 The explicit water input sets `fitting_net.vacuum_ref`. Without reference
 energies, the isolated-atom correction stays disabled. To exercise this

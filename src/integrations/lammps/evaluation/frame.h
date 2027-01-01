@@ -4,8 +4,6 @@
 #include <array>
 #include <cstdint>
 #include <deepmd/deepmd.hpp>
-#include <optional>
-#include <string_view>
 #include <vector>
 
 #include "domain.h"
@@ -36,19 +34,6 @@ inline std::array<double, 9> model_cell(const Domain& domain, double length) {
           h[3] / length,
           h[2] / length};
 }
-
-// Conditions borrow host or device storage through submission. A view with
-// rank zero denotes an absent input, even on a domain with zero atomic rows.
-struct FrameInputs {
-  DP_View positions{}, types{}, cell{};
-  DP_View first_type{}, spin{}, frame{}, atomic{}, charge{};
-
-  deepmd::Result evaluate(Model& model,
-                          const OutputRequest& request,
-                          const DP_Neighbors& neighbors,
-                          const DP_Partition* partition,
-                          const DP_Stream* stream = nullptr) const;
-};
 
 // The row order is shared by all physical inputs and recovered on writeback.
 // Local periodic images have an owner index and an integer lattice shift.

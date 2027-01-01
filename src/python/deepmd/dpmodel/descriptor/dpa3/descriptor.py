@@ -18,10 +18,10 @@ from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
 from deepmd.dpmodel.conditions.charge_state import (
-    CHARGE_OFFSET,
     CHARGE_TABLE_ROWS,
     MULTIPLICITY_TABLE_ROWS,
     canonicalize_charge_spin,
+    frame_table_indices,
 )
 from deepmd.dpmodel.definition.precision import (
     cast_precision,
@@ -360,6 +360,17 @@ class DescrptDPA3(ProjectedTypeDescriptor):
 
         self.ntypes = ntypes
 
+    def condition_tables(self) -> tuple[Array, ...]:
+        if self.chg_embedding is None:
+            return ()
+        return (
+            self.chg_embedding.embedding_net[0].w,
+            self.spin_embedding.embedding_net[0].w,
+        )
+
+    def type_inputs(self) -> tuple[bool, tuple[()]]:
+        return True, ()
+
     def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
         """RepFlow reads neighboring node features once per update."""
         block = self.repflows
@@ -634,8 +645,7 @@ class DescrptDPA3(ProjectedTypeDescriptor):
         assert self.spin_embedding is not None
         chg_tebd = self.chg_embedding()
         spin_tebd = self.spin_embedding()
-        charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
-        spin = xp.astype(charge_spin[:, 1], xp.int64)
+        charge, spin = frame_table_indices(charge_spin)
         chg_ebd = xp.take(chg_tebd, charge, axis=0)
         spin_ebd = xp.take(spin_tebd, spin, axis=0)
         cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)

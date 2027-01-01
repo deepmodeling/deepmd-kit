@@ -4,11 +4,15 @@
 #include <ATen/cuda/CUDAGraph.h>
 #include <ATen/ops/empty_like.h>
 #include <c10/core/Event.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
+#include "device/nv/workspace/graph_resources.h"
+#include "device/nv/workspace/streams.h"
 #include "runtime/program/binding.h"
 
 namespace deepmd::runtime {
@@ -68,7 +72,7 @@ class Replay {
         inputs_[i].narrow(0, 0, value.size(0)).copy_(value);
       }
     }
-    if (!graph_ && !capture(runner, stream)) {
+    if (!graph_ && !capture(runner)) {
       disabled_ = true;
       return runner.compute(arguments, stream);
     }
@@ -83,7 +87,7 @@ class Replay {
 
  private:
   bool matches(const Tensors& arguments, unsigned long long id) const {
-    // Warm up on the capture stream. A recorded graph launches on the
+    // Use the warmup submission stream until capture. A graph launches on the
     // current stream, where the session orders staging and replay
     // after the previous output copies, even across producer streams.
     if ((!graph_ && id != warmup_stream_) ||
@@ -112,24 +116,30 @@ class Replay {
     return true;
   }
 
-  bool capture(const Runner& runner, void* stream) {
+  bool capture(const Runner& runner) {
+    // A blocking submission stream implicitly depends on the legacy stream,
+    // which the CUDA allocator queries during capture. Record on an exclusive
+    // nonblocking stream instead. Recording executes no kernels, so staging,
+    // graph launch and output copies remain ordered on the submission stream.
+    const ExecutionStream recording(inputs_.front().device().index());
+    const auto stream = recording.get();
+    const c10::cuda::CUDAStreamGuard guard(stream);
+    const std::lock_guard<std::mutex> lock(device_wide_mutex());
     auto graph = std::make_unique<at::cuda::CUDAGraph>();
-    graph->capture_begin({}, cudaStreamCaptureModeThreadLocal);
     Tensors outputs;
+    bool ended = false;
     try {
-      outputs = runner.compute(inputs_, stream);
+      capture_graph(*graph, {}, ended, [&] {
+        outputs = runner.compute(inputs_, stream.stream());
+      });
     } catch (const c10::Error& error) {
-      // No captured command has run. A successful end proves that the
-      // abandoned recording can be discarded before a direct submission.
-      graph->capture_end();
+      if (!ended) {
+        throw;
+      }
       TORCH_WARN("CUDA graph capture interrupted for this input layout: ",
                  error.what_without_backtrace());
       return false;
-    } catch (...) {
-      graph->capture_end();
-      throw;
     }
-    graph->capture_end();
     outputs_ = std::move(outputs);
     graph_ = std::move(graph);
     return true;

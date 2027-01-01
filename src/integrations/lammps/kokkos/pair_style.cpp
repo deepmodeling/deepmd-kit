@@ -395,7 +395,7 @@ deepmd::Result PairDeepMDKokkos::submit_member(
       }
     }
   }
-  return inputs.evaluate(model, request, neighbors,
+  return inputs.evaluate(*model.session, request, neighbors,
                          mapping.exchange.partition(), &stream);
 }
 

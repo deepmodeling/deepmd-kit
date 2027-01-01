@@ -35,7 +35,7 @@ if TYPE_CHECKING:
         Path,
     )
 
-pytestmark = [pytest.mark.mpi, pytest.mark.kokkos]
+pytestmark = pytest.mark.mpi
 
 # Both models of a kind are conditioned on a charge/spin state, and each
 # evaluates its default.
@@ -49,6 +49,10 @@ _STYLES = {
     "dpa4spin": "spin",
     "dpa4spin/kk": "spin",
 }
+_STYLE_CASES = [
+    pytest.param(style, marks=pytest.mark.kokkos) if style.endswith("/kk") else style
+    for style in _STYLES
+]
 
 
 def _run(
@@ -118,7 +122,7 @@ def _check_single_point(result: dict, style: str) -> None:
 
 
 @pytest.mark.parametrize("ranks", [1, 2])
-@pytest.mark.parametrize("style", list(_STYLES))
+@pytest.mark.parametrize("style", _STYLE_CASES)
 def test_model_deviation(style: str, ranks: int, tmp_path: Path) -> None:
     result = _run(style, ranks, tmp_path)
     _check_single_point(result, style)
@@ -143,7 +147,7 @@ def test_model_deviation(style: str, ranks: int, tmp_path: Path) -> None:
         np.testing.assert_allclose(every_step[-1, 1:], expected, rtol=1e-4, atol=1e-6)
 
 
-@pytest.mark.parametrize("style", list(_STYLES))
+@pytest.mark.parametrize("style", _STYLE_CASES)
 def test_model_deviation_with_an_empty_rank(style: str, tmp_path: Path) -> None:
     """A rank without local or ghost atoms takes part in the deviation."""
     # Four ranks along x over the lattice and 27 Angstrom of vacuum: the third

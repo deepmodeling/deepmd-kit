@@ -198,36 +198,3 @@ void AtomMapping::unpack(const DP_OutputView& output,
     }
   }
 }
-
-deepmd::Result FrameInputs::evaluate(Model& model,
-                                     const OutputRequest& request,
-                                     const DP_Neighbors& neighbors,
-                                     const DP_Partition* partition,
-                                     const DP_Stream* stream) const {
-  DP_Input inputs[5]{};
-  DP_Call call{};
-  const auto add = [&](const char* name, const DP_View& field) {
-    if (field.layout.rank) {
-      inputs[call.frames.input_count++] = {name, field, nullptr, nullptr};
-    }
-  };
-  add("first_atom_type", first_type);
-  add("spin", spin);
-  add("fparam", frame);
-  add("aparam", atomic);
-  add("charge_spin", charge);
-  const uint8_t periodic = cell.layout.rank != 0;
-  const uint8_t flags[] = {periodic, periodic, periodic};
-  const int64_t axes = 3;
-  call.frames.inputs = inputs;
-  call.frames.positions = &positions;
-  call.frames.atom_types = types;
-  call.frames.pbc = {flags, {{DP_CPU, 0}, DP_BOOL, 1, &axes, nullptr, 3}};
-  call.frames.cell = periodic ? &cell : nullptr;
-  call.neighbors = &neighbors;
-  call.partition = partition;
-  call.outputs = request.fields.data();
-  call.output_count = request.count;
-  call.stream = stream;
-  return stream ? model.session->submit(call) : model.session->evaluate(call);
-}

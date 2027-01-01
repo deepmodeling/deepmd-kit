@@ -140,7 +140,7 @@ or any element outside the default vocabulary. To check the accepted
 symbols, run the following Python code.
 
 ```python
-from deepmd.dpmodel.descriptor.unimol.descriptor import UNIMOL_ELEMENTS
+from deepmd.dpmodel.descriptor.unimol.vocabulary import UNIMOL_ELEMENTS
 
 print(UNIMOL_ELEMENTS)
 ```

@@ -82,7 +82,7 @@ def learned_neighborhoods(
     are excluded statically by learned_contributors.
     """
     if isinstance(model, DPAtomicModel):
-        yield graph, types, enabled, switches
+        yield model._with_query_vacancies(graph), types, enabled, switches
     elif isinstance(model, LinearEnergyAtomicModel):
         inputs = model._child_inputs(graph, types, range(len(model.models)))
         if isinstance(model, DPZBLLinearEnergyAtomicModel):
@@ -185,6 +185,18 @@ class ElementBank:
     propagated: list[tuple[list[Any], tuple[float, ...]]]
     leaf: int
     edge_radius: float | None = None
+
+
+def condition_banks(
+    model: Any,
+) -> Iterator[tuple[int, int, int, Array, tuple[int, ...]]]:
+    """Identify frame columns and map parent types to isolated reference states."""
+    names = model.atomic_model.get_type_map()
+    for index, (term, _, _) in enumerate(learned_contributors(model.atomic_model)):
+        for branch, leaf in enumerate(term.descriptor.iter_leaf_descriptors()):
+            for column, table in enumerate(leaf.condition_tables()):
+                order = source_rows_for_target_types(term.get_type_map(), names)
+                yield index, branch, column, table, tuple(order)
 
 
 def element_banks(model: Any) -> list[ElementBank]:

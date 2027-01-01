@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""CUDA full-neighborhood DPA4 and compressed DPA4C lattice fixtures.
+"""Full-neighborhood DPA4 and compressed DPA4C lattice fixtures.
 
 The single-block DPA4C programs bind one charge state at compression.
 DPA4 reads the state at evaluation. Multi-block models require actual
@@ -168,14 +168,15 @@ def _build_model(
             )
         if charge_conditioned:
             head = descriptor.charge_spin_embedding.network.layers[-1]
-            generator = torch.Generator(device=head.w.device).manual_seed(_HEAD_SEED)
+            # A seed selects different random streams on CPU and CUDA.
+            generator = torch.Generator(device="cpu").manual_seed(_HEAD_SEED)
             with torch.no_grad():
                 head.w.copy_(
                     0.5
                     * torch.randn(
                         head.w.shape,
                         dtype=head.w.dtype,
-                        device=head.w.device,
+                        device="cpu",
                         generator=generator,
                     )
                 )
@@ -237,11 +238,13 @@ def main() -> None:
         resolve_device,
     )
 
-    if resolve_device().type != "cuda":
-        raise ValueError("The Kokkos lattice programs require a CUDA device")
+    device = resolve_device().type
     directory = model_dir(create=True)
     for family, n_blocks, conditioned in _CASES:
         compressed = family == "dpa4c"
+        if compressed and n_blocks > 1 and device == "cpu":
+            # Only the Kokkos halo tests use multi-block DPA4C.
+            continue
         for spin in (False, True):
             stem = f"deeppot_{family}_canonical" + ("_spin" if spin else "")
             if compressed and n_blocks > 1:
@@ -252,12 +255,12 @@ def main() -> None:
                 model,
                 archive,
                 compression="required" if compressed else "off",
-                accept=require_domain if n_blocks > 1 else None,
+                accept=require_domain,
             ).info
             assert not info.bounded_neighbors
             assert info.spin_scheme == ("native" if spin else None)
             assert bool(info.compression) == compressed
-            assert all(entry.device == "cuda" for entry in info.entries)
+            assert all(entry.device == device for entry in info.entries)
             if conditioned and compressed:
                 assert info.compression["charge_spin"] == (0, 1)
             _write_ref(archive, spin, conditioned, compressed)

@@ -118,7 +118,7 @@ values = model.predict("valid/*")
 print(model.evaluate("valid/*", include_arrays=False))
 ```
 
-To train a DPA3 property model from scratch in Python, use
+To train a DPA-3 property model from scratch in Python, use
 `DPATrainer` with `type_map`, `property_name`, `train_systems` and
 `valid_systems`. Omit `pretrained` and keep `freeze_backbone=False`.
 Its `fit()` returns the same kind of `NeuralModel`.

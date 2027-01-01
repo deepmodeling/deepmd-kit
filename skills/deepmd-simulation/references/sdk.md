@@ -313,8 +313,12 @@ stride pointer means contiguous row-major data. A view returned by
 To retain values after release, copy them first or use your own buffers.
 
 If `dp_submit` rejects an input or buffer, it returns no result and leaves
-the supplied buffers unchanged. For `DP_INSUFFICIENT_CAPACITY`, use
-`DP_Error.required_bytes` to resize the indicated buffer before retrying.
+the supplied buffers unchanged. An invalid output shape, type or storage
+overlap takes precedence over a short output buffer. For
+`DP_INSUFFICIENT_CAPACITY`, `DP_Error.required_bytes` gives the required
+span of the first short array on this rank, or zero if only another rank
+reported a shortage. Restore missing input data before resubmitting.
+For a short output, resize the buffer or omit it to use SDK storage.
 Keep buffers of any result you still need separate from the next call.
 
 For an entry supporting device streams, supply the producer stream

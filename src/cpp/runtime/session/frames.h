@@ -14,6 +14,7 @@ struct AtomSlots;
 struct Arrays {
   c10::Device device;
   std::vector<Span> spans;
+  Shortage shortage{};
 
   at::Tensor read(const DP_View& input, const char* name, bool host = false);
 

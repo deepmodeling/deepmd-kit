@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <deepmd/deepmd.hpp>
 #include <optional>
@@ -9,6 +8,7 @@
 #include <vector>
 
 #include "pointers.h"
+#include "submission.h"
 
 namespace LAMMPS_NS {
 
@@ -29,22 +29,6 @@ inline const DP_Quantity* quantity(const DP_Quantity* definitions,
   }
   return nullptr;
 }
-
-struct OutputRequest {
-  std::array<DP_OutputRequest, 6> fields{};
-  size_t count = 0;
-
-  void add(const char* name) { fields[count++] = {name, nullptr, nullptr}; }
-
-  bool has(std::string_view name) const {
-    for (size_t i = 0; i < count; ++i) {
-      if (name == fields[i].name) {
-        return true;
-      }
-    }
-    return false;
-  }
-};
 
 struct Model {
   explicit Model(const std::string& path) : program(path) {}

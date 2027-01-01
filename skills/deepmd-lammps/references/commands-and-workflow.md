@@ -195,6 +195,13 @@ For spin models, magnetic force deviations use the magnetic sites.
 With `atomic`, individual spatial force deviations follow in atom ID
 order. Check unusual structures against independent labels.
 
+All ranks must accept every required model before the pair style writes
+the report and adds the first model's forces. The pair styles normally
+use SDK-managed outputs. If an adapter supplies a dense output buffer
+that is too small, all ranks retry only that model once, using SDK storage
+for the short buffer. An incomplete input or a failed exchange stops the
+evaluation. A rejected model leaves forces from other pair styles intact.
+
 Use a separate deviation file for each independent run. In a hybrid
 pair style, give each reporting substyle its own `out_file`. Keep all
 report paths distinct from every input model.

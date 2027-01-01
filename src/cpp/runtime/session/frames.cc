@@ -617,17 +617,22 @@ at::Tensor Arrays::write(const DP_Buffer* buffer,
   if (!buffer) {
     return {};
   }
-  auto span = validate(*buffer, name);
+  const auto& layout = buffer->layout;
+  if (layout.dtype != dtype || (layout.rank && !layout.shape) ||
+      at::IntArrayRef(layout.shape, layout.rank) != shape) {
+    throw Failure(DP_INVALID_ARGUMENT,
+                  std::string("Unexpected output shape or dtype for ") + name);
+  }
+  auto span = validate_layout(buffer->data, layout, name, true, &shortage);
   for (const auto& used : spans) {
     require(!span.overlaps(used), "Output storage overlaps another array.");
   }
   spans.push_back(span);
-  auto tensor = borrow(buffer->data, buffer->layout, device);
-  if (buffer->layout.dtype != dtype || tensor.sizes() != shape) {
-    throw Failure(DP_INVALID_ARGUMENT,
-                  std::string("Unexpected output shape or dtype for ") + name);
+  if (shortage.bytes) {
+    check_device_address(buffer->data, layout, device);
+    return {};
   }
-  return tensor;
+  return borrow(buffer->data, layout, device);
 }
 
 int64_t Batch::begin(int64_t frame) const {

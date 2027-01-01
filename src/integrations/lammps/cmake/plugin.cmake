@@ -9,6 +9,7 @@ target_sources(
           styles/compute_deepmd_fparam_dedn.cpp
           styles/compute_deeptensor_atom.cpp
           evaluation/model.cpp
+          evaluation/submission.cpp
           evaluation/frame.cpp
           evaluation/host_frame.cpp
           evaluation/exchange.cpp

@@ -33,6 +33,7 @@ from tests.integration.lammps.drivers.session import (
 )
 from tests.integration.lammps.fixtures.pair import (
     atomic_lammps_commands,
+    gather,
 )
 
 if TYPE_CHECKING:
@@ -65,12 +66,7 @@ def check_null_exchange(lmp: lammps, nsteps: int) -> None:
 @contextmanager
 def graph_instance(kokkos: bool) -> Iterator[lammps]:
     """Use up to one device per rank, including when ranks outnumber GPUs."""
-    devices = None
-    if kokkos:
-        import torch
-
-        devices = min(comm.size, torch.cuda.device_count())
-    with LammpsRuntime(devices, suffix=True) as runtime, runtime.open() as lmp:
+    with LammpsRuntime(kokkos=kokkos, suffix=True) as runtime, runtime.open() as lmp:
         yield lmp
 
 
@@ -100,22 +96,58 @@ def _setup(lmp: lammps, args: argparse.Namespace) -> None:
     lmp.command(f"pair_coeff {args.pair_coeff}")
 
 
-def _mesh_reentry(lmp: lammps) -> np.ndarray:
-    # A rank without nodes can miss a mesh change. When it rejoins,
-    # every rank must still enter the same collective replay vote.
-    lmp.command("unfix 1")
+def _tallies(lmp: lammps, atomic: bool) -> dict[str, np.ndarray]:
+    result = snapshot(lmp, virial=atomic)
+    result["atom_energy"] = gather(lmp, "c_eatom", 1).ravel()
+    pressure = lmp.numpy.extract_compute("p", 0, 1)[:6]
+    result["virial"] = pressure * lmp.get_thermo("vol") / lmp.extract_global("nktv2p")
+    return result
+
+
+def _long_range(lmp: lammps, args: argparse.Namespace) -> dict[str, np.ndarray]:
+    """Exercise PME mesh changes or an open partition emptying and refilling."""
+    atomic = args.tallies == "atomic"
+    if atomic:
+        lmp.command("compute virial all centroid/stress/atom NULL pair")
+    lmp.commands_list(
+        [
+            "unfix 1",
+            "compute eatom all pe/atom pair",
+            "compute total all reduce sum c_eatom",
+            "compute p all pressure NULL pair",
+            "thermo_style custom step pe c_total c_p[*]",
+            "run 0",
+        ]
+    )
+    check_partition(lmp, args.partition)
+    initial = _tallies(lmp, atomic)
+    if not args.check_reentry:
+        return initial
+    check_partition(lmp, "balanced")
     lmp.command("change_box all x delta 0 80 units box")
     lmp.command("displace_atoms all move 20 0 0 units box")
     lmp.command("run 0")
-    nodes = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
-    sizes = comm.allgather(nodes)
-    assert min(sizes) == 0
+    expanded = _tallies(lmp, atomic)
+    if args.boundary == "p p p":
+        assert abs(expanded["pe"] - initial["pe"]) > 1e-3
+    else:
+        check_partition(lmp, "empty")
+        for key in initial:
+            np.testing.assert_allclose(expanded[key], initial[key], atol=1e-5, rtol=0)
     lmp.command("displace_atoms all move -20 0 0 units box")
     lmp.command("change_box all x delta 0 -80 units box")
     lmp.command("neigh_modify every 32 delay 0 check no")
     lmp.command("run 16")
-    assert min(comm.allgather(lmp.extract_setting("nlocal"))) > 0
-    return np.array(lmp.gather_atoms("f", 1, 3))
+    check_partition(lmp, "balanced")
+    replay_force = np.array(lmp.gather_atoms("f", 1, 3))
+    lmp.command("run 0")
+    restored = _tallies(lmp, atomic)
+    np.testing.assert_allclose(
+        replay_force, restored["forces"].ravel(), atol=1e-5, rtol=0
+    )
+    for key in initial:
+        np.testing.assert_allclose(restored[key], initial[key], atol=1e-5, rtol=0)
+    return restored
 
 
 def _halo_trajectory(lmp: lammps, nsteps: int) -> dict[str, np.ndarray]:
@@ -140,13 +172,14 @@ def _halo_trajectory(lmp: lammps, nsteps: int) -> dict[str, np.ndarray]:
 
 
 def _evaluate(lmp: lammps, args: argparse.Namespace) -> dict[str, np.ndarray]:
+    if args.tallies:
+        return _long_range(lmp, args)
     if args.check_null == "exchange":
         assert args.nsteps == 3 and args.neigh_every == 1
         # Each atom moves 0.75 Å per step and passes x = 6.5 Å between steps 1 and 2.
         lmp.command("set atom 7 vx 1500")
         lmp.command("set atom 8 vx -1500")
 
-    replay_force = _mesh_reentry(lmp) if args.check_mesh_reentry else None
     lmp.command("compute virial all centroid/stress/atom NULL pair")
     lmp.command("run 0")
 
@@ -165,12 +198,7 @@ def _evaluate(lmp: lammps, args: argparse.Namespace) -> dict[str, np.ndarray]:
         lmp.command(f"run {args.nsteps}")
 
     check_partition(lmp, args.partition)
-    result = snapshot(lmp)
-    if replay_force is not None:
-        np.testing.assert_allclose(
-            replay_force, result["forces"].ravel(), atol=1e-5, rtol=0
-        )
-    return result
+    return snapshot(lmp)
 
 
 def main() -> None:
@@ -192,7 +220,8 @@ def main() -> None:
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--check-null", choices=["exchange", "isolated"])
     scenario.add_argument("--check-halo-cadence", action="store_true")
-    scenario.add_argument("--check-mesh-reentry", action="store_true")
+    scenario.add_argument("--tallies", choices=["atomic", "frame"])
+    parser.add_argument("--check-reentry", action="store_true")
     args = parser.parse_args()
     assert np.prod([int(size) for size in args.processors.split()]) == comm.size
     with graph_instance(args.kokkos) as lmp:

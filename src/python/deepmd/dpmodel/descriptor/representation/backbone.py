@@ -405,6 +405,10 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         masks = {r: keep & (distance2 < r**2) for r in set(radii)}
         return tuple(masks[r] for r in radii)
 
+    def condition_tables(self) -> tuple[Array, ...]:
+        """Return the frame charge and multiplicity tables in input column order."""
+        return ()
+
     def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
         """Declare input rows, reverse message cutoffs and an optional edge lookup radius."""
         return []
@@ -741,8 +745,8 @@ class EnvironmentDescriptor(BaseDescriptor):
 
     def element_tables(self) -> Iterator[torch.Tensor]:
         """Yield state with one row per atom type in the descriptor's order."""
-        if 1 in self.shared_levels and not self.type_embedding.use_econf_tebd:
-            yield self.type_embedding.embedding_net[0].w
+        for table, _, _ in self.table_dependencies():
+            yield table
         for block in self._environment_blocks():
             yield from block.get_stat_mean_and_stddev()
 
@@ -791,6 +795,17 @@ class EnvironmentDescriptor(BaseDescriptor):
 
 class ProjectedTypeDescriptor(EnvironmentDescriptor):
     """Descriptor with a learned projection of the species rows."""
+
+    def table_dependencies(self) -> list[tuple[Any, tuple[float, ...], float | None]]:
+        """One-hot inputs select first-layer rows. Electronic inputs mix them."""
+        if self.type_embedding.use_econf_tebd:
+            return []
+        # Ranked projections use the selected response layers rather than radii.
+        return [(self.type_embedding.embedding_net[0].w, (), None)]
+
+    def type_inputs(self) -> tuple[bool, tuple[DescriptorOp, ...]]:
+        """Return direct node reads and the initial mixed-slot embeddings."""
+        return False, self._environment_blocks()
 
     def response_layers(self, graph: NeighborGraph, atype: Array) -> tuple[Array, ...]:
         """Mixed SE embeddings combine neighbors only within one center."""

@@ -117,6 +117,7 @@ Pending destinations(const DP_Call& call,
           arrays.write(output.valid_buffer, output.name, DP_BOOL, shape.valid);
     }
   }
+  arrays.shortage.check();
   return pending;
 }
 

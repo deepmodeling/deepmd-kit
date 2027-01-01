@@ -27,6 +27,19 @@ from tests.cases.data.paths import (
     REPO_ROOT,
 )
 
+# MPICH Hydra supplies MPI_LOCALRANKID after spawning each process. LAMMPS
+# reads PMI_LOCAL_RANK when assigning Kokkos devices. Keep launcher-provided
+# mappings and translate only a complete single-node group before exec.
+_KOKKOS_RANK = """
+local_rank="$SLURM_LOCALID$FLUX_TASK_LOCAL_ID$MPT_LRANK$MV2_COMM_WORLD_LOCAL_RANK"
+local_rank="$local_rank$OMPI_COMM_WORLD_LOCAL_RANK$PMI_LOCAL_RANK$PALS_LOCAL_RANKID"
+if [ -z "$local_rank" ] && [ "$MPI_LOCALNRANKS" = "$1" ] && [ -n "$MPI_LOCALRANKID" ]; then
+    export PMI_LOCAL_RANK="$MPI_LOCALRANKID"
+fi
+shift
+exec "$@"
+"""
+
 
 def run_command(
     command: list[str],
@@ -38,6 +51,8 @@ def run_command(
 ) -> str:
     """Stop the entire MPI process group on timeout, including ranks with open pipes."""
     if ranks is not None:
+        if ranks > 1 and os.environ.get("DEEPMD_KOKKOS_TWO_GPUS_REQUIRED") == "1":
+            command = ["sh", "-c", _KOKKOS_RANK, "sh", str(ranks), *command]
         command = ["mpirun", "-n", str(ranks), *command]
     with subprocess.Popen(
         command,
@@ -61,6 +76,19 @@ def run_command(
         if diagnostic is not None:
             assert diagnostic in output, output
         return output
+
+
+def kokkos_devices(ranks: int) -> int:
+    """Share the two allocated GPUs when a CI simulation has more than two ranks."""
+    import torch
+
+    visible = torch.cuda.device_count()
+    if ranks > 1 and os.environ.get("DEEPMD_KOKKOS_TWO_GPUS_REQUIRED") == "1":
+        assert visible >= 2, (
+            f"Expected at least two visible CUDA devices, got {visible}"
+        )
+        return 2
+    return min(ranks, visible)
 
 
 def kokkos_options(

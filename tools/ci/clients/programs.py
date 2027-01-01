@@ -77,6 +77,10 @@ def build(group: str) -> None:
         _generate(f"{host}.dpa4c_spin", "--kokkos")
     elif group == "lammps-domain":
         _generate(f"{source}.energy.dpa3", "--domain")
+    elif group == "lammps-lattice":
+        _generate(f"{host}.dpa4c_lattice")
+    elif group == "lammps-long-range":
+        _generate(f"{source}.energy.long_range", "--task", "compressed")
     elif group == "lammps":
         _generate(f"{host}.deviation")
         _generate(f"{host}.dpa4c_spin")
