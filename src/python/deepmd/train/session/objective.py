@@ -25,14 +25,15 @@ from deepmd.config.task_names import (
 from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.policy import (
-    validation_policy,
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    validation_policy,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.supervision.definition import (
     LossInputs,
@@ -89,7 +90,7 @@ def bind_objective(
         return execution.bind(
             task.model,
             request,
-            execution.Target(device),
+            execution.Target(device, geometry_dtype=get_xp_precision(torch, "default")),
             graph_method=getattr(task.model, "neighbor_graph_method", "dense"),
             compile=compile,
             frame_layout=task.frame_layout(training=training),
@@ -247,7 +248,7 @@ class TrainingObjective(TaskModels):
         super().__init__(models if named else models[DEFAULT_TASK_KEY], model_params)
         self.tasks = tasks
         self.matmul_precision = matmul_precision or MatmulPrecisionPolicy(
-            enable_tf32=False, device=env.DEVICE, eval_precision="highest"
+            enable_tf32=False, device=default_device(), eval_precision="highest"
         )
 
     def forward(

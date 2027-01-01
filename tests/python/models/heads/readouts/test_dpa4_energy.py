@@ -8,8 +8,8 @@ from deepmd.dpmodel.fitting.heads.dpa4_energy import (
     GLUFittingNet,
     SeZMEnergyFittingNet,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -24,10 +24,12 @@ def test_shared_descriptor_projection() -> None:
     """Sharing the first projection preserves values and gradients for both inputs."""
     net = GLUFittingNet(
         10, 2, [8, 8], precision="float64", descriptor_dim=7, seed=19
-    ).to(env.DEVICE)
+    ).to(default_device())
     rng = np.random.default_rng(5)
     static, left, right = (
-        torch.tensor(rng.normal(size=(4, width)), device=env.DEVICE, requires_grad=True)
+        torch.tensor(
+            rng.normal(size=(4, width)), device=default_device(), requires_grad=True
+        )
         for width in (7, 3, 3)
     )
     inputs = (static, left, right, *net.parameters())
@@ -70,7 +72,7 @@ def test_case_film_preserves_small_gain_under_autocast() -> None:
 class TestSeZMEnergyFittingNet:
     def setup_method(self) -> None:
         self.descriptor, self.atype = fitting_inputs()
-        self.device = env.DEVICE
+        self.device = default_device()
 
     @pytest.mark.parametrize(
         ("numb_fparam", "mixed_types", "case_film_embd"),
@@ -212,7 +214,7 @@ class TestRoundtrip:
         fitting = make_fitting(dim_case_embd=2, case_film_embd=film)
         fitting.set_case_embd(1)
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         if film:
             # The projectors start at zero, where the modulation is the
@@ -244,7 +246,7 @@ class TestRoundtrip:
                 with torch.no_grad():
                     weight.copy_(torch.from_numpy(random.normal(size=weight.shape)))
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         expected = fitting(descriptor, atype)["energy"]
         fitting.fold_case_embedding()
@@ -285,7 +287,7 @@ class TestRoundtrip:
         assert all(net.bias_out is bias_out for net in fit2.nets)
         assert set(fit2.serialize()) == set(data)
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         out1 = fit(descriptor, atype)["energy"]
         out2 = fit2(descriptor, atype)["energy"]
@@ -311,7 +313,7 @@ class TestRoundtrip:
         assert set(record["@variables"]) == expected
         restored = GLUFittingNet.deserialize(record)
         x = torch.from_numpy(np.random.default_rng(1).normal(size=(4, 8))).to(
-            env.DEVICE
+            default_device()
         )
         torch.testing.assert_close(net(x), restored(x), rtol=0, atol=0)
 
@@ -323,7 +325,7 @@ class TestForward:
         )
         fitting.set_case_embd(1)
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         expected = fitting(descriptor, atype)["energy"]
         fitting.fold_case_embedding()
@@ -332,10 +334,12 @@ class TestForward:
 
     def test_bias_atom_e_added(self) -> None:
         fit = make_fitting()
-        bias = torch.tensor([[1.5], [-2.5]], dtype=torch.float64, device=env.DEVICE)
+        bias = torch.tensor(
+            [[1.5], [-2.5]], dtype=torch.float64, device=default_device()
+        )
         fit["bias_atom_e"] = bias
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         out0 = make_fitting()(descriptor, atype)["energy"]
         out1 = fit(descriptor, atype)["energy"]
@@ -344,7 +348,7 @@ class TestForward:
     def test_exclude_types_zeroed(self) -> None:
         fit = make_fitting(exclude_types=[0])
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         out = fit(descriptor, atype)["energy"]
         assert torch.all(out[atype == 0] == 0.0)
@@ -353,11 +357,11 @@ class TestForward:
     def test_default_fparam_matches_explicit(self) -> None:
         fit = make_fitting(numb_fparam=2, default_fparam=[0.25, -0.75])
         descriptor, atype = (
-            torch.from_numpy(value).to(env.DEVICE) for value in fitting_inputs()
+            torch.from_numpy(value).to(default_device()) for value in fitting_inputs()
         )
         out_default = fit(descriptor, atype)["energy"]
         fparam = torch.tensor(
-            [[0.25, -0.75]], dtype=torch.float64, device=env.DEVICE
+            [[0.25, -0.75]], dtype=torch.float64, device=default_device()
         ).repeat(2, 1)
         out_explicit = fit(descriptor, atype, fparam=fparam)["energy"]
         torch.testing.assert_close(out_default, out_explicit, rtol=0, atol=0)

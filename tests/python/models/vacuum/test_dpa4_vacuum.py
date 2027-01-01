@@ -34,14 +34,14 @@ from deepmd.execution.binding.vacuum import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     kernel_target,
 )
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.vacuum_reference import (
     BIAS,
@@ -76,10 +76,10 @@ def make_model(vacuum_ref: bool = True, **options: dict | None) -> EnergyModel:
 
 def cluster() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pair distinct frame conditions with permutations of the same elements."""
-    generator = torch.Generator(device=env.DEVICE).manual_seed(4)
+    generator = torch.Generator(device=default_device()).manual_seed(4)
     coord = (
         torch.randn(
-            2, 6, 3, generator=generator, device=env.DEVICE, dtype=torch.float64
+            2, 6, 3, generator=generator, device=default_device(), dtype=torch.float64
         )
         * 1.2
     )
@@ -115,9 +115,11 @@ def test_non_spin_atomic_model_ignores_unused_spin(vacuum_ref: bool) -> None:
         vacuum_ref=vacuum_ref, descriptor={**CONFIG["descriptor"], "use_spin": None}
     )
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
     graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
     graph.edge_vec.requires_grad_(True)
     atype = atype.reshape(-1)
@@ -208,7 +210,7 @@ def test_preset_conditions_survive_roundtrip_and_folding() -> None:
     }
     model = make_model(preset_out_bias=preset)
     restored = EnergyModel.deserialize(model.serialize()).eval()
-    bias = torch.as_tensor(BIAS, device=env.DEVICE)
+    bias = torch.as_tensor(BIAS, device=default_device())
     coord = bias.new_zeros(2, 1, 3)
     types = torch.tensor([[0], [1]], device=bias.device)
     state = bias.new_tensor([[0, 3], [0, 2]])
@@ -262,9 +264,9 @@ def test_fold_after_removing_the_only_preset_element() -> None:
         }
     ).eval()
     model.change_type_map(["H"])
-    restored = EnergyModel.deserialize(model.serialize()).to(env.DEVICE).eval()
+    restored = EnergyModel.deserialize(model.serialize()).to(default_device()).eval()
     restored.fold_vacuum_reference()
-    coord = torch.zeros((1, 1, 3), device=env.DEVICE, dtype=torch.float64)
+    coord = torch.zeros((1, 1, 3), device=default_device(), dtype=torch.float64)
     energy = atom_energies(
         restored,
         coord,
@@ -313,7 +315,7 @@ def test_export_vacuum_reference(numb_fparam: int, tmp_path: Path) -> None:
     model = make_model(
         descriptor=config["descriptor"], fitting_net=config["fitting_net"]
     )
-    bias = torch.as_tensor(BIAS, device=env.DEVICE)
+    bias = torch.as_tensor(BIAS, device=default_device())
     # The first O-H pair interacts. The last two atoms lie outside every cutoff.
     coord = bias.new_tensor(
         [[[0, 0, 0], [1.2, 0.3, 0], [10, 0, 0], [20, 0, 0]]]
@@ -324,7 +326,7 @@ def test_export_vacuum_reference(numb_fparam: int, tmp_path: Path) -> None:
     path = tmp_path / "vacuum.pt2"
     outputs = ("energy", "atom_energy", "force", "virial")
     request = execution.Request(outputs=outputs)
-    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    deploy.freeze(model, path, entries=((request, execution.Target(default_device())),))
     conditions = {} if frame is None else {"fparam": frame}
     with infer.open_session(path) as session:
         result = session.prepare(outputs=outputs)(

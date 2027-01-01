@@ -42,13 +42,13 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.descriptors.invariants.descriptor_checks import (
     ranked_graph_from_slots,
@@ -88,7 +88,7 @@ def _system(
     atype = rng.integers(0, 2, size=(nf, nloc)).astype(np.int64)
     box = np.tile((np.eye(3) * box_size).reshape(1, 9), (nf, 1))
     return tuple(
-        torch.as_tensor(value, device=env.DEVICE) for value in (coord, atype, box)
+        torch.as_tensor(value, device=default_device()) for value in (coord, atype, box)
     )
 
 
@@ -126,7 +126,7 @@ def _assert_block_parity(block: DescrptBlockRepformers) -> None:
     nf, nloc, _ = nlist.shape
     # Each message-passing layer gathers current owner features for each image.
     extended = torch.zeros(
-        (*ext_atype.shape, block.g1_dim), dtype=torch.float64, device=env.DEVICE
+        (*ext_atype.shape, block.g1_dim), dtype=torch.float64, device=default_device()
     )
     extended[:, :nloc] = g1.reshape(nf, nloc, -1)
     dense = block(nlist, ext_coord, ext_atype, atype_embd_ext=extended, mapping=mapping)
@@ -168,12 +168,12 @@ class TestRepformersBlockCallGraphParity:
         """A padding sentinel never selects a real element by negative index."""
         block = _make_block(sel=2)
         block.mean[1, :, :] = 0.5
-        coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=env.DEVICE)
-        nlist = torch.full((1, 2, 2), -1, dtype=torch.int64, device=env.DEVICE)
+        coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=default_device())
+        nlist = torch.full((1, 2, 2), -1, dtype=torch.int64, device=default_device())
         graph, types = ranked_graph_from_slots(
             coord, nlist.new_tensor([[-1, -3]]), nlist, nlist.new_tensor([[0, 1]])
         )
-        g1 = torch.ones((2, block.g1_dim), dtype=torch.float64, device=env.DEVICE)
+        g1 = torch.ones((2, block.g1_dim), dtype=torch.float64, device=default_device())
         slots = mixed_slots(graph, types.numel())
         actual = block.call_graph(graph, types, g1, slots=slots)
         expected = block.call_graph(graph, torch.zeros_like(types), g1, slots=slots)
@@ -397,15 +397,15 @@ def test_three_body_outer_neighborhood(cutoff: float, width: int) -> None:
         repformer=RepformerArgs(rcut=2.0, rcut_smth=0.5, nsel=1, g1_dim=8, g2_dim=4),
         seed=42,
     )
-    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=env.DEVICE)
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=default_device())
     coord[0, :, 0] = coord.new_tensor([0.0, 1.0, 2.25, 4.125])
-    atype = torch.tensor([[0, 1, 0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1]], device=default_device())
     # Atom 3 has a second neighbor beyond 3 Å. Atom 2 has three within 3 Å.
     nlist = torch.tensor(
-        [[[1, 2, 3], [0, 2, 3], [1, 3, 0], [2, 1, 0]]], device=env.DEVICE
+        [[[1, 2, 3], [0, 2, 3], [1, 3, 0], [2, 1, 0]]], device=default_device()
     )
     expected = descr(
-        coord, atype, nlist, mapping=torch.arange(4, device=env.DEVICE)[None, :]
+        coord, atype, nlist, mapping=torch.arange(4, device=default_device())[None, :]
     )[0]
     graph = build_bounded_graph(
         coord, atype, None, descr.get_rcut(), descr.get_nsel(), edge_dtype=coord.dtype
@@ -468,14 +468,16 @@ class TestDPA2ModelEnergyCarryAll:
     ) -> None:
         rng = np.random.default_rng(53 if attention else 51)
         nloc = 8
-        coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 1.5, device=env.DEVICE)
+        coord = torch.as_tensor(
+            rng.normal(size=(1, nloc, 3)) * 1.5, device=default_device()
+        )
         atype = torch.tensor(
-            [[0, 1, 0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE
+            [[0, 1, 0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=default_device()
         )
         box = None
         if periodic:
             box = (
-                torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
+                torch.eye(3, dtype=torch.float64, device=default_device()).reshape(1, 9)
                 * 12.0
             )
             coord[0, 0] = coord.new_tensor([0.3, 5.0, 5.0])
@@ -499,14 +501,14 @@ class TestDPA2ModelEnergyCarryAll:
     def test_energy_smooth_at_model_cutoff(self) -> None:
         """Removing an edge at the outer RepInit cutoff leaves the energy continuous."""
         model = _make_energy_model(attention=True)
-        atype = torch.tensor([[0, 1, 1]], dtype=torch.int64, device=env.DEVICE)
+        atype = torch.tensor([[0, 1, 1]], dtype=torch.int64, device=default_device())
         rcut = model.get_rcut()
 
         def energy(r: float) -> float:
             coord = torch.tensor(
                 [[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, r, 0.0]]],
                 dtype=torch.float64,
-                device=env.DEVICE,
+                device=default_device(),
             )
             ret = forward_graph(model, coord, atype, None, method="dense")
             return ret["energy"].sum().item()
@@ -520,9 +522,9 @@ def test_owned_mask_energy_reduction() -> None:
     """Only owned atoms contribute to the frame energy. Ghost rows remain zero."""
     model = _make_energy_model()
     coord = torch.as_tensor(
-        np.random.default_rng(3).normal(size=(1, 5, 3)) * 1.5, device=env.DEVICE
+        np.random.default_rng(3).normal(size=(1, 5, 3)) * 1.5, device=default_device()
     )
-    atype = torch.tensor([[0, 1, 0, 1, 0]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1, 0]], device=default_device())
     graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
     types = atype.flatten()
     full = evaluate_graph_outputs(model, GraphInputs(graph, types))
@@ -574,10 +576,10 @@ class TestGraphAttentionCutoffContinuityBindingSel:
             repinit_nsel=20, repformer_nsel=1, g1_attn=g1_attn, g2_attn=g2_attn
         )
         table = descriptor.type_embedding()
-        atype = torch.tensor([[0, 1, 1]], device=env.DEVICE)
+        atype = torch.tensor([[0, 1, 1]], device=default_device())
 
         def features(distance: float) -> torch.Tensor:
-            coord = torch.zeros((1, 3, 3), dtype=torch.float64, device=env.DEVICE)
+            coord = torch.zeros((1, 3, 3), dtype=torch.float64, device=default_device())
             coord[0, 1:, 0] = coord.new_tensor([1.0, distance])
             graph = build_neighbor_graph(coord, atype, None, descriptor.get_rcut())
             return descriptor.call_graph(

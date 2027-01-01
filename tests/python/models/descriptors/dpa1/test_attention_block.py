@@ -8,12 +8,12 @@ import torch
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     extend_input_and_build_neighbor_list,
     from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -60,9 +60,9 @@ def test_block_graph_matches_dense(
         seed=17,
     )
     coord = torch.as_tensor(
-        np.random.default_rng(1).normal(size=(1, 4, 3)) * 1.5, device=env.DEVICE
+        np.random.default_rng(1).normal(size=(1, 4, 3)) * 1.5, device=default_device()
     )
-    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=default_device())
     ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
         coord,
         atype,
@@ -113,21 +113,25 @@ def test_virtual_center_uses_real_type_for_graph_statistics(lmax: int) -> None:
     dd.se_atten.mean[0, :, :] = 0.25
     dd.se_atten.mean[1, :, :] = -0.5
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    nlist = torch.tensor([[[1, -1], [0, -1]]], dtype=torch.int64, device=env.DEVICE)
-    mapping = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    nlist = torch.tensor(
+        [[[1, -1], [0, -1]]], dtype=torch.int64, device=default_device()
+    )
+    mapping = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
     graph = from_dense_quartet(coord, nlist, mapping, compact=False)
     type_embedding = dd.type_embedding()
 
     actual, _ = dd.se_atten.call_graph(
         graph,
-        torch.tensor([-1, 1], dtype=torch.int64, device=env.DEVICE),
+        torch.tensor([-1, 1], dtype=torch.int64, device=default_device()),
         type_embedding=type_embedding,
     )
     expected, _ = dd.se_atten.call_graph(
         graph,
-        torch.tensor([0, 1], dtype=torch.int64, device=env.DEVICE),
+        torch.tensor([0, 1], dtype=torch.int64, device=default_device()),
         type_embedding=type_embedding,
     )
 
@@ -137,6 +141,8 @@ def test_virtual_center_uses_real_type_for_graph_statistics(lmax: int) -> None:
 
     # A negative sentinel outside the valid Python index range exposes any
     # direct gather from real-only statistics, even for an empty central row.
-    empty = torch.full((1, 2, dd.get_nsel()), -1, dtype=torch.int64, device=env.DEVICE)
+    empty = torch.full(
+        (1, 2, dd.get_nsel()), -1, dtype=torch.int64, device=default_device()
+    )
     dense = dd(coord, nlist.new_tensor([[-3, 1]]), empty)
     assert not torch.count_nonzero(dense[0][0, 0])

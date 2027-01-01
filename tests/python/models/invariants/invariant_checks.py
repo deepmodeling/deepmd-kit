@@ -19,15 +19,15 @@ from deepmd.dpmodel.fitting.projection.site_outputs import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
     extend_input_and_build_neighbor_list,
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.tensors.transfer import (
     to_torch_tensor,
@@ -151,7 +151,7 @@ class ModelChecks:
     def _external_prediction(
         self, model: Any, inputs: dict[str, Any], neighbors: FixedNeighbors
     ) -> dict[str, np.ndarray]:
-        return predict(model, env.DEVICE, **inputs, neighbor_list=neighbors)
+        return predict(model, default_device(), **inputs, neighbor_list=neighbors)
 
     def _check_forward(self, *, empty: bool) -> None:
         nframes = 1 if empty else 3
@@ -169,7 +169,7 @@ class ModelChecks:
         )
         options = {} if "spin" in inputs else {"neighbor_list": DefaultNeighborList()}
         atol = self.aprec_dict.get("test_forward", 0.0)
-        evaluate = partial(predict, self.module, env.DEVICE)
+        evaluate = partial(predict, self.module, default_device())
         expected = evaluate(**inputs, **options)
         for key, value in expected.items():
             if value is None:
@@ -196,7 +196,9 @@ class ModelChecks:
         # The restored model builds its own neighborhood. The original
         # ranks the same physical images from shuffled candidate rows.
         self._assert_predictions(
-            expected, predict(self.restored, env.DEVICE, **inputs, **options), atol
+            expected,
+            predict(self.restored, default_device(), **inputs, **options),
+            atol,
         )
         neighbors = FixedNeighbors(coord, atype, nlist, mapping, selected=False)
         self._assert_predictions(
@@ -235,7 +237,7 @@ class ModelChecks:
 
         rng = np.random.default_rng(GLOBAL_SEED)
         rmat = special_ortho_group.rvs(3, random_state=GLOBAL_SEED)
-        module = partial(predict, self.module, env.DEVICE)
+        module = partial(predict, self.module, default_device())
         for isolated in (True, False):
             inputs = self._frame(rng, isolated=isolated)
             original = module(**inputs)
@@ -359,7 +361,9 @@ class ModelChecks:
             inputs["fparam"] = rng.random((1, self.expected_dim_fparam))
 
         batch = {key: value.repeat(4, axis=0) for key, value in inputs.items()}
-        output = predict(self.module, env.DEVICE, coord=coord.reshape(4, -1), **batch)
+        output = predict(
+            self.module, default_device(), coord=coord.reshape(4, -1), **batch
+        )
         for key, value in output.items():
             assert key in self.output_def
             if value is not None:
@@ -379,7 +383,7 @@ class AutodiffTest:
     def test_autodiff(self) -> None:
         """Differentiate the energy with respect to coordinates, spins and cell."""
         inputs = self._frame(np.random.default_rng(GLOBAL_SEED))
-        module = partial(predict, self.module, env.DEVICE)
+        module = partial(predict, self.module, default_device())
         result = module(**inputs)
 
         def energy(**changes: np.ndarray) -> np.ndarray:

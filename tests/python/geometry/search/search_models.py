@@ -13,8 +13,8 @@ from deepmd.dpmodel.descriptor.se.se_a import (
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 GLOBAL_SEED = 20240101
@@ -38,7 +38,7 @@ def _make_model() -> EnergyModel:
         type_one_side=True,
         precision="float64",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     return _energy_model(ds)
 
 
@@ -51,5 +51,5 @@ def _energy_model(ds: DescrptDPA1 | DescrptSeA) -> EnergyModel:
         mixed_types=ds.mixed_types(),
         precision="float64",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    return EnergyModel(ds, ft, type_map=["O", "H"]).to(env.DEVICE)
+    ).to(default_device())
+    return EnergyModel(ds, ft, type_map=["O", "H"]).to(default_device())

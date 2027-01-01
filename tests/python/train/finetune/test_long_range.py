@@ -23,8 +23,8 @@ from deepmd.dpmodel.assembly.tasks import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -206,9 +206,11 @@ class TestFinetuneComposition(CompositionTransfer):
         interaction = target["models"][0]["long_range"]
         interaction["kernel"]["alpha"] = 0.25
         sample = Path("data/set.000")
-        coords = torch.as_tensor(np.load(sample / "coord.npy"), device=DEVICE)
-        types = torch.as_tensor(np.loadtxt("data/type.raw", dtype=int), device=DEVICE)
-        box = torch.as_tensor(np.load(sample / "box.npy"), device=DEVICE)
+        coords = torch.as_tensor(np.load(sample / "coord.npy"), device=default_device())
+        types = torch.as_tensor(
+            np.loadtxt("data/type.raw", dtype=int), device=default_device()
+        )
+        box = torch.as_tensor(np.load(sample / "box.npy"), device=default_device())
         results = []
         for mode in ("ragged", "fixed"):
             interaction["k_grid_mode"] = mode

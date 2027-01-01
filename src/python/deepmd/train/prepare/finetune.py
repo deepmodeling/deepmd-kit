@@ -30,8 +30,8 @@ from deepmd.dpmodel.descriptor.representation.backbone import (
     EnvironmentDescriptor,
     SelectableDescriptor,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.inheritance import (
     FinetuneRuleItem,
@@ -175,7 +175,7 @@ def _prepare_transfer(
 ) -> tuple[torch.nn.Module, dict[int, frozenset[int]]]:
     """Materialize only the selected branch, independently for each type map."""
     pretrained, script = source.restore_finetune_model(rule.source_task)
-    pretrained = pretrained.to(env.DEVICE)
+    pretrained = pretrained.to(default_device())
     rule.warn_config_mismatch(params, script)
     # Compositions project the parent statistics separately from each
     # learned term. A child may need rows outside the parent's type map.
@@ -201,7 +201,7 @@ def _prepare_transfer(
             component = owner.get_descriptor()
             if ref.index is not None:
                 component = component.descrpt_list[ref.index]
-            component = component.to(env.DEVICE)
+            component = component.to(default_device())
             if owner.get_type_map() != rule.type_map:
                 component.change_type_map(rule.type_map, targets[index])
             children[index] = component

@@ -153,7 +153,7 @@ def checkpoint_report(
 
     models = {}
     if requested.intersection(("size", "serialization-tree")):
-        from deepmd.execution.runtime.policy import (
+        from deepmd.execution.runtime.precision import (
             validation_policy,
         )
         from deepmd.execution.runtime.target import (

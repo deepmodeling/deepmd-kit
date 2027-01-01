@@ -37,11 +37,11 @@ from deepmd.execution.kernels.matching.operations import (
 from deepmd.execution.kernels.matching.registration import (
     has_op,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.execution.kernels.tabulation.derivatives import (
     check_derivatives,
@@ -51,14 +51,15 @@ pytestmark = [
     pytest.mark.usefixtures("kernel_device"),
     pytest.mark.native_ci,
     pytest.mark.skipif(
-        not has_op("tabulate_points", DEVICE), reason="Requires native point tabulation"
+        not has_op("tabulate_points", default_device()),
+        reason="Requires native point tabulation",
     ),
 ]
 
 
 def _check(actual: torch.Tensor, expected: torch.Tensor, *inputs: torch.Tensor) -> None:
     dy = torch.linspace(
-        -0.75, 1, expected.numel(), device=DEVICE, dtype=expected.dtype
+        -0.75, 1, expected.numel(), device=default_device(), dtype=expected.dtype
     ).reshape_as(expected)
     directions = tuple(torch.cos(v.detach()) for v in inputs)
     check_derivatives(actual, expected, inputs, dy, directions)
@@ -100,7 +101,7 @@ def _descriptor(cls: type, width: int, angular: bool, gated: bool) -> torch.nn.M
     record["compress"] = {"@variables": tables}
     if cls is DescrptDPA1:
         record["compress"]["geo_compress"] = True
-    return cls.deserialize(record).to(DEVICE)
+    return cls.deserialize(record).to(default_device())
 
 
 @pytest.mark.parametrize(
@@ -118,10 +119,10 @@ def test_tabulated_contraction(cls: type) -> None:
     xyz = torch.tensor(
         [[[0, 0, 0], [0.375, 0, 0], [-0.5, 0.25, 0.125], [5, 0, 0]]],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    types = torch.zeros((1, 4), dtype=torch.long, device=DEVICE)
+    types = torch.zeros((1, 4), dtype=torch.long, device=default_device())
     graph = build_bounded_graph(xyz, types, None, 3.0, width, edge_dtype=xyz.dtype)
     inputs = [xyz]
     if gated:
@@ -173,15 +174,17 @@ def test_wide_moments(dtype: torch.dtype, width: int) -> None:
     # 167 edges exceed the blocked-projection threshold at both widths.
     # The last center is empty. A purely radial row is followed by real edges.
     n = 167
-    x = torch.linspace(0.1, 0.9, n, dtype=dtype, device=DEVICE).requires_grad_()
-    scale = torch.linspace(-0.5, 0.25, width, dtype=dtype, device=DEVICE)
+    x = torch.linspace(
+        0.1, 0.9, n, dtype=dtype, device=default_device()
+    ).requires_grad_()
+    scale = torch.linspace(-0.5, 0.25, width, dtype=dtype, device=default_device())
     grid = torch.tensor([0, 1, 1, 1, 1], dtype=dtype, device="cpu")
     table = scale[:, None] * scale.new_tensor([0, 0, 1, 0, 0, 0])
     embedding = torch.ops.deepmd.tabulate_points(table.reshape(1, -1), grid, x, False)
     basis = torch.sin(x.detach()[:, None] * x.new_tensor(range(1, 26)))
     basis[0, 1:] = 0
     basis.requires_grad_()
-    dst = torch.arange(n, device=DEVICE) // 84
+    dst = torch.arange(n, device=default_device()) // 84
     count = dst.new_tensor([84, n - 84, 0])
     actual = project_edges(dst, count, basis, embedding)
     reference = x.square()[:, None] * scale
@@ -196,14 +199,16 @@ def test_angular_prefactor_and_empty_pairs() -> None:
     coefficients = torch.tensor(
         [[1, -2, 1, 0, 0, 0], [0, 0, 1, 0, 0, 0], [1, 2, 1, 0, 0, 0]],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
     )
     for ni in (2, 0):
         count = 2 * ni * 3
-        dot = torch.linspace(-1, 1, count, device=DEVICE, dtype=coefficients.dtype)
+        dot = torch.linspace(
+            -1, 1, count, device=default_device(), dtype=coefficients.dtype
+        )
         points = (0.8 * dot).requires_grad_()
         dot.requires_grad_()
-        indices = torch.arange(count, device=DEVICE)
+        indices = torch.arange(count, device=default_device())
         pairs = AngularPairs(
             indices // 3, indices % 3, indices // 6, dot[:, None], None
         )
@@ -215,6 +220,6 @@ def test_angular_prefactor_and_empty_pairs() -> None:
 def test_coefficient_address_overflow() -> None:
     """The full grid exceeds the kernel index range even with zero points."""
     grid = torch.tensor([0, 1e6, 2e6, 1, 1], dtype=torch.float64, device="cpu")
-    table = torch.empty((0, 6000), device=DEVICE, dtype=grid.dtype)
+    table = torch.empty((0, 6000), device=default_device(), dtype=grid.dtype)
     with pytest.raises(RuntimeError, match="32-bit kernel addressing range"):
         torch.ops.deepmd.tabulate_points(table, grid, table.new_empty(0), False)

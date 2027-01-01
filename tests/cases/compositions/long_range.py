@@ -7,8 +7,8 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.model_inputs.dpa4 import (
     dpa4_model_config,
@@ -56,7 +56,7 @@ def _config(
 
 
 def _model(kernel: str = "les", **kwargs: object) -> torch.nn.Module:
-    return build(_config(kernel, **kwargs)).to(env.DEVICE).eval()
+    return build(_config(kernel, **kwargs)).to(default_device()).eval()
 
 
 def _periodic_model(
@@ -71,7 +71,7 @@ def _periodic_model(
     """Build the periodic model and size a fixed grid from the supplied cells."""
     config = _config(kernel, constraint=constraint, descriptor=descriptor)
     config["long_range"].update(periodic=True, k_grid_mode=mode, **options)
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     if mode == "fixed" and boxes is not None:
         cells = torch.as_tensor(boxes, dtype=torch.float64).reshape(-1, 9)
         model.atomic_model.long_range.compute_input_stats([{"box": cells}])
@@ -79,7 +79,7 @@ def _periodic_model(
 
 
 def _tensor(x: np.ndarray, dtype: torch.dtype = torch.float64) -> torch.Tensor:
-    return torch.tensor(x, dtype=dtype, device=env.DEVICE)
+    return torch.tensor(x, dtype=dtype, device=default_device())
 
 
 def _batch(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -123,7 +123,7 @@ def _vacuum_model() -> torch.nn.Module:
     config["descriptor"]["add_chg_spin_ebd"] = True
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
     config["fitting_net"]["vacuum_ref"] = True
-    return build(config).to(env.DEVICE).eval()
+    return build(config).to(default_device()).eval()
 
 
 def _compressible_config(
@@ -163,7 +163,7 @@ def _fused_config(
 
 def _perturbed_model(config: dict) -> torch.nn.Module:
     """Build the model of ``config`` with every parameter moved off its initial value."""
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     generator = torch.Generator().manual_seed(5)
     with torch.no_grad():
         for parameter in model.parameters():

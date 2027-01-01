@@ -92,5 +92,10 @@ def main(args: list[str] | None = None) -> None:
         "neighbor-stat",
     }:
         _configure_runtime()
+        from deepmd.execution.runtime.threads import (
+            configure_threads,
+        )
+
+        configure_threads()
     if options.command is not None:
         options.handler(options)

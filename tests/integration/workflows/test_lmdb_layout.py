@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -220,7 +220,7 @@ class TestRaggedTrainingBatches(_MixedBatches):
         trainer.run()
 
     @pytest.mark.cuda_ci
-    @unittest.skipUnless(DEVICE.type == "cuda", "requires CUDA streams")
+    @unittest.skipUnless(default_device().type == "cuda", "requires CUDA streams")
     def test_side_stream_preserves_the_training_sequence(self) -> None:
         """The main stream consumes the queued graph and advances exactly once."""
         config = self._config()

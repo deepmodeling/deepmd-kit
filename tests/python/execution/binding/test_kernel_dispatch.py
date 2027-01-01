@@ -3,11 +3,9 @@ import pytest
 import torch
 
 from deepmd.execution.kernels.device.nv.launch import policy as dispatch
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
+    kernel_target,
 )
 
 
@@ -53,9 +51,6 @@ def test_inference_settings(
     from deepmd.execution.kernels.readout.fitting import (
         node_tile,
     )
-    from deepmd.execution.runtime.target import (
-        kernel_target,
-    )
 
     for name, enabled in (
         ("DP_CUTE_INFER", use_cute_infer),
@@ -78,9 +73,9 @@ def test_inference_settings(
 
 @pytest.mark.usefixtures("kernel_device")
 @pytest.mark.usefixtures("portable_baseline")
+@pytest.mark.usefixtures("cpu_policy")
 def test_triton_infer_level_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     """``DP_TRITON_INFER`` accepts levels 0..3 and rejects invalid values."""
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     monkeypatch.delenv("DP_TRITON_INFER", raising=False)
     assert dispatch.triton_infer_level() == 0
     for raw, expected in (("0", 0), ("1", 1), ("2", 2), ("3", 3), (" 2 ", 2)):
@@ -98,7 +93,7 @@ def test_unavailable_triton_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """A CUDA target without Triton uses neither training nor inference kernels."""
     monkeypatch.setenv("DP_TRITON_INFER", "2")
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
-    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
     monkeypatch.setattr(dispatch, "triton_available", lambda device: False)
-    assert dispatch.triton_infer_level() == 0
-    assert dispatch.triton_train_level() == 0
+    with kernel_target(torch.device("cuda")):
+        assert dispatch.triton_infer_level() == 0
+        assert dispatch.triton_train_level() == 0

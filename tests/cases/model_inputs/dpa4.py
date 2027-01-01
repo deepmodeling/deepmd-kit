@@ -23,6 +23,9 @@ from deepmd.dpmodel.definition.presets import (
 from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
     DescrptDPA4,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 from tests.cases.model_inputs.parameters import (
     resample_zero_parameters,
 )
@@ -339,9 +342,6 @@ def shared_expert_models(model: dict) -> tuple[dict[str, BaseModel], dict]:
     from deepmd.dpmodel.assembly.tasks import (
         TaskModels,
     )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
     from deepmd.train.session.input import (
         normalize,
     )
@@ -363,7 +363,7 @@ def shared_expert_models(model: dict) -> tuple[dict[str, BaseModel], dict]:
         },
     )
     models = {
-        key: build(copy.deepcopy(params)).to(DEVICE)
+        key: build(copy.deepcopy(params)).to(default_device())
         for key, params in config["model"]["model_dict"].items()
     }
     wrapper = TaskModels(models)
@@ -401,15 +401,12 @@ def activate_experts(model: BaseModel, seed: int = 2) -> BaseModel:
 
 
 def expert_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
 
     COORD, ATYPE, BOX = expert_geometry()
     return (
-        torch.tensor(COORD.reshape(len(COORD), -1), device=DEVICE),
-        torch.tensor(ATYPE, device=DEVICE),
-        torch.tensor(BOX, device=DEVICE),
+        torch.tensor(COORD.reshape(len(COORD), -1), device=default_device()),
+        torch.tensor(ATYPE, device=default_device()),
+        torch.tensor(BOX, device=default_device()),
     )
 
 

@@ -31,11 +31,11 @@ from deepmd.execution.kernels.device.nv.dpa4.cuda import (
 from deepmd.execution.kernels.device.nv.launch.policy import (
     triton_available,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.spin import (
     four_atom_spin_inputs,
@@ -84,11 +84,11 @@ def system(scale: float = 1.0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor
     coord = scale * torch.tensor(
         [[[0.0, 0.0, 0.0], [1.2, 0.3, 0.2], [3.2, 0.2, 0.4], [5.1, 0.3, 0.5]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1, 0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1]], device=default_device())
     nlist = torch.tensor(
-        [[[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]]], device=env.DEVICE
+        [[[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]]], device=default_device()
     )
     return coord, atype, nlist
 
@@ -108,7 +108,7 @@ def sensitive_data(config: dict, jitter_seed: int = 31) -> dict:
 def sensitive_descriptor(rcut: float | list[float]) -> DescrptDPA4:
     """Return an evaluation-mode PyTorch descriptor with jittered weights."""
     data = sensitive_data(descriptor_config(rcut))
-    return DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
+    return DescrptDPA4.deserialize(data).to(default_device()).eval()
 
 
 def capture_block_caches(model: DescrptDPA4, *inputs: torch.Tensor) -> list:
@@ -145,8 +145,8 @@ def test_constant_cutoffs_preserve_scalar() -> None:
     data = sensitive_data(descriptor_config(4.0))
     constant_data = copy.deepcopy(data)
     constant_data["config"]["rcut"] = [4.0, 4.0]
-    model = DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
-    constant = DescrptDPA4.deserialize(constant_data).to(env.DEVICE).eval()
+    model = DescrptDPA4.deserialize(data).to(default_device()).eval()
+    constant = DescrptDPA4.deserialize(constant_data).to(default_device()).eval()
     assert model.state_dict().keys() == constant.state_dict().keys()
     for name, value in model.state_dict().items():
         assert torch.equal(value, constant.state_dict()[name])
@@ -193,9 +193,10 @@ def test_spin_cutoff_gradients(spin_mode: str, rcut: list[float]) -> None:
     config.update(type_map=["O", "H"], use_spin=[True, False], spin_mode=spin_mode)
     data = sensitive_data(config, jitter_seed=51)
     coord, atype, spin, nlist = (
-        torch.as_tensor(value, device=env.DEVICE) for value in four_atom_spin_inputs()
+        torch.as_tensor(value, device=default_device())
+        for value in four_atom_spin_inputs()
     )
-    model = DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
+    model = DescrptDPA4.deserialize(data).to(default_device()).eval()
 
     def squared_norm(position: torch.Tensor, moment: torch.Tensor) -> torch.Tensor:
         position, moment = torch.broadcast_tensors(position, moment)
@@ -245,10 +246,10 @@ def test_blocks_receive_compact_edges() -> None:
 def test_empty_graph_cutoffs(rcut: list[float], n_nodes: int) -> None:
     """Zero-node and isolated-node graphs stay in bounds across cutoff schedules."""
     model = sensitive_descriptor(rcut)
-    counts = torch.tensor([n_nodes], dtype=torch.int64, device=env.DEVICE)
+    counts = torch.tensor([n_nodes], dtype=torch.int64, device=default_device())
     empty = counts.new_empty(0)
     edge_vec = torch.empty(
-        (0, 3), dtype=torch.float64, device=env.DEVICE, requires_grad=True
+        (0, 3), dtype=torch.float64, device=default_device(), requires_grad=True
     )
     graph = NeighborGraph(
         n_node=counts,
@@ -257,7 +258,7 @@ def test_empty_graph_cutoffs(rcut: list[float], n_nodes: int) -> None:
         edge_vec=edge_vec,
         edge_mask=empty.bool(),
     )
-    atype = torch.arange(n_nodes, dtype=torch.int64, device=env.DEVICE) % 2
+    atype = torch.arange(n_nodes, dtype=torch.int64, device=default_device()) % 2
     out = model.call_graph(graph, atype, return_l1=True)
     assert out.invariant.shape == (n_nodes, 8)
     assert out.l1.shape == (n_nodes, 3, 8)
@@ -303,7 +304,7 @@ def test_repeated_cutoffs_share_cache() -> None:
     """Repeated radii share one compact edge cache across separated blocks."""
     config = descriptor_config([2.5, 4.0, 2.5])
     config.update(l_schedule=[1, 2, 1], n_blocks=3)
-    model = DescrptDPA4(**config).to(env.DEVICE).eval()
+    model = DescrptDPA4(**config).to(default_device()).eval()
     seen = capture_block_caches(model, *system())
     assert seen[0] is seen[2]
     assert seen[0] is not seen[1]
@@ -317,7 +318,7 @@ def test_zero_block_cutoff_contract() -> None:
     coord.requires_grad_()
     for use_seed in (False, True):
         data = sensitive_data({**config, "use_env_seed": use_seed})
-        model = DescrptDPA4.deserialize(data).to(env.DEVICE).eval()
+        model = DescrptDPA4.deserialize(data).to(default_device()).eval()
         assert model.get_rcut() == 4.0
         features = model(coord, atype, nlist)[0]
         isolated = model(coord, atype, torch.full_like(nlist, -1))[0]
@@ -337,14 +338,14 @@ def test_zero_block_cutoff_contract() -> None:
 def test_smaller_cutoff_force_continuity() -> None:
     """Analytic coordinate derivatives cross a compact-set boundary smoothly."""
     model = sensitive_descriptor([2.5, 4.0])
-    atype = torch.tensor([[0, 1]], device=env.DEVICE)
-    nlist = torch.tensor([[[1], [0]]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], device=default_device())
+    nlist = torch.tensor([[[1], [0]]], device=default_device())
 
     def energy(distance: float) -> tuple[torch.Tensor, torch.Tensor]:
         coord = torch.tensor(
             [[[0, 0, 0], [distance, 0.2, 0.1]]],
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
             requires_grad=True,
         )
         value = model(coord, atype, nlist)[0].square().sum()
@@ -425,8 +426,8 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
         config["fitting_net"]["precision"] = "float32"
     with pytest.MonkeyPatch.context() as baseline:
         disable_kernel_levels(baseline)
-        reference = build(copy.deepcopy(config)).to(env.DEVICE).train()
-    generator = torch.Generator(device=env.DEVICE).manual_seed(15)
+        reference = build(copy.deepcopy(config)).to(default_device()).train()
+    generator = torch.Generator(device=default_device()).manual_seed(15)
     with torch.no_grad():
         for parameter in reference.parameters():
             parameter.add_(
@@ -434,11 +435,11 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
                 * torch.randn(
                     parameter.shape,
                     dtype=parameter.dtype,
-                    device=env.DEVICE,
+                    device=default_device(),
                     generator=generator,
                 )
             )
-    model = build(config).to(env.DEVICE).train()
+    model = build(config).to(default_device()).train()
     model.load_state_dict(reference.state_dict())
     compiled = ModelExecutor(model)
     cases = [([1.0], 1), ([1.3] * 2, 1), ([4.0] * 3, 1)]
@@ -495,13 +496,13 @@ def test_compiled_cutoff_model() -> None:
 
 
 requires_nvidia = pytest.mark.skipif(
-    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    not is_nvidia(default_device()) or not torch.cuda.is_available(),
     reason="Requires an NVIDIA GPU",
 )
 
 
 def _require_kernels(path: str, training: bool) -> None:
-    if "triton" in path and not triton_available(env.DEVICE):
+    if "triton" in path and not triton_available(default_device()):
         pytest.skip("Requires Triton on the selected device")
     if "cuda" in path:
         if training and not so2_conv_train.op_available():
@@ -571,14 +572,14 @@ def test_compact_fused_paths(
     config = descriptor_config(rcut)
     config.update(precision="float32", channels=32, focus_dim=32)
     data = sensitive_data(config, jitter_seed=41)
-    reference = DescrptDPA4.deserialize(data).to(env.DEVICE).train(training)
+    reference = DescrptDPA4.deserialize(data).to(default_device()).train(training)
     reference_functions = selected(reference)
     suffix = "TRAIN" if training else "INFER"
     if "cuda" in path:
         monkeypatch.setenv(f"DP_CUDA_{suffix}", "1" if training else "2")
     if "triton" in path:
         monkeypatch.setenv(f"DP_TRITON_{suffix}", "1")
-    fused = DescrptDPA4.deserialize(data).to(env.DEVICE).train(training)
+    fused = DescrptDPA4.deserialize(data).to(default_device()).train(training)
     calls = trace_so2(monkeypatch, fused)
     outputs, forces, gradients = [], [], []
     for descriptor, functions in (

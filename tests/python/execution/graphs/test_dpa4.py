@@ -51,20 +51,20 @@ from deepmd.execution.geometry.layout import (
 from deepmd.execution.kernels.dpa4 import (
     selection,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.policy import (
-    ValidationPolicy,
-    validation_policy,
-)
 from deepmd.execution.runtime.precision import (
     parameter_gradient_scope,
     supports_block_kernels,
+    validation_policy,
 )
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.train.schedule.precision import (
+    validation_settings,
 )
 from tests.cases.compositions.native_spin import (
     build_response_model,
@@ -126,7 +126,9 @@ def _evaluate(
     plan: BorderPlan | None = None,
 ) -> dict[str, torch.Tensor]:
     """The compact canonical lower of a graph with the per-atom virial."""
-    charge_spin = torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE)
+    charge_spin = torch.tensor(
+        [[1.0, 2.0]], dtype=torch.float64, device=default_device()
+    )
     border = (
         {}
         if plan is None
@@ -158,19 +160,21 @@ def _evaluate(
 @pytest.mark.parametrize("variant", ["plain", "spin", "zbl"])
 def test_compact_lower_matches_graph_lower(variant: str) -> None:
     """The compact lower reproduces the graph lower on the same edges."""
-    model = three_block_model(variant, device=env.DEVICE)
+    model = three_block_model(variant, device=default_device())
     points, atype = _frame(40, seed=7)
     images, owner, _ = periodic_images(points, _SIDE, model.get_rcut(), "self")
     neighbor = neighbor_graph(images, 40, model.get_rcut(), owner)
     moment = None
     if variant == "spin":
         generator = torch.Generator(device="cpu").manual_seed(13)
-        moment = torch.randn(40, 3, generator=generator).to(env.DEVICE)
+        moment = torch.randn(40, 3, generator=generator).to(default_device())
     reference = GraphInputs(
         neighbor,
         atype,
         spin=moment,
-        charge_spin=torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE),
+        charge_spin=torch.tensor(
+            [[1.0, 2.0]], dtype=torch.float64, device=default_device()
+        ),
     ).evaluate(model, {}, do_atomic_virial=True)
     result = _evaluate(
         model, canonical_graph_from_neighbor_graph(neighbor), atype, moment
@@ -188,7 +192,7 @@ def test_compact_lower_matches_graph_lower(variant: str) -> None:
 @pytest.mark.parametrize("swaps", ["self", "lammps"])
 def test_halo_rows_match_the_folded_frame(variant: str, swaps: str) -> None:
     """Fold halo forces and atomic virials onto their owners and compare with the periodic graph."""
-    model = three_block_model(variant, device=env.DEVICE)
+    model = three_block_model(variant, device=default_device())
     owned = 48
     points, atype = _frame(owned, seed=17)
     cut = model.get_rcut()
@@ -197,7 +201,7 @@ def test_halo_rows_match_the_folded_frame(variant: str, swaps: str) -> None:
     moment = halo_moment = None
     if variant == "spin":
         generator = torch.Generator(device="cpu").manual_seed(19)
-        moment = torch.randn(owned, 3, generator=generator).to(env.DEVICE)
+        moment = torch.randn(owned, 3, generator=generator).to(default_device())
         halo_moment = moment[owner]
     reference = _evaluate(model, compact_graph(rows, owned, cut, owner), atype, moment)
     result = _evaluate(
@@ -246,7 +250,7 @@ def test_canonical_csr_reuses_endpoint_orders(monkeypatch: pytest.MonkeyPatch) -
             "fitting_net": {"seed": 3},
         }
     )
-    model = three_block_model("plain", config, device=env.DEVICE)
+    model = three_block_model("plain", config, device=default_device())
     points, atype = _frame(24, seed=7)
     graph = with_guards(compact_graph(points, 24, model.get_rcut()), 53)
     with patch.object(topology, "edge_csr", wraps=topology.edge_csr) as sort:
@@ -284,7 +288,7 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
     config = copy.deepcopy(THREE_BLOCK_CONFIG)
     config["descriptor"].update(l_schedule=[2, 2, 2], block_attn_res="dependent")
     monkeypatch.setenv("DP_ACT_INFER", "0")
-    model = three_block_model("plain", config, device=env.DEVICE)
+    model = three_block_model("plain", config, device=default_device())
     points, atype = _frame(36, seed=47)
     rows, owner, plan = periodic_images(points, _SIDE, model.get_rcut(), "lammps")
     graph = with_guards(compact_graph(rows, 36, model.get_rcut()), 3)
@@ -293,7 +297,7 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
         checkpoint.assert_not_called()
         monkeypatch.setenv("DP_ACT_INFER", "1")
         actual = _evaluate(
-            three_block_model("plain", config, device=env.DEVICE),
+            three_block_model("plain", config, device=default_device()),
             graph,
             atype[owner],
             None,
@@ -394,7 +398,7 @@ def test_composite_dpa4_native_spin_canonical_trace(
         "models": [first, second],
         "weights": weights,
     }
-    model = three_block_model("spin", config, device=env.DEVICE).cpu().eval()
+    model = three_block_model("spin", config, device=default_device()).cpu().eval()
     route = resolve_canonical_lower(model, device=nvidia_target)
     assert route.status is CanonicalStatus.SELECTED
     assert route.evaluator == "graph"
@@ -422,7 +426,9 @@ def test_composite_dpa4_native_spin_canonical_trace(
         "models": [first, _spin_branch(descriptor_precision="float64")],
         "weights": "sum",
     }
-    fp64_model = three_block_model("spin", fp64_config, device=env.DEVICE).cpu().eval()
+    fp64_model = (
+        three_block_model("spin", fp64_config, device=default_device()).cpu().eval()
+    )
     assert (
         resolve_canonical_lower(fp64_model, device=nvidia_target).status
         is CanonicalStatus.FALLBACK
@@ -444,7 +450,9 @@ def test_canonical_trace_preserves_fp64_condition_precision(
     )
 
     monkeypatch.setattr(contract, "supports_exchange", lambda device: True)
-    model = three_block_model("spin", _spin_branch(), device=env.DEVICE).cpu().eval()
+    model = (
+        three_block_model("spin", _spin_branch(), device=default_device()).cpu().eval()
+    )
     descriptor = model.get_descriptor()
     monkeypatch.setattr(descriptor, "has_additive_spin_energy", lambda: True)
     seen_dtypes: list[torch.dtype | None] = []
@@ -519,7 +527,7 @@ class TestDPA4RuntimeFeatures(RuntimeFrame):
             actual = evaluate(True, training, recompute=not training)
             torch.testing.assert_close(actual, baseline, rtol=1e-12, atol=1e-14)
         for compiled in (False, True):
-            policy = ValidationPolicy.from_config(
+            policy = validation_settings(
                 {"compiled_infer": True}, enable_compile=compiled
             )
             with validation_policy(policy):
@@ -566,7 +574,7 @@ def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
 
 class TestDpa4GraphLower:
     def setup_method(self) -> None:
-        self.device = env.DEVICE
+        self.device = default_device()
         self.coord, self.atype, cell = periodic_geometry(
             [0, 0, 0, 1, 1, 1], self.device
         )

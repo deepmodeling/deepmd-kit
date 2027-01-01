@@ -16,6 +16,9 @@ from dataclasses import (
 
 import torch
 
+from deepmd.dpmodel.definition.precision import (
+    energy_dtype,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     expand_node_values,
@@ -35,9 +38,6 @@ from deepmd.execution.response.topology import (
     active_topology_leaves,
     releaf_topologies,
     topology_force_virial,
-)
-from deepmd.execution.runtime import (
-    env,
 )
 from deepmd.tensors.segments import (
     segment_sum,
@@ -123,9 +123,7 @@ def coordinate_force_virial(
         return force, None, None
     frame = frame_id_from_n_node(n_node, coord.shape[0])
     outer = force[:, :, None] * coord[:, None, :]
-    virial = segment_sum(
-        outer.to(env.GLOBAL_PT_ENER_FLOAT_PRECISION), frame, n_node.shape[0]
-    )
+    virial = segment_sum(outer.to(energy_dtype(torch)), frame, n_node.shape[0])
     if atomic is None:
         return force, None, virial
     correction = molecular_correction(

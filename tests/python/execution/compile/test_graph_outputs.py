@@ -23,15 +23,15 @@ from deepmd.execution.kernels.dpa4.selection import (
 from deepmd.execution.kernels.matching.registration import (
     has_op,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
     kernel_target,
 )
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -61,14 +61,20 @@ from tests.support.execution.tracing import (
 
 
 def _graph_inputs(model: torch.nn.Module) -> GraphInputs:
-    rng = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
+    rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
     nloc = 6
     coord = (
-        torch.rand(1, nloc, 3, dtype=torch.float64, device=env.DEVICE, generator=rng)
+        torch.rand(
+            1, nloc, 3, dtype=torch.float64, device=default_device(), generator=rng
+        )
         * 3.0
     )
-    atype = torch.tensor([[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
-    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9) * 20.0
+    atype = torch.tensor(
+        [[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=default_device()
+    )
+    box = (
+        torch.eye(3, dtype=torch.float64, device=default_device()).reshape(1, 9) * 20.0
+    )
     g = build_neighbor_graph(
         coord,
         atype,
@@ -84,7 +90,7 @@ def _graph_inputs(model: torch.nn.Module) -> GraphInputs:
 
 
 def test_graph_export_rejects_false_canonical_claim() -> None:
-    model = dpa1_graph_model(env.DEVICE).eval()
+    model = dpa1_graph_model(default_device()).eval()
     invalid = _graph_inputs(model)
     invalid.graph.destination_order = invalid.graph.destination_order.flip(0)
     with pytest.raises(ValueError, match="destination_order"):
@@ -104,7 +110,7 @@ def test_graph_export_rejects_false_canonical_claim() -> None:
 @pytest.mark.parametrize("do_atomic_virial", [False, True])
 def test_graph_export_public_keys(do_atomic_virial: bool) -> None:
     """The traced model translates internal derivatives to local physical outputs."""
-    model = dpa1_graph_model(env.DEVICE).eval()
+    model = dpa1_graph_model(default_device()).eval()
     physical = _graph_inputs(model)
     gm = trace_graph(model, physical, do_atomic_virial=do_atomic_virial)
     out = gm(*physical.tensor_args(magnetic=False))
@@ -188,7 +194,9 @@ def test_dpa4_export_matches_eager(
 
     triton = backend == "triton"
     device = "cuda" if triton else backend
-    if device == "cuda" and not (is_nvidia(env.DEVICE) and torch.cuda.is_available()):
+    if device == "cuda" and not (
+        is_nvidia(default_device()) and torch.cuda.is_available()
+    ):
         pytest.skip("requires an NVIDIA GPU")
     required_ops = (*CUDA_ONLY_OPS, "edge_force_virial")
     if triton:
@@ -259,17 +267,17 @@ def test_case_embedding_selects_available_fitting(
     # fused operator evaluates; the descriptor stays uncompressed.
     config = _compressed_config()
     config["fitting_net"]["dim_case_embd"] = 3
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     model.get_fitting_net().set_case_embd(1)
     sample = graph_example(
-        model, nframes=2, nloc=7, dtype=torch.float32, device=env.DEVICE
+        model, nframes=2, nloc=7, dtype=torch.float32, device=default_device()
     )
     reference = evaluate_graph_outputs(model, sample, do_atomic_virial=True)
     model.get_fitting_net().fold_case_embedding()
     traced = trace_graph(model, sample, do_atomic_virial=True)
     targets = {str(node.target) for node in traced.graph.nodes}
-    available = has_op("graph_fitting", env.DEVICE) and has_op(
-        "graph_fitting_backward", env.DEVICE
+    available = has_op("graph_fitting", default_device()) and has_op(
+        "graph_fitting_backward", default_device()
     )
     assert ("deepmd.graph_fitting.default" in targets) is available
     assert_graph_outputs(traced(*sample.tensor_args(magnetic=False)), reference)
@@ -283,7 +291,9 @@ def test_triton_operators_and_casts(monkeypatch: pytest.MonkeyPatch, amp: bool) 
         TRITON_AVAILABLE,
     )
 
-    if not (TRITON_AVAILABLE and is_nvidia(env.DEVICE) and torch.cuda.is_available()):
+    if not (
+        TRITON_AVAILABLE and is_nvidia(default_device()) and torch.cuda.is_available()
+    ):
         pytest.skip("requires an NVIDIA GPU with Triton")
     target = torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setenv("DP_CUTILE_INFER", "0")

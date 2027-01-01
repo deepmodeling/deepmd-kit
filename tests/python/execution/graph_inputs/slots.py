@@ -24,14 +24,14 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.precision import (
     hvp_scope,
 )
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -55,7 +55,7 @@ def _energy_model(
     )
     model = EnergyModel(
         descriptor, fitting, type_map=type_map, pair_exclude_types=model_pairs
-    ).to(env.DEVICE)
+    ).to(default_device())
     model.atomic_model.out_bias.fill_(0.25)
     assert model_uses_bounded_neighbors(model)
     return model

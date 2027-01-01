@@ -42,15 +42,10 @@ from deepmd.data.reading.paths import (
 from deepmd.execution.binding.executor import (
     share_task_graphs,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.policy import (
-    ValidationPolicy,
-    validation_policy,
-)
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    ValidationPolicy,
+    validation_policy,
 )
 from deepmd.execution.runtime.target import (
     cuda_device,
@@ -64,6 +59,7 @@ from deepmd.files.log_file import (
     log_destinations,
 )
 from deepmd.tensors.device import (
+    default_device,
     require_dtype,
 )
 from deepmd.train.gradients.clipping import (
@@ -187,6 +183,7 @@ from deepmd.train.schedule.learning_rate import (
 )
 from deepmd.train.schedule.precision import (
     TrainingAmpPolicy,
+    validation_settings,
 )
 from deepmd.train.session.ema import (
     ModelEMA,
@@ -279,7 +276,8 @@ class Trainer:
         *,
         compute_neighbor_stats: bool = True,
     ) -> None:
-        with cuda_device(env.DEVICE), ExitStack() as resources:
+        self.device = default_device()
+        with cuda_device(self.device), ExitStack() as resources:
             with rank_operation("configure training"):
                 if torch.is_inference_mode_enabled():
                     raise RuntimeError(
@@ -331,12 +329,12 @@ class Trainer:
                         _close_on_exit(resources, close, "reader")
                         registered.add(id(reader))
 
-                policy = ValidationPolicy.from_config(
+                policy = validation_settings(
                     config.get("validating") or {}, enable_compile=self.enable_compile
                 )
                 self.matmul_precision = MatmulPrecisionPolicy(
                     enable_tf32=bool(config["training"].get("enable_tf32", False)),
-                    device=env.DEVICE,
+                    device=self.device,
                     eval_precision=policy.matmul_precision,
                 )
                 readers = load_readers(
@@ -361,7 +359,7 @@ class Trainer:
 
     def _configure_run(self, bindings: TrainingBindings) -> dict[str, Any]:
         """Check precision and resolve rank, sampling stream and reporting options."""
-        require_dtype(env.DEVICE, NORM_DTYPE, "Training gradient norm")
+        require_dtype(self.device, NORM_DTYPE, "Training gradient norm")
         model_params = self._config["model"]
         training_params = self._training
         self._configured_data_seed = training_params.get("seed")
@@ -399,7 +397,7 @@ class Trainer:
         )
         self.enable_compile = bool(training_params.get("enable_compile", False))
         self.training_amp = TrainingAmpPolicy(
-            training_params.get("enable_amp"), env.DEVICE
+            training_params.get("enable_amp"), self.device
         )
 
         return {
@@ -545,7 +543,7 @@ class Trainer:
                 restore_training_data_progress(
                     training_readers(self.tasks), data_progress
                 )
-            restore_model_rng(model_rng, env.DEVICE)
+            restore_model_rng(model_rng, self.device)
             if (
                 self.rank == 0
                 and progress.data_progress is not None
@@ -811,7 +809,7 @@ class Trainer:
                 "Missing FP16 loss scaler state in the restart checkpoint."
             )
         self.training_amp.restore(progress.grad_scaler)
-        if self.rank == 0 and env.DEVICE.type == "cuda":
+        if self.rank == 0 and self.device.type == "cuda":
             log_hessian_precision(
                 self.tasks,
                 amp_dtype=self.training_amp.dtype,
@@ -846,7 +844,7 @@ class Trainer:
         with rank_operation("plan the optimizer and replicas"):
             training_params = self._training
             self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
-            self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
+            self._element_rows = ElementRows(self.wrapper.model, self.device)
             trainable_tasks = tuple(
                 key
                 for key, task in self.tasks.items()
@@ -875,7 +873,7 @@ class Trainer:
             if self.is_distributed:
                 settings = self._replica_settings(plan, trainable_tasks)
                 self._reduction = GradientReduction(
-                    self._step_parameters, self._element_rows.count, env.DEVICE
+                    self._step_parameters, self._element_rows.count, self.device
                 )
                 if self.shard_optimizer:
                     log.info("ZeRO stage 1 partitions optimizer state across ranks.")
@@ -889,7 +887,7 @@ class Trainer:
                 initial_lr=float(self._config["learning_rate"]["start_lr"]),
                 multiple_tasks=len(self.tasks) > 1,
                 gradient_max_norm=self.gradient_max_norm,
-                device=env.DEVICE,
+                device=self.device,
             )
             if self.lr_schedule is not None:
                 self._set_learning_rate()
@@ -952,7 +950,7 @@ class Trainer:
             if progress.has_display:
                 reset = self._training.get("reset_data_progress", False)
                 progress.restore_display(
-                    pending, {} if reset else validation_readers, device=env.DEVICE
+                    pending, {} if reset else validation_readers, device=self.device
                 )
 
         if self.display_in_training:
@@ -971,7 +969,7 @@ class Trainer:
             task.validation_policy = validation
             with self._training_context(key):
                 task.training_evaluator = bind_objective(
-                    task, env.DEVICE, training=True, compile=self.enable_compile
+                    task, self.device, training=True, compile=self.enable_compile
                 )
         share_task_graphs(
             {
@@ -1085,7 +1083,7 @@ class Trainer:
         if not self.is_distributed:
             return value
         holder = [value]
-        dist.broadcast_object_list(holder, src=0, device=env.DEVICE)
+        dist.broadcast_object_list(holder, src=0, device=self.device)
         return holder[0]
 
     def _collect_data_progress(self) -> dict[str, Any]:
@@ -1096,7 +1094,7 @@ class Trainer:
                 training_readers(self.tasks)
             )
             local_progress["cursor_digest"] = progress_digest(local_progress["tasks"])
-            local_progress["model_rng"] = capture_model_rng(env.DEVICE)
+            local_progress["model_rng"] = capture_model_rng(self.device)
             local_progress.update(
                 task_rng_rank_state(
                     sampling, self._configured_data_seed, self._task_rng
@@ -1105,7 +1103,7 @@ class Trainer:
         ranks: list[Any] = [local_progress]
         if self.is_distributed:
             ranks = [None] * self.world_size
-            with cuda_device(env.DEVICE):
+            with cuda_device(self.device):
                 dist.all_gather_object(ranks, local_progress)
         return task_rng_checkpoint(sampling, self._task_rng, ranks)
 
@@ -1123,7 +1121,7 @@ class Trainer:
         saved_world_size, ranks = validate_task_rng_checkpoint(
             progress, sampling=sampling, reset=reset
         )
-        model_rng = model_rng_state(ranks, env.DEVICE, rank=self.rank)
+        model_rng = model_rng_state(ranks, self.device, rank=self.rank)
         restarting_streams = reset or saved_world_size != self.world_size
         task_rng = restore_task_rng(
             progress,
@@ -1203,7 +1201,7 @@ class Trainer:
                 if task.executor is not None:
                     task.executor.discard_training_graph()
             gc.collect()
-            if env.DEVICE.type == "cuda":
+            if self.device.type == "cuda":
                 torch.cuda.empty_cache()
         self._precompile_outside_collectives()
 
@@ -1265,8 +1263,8 @@ class Trainer:
                             torch.autograd.grad(
                                 loss, self._step_parameters, allow_unused=True
                             )
-            if env.DEVICE.type == "cuda":
-                torch.cuda.synchronize(env.DEVICE)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
             log.info(
                 "Training graphs ready in %.1f s. Waiting for the other ranks.",
                 time.time() - start,
@@ -1287,7 +1285,7 @@ class Trainer:
     @torch.enable_grad()
     def run(self) -> TrainingResult:
         """Publish the resolved input and train."""
-        with cuda_device(env.DEVICE), ExitStack() as resources:
+        with cuda_device(self.device), ExitStack() as resources:
             resources.enter_context(self._readers)
             resources.enter_context(self._step_resources)
             consumed = self.start_step
@@ -1355,7 +1353,7 @@ class Trainer:
         """Enter training mode and start optional profiling and batch prefetching."""
         self.wrapper.train()
         self.profiler = self.trace_output.create_profiler(
-            self.num_steps - self.start_step, device=env.DEVICE
+            self.num_steps - self.start_step, device=self.device
         )
         if self.profiler is not None:
             _close_on_exit(self._step_resources, self._stop_profiler, "profiler")
@@ -1363,7 +1361,7 @@ class Trainer:
 
         # Only a deterministic queued decode can run ahead of task selection,
         # filtering and data-source RNG draws.
-        if env.DEVICE.type != "cuda" or len(self.tasks) > 1:
+        if self.device.type != "cuda" or len(self.tasks) > 1:
             return
         task = next(iter(self.tasks.values()))
         data = task.training_data
@@ -1415,7 +1413,7 @@ class Trainer:
     @torch.enable_grad()
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Prepare the precision and gradient buffers for one attempt."""
-        with cuda_device(env.DEVICE):
+        with cuda_device(self.device):
             self.optimizer.zero_grad(set_to_none=True)
             switching = step == self.training_amp.cutoff_step and step > self.start_step
             if switching:

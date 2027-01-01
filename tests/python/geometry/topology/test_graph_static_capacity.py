@@ -8,13 +8,13 @@ import torch
 from deepmd.dpmodel.neighbor.local.graph import (
     GraphLayout,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
     build_bounded_graph,
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -86,9 +86,9 @@ def test_empty_frame_has_no_addressable_guard_node(
 
 def test_self_images_at_capacity() -> None:
     """All six translations of the sole atom fit exactly at the inclusive cutoff."""
-    xyz = torch.zeros((1, 1, 3), device=DEVICE, dtype=torch.float64)
-    types = torch.zeros((1, 1), device=DEVICE, dtype=torch.long)
-    unit = torch.eye(3, device=DEVICE, dtype=xyz.dtype)
+    xyz = torch.zeros((1, 1, 3), device=default_device(), dtype=torch.float64)
+    types = torch.zeros((1, 1), device=default_device(), dtype=torch.long)
+    unit = torch.eye(3, device=default_device(), dtype=xyz.dtype)
     inputs = xyz, types, unit[None], 1.0
     graph = build_neighbor_graph(*inputs, layout=GraphLayout(edge_capacity=6))
     assert graph.edge_mask.all() and graph.edge_index.count_nonzero() == 0

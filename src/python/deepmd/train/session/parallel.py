@@ -25,15 +25,14 @@ from deepmd.dpmodel.neighbor.environment.contact_clamp import (
 from deepmd.execution.runtime.target import (
     cuda_device,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 
 
 @contextmanager
 def rank_operation(operation: str) -> Iterator[None]:
     """Report rank-local failures before the next collective."""
-    from deepmd.execution.runtime import (
-        env,
-    )
-
     if not dist.is_available() or not dist.is_initialized():
         yield
         return
@@ -47,7 +46,7 @@ def rank_operation(operation: str) -> Iterator[None]:
             error.add_note(f"Rank {dist.get_rank()} failed to {operation}.")
         failed = torch.tensor(
             world_size if completed else dist.get_rank(),
-            device=env.DEVICE,
+            device=default_device(),
             dtype=torch.int64,
         )
         dist.all_reduce(failed, op=dist.ReduceOp.MIN)
@@ -168,12 +167,9 @@ def _training_process_group(
     process_group: dist.ProcessGroup | None = None,
 ) -> Iterator[None]:
     """Keep externally initialized process groups alive across training runs."""
-    from deepmd.execution.runtime import (
-        env,
-    )
-
+    device = default_device()
     # NCCL object collectives use the current device from launch through teardown.
-    with cuda_device(env.DEVICE), ExitStack() as resources:
+    with cuda_device(device), ExitStack() as resources:
         initialized = dist.is_available() and dist.is_initialized()
         if "LOCAL_RANK" in os.environ and not initialized:
             if not dist.is_available() or not dist.is_gloo_available():
@@ -181,10 +177,10 @@ def _training_process_group(
                     "Distributed training requires PyTorch with Gloo support."
                 )
             backend = "gloo"
-            if env.DEVICE.type == "cuda":
+            if device.type == "cuda":
                 if not dist.is_nccl_available():
                     raise RuntimeError(
-                        f"Distributed training on {env.DEVICE} requires a PyTorch "
+                        f"Distributed training on {device} requires a PyTorch "
                         "build with the NCCL backend."
                     )
                 backend = "cuda:nccl,cpu:gloo"
@@ -196,7 +192,7 @@ def _training_process_group(
                 raise ValueError(
                     "Training requires the initialized default process group."
                 )
-            if env.DEVICE.type == "cuda" and torch.version.cuda is None:
+            if device.type == "cuda" and torch.version.cuda is None:
                 raise RuntimeError(
                     "Distributed CUDA training requires an NVIDIA CUDA build."
                 )

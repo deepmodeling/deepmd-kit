@@ -28,6 +28,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.tensors.array_api import (
     to_numpy_array,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 from tests.cases.reference.physics.zbl import (
     AMPLITUDES,
     BOHR,
@@ -522,13 +525,9 @@ def test_remap_analytical_pairs() -> None:
     """Tables, atomic energies and device buffers follow the type map through reload."""
     import torch
 
-    from deepmd.execution.runtime import (
-        env,
-    )
-
     model = InnerPotentialAtomicModel(
         type_map=["Ni", "O"], rcut=4.0, truncation=1.05
-    ).to(env.DEVICE)
+    ).to(default_device())
 
     table = model.potential.pair_table
     xp = array_api_compat.array_namespace(table)

@@ -16,8 +16,8 @@ from deepmd.dpmodel.composition.evaluation.selection import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -35,7 +35,7 @@ from tests.cases.training.config import (
 
 class TestDPA4Construction(unittest.TestCase):
     def setUp(self) -> None:
-        self.device = env.DEVICE
+        self.device = default_device()
 
     @pytest.mark.usefixtures("deterministic_reductions")
     def test_normalized_model_config(self) -> None:

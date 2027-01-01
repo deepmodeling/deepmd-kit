@@ -46,8 +46,8 @@ from deepmd.dpmodel.nn.experts.routing import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.weights import (
     aligned_finetune_state,
@@ -636,7 +636,7 @@ def test_merge_preserves_shared_components_across_terms() -> None:
     other.fitting_net = term.fitting_net
     model = (
         LinearEnergyModel(models=[term, other], type_map=TYPE_MAP, weights="mean")
-        .to(DEVICE)
+        .to(default_device())
         .eval()
     )
     batch = expert_inputs()
@@ -661,7 +661,7 @@ def test_hybrid_expert_slots() -> None:
         {"n_experts": 2, "element": ["H", "O"]}, extra_descriptors=[second_leaf]
     )
     two_model = activate_experts(
-        build(copy.deepcopy(two_params)).to(DEVICE).eval(), seed=11
+        build(copy.deepcopy(two_params)).to(default_device()).eval(), seed=11
     )
     banks = element_banks(two_model)
     assert len(banks) == 6
@@ -681,9 +681,9 @@ def test_hybrid_expert_slots() -> None:
     with pytest.raises(ValueError, match="different element slot"):
         two_model.atomic_model.descriptor.element_banks()
 
-    fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
+    fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=default_device())
     record = jitter_zero_arrays(two_model.serialize(), np.random.default_rng(11))
-    original = BaseModel.deserialize(record).to(DEVICE).eval()
+    original = BaseModel.deserialize(record).to(default_device()).eval()
     expected = forward_graph(original, *batch, charge_spin=fixed_cs)
     merged_two = copy.deepcopy(original)
     merge_experts(
@@ -706,10 +706,10 @@ def test_hybrid_expert_slots() -> None:
         hybrid_expert_params(
             {"n_experts": 2, "element": ["H", "O"]}, extra_descriptors=[swapped_leaf]
         )
-    ).to(DEVICE)
+    ).to(default_device())
     aligned_finetune_state(
         two_model,
-        build(copy.deepcopy(two_params)).to(DEVICE),
+        build(copy.deepcopy(two_params)).to(default_device()),
         fresh_fitting={"atomic_model."},
     )
     with pytest.raises(ValueError, match=r"descrpt_list\.1:.*in this order"):

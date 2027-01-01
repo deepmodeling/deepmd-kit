@@ -37,6 +37,12 @@ from deepmd.execution.search.dense import (
     build_bounded_graph,
     build_neighbor_graph,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
+)
 
 
 def _full_model(ntypes: int) -> torch.nn.Module:
@@ -185,10 +191,6 @@ def test_graph_sample_uses_the_exchanged_frame_and_edge_precision() -> None:
 )
 def test_ranked_site_sample(deploy: bool, exchange: bool) -> None:
     """A site graph ranks both sites but exchanges and conditions physical atoms."""
-    from deepmd.execution.runtime import (
-        env,
-    )
-
     model = build(
         {
             "type_map": ["Fe"],
@@ -206,7 +208,7 @@ def test_ranked_site_sample(deploy: bool, exchange: bool) -> None:
         }
     ).cpu()
     kwargs = {
-        "dtype": env.GLOBAL_PT_FLOAT_PRECISION,
+        "dtype": interface_dtype(torch),
         "device": torch.device("cpu"),
         "want_spin": True,
         "canonicalize": deploy,
@@ -287,9 +289,6 @@ def test_ranked_molecular_inputs() -> None:
 
 def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     from deepmd.execution.kernels.graph import force_virial as edge_force_virial
-    from deepmd.execution.runtime import (
-        env,
-    )
     from tests.support.execution.tracing import (
         graph_example,
         graph_shapes,
@@ -310,13 +309,13 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
         },
         "fitting_net": {"neuron": [8, 8], "seed": 42},
     }
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     # The unfused force assembly reads edge indices directly and needs no source CSR.
     monkeypatch.setattr(edge_force_virial, "op_available", lambda: False)
     monkeypatch.setenv("DP_TRITON_INFER", "0")
     monkeypatch.setenv("DP_CUTILE_INFER", "0")
     sample = graph_example(
-        model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
+        model, nframes=2, nloc=7, dtype=torch.float64, device=default_device()
     )
     traced = trace_graph(model, sample, do_atomic_virial=True)
     loaded = torch.export.export(
@@ -332,7 +331,7 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
             nframes=nframes,
             nloc=nloc,
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
         graph = build_neighbor_graph(
             coord, atype, box, model.get_rcut(), canonicalize=True

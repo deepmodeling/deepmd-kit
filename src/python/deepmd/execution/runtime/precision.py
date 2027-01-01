@@ -26,18 +26,18 @@ from typing import (
 
 import torch
 
-from deepmd.execution.runtime.policy import (
-    infer_activation_checkpointing,
-    infer_amp_enabled,
-    infer_matmul_precision,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
-    use_amp_infer,
+    kernel_setting,
+    parse_boolean,
+    tracing_target,
 )
 from deepmd.tensors.device import (
     require_dtype,
     resolve_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +47,45 @@ if TYPE_CHECKING:
     from contextlib import (
         AbstractContextManager,
     )
+
+
+_TF32_INFER_PRECISIONS = {"0": "highest", "1": "high", "2": "medium"}
+
+
+class ValidationPolicy(NamedTuple):
+    """Resolved execution settings shared by training and validation."""
+
+    compiled_infer: bool = False
+    matmul_precision: str = "highest"
+    amp_infer: bool = False
+
+
+_validation: ContextVar[ValidationPolicy | None] = ContextVar(
+    "validation_policy", default=None
+)
+
+
+@contextmanager
+def validation_policy(policy: ValidationPolicy | None) -> Iterator[None]:
+    """Bind a trainer's settings or use independent prediction defaults."""
+    token = _validation.set(policy)
+    try:
+        yield
+    finally:
+        _validation.reset(token)
+
+
+def infer_matmul_precision() -> str:
+    """Resolve FP32 matmul precision for independent inference."""
+    value = os.environ.get("DP_TF32_INFER", "0").strip()
+    if value not in _TF32_INFER_PRECISIONS:
+        raise ValueError(f"DP_TF32_INFER must be one of 0/1/2, got {value!r}")
+    return _TF32_INFER_PRECISIONS[value]
+
+
+def _activation_checkpointing_requested() -> bool:
+    """Read the recomputation preference for an eager evaluation."""
+    return parse_boolean("DP_ACT_INFER", os.environ.get("DP_ACT_INFER", "0"))
 
 
 class PredictionPrecision(NamedTuple):
@@ -76,10 +115,7 @@ def prediction_precision(
         requested BF16 and activation recomputation modes for supported layers.
     """
     target = resolve_device(device)
-    precision = os.environ.get("DP_INTERFACE_PREC", "high").lower()
-    if precision not in ("high", "low"):
-        raise ValueError(f"Expected DP_INTERFACE_PREC=high or low, got {precision!r}")
-    dtype = torch.float32 if precision == "low" else torch.float64
+    dtype = interface_dtype(torch)
     require_dtype(target, dtype, "Source coordinate input")
     matmul = infer_matmul_precision()
     if target.type != "cuda":
@@ -88,8 +124,8 @@ def prediction_precision(
         target,
         dtype,
         matmul,
-        infer_amp_enabled(),
-        infer_activation_checkpointing(),
+        parse_boolean("DP_AMP_INFER", os.environ.get("DP_AMP_INFER", "0")),
+        _activation_checkpointing_requested(),
     )
 
 
@@ -203,7 +239,12 @@ def prediction_scope(settings: PredictionPrecision) -> Iterator[None]:
 def activation_checkpointing_enabled() -> bool:
     """Resolve recomputation at binding time for calls outside a source session."""
     enabled = _activation_checkpointing.get()
-    return infer_activation_checkpointing() if enabled is None else enabled
+    if enabled is not None:
+        return enabled
+    policy = _validation.get()
+    return _activation_checkpointing_requested() and (
+        policy is None or not policy.compiled_infer
+    )
 
 
 @torch.compiler.assume_constant_result
@@ -212,7 +253,12 @@ def evaluation_amp_enabled() -> bool:
     if hvp_method() is not None:
         return False
     enabled = _evaluation_amp.get()
-    return use_amp_infer() if enabled is None else enabled
+    if enabled is not None:
+        return enabled
+    policy = _validation.get()
+    if policy is not None and not tracing_target():
+        return policy.amp_infer
+    return parse_boolean("DP_AMP_INFER", kernel_setting("DP_AMP_INFER"))
 
 
 def _autocast_dtype(training: bool) -> torch.dtype | None:

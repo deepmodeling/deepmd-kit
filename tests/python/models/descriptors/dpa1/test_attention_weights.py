@@ -19,13 +19,13 @@ from deepmd.dpmodel.descriptor.dpa1.embedding import (
 from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
     from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.descriptors.invariants.descriptor_checks import (
     ranked_graph_from_slots,
@@ -87,10 +87,10 @@ class TestGraphAttentionParity:
         rng = np.random.default_rng(GLOBAL_SEED)
         self.nloc = 5
         self.coord = torch.as_tensor(
-            rng.normal(size=(1, self.nloc, 3)) * 1.5, device=env.DEVICE
+            rng.normal(size=(1, self.nloc, 3)) * 1.5, device=default_device()
         )
         self.atype = torch.tensor(
-            [[0, 1, 0, 1, 1]], dtype=torch.int64, device=env.DEVICE
+            [[0, 1, 0, 1, 1]], dtype=torch.int64, device=default_device()
         )
 
     def _quartet(
@@ -159,9 +159,9 @@ class TestGraphAttentionParity:
             smooth=False,
             seed=GLOBAL_SEED,
         )
-        mask = torch.tensor([[True, False], [False, False]], device=env.DEVICE)
+        mask = torch.tensor([[True, False], [False, False]], device=default_device())
         output, weights = attention(
-            torch.zeros((2, 2, 3), dtype=torch.float64, device=env.DEVICE), mask
+            torch.zeros((2, 2, 3), dtype=torch.float64, device=default_device()), mask
         )
         assert not torch.count_nonzero(output)
         torch.testing.assert_close(
@@ -199,10 +199,10 @@ class TestGraphAttentionParity:
         coord = torch.tensor(
             [[[0.0, 0.0, 0.0], [1.3, 0.2, -0.1]]],
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
-        atype = torch.tensor([[0, 1]], device=env.DEVICE)
-        neighbors = torch.tensor([[[1], [0]]], device=env.DEVICE)
+        atype = torch.tensor([[0, 1]], device=default_device())
+        neighbors = torch.tensor([[[1], [0]]], device=default_device())
         compact = _make(1, smooth=True, sel=(1,))
         padded = _make(1, smooth=True, sel=(20,))
         graph = build_neighbor_graph(coord, atype, None, compact.get_rcut())
@@ -242,9 +242,9 @@ class TestGraphAttentionParity:
         """Every atom of this cluster has five neighbors, while sel retains two."""
         coord = torch.as_tensor(
             np.random.default_rng(GLOBAL_SEED).random((1, 6, 3)) * 2.0,
-            device=env.DEVICE,
+            device=default_device(),
         )
-        atype = torch.tensor([[0, 1, 0, 1, 1, 0]], device=env.DEVICE)
+        atype = torch.tensor([[0, 1, 0, 1, 1, 0]], device=default_device())
         short = _make(2, dotr=True, sel=(2,))
         full = _make(2, dotr=True, sel=(5,))
         distance = torch.linalg.vector_norm(

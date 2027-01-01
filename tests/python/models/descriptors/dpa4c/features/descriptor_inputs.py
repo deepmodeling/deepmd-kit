@@ -14,12 +14,12 @@ from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     extend_input_and_build_neighbor_list,
     graph_from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.cluster import (
     five_atom_cluster,
@@ -55,14 +55,16 @@ CLAMP = {"contact_clamp": 0.75, "type_map": ["O", "H"]}
 def tensor_cluster() -> tuple[torch.Tensor, torch.Tensor]:
     """Copy the coordinates and types to the selected device."""
     positions, site_types = five_atom_cluster()
-    return torch.tensor(positions, device=env.DEVICE), torch.tensor(
-        site_types, device=env.DEVICE
+    return torch.tensor(positions, device=default_device()), torch.tensor(
+        site_types, device=default_device()
     )
 
 
 def active_descriptor(**structure: Any) -> DescrptDPA4C:
     """Set the contact distances and open all message-passing paths."""
-    descriptor = DescrptDPA4C(**{**CONFIG, "channels": 16, **structure}).to(env.DEVICE)
+    descriptor = DescrptDPA4C(**{**CONFIG, "channels": 16, **structure}).to(
+        default_device()
+    )
     if descriptor.contact_clamp is not None:
         descriptor.contact_clamp.edges.fill_(CLAMP_EDGE)
     activate_blocks(descriptor)

@@ -11,8 +11,8 @@ from deepmd.dpmodel.compression.tabulate import (
 from deepmd.execution.kernels.matching.registration import (
     has_op,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.execution.kernels.tabulation.derivatives import (
     check_derivatives,
@@ -21,7 +21,7 @@ from tests.python.execution.kernels.tabulation.derivatives import (
 pytestmark = pytest.mark.usefixtures("kernel_device")
 
 _requires_native = pytest.mark.skipif(
-    not has_op("tabulate_points", DEVICE),
+    not has_op("tabulate_points", default_device()),
     reason="Native tabulation is unavailable on the selected device",
 )
 
@@ -31,7 +31,7 @@ _implementations = pytest.mark.parametrize(
 )
 
 _requires_gpu = pytest.mark.skipif(
-    DEVICE.type != "cuda" or not has_op("tabulate_points", DEVICE),
+    default_device().type != "cuda" or not has_op("tabulate_points", default_device()),
     reason="Requires GPU tabulation",
 )
 
@@ -75,7 +75,7 @@ def test_radial_and_angular(dtype: torch.dtype) -> None:
     x = torch.tensor(
         [[0.25, 0.5, 0.75], [1, 1.25, 1.75]],
         dtype=dtype,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     table, info, expected = _spline(x, 8)
@@ -103,16 +103,19 @@ def test_interval_predecessors(native: bool) -> None:
     table = torch.tensor(
         [[10.0, 2.0], [20.0, -1.0], [30.0, 4.0], [40.0, -3.0]],
         dtype=torch.float32,
-        device=DEVICE,
+        device=default_device(),
     )
     table = torch.nn.functional.pad(table, (0, 4))
-    x_lo = torch.nextafter(lo, -end).to(DEVICE)
-    x_hi = torch.nextafter(hi, lo).to(DEVICE)
+    x_lo = torch.nextafter(lo, -end).to(default_device())
+    x_hi = torch.nextafter(hi, lo).to(default_device())
     for angular in (True, False):
         if angular:
             points = torch.stack((x_lo, x_hi)).requires_grad_()
             expected = torch.stack(
-                (10.0 + 2.0 * (points[0] + end.to(DEVICE)), 30.0 + 4.0 * points[1])
+                (
+                    10.0 + 2.0 * (points[0] + end.to(default_device())),
+                    30.0 + 4.0 * points[1],
+                )
             )
             rows = table
         else:
@@ -132,9 +135,11 @@ def test_mixed_precision_grid_and_derivatives() -> None:
     info = torch.tensor([0, 1.2, 2.4, 0.4, 0.4], dtype=torch.float32, device="cpu")
     # The grid has three intervals per region. In double precision the
     # rounded bounds would put the endpoint in a fourth coarse interval.
-    upper, end, stride = info[1:4].to(device=DEVICE, dtype=torch.float64)
+    upper, end, stride = info[1:4].to(device=default_device(), dtype=torch.float64)
     x = torch.stack((upper - 1e-9, end + 1e-9)).view(1, 2).requires_grad_()
-    slopes = torch.arange(1, 7, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    slopes = torch.arange(
+        1, 7, device=default_device(), dtype=torch.float32, requires_grad=True
+    )
     table = torch.nn.functional.pad(slopes[:, None], (1, 4))
     expected = torch.stack(
         (
@@ -156,7 +161,7 @@ def test_radial_endpoint_without_coarse_intervals(
     storage = torch.tensor(
         [[0, 0, 1, 0, 0, 0], [0.25, 1, 1, 0, 0, 0], [100, 0, 0, 0, 0, 0]],
         dtype=dtype,
-        device=DEVICE,
+        device=default_device(),
     )
     table = storage[:2]
     for end in (1.0, 0.5):
@@ -164,7 +169,7 @@ def test_radial_endpoint_without_coarse_intervals(
         x = torch.tensor(
             [[end - 0.25, end, end + 0.75]],
             dtype=dtype,
-            device=DEVICE,
+            device=default_device(),
             requires_grad=True,
         )
         expected = torch.where(x < end, x.square(), 2 * end * x - end**2).unsqueeze(-1)
@@ -187,11 +192,11 @@ def test_endpoint_tangents(angular: bool) -> None:
     x = torch.tensor(
         [start - 0.25, end + 0.25],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     info = torch.tensor([-1.0, 1.0, end, 1.0, 1.0], dtype=x.dtype, device="cpu")
-    knots = torch.arange(start, end, dtype=x.dtype, device=DEVICE)
+    knots = torch.arange(start, end, dtype=x.dtype, device=default_device())
     table = x.new_zeros(len(knots), 6)
     table[:, 0], table[:, 1], table[:, 2] = knots.square(), 2 * knots, 1
     endpoint = x.detach().clamp(start, end)
@@ -204,7 +209,7 @@ def test_endpoint_tangents(angular: bool) -> None:
 @pytest.mark.native_ci
 @_requires_native
 def test_strided_input() -> None:
-    table = torch.zeros((1, 6), dtype=torch.float64, device=DEVICE)
+    table = torch.zeros((1, 6), dtype=torch.float64, device=default_device())
     info = torch.tensor([0, 1, 1, 1, 1], dtype=table.dtype, device="cpu")
     with pytest.raises(RuntimeError, match="points must be contiguous"):
         torch.ops.deepmd.tabulate_points(table, info, table[0, ::2], False)
@@ -230,7 +235,10 @@ def test_table_device() -> None:
 def test_launch_width(angular: bool) -> None:
     """Pointwise splines span blocks narrower than their output vectors."""
     x = torch.tensor(
-        [0.2, 0.75, 1.25], device=DEVICE, dtype=torch.float64, requires_grad=True
+        [0.2, 0.75, 1.25],
+        device=default_device(),
+        dtype=torch.float64,
+        requires_grad=True,
     )
     table, info, expected = _spline(x, 1025, angular=angular)
     with pytest.raises(RuntimeError, match="last_layer_size must be positive"):
@@ -244,7 +252,9 @@ def test_saved_operands_are_validated_in_both_backward_passes() -> None:
     """Saved tensor hooks must preserve table dimensions and operand devices."""
     # A radial lookup at 1.5 reads the second interval. A shorter leading view
     # still owns the same storage, so unchecked indexing would silently succeed.
-    x = torch.tensor([1.5], device=DEVICE, dtype=torch.float64, requires_grad=True)
+    x = torch.tensor(
+        [1.5], device=default_device(), dtype=torch.float64, requires_grad=True
+    )
     info = torch.tensor([0, 1, 2, 1, 1], dtype=x.dtype, device="cpu")
     table = x.new_zeros(2, 12)
     table[:, 1::6] = 1
@@ -339,11 +349,13 @@ def test_truncated_table_rejected_at_exact_reachable_row_boundary(
 ) -> None:
     """Tables must cover every row reachable by spline::locate in active precision."""
     info = torch.tensor(bounds, dtype=dtype, device="cpu")
-    storage = torch.zeros((required + 1, 6), dtype=dtype, device=DEVICE)
+    storage = torch.zeros((required + 1, 6), dtype=dtype, device=default_device())
     storage[:required, 0] = 2.0
     storage[required, 0] = 12345.0
     storage[required, 1] = 789.0
-    x = torch.tensor([bounds[2]], dtype=dtype, device=DEVICE, requires_grad=True)
+    x = torch.tensor(
+        [bounds[2]], dtype=dtype, device=default_device(), requires_grad=True
+    )
 
     # Exact row count succeeds and preserves endpoint derivatives without
     # reading the adjacent sentinel row, including when trailing rows remain.
@@ -410,12 +422,14 @@ def test_precision_cast_reaching_past_table_is_rejected(
 ) -> None:
     """Reject cross-precision table casts whose active-precision lookup exceeds rows."""
     info = torch.tensor(bounds, dtype=orig, device="cpu")
-    storage = torch.zeros((rows + 1, 6), dtype=orig, device=DEVICE)
+    storage = torch.zeros((rows + 1, 6), dtype=orig, device=default_device())
     storage[:rows, 0] = 2.0
     storage[rows, 0] = 12345.0
     storage[rows, 1] = 789.0
     table = storage[:rows]
-    x = torch.tensor([info[2].item()], dtype=orig, device=DEVICE, requires_grad=True)
+    x = torch.tensor(
+        [info[2].item()], dtype=orig, device=default_device(), requires_grad=True
+    )
 
     y = torch.ops.deepmd.tabulate_points(table, info, x, angular)
     _check(y, 2.0 + 0.0 * x.unsqueeze(-1), x)
@@ -432,9 +446,9 @@ def test_precision_cast_reaching_past_table_is_rejected(
 @_requires_native
 def test_invalid_metadata_and_dtype_mismatch() -> None:
     """Reject non-finite bounds, invalid intervals, and mismatched operand dtypes."""
-    table = torch.zeros((4, 6), dtype=torch.float64, device=DEVICE)
+    table = torch.zeros((4, 6), dtype=torch.float64, device=default_device())
     info = torch.tensor([0.0, 1.0, 2.0, 0.5, 1.0], dtype=torch.float64, device="cpu")
-    x = torch.tensor([0.5], dtype=torch.float64, device=DEVICE)
+    x = torch.tensor([0.5], dtype=torch.float64, device=default_device())
 
     bad_infos = [
         ([float("nan"), 1.0, 2.0, 0.5, 1.0], False, "must be finite"),

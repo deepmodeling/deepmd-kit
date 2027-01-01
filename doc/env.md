@@ -12,6 +12,8 @@ otherwise. Set `DEVICE=cpu` to select the CPU or `DEVICE=cuda` to require CUDA.
 
 The default CUDA index is `LOCAL_RANK` in a distributed job and 0 otherwise.
 Set `DEVICE=cuda:1`, for example, to select the second visible GPU.
+An explicit Python argument such as `device="cuda"` uses PyTorch's current
+CUDA device independently of `LOCAL_RANK` and `DEVICE`.
 An unavailable device or an out-of-range index raises an error.
 A compiled `.pt2` file requires its target device.
 
@@ -32,6 +34,11 @@ Use `CUDA_VISIBLE_DEVICES` to limit the devices
 visible to each job. `OMP_NUM_THREADS` sets the OpenMP thread count.
 Allocate threads per process when sharing a node. See
 [CPU threads and distributed jobs](troubleshooting/processes-and-threads.md).
+
+The `dp` and `dpa-adapt` compute commands apply the following PyTorch
+thread settings. Importing the Python library leaves the host thread pools
+unchanged. In a Python application, configure them with
+`torch.set_num_threads` and `torch.set_num_interop_threads` before starting work.
 
 :::{envvar} DP_INTRA_OP_PARALLELISM_THREADS
 
@@ -117,7 +124,7 @@ default. Compiled validation and frozen programs use their own schedules.
 :::{envvar} DP_INTERFACE_PREC
 
 Use `high` (default) for a float64 Python model interface or `low` for
-float32. Total energy uses float64 in either case. See
+float32. An empty value selects `high`. Total energy uses float64 in either case. See
 [model precision](model/selection/precision.md) for individual components.
 :::
 

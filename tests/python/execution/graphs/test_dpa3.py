@@ -9,8 +9,8 @@ from deepmd.dpmodel.descriptor.dpa3.descriptor import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -52,10 +52,10 @@ def test_dpa3_graph_energy(
             [0, 4.6, 0],
         ],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     ).repeat(2, 1, 1)
     atype = torch.tensor(
-        [[0, 2, 1, 0, 2, 2, 2], [0, 2, -1, -1, -1, -1, -1]], device=env.DEVICE
+        [[0, 2, 1, 0, 2, 2, 2], [0, 2, -1, -1, -1, -1, -1]], device=default_device()
     )
     box = None
     if periodic:
@@ -117,9 +117,9 @@ def test_dpa3_angle_cutoff_precision() -> None:
     # The FP32 endpoints are exactly 4 and 6. Casting the difference
     # instead would admit the neighbor at a distance of 2 - 2**-23.
     coord = torch.tensor(
-        [[[4 + 2**-23, 0, 0], [6, 0, 0]]], dtype=torch.float64, device=env.DEVICE
+        [[[4 + 2**-23, 0, 0], [6, 0, 0]]], dtype=torch.float64, device=default_device()
     )
-    atype = torch.zeros((1, 2), dtype=torch.long, device=env.DEVICE)
+    atype = torch.zeros((1, 2), dtype=torch.long, device=default_device())
     graph = forward_graph(model, coord, atype)
     exact = forward_graph(model, coord.float().double(), atype)
     torch.testing.assert_close(graph["force"], exact["force"], rtol=0, atol=0)
@@ -150,9 +150,9 @@ def test_dpa3_exponential_cutoff_force() -> None:
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.zeros((1, 2), dtype=torch.long, device=env.DEVICE)
+    atype = torch.zeros((1, 2), dtype=torch.long, device=default_device())
     result = forward_graph(model, coord, atype)
     torch.testing.assert_close(result["force"], torch.zeros_like(coord))
     result["force"].square().sum().backward()

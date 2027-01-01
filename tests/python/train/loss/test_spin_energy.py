@@ -4,8 +4,8 @@
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.spin import (
     EnergySpinLoss,
@@ -30,7 +30,7 @@ def test_magnetic_and_real_force_masks(mode: str) -> None:
     assert loss.required_outputs == {"force", "force_mag", "mask_mag"}
     nan = torch.nan
     force = torch.zeros(
-        (2, 2, 3), dtype=torch.float64, device=DEVICE, requires_grad=True
+        (2, 2, 3), dtype=torch.float64, device=default_device(), requires_grad=True
     )
     field = torch.zeros_like(force, requires_grad=True)
     model = {
@@ -74,7 +74,7 @@ def test_magnetic_and_real_force_masks(mode: str) -> None:
 def test_empty_magnetic_mask_and_missing_label() -> None:
     """Empty magnetic selections have no gradient path. Missing labels report NaN."""
     loss = EnergySpinLoss(start_pref_fm=1.0)
-    field = torch.ones((2, 3), device=DEVICE, requires_grad=True)
+    field = torch.ones((2, 3), device=default_device(), requires_grad=True)
     model = {
         "force_mag": field,
         "mask_mag": field.new_zeros((2, 1)),

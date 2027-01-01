@@ -21,8 +21,8 @@ from deepmd.dpmodel.composition.models.spin_types import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.spin import (
     four_atom_spin_inputs,
@@ -183,16 +183,17 @@ def test_native_scheme_builds_and_serializes_mode(
     config["fitting_net"]["seed"] = 3
     model = build(config)
     record = jitter_zero_arrays(model.serialize(), np.random.default_rng(11))
-    model = type(model).deserialize(record).to(env.DEVICE).eval()
+    model = type(model).deserialize(record).to(default_device()).eval()
     coord, atype, spin, _ = (
-        torch.as_tensor(value, device=env.DEVICE) for value in four_atom_spin_inputs()
+        torch.as_tensor(value, device=default_device())
+        for value in four_atom_spin_inputs()
     )
     before = forward_graph(model, coord, atype, spin=spin)
     unpolarized = forward_graph(model, coord, atype, spin=0 * spin)
     assert abs((before["energy"] - unpolarized["energy"]).item()) > 1e-10
     assert model.atomic_model.descriptor.spin_mode == expected
     model.change_type_map(["C", "Fe"])
-    restored = type(model).deserialize(model.serialize()).to(env.DEVICE).eval()
+    restored = type(model).deserialize(model.serialize()).to(default_device()).eval()
     assert restored.atomic_model.descriptor.spin_mode == expected
     with pytest.raises(ValueError, match="Cs"):
         model.change_type_map(["Fe", "C", "Cs"])

@@ -41,6 +41,9 @@ from deepmd.execution.geometry.frames import (
 from deepmd.tensors.array_api import (
     to_numpy_array,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 from deepmd.tensors.transfer import (
     to_torch_tensor,
 )
@@ -511,9 +514,6 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
     from tests.cases.model_inputs.se_a import (
         se_a_water_model,
     )
@@ -530,7 +530,7 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
             "attn": 4,
             "seed": 1,
         }
-    model = build(params).to(DEVICE).eval()
+    model = build(params).to(default_device()).eval()
     initial = np.array([[[0.75], [-1.25]]])
     model.set_out_bias(initial.copy())
     coord = np.array([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.1, 0.0]]])
@@ -546,8 +546,8 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
         samples.append(sample)
         prediction = forward_graph(
             model,
-            torch.as_tensor(sample["coord"], device=DEVICE),
-            torch.as_tensor(sample["atype"], device=DEVICE),
+            torch.as_tensor(sample["coord"], device=default_device()),
+            torch.as_tensor(sample["atype"], device=default_device()),
         )
         residuals.append(label - prediction["energy"].item())
 

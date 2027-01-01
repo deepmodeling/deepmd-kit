@@ -16,8 +16,8 @@ from deepmd.dpmodel.descriptor.se.se_a import (
 from deepmd.dpmodel.fitting.heads.energy import (
     EnergyFittingNet,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -146,4 +146,4 @@ def _build_model_and_params(
         **fitting,
     )
     model = EnergyModel(ds, ft, type_map=params["type_map"])
-    return model.to(torch.float64).to(env.DEVICE).eval(), params
+    return model.to(torch.float64).to(default_device()).eval(), params

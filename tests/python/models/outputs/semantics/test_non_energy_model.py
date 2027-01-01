@@ -39,8 +39,8 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -88,12 +88,14 @@ class TestNonEnergyModel:
                     "seed": GLOBAL_SEED,
                 },
             }
-        ).to(DEVICE)
-        generator = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+        ).to(default_device())
+        generator = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
         coord = torch.rand(
-            2, 5, 3, dtype=torch.float64, device=DEVICE, generator=generator
+            2, 5, 3, dtype=torch.float64, device=default_device(), generator=generator
         )
-        atype = torch.tensor([[0, 1, 0, 1, 0], [1, 0, -1, -1, -1]], device=DEVICE)
+        atype = torch.tensor(
+            [[0, 1, 0, 1, 0], [1, 0, -1, -1, -1]], device=default_device()
+        )
         result = forward_graph(model, coord, atype, do_atomic_virial=True)
         # All pairs are within the cutoff. Supply the four neighbors for the
         # property, or the two nearest for tensor and DOS predictions, directly.
@@ -103,7 +105,7 @@ class TestNonEnergyModel:
         src = torch.cat((nearest.flatten(), atype.new_tensor([6, 5])))
         dst = torch.cat(
             (
-                torch.arange(5, device=DEVICE).repeat_interleave(count),
+                torch.arange(5, device=default_device()).repeat_interleave(count),
                 atype.new_tensor([5, 6]),
             )
         )
@@ -117,9 +119,9 @@ class TestNonEnergyModel:
             selection=None if count == 4 else NeighborSelection(count, xyz, None),
         )
         inputs = GraphInputs.from_graph(graph, atype[valid], n_local=graph.n_node)
-        restored = type(model).deserialize(model.serialize()).to(DEVICE)
+        restored = type(model).deserialize(model.serialize()).to(default_device())
         expected = inputs.evaluate(restored, {}, request=frozenset({atom, frame}))
-        tol = 1e-11 if DEVICE.type == "cpu" else 1e-9
+        tol = 1e-11 if default_device().type == "cpu" else 1e-9
         # The property descriptor evaluates its embedding in single precision.
         ref_tol = 32 * torch.finfo(torch.float32).eps if frame == "property" else tol
         torch.testing.assert_close(
@@ -186,11 +188,11 @@ class TestNonEnergyModel:
                     "fitting_net": {**fitting, "seed": GLOBAL_SEED},
                 }
             )
-            .to(DEVICE)
+            .to(default_device())
             .eval()
         )
         coord, atype, box = sample_geometry(
-            model, nframes=2, nloc=5, dtype=torch.float64, device=DEVICE
+            model, nframes=2, nloc=5, dtype=torch.float64, device=default_device()
         )
         direct = forward_graph(model, coord, atype, box, do_atomic_virial=True)
         expected = {name: direct[name] for name in keys}
@@ -202,7 +204,9 @@ class TestNonEnergyModel:
             )
         path = tmp_path / f"{frame}.pt2"
         request = execution.Request(outputs=tuple(expected))
-        deploy.freeze(model, path, entries=((request, execution.Target(DEVICE)),))
+        deploy.freeze(
+            model, path, entries=((request, execution.Target(default_device())),)
+        )
         frames = AtomicFrames(coord, atype, pbc=True, cell=box.reshape(-1, 3, 3))
         with infer.open_session(path) as session:
             actual = session.prepare(outputs=request.outputs)(frames)
@@ -239,25 +243,31 @@ def test_graph_property(compact: bool) -> None:
         "fitting_net": head,
     }
     params = expand_model_preset(config)
-    model = build(params).to(DEVICE).train()
+    model = build(params).to(default_device()).train()
     descriptor = model.get_descriptor()
     fitting = model.get_fitting_net()
-    rng = torch.Generator(device=DEVICE).manual_seed(51)
+    rng = torch.Generator(device=default_device()).manual_seed(51)
 
     def random(*shape: int) -> torch.Tensor:
-        return torch.rand(shape, generator=rng, device=DEVICE, dtype=torch.float64)
+        return torch.rand(
+            shape, generator=rng, device=default_device(), dtype=torch.float64
+        )
 
     xyz = random(3, 4, 3) * 2
     types = torch.tensor(
         [[0, 1, 0, -1], [-1, -1, -1, -1], [1, -1, -1, -1]],
-        device=DEVICE,
+        device=default_device(),
         dtype=torch.long,
     )
     opts = {}
     if compact:
         fitting_config = {k: v for k, v in head.items() if k != "property_name"}
         fitting_config["type"] = "ener"
-        energy = build({**params, "fitting_net": fitting_config}).to(DEVICE).train()
+        energy = (
+            build({**params, "fitting_net": fitting_config})
+            .to(default_device())
+            .train()
+        )
         energy.atomic_model.load_state_dict(model.atomic_model.state_dict())
         expected = forward_graph(energy, xyz, types)
     else:
@@ -317,12 +327,12 @@ def test_tensor_rotation_basis(kind: str) -> None:
 
     basis = {**angular, "type": "se_e2_a", "axis_neuron": 2}
     descriptor = {"type": "hybrid", "list": [angular, basis]}
-    tensor = build({**model, "descriptor": descriptor}).to(DEVICE)
+    tensor = build({**model, "descriptor": descriptor}).to(default_device())
     result = forward_graph(
         tensor,
-        torch.empty((0, 3), device=DEVICE, dtype=torch.float64),
-        torch.empty(0, device=DEVICE, dtype=torch.long),
-        n_node=torch.zeros(2, device=DEVICE, dtype=torch.long),
+        torch.empty((0, 3), device=default_device(), dtype=torch.float64),
+        torch.empty(0, device=default_device(), dtype=torch.long),
+        n_node=torch.zeros(2, device=default_device(), dtype=torch.long),
     )
     shape = (3,) if kind == "dipole" else (3, 3)
     assert result[kind].shape == (0, *shape)

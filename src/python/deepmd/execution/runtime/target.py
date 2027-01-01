@@ -23,8 +23,8 @@ import torch
 from deepmd.dpmodel.nn.state.parameters import (
     parameter_placement,
 )
-from deepmd.execution.runtime.policy import (
-    infer_amp_enabled,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +34,26 @@ if TYPE_CHECKING:
     from contextlib import (
         AbstractContextManager,
     )
+
+BOOL_ENV_VALUES = {
+    "1": True,
+    "true": True,
+    "yes": True,
+    "on": True,
+    "0": False,
+    "false": False,
+    "no": False,
+    "off": False,
+}
+
+
+def parse_boolean(name: str, raw: str) -> bool:
+    """Parse a runtime or deployment setting with explicit Boolean aliases."""
+    value = raw.strip().lower()
+    if value not in BOOL_ENV_VALUES:
+        choices = "/".join(BOOL_ENV_VALUES)
+        raise ValueError(f"{name} must be one of {choices}, got {value!r}")
+    return BOOL_ENV_VALUES[value]
 
 
 class _Target(NamedTuple):
@@ -65,14 +85,7 @@ def backend_device(device: torch.device | str | None = None) -> torch.device:
     """Resolve the execution device independently of CPU tracing tensors."""
     if device is None:
         active = _target.get()
-        if active is None:
-            from deepmd.execution.runtime import (
-                env,
-            )
-
-            device = env.DEVICE
-        else:
-            device = active.device
+        device = default_device() if active is None else active.device
     elif isinstance(device, str):
         device = torch.device(device)
     if device.type == "cuda" and device.index is None and torch.cuda.is_available():
@@ -166,9 +179,7 @@ def backend_device_type() -> str:
     return backend_device().type
 
 
-def use_amp_infer() -> bool:
-    """Select descriptor BF16 autocast for a trace, validation or live prediction."""
-    target = _target.get()
-    if target is not None and target.trace_levels is not None:
-        return infer_amp_enabled(kernel_setting("DP_AMP_INFER"))
-    return infer_amp_enabled()
+def tracing_target() -> bool:
+    """Return whether kernel settings belong to a deployment trace."""
+    active = _target.get()
+    return active is not None and active.trace_levels is not None

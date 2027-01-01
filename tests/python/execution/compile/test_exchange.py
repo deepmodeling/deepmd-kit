@@ -22,8 +22,8 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.frames import (
     GraphInputs,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.model_inputs.dpa2 import (
     DPA2_CONFIG,
@@ -64,14 +64,14 @@ def _arguments(
 @pytest.mark.native_cpu_ci
 def test_border_program_round_trip(tmp_path: Path) -> None:
     """Self exchange must reproduce the periodic image owners on all outputs."""
-    model = build(copy.deepcopy(EXCHANGE_CONFIG)).to(DEVICE).eval()
+    model = build(copy.deepcopy(EXCHANGE_CONFIG)).to(default_device()).eval()
 
     # In a ten-angstrom cell each atom sees only the other atom's image.
     # Distinct species make a reversed exchange visible in the energy.
     nloc = 2
-    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=DEVICE)
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=default_device())
     coord[0, :, 0] = coord.new_tensor([1.0, 9.0, 11.0, -1.0])
-    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=default_device())
     batch = build_batch_graph(model, "dense", coord, atype, None, None)
     (owned,) = torch.where(batch.graph.edge_index[1] < nloc)
     graph = GraphInputs.from_graph(
@@ -129,11 +129,15 @@ def test_graph_with_comm_n_local_is_separate_device_input() -> None:
     # owned prefix changes the reduction while the same two ghosts exchange.
     nlocal, nghost = 4, 2
     sample = graph_example(
-        model, nframes=1, nloc=nlocal + nghost, dtype=torch.float64, device=DEVICE
+        model,
+        nframes=1,
+        nloc=nlocal + nghost,
+        dtype=torch.float64,
+        device=default_device(),
     )
     aparam = sample.aparam
     assert aparam.shape == (nlocal + nghost, 1)
-    owners = torch.arange(nghost, dtype=torch.int32, device=DEVICE)
+    owners = torch.arange(nghost, dtype=torch.int32, device=default_device())
 
     traced = trace_graph(
         model, sample, do_atomic_virial=True, border=self_exchange(owners, nlocal, 2)
@@ -180,17 +184,19 @@ def test_native_spin_graph_lower_takes_border_plan(
         config.pop("type")
         config["spin"] = {"use_spin": [True, False], "scheme": "native"}
     config["descriptor"]["n_blocks"] = blocks
-    model = build(config).to(DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     assert model.atomic_model.has_message_passing_across_ranks() is reads_border
     sample = graph_example(
         model,
         nframes=1,
         nloc=7,
         dtype=torch.float64,
-        device=DEVICE,
-        spin=torch.ones(7, 3, dtype=torch.float64, device=DEVICE),
+        device=default_device(),
+        spin=torch.ones(7, 3, dtype=torch.float64, device=default_device()),
     )
-    plan = self_exchange(torch.tensor([0], device=DEVICE, dtype=torch.int32), 6, 1)
+    plan = self_exchange(
+        torch.tensor([0], device=default_device(), dtype=torch.int32), 6, 1
+    )
     traced = trace_graph(model, sample, border=plan)
     targets = {str(node.target) for node in traced.graph.nodes}
     assert ("deepmd.border_exchange.default" in targets) is reads_border

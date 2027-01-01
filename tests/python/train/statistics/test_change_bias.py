@@ -32,14 +32,14 @@ from deepmd.dpmodel.assembly.tasks import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.infer import (
     open_session,
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.energy import (
     EnergyLoss,
@@ -314,7 +314,9 @@ class TestChangeBias(unittest.TestCase):
     def test_change_bias_preserves_model_aliases_without_progress(self) -> None:
         alias_path = os.path.join(self.tmpdir, "model_alias.pt")
         output_path = os.path.join(self.tmpdir, "model_alias_user_bias.pt")
-        state_dict = torch.load(self.model_path, map_location=DEVICE, weights_only=True)
+        state_dict = torch.load(
+            self.model_path, map_location=default_device(), weights_only=True
+        )
         model_state = state_dict["model"]
         key = "model.Default.atomic_model.descriptor.davg"
         peer_key = "model.Default.atomic_model.descriptor.dstd"
@@ -470,7 +472,7 @@ def test_bias_adjustment_with_frame_parameters() -> None:
     config = _water_config()["model"]
     config["descriptor"]["sel"] = [1, 1]
     config["fitting_net"]["numb_fparam"] = 1
-    model = build(config).to(DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     fitting = model.get_fitting_net()
     # Both H atoms compete for one slot at O in the first frame.
     # Both O atoms compete for one slot at H in the second.
@@ -493,9 +495,9 @@ def test_bias_adjustment_with_frame_parameters() -> None:
     sample["fparam"] = np.array([[2.0], [8.0]])
     prediction = forward_graph(
         model,
-        torch.as_tensor(coord, device=DEVICE),
-        torch.as_tensor(atype, device=DEVICE),
-        fparam=torch.as_tensor(sample["fparam"], device=DEVICE),
+        torch.as_tensor(coord, device=default_device()),
+        torch.as_tensor(atype, device=default_device()),
+        fparam=torch.as_tensor(sample["fparam"], device=default_device()),
     )
     energy = to_numpy_array(prediction["energy"])
     residual = np.array([[0.0], [3.0]])
@@ -681,7 +683,7 @@ def test_bias_change_selects_the_branch(tmp_path: Path) -> None:
         output=str(output),
     )
     before, after = (
-        torch.load(path, map_location=DEVICE, weights_only=True)["model"]
+        torch.load(path, map_location=default_device(), weights_only=True)["model"]
         for path in (checkpoint, output)
     )
     assert before.keys() == after.keys()

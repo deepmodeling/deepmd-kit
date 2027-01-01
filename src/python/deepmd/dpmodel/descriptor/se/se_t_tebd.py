@@ -16,10 +16,6 @@ import torch
 from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
-from deepmd.dpmodel.compression.records import (
-    load_splines,
-    spline_variables,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -86,7 +82,6 @@ from deepmd.dpmodel.stats.samples import (
 )
 from deepmd.tensors.array_api import (
     Array,
-    to_numpy_array,
     xp_take_rows,
 )
 
@@ -744,10 +739,7 @@ class DescrptSeTTebd(TabulatedSE, ProjectedTypeDescriptor):
             self._type_options(), type_embedding=self.type_embedding.serialize()
         )
         if self.compress:
-            tables = spline_variables(self)
-            if self.type_embd_data is not None:
-                tables["type_embd_data"] = to_numpy_array(self.type_embd_data)
-            data["compress"] = {"@variables": tables}
+            data["compress"] = self._serialize_compression()
         return data
 
     @classmethod
@@ -764,10 +756,7 @@ class DescrptSeTTebd(TabulatedSE, ProjectedTypeDescriptor):
         obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
         obj.se_ttebd._restore_embeddings(*state)
         if compress is not None:
-            tables = compress["@variables"]
-            load_splines(obj, tables)
-            obj.compress = True
-            set_buffer(obj, "type_embd_data", tables.get("type_embd_data"))
+            obj._restore_compression(compress)
         return obj
 
     @classmethod

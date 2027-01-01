@@ -27,8 +27,8 @@ from deepmd.execution.kernels.dpa4c.profile import (
 from deepmd.execution.kernels.dpa4c.tables import (
     compression_ineligibility_reason,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.descriptors.dpa4c.features.descriptor_inputs import (
     CONFIG,
@@ -57,7 +57,9 @@ def test_compression_preserves_center_features(monkeypatch: pytest.MonkeyPatch) 
             return torch.tanh(centers)
 
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    descriptor = BoundedCenter(**{**CONFIG, "precision": "float32"}).to(env.DEVICE)
+    descriptor = BoundedCenter(**{**CONFIG, "precision": "float32"}).to(
+        default_device()
+    )
     descriptor.eval()
     graph, types = build_graph(descriptor, *tensor_cluster())
     graph = attach_edge_csr(graph, len(types))
@@ -123,7 +125,7 @@ def test_compression_round_trip_preserves_frozen_descriptor() -> None:
         name: table.copy() for name, table in record["compress"]["@variables"].items()
     }
     assert expected
-    restored = DescrptDPA4C.deserialize(record).to(env.DEVICE)
+    restored = DescrptDPA4C.deserialize(record).to(default_device())
     for snapshot in (frozen, restored):
         assert not snapshot.training
         with pytest.raises(RuntimeError, match="training"):
@@ -149,14 +151,18 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
     head = descriptor.charge_spin_embedding.network.layers[-1]
     with torch.no_grad():
         head.w.fill_(0.1)
-    reference = DescrptDPA4C.deserialize(descriptor.serialize()).to(env.DEVICE).eval()
+    reference = (
+        DescrptDPA4C.deserialize(descriptor.serialize()).to(default_device()).eval()
+    )
     reference.default_chg_spin = [2.0, 3.0]
     cluster = tensor_cluster()
     expected = evaluate(reference, *cluster)
     assert not torch.allclose(expected, evaluate(descriptor, *cluster))
     descriptor.enable_compression(0.5)
     descriptor.apply_charge_state([2.0, 3.0])
-    restored = DescrptDPA4C.deserialize(descriptor.serialize()).to(env.DEVICE).eval()
+    restored = (
+        DescrptDPA4C.deserialize(descriptor.serialize()).to(default_device()).eval()
+    )
     # A tensor snapshot must also restore the condition used by untabulated
     # vector features when the same module has evaluated a different state.
     snapshot = deepcopy(descriptor.state_dict())
@@ -187,10 +193,10 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
             atype,
             nlist,
             mapping=mapping,
-            charge_spin=torch.tensor([[2.0, 3.0]], device=env.DEVICE),
+            charge_spin=torch.tensor([[2.0, 3.0]], device=default_device()),
         )[0]
         torch.testing.assert_close(actual, expected, rtol=1.3e-6, atol=1e-5)
-        other = torch.tensor([[0.0, 1.0]], device=env.DEVICE)
+        other = torch.tensor([[0.0, 1.0]], device=default_device())
         with pytest.raises(ValueError, match="folded"):
             candidate(coord, atype, nlist, mapping=mapping, charge_spin=other)
         with pytest.raises(ValueError, match="folded"):
@@ -229,7 +235,7 @@ def test_compression_packs_further_blocks() -> None:
     descriptor = DescrptDPA4C(
         **{**CONFIG, "rcut": [3.0, 2.5], "precision": "float32", "seed": 23},
         n_blocks=2,
-    ).to(env.DEVICE)
+    ).to(default_device())
     assert supports_compression_profile(descriptor)
     assert compression_ineligibility_reason(descriptor) is None
     training = active_descriptor(
@@ -265,7 +271,7 @@ def test_compressed_readouts_are_independent_of_shared_training_state() -> None:
     snapshot.enable_compression(0.5)
     graph, types = build_graph(snapshot, *tensor_cluster())
     graph = attach_edge_csr(graph, len(types), canonicalize=True)
-    spin = torch.ones(len(types), 3, device=env.DEVICE)
+    spin = torch.ones(len(types), 3, device=default_device())
     expected = snapshot.call_graph(graph, types, spin=spin).invariant
     state = deepcopy(source.state_dict())
     state["spin.spin_reference"][0] = 3
@@ -280,7 +286,9 @@ def test_compressed_readouts_are_independent_of_shared_training_state() -> None:
 
 def test_compression_covers_the_spin_families() -> None:
     """The compressed spin layout matches the descriptor and its ordered pair table."""
-    single = DescrptDPA4C(**{**SPIN_CONFIG, "precision": "float32"}).to(env.DEVICE)
+    single = DescrptDPA4C(**{**SPIN_CONFIG, "precision": "float32"}).to(
+        default_device()
+    )
     assert supports_compression_profile(single)
     profile = descriptor_profile(
         single.channels, single.lmax, has_spin=True, output_width=single.get_dim_out()

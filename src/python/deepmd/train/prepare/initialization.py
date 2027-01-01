@@ -55,11 +55,11 @@ from deepmd.dpmodel.elements.output_bias import (
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.precision import (
     precision_scope,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.energy import (
     EnergyLoss,
@@ -212,7 +212,7 @@ def build_tasks(
             )
         if reference is not None:
             definition = restore_definition(definition, reference, f"model.{key}.")
-        model = build(definition).to(env.DEVICE)
+        model = build(definition).to(default_device())
         loss = build_loss(
             params.loss_params,
             model,
@@ -247,7 +247,7 @@ def configure_neighbor_graph_method(
         else:
             full.append(target)
     if full:
-        resolved = resolve_neighbor_graph_method(requested, env.DEVICE)
+        resolved = resolve_neighbor_graph_method(requested, default_device())
         for target in full:
             target.neighbor_graph_method = resolved
     elif requested not in ("auto", "dense"):

@@ -8,6 +8,9 @@ from dargs import (
     Argument,
 )
 
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
     DescrptSeAttenV2,
@@ -47,9 +50,6 @@ from deepmd.dpmodel.options.descriptor.choices import (
 )
 from deepmd.dpmodel.options.descriptor.dpa4 import (
     descrpt_se_zm_args,
-)
-from deepmd.execution.runtime.env import (
-    PRECISION_DICT,
 )
 from deepmd.execution.search.dense import (
     build_bounded_graph,
@@ -123,13 +123,16 @@ def _check_features(
     if descriptor.requires_full_neighbors():
         graph = build_neighbor_graph(coord, atype, box, descriptor.get_rcut())
     else:
+        precision = descriptor.ranked_edge_precision()
         graph = build_bounded_graph(
             coord,
             atype,
             box,
             descriptor.get_rcut(),
             descriptor.get_nsel(),
-            edge_dtype=PRECISION_DICT.get(descriptor.ranked_edge_precision()),
+            edge_dtype=get_xp_precision(torch, precision)
+            if precision is not None
+            else None,
         )
     fields = (
         {} if charge_spin is None else {"charge_spin": coord.new_tensor([charge_spin])}

@@ -14,6 +14,7 @@ from typing import (
 import torch
 
 from deepmd.execution.runtime.precision import (
+    ValidationPolicy,
     amp_device_error,
     precision_scope,
 )
@@ -25,8 +26,22 @@ from deepmd.train.options.precision import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Mapping,
+    )
     from contextlib import (
         AbstractContextManager,
+    )
+
+
+def validation_settings(
+    params: Mapping[str, Any], *, enable_compile: bool
+) -> ValidationPolicy:
+    """Resolve validation options independently of inference environment variables."""
+    return ValidationPolicy(
+        compiled_infer=enable_compile and params.get("compiled_infer", False),
+        matmul_precision="high" if params.get("tf32_infer") else "highest",
+        amp_infer=params.get("amp_infer", False),
     )
 
 

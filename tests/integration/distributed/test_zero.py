@@ -18,8 +18,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -58,7 +58,7 @@ from tests.support.training.restart import (
 )
 
 pytestmark = pytest.mark.skipif(
-    DEVICE.type == "cuda" and torch.cuda.device_count() < 2,
+    default_device().type == "cuda" and torch.cuda.device_count() < 2,
     reason="NCCL training tests require at least two GPUs",
 )
 
@@ -95,7 +95,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     config["training"].update(zero_stage=stage, gradient_max_norm=5.0, save_freq=2)
     config = resolve_training(config)[0]
     trainer = Trainer(deepcopy(config))
-    assert next(trainer.wrapper.parameters()).device == DEVICE
+    assert next(trainer.wrapper.parameters()).device == default_device()
     steps = []
 
     def record_step(
@@ -136,7 +136,9 @@ def test_checkpoint_restores_whole_model(
     data: tuple[str, str], pretrained: tuple[Path, dict], stage: int, tmp_path: Path
 ) -> None:
     _, unsharded = pretrained
-    spawn_two_ranks(_worker_zero_stage, tmp_path, data, stage, device=DEVICE.type)
+    spawn_two_ranks(
+        _worker_zero_stage, tmp_path, data, stage, device=default_device().type
+    )
     checkpoint = torch.load(
         tmp_path / "model.ckpt-2.pt", map_location="cpu", weights_only=True
     )
@@ -320,13 +322,13 @@ def _check_cutoff_restart(rank: int, config: dict) -> None:
 def test_zero_stage_1_fp16_single_rank_overflow(
     data: tuple[str, str], tmp_path: Path
 ) -> None:
-    if DEVICE.type != "cuda" or torch.cuda.get_device_capability()[0] < 7:
+    if default_device().type != "cuda" or torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 AMP requires CUDA compute capability 7.0")
     spawn_two_ranks(
         _worker_fp16_overflow,
         tmp_path,
         data,
-        device=DEVICE.type,
+        device=default_device().type,
         shared=True,
         timeout=60,
     )
@@ -348,9 +350,9 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
     config["optimizer"] = {"type": "HybridMuon"}
     config = resolve_training(config)[0]
     trainer = Trainer(deepcopy(config))
-    assert next(trainer.wrapper.parameters()).device == DEVICE
+    assert next(trainer.wrapper.parameters()).device == default_device()
     trainer.on_train_begin()
-    if DEVICE.type == "cuda":
+    if default_device().type == "cuda":
         assert trainer.optimizer.parameters_as_bucket_view
         assert trainer._prefetch is not None
         trainer._prefetch.submit()

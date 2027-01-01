@@ -17,12 +17,12 @@ from deepmd.dpmodel.neighbor.local.selection import (
     nlist_distinguish_types,
     rank_candidate_rows,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_list,
     extend_coord_with_ghosts,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -284,10 +284,12 @@ def test_rank_precision_and_full_row(dtype: torch.dtype, first: int) -> None:
     # candidates cannot hide a late candidate from a full-width row.
     distance = torch.tensor(
         [1.00000005, torch.inf, 1.00000001, 128.0 - 2**-26, 128.0, 128.0],
-        device=DEVICE,
+        device=default_device(),
         dtype=dtype,
     )
-    owners = torch.tensor([1, 0, 2, 2**24 - 1, 2**24, 2**24 + 1], device=DEVICE)
+    owners = torch.tensor(
+        [1, 0, 2, 2**24 - 1, 2**24, 2**24 + 1], device=default_device()
+    )
     counts = owners.new_tensor([3, 0, 3])
     edges, slots = rank_candidate_rows(distance, counts, 3, 128.0, owners=owners)
     assert slots.tolist() == [0, 1, 0, 1, 2]

@@ -17,11 +17,11 @@ from deepmd.dpmodel.neighbor.environment.matrix import (
 from deepmd.dpmodel.stats.env_mat import (
     EnvMatStat,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.tensors.transfer import (
     to_torch_tensor,
@@ -90,7 +90,7 @@ def _descriptor(
         add_chg_spin_ebd=charge_spin,
         default_chg_spin=default,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
 
 
 @pytest.mark.parametrize(
@@ -142,10 +142,10 @@ def test_consistency(options: dict) -> None:
 @pytest.mark.parametrize("default", [None, [5.0, 1.0]])
 def test_consistency_chg_spin(default: list[float] | None) -> None:
     descriptor = _descriptor(charge_spin=True, default=default)
-    charge_spin = torch.tensor([[5, 1]], dtype=torch.float64, device=env.DEVICE)
+    charge_spin = torch.tensor([[5, 1]], dtype=torch.float64, device=default_device())
     check_consistency(descriptor, atol=1e-8, charge_spin=charge_spin.expand(2, -1))
     graph, types = sample_graph(descriptor, "float64")
-    restored = DescrptDPA3.deserialize(descriptor.serialize()).to(env.DEVICE)
+    restored = DescrptDPA3.deserialize(descriptor.serialize()).to(default_device())
     if default is None:
         with pytest.raises(ValueError, match="charge_spin"):
             restored.call_graph(graph, types)
@@ -178,12 +178,12 @@ def test_image_owners_are_frame_local() -> None:
     )
     descriptor = DescrptDPA3(1, flow, seed=5, add_chg_spin_ebd=True)
     coord = torch.tensor(
-        [[[0.0, 0, 0], [1.5, 0, 0]]] * 2, dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0, 0], [1.5, 0, 0]]] * 2, dtype=torch.float64, device=default_device()
     )
-    types = torch.zeros((2, 2), dtype=torch.int64, device=env.DEVICE)
-    slots = torch.ones((2, 1, 1), dtype=torch.int64, device=env.DEVICE)
-    charge_spin = torch.tensor([[1, 1], [0, 1]], device=env.DEVICE)
-    mapping = torch.tensor([[0, 0], [0, -1]], device=env.DEVICE)
+    types = torch.zeros((2, 2), dtype=torch.int64, device=default_device())
+    slots = torch.ones((2, 1, 1), dtype=torch.int64, device=default_device())
+    charge_spin = torch.tensor([[1, 1], [0, 1]], device=default_device())
+    mapping = torch.tensor([[0, 0], [0, -1]], device=default_device())
     actual = descriptor(coord, types, slots, mapping, charge_spin=charge_spin)
     expected = descriptor(
         coord[1:], types[1:], -slots[1:], mapping[:1], charge_spin=charge_spin[1:]
@@ -200,11 +200,11 @@ def test_empty_angular_prefix() -> None:
     """An empty prefix and a cutoff below every bond leave the same projection."""
     coord = torch.tensor(
         [[[0, 0, 0], [0, 1, 0], [0, 0, 1]]],
-        device=env.DEVICE,
+        device=default_device(),
         dtype=torch.float64,
         requires_grad=True,
     )
-    atype = torch.tensor([[0, 0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 0, 1]], device=default_device())
 
     def features(a_sel: int) -> tuple[torch.Tensor, ...]:
         descriptor = DescrptDPA3(
@@ -225,7 +225,7 @@ def test_empty_angular_prefix() -> None:
             ),
             precision="float64",
             seed=GLOBAL_SEED,
-        ).to(env.DEVICE)
+        ).to(default_device())
         graph = build_bounded_graph(
             coord, atype, None, RCUT, NSEL, edge_dtype=coord.dtype
         )
@@ -392,30 +392,34 @@ def test_exp_switch_input_stats_and_archive_preservation(tmp_path: Path) -> None
         use_exp_switch=True,
         fix_stat_std=0.0,
     )
-    pt_descriptor = DescrptDPA3(1, pt_flow, seed=GLOBAL_SEED).to(env.DEVICE)
+    pt_descriptor = DescrptDPA3(1, pt_flow, seed=GLOBAL_SEED).to(default_device())
     legacy_std = torch.as_tensor(
-        fitted[False], dtype=pt_descriptor.repflows.stddev.dtype, device=env.DEVICE
+        fitted[False],
+        dtype=pt_descriptor.repflows.stddev.dtype,
+        device=default_device(),
     )
     with torch.no_grad():
         pt_descriptor.repflows.stddev.copy_(legacy_std)
     legacy_record = pt_descriptor.serialize()
     legacy_record["repflow_variable"]["env_mat"]["use_exp_switch"] = False
-    restored = DescrptDPA3.deserialize(legacy_record).to(env.DEVICE)
+    restored = DescrptDPA3.deserialize(legacy_record).to(default_device())
     assert restored.repflows.use_exp_switch is True
     assert restored.repflows.env_mat_edge.use_exp_switch is True
     torch.testing.assert_close(restored.repflows.stddev, legacy_std, rtol=0.0, atol=0.0)
     graph = build_bounded_graph(
-        torch.as_tensor(coord, dtype=torch.float64, device=env.DEVICE),
-        torch.as_tensor(atype, dtype=torch.int64, device=env.DEVICE),
+        torch.as_tensor(coord, dtype=torch.float64, device=default_device()),
+        torch.as_tensor(atype, dtype=torch.int64, device=default_device()),
         None,
         3.0,
         2,
         edge_dtype=torch.float64,
     )
     torch.testing.assert_close(
-        restored.call_graph(graph, torch.as_tensor(atype.ravel(), device=env.DEVICE)),
+        restored.call_graph(
+            graph, torch.as_tensor(atype.ravel(), device=default_device())
+        ),
         pt_descriptor.call_graph(
-            graph, torch.as_tensor(atype.ravel(), device=env.DEVICE)
+            graph, torch.as_tensor(atype.ravel(), device=default_device())
         ),
         rtol=0.0,
         atol=0.0,

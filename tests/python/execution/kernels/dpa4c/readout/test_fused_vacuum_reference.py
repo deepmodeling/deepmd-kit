@@ -35,11 +35,11 @@ from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.dpa4c import (
     selection,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 RCUT = 4.0
@@ -79,7 +79,7 @@ def make_dpa4c(numb_fparam: int = 0) -> EnergyModel:
             type_map=["O", "H"],
             preset_out_bias={"energy": BIAS.tolist()},
         )
-        .to(env.DEVICE)
+        .to(default_device())
         .eval()
     )
 
@@ -87,8 +87,8 @@ def make_dpa4c(numb_fparam: int = 0) -> EnergyModel:
 def fused_and_autograd(
     model: EnergyModel, coord: np.ndarray, atype: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    coord_t = torch.as_tensor(coord, dtype=torch.float64, device=env.DEVICE)
-    atype_t = torch.as_tensor(atype, dtype=torch.long, device=env.DEVICE)
+    coord_t = torch.as_tensor(coord, dtype=torch.float64, device=default_device())
+    atype_t = torch.as_tensor(atype, dtype=torch.long, device=default_device())
     graph = build_neighbor_graph(
         coord_t, atype_t, None, RCUT, with_csr=True, canonicalize=True
     )
@@ -137,9 +137,9 @@ def test_fused_route_yields_to_autograd_with_fparam(
     descriptor = model.get_descriptor()
     descriptor.enable_compression(0.5)
     coords = torch.tensor(
-        [[[0, 0, 0], [1, 0, 0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0, 0, 0], [1, 0, 0]]], dtype=torch.float64, device=default_device()
     )
-    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    types = torch.tensor([[0, 1]], device=default_device())
     condition = coords.new_tensor([[0.0], [2.0]])
     with patch.object(
         selection,

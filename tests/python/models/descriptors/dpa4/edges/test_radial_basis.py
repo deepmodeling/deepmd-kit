@@ -19,8 +19,8 @@ from deepmd.dpmodel.descriptor.embedding.radial import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -66,8 +66,8 @@ def test_single_envelope_normalization_and_roundtrip(basis_type: str) -> None:
     config["descriptor"].update(env_exp=5, basis_type=basis_type)
     model_params = normalize_model(config)
     assert model_params["descriptor"]["env_exp"] == 5
-    model = build(model_params).to(env.DEVICE).eval()
-    generator = torch.Generator(device=env.DEVICE).manual_seed(29)
+    model = build(model_params).to(default_device()).eval()
+    generator = torch.Generator(device=default_device()).manual_seed(29)
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.add_(
@@ -79,13 +79,13 @@ def test_single_envelope_normalization_and_roundtrip(basis_type: str) -> None:
                     generator=generator,
                 )
             )
-    restored = BaseModel.deserialize(model.serialize()).to(env.DEVICE).eval()
+    restored = BaseModel.deserialize(model.serialize()).to(default_device()).eval()
     for candidate in (model, restored):
         descriptor = candidate.atomic_model.descriptor
         assert descriptor.env_exp == 5
         assert descriptor.radial_basis.exponent == 0
         assert descriptor.radial_basis.envelope is None
-    coord, atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+    coord, atype, cell = periodic_geometry([0, 0, 0, 1, 1], default_device())
     coord.requires_grad_(True)
     expected = forward_graph(model, coord, atype, cell.reshape(1, 9))
     actual = forward_graph(restored, coord, atype, cell.reshape(1, 9))

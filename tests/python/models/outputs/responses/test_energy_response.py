@@ -27,8 +27,8 @@ from deepmd.dpmodel.fitting.heads.energy import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -58,7 +58,7 @@ def _model(numb_fparam: int = 0, numb_aparam: int = 0) -> EnergyModel:
 def test_coordinate_and_strain_gradients() -> None:
     """Both coordinate and cell derivatives contribute to the periodic virial."""
     model = _model()
-    coord, types, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+    coord, types, cell = periodic_geometry([0, 0, 0, 1, 1], default_device())
     coord.requires_grad_()
     cell.requires_grad_()
 
@@ -125,7 +125,7 @@ def test_coordinate_and_strain_gradients() -> None:
 def test_atomic_virial_origin_and_parameter_gradients() -> None:
     """A free-space translation preserves site virials and their derivatives."""
     model = _model()
-    coord, types, _ = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+    coord, types, _ = periodic_geometry([0, 0, 0, 1, 1], default_device())
     shifted = coord + coord.new_tensor([100, -50, 25])
     sites = torch.arange(1, types.shape[1] + 1, device=coord.device)[None, :, None]
     weight = sites * torch.arange(1, 10, device=coord.device)
@@ -182,7 +182,7 @@ def test_atomic_virial_origin_and_parameter_gradients() -> None:
 def test_graph_export(tmp_path: Path) -> None:
     """Frame and atom parameters vary independently on identical geometries."""
     model = _model(numb_fparam=2, numb_aparam=3)
-    coord, types, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+    coord, types, cell = periodic_geometry([0, 0, 0, 1, 1], default_device())
     frame = coord.new_zeros((4, 2))
     site = coord.new_zeros((4, types.shape[1], 3))
     frame[1::2] = 1.0
@@ -196,7 +196,7 @@ def test_graph_export(tmp_path: Path) -> None:
     )
     path = tmp_path / "conditioned.pt2"
     request = execution.Request(outputs=ENERGY_OUTPUTS)
-    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    deploy.freeze(model, path, entries=((request, execution.Target(default_device())),))
     with infer.open_session(path) as session:
         result = session.prepare(outputs=ENERGY_OUTPUTS)(frames)
     expected = forward_graph(

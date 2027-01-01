@@ -11,8 +11,8 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -44,7 +44,7 @@ from tests.integration.distributed.two_ranks import (
 )
 
 pytestmark = pytest.mark.skipif(
-    DEVICE.type == "cuda" and torch.cuda.device_count() < 2,
+    default_device().type == "cuda" and torch.cuda.device_count() < 2,
     reason="NCCL training tests require at least two GPUs",
 )
 

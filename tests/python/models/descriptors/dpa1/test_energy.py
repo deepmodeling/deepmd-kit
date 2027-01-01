@@ -25,11 +25,11 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.support.execution.atomic_energy import (
     atomic_energy_reference,
@@ -81,15 +81,16 @@ def test_energy_parity_non_binding_sel(
         pytest.importorskip("ase")
     model = _make_model([200])
     coord = torch.as_tensor(
-        np.random.default_rng(3).normal(size=(frames, 6, 3)) * 1.5, device=env.DEVICE
+        np.random.default_rng(3).normal(size=(frames, 6, 3)) * 1.5,
+        device=default_device(),
     )
     atype = torch.tensor(
-        [[0, 1, 0, 1, 0, 1]] * frames, dtype=torch.int64, device=env.DEVICE
+        [[0, 1, 0, 1, 0, 1]] * frames, dtype=torch.int64, device=default_device()
     )
     box = None
     if periodic:
         box = (
-            torch.eye(3, device=env.DEVICE, dtype=torch.float64)
+            torch.eye(3, device=default_device(), dtype=torch.float64)
             .reshape(1, 9)
             .repeat(frames, 1)
             * 12.0
@@ -107,9 +108,11 @@ def test_energy_parity_non_binding_sel(
 def test_virtual_atom_masked() -> None:
     """Padding with type -1 contributes neither energy nor a valid mask."""
     coord = torch.as_tensor(
-        np.random.default_rng(7).normal(size=(1, 6, 3)) * 1.5, device=env.DEVICE
+        np.random.default_rng(7).normal(size=(1, 6, 3)) * 1.5, device=default_device()
     )
-    atype = torch.tensor([[0, 1, -1, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor(
+        [[0, 1, -1, 1, 0, 1]], dtype=torch.int64, device=default_device()
+    )
     graph = _compare_energy(_make_model([200]), coord, atype, None, "dense")
     assert not torch.count_nonzero(graph["atom_energy"][0, 2])
     torch.testing.assert_close(graph["mask"], (atype >= 0).to(graph["mask"].dtype))
@@ -120,8 +123,10 @@ def test_binding_sel_preserves_neighbor_selection() -> None:
     rng = np.random.default_rng(1)
     nloc = 14
     # a dense cluster: many atoms well within rcut=4.0 of each other
-    coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 0.8, device=env.DEVICE)
-    atype = torch.tensor([[0, 1] * 7], dtype=torch.int64, device=env.DEVICE)
+    coord = torch.as_tensor(
+        rng.normal(size=(1, nloc, 3)) * 0.8, device=default_device()
+    )
+    atype = torch.tensor([[0, 1] * 7], dtype=torch.int64, device=default_device())
     box = None
     # Only four neighbors per atom fit into the selected slots.
     model = _make_model([4])
@@ -154,8 +159,12 @@ def test_neighbor_list_conflicts_with_graph_method() -> None:
     """An external provider and an explicit full search are mutually exclusive."""
     rng = np.random.default_rng(2)
     nloc = 6
-    coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 1.5, device=env.DEVICE)
-    atype = torch.tensor([[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
+    coord = torch.as_tensor(
+        rng.normal(size=(1, nloc, 3)) * 1.5, device=default_device()
+    )
+    atype = torch.tensor(
+        [[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=default_device()
+    )
     model = _make_model([200])
 
     with pytest.raises(ValueError, match=r"neighbor_list.*graph search"):
@@ -177,9 +186,15 @@ def test_graph_lower_invariant_to_charge_spin() -> None:
 
     rng = np.random.default_rng(4)
     nloc = 6
-    coord = torch.as_tensor(rng.normal(size=(1, nloc, 3)) * 1.5, device=env.DEVICE)
-    atype = torch.tensor([[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
-    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9) * 20.0
+    coord = torch.as_tensor(
+        rng.normal(size=(1, nloc, 3)) * 1.5, device=default_device()
+    )
+    atype = torch.tensor(
+        [[0, 1, 0, 1, 0, 1]], dtype=torch.int64, device=default_device()
+    )
+    box = (
+        torch.eye(3, dtype=torch.float64, device=default_device()).reshape(1, 9) * 20.0
+    )
     model = _make_model([200])
     assert model.get_descriptor().get_dim_chg_spin() == 0  # dpa1: no chg/spin
 

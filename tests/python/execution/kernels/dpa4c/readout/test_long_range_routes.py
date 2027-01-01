@@ -13,8 +13,8 @@ from deepmd.dpmodel import (
 from deepmd.execution.kernels.matching.compact import (
     resolve_canonical_lower,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     _compressible_config,
@@ -81,9 +81,11 @@ def _network_routes(regime: str) -> dict:
     os.environ["DP_NODE_TILE"] = "0"
     model = _perturbed_model(_compressible_config("les", width=96, charge=(64, 64)))
     model.atomic_model.enable_compression(0.5)
-    route = resolve_canonical_lower(model, device=env.DEVICE)
+    route = resolve_canonical_lower(model, device=default_device())
     device = route.device.index
-    multiprocessors = torch.cuda.get_device_properties(env.DEVICE).multi_processor_count
+    multiprocessors = torch.cuda.get_device_properties(
+        default_device()
+    ).multi_processor_count
     nodes = 30 if regime == "latency" else int(32 * multiprocessors * 1.5)
     rng = np.random.default_rng(3)
     # A cluster of about one atom per 20 cubic angstroms.
@@ -280,7 +282,7 @@ def test_the_route_tuner_measures_the_charge_network(
     config["long_range"]["charge_net"].update(
         activation_function="silu", resnet_dt=False
     )
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     model.atomic_model.enable_compression(0.5)
     learned, _ = model.atomic_model.fused_decomposition()
     energy_key = route_tables.network_key(learned.fitting_net)
@@ -308,7 +310,7 @@ def test_the_route_tuner_measures_the_charge_network(
     monkeypatch.setattr(fitting_routes, "_measure", measure)
     monkeypatch.setattr(torch.ops.deepmd, "graph_fitting_route_choices", choices)
     monkeypatch.setenv("DP_NODE_TILE", "512")
-    route = resolve_canonical_lower(model, device=env.DEVICE)
+    route = resolve_canonical_lower(model, device=default_device())
     fitting_routes.tune_fitting_routes(model, route)
     workload = route_tables._workload(route)
     assert workload.largest == 512

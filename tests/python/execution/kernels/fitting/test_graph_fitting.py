@@ -21,12 +21,12 @@ from deepmd.execution.kernels.readout.fitting import (
     fitting_operator_arguments,
     op_available,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.runtime.target import (
     backend_device_type,
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 pytestmark = pytest.mark.usefixtures("kernel_device")
@@ -52,8 +52,10 @@ def _fitting(
         precision=precision,
         mixed_types=True,
         seed=2,
-    ).to(DEVICE)
-    fit.bias_atom_e = torch.tensor([[1.5], [-2.5]], dtype=torch.float64, device=DEVICE)
+    ).to(default_device())
+    fit.bias_atom_e = torch.tensor(
+        [[1.5], [-2.5]], dtype=torch.float64, device=default_device()
+    )
     return fit.eval()
 
 
@@ -79,11 +81,11 @@ def test_energy_and_descriptor_gradient(
     """Check the selected operator and its autograd rule against the unfused MLP."""
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     fit = _fitting(width=width, depth=depth, activation=activation)
-    generator = torch.Generator(device=DEVICE).manual_seed(5)
+    generator = torch.Generator(device=default_device()).manual_seed(5)
     x = torch.randn(
-        37, 64, generator=generator, device=DEVICE, dtype=torch.float32
+        37, 64, generator=generator, device=default_device(), dtype=torch.float32
     ).requires_grad_()
-    atype = torch.arange(37, device=DEVICE) % 2
+    atype = torch.arange(37, device=default_device()) % 2
     if sliced:
         atype = atype.int().repeat_interleave(2)[::2]
         # ZeRO can bind contiguous parameters at arbitrary bucket offsets.
@@ -99,7 +101,9 @@ def test_energy_and_descriptor_gradient(
     )
     energy = traced(x)
     expected = fit.call_graph(x, atype.long())["energy"]
-    seed = torch.linspace(-1, 1, len(x), device=DEVICE, dtype=torch.float64)[:, None]
+    seed = torch.linspace(-1, 1, len(x), device=default_device(), dtype=torch.float64)[
+        :, None
+    ]
     (gradient,) = torch.autograd.grad(energy, x, seed)
     (reference,) = torch.autograd.grad(expected, x, seed)
     assert energy.dtype == torch.float64
@@ -123,11 +127,11 @@ def test_energy_and_descriptor_gradient(
 @pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
 def test_silu_negative_tail() -> None:
     """A small negative SiLU must survive the reduction over hidden channels."""
-    x = torch.full((1, 1), -18.0, dtype=torch.float32, device=DEVICE)
+    x = torch.full((1, 1), -18.0, dtype=torch.float32, device=default_device())
     width = 256
     empty = x.new_empty(0)
     layers = ([x.new_ones(1, width)], [empty], [0], x.new_ones(width))
-    types = torch.zeros(1, dtype=torch.long, device=DEVICE)
+    types = torch.zeros(1, dtype=torch.long, device=default_device())
     bias = x.new_zeros(1, dtype=torch.float64)
     args = (types, *layers, empty, bias, ACT_CODES["silu"])
     ref = x.double().requires_grad_()
@@ -162,7 +166,8 @@ def test_unsupported_networks_reject_conversion() -> None:
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    not is_nvidia(DEVICE) or not has_op("graph_fitting_route_rule", DEVICE),
+    not is_nvidia(default_device())
+    or not has_op("graph_fitting_route_rule", default_device()),
     reason="Requires CUDA fitting routes",
 )
 @pytest.mark.parametrize(
@@ -186,7 +191,7 @@ def test_joint_energy_gradient_matches_layer_kernels(
 
     fit = _fitting(inputs, width, depth, activation)
     network = fitting_operator_arguments(fit)
-    sms = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+    sms = torch.cuda.get_device_properties(default_device()).multi_processor_count
     # The 96-wide projection switches between 32- and 64-row panels. The
     # one-panel-per-SM boundary also separates latency and throughput routes.
     runs = ((32 * sms - 1, 1), (48 * sms + 17, 17), (96 * sms + 17, 31))
@@ -217,13 +222,15 @@ def _check_joint(
     head_bias = network.head_bias if biased else empty
     weights = network.weights
     layers = (weights, biases, network.residuals, network.head_weight)
-    generator = torch.Generator(device=DEVICE).manual_seed(11)
+    generator = torch.Generator(device=default_device()).manual_seed(11)
     x = torch.randn(
-        nodes, inputs, generator=generator, device=DEVICE, dtype=torch.float32
+        nodes, inputs, generator=generator, device=default_device(), dtype=torch.float32
     )
     # A period of three distinguishes the CPU tiles starting at rows 0, 4 and 8.
-    atype = (torch.arange(nodes, device=DEVICE) % 3 == 0).long()
-    seed = torch.rand(nodes, generator=generator, device=DEVICE, dtype=torch.float64)
+    atype = (torch.arange(nodes, device=default_device()) % 3 == 0).long()
+    seed = torch.rand(
+        nodes, generator=generator, device=default_device(), dtype=torch.float64
+    )
     args = (atype, *layers, head_bias, bias, network.activation)
     energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
     gradient = torch.ops.deepmd.graph_fitting_backward(

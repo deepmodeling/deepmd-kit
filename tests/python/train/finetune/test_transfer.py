@@ -35,8 +35,8 @@ from deepmd.dpmodel.assembly.tasks import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.finetune import (
     transfer_finetune_weights,
@@ -171,7 +171,7 @@ def test_finetune_rejects_incompatible_readout(head: dict) -> None:
         target, rules = get_finetune_rules(
             source, model, source_task=name, change_model_params=False
         )
-        network = build(target).to(DEVICE)
+        network = build(target).to(default_device())
         if name == "Default":
             with pytest.raises(ValueError, match=r"fitting_net.*RANDOM"):
                 transfer_finetune_weights(source, network, target, rules["Default"])
@@ -206,8 +206,8 @@ def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
     config["model"]["descriptor"]["list"][1]["trainable_ln"] = False
 
     def predict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-        coord = torch.tensor(coords.reshape(2, 2, 3), device=DEVICE)
-        types = torch.tensor([[0, 1], [0, 1]], device=DEVICE)
+        coord = torch.tensor(coords.reshape(2, 2, 3), device=default_device())
+        types = torch.tensor([[0, 1], [0, 1]], device=default_device())
         result = forward_graph(model, coord, types)
         energy = result["energy"].detach()
         return {
@@ -217,7 +217,7 @@ def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
         }
 
     reference, _ = source.restore_finetune_model("Default")
-    expected = predict(reference.to(DEVICE))
+    expected = predict(reference.to(default_device()))
     with closing(Trainer(*resolve_training(config, source))) as trainer:
         model = trainer.tasks["Default"].model
         # Residual calibration shifts both energies by the same constant.
@@ -226,12 +226,12 @@ def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
         updated = predict(model)
         assert not torch.allclose(updated["force"], expected["force"])
     restored = read("model.ckpt.pt").restore().eval()
-    torch.testing.assert_close(predict(restored.to(DEVICE)), updated)
+    torch.testing.assert_close(predict(restored.to(default_device())), updated)
 
     # A deliberately changed cutoff uses the target's slot convention.
     config["model"]["descriptor"]["list"][1]["rcut"] = 4.25
     config["training"]["save_ckpt"] = "changed"
-    target = build(config["model"]).to(DEVICE)
+    target = build(config["model"]).to(default_device())
     target.load_state_dict(reference.state_dict())
     with closing(Trainer(*resolve_training(config, source))) as trainer:
         torch.testing.assert_close(
@@ -244,13 +244,16 @@ class TestEnergyModelDPA1(EnergyTransfer):
         """Remapping the same source head preserves its predictions across targets."""
         data_types = self.config["model"]["type_map"]
         coordinates, type_ids, cells = water_inputs()
-        box = torch.as_tensor(cells, dtype=torch.float64, device=DEVICE)
-        coords = torch.as_tensor(coordinates, dtype=torch.float64, device=DEVICE)
-        types = torch.as_tensor(type_ids, dtype=torch.int64, device=DEVICE)
+        box = torch.as_tensor(cells, dtype=torch.float64, device=default_device())
+        coords = torch.as_tensor(
+            coordinates, dtype=torch.float64, device=default_device()
+        )
+        types = torch.as_tensor(type_ids, dtype=torch.int64, device=default_device())
 
         def predict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
             indices = torch.tensor(
-                [model.get_type_map().index(name) for name in data_types], device=DEVICE
+                [model.get_type_map().index(name) for name in data_types],
+                device=default_device(),
             )
             model.eval()
             return forward_graph(
@@ -258,7 +261,7 @@ class TestEnergyModelDPA1(EnergyTransfer):
             )
 
         # The graph path uses unordered atomic additions on CUDA.
-        tol = 1e-10 if DEVICE.type == "cpu" else 1e-5
+        tol = 1e-10 if default_device().type == "cpu" else 1e-5
         config = deepcopy(self.config)
         config["training"]["save_ckpt"] = "source/model.ckpt"
         config["model"]["type_map"] = ["O", "H", "B"]
@@ -288,7 +291,7 @@ class TestEnergyModelDPA1(EnergyTransfer):
                 self.assertEqual(target.get_type_map(), names)
                 # A direct type change preserves the energy. Fine-tuning
                 # adjusts only its per-element constant for the target data.
-                direct = build(deepcopy(source.model_params)).to(DEVICE)
+                direct = build(deepcopy(source.model_params)).to(default_device())
                 TaskModels(direct).load_state_dict(source.model_state)
                 direct.change_type_map(names, model_with_new_type_stat=target)
                 raw = predict(direct)
@@ -353,10 +356,10 @@ class TestFinetuneCLI(unittest.TestCase):
         with patch.object(Trainer, "run", check_and_train):
             main([*flags, "--skip-neighbor-stat"])
 
-        state = torch.load("model.ckpt.pt", map_location=DEVICE, weights_only=True)[
-            "model"
-        ]
-        model = build(state["_extra_state"]["model_params"]).to(DEVICE)
+        state = torch.load(
+            "model.ckpt.pt", map_location=default_device(), weights_only=True
+        )["model"]
+        model = build(state["_extra_state"]["model_params"]).to(default_device())
         wrapper = TaskModels(model)
         wrapper.load_state_dict(state, strict=True)
         self.assertEqual(tuple(model.get_out_bias().shape), (1, 2, 1))
@@ -411,7 +414,7 @@ class TestFinetuneCLI(unittest.TestCase):
         left, right = (task.model.get_fitting_net() for task in initial.tasks.values())
         for name, parameter in left.nets.named_parameters():
             self.assertIs(right.nets.get_parameter(name), parameter)
-        eye = torch.eye(3, dtype=left.case_embd.dtype, device=DEVICE)
+        eye = torch.eye(3, dtype=left.case_embd.dtype, device=default_device())
         codes = torch.stack([left.case_embd, right.case_embd])
         torch.testing.assert_close(codes, eye[:2])
         initial.run()
@@ -526,7 +529,7 @@ def test_finetune_new_element_statistics() -> None:
         for key, expected in (("model_1", [4, 3, -7]), ("model_2", [1, -2, -7])):
             model = trainer.tasks[key].model
             assert model.get_out_bias().flatten().tolist() == expected
-            carbon = torch.tensor([[2]], device=DEVICE)
+            carbon = torch.tensor([[2]], device=default_device())
             result = forward_graph(
                 model, model.get_out_bias().new_zeros((1, 1, 3)), carbon
             )

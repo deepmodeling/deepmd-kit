@@ -10,6 +10,7 @@ from tests.support.pytest.numerics import (
 )
 from tests.support.pytest.numerics import tf32_disabled as tf32_disabled
 from tests.support.pytest.targets import calibrated_so2_device as calibrated_so2_device
+from tests.support.pytest.targets import cpu_policy as cpu_policy
 from tests.support.pytest.targets import kernel_device as kernel_device
 from tests.support.pytest.targets import mps_target as mps_target
 from tests.support.pytest.targets import native_bf16 as native_bf16

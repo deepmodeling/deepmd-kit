@@ -52,14 +52,14 @@ from deepmd.atomistic.frames import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.integrations.ase import (
     DP,
 )
 from deepmd.integrations.nvalchemi import (
     DeePMDModelWrapper,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import _config as long_range_config
 from tests.cases.compositions.long_range import (
@@ -87,7 +87,7 @@ if TYPE_CHECKING:
         Path,
     )
 
-_TEST_DEVICE = env.DEVICE
+_TEST_DEVICE = default_device()
 _CUDA = pytest.mark.skipif(
     _TEST_DEVICE.type != "cuda", reason="CUDA required for dynamics"
 )
@@ -336,7 +336,7 @@ def test_magnetic_batch() -> None:
         config[block]["precision"] = "float64"
     with (
         infer.open_session(
-            three_block_model("spin", config, device=env.DEVICE), device="cpu"
+            three_block_model("spin", config, device=default_device()), device="cpu"
         ) as potential,
         DeePMDModelWrapper(potential, atomic_number_to_type={8: 0, 1: 2}) as model,
     ):

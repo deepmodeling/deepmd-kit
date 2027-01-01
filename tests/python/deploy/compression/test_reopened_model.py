@@ -40,8 +40,8 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.kernels.graph.tabulation import (
     tabulate_points,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -112,7 +112,9 @@ def test_spline_coefficient_controls_energy_and_force() -> None:
 
 class TestModelCompression:
     def setup_method(self) -> None:
-        self.coord, self.atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+        self.coord, self.atype, cell = periodic_geometry(
+            [0, 0, 0, 1, 1], default_device()
+        )
         self.cell = cell.flatten(1)
 
     @pytest.mark.cpu_ci

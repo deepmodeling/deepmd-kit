@@ -29,8 +29,8 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.geometry.spin import (
     build_site_batch,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.native_spin import (
     build_response_model,
@@ -52,20 +52,22 @@ def test_periodic_site_ties(tmp_path: Path) -> None:
     config = copy.deepcopy(SPIN_DPA3_DATA)
     config["descriptor"]["repflow"].update(e_sel=2, a_sel=2)
     config["spin"]["virtual_scale"] = [1.0]
-    model = build(config).to(DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     path = tmp_path / "spin.pt"
     checkpoint.write(path, model)
 
     # At x=2 the last slot is tied between x=1 (an image of virtual
     # site 0) and x=3 (local virtual site 2). Moving the first owner by
     # one cell preserves the tie. A smaller displacement breaks it.
-    coord = torch.zeros((9, 3, 3), dtype=torch.float64, device=DEVICE)
+    coord = torch.zeros((9, 3, 3), dtype=torch.float64, device=default_device())
     coord[:3, :, 0] = coord.new_tensor(
         [[31.5, 2, 4], [-0.5, 2, 4], [-0.5 + 2**-23, 2, 4]]
     )
     spin = torch.zeros_like(coord)
     spin[:3] = coord.new_tensor([[1.5, 0, 0], [0, 0.5, 0], [-1, 0, 0]])
-    box = (32 * torch.eye(3, device=DEVICE, dtype=coord.dtype)).repeat(len(coord), 1, 1)
+    box = (32 * torch.eye(3, device=default_device(), dtype=coord.dtype)).repeat(
+        len(coord), 1, 1
+    )
     # The image of atom 2 in shell 1 precedes atom 0 in shell 2 at
     # distance 2.5. The virtual site of atom 2 retains the same image
     # priority for both directions of the center's spin.
@@ -84,7 +86,7 @@ def test_periodic_site_ties(tmp_path: Path) -> None:
     spin[7:, 0, 0] = 1.0
     box[7:] = coord.new_tensor([[26, 2, -3], [1, 23, 0], [1, -8, 12]])
     coord[8, 0] = box[8, 1]
-    types = torch.zeros(coord.shape[:2], dtype=torch.long, device=DEVICE)
+    types = torch.zeros(coord.shape[:2], dtype=torch.long, device=default_device())
     graph = build_site_batch(model, coord, types, spin, box, None).graph
     src, dst = graph.edge_index
     for frame, last in enumerate([5, 5, 3, 2, 5, 5]):

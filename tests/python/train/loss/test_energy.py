@@ -21,8 +21,8 @@ from deepmd.config.task_names import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.energy import (
     EnergyLoss,
@@ -56,14 +56,14 @@ def test_force_projection_with_excluded_energy_site() -> None:
     config["atom_exclude_types"] = [1]
     for component in ("descriptor", "fitting_net"):
         config[component]["precision"] = "float64"
-    model = build(normalize_model(config)).to(DEVICE)
-    types = torch.tensor([[0, 1]], device=DEVICE)
-    coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=DEVICE)
+    model = build(normalize_model(config)).to(default_device())
+    types = torch.tensor([[0, 1]], device=default_device())
+    coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=default_device())
     coord[0, 1, 0] = 1
     evaluate = execution.bind(
         model,
         execution.Request(("force",), parameter_gradients=("force",)),
-        execution.Target(DEVICE),
+        execution.Target(default_device()),
     )
     force = evaluate(AtomicFrames(coord, types))["force"]
     target = force.detach().clone()
@@ -116,8 +116,8 @@ def test_force_projection_with_excluded_energy_site() -> None:
 
 def test_partial_force_projection() -> None:
     """A missing real force invalidates its column while padding has no effect."""
-    types = torch.tensor([[0, -1, 1]], device=DEVICE)
-    force = torch.zeros((1, 3, 3), device=DEVICE, requires_grad=True)
+    types = torch.tensor([[0, -1, 1]], device=default_device())
+    force = torch.zeros((1, 3, 3), device=default_device(), requires_grad=True)
     outputs = ModelOutputs(
         {"force": force}, {"force": FORCE}, validity={"force": types == 0}
     )
@@ -160,11 +160,11 @@ def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
     atomic = torch.tensor(
         [[2**24, 5.0, 9.0], [2.0, 3.0, 4.0], [6.0, 7.0, 8.0]],
         dtype=torch.float32,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     mask = torch.tensor(
-        [[1, 1, 1], [1, 1, 1], [1, 0, 0]], device=DEVICE, dtype=torch.bool
+        [[1, 1, 1], [1, 1, 1], [1, 0, 0]], device=default_device(), dtype=torch.bool
     )
     coeff = atomic.new_tensor(
         [
@@ -214,7 +214,10 @@ def test_indirect_force_objectives(terms: dict[str, float]) -> None:
     """Only the frame carrying both force and its auxiliary label contributes."""
     rng = np.random.default_rng(GLOBAL_SEED)
     force = torch.tensor(
-        rng.random((3, 4, 3)), dtype=torch.float64, device=DEVICE, requires_grad=True
+        rng.random((3, 4, 3)),
+        dtype=torch.float64,
+        device=default_device(),
+        requires_grad=True,
     )
     labels = {
         "force": force.new_tensor(rng.random((3, 4, 3))),
@@ -356,9 +359,9 @@ def test_force_norm_with_padding(mode: str) -> None:
         huber_delta=1.0,
     )
     force = torch.zeros(
-        (1, 3, 3), dtype=torch.float64, device=DEVICE, requires_grad=True
+        (1, 3, 3), dtype=torch.float64, device=default_device(), requires_grad=True
     )
-    mask = torch.tensor([[1, 0, 1]], device=DEVICE)
+    mask = torch.tensor([[1, 0, 1]], device=default_device())
     labels = force.new_tensor([[3, 4, 0, torch.nan, torch.nan, torch.nan, 0, 0, 0]])
     value, metrics = loss(
         1.0,
@@ -389,7 +392,7 @@ def test_half_force_norm_preserves_nonzero_gradients() -> None:
     force = torch.tensor(
         [[1e-4, 0, 0], [300.0, 0, 0]],
         dtype=torch.float16,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     labels = {"force": torch.zeros_like(force), "find_force": True}

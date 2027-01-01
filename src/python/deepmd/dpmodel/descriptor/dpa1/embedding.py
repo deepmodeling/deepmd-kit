@@ -20,10 +20,6 @@ from torch.nn import (
     ModuleList,
 )
 
-from deepmd.dpmodel.compression.records import (
-    load_splines,
-    spline_variables,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -82,7 +78,6 @@ from deepmd.dpmodel.nn.layers.type_embed import (
 )
 from deepmd.dpmodel.nn.state.module import (
     Module,
-    set_buffer,
     set_parameter,
 )
 from deepmd.dpmodel.nn.state.seed import (
@@ -108,24 +103,6 @@ class AttentionTables(NamedTuple):
 
     type_table: Array
     radial: Callable[[Array], Array] | None
-
-
-def serialize_attention_tables(descriptor: Any) -> dict:
-    """Store the stripped embedding in the descriptor's portable record."""
-    variables = {"type_embd_data": to_numpy_array(descriptor.type_embd_data)}
-    if descriptor.geo_compress:
-        variables.update(spline_variables(descriptor))
-    return {"@variables": variables, "geo_compress": descriptor.geo_compress}
-
-
-def load_attention_tables(descriptor: Any, compress: dict) -> None:
-    """Restore frozen type gates and optional radial tables on the descriptor."""
-    variables = compress["@variables"]
-    set_buffer(descriptor, "type_embd_data", variables["type_embd_data"])
-    descriptor.geo_compress = compress.get("geo_compress", False)
-    if descriptor.geo_compress:
-        load_splines(descriptor, variables)
-    descriptor.compress = True
 
 
 def attention_tables(

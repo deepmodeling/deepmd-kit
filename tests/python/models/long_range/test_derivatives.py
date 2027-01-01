@@ -15,8 +15,8 @@ from deepmd.dpmodel.long_range import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     KERNELS,
@@ -41,7 +41,7 @@ def test_bridged_force_matches_finite_differences() -> None:
     config = _config("les", constraint=None)
     # Disable the clamp to isolate the derivatives of the summed energy.
     config.update(type_map=["O", "H"], bridging_method="ZBL", bridging_clamp=None)
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     rng = np.random.default_rng(5)
     coord = rng.uniform(0.4, 2.2, (1, 4, 3))
     atype = np.array([[0, 1, 0, 1]])
@@ -93,7 +93,7 @@ def test_les_kernel_derivatives_down_to_contact(dtype: torch.dtype) -> None:
     alpha = 0.8
     kernel = LESKernel(alpha=alpha)
     r = torch.tensor(
-        np.geomspace(1e-5, 6.0, 80), dtype=dtype, device=env.DEVICE
+        np.geomspace(1e-5, 6.0, 80), dtype=dtype, device=default_device()
     ).requires_grad_(True)
     (first,) = torch.autograd.grad(kernel(r * r).sum(), r, create_graph=True)
     (second,) = torch.autograd.grad(first.sum(), r)
@@ -152,7 +152,7 @@ def test_radial_coefficients_at_contact(kernel: str, dtype: torch.dtype) -> None
     """The Cartesian gradient and Hessian coefficients stay finite at contact."""
     options = KERNELS[kernel].copy()
     cls = LESKernel if options.pop("type") == "les" else SOGKernel
-    interaction = cls(**options).to(env.DEVICE)
+    interaction = cls(**options).to(default_device())
     radii = np.r_[0.0, np.geomspace(1e-5, 6.0, 80)]
     r_sq = _tensor(radii**2, dtype).requires_grad_()
     k, a, c = interaction.evaluate_multipole(r_sq, interaction.coefficients(r_sq))

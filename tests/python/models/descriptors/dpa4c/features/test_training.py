@@ -12,13 +12,13 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.precision import (
     _autocast_dtype,
     evaluation_amp,
     precision_scope,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.optimizer.hybrid_muon import (
     parameter_roles,
@@ -105,7 +105,7 @@ def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
     value = torch.tensor(
         [-65504.0, -600.0, -2.0, -1.0, 0.0, 1.0, 2.0, 600.0, 65504.0],
         dtype=torch.float16,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     reference = value.detach().double().requires_grad_(True)
@@ -239,7 +239,7 @@ def test_coordinate_gradient_matches_finite_difference() -> None:
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    env.DEVICE.type != "cuda",
+    default_device().type != "cuda",
     reason="autocast only engages on CUDA",
 )
 @pytest.mark.parametrize("training", [True, False])
@@ -271,7 +271,7 @@ def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
 
     spin = None
     if magnetic:
-        moments = torch.ones((atype_local.numel(), 3), device=env.DEVICE)
+        moments = torch.ones((atype_local.numel(), 3), device=default_device())
         spin = descriptor.spin.conditioned_spin(moments, atype_local)
     layers = [*descriptor.radial_embedding.layers, descriptor.radial_mode_head]
     observed: dict[torch.nn.Module, list[torch.dtype]] = {layer: [] for layer in layers}

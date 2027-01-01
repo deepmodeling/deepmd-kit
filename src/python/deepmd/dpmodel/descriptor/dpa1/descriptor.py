@@ -29,8 +29,6 @@ from deepmd.dpmodel.definition.versions import (
 from deepmd.dpmodel.descriptor.dpa1.embedding import (
     DescrptBlockSeAtten,
     attention_tables,
-    load_attention_tables,
-    serialize_attention_tables,
 )
 from deepmd.dpmodel.descriptor.representation.backbone import (
     BaseDescriptor,
@@ -277,7 +275,6 @@ class DescrptDPA1(AttentionDescriptor):
         self.trainable = trainable
         self.precision = precision
         self.type_embd_data = None
-        self.geo_compress = False
         self.compress = False
 
     def get_rcut(self) -> float:
@@ -536,7 +533,7 @@ class DescrptDPA1(AttentionDescriptor):
         if self._ranked_neighbors:
             data["@variables"]["graph_lower_disabled"] = True
         if self.compress:
-            data["compress"] = serialize_attention_tables(self)
+            data["compress"] = self._serialize_compression()
         return data
 
     @classmethod
@@ -560,7 +557,7 @@ class DescrptDPA1(AttentionDescriptor):
         obj.se_atten.restore_state(*state)
         obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
         if compress is not None:
-            load_attention_tables(obj, compress)
+            obj._restore_compression(compress)
         return obj
 
     @classmethod
@@ -580,7 +577,7 @@ class DescrptDPA1(AttentionDescriptor):
         self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
     ) -> None:
         # Some portable-model round trips register the same table on both the
-        # descriptor and its attention block. Both names refer to one parameter.
+        # descriptor and its attention block. Both names refer to one table.
         if self.geo_compress:
             for name in ("compress_data.0", "compress_info.0"):
                 alias = prefix + "se_atten." + name

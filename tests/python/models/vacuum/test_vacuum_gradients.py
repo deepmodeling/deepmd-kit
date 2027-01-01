@@ -14,8 +14,8 @@ from deepmd.dpmodel.composition.evaluation.selection import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.vacuum.inputs import (
     make_model_with_nonzero_mean,
@@ -25,15 +25,17 @@ from tests.python.models.vacuum.inputs import (
 @pytest.mark.parametrize("kind", ["dpa1", "dpa2"])
 def test_graph_vacuum_reference_preserves_parameter_gradients(kind: str) -> None:
     """Subtract a bounded isolated atom of each type from the full pair energy."""
-    model = EnergyModel(atomic_model_=make_model_with_nonzero_mean(kind)).to(env.DEVICE)
+    model = EnergyModel(atomic_model_=make_model_with_nonzero_mean(kind)).to(
+        default_device()
+    )
     raw = deepcopy(model)
     raw.atomic_model.fitting_net.vacuum_ref = False
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
     request = frozenset({"atom_energy"})
     actual = forward_graph(model, coord, atype, request=request)["atom_energy"]
     pair = forward_graph(raw, coord, atype, request=request)["atom_energy"]

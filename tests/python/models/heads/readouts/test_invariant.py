@@ -8,8 +8,8 @@ import torch
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -48,20 +48,27 @@ def test_type_selection(
         numb_fparam=nfp,
         numb_aparam=nap,
         seed=GLOBAL_SEED,
-    ).to(DEVICE)
-    restored = InvarFitting.deserialize(fitting.serialize()).to(DEVICE)
+    ).to(default_device())
+    restored = InvarFitting.deserialize(fitting.serialize()).to(default_device())
     assert set(restored.get_sel_type()) == {0, 1} - set(excluded)
-    descriptor, atype = (torch.as_tensor(x, device=DEVICE) for x in fitting_inputs())
+    descriptor, atype = (
+        torch.as_tensor(x, device=default_device()) for x in fitting_inputs()
+    )
     nf, nloc = atype.shape
-    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
     params = {
         "fparam": torch.randn(
-            nf, nfp, dtype=descriptor.dtype, generator=rng, device=DEVICE
+            nf, nfp, dtype=descriptor.dtype, generator=rng, device=default_device()
         )
         if nfp
         else None,
         "aparam": torch.randn(
-            nf, nloc, nap, dtype=descriptor.dtype, generator=rng, device=DEVICE
+            nf,
+            nloc,
+            nap,
+            dtype=descriptor.dtype,
+            generator=rng,
+            device=default_device(),
         )
         if nap
         else None,
@@ -95,9 +102,11 @@ def test_input_configuration() -> None:
 def test_input_dimensions() -> None:
     fitting = InvarFitting(
         "energy", 2, 5, 1, numb_fparam=3, numb_aparam=4, seed=GLOBAL_SEED
-    ).to(DEVICE)
-    atype = torch.tensor([[0, 1]], device=DEVICE)
-    descriptor = torch.ones((*atype.shape, 5), device=DEVICE, dtype=torch.float64)
+    ).to(default_device())
+    atype = torch.tensor([[0, 1]], device=default_device())
+    descriptor = torch.ones(
+        (*atype.shape, 5), device=default_device(), dtype=torch.float64
+    )
     fparam = descriptor.new_ones((1, 3))
     aparam = descriptor.new_ones((*atype.shape, 4))
     with pytest.raises(ValueError, match="Expected descriptor width 5, got 4"):
@@ -122,19 +131,19 @@ def test_export_gradient(mixed_types: bool) -> None:
             precision="float64",
             seed=GLOBAL_SEED,
         )
-        .to(DEVICE)
+        .to(default_device())
         .eval()
     )
-    generator = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    generator = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
 
     def sample(*shape: int) -> torch.Tensor:
         return torch.randn(
-            *shape, generator=generator, dtype=torch.float64, device=DEVICE
+            *shape, generator=generator, dtype=torch.float64, device=default_device()
         )
 
     features, types = fitting_inputs()
-    descriptor = torch.as_tensor(features, device=DEVICE)
-    atype = torch.as_tensor(types, device=DEVICE)
+    descriptor = torch.as_tensor(features, device=default_device())
+    atype = torch.as_tensor(types, device=default_device())
     nf, nloc = atype.shape
 
     def evaluate(
@@ -175,7 +184,7 @@ def test_element_networks_only_read_their_own_rows() -> None:
         precision="float16",
         resnet_dt=False,
         seed=7,
-    ).to(DEVICE)
+    ).to(default_device())
     with torch.no_grad():
         for index, scale in enumerate((0.001, 200.0, 300.0)):
             net = fitting.nets[index]
@@ -183,9 +192,12 @@ def test_element_networks_only_read_their_own_rows() -> None:
             net[0].b.zero_()
             net[1].w.fill_(0.5)
             net[1].b.zero_()
-    types = torch.tensor([0, 1], device=DEVICE)
+    types = torch.tensor([0, 1], device=default_device())
     x = torch.tensor(
-        [[1000.0], [0.01]], dtype=torch.float16, device=DEVICE, requires_grad=True
+        [[1000.0], [0.01]],
+        dtype=torch.float16,
+        device=default_device(),
+        requires_grad=True,
     )
     vacuum = (x.detach() / 2).reshape(2, 1, 1).requires_grad_(True)
     features = {}

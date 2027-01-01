@@ -29,11 +29,11 @@ from deepmd.execution.kernels.dpa4.selection import (
     prepare_cuda_freeze,
     select_functions,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.cluster import (
     descriptor_cluster,
@@ -89,7 +89,7 @@ def _ffn_data(layout: tuple, seed: int) -> dict:
 
 def _features(seed: int, shape: tuple[int, ...]) -> torch.Tensor:
     values = np.random.default_rng(seed).normal(size=shape)
-    return torch.tensor(values, device=env.DEVICE, requires_grad=True)
+    return torch.tensor(values, device=default_device(), requires_grad=True)
 
 
 def _outputs(
@@ -258,7 +258,7 @@ def test_prepare_cuda_freeze_folds_every_branch_ffn(
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    not is_nvidia(default_device()) or not torch.cuda.is_available(),
     reason="requires an NVIDIA GPU",
 )
 def test_descriptor_fold_on_the_inference_kernels(
@@ -281,7 +281,7 @@ def test_descriptor_fold_on_the_inference_kernels(
         np.random.default_rng(43),
     )
     inputs = _descriptor_inputs(
-        descriptor_cluster(47, 24, nsel, rcut), env.DEVICE, torch.float32
+        descriptor_cluster(47, 24, nsel, rcut), default_device(), torch.float32
     )
     folded, expected, actual = _branch_fold_results(data, inputs)
     torch.testing.assert_close(actual[0], expected[0], rtol=1e-4, atol=1e-5)

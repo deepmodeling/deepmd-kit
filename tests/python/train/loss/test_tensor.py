@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.properties.tensor import (
     TensorLoss,
@@ -56,9 +56,10 @@ def test_with_atomic_weight(prec: str) -> None:
     np.testing.assert_allclose(value, expected, rtol=rtol, atol=atol)
 
     model = {
-        k: torch.tensor(v, device=DEVICE, requires_grad=True) for k, v in pred.items()
+        k: torch.tensor(v, device=default_device(), requires_grad=True)
+        for k, v in pred.items()
     }
-    targets = {k: torch.tensor(v, device=DEVICE) for k, v in labels.items()}
+    targets = {k: torch.tensor(v, device=default_device()) for k, v in labels.items()}
     loss, metrics = objective(1e-3, natoms, model, targets)
     assert loss.shape == ()
     grad_local, grad_total = torch.autograd.grad(
@@ -87,7 +88,7 @@ def test_polar_tensor_axes_and_frame_selection() -> None:
         "polarizability",
     }
     local = (
-        torch.arange(54, dtype=torch.float64, device=DEVICE)
+        torch.arange(54, dtype=torch.float64, device=default_device())
         .reshape(3, 2, 3, 3)
         .requires_grad_()
     )
@@ -130,7 +131,7 @@ def test_large_tensor_counts(dtype: torch.dtype) -> None:
     """Accumulate counts above the half-precision finite range."""
     natoms = 65537
     loss = TensorLoss("dipole", 3, "dipole", pref=1.0, pref_atomic=1.0)
-    mask = torch.ones((1, natoms), dtype=dtype, device=DEVICE)
+    mask = torch.ones((1, natoms), dtype=dtype, device=default_device())
     pred = {
         "dipole": (300 * mask[..., None]).expand(-1, -1, 3),
         "global_dipole": mask[:, :3],

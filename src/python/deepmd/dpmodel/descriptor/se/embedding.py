@@ -20,10 +20,6 @@ import array_api_compat
 import numpy as np
 import torch
 
-from deepmd.dpmodel.compression.records import (
-    load_splines,
-    spline_variables,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -596,7 +592,7 @@ class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
             },
         }
         if self.compress:
-            data["compress"] = {"@variables": spline_variables(self)}
+            data["compress"] = self._serialize_compression()
         return data
 
     @classmethod
@@ -614,8 +610,7 @@ class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
         obj.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
         obj.embeddings = NetworkCollection.deserialize(embeddings)
         if compress is not None:
-            load_splines(obj, compress["@variables"])
-            obj.compress = True
+            obj._restore_compression(compress)
         return obj
 
     @classmethod

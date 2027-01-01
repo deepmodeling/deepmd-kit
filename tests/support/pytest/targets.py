@@ -45,19 +45,32 @@ def mps_target(monkeypatch: pytest.MonkeyPatch) -> torch.device:
 
 
 @pytest.fixture
-def nvidia_target(monkeypatch: pytest.MonkeyPatch) -> Iterator[torch.device]:
+def cpu_policy(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Select the CPU before resolving the process device for a host-only test."""
+    from deepmd.tensors.device import (
+        default_device,
+    )
+
+    monkeypatch.setenv("DEVICE", "cpu")
+    default_device.cache_clear()
+    try:
+        yield
+    finally:
+        default_device.cache_clear()
+
+
+@pytest.fixture
+def nvidia_target(
+    monkeypatch: pytest.MonkeyPatch, cpu_policy: None
+) -> Iterator[torch.device]:
     """Trace host tensors under the NVIDIA export policy without launching kernels."""
     import torch
 
     from deepmd.dpmodel.nn.state.parameters import (
         parameter_placement,
     )
-    from deepmd.execution.runtime import (
-        env,
-    )
 
     host = torch.device("cpu")
-    monkeypatch.setattr(env, "DEVICE", host)
     monkeypatch.setattr(torch.version, "cuda", "12.0")
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)

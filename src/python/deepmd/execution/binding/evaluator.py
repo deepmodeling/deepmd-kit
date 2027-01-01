@@ -27,6 +27,9 @@ from deepmd.execution.response.request import (
     Requirements,
     requirements,
 )
+from deepmd.tensors.dtypes import (
+    interface_dtype,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -609,11 +612,9 @@ def resolve_equations(
             ),
         )
     if selected.neighborhood is not None and target.geometry_dtype is None:
-        from deepmd.execution.runtime.env import (
-            GLOBAL_PT_FLOAT_PRECISION,
-        )
+        import torch
 
-        target = replace(target, geometry_dtype=GLOBAL_PT_FLOAT_PRECISION)
+        target = replace(target, geometry_dtype=interface_dtype(torch))
     if target.device.type == "mps":
         _check_precision(model, selected, target)
     if needs.atom_virial is not None and (

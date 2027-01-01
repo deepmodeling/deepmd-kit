@@ -15,8 +15,8 @@ from deepmd.config.task_names import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.properties.frame import (
     PropertyLoss,
@@ -45,19 +45,19 @@ def test_intensive_property_requires_contributing_sites() -> None:
     config["fitting_net"].update(
         type="property", property_name="gap", task_dim=1, intensive=True
     )
-    model = build(normalize_model(config)).to(DEVICE)
+    model = build(normalize_model(config)).to(default_device())
     objective = PropertyLoss.from_config(
         model, 1.0, loss_func="rmse", metric=["mae", "rmse", "mape"]
     )
     task = TrainingTask(DEFAULT_TASK_KEY, model, objective)
     module = TrainingObjective({task.key: task})
-    types = torch.tensor([[0, 1], [1, 1]], device=DEVICE)
-    coord = torch.zeros((2, 2, 3), device=DEVICE, dtype=torch.float64)
+    types = torch.tensor([[0, 1], [1, 1]], device=default_device())
+    coord = torch.zeros((2, 2, 3), device=default_device(), dtype=torch.float64)
     coord[:, 1, 0] = 1
     evaluate = execution.bind(
         model,
         execution.Request(("gap",), parameter_gradients=("gap",)),
-        execution.Target(DEVICE),
+        execution.Target(default_device()),
     )
     prediction = evaluate(AtomicFrames(coord, types))["gap"]
     target = prediction.detach().clone()
@@ -95,7 +95,7 @@ def test_property_scale() -> None:
     """Property names cannot supply an implicit objective scale."""
 
     def tensor(values: list) -> torch.Tensor:
-        return torch.tensor(values, dtype=torch.float64, device=DEVICE)
+        return torch.tensor(values, dtype=torch.float64, device=default_device())
 
     pred = tensor([[8, 12], [2, 2], [np.nan, np.nan]]).requires_grad_()
     model = {
@@ -128,7 +128,9 @@ def test_property_scale() -> None:
 
 def test_extensive_property_at_exact_fit() -> None:
     """Per-atom normalization preserves a zero mixed-precision residual."""
-    pred = torch.ones((1, 1), dtype=torch.float32, device=DEVICE, requires_grad=True)
+    pred = torch.ones(
+        (1, 1), dtype=torch.float32, device=default_device(), requires_grad=True
+    )
     target = pred.detach().double()
     loss = PropertyLoss(1, "gap", loss_func="mae")
     value, metrics = loss(1.0, 3, {"gap": pred}, {"gap": target})
@@ -155,15 +157,15 @@ def test_property_mape_denominator(dtype: type[np.floating]) -> None:
     intensive.validate_batch(batch)
 
     # A wider prediction must not change the denominator of the adjacent label.
-    label = torch.as_tensor(batch["gap"], device=DEVICE)
-    mask = torch.as_tensor(batch["atype"] >= 0, device=DEVICE)
+    label = torch.as_tensor(batch["gap"], device=default_device())
+    mask = torch.as_tensor(batch["atype"] >= 0, device=default_device())
     value, _ = extensive(
         1.0,
         2,
         {"gap": torch.zeros_like(label, dtype=torch.float64), "mask": mask},
         {
             "gap": label,
-            "frame_mask": torch.as_tensor(batch["frame_mask"], device=DEVICE),
+            "frame_mask": torch.as_tensor(batch["frame_mask"], device=default_device()),
         },
     )
     assert value.item() == pytest.approx(abs(adjacent / (adjacent + dtype(0.001))))
@@ -174,9 +176,12 @@ def test_property_mape_half_precision() -> None:
     loss = PropertyLoss(1, "gap", loss_func="mape", intensive=True)
     label = np.array([[-0.001]], dtype=np.float16)
     loss.validate_batch({"gap": label})
-    prediction = torch.zeros((1, 1), device=DEVICE, requires_grad=True)
+    prediction = torch.zeros((1, 1), device=default_device(), requires_grad=True)
     value, _ = loss(
-        1.0, 1, {"gap": prediction}, {"gap": torch.as_tensor(label, device=DEVICE)}
+        1.0,
+        1,
+        {"gap": prediction},
+        {"gap": torch.as_tensor(label, device=default_device())},
     )
     value.backward()
     assert torch.isfinite(value) and torch.isfinite(prediction.grad).all()
@@ -205,7 +210,7 @@ def test_intensive_property_reports_unscaled_errors(
         out_std=[2, 1],
     )
     prediction = torch.tensor(
-        [[2.0, 4.0]], dtype=torch.float64, device=DEVICE, requires_grad=True
+        [[2.0, 4.0]], dtype=torch.float64, device=default_device(), requires_grad=True
     )
     label = {"gap": prediction.new_tensor([[1.0, 2.0]])}
 

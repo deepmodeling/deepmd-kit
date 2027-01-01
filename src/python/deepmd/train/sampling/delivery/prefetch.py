@@ -17,14 +17,14 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     ContactClamp,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.env import (
-    GLOBAL_PT_FLOAT_PRECISION,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.sampling.delivery.batch import (
     Batch,
@@ -61,7 +61,7 @@ class BatchPrefetch:
         self.evaluate = evaluate
         self._validate_batch = validate_batch
         self._planner = _BatchPlanner(evaluate.model)
-        self._stream = torch.cuda.Stream(device=env.DEVICE)
+        self._stream = torch.cuda.Stream(device=default_device())
         self._worker = ThreadPoolExecutor(max_workers=1)
         self._pending: (
             tuple[
@@ -90,7 +90,7 @@ class BatchPrefetch:
         return self._busy_steps >= 8
 
     def mark_backward(self) -> None:
-        self._backward_done.record(torch.cuda.current_stream(env.DEVICE))
+        self._backward_done.record(torch.cuda.current_stream(self._stream.device))
         self._planner.observe()
 
     def observe_overlap(self) -> None:
@@ -101,7 +101,7 @@ class BatchPrefetch:
 
     def submit(self) -> None:
         """Order reads of immutable graph configuration after initialization."""
-        self._stream.wait_stream(torch.cuda.current_stream(env.DEVICE))
+        self._stream.wait_stream(torch.cuda.current_stream(self._stream.device))
         decoded = self._worker.submit(self._decode)
         self._pending = decoded, self._worker.submit(self._stage, decoded)
 
@@ -121,7 +121,10 @@ class BatchPrefetch:
         if normalized is None or not self._planner.can_stage(normalized):
             return None
         try:
-            with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
+            with (
+                torch.cuda.device(self._stream.device),
+                torch.cuda.stream(self._stream),
+            ):
                 batch = to_device(normalized, asynchronous=True)
                 batch.inputs["prepared_batch"] = batch.geometry(self.evaluate)
                 return batch, self._stream.record_event()
@@ -145,7 +148,7 @@ class BatchPrefetch:
         if result is None:
             return to_device(normalized)
         batch, event = result
-        stream = torch.cuda.current_stream(env.DEVICE)
+        stream = torch.cuda.current_stream(self._stream.device)
         stream.wait_event(event)
         graph = batch.inputs.get("prepared_batch")
         if graph is not None:
@@ -175,7 +178,8 @@ class _BatchPlanner:
         self._node_bytes = sum(
             p.shape[-1] * p.element_size() for p in model.parameters() if p.ndim >= 2
         )
-        self._edge_bytes = 2 * 8 + 3 * GLOBAL_PT_FLOAT_PRECISION.itemsize + 1
+        input_dtype = get_xp_precision(torch, "default")
+        self._edge_bytes = 2 * 8 + 3 * input_dtype.itemsize + 1
         if any(isinstance(m, ContactClamp) for m in model.modules()):
             self._edge_bytes += 3 * 8
         self._scale = 1.0
@@ -211,14 +215,15 @@ class _BatchPlanner:
         )
         self._steps += 1
         if self._sample:
-            stats = torch.cuda.memory_stats_as_nested_dict(env.DEVICE)
+            device = default_device()
+            stats = torch.cuda.memory_stats_as_nested_dict(device)
             allocated = stats["allocated_bytes"]["all"]
             self._base = allocated["current"]
             self._allocated = allocated["allocated"]
             self._peak = allocated["peak"]
-            free, total = torch.cuda.mem_get_info(env.DEVICE)
+            free, total = torch.cuda.mem_get_info(device)
             reserved = stats["reserved_bytes"]["all"]["current"]
-            limit = int(total * torch.cuda.get_per_process_memory_fraction(env.DEVICE))
+            limit = int(total * torch.cuda.get_per_process_memory_fraction(device))
             self._budget = min(free + reserved, limit) - self._base
             self._profiled_work = self._work
 
@@ -226,7 +231,7 @@ class _BatchPlanner:
         """Learn from full batches without resetting the user's peak counters."""
         if not self._sample:
             return
-        stats = torch.cuda.memory_stats_as_nested_dict(env.DEVICE)
+        stats = torch.cuda.memory_stats_as_nested_dict(default_device())
         allocated = stats["allocated_bytes"]["all"]
         peak = allocated["peak"]
         if self._steps == 1 or peak > self._peak:

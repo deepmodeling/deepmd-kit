@@ -19,12 +19,12 @@ from deepmd.atomistic.frames import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.infer import (
     evaluate_dataset,
     open_session,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.properties.population import (
     PopulationLoss,
@@ -62,7 +62,7 @@ RECORD = json.loads((ROOT / "reference.json").read_text())
 @pytest.fixture
 def model() -> DPModel:
     """Construct the two-channel model with fixed weights."""
-    return reference_model(RECORD, device=env.DEVICE)
+    return reference_model(RECORD, device=default_device())
 
 
 def _data(model: DPModel) -> DeepmdData:

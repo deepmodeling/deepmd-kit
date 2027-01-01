@@ -35,6 +35,12 @@ from deepmd.data.reading.fields import (
     DataRequirementItem,
     batch_find_flag,
 )
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
+from deepmd.tensors.device import (
+    default_device,
+)
 from deepmd.train.sampling.delivery.fields import (
     _SELECTION_KEYS,
     _is_model_input,
@@ -83,10 +89,8 @@ def to_device(batch: dict[str, Any], *, asynchronous: bool = False) -> Batch:
     """Transfer a normalized batch, preserving integer types and optional inputs."""
     import torch
 
-    from deepmd.execution.runtime import (
-        env,
-    )
-
+    device = default_device()
+    input_dtype = get_xp_precision(torch, "default")
     inputs, labels = split_batch(batch)
     for fields in (inputs, labels):
         for key, value in fields.items():
@@ -101,13 +105,13 @@ def to_device(batch: dict[str, Any], *, asynchronous: bool = False) -> Batch:
             # Readers already resolve each label's precision. In particular,
             # total energies retain float64 with a float32 model interface.
             dtype = (
-                env.GLOBAL_PT_FLOAT_PRECISION
+                input_dtype
                 if fields is inputs and tensor.is_floating_point()
                 else tensor.dtype
             )
             if asynchronous:
                 tensor = tensor.pin_memory()
-            fields[key] = tensor.to(env.DEVICE, dtype=dtype, non_blocking=True)
+            fields[key] = tensor.to(device, dtype=dtype, non_blocking=True)
     return Batch(inputs, labels)
 
 

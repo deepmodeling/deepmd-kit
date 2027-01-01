@@ -85,7 +85,7 @@ if TYPE_CHECKING:
     from deepmd.execution.binding.executor import (
         ModelExecutor,
     )
-    from deepmd.execution.runtime.policy import (
+    from deepmd.execution.runtime.precision import (
         ValidationPolicy,
     )
     from deepmd.train.loss.supervision.definition import (
@@ -137,11 +137,11 @@ class TrainingBindings:
 
 
 def _validation_defaults() -> ValidationPolicy:
-    from deepmd.execution.runtime.policy import (
+    from deepmd.execution.runtime.precision import (
         ValidationPolicy,
     )
 
-    return ValidationPolicy.from_config({}, enable_compile=False)
+    return ValidationPolicy()
 
 
 @dataclass(eq=False)

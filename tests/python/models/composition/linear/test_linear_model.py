@@ -43,11 +43,14 @@ from deepmd.execution.geometry.candidates import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
+)
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 from deepmd.train.prepare.neighbors import DeviceUpdateSel as UpdateSel
 from tests.cases.data.periodic import (
@@ -80,7 +83,7 @@ from tests.support.deployment.artifacts.responses import (
 
 class TestLinearModel(unittest.TestCase):
     def setUp(self) -> None:
-        self.device = env.DEVICE
+        self.device = default_device()
         self.type_map = ["foo", "bar"]
 
     def _make_model(self, weights: str | list[float] = "mean") -> LinearEnergyModel:
@@ -175,7 +178,7 @@ class TestLinearEnerWeights(unittest.TestCase):
     """Compare composed energies and derivatives with independent predictions."""
 
     def setUp(self) -> None:
-        self.device = env.DEVICE
+        self.device = default_device()
 
     def test_weighted_predictions(self) -> None:
         coord, atype, box = periodic_geometry([0, 0, 0, 1, 1, 1], self.device, seed=20)
@@ -322,9 +325,7 @@ class TestLinearEnerWeights(unittest.TestCase):
             weights="sum",
         )
         model.to(self.device).eval()
-        coord = torch.zeros(
-            (1, 6, 3), device=self.device, dtype=env.GLOBAL_PT_FLOAT_PRECISION
-        )
+        coord = torch.zeros((1, 6, 3), device=self.device, dtype=interface_dtype(torch))
         coord[0, :, 0] = coord.new_tensor([0.0, 0.625, 0.875, 1.0, 1.125, 1.25])
         atype = torch.tensor([[0, 1, 2, 0, 0, 2]], device=self.device)
         # The central O selects H, B, O, O. Removing H leaves B, O, O.
@@ -380,9 +381,7 @@ class TestLinearEnerWeights(unittest.TestCase):
             local.atomic_model.ranked_edge_precision(),
         )
 
-        coord = torch.zeros(
-            (1, 4, 3), device=self.device, dtype=env.GLOBAL_PT_FLOAT_PRECISION
-        )
+        coord = torch.zeros((1, 4, 3), device=self.device, dtype=interface_dtype(torch))
         coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 2.25, 3.25])
         types = torch.tensor([[0, 1, 0, 1]], device=self.device)
         whole = forward_graph(molecule, coord, types)

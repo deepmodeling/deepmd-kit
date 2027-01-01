@@ -17,11 +17,11 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.kernels.dpa4c.profile import (
     supports_compression_profile,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.spin import (
     tetrahedral_spin_configurations,
@@ -55,20 +55,22 @@ def test_native_spin_graph_without_edges(
         descriptor.spin.spin_gate.fill_(1.0)
     dtype = getattr(torch, precision)
     graph = NeighborGraph(
-        n_node=torch.tensor([node_count], dtype=torch.int64, device=env.DEVICE),
-        n_local=torch.tensor([node_count], dtype=torch.int64, device=env.DEVICE),
-        edge_index=torch.empty((2, 0), dtype=torch.int64, device=env.DEVICE),
-        edge_vec=torch.empty((0, 3), dtype=dtype, device=env.DEVICE),
-        edge_mask=torch.empty((0,), dtype=torch.bool, device=env.DEVICE),
+        n_node=torch.tensor([node_count], dtype=torch.int64, device=default_device()),
+        n_local=torch.tensor([node_count], dtype=torch.int64, device=default_device()),
+        edge_index=torch.empty((2, 0), dtype=torch.int64, device=default_device()),
+        edge_vec=torch.empty((0, 3), dtype=dtype, device=default_device()),
+        edge_mask=torch.empty((0,), dtype=torch.bool, device=default_device()),
     )
     spin = (
-        torch.tensor([[1.0, -2.0, 0.5]] * node_count, dtype=dtype, device=env.DEVICE)
+        torch.tensor(
+            [[1.0, -2.0, 0.5]] * node_count, dtype=dtype, device=default_device()
+        )
         .reshape(node_count, 3)
         .requires_grad_()
     )
     features = descriptor.call_graph(
         graph,
-        torch.arange(node_count, dtype=torch.int64, device=env.DEVICE) % 2,
+        torch.arange(node_count, dtype=torch.int64, device=default_device()) % 2,
         spin=spin,
     )
     output, rot_mat = features.invariant, features.rot_mat
@@ -91,7 +93,7 @@ def test_native_spin_graph_without_edges(
 
 def test_closed_gate_still_receives_a_gradient() -> None:
     """The gate multiplies the invariants linearly so it can open at zero."""
-    descriptor = DescrptDPA4C(**SPIN_CONFIG).to(env.DEVICE)
+    descriptor = DescrptDPA4C(**SPIN_CONFIG).to(default_device())
     assert float(descriptor.spin.spin_gate.detach()) == 0.0
     graph, atype, spin = spin_cluster(seed=7)
     output = descriptor.call_graph(graph, atype, spin=spin).invariant
@@ -105,15 +107,19 @@ def spin_cluster(seed: int) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
     """Draw positions and moments on the CPU for reproducible device inputs."""
     generator = torch.Generator().manual_seed(seed)
     coord = torch.randn(1, 6, 3, dtype=torch.float64, generator=generator) * 1.4
-    atype = torch.tensor([[0, 1, 0, 1, 0, 1]], dtype=torch.long, device=env.DEVICE)
+    atype = torch.tensor(
+        [[0, 1, 0, 1, 0, 1]], dtype=torch.long, device=default_device()
+    )
     spin = torch.randn(6, 3, dtype=torch.float64, generator=generator)
-    graph = build_neighbor_graph(coord.to(env.DEVICE), atype, None, SPIN_CONFIG["rcut"])
-    return graph, atype.reshape(-1), spin.to(env.DEVICE)
+    graph = build_neighbor_graph(
+        coord.to(default_device()), atype, None, SPIN_CONFIG["rcut"]
+    )
+    return graph, atype.reshape(-1), spin.to(default_device())
 
 
 class TestSpinGradients:
     def setup_method(self) -> None:
-        self.descriptor = DescrptDPA4C(**SPIN_CONFIG).to(env.DEVICE).eval()
+        self.descriptor = DescrptDPA4C(**SPIN_CONFIG).to(default_device()).eval()
         with torch.no_grad():
             self.descriptor.spin.spin_gate.fill_(1.0)
         self.graph, self.flat_atype, self.spin = spin_cluster(seed=5)
@@ -194,26 +200,26 @@ class TestSpinGradients:
 def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:
     descriptor = DescrptDPA4C(
         **{**SPIN_CONFIG, "ntypes": 1, "use_spin": [True]}, spin_mode="exchange"
-    ).to(env.DEVICE)
+    ).to(default_device())
     with torch.no_grad():
         descriptor.spin.spin_gate.fill_(1.0)
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.3], [0.1, 1.1, -0.4]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.zeros((1, 3), dtype=torch.int64, device=env.DEVICE)
+    atype = torch.zeros((1, 3), dtype=torch.int64, device=default_device())
     graph = build_neighbor_graph(coord, atype, None, descriptor.get_rcut())
     spin = torch.tensor(
         [[0.3, 0.4, 0.5], [-0.5, 0.1, 0.6], [0.2, -0.3, 0.1]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     rotation = torch.tensor(
         [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
     output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
     gradient = torch.autograd.grad(output.sum(), spin)[0]

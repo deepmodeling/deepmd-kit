@@ -12,8 +12,8 @@ import torch
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -33,7 +33,7 @@ def _fitting(**kwargs: Any) -> InvarFitting:
         precision="float64",
         seed=GLOBAL_SEED,
         **kwargs,
-    ).to(DEVICE)
+    ).to(default_device())
     if head.dim_case_embd:
         head.set_case_embd(1)
     return head
@@ -41,10 +41,14 @@ def _fitting(**kwargs: Any) -> InvarFitting:
 
 @pytest.fixture
 def inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
-    features = torch.randn(2, 5, 8, generator=rng, dtype=torch.float64, device=DEVICE)
-    types = torch.tensor([[0, 1, 2, 2, 1], [1, 0, 2, 0, 1]], device=DEVICE)
-    vacuum = torch.randn(3, 8, generator=rng, dtype=torch.float64, device=DEVICE)
+    rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
+    features = torch.randn(
+        2, 5, 8, generator=rng, dtype=torch.float64, device=default_device()
+    )
+    types = torch.tensor([[0, 1, 2, 2, 1], [1, 0, 2, 0, 1]], device=default_device())
+    vacuum = torch.randn(
+        3, 8, generator=rng, dtype=torch.float64, device=default_device()
+    )
     return features, types, vacuum
 
 
@@ -81,7 +85,7 @@ def test_conditioned_reference(
         use_aparam_as_mask=mask,
     )
     plain = InvarFitting.deserialize({**head.serialize(), "vacuum_ref": False}).to(
-        DEVICE
+        default_device()
     )
     frame = features[:, 0, :nfp] if nfp else None
     site = features[..., -nap:] if nap else None
@@ -150,7 +154,7 @@ def test_fold_conditioned_reference(
     torch.testing.assert_close(
         head(features, types, aparam=site)["energy"], expected, rtol=1e-10, atol=1e-10
     )
-    restored = InvarFitting.deserialize(head.serialize()).to(DEVICE)
+    restored = InvarFitting.deserialize(head.serialize()).to(default_device())
     assert restored.needs_vacuum_descriptor()
     actual = restored(features, types, aparam=site, vacuum_descriptor=table)["energy"]
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)

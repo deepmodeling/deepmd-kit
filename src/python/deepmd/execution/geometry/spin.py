@@ -52,9 +52,6 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.response.edges import (
     bind_edge_geometry,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.method import (
     pad_frames,
 )
@@ -260,6 +257,7 @@ def build_site_batch(
         coord, atype, spin = pad_frames(coord, atype, n_node, spin)
     offset = model.virtual_displacement(spin.detach(), atype, model.virtual_scale_mask)
     atomic = model.atomic_model
+    precision = atomic.ranked_edge_precision()
     graph, types = rank_site_graph(
         coord,
         atype,
@@ -269,7 +267,9 @@ def build_site_batch(
         limit=atomic.get_nsel(),
         pair_excl=atomic.pair_excl,
         coord_dtype=coord.dtype,
-        edge_dtype=env.PRECISION_DICT.get(atomic.ranked_edge_precision()),
+        edge_dtype=get_xp_precision(torch, precision)
+        if precision is not None
+        else None,
         box=box,
         method=method,
         with_csr=with_csr,

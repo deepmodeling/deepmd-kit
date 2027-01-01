@@ -25,8 +25,8 @@ from deepmd.dpmodel.fitting.heads.polarizability import (
 from deepmd.dpmodel.fitting.heads.property import (
     PropertyFittingNet,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -62,22 +62,22 @@ def test_fitting_roundtrip_and_gradient(
             seed=GLOBAL_SEED,
             **options,
         )
-        .to(DEVICE)
+        .to(default_device())
         .eval()
     )
     data = model.serialize()
     assert data["type"] == kind
-    restored = fitting.deserialize(data).to(DEVICE).eval()
-    generator = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    restored = fitting.deserialize(data).to(default_device()).eval()
+    generator = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
 
     def sample(*shape: int) -> torch.Tensor:
         return torch.randn(
-            *shape, generator=generator, dtype=torch.float64, device=DEVICE
+            *shape, generator=generator, dtype=torch.float64, device=default_device()
         )
 
     inputs = (
         sample(2, 3, 12),
-        torch.tensor([[0, 0, 1], [1, 0, 0]], device=DEVICE),
+        torch.tensor([[0, 0, 1], [1, 0, 0]], device=default_device()),
         sample(2, 3, 4, 3) if "embedding_width" in options else None,
         sample(2, 3),
         sample(2, 3, 4),
@@ -142,22 +142,24 @@ def test_fitting_roundtrip_and_gradient(
 @pytest.mark.parametrize("mixed", [True, False], ids=["shared", "per-element"])
 def test_element_order_and_exclusions(head: type, key: str, mixed: bool) -> None:
     """Reordering sites or element rows preserves biases and exclusions."""
-    fitting = make_fitting(head, ["O", "H"], 5, mixed, 4).to(DEVICE)
-    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    fitting = make_fitting(head, ["O", "H"], 5, mixed, 4).to(default_device())
+    rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
     fitting.bias_atom_e.uniform_(generator=rng)
-    types = torch.tensor([0, 0, 1], device=DEVICE)
-    order = torch.tensor([2, 0, 1], device=DEVICE)
+    types = torch.tensor([0, 0, 1], device=default_device())
+    order = torch.tensor([2, 0, 1], device=default_device())
     types = torch.stack((types, types[order]))
 
     def features(*shape: int) -> torch.Tensor:
-        data = torch.randn(3, *shape, generator=rng, dtype=torch.float64, device=DEVICE)
+        data = torch.randn(
+            3, *shape, generator=rng, dtype=torch.float64, device=default_device()
+        )
         return torch.stack((data, data[order]))
 
     descriptor, basis = features(5), features(4, 3)
     expected = fitting(descriptor, types, gr=basis)[key]
     assert torch.isfinite(expected).all()
     torch.testing.assert_close(expected[1], expected[0, order], rtol=1e-7, atol=0)
-    restored = head.deserialize(fitting.serialize()).to(DEVICE)
+    restored = head.deserialize(fitting.serialize()).to(default_device())
     torch.testing.assert_close(
         restored(descriptor, types, gr=basis)[key], expected, rtol=1e-7, atol=0
     )
@@ -194,16 +196,16 @@ def test_polar_scale_and_shift() -> None:
         scale=[1.5, 0.25],
         shift_diag=True,
         seed=20260717,
-    ).to(DEVICE)
+    ).to(default_device())
     features = torch.tensor(
-        [[[2.0, 3.0], [5.0, 7.0]]], dtype=torch.float64, device=DEVICE
+        [[[2.0, 3.0], [5.0, 7.0]]], dtype=torch.float64, device=default_device()
     )
-    types = torch.tensor([[0, 1]], device=DEVICE)
+    types = torch.tensor([[0, 1]], device=default_device())
     basis = features.new_tensor([[[[1, 1, 0], [0, 1, 0]], [[0, 1, 0], [0, 0, 1]]]])
     with torch.no_grad():
         fitting.constant_matrix.copy_(features.new_tensor([0.75, -0.5]))
         layer = fitting.nets[0][0]
-        layer.w.copy_(torch.eye(2, dtype=features.dtype, device=DEVICE))
+        layer.w.copy_(torch.eye(2, dtype=features.dtype, device=default_device()))
         layer.b.zero_()
     actual = fitting(features, types, gr=basis)["polarizability"]
     # With an identity projection each feature multiplies one basis outer product.
@@ -220,7 +222,9 @@ def test_polar_scale_and_shift() -> None:
 
     value = torch.zeros_like(actual, dtype=torch.float32)
     bias = (
-        torch.eye(3, dtype=value.dtype, device=DEVICE).repeat(2, 1, 1).requires_grad_()
+        torch.eye(3, dtype=value.dtype, device=default_device())
+        .repeat(2, 1, 1)
+        .requires_grad_()
     )
     calibrated = fitting.calibrate_output(value, types, bias, bias)
     torch.testing.assert_close(calibrated, bias[None] * scale.float())

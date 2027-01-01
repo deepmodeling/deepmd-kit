@@ -22,13 +22,13 @@ from deepmd.atomistic.frames import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.infer import (
     Session,
     evaluate_dataset,
     open_session,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.properties.grid_density import (
     GridDensityLoss,
@@ -80,7 +80,7 @@ def training_sample() -> GridSample:
     """Estimate the environment moments from both frames in file order."""
     import torch
 
-    model = reference_model(RECORD, device=env.DEVICE)
+    model = reference_model(RECORD, device=default_device())
     data = _data()
     data.add_data_requirements(get_additional_data_requirement(model))
     data.add_data_requirements(GridDensityLoss().label_requirement)
@@ -286,7 +286,7 @@ def test_grid_stat_cache(
         model.compute_or_load_stat(lambda: [atoms], path)
     check_stats(model)
 
-    restored = reference_model(RECORD, device=env.DEVICE)
+    restored = reference_model(RECORD, device=default_device())
     repaired = target.read_bytes()
     with open_stat_file(read) as path:
         restored.compute_or_load_stat(

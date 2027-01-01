@@ -29,11 +29,11 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     _batch,
@@ -190,8 +190,8 @@ def test_coordinate_evaluation_matches_pair_graph(
     if source == "charge_spin":
         long_range.fold_charge_state([2.0, 1.0])
     rng = np.random.default_rng(7)
-    n_node = torch.tensor([9, 6], device=env.DEVICE)
-    node_mask = torch.ones(17, dtype=torch.bool, device=env.DEVICE)
+    n_node = torch.tensor([9, 6], device=default_device())
+    node_mask = torch.ones(17, dtype=torch.bool, device=default_device())
     node_mask[4] = False
     node_mask[15:] = False
     coord = _tensor(rng.uniform(0.0, 6.0, (17, 3)))
@@ -241,7 +241,7 @@ def test_trace_samples_give_every_axis_its_own_length(grid_mode: str) -> None:
         n_node,
         n_pair,
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         nframes=nframes,
     )
     lengths = {("", "frame"): nframes, ("", "node"): n_node}
@@ -518,7 +518,7 @@ def test_compiled_pme_hessian() -> None:
         _tensor(box * 1.5),
     )
     parameters = tuple(model.atomic_model.long_range.parameters())
-    with MatmulPrecisionPolicy(False, device=env.DEVICE).projected("exact"):
+    with MatmulPrecisionPolicy(False, device=default_device()).projected("exact"):
         reference = forward_graph(model, *inputs, compute_hessian=True)["hessian"]
         actual = forward_graph(model, *inputs, compute_hessian=True, executor=runner)[
             "hessian"

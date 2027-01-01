@@ -7,11 +7,11 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     graph_from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.vacuum.inputs import (
     make_model,
@@ -23,9 +23,11 @@ def test_cartesian_node_features(kind: str) -> None:
     """Requesting final vectors preserves scalar features under rigid rotation."""
     descriptor = make_model(kind).descriptor.eval()
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.2, 0.3, -0.6]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.2, 0.3, -0.6]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
     graph, types = graph_from_dense_quartet(
         coord, atype, atype.new_tensor([[[1], [0]]]), None
     )

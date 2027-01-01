@@ -28,8 +28,8 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.tensors.segments import (
     segment_sum,
@@ -144,7 +144,7 @@ def test_vector_only_readout() -> None:
 def short_range() -> DPAtomicModel:
     config = _config("les")
     config.pop("long_range")
-    return build(config).to(env.DEVICE).eval().atomic_model
+    return build(config).to(default_device()).eval().atomic_model
 
 
 def test_long_range_component_requirements(short_range: DPAtomicModel) -> None:
@@ -254,7 +254,7 @@ def test_long_range_atomic_output_shape(short_range: DPAtomicModel) -> None:
         short_range.fitting_net,
         ["A", "B"],
         long_range=_ContractLongRange(bad_shape=True),
-    ).to(env.DEVICE)
+    ).to(default_device())
     assert valid.requires_full_neighbors()
     assert not valid.supports_ranked_neighbors()
     assert not valid.supports_edge_parallel()
@@ -288,9 +288,11 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
         config["descriptor"].update(random_gamma=False)
     config["fitting_net"].update(precision="float64", vacuum_ref=True)
 
-    short_range = build(config).to(env.DEVICE).eval()
+    short_range = build(config).to(default_device()).eval()
     sr_bias = short_range.atomic_model.out_bias.clone()
-    sr_bias[0, :, 0] = torch.tensor([-3.0, 0.5], dtype=torch.float64, device=env.DEVICE)
+    sr_bias[0, :, 0] = torch.tensor(
+        [-3.0, 0.5], dtype=torch.float64, device=default_device()
+    )
     short_range.atomic_model.set_out_bias(sr_bias)
 
     coord_np = np.random.default_rng(42).uniform(0.0, 2.5, (1, 3, 3))
@@ -320,9 +322,9 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
         type_map=["O", "H"],
         preset_out_bias=short_range.atomic_model.preset_out_bias,
         long_range=_ContractLongRange(l1=True),
-    ).to(env.DEVICE)
+    ).to(default_device())
     atomic.set_out_bias(sr_bias.clone())
-    model = EnergyModel(atomic_model_=atomic).to(env.DEVICE).eval()
+    model = EnergyModel(atomic_model_=atomic).to(default_device()).eval()
 
     out = forward_graph(model, coord, atype, do_atomic_virial=True)
     assert (out["energy"] - sr_out["energy"]).abs().item() > 1e-4
@@ -333,7 +335,7 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
     )
     torch.testing.assert_close(
         isolated["energy"].reshape(()),
-        torch.tensor(-3.0, dtype=torch.float64, device=env.DEVICE),
+        torch.tensor(-3.0, dtype=torch.float64, device=default_device()),
         rtol=0,
         atol=1e-12,
     )

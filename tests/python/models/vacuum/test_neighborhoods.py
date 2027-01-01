@@ -18,12 +18,12 @@ from deepmd.dpmodel.descriptor.representation.features import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
     graph_from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.vacuum.inputs import (
     BIAS,
@@ -42,20 +42,20 @@ def bounded_reference(
     the supplied slots directly.
     """
     dtype = model.fitting_net.bias_atom_e.dtype
-    coord = torch.zeros((2, 1, 3), dtype=dtype, device=env.DEVICE)
-    atype = torch.arange(2, dtype=torch.int64, device=env.DEVICE).reshape(2, 1)
-    nlist = torch.full((2, 1, 2), -1, dtype=torch.int64, device=env.DEVICE)
-    mapping = torch.zeros((2, 1), dtype=torch.int64, device=env.DEVICE)
+    coord = torch.zeros((2, 1, 3), dtype=dtype, device=default_device())
+    atype = torch.arange(2, dtype=torch.int64, device=default_device()).reshape(2, 1)
+    nlist = torch.full((2, 1, 2), -1, dtype=torch.int64, device=default_device())
+    mapping = torch.zeros((2, 1), dtype=torch.int64, device=default_device())
     graph, flat_atype = graph_from_dense_quartet(coord, atype, nlist, mapping)
     # Neutral O and H atoms have two and one unpaired electrons, respectively.
     conditions = {}
     if model.add_chg_spin_ebd:
         conditions["charge_spin"] = torch.tensor(
-            [[0, 3], [0, 2]], dtype=dtype, device=env.DEVICE
+            [[0, 3], [0, 2]], dtype=dtype, device=default_device()
         )
     if model.add_spin_ebd:
         conditions["spin"] = torch.tensor(
-            [[0, 0, 2], [0, 0, 1]], dtype=dtype, device=env.DEVICE
+            [[0, 0, 2], [0, 0, 1]], dtype=dtype, device=default_device()
         )
     descriptor = model.descriptor
     expected = descriptor.call_graph(
@@ -116,8 +116,10 @@ def test_empty_and_masked_edges_preserve_conditions(kind: str) -> None:
         graph = dataclasses.replace(
             dense_graph,
             edge_index=atype.new_tensor([[1], [0]]).expand(2, nedges),
-            edge_vec=torch.ones((nedges, 3), dtype=torch.float64, device=env.DEVICE),
-            edge_mask=torch.zeros(nedges, dtype=torch.bool, device=env.DEVICE),
+            edge_vec=torch.ones(
+                (nedges, 3), dtype=torch.float64, device=default_device()
+            ),
+            edge_mask=torch.zeros(nedges, dtype=torch.bool, device=default_device()),
             destination_order=None,
             destination_row_ptr=None,
             source_order=None,
@@ -137,10 +139,10 @@ def test_dense_forward_keeps_its_own_reference_semantics() -> None:
     """A nonzero vacant-slot contribution cancels on isolated atoms."""
     model = make_model_with_nonzero_mean("dpa1")
     descriptor = model.descriptor
-    coord = torch.zeros((2, 1, 3), dtype=torch.float64, device=env.DEVICE)
-    atype = torch.arange(2, dtype=torch.int64, device=env.DEVICE).reshape(2, 1)
-    nlist = torch.full((2, 1, 2), -1, dtype=torch.int64, device=env.DEVICE)
-    mapping = torch.zeros((2, 1), dtype=torch.int64, device=env.DEVICE)
+    coord = torch.zeros((2, 1, 3), dtype=torch.float64, device=default_device())
+    atype = torch.arange(2, dtype=torch.int64, device=default_device()).reshape(2, 1)
+    nlist = torch.full((2, 1, 2), -1, dtype=torch.int64, device=default_device())
+    mapping = torch.zeros((2, 1), dtype=torch.int64, device=default_device())
     expected = descriptor(coord, atype, nlist, mapping=mapping)[0][:, 0]
     with mock.patch.object(
         descriptor, "call_graph", wraps=descriptor.call_graph
@@ -218,10 +220,10 @@ def test_additive_reference(
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[1, 0, -1]], device=env.DEVICE)
-    nlist = torch.tensor([[[1], [0], [-1]]], device=env.DEVICE)
+    atype = torch.tensor([[1, 0, -1]], device=default_device())
+    nlist = torch.tensor([[[1], [0], [-1]]], device=default_device())
     if kind == "dpa1":
         graph = build_bounded_graph(
             coord,
@@ -235,13 +237,15 @@ def test_additive_reference(
     else:
         graph, types = graph_from_dense_quartet(coord, atype, nlist, None)
     fparam = (
-        torch.tensor([[0.7]], dtype=torch.float64, device=env.DEVICE)
+        torch.tensor([[0.7]], dtype=torch.float64, device=default_device())
         if numb_fparam
         else None
     )
     moments = None
     expected = torch.tensor(
-        [BIAS[1][0] + 3, BIAS[0][0] + 2, 0.0], dtype=torch.float64, device=env.DEVICE
+        [BIAS[1][0] + 3, BIAS[0][0] + 2, 0.0],
+        dtype=torch.float64,
+        device=default_device(),
     )
     if spin:
         if numb_fparam:
@@ -257,7 +261,7 @@ def test_additive_reference(
         moments = torch.tensor(
             [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
         expected[0] = 0.0
         expected[1] += 3**2 - 2**2  # Oxygen's reference moment is two.
@@ -288,9 +292,9 @@ def test_advertised_energy_requires_its_evaluator() -> None:
         pytest.raises(NotImplementedError, match="additive site energies"),
     ):
         model.forward_atomic(
-            torch.zeros((1, 1, 3), dtype=torch.float64, device=env.DEVICE),
-            torch.zeros((1, 1), dtype=torch.int64, device=env.DEVICE),
-            torch.full((1, 1, 2), -1, device=env.DEVICE),
+            torch.zeros((1, 1, 3), dtype=torch.float64, device=default_device()),
+            torch.zeros((1, 1), dtype=torch.int64, device=default_device()),
+            torch.full((1, 1, 2), -1, device=default_device()),
         )
     with mock.patch.object(descriptor, "has_onsite_spin_energy", return_value=True):
         with pytest.raises(NotImplementedError, match="onsite_spin_energy"):
@@ -315,19 +319,25 @@ def test_folding_matches_appended_reference_frames(
     """Folding must match reference nodes carried alongside a real cluster."""
     model = make_model(kind, charge, spin)
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
-    nlist = torch.tensor([[[1, -1], [0, -1]]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
+    nlist = torch.tensor(
+        [[[1, -1], [0, -1]]], dtype=torch.int64, device=default_device()
+    )
     graph, atype = graph_from_dense_quartet(coord, atype, nlist, None)
     conditions = {}
     if charge:
         conditions["charge_spin"] = torch.tensor(
-            [[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE
+            [[1.0, 2.0]], dtype=torch.float64, device=default_device()
         )
     if spin:
         conditions["spin"] = torch.tensor(
-            [[0.2, 0.4, 1.0], [0.0, 0.0, 0.0]], dtype=torch.float64, device=env.DEVICE
+            [[0.2, 0.4, 1.0], [0.0, 0.0, 0.0]],
+            dtype=torch.float64,
+            device=default_device(),
         )
     before = model.forward_atomic_graph(graph, atype, **conditions)["energy"]
     model.fold_vacuum_reference()
@@ -350,9 +360,11 @@ def test_full_graph_uses_ranked_vacuum_reference(
     descriptor = model.descriptor
     assert descriptor.uses_full_neighbors()
     assert not descriptor.supports_graph_vacuum()
-    iso_coord = torch.zeros((2, 1, 3), dtype=torch.float64, device=env.DEVICE)
-    iso_atype = torch.arange(2, dtype=torch.int64, device=env.DEVICE).reshape(2, 1)
-    iso_nlist = torch.full((2, 1, 2), -1, dtype=torch.int64, device=env.DEVICE)
+    iso_coord = torch.zeros((2, 1, 3), dtype=torch.float64, device=default_device())
+    iso_atype = torch.arange(2, dtype=torch.int64, device=default_device()).reshape(
+        2, 1
+    )
+    iso_nlist = torch.full((2, 1, 2), -1, dtype=torch.int64, device=default_device())
     iso_graph, iso_atype = graph_from_dense_quartet(
         iso_coord, iso_atype, iso_nlist, None
     )
@@ -371,18 +383,22 @@ def test_full_graph_uses_ranked_vacuum_reference(
     )
 
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.2, 0.0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
-    nlist = torch.tensor([[[1, -1], [0, -1]]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
+    nlist = torch.tensor(
+        [[[1, -1], [0, -1]]], dtype=torch.int64, device=default_device()
+    )
     graph, atype = graph_from_dense_quartet(coord, atype, nlist, None)
     fparam = (
-        torch.tensor([[0.7]], dtype=torch.float64, device=env.DEVICE)
+        torch.tensor([[0.7]], dtype=torch.float64, device=default_device())
         if numb_fparam
         else None
     )
     aparam = (
-        torch.tensor([[0.2], [0.6]], dtype=torch.float64, device=env.DEVICE)
+        torch.tensor([[0.2], [0.6]], dtype=torch.float64, device=default_device())
         if numb_aparam
         else None
     )

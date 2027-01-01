@@ -8,15 +8,15 @@ from __future__ import (
 import pytest
 import torch
 
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 
 _CUDA = pytest.mark.skipif(
-    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    not is_nvidia(default_device()) or not torch.cuda.is_available(),
     reason="the compact canonical lower serves CUDA devices",
 )
 
@@ -28,7 +28,7 @@ def _frame(owned: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Positions and types of a periodic frame of ``owned`` atoms."""
     generator = torch.Generator(device="cpu").manual_seed(seed)
     points = _SIDE * torch.rand(owned, 3, dtype=torch.float64, generator=generator)
-    return points.to(env.DEVICE), (torch.arange(owned) % 3).to(env.DEVICE)
+    return points.to(default_device()), (torch.arange(owned) % 3).to(default_device())
 
 
 def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:

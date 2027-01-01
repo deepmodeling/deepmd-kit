@@ -5,8 +5,8 @@ import pytest
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptSeAttenV2,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -61,7 +61,7 @@ def test_consistency(resnet_dt: bool, one_side: bool, econf: bool) -> None:
         use_econf_tebd=econf,
         type_map=["O", "H"] if econf else None,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     check_consistency(descriptor)
 
 
@@ -76,5 +76,5 @@ def test_exportable(resnet_dt: bool, prec: str) -> None:
         precision=prec,
         resnet_dt=resnet_dt,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     check_export(descriptor, prec)

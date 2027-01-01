@@ -11,11 +11,11 @@ from deepmd.dpmodel.options.model.composition import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.tensors.transfer import (
     to_torch_tensor,
@@ -77,15 +77,17 @@ def test_graph_hessian_preserves_charge_spin() -> None:
     config["descriptor"]["add_chg_spin_ebd"] = True
     model = build(config)
     data = jitter_zero_arrays(model.serialize(), np.random.default_rng(17))
-    model = type(model).deserialize(data).to(env.DEVICE).eval()
+    model = type(model).deserialize(data).to(default_device()).eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
-    box = (5.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE)).reshape(1, 9)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
+    box = (5.0 * torch.eye(3, dtype=torch.float64, device=default_device())).reshape(
+        1, 9
+    )
 
     def energy(positions: torch.Tensor, charge_spin: torch.Tensor) -> torch.Tensor:
         neighbors = build_neighbor_graph(positions, atype, box, model.get_rcut())

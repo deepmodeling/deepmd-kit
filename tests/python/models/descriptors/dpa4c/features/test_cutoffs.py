@@ -15,8 +15,8 @@ from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.cluster import (
     five_atom_cluster,
@@ -216,21 +216,21 @@ def _dimer_probe(
         ]
     )
     graph = NeighborGraph(
-        n_node=torch.tensor([2], dtype=torch.long, device=env.DEVICE),
+        n_node=torch.tensor([2], dtype=torch.long, device=default_device()),
         edge_index=torch.tensor(
             [[1, 0], [0, 1]],
             dtype=torch.long,
-            device=env.DEVICE,
+            device=default_device(),
         ),
         edge_vec=edge_vec,
         edge_mask=torch.full(
             (2,),
             active,
             dtype=torch.bool,
-            device=env.DEVICE,
+            device=default_device(),
         ),
     )
-    atype = torch.zeros(2, dtype=torch.long, device=env.DEVICE)
+    atype = torch.zeros(2, dtype=torch.long, device=default_device())
     output = descriptor.call_graph(graph, atype).invariant
     cotangent = torch.linspace(
         -0.7,
@@ -253,7 +253,7 @@ def _dimer_derivatives(
     radius = torch.tensor(
         distance,
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     derivatives = [_dimer_probe(descriptor, radius, active=active)]
@@ -309,8 +309,8 @@ def test_contact_clamp_is_c4_continuous(n_blocks: int) -> None:
     descriptor.contact_clamp.edges.fill_(0.8)
     descriptor.eval()
     plain = active_descriptor(channels=16, lmax=4, n_blocks=n_blocks).eval()
-    near = torch.tensor(0.2, dtype=torch.float64, device=env.DEVICE)
-    far = torch.tensor(0.5, dtype=torch.float64, device=env.DEVICE)
+    near = torch.tensor(0.2, dtype=torch.float64, device=default_device())
+    far = torch.tensor(0.5, dtype=torch.float64, device=default_device())
     assert (_dimer_probe(plain, near) - _dimer_probe(plain, far)).abs() > 1e-3
     torch.testing.assert_close(
         _dimer_probe(descriptor, near),

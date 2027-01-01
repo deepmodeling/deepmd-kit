@@ -16,6 +16,9 @@ from deepmd.execution.runtime.batching import (
     AutoBatchSize,
     OutOfMemoryError,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 
 
 class CustomizedAutoBatchSizeGPU(AutoBatchSize):
@@ -243,13 +246,11 @@ class TestBatchRecovery(unittest.TestCase):
 
 def test_growth_tracks_the_inference_device(monkeypatch: pytest.MonkeyPatch) -> None:
     """A CUDA-capable host still runs bounded CPU batches."""
-    from deepmd.execution.runtime import (
-        env,
-    )
-
-    assert AutoBatchSize().is_gpu_available() == (env.DEVICE.type == "cuda")
+    assert AutoBatchSize().is_gpu_available() == (default_device().type == "cuda")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(
+        "deepmd.execution.runtime.batching.default_device", lambda: torch.device("cpu")
+    )
     assert not AutoBatchSize().is_gpu_available()
     assert AutoBatchSize(device=torch.device("cuda")).is_gpu_available()
 

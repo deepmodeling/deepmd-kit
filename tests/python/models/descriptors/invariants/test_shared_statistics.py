@@ -49,8 +49,8 @@ from deepmd.dpmodel.fitting.heads.energy import (
 from deepmd.dpmodel.stats.moments import (
     StatItem,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -129,7 +129,7 @@ def _descriptor(
         descriptor = cls(RCUT, RCUT_SMTH, NSEL, NTYPES, set_davg_zero=False, **options)
     else:
         descriptor = cls(RCUT, RCUT_SMTH, SEL, **options)
-    return descriptor.to(env.DEVICE)
+    return descriptor.to(default_device())
 
 
 @pytest.mark.parametrize(
@@ -292,7 +292,9 @@ def test_chained_merges_keep_the_original_buffers() -> None:
     """The first replica must see contributions from subsequent tasks."""
     rng = np.random.default_rng(GLOBAL_SEED)
     base, first, second = [
-        DescrptSeA(RCUT, RCUT_SMTH, SEL, seed=seed, set_davg_zero=True).to(env.DEVICE)
+        DescrptSeA(RCUT, RCUT_SMTH, SEL, seed=seed, set_davg_zero=True).to(
+            default_device()
+        )
         for seed in range(3)
     ]
     samples = [
@@ -308,7 +310,9 @@ def test_chained_merges_keep_the_original_buffers() -> None:
 def test_unmatched_species_quotas_keep_local_statistics() -> None:
     """Equal tensor widths can still represent different neighbor slots."""
     base = _descriptor(DescrptSeA, GLOBAL_SEED)
-    link = DescrptSeA(RCUT, RCUT_SMTH, [4, 3], seed=GLOBAL_SEED + 1).to(env.DEVICE)
+    link = DescrptSeA(RCUT, RCUT_SMTH, [4, 3], seed=GLOBAL_SEED + 1).to(
+        default_device()
+    )
     sampled = _descriptor(DescrptSeA, GLOBAL_SEED + 2)
     rng = np.random.default_rng(GLOBAL_SEED)
     _samples(base, rng, 3)

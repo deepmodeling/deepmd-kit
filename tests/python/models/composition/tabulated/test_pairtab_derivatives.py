@@ -14,11 +14,11 @@ from scipy.interpolate import (
 from deepmd.dpmodel.composition.terms.pairtab import (
     PairTabAtomicModel,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
@@ -32,15 +32,15 @@ def test_three_type_pairs() -> None:
     """Both ends of each dimer receive half its energy at the last input knot."""
     model = PairTabAtomicModel(
         tab_file=SYNTHETIC_THREE_TYPE_TABLE, rcut=4.0, sel=1, type_map=["O", "H", "B"]
-    ).to(DEVICE)
-    types = torch.triu_indices(3, 3, device=DEVICE).T.contiguous()
-    coord = torch.zeros((6, 2, 3), dtype=torch.float64, device=DEVICE)
+    ).to(default_device())
+    types = torch.triu_indices(3, 3, device=default_device()).T.contiguous()
+    coord = torch.zeros((6, 2, 3), dtype=torch.float64, device=default_device())
     coord[:, 1, 0] = 1.0
     graph = build_bounded_graph(
         coord, types, None, model.get_rcut(), model.get_nnei(), edge_dtype=coord.dtype
     )
     energies = model(graph, types.flatten())["energy"].reshape(6, 2)
-    reference = torch.arange(1, 7, dtype=coord.dtype, device=DEVICE) * 0.5
+    reference = torch.arange(1, 7, dtype=coord.dtype, device=default_device()) * 0.5
     torch.testing.assert_close(
         energies, reference[:, None].expand(-1, 2), atol=1e-12, rtol=0
     )
@@ -54,15 +54,15 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
     np.savetxt(table, np.column_stack((r, v, 2 * v, 3 * v)))
     model = PairTabAtomicModel(
         tab_file=str(table), rcut=2.0, sel=4, type_map=["A", "B"]
-    ).to(DEVICE)
+    ).to(default_device())
 
     # Each pair contributes once at each endpoint. The last slot is vacant.
     positions = torch.tensor(
         [[0, 0, 0], [1.23456, 0, 0], [0, 1.37453, 0], [1.30302, 1.30781, 0]],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
     )
-    types = torch.tensor([[0, 1, 0, 1]], device=DEVICE)
+    types = torch.tensor([[0, 1, 0, 1]], device=default_device())
 
     def pair_energy(model: PairTabAtomicModel) -> torch.Tensor:
         graph = build_bounded_graph(
@@ -82,7 +82,7 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
 
     # Sum each unordered pair once in the analytic reference.
     positions.requires_grad_()
-    i, j = torch.triu_indices(4, 4, offset=1, device=DEVICE)
+    i, j = torch.triu_indices(4, 4, offset=1, device=default_device())
     epsilon = 1 + types[0, i] + types[0, j]
     distance = torch.linalg.vector_norm(positions[i] - positions[j], dim=1)
     expected = (4 * epsilon * (distance**-12 - distance**-6)).sum()
@@ -97,12 +97,12 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
     state = model.state_dict()
     state["tab_data"] = 2 * state["tab_data"]
     model.load_state_dict(state)
-    restored = PairTabAtomicModel.deserialize(model.serialize()).to(DEVICE)
+    restored = PairTabAtomicModel.deserialize(model.serialize()).to(default_device())
     torch.testing.assert_close(pair_energy(restored), 2 * expected, atol=2e-10, rtol=0)
 
     # Changing precision must preserve all coefficients through reconstruction.
     restored.float()
-    encoded = PairTabAtomicModel.deserialize(restored.serialize()).to(DEVICE)
+    encoded = PairTabAtomicModel.deserialize(restored.serialize()).to(default_device())
     torch.testing.assert_close(encoded.tab_data, restored.tab_data, rtol=0, atol=0)
     torch.testing.assert_close(encoded.tab_info, restored.tab_info, rtol=0, atol=0)
 
@@ -115,11 +115,11 @@ def test_directed_pair_endpoints() -> None:
     coefficients[1, 0, 0, 2] = 4
     model = PairTabAtomicModel(
         (info, coefficients), rcut=1.0, sel=1, type_map=["O", "H"]
-    ).to(DEVICE)
-    xyz = torch.zeros((3, 2, 3), device=DEVICE, dtype=torch.float64)
+    ).to(default_device())
+    xyz = torch.zeros((3, 2, 3), device=default_device(), dtype=torch.float64)
     xyz[:, 1, 0] = xyz.new_tensor([0.0, 0.5, 1.0])
     xyz.requires_grad_()
-    types = torch.tensor([[0, 1]] * 3, device=DEVICE)
+    types = torch.tensor([[0, 1]] * 3, device=default_device())
     graph = build_bounded_graph(xyz, types, None, 1.0, 1, edge_dtype=xyz.dtype)
     energy = model(graph, types.ravel())["energy"].view(3, 2)
     torch.testing.assert_close(energy, xyz.new_tensor([[0, 0], [0.5, 1], [0, 0]]))
@@ -145,15 +145,17 @@ def test_periodic_pair_response() -> None:
         rcut=6.0,
         sel=5,
         type_map=["O", "H"],
-    ).to(DEVICE)
-    atype = torch.tensor(types[None], device=DEVICE)
+    ).to(default_device())
+    atype = torch.tensor(types[None], device=default_device())
     weights = np.array([0.3, 0.7, 0.2, 1.2, -0.5, 0.1])
     i, j = np.triu_indices(6, 1)
     for tilt in (0.0, 0.3):
         cell = box.reshape(3, 3).copy()
         cell[0, 1] = tilt
-        xyz = torch.tensor(x, device=DEVICE, requires_grad=True)
-        strain = torch.eye(3, dtype=xyz.dtype, device=DEVICE, requires_grad=True)
+        xyz = torch.tensor(x, device=default_device(), requires_grad=True)
+        strain = torch.eye(
+            3, dtype=xyz.dtype, device=default_device(), requires_grad=True
+        )
         graph = build_bounded_graph(
             (xyz @ strain.T)[None],
             atype,

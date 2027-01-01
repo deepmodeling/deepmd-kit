@@ -23,11 +23,11 @@ from deepmd.execution.kernels.matching.registration import (
 from deepmd.execution.response.edges import (
     edge_force_virial,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -135,7 +135,8 @@ class TestEdgeEnvMat(unittest.TestCase):
 
 @pytest.mark.native_ci
 @pytest.mark.skipif(
-    not has_op("edge_force_virial", DEVICE), reason="Requires native CSR reductions"
+    not has_op("edge_force_virial", default_device()),
+    reason="Requires native CSR reductions",
 )
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("components", [1, 4], ids=["radial", "angular"])
@@ -147,10 +148,10 @@ def test_environment_response(dtype: torch.dtype, components: int) -> None:
     positions = torch.tensor(
         [[[0, 0, 0], [1, 0.5, 1], [0.25, -0.5, 0.125]]],
         dtype=dtype,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    owners = torch.tensor([[0, 1, 0]], device=DEVICE)
+    owners = torch.tensor([[0, 1, 0]], device=default_device())
     slots = owners.new_full((1, 2, width), -1)
     slots[0, 0, 1] = 2
     slots[0, :, -1] = owners.new_tensor([1, 0])
@@ -158,7 +159,7 @@ def test_environment_response(dtype: torch.dtype, components: int) -> None:
     types = owners.new_tensor([1, 0])
     edges, columns, _ = mixed_slots(graph, 2, preserve_holes=True)
     assert columns.tolist() == [1, width - 1, width - 1]
-    mean = torch.arange(2 * width * components, device=DEVICE, dtype=dtype)
+    mean = torch.arange(2 * width * components, device=default_device(), dtype=dtype)
     mean = (mean.reshape(2, width, components) % 17) / 8
     scale = 0.5 + mean
     rows = slot_env_mat(
@@ -174,7 +175,9 @@ def test_environment_response(dtype: torch.dtype, components: int) -> None:
         precision="float64" if dtype == torch.float64 else "float32",
         radial_only=components == 1,
     )
-    weights = torch.linspace(-0.8, 1.0, 3 * components, device=DEVICE, dtype=dtype)
+    weights = torch.linspace(
+        -0.8, 1.0, 3 * components, device=default_device(), dtype=dtype
+    )
     weights = weights.reshape_as(rows.env).requires_grad_()
     (gradient,) = torch.autograd.grad(
         rows.env, graph.edge_vec, weights, create_graph=True
@@ -215,7 +218,7 @@ def test_environment_response(dtype: torch.dtype, components: int) -> None:
     torch.testing.assert_close(native[:3], reference)
     torch.testing.assert_close(actual, reference)
     probes = [
-        torch.arange(v.numel(), device=DEVICE, dtype=dtype).reshape_as(v)
+        torch.arange(v.numel(), device=default_device(), dtype=dtype).reshape_as(v)
         for v in reference
     ]
     torch.testing.assert_close(

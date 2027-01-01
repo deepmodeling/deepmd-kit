@@ -16,8 +16,8 @@ from deepmd import (
 from deepmd.atomistic.frames import (
     AtomicFrames,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.session.loop import (
     Trainer,
@@ -88,11 +88,13 @@ def test_shared_statistics_use_the_pooled_floor(
             # Calibration constructs the graph in the descriptor's FP64
             # geometry precision, even when the reader supplies FP32 samples.
             coord = torch.as_tensor(
-                sample["coord"], dtype=torch.float64, device=DEVICE
+                sample["coord"], dtype=torch.float64, device=default_device()
             ).reshape(1, -1, 3)
-            types = torch.as_tensor(sample["atype"], device=DEVICE).reshape(1, -1)
+            types = torch.as_tensor(sample["atype"], device=default_device()).reshape(
+                1, -1
+            )
             box = torch.as_tensor(
-                sample["box"], dtype=torch.float64, device=DEVICE
+                sample["box"], dtype=torch.float64, device=default_device()
             ).reshape(-1, 9)
             graph = build_neighbor_graph(coord, types, box, descriptor.get_rcut())
             values = descriptor.call_graph(graph, types.flatten()).invariant
@@ -270,15 +272,17 @@ def test_shared_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
                 assert descriptor.get_sel() == [8]
                 assert descriptor.davg is base.davg and descriptor.dstd is base.dstd
             evaluate_model = execution.bind(
-                target, execution.Request(("energy", "force")), execution.Target(DEVICE)
+                target,
+                execution.Request(("energy", "force")),
+                execution.Target(default_device()),
             )
             frames = AtomicFrames(
                 torch.tensor(
                     [[[0.0, 0, 0], [0.6, 0, 0], [1.2, 0, 0]]],
                     dtype=torch.float64,
-                    device=DEVICE,
+                    device=default_device(),
                 ),
-                torch.zeros((1, 3), dtype=torch.long, device=DEVICE),
+                torch.zeros((1, 3), dtype=torch.long, device=default_device()),
             )
             prediction = evaluate_model(frames)
             return [base.davg, base.dstd, prediction["energy"], prediction["force"]]

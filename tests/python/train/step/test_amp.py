@@ -30,15 +30,13 @@ from deepmd.atomistic.frames import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.policy import (
+from deepmd.execution.runtime.precision import (
     ValidationPolicy,
+    hvp_scope,
     validation_policy,
 )
-from deepmd.execution.runtime.precision import (
-    hvp_scope,
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -48,6 +46,9 @@ from deepmd.train.progress.sampling import (
 )
 from deepmd.train.schedule.precision import (
     TrainingAmpPolicy,
+)
+from deepmd.train.session import (
+    loop,
 )
 from deepmd.train.session.loop import (
     Trainer,
@@ -105,7 +106,7 @@ def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
         return compute_capability
 
     compute_capability = (7, 5)
-    monkeypatch.setattr(env, "DEVICE", target)
+    monkeypatch.setattr(loop, "default_device", lambda: target)
     monkeypatch.setattr(torch.version, "cuda", "12.0")
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
@@ -145,7 +146,7 @@ def test_precision_scope(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     frames = AtomicFrames(
         torch.tensor(
             [[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
-            dtype=env.GLOBAL_PT_FLOAT_PRECISION,
+            dtype=interface_dtype(torch),
             device=backend,
         ),
         torch.tensor([[0, 1]], device=backend),

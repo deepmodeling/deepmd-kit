@@ -20,6 +20,9 @@ from deepmd.checkpoint import (
 from deepmd.cli.main import (
     main,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 from deepmd.train import (
     resolve,
     run,
@@ -210,14 +213,10 @@ def test_training_launch_directory(
     ] == ["features", "features"]
 
 
+@pytest.mark.usefixtures("cpu_policy")
 def test_training_process_group_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the owner releases a process group, including on failure."""
-    import torch
     import torch.distributed as dist
-
-    from deepmd.execution.runtime import (
-        env,
-    )
 
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("The CPU process group requires Gloo.")
@@ -227,7 +226,6 @@ def test_training_process_group_ownership(monkeypatch: pytest.MonkeyPatch) -> No
         initialize(backend, store=dist.HashStore(), rank=0, world_size=1)
 
     monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     monkeypatch.setattr(dist, "init_process_group", local_group)
     with (
         pytest.raises(RuntimeError, match="training failed"),
@@ -301,9 +299,6 @@ def test_auto_selection_uses_selected_device(
     from deepmd.execution.geometry.statistics import (
         NeighborStatOP,
     )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
 
     write_neighbor_batches(tmp_path / "system")
     # The shortest pair is in the final frame of the second set.
@@ -339,7 +334,7 @@ def test_auto_selection_uses_selected_device(
         atype: torch.Tensor,
         cell: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert isinstance(coord, torch.Tensor) and coord.device == DEVICE
+        assert isinstance(coord, torch.Tensor) and coord.device == default_device()
         assert atype.device == coord.device
         assert cell is not None and cell.device == coord.device
         sizes.append(coord.shape[0])

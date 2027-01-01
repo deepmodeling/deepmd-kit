@@ -29,8 +29,8 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
@@ -98,7 +98,7 @@ class TestAtomExclusions(unittest.TestCase):
         )
         des = AtomExclusions(nt, exclude_types=exclude_types)
         assert "type_mask" in des.state_dict()
-        mask = des(torch.as_tensor(atype, device=env.DEVICE, dtype=torch.int8))
+        mask = des(torch.as_tensor(atype, device=default_device(), dtype=torch.int8))
         np.testing.assert_equal(mask.detach().cpu().numpy(), expected_mask)
         with _no_tensor_numpy():
             numpy_mask = des(atype)
@@ -126,8 +126,8 @@ class TestPairExclusions(unittest.TestCase, TestCaseSingleFrameWithNlist):
         des = PairExclusions(self.nt, exclude_types=exclude_types)
         assert "type_mask" in des.state_dict()
         mask = des(
-            torch.as_tensor(self.nlist, device=env.DEVICE),
-            torch.as_tensor(self.atype_ext, device=env.DEVICE),
+            torch.as_tensor(self.nlist, device=default_device()),
+            torch.as_tensor(self.atype_ext, device=default_device()),
         )
         np.testing.assert_equal(mask.detach().cpu().numpy(), expected_mask)
         with _no_tensor_numpy():

@@ -20,12 +20,12 @@ from deepmd.execution.kernels.dpa4.selection import (
     prepare_sphere_grid,
     select_functions,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     backend_device_type,
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 requires_grid = pytest.mark.skipif(
@@ -373,7 +373,7 @@ def test_halved_grid_matches_full_projection() -> None:
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    not is_nvidia(default_device()) or not torch.cuda.is_available(),
     reason="requires an NVIDIA GPU",
 )
 @pytest.mark.parametrize(("degree", "points"), _HEMISPHERE_POINTS)
@@ -384,16 +384,21 @@ def test_halved_grid_fused_matches_full(
     assert grid_pair.op_available()
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     grid = _grid(degree, channels=64, seed=23)
-    reference = deepcopy(grid).to(env.DEVICE).eval()
+    reference = deepcopy(grid).to(default_device()).eval()
     prepare_sphere_grid(grid)
-    grid = grid.to(env.DEVICE).eval()
+    grid = grid.to(default_device()).eval()
     functions = select_functions(grid, device=grid._to_grid_mat.device)
     assert grid._grid_size == points
     assert grid._project_inversion
     assert functions.layers[grid].inference is not None
-    rng = torch.Generator(device=env.DEVICE).manual_seed(29)
+    rng = torch.Generator(device=default_device()).manual_seed(29)
     x = torch.randn(
-        5, (degree + 1) ** 2, 1, grid.query_channels, device=env.DEVICE, generator=rng
+        5,
+        (degree + 1) ** 2,
+        1,
+        grid.query_channels,
+        device=default_device(),
+        generator=rng,
     )
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]

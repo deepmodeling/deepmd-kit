@@ -50,8 +50,8 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.unimol.pretraining import (
     DIST_MEAN,
@@ -507,9 +507,12 @@ class TestUniMolTorch(unittest.TestCase):
 
     def test_molecular_graph_trace(self) -> None:
         """A single graph accepts both limits of the padded token axis."""
-        model = self.build_torch_model(5).to(DEVICE)
+        model = self.build_torch_model(5).to(default_device())
         coord, atype = self.inputs()
-        coord, atype = coord[:, :5].to(DEVICE), atype[:, :5].to(DEVICE)
+        coord, atype = (
+            coord[:, :5].to(default_device()),
+            atype[:, :5].to(default_device()),
+        )
         atype[1, 1] = -1
         # Trace between the two limits so that the distance head pads
         # the token columns by a symbolic amount, including zero.
@@ -548,13 +551,15 @@ class TestUniMolTorch(unittest.TestCase):
 
     def test_molecular_export(self) -> None:
         """Limit the real atom count while preserving padding and frame outputs."""
-        model = self.build_torch_model(5).to(DEVICE)
+        model = self.build_torch_model(5).to(default_device())
         directory = self.enterContext(tempfile.TemporaryDirectory())
         path = os.path.join(directory, "model.pt2")
         deploy.freeze(model, path)
         coord, atype = self.inputs()
-        coord = torch.nn.functional.pad(coord[:, :5].to(DEVICE), (0, 0, 0, 1))
-        atype = torch.nn.functional.pad(atype[:, :5].to(DEVICE), (0, 1), value=-1)
+        coord = torch.nn.functional.pad(coord[:, :5].to(default_device()), (0, 0, 0, 1))
+        atype = torch.nn.functional.pad(
+            atype[:, :5].to(default_device()), (0, 1), value=-1
+        )
         atype[1, 1] = -1
         with infer.open_session(path) as session:
             assert session.type_map == tuple(model.get_type_map())

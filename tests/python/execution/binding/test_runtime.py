@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import runpy
+import subprocess
 import sys
 from concurrent.futures import (
     ThreadPoolExecutor,
@@ -19,6 +19,11 @@ from deepmd.execution.runtime.batching import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    ValidationPolicy,
+    activation_checkpointing_enabled,
+    evaluation_amp_enabled,
+    prediction_precision,
+    validation_policy,
 )
 
 
@@ -108,10 +113,68 @@ def test_projected_autocast(device: str, dtype: torch.dtype) -> None:
         assert torch.get_autocast_dtype(device) == dtype
 
 
+def test_process_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A host can import execution before selecting a device or configuring pools."""
+    monkeypatch.setenv("DEVICE", "cuda:256")
+    monkeypatch.setenv("DP_INTERFACE_PREC", "")
+    monkeypatch.setenv("DP_INTRA_OP_PARALLELISM_THREADS", "2")
+    monkeypatch.setenv("DP_INTER_OP_PARALLELISM_THREADS", "2")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+from unittest.mock import patch
+
+import torch
+
+with (
+    patch.object(torch, "get_num_threads", return_value=1),
+    patch.object(torch, "get_num_interop_threads", return_value=1),
+    patch.object(torch, "set_num_threads") as intra,
+    patch.object(torch, "set_num_interop_threads") as inter,
+    patch.object(torch.cuda, "is_available") as available,
+):
+    from deepmd.execution.runtime.batching import AutoBatchSize
+    from deepmd.infer import prediction_precision
+    from deepmd.dpmodel.definition.precision import get_xp_precision
+
+    assert get_xp_precision(torch, "default") == torch.float64
+    assert prediction_precision("cpu").dtype == torch.float64
+    os.environ["DEVICE"] = "cpu"
+    assert not AutoBatchSize().is_gpu_available()
+    available.assert_not_called()
+    intra.assert_not_called()
+    inter.assert_not_called()
+""",
+        ],
+        check=True,
+    )
+
+
+def test_prediction_inside_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new source session resolves its own settings even during validation."""
+    monkeypatch.setenv("DP_AMP_INFER", "off")
+    monkeypatch.setenv("DP_ACT_INFER", "yes")
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    with validation_policy(ValidationPolicy(True, "high", True)):
+        assert evaluation_amp_enabled()
+        assert not activation_checkpointing_enabled()
+        settings = prediction_precision("cpu")
+        assert not settings.amp
+        assert settings.activation_checkpointing
+        assert settings.dtype == torch.float32
+        monkeypatch.setenv("DP_INTERFACE_PREC", "")
+        assert prediction_precision("cpu").dtype == torch.float64
+    assert not evaluation_amp_enabled()
+    assert activation_checkpointing_enabled()
+
+
 def test_threads_already_initialized(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A host that already owns the thread pools can still load the runtime."""
+    """Explicit thread settings report conflicts with host-owned pools."""
 
     def initialized(count: int) -> None:
         raise RuntimeError("thread pool already initialized")
@@ -120,8 +183,7 @@ def test_threads_already_initialized(
     for pool in ("num_interop_threads", "num_threads"):
         monkeypatch.setattr(torch, f"get_{pool}", lambda: 2)
         monkeypatch.setattr(torch, f"set_{pool}", initialized)
-    monkeypatch.delitem(sys.modules, "deepmd.execution.runtime.env", raising=False)
-    runpy.run_module("deepmd.execution.runtime.env")
+    threads.configure_threads()
     assert "Could not set torch interop threads" in caplog.text
     assert "Could not set torch intra threads" in caplog.text
 

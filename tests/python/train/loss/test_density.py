@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -17,7 +17,7 @@ def test_density_excludes_empty_grids_and_padding() -> None:
     pred = torch.tensor(
         [[torch.nan] * 2, [3.0, torch.nan], [1.0, 0.0], [torch.nan] * 2],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     loss = GridDensityLoss(start_pref_d=3.0, limit_pref_d=1.0)

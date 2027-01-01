@@ -29,8 +29,8 @@ from deepmd.execution.geometry.reciprocal import (
     build_fixed_k_grid,
     build_k_grid,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     KERNELS,
@@ -199,7 +199,7 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
         assert "k_grid_bounds" in record["long_range"]
     if mode == "pme":
         assert record["long_range"]["pme_order"] == 6
-    reference = type(model).deserialize(record).to(env.DEVICE).eval()
+    reference = type(model).deserialize(record).to(default_device()).eval()
     assert reference.atomic_model.required_topologies() == topologies
     assert reference.atomic_model.long_range.k_grid_mode == mode
     args = (_tensor(coord), _tensor(atype, torch.int64))
@@ -284,7 +284,7 @@ def test_periodic_decoupled_grid_ignores_kernel_drift(kernel: str) -> None:
     long_range = model.atomic_model.long_range
     grid_args = (
         coord_t.reshape(-1, 3),
-        torch.tensor([6], dtype=torch.int64, device=env.DEVICE),
+        torch.tensor([6], dtype=torch.int64, device=default_device()),
         box_t,
     )
     build = model.atomic_model.build_topologies
@@ -362,7 +362,7 @@ def test_explicit_periodic_images(mode: str) -> None:
     """Changing a site's lattice image leaves energies and physical responses fixed."""
     cells = torch.tensor(
         [[[13, 0, 0], [0, 13, 0], [0, 0, 13]], [[8, 1, 0], [0, 9, 1], [1, 0, 10]]],
-        device=env.DEVICE,
+        device=default_device(),
         dtype=torch.float32,
     )
     xyz = cells.new_tensor(
@@ -371,9 +371,9 @@ def test_explicit_periodic_images(mode: str) -> None:
     shifts = cells.new_tensor([[1000, 1000, 1000], [-500, 100, 250]])
     images = xyz.clone()
     images[[0, 4]] += torch.einsum("fi,fij->fj", shifts, cells)
-    counts = torch.tensor([2, 3], device=env.DEVICE)
+    counts = torch.tensor([2, 3], device=default_device())
     charge = xyz.new_tensor([[1], [-1], [1], [1], [-2]]).requires_grad_()
-    kernel = LESKernel(alpha=2.0, precision="float32").to(env.DEVICE)
+    kernel = LESKernel(alpha=2.0, precision="float32").to(default_device())
 
     def evaluate(positions: torch.Tensor) -> tuple[torch.Tensor, ...]:
         positions.requires_grad_()
@@ -397,7 +397,7 @@ def test_water_reciprocal_response() -> None:
     points, box, species = six_atom_inputs()
     positions = _tensor(points.reshape(-1, 3)).requires_grad_()
     charge = positions.new_tensor([-2.0, 1.0])[species][:, None]
-    kernel = LESKernel(alpha=2.0, precision="float64").to(env.DEVICE)
+    kernel = LESKernel(alpha=2.0, precision="float64").to(default_device())
     with pytest.warns(UserWarning, match="truncated"):
         grid = build_fixed_k_grid(
             _tensor(box[None]),

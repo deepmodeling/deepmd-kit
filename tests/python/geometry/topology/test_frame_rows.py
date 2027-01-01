@@ -23,21 +23,21 @@ from deepmd.dpmodel.neighbor.local.sites import (
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
 def test_ragged_local_aparam_expands_to_halo_axis() -> None:
-    n_node = torch.tensor([3, 4], dtype=torch.int64, device=env.DEVICE)
-    n_local = torch.tensor([2, 1], dtype=torch.int64, device=env.DEVICE)
+    n_node = torch.tensor([3, 4], dtype=torch.int64, device=default_device())
+    n_local = torch.tensor([2, 1], dtype=torch.int64, device=default_device())
     aparam = torch.tensor(
         [
             [[1.0, 2.0], [3.0, 4.0]],
             [[5.0, 6.0], [99.0, 99.0]],
         ],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
     with pytest.raises(ValueError, match="aparam capacity"):
         extend_graph_aparam(aparam[:, :1], n_node, n_local, 7)
@@ -55,23 +55,23 @@ def test_ragged_local_aparam_expands_to_halo_axis() -> None:
             [0.0, 0.0],
         ],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
     torch.testing.assert_close(actual, expected)
 
 
 def test_zero_owned_aparam_expands_to_zeros() -> None:
-    n_node = torch.tensor([3], dtype=torch.int64, device=env.DEVICE)
-    n_local = torch.tensor([0], dtype=torch.int64, device=env.DEVICE)
+    n_node = torch.tensor([3], dtype=torch.int64, device=default_device())
+    n_local = torch.tensor([0], dtype=torch.int64, device=default_device())
     aparam = torch.empty(
         (1, 0, 2),
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
     actual = extend_graph_aparam(aparam, n_node, n_local, 3)
     torch.testing.assert_close(
         actual,
-        torch.zeros((3, 2), dtype=torch.float64, device=env.DEVICE),
+        torch.zeros((3, 2), dtype=torch.float64, device=default_device()),
     )
 
 

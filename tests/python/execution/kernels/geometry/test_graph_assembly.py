@@ -16,11 +16,11 @@ from deepmd.execution.kernels.matching.registration import (
     has_op,
 )
 from deepmd.execution.response.edges import edge_force_virial as scatter
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.runtime.target import (
     backend_device_type,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 pytestmark = [
@@ -37,18 +37,23 @@ def test_masked_ragged_assembly() -> None:
     # Nine virial components per frame exceed the CUDA grid-y limit. In each
     # frame, every node receives a self image and an edge from its predecessor.
     sizes = [1, 4, 2, 7] * 2048
-    counts = torch.tensor(sizes, device=DEVICE)
+    counts = torch.tensor(sizes, device=default_device())
     total = sum(sizes)
-    nodes = torch.arange(total, device=DEVICE)
+    nodes = torch.arange(total, device=default_device())
     end = counts.cumsum(0)
     previous = nodes - 1
     previous[end - counts] = end - 1
     source = torch.cat((nodes, previous))
     index = torch.stack((source, nodes.repeat(2)))
-    generator = torch.Generator(device=DEVICE).manual_seed(31)
-    mask = torch.rand(len(source), generator=generator, device=DEVICE) > 0.2
+    generator = torch.Generator(device=default_device()).manual_seed(31)
+    mask = torch.rand(len(source), generator=generator, device=default_device()) > 0.2
     gradient, vectors, spin = torch.randn(
-        3, len(source), 3, generator=generator, device=DEVICE, dtype=torch.float64
+        3,
+        len(source),
+        3,
+        generator=generator,
+        device=default_device(),
+        dtype=torch.float64,
     )
     # Build the topology before masking so invalid edges remain inside CSR rows.
     *_, dst_order, dst_rows, src_order, src_rows = build_edge_csr(
@@ -82,10 +87,10 @@ def test_masked_ragged_assembly() -> None:
 @pytest.mark.native_ci
 def test_spin_gradient_on_empty_edges() -> None:
     """A rank-two empty cotangent still produces one magnetic force per node."""
-    counts = torch.tensor([2], device=DEVICE)
+    counts = torch.tensor([2], device=default_device())
     rows = counts.new_zeros(3)
     order = counts.new_empty(0)
-    vectors = torch.empty(0, 3, device=DEVICE, dtype=torch.float64)
+    vectors = torch.empty(0, 3, device=default_device(), dtype=torch.float64)
     *_, magnetic = edge_force_virial(
         vectors,
         vectors,
@@ -116,9 +121,11 @@ def test_spin_gradient_on_empty_edges() -> None:
 @pytest.mark.native_ci
 def test_compact_assembly_ignores_guards() -> None:
     """A compact graph excludes the storage suffix using its row pointers alone."""
-    index = torch.tensor([[2, 0, 0, 2, 0, 0, 0], [0, 0, 1, 2, 2, 0, 0]], device=DEVICE)
-    counts = torch.tensor([3], device=DEVICE)
-    positions = torch.arange(7, device=DEVICE)
+    index = torch.tensor(
+        [[2, 0, 0, 2, 0, 0, 0], [0, 0, 1, 2, 2, 0, 0]], device=default_device()
+    )
+    counts = torch.tensor([3], device=default_device())
+    positions = torch.arange(7, device=default_device())
     mask = positions < 5
     dst_order, dst_rows, src_order, src_rows = torch.ops.deepmd.build_graph_csr(
         index, 3, 5
@@ -131,9 +138,9 @@ def test_compact_assembly_ignores_guards() -> None:
     )
     torch.testing.assert_close(src_order[5:], positions[5:])
 
-    generator = torch.Generator(device=DEVICE).manual_seed(7)
+    generator = torch.Generator(device=default_device()).manual_seed(7)
     gradient, vectors = torch.randn(
-        2, 7, 3, generator=generator, device=DEVICE, dtype=torch.float32
+        2, 7, 3, generator=generator, device=default_device(), dtype=torch.float32
     )
     # The x derivative of a periodic self image exceeds the precision
     # available for forces from other atoms. Its virial remains observable.
@@ -185,7 +192,9 @@ def test_build_graph_csr_rejects_unsorted_destinations() -> None:
 
 
 requires_training_graph = pytest.mark.skipif(
-    not has_op("nodes", DEVICE, namespace="deepmd_train", allow_composite=False),
+    not has_op(
+        "nodes", default_device(), namespace="deepmd_train", allow_composite=False
+    ),
     reason="Requires the CUDA training graph operators",
 )
 
@@ -195,7 +204,7 @@ requires_training_graph = pytest.mark.skipif(
 def test_training_graph_reference_and_halo_rows() -> None:
     """Only owned sites feed the outputs and subtract their type references."""
     ops = torch.ops.deepmd_train
-    with torch.device(DEVICE):
+    with torch.device(default_device()):
         # Two physical frames, an unused storage row and two reference sites.
         types, frame, count, weight, charge = ops.nodes(
             torch.tensor([0, 1, 1, 0, 0, -1]),
@@ -269,7 +278,7 @@ def test_training_graph_reference_and_halo_rows() -> None:
 @requires_training_graph
 def test_training_graph_condition_axes() -> None:
     """Expanding isolated references preserves both electronic state axes."""
-    with torch.device(DEVICE):
+    with torch.device(default_device()):
         types = torch.arange(3)
         count = torch.ones_like(types)
         state = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.float32)
@@ -298,7 +307,7 @@ def test_training_graph_condition_axes() -> None:
 def test_training_graph_pair_indices(unique: int, offset: int) -> None:
     """Empty, block-sorted, device-sorted and wide tables invert every edge."""
     ops = torch.ops.deepmd_train
-    with torch.device(DEVICE):
+    with torch.device(default_device()):
         frame = torch.tensor([2, 1, 0])
         state = torch.tensor([[-1, 2], [1, 1], [-1, 2]], dtype=torch.float32)
         state[:, 0] += offset
@@ -327,7 +336,7 @@ def test_training_graph_pair_indices(unique: int, offset: int) -> None:
 @pytest.mark.parametrize("offset", [0, 65536])
 def test_training_graph_rejects_invalid_indices(offset: int) -> None:
     """A wide electronic state cannot mask invalid frame or node indices."""
-    with torch.device(DEVICE):
+    with torch.device(default_device()):
         state = torch.tensor([[offset, 1]], dtype=torch.float32)
         frame = torch.zeros(1, dtype=torch.int64)
         keys = torch.ops.deepmd_train.dedup_keys

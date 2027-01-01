@@ -1,10 +1,24 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Numeric input types before conversion to a model or interface precision."""
+"""Numeric input types and interface precision."""
 
 import math
+import os
+from typing import (
+    Any,
+)
 
 import ml_dtypes
 import numpy as np
+
+
+def interface_dtype(xp: Any) -> Any:
+    """Resolve the coordinate and force dtype when binding an interface."""
+    precision = os.environ.get("DP_INTERFACE_PREC", "high").lower()
+    if precision in ("high", ""):
+        return xp.float64
+    if precision == "low":
+        return xp.float32
+    raise ValueError(f"DP_INTERFACE_PREC must be high or low, got {precision!r}.")
 
 
 def is_real_dtype(dtype: np.dtype) -> bool:

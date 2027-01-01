@@ -36,6 +36,7 @@ from deepmd.dpmodel.conditions.inputs import (
 )
 from deepmd.dpmodel.definition.precision import (
     coordinate_dtype,
+    energy_dtype,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
     OutputRequest,
@@ -72,8 +73,8 @@ from deepmd.execution.response.curvature import (
 from deepmd.execution.response.edges import (
     force_dtype,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 
 if TYPE_CHECKING:
@@ -420,7 +421,7 @@ class GraphInputs(NamedTuple):
             for name, value in result.items():
                 field = definition.get(name)
                 if field is not None and field.is_reduced():
-                    result[name] = value.to(env.GLOBAL_PT_ENER_FLOAT_PRECISION)
+                    result[name] = value.to(energy_dtype(torch))
                 elif value.is_floating_point():
                     result[name] = value.to(input_precision)
         if (
@@ -567,7 +568,7 @@ def _prepare_batch(
             )
         )
     precision = coordinate_dtype(array_api_compat.array_namespace(coord), coord.dtype)
-    dtype = geometry_dtype or env.GLOBAL_PT_FLOAT_PRECISION
+    dtype = geometry_dtype or interface_dtype(torch)
     coord = coord.to(dtype)
     if model.site_offsets is not None:
         if spin is None:

@@ -32,8 +32,8 @@ from deepmd.dpmodel.composition.evaluation.selection import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.session.input import (
     normalize,
@@ -71,17 +71,17 @@ def load_checkpoint(path: Path) -> tuple[BaseModel, dict]:
     saved = checkpoint.read(path, include_progress=True)
     assert not saved.progress
     assert "train_infos" not in saved.state["_extra_state"]
-    return saved.restore().to(DEVICE).eval(), saved.definition
+    return saved.restore().to(default_device()).eval(), saved.definition
 
 
 def test_merge_entry_point(tmp_path: Path) -> None:
     """Merging preserves the selected state or the model default if omitted."""
     batch = expert_inputs()
     params = expert_model_params(EXPERTS, EXPERTS)
-    model = activate_experts(build(copy.deepcopy(params)).to(DEVICE).eval())
+    model = activate_experts(build(copy.deepcopy(params)).to(default_device()).eval())
     checkpoint = tmp_path / "moe.pt"
     save_checkpoint(checkpoint, model, params)
-    state_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
+    state_cs = torch.tensor([[1.0, 2.0]] * 2, device=default_device())
     expected = forward_graph(model, *batch, charge_spin=state_cs)
 
     # Keeping the weights of every element reproduces the model.
@@ -100,7 +100,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     np.testing.assert_array_equal(
         merged_params["preset_out_bias"]["@charge_spin"], [[0.0, 1.0]] * 3
     )
-    restored = BaseModel.deserialize(merged.serialize()).to(DEVICE).eval()
+    restored = BaseModel.deserialize(merged.serialize()).to(default_device()).eval()
     np.testing.assert_array_equal(
         restored.atomic_model.vacuum_charge_spin.cpu().numpy(), [[0.0, 1.0]] * 3
     )
@@ -110,7 +110,9 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     main([*args, "--elements", "H", "O", "-o", str(tmp_path / "ho.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "ho.pt")
     assert merged_params["descriptor"]["moe"]["element"] == ["H", "O"]
-    atype = torch.tensor([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]], device=DEVICE)
+    atype = torch.tensor(
+        [[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]], device=default_device()
+    )
     coord, _, box = batch
     assert_same_output(
         forward_graph(merged, coord, atype, box),
@@ -145,11 +147,13 @@ def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
     deploy.freeze(
         merged_file,
         frozen_file,
-        entries=((execution.Request(outputs=names), execution.Target(DEVICE)),),
+        entries=(
+            (execution.Request(outputs=names), execution.Target(default_device())),
+        ),
     )
     COORD, ATYPE, BOX = expert_geometry()
     frames = AtomicFrames(COORD, ATYPE, pbc=True, cell=BOX.reshape(-1, 3, 3))
-    with infer.open_session(frozen_file, device=DEVICE) as session:
+    with infer.open_session(frozen_file, device=default_device()) as session:
         assert session.type_map == tuple(merged.get_type_map())
         result = session.predict(frames, outputs=names)
     shapes = {"energy": (2,), "force": COORD.shape, "virial": (2, 3, 3)}
@@ -276,9 +280,9 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     standalone_params["type"] = "standard"
     hybrid_params = hybrid_expert_params(EXPERTS, EXPERTS)
     standalone = activate_experts(
-        build(copy.deepcopy(standalone_params)).to(DEVICE).eval(), seed=9
+        build(copy.deepcopy(standalone_params)).to(default_device()).eval(), seed=9
     )
-    hybrid = build(copy.deepcopy(hybrid_params)).to(DEVICE).eval()
+    hybrid = build(copy.deepcopy(hybrid_params)).to(default_device()).eval()
     src_state = standalone.state_dict()
     dst_state = {
         key: src_state[
@@ -297,7 +301,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
     assert len(desc.branch_local_parameters()) == len(leaf.branch_local_parameters())
     assert len(desc.element_banks()[0]) == len(leaf.element_banks()[0])
 
-    state_cs = torch.tensor([[1.0, 2.0], [0.0, 1.0]], device=DEVICE)
+    state_cs = torch.tensor([[1.0, 2.0], [0.0, 1.0]], device=default_device())
     actual = forward_graph(hybrid, *batch, charge_spin=state_cs)
     assert_same_output(actual, forward_graph(standalone, *batch, charge_spin=state_cs))
     assert_predictions("hybrid-experts", {"energy": actual["energy"]})
@@ -307,7 +311,7 @@ def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
 
     checkpoint = tmp_path / "hybrid_moe.pt"
     save_checkpoint(checkpoint, hybrid, hybrid_params)
-    fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
+    fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=default_device())
     expected_fixed = forward_graph(hybrid, *batch, charge_spin=fixed_cs)
 
     merged_all = tmp_path / "hybrid_all.pt"

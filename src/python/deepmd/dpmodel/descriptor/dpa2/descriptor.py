@@ -34,8 +34,6 @@ from deepmd.dpmodel.descriptor.blocks.normalization import (
 from deepmd.dpmodel.descriptor.dpa1.embedding import (
     DescrptBlockSeAtten,
     attention_tables,
-    load_attention_tables,
-    serialize_attention_tables,
 )
 from deepmd.dpmodel.descriptor.dpa2.repformer import (
     DescrptBlockRepformers,
@@ -451,7 +449,6 @@ class DescrptDPA2(AttentionDescriptor):
         self.trainable = trainable
         self.add_tebd_to_repinit_out = add_tebd_to_repinit_out
         self.compress = False
-        self.geo_compress = False
 
         self.repinit_out_dim = self.repinit.dim_out
         if self.repinit_three_body is not None:
@@ -895,7 +892,7 @@ class DescrptDPA2(AttentionDescriptor):
         if self._ranked_neighbors:
             repinit_variable["@variables"]["graph_lower_disabled"] = True
         if self.compress:
-            repinit_variable["compress"] = serialize_attention_tables(self)
+            repinit_variable["compress"] = self._serialize_compression()
         repformers = self.repformers
         data["repformers_variable"] = {
             **repformers._serialize_variables(),
@@ -950,7 +947,7 @@ class DescrptDPA2(AttentionDescriptor):
                 )
         obj.repformers._restore_variables(repformers_variable)
         if compress is not None:
-            load_attention_tables(obj, compress)
+            obj._restore_compression(compress)
         return obj
 
     @classmethod

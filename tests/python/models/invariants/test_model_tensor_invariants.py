@@ -53,8 +53,8 @@ from deepmd.dpmodel.fitting.heads.polarizability import (
 from deepmd.dpmodel.fitting.heads.property import (
     PropertyFittingNet,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
@@ -86,11 +86,11 @@ class TorchModelTest(ModelTest):
 
     @pytest.mark.cuda_ci
     def test_device_consistency(self) -> None:
-        if env.DEVICE.type == "cpu":
+        if default_device().type == "cpu":
             pytest.skip("Requires a second device.")
         inputs = self._batch(np.random.default_rng(GLOBAL_SEED), nframes=1)
         reference = predict(deepcopy(self.module).cpu(), torch.device("cpu"), **inputs)
-        actual = predict(self.module, env.DEVICE, **inputs)
+        actual = predict(self.module, default_device(), **inputs)
         self._assert_predictions(reference, actual, atol=1e-10)
 
 

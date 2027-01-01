@@ -19,12 +19,12 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.execution.kernels.dpa4.selection import (
     select_functions,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.precision import (
     evaluation_amp,
     precision_scope,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.cluster import (
     make_inputs,
@@ -211,7 +211,9 @@ class TestDescrptDPA4(DPA4Frame):
         assert not torch.allclose(output, alternate)
 
     @pytest.mark.cuda_ci
-    @pytest.mark.skipif(env.DEVICE.type != "cuda", reason="Autocast requires CUDA.")
+    @pytest.mark.skipif(
+        default_device().type != "cuda", reason="Autocast requires CUDA."
+    )
     @pytest.mark.parametrize("infer_amp", [False, True])
     def test_train_and_eval_amp_switches_are_independent(self, infer_amp: bool) -> None:
         """Only the interaction blocks use the active training or inference precision."""

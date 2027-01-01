@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Numerical types for model components and the public array interface."""
 
-import os
 from collections.abc import (
     Callable,
 )
@@ -20,6 +19,9 @@ import numpy as np
 from deepmd.tensors.array_api import (
     Array,
 )
+from deepmd.tensors.dtypes import (
+    interface_dtype,
+)
 
 DEFAULT_PRECISION = "float64"
 _FLOAT_TYPES = ("float16", "bfloat16", "float32", "float64")
@@ -28,10 +30,10 @@ VALID_PRECISION = {"default", *_FLOAT_TYPES}
 
 # Interface precision controls coordinates and forces. Total energies retain
 # double precision independently of both interface and component precision.
-_interface = os.environ.get("DP_INTERFACE_PREC", "high").lower()
-if _interface not in ("high", "", "low"):
-    raise RuntimeError(f"DP_INTERFACE_PREC must be high or low, got {_interface!r}.")
-GLOBAL_NP_FLOAT_PRECISION = np.float32 if _interface == "low" else np.float64
+try:
+    GLOBAL_NP_FLOAT_PRECISION = interface_dtype(np)
+except ValueError as error:
+    raise RuntimeError(str(error)) from error
 GLOBAL_ENER_FLOAT_PRECISION = np.float64
 
 _ALIASES = {
@@ -65,6 +67,11 @@ def precision_maps(xp: Any) -> tuple[dict[str, Any], dict[Any, str]]:
 
 
 PRECISION_DICT, RESERVED_PRECISION_DICT = precision_maps(np)
+
+
+def energy_dtype(xp: Any) -> Any:
+    """Resolve the fixed accumulation dtype of frame energies and virials."""
+    return get_xp_precision(xp, GLOBAL_ENER_FLOAT_PRECISION.__name__)
 
 
 def validate_model_precision(precision: str) -> None:

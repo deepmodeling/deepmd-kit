@@ -19,15 +19,15 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
 )
 from deepmd.execution.search.method import (
     resolve_graph_builder,
     resolve_neighbor_graph_method,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.geometry.search.search_models import (
     GLOBAL_SEED,
@@ -46,9 +46,9 @@ def test_runtime_graph_method() -> None:
     model.neighbor_graph_method = "invalid_search"
     compiled = ModelExecutor(model)
     coord = torch.tensor(
-        [[[0.0, 0, 0], [0.8, 0, 0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0, 0], [0.8, 0, 0]]], dtype=torch.float64, device=default_device()
     )
-    atype = torch.zeros((1, 2), dtype=torch.int64, device=env.DEVICE)
+    atype = torch.zeros((1, 2), dtype=torch.int64, device=default_device())
     with pytest.raises(ValueError, match="invalid_search"):
         forward_graph(model, coord, atype)
     result = forward_graph(model, coord, atype, method="dense")
@@ -210,11 +210,11 @@ def test_bounded_search_methods() -> None:
         axis_neuron=2,
         precision="float64",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     model = _energy_model(ds)
-    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=env.DEVICE)
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=default_device())
     coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 1.75, 2.0])
-    atype = torch.tensor([[0, 0, 0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 0, 0, 1]], device=default_device())
     # The two closest neighbors of atom zero are oxygen. Only the first
     # occupies a species slot, leaving the hydrogen slot vacant.
     pair = forward_graph(model, coord[:, :2], atype[:, :2])["atom_energy"][:, 0]

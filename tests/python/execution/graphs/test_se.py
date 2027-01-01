@@ -32,8 +32,8 @@ from deepmd.execution.geometry.csr import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.energy import (
     EnergyLoss,
@@ -77,9 +77,9 @@ def _se_system(
     coord = torch.tensor(
         [[5, 0, 0], [0, 0, 0], [0.9, 0.1, 0.2], [0, 1.2, 0.3], [-1.3, 1.2, 0.3]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     ).repeat(2, 1, 1)
-    atype = torch.tensor([[1, 0, 0, 0, 1], [-1, 1, 1, 1, 0]], device=env.DEVICE)
+    atype = torch.tensor([[1, 0, 0, 0, 1], [-1, 1, 1, 1, 0]], device=default_device())
     descriptor = descriptor_cls(
         3.0,
         0.5,
@@ -95,7 +95,7 @@ def _se_system(
     # Ordinary vacancies are normalized with their own slot statistics.
     template, _ = descriptor.get_stat_mean_and_stddev()
     mean = torch.linspace(
-        0.05, 0.35, template.numel(), dtype=torch.float64, device=env.DEVICE
+        0.05, 0.35, template.numel(), dtype=torch.float64, device=default_device()
     ).reshape_as(template)
     descriptor.set_stat_mean_and_stddev(mean, 1 + mean)
     model = _energy_model(descriptor, ["A", "B"], model_pairs)
@@ -178,7 +178,7 @@ def test_compressed_vacancy_statistics() -> None:
     mean, _ = descriptor.get_stat_mean_and_stddev()
     mean[:, 2, 0] = 0.25
     coord = mean.new_tensor([[[0, 0, 0], [1, 0, 0]]])
-    atype = torch.zeros((1, 2), device=env.DEVICE, dtype=torch.int64)
+    atype = torch.zeros((1, 2), device=default_device(), dtype=torch.int64)
     expected = forward_graph(model, coord, atype)
     model.min_nbor_dist = 0.5
     model.enable_compression(2, 0.01, 0.1)
@@ -227,7 +227,7 @@ def test_se_graph_energy(
     # A pair exclusion restricts center-neighbor interactions. It does
     # not invalidate a network for a pair of neighbors of another center.
     expected = forward_graph(model, coord, atype)
-    model = EnergyModel.deserialize(model.serialize()).to(env.DEVICE)
+    model = EnergyModel.deserialize(model.serialize()).to(default_device())
     torch.testing.assert_close(
         forward_graph(model, coord, atype), expected, rtol=1e-12, atol=1e-12
     )

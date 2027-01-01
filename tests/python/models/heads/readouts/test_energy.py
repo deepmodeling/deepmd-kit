@@ -10,8 +10,8 @@ from deepmd.dpmodel.fitting.heads.energy import (
     EnergyFittingNet,
 )
 from deepmd.execution.kernels.readout import fitting as graph
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -19,12 +19,12 @@ def test_element_reference_applies_only_to_its_network() -> None:
     """A reference outside the type map leaves the single element unchanged."""
     fitting = EnergyFittingNet(
         ntypes=1, dim_descrpt=4, neuron=[4], mixed_types=False, seed=7
-    ).to(env.DEVICE)
+    ).to(default_device())
     record = fitting.serialize()
     record["atom_ener"] = [None, 2.5]
-    restored = EnergyFittingNet.deserialize(record).to(env.DEVICE)
-    descriptor = torch.zeros(1, 4, device=env.DEVICE)
-    atype = torch.zeros(1, dtype=torch.int64, device=env.DEVICE)
+    restored = EnergyFittingNet.deserialize(record).to(default_device())
+    descriptor = torch.zeros(1, 4, device=default_device())
+    atype = torch.zeros(1, dtype=torch.int64, device=default_device())
     torch.testing.assert_close(
         restored.call_graph(descriptor, atype), fitting.call_graph(descriptor, atype)
     )
@@ -44,14 +44,14 @@ def test_shared_reference_survives_type_remapping() -> None:
             mixed_types=True,
             seed=3,
         )
-        .to(env.DEVICE)
+        .to(default_device())
         .eval()
     )
-    descriptor = torch.zeros(2, 12, dtype=torch.float32, device=env.DEVICE)
-    atype = torch.tensor([0, 1], device=env.DEVICE)
+    descriptor = torch.zeros(2, 12, dtype=torch.float32, device=default_device())
+    atype = torch.tensor([0, 1], device=default_device())
     plain = EnergyFittingNet.deserialize(
         {**fitting.serialize(), "atom_ener": [None] * 3}
-    ).to(env.DEVICE)
+    ).to(default_device())
     assert torch.all(plain.call_graph(descriptor, atype)["energy"] != 0)
     for types, values in (
         (["H", "B", "O"], [0.0, None, None]),
@@ -60,7 +60,7 @@ def test_shared_reference_survives_type_remapping() -> None:
         fitting.change_type_map(types)
         data = fitting.serialize()
         assert data["atom_ener"] == values
-        restored = EnergyFittingNet.deserialize(data).to(env.DEVICE).eval()
+        restored = EnergyFittingNet.deserialize(data).to(default_device()).eval()
         for model in (fitting, restored):
             energy = model.call_graph(descriptor, atype)["energy"]
             torch.testing.assert_close(energy, torch.zeros_like(energy))
@@ -92,16 +92,18 @@ def test_fused_fitting_matches_tensor_layers(
             vacuum_ref=reference_mode != "none",
             seed=3,
         )
-        .to(env.DEVICE)
+        .to(default_device())
         .eval()
     )
-    generator = torch.Generator(device=env.DEVICE).manual_seed(5)
+    generator = torch.Generator(device=default_device()).manual_seed(5)
     descriptor = torch.randn(
-        8, 12, generator=generator, dtype=torch.float32, device=env.DEVICE
+        8, 12, generator=generator, dtype=torch.float32, device=default_device()
     ).requires_grad_(True)
-    atype = torch.arange(8, dtype=torch.int64, device=env.DEVICE) % 2
+    atype = torch.arange(8, dtype=torch.int64, device=default_device()) % 2
     vacuum = (
-        torch.randn(2, 12, generator=generator, dtype=torch.float32, device=env.DEVICE)
+        torch.randn(
+            2, 12, generator=generator, dtype=torch.float32, device=default_device()
+        )
         if reference_mode != "none"
         else None
     )
@@ -126,7 +128,7 @@ def test_fused_fitting_matches_tensor_layers(
     )
     torch.testing.assert_close(actual, reference["energy"], atol=2e-5, rtol=2e-5)
 
-    cotangent = torch.linspace(-1.0, 1.0, 8, device=env.DEVICE)[:, None]
+    cotangent = torch.linspace(-1.0, 1.0, 8, device=default_device())[:, None]
     expected_gradient = torch.autograd.grad(
         (reference["energy"] * cotangent).sum(), descriptor
     )

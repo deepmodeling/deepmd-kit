@@ -18,8 +18,8 @@ from deepmd.execution.compile.fx import (
     differentiable_graph,
     graph_decompositions,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -147,7 +147,7 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    env.DEVICE.type != "cuda" or not torch.cuda.is_available(),
+    default_device().type != "cuda" or not torch.cuda.is_available(),
     reason="requires CUDA",
 )
 def test_aoti_cubin_cache_survives_kernel_name_reuse(tmp_path: Path) -> None:
@@ -173,7 +173,7 @@ def test_aoti_cubin_cache_survives_kernel_name_reuse(tmp_path: Path) -> None:
 
     options = configure_inductor(aoti=True)
     tensors = tuple(
-        torch.full((4,), float(i), dtype=torch.float64, device=env.DEVICE)
+        torch.full((4,), float(i), dtype=torch.float64, device=default_device())
         for i in range(1, 5)
     )
     a, b, c, d = tensors
@@ -181,7 +181,7 @@ def test_aoti_cubin_cache_survives_kernel_name_reuse(tmp_path: Path) -> None:
     def compile_and_eval(
         name: str, module: torch.nn.Module, args: tuple[torch.Tensor, ...]
     ) -> torch.Tensor:
-        exported = torch.export.export(module.to(env.DEVICE).eval(), args)
+        exported = torch.export.export(module.to(default_device()).eval(), args)
         archive = torch._inductor.aoti_compile_and_package(
             exported,
             package_path=str(tmp_path / f"{name}.pt2"),

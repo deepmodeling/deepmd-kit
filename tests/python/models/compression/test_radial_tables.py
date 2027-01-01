@@ -22,6 +22,9 @@ from deepmd.dpmodel.descriptor.se.se_a import (
 from deepmd.dpmodel.descriptor.se.se_r import (
     DescrptSeR,
 )
+from deepmd.dpmodel.descriptor.se.se_t import (
+    DescrptSeT,
+)
 from deepmd.dpmodel.fitting.heads.energy import (
     EnergyFittingNet,
 )
@@ -34,12 +37,12 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
     graph_from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -60,12 +63,15 @@ def _se_a_model() -> EnergyModel:
         mixed_types=descriptor.mixed_types(),
         seed=GLOBAL_SEED,
     )
-    return EnergyModel(descriptor, fitting, type_map=["O", "H"]).to(env.DEVICE).eval()
+    model = EnergyModel(descriptor, fitting, type_map=["O", "H"])
+    return model.to(default_device()).eval()
 
 
 class TestModelCompression:
     def setup_method(self) -> None:
-        self.coord, self.atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+        self.coord, self.atype, cell = periodic_geometry(
+            [0, 0, 0, 1, 1], default_device()
+        )
         self.cell = cell.flatten(1)
 
     def test_eager_tables(self) -> None:
@@ -112,7 +118,7 @@ def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
             "fitting_net": {"neuron": [4], "seed": GLOBAL_SEED},
         }
     )
-    model.to(env.DEVICE).eval()
+    model.to(default_device()).eval()
     if kind == "dpa1":
         model.get_descriptor().select_ranked_neighbors()
 
@@ -120,10 +126,10 @@ def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
     coord = torch.tensor(
         [[[0, 0, 0], [1.1, 0, 0], [2.6, 0.1, 0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    atype = torch.tensor([[0, 1, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 1]], device=default_device())
 
     class SkinList(DefaultNeighborList):
         def build(
@@ -169,7 +175,7 @@ def test_compressed_dpa1_excluded_slots(descriptor_exclusion: bool) -> None:
     )
     model = EnergyModel(
         descriptor, fitting, type_map=["O", "H"], pair_exclude_types=[[0, 1]]
-    ).to(env.DEVICE)
+    ).to(default_device())
     model.eval()
     mean, stddev = descriptor.get_stat_mean_and_stddev()
     mean[:, :, 0] = 0.2
@@ -180,10 +186,10 @@ def test_compressed_dpa1_excluded_slots(descriptor_exclusion: bool) -> None:
     coord = torch.tensor(
         [[[0, 0, 0], [1, 0, 0], [2, 0, 0], [0.95, 1.85, 0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    atype = torch.tensor([[0, 1, 0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 1]], device=default_device())
     rows = atype.new_tensor([[[-1, 2], [-1, -1], [-1, 0], [1, -1]]])
     invariant, rotation, *_ = descriptor(coord, atype, rows)
     energy = fitting(invariant, atype, gr=rotation)["energy"].sum(dim=1)
@@ -205,13 +211,13 @@ def test_compressed_dpa2_full_neighborhood() -> None:
     config["descriptor"]["repinit"].update(nsel=2, tebd_input_mode="strip")
     config["descriptor"]["repformer"]["nsel"] = 1
     config["descriptor"]["seed"] = GLOBAL_SEED
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     coord = torch.tensor(
         [[[0, 0, 0], [1.2, 0.1, 0], [0.1, 1.4, 0], [1.5, 1.5, 0.1]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 0, 1, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 0, 1, 1]], device=default_device())
     reference = forward_graph(model, coord, atype)
     with pytest.raises(ValueError, match="min_nbor_dist"):
         model.enable_compression()
@@ -245,7 +251,31 @@ def _attention_model(attn_layer: int) -> EnergyModel:
             "fitting_net": {"type": "ener", "neuron": [8, 8], "seed": 3},
         }
     )
-    return model.to(env.DEVICE).eval()
+    return model.to(default_device()).eval()
+
+
+def test_angular_table_slots_round_trip() -> None:
+    """The triangular network layout survives an independent portable restore."""
+    source = DescrptSeT(
+        4.0, 3.5, [1, 1], neuron=[4, 8], precision="float32", seed=GLOBAL_SEED
+    ).to(default_device())
+    frozen = deepcopy(source).eval()
+    frozen.enable_compression(1.0)
+    assert not source.compress
+    names = dict(source.named_parameters()).keys()
+    assert dict(frozen.named_parameters()).keys() == names
+    restored = DescrptSeT.deserialize(frozen.serialize())
+    expected = dict(frozen.named_buffers())
+    actual = dict(restored.named_buffers())
+    for slot in range(4):
+        for name in ("compress_data", "compress_info"):
+            key = f"{name}.{slot}"
+            torch.testing.assert_close(actual[key], expected[key], atol=0, rtol=0)
+            assert actual[key].dtype == torch.float32
+            if actual[key].numel():
+                assert actual[key].data_ptr() != expected[key].data_ptr()
+        assert actual[f"compress_info.{slot}"].is_cpu
+        assert (actual[f"compress_data.{slot}"].numel() == 0) == (slot == 1)
 
 
 class TestRadialTables:
@@ -253,9 +283,9 @@ class TestRadialTables:
         self.coord = torch.tensor(
             [[[0, 0, 0], [1.2, 0.1, 0], [0.1, 1.4, 0], [1.5, 1.5, 0.1]]],
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
-        self.atype = torch.tensor([[0, 0, 1, 1]], device=env.DEVICE)
+        self.atype = torch.tensor([[0, 0, 1, 1]], device=default_device())
         self.nlist = self.atype.new_tensor([[[1, 2], [0, 2], [0, 3], [0, 2]]])
 
     @pytest.mark.parametrize(
@@ -300,7 +330,7 @@ class TestRadialTables:
                 type_one_side=one_side,
                 **options,
             )
-        descriptor.to(env.DEVICE).eval()
+        descriptor.to(default_device()).eval()
         expected = descriptor(self.coord, self.atype, self.nlist)
         compressed = deepcopy(descriptor)
         compressed.enable_compression(1.0, 5, 0.001, 0.01, -1)
@@ -309,6 +339,9 @@ class TestRadialTables:
             assert compressed.geo_compress and not descriptor.geo_compress
         actual = compressed(self.coord, self.atype, self.nlist)
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-10)
+        restored = type(descriptor).deserialize(compressed.serialize()).eval()
+        reopened = restored(self.coord, self.atype, self.nlist)
+        torch.testing.assert_close(reopened, expected, rtol=0, atol=1e-10)
 
     def test_se_a_graph_vacancies(self) -> None:
         """An empty slot is normalized, while an excluded pair is masked."""
@@ -322,7 +355,7 @@ class TestRadialTables:
             exclude_types=[(0, 1)],
             precision="float64",
             seed=1234,
-        ).to(env.DEVICE)
+        ).to(default_device())
         descriptor.davg[..., 0] = 0.25
         self.nlist[0, 0] = -1
         graph, types = graph_from_dense_quartet(
@@ -353,7 +386,7 @@ class TestRadialTables:
             neuron=[4, 8],
             exclude_types=[(0, 0), (0, 1)],
             seed=1234,
-        ).to(env.DEVICE)
+        ).to(default_device())
         descriptor.davg.fill_(mean)
         expected = descriptor(self.coord, self.atype, nlist)[0]
         assert not torch.allclose(expected[0, 0], expected[0, 1])

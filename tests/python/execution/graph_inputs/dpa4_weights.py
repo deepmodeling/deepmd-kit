@@ -6,9 +6,6 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
     DescrptDPA4,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from tests.cases.data.neighbor_lists import (
     DPA4Frame,
 )
@@ -20,9 +17,8 @@ from tests.cases.model_inputs.dpa4 import (
 
 class RuntimeFrame(DPA4Frame):
     @pytest.fixture(autouse=True)
-    def _setup(self, monkeypatch: pytest.MonkeyPatch, portable_baseline: None) -> None:
+    def _setup(self, cpu_policy: None, portable_baseline: None) -> None:
         self.device = torch.device("cpu")
-        monkeypatch.setattr(env, "DEVICE", self.device)
 
     def _weights(self, mmax: int) -> dict:
         config = dpa4_model_config()["descriptor"]

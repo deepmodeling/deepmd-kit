@@ -45,8 +45,8 @@ from deepmd.execution.kernels.matching.compact import (
     resolve_canonical_lower,
 )
 from deepmd.execution.kernels.readout import long_range as long_range_kernels
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     _compressible_config,
@@ -69,7 +69,7 @@ def test_compact_canonical_eligibility(
 
     monkeypatch.setattr(contract, "supports_exchange", lambda device: True)
     for variant in ("plain", "spin", "zbl"):
-        model = three_block_model(variant, device=env.DEVICE)
+        model = three_block_model(variant, device=default_device())
         assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "graph"
         assert (
             resolve_canonical_lower(model, device=torch.device("cpu")).evaluator is None
@@ -88,7 +88,7 @@ def test_compact_canonical_eligibility(
         )
 
     monkeypatch.setattr(contract, "supports_exchange", lambda device: False)
-    message_passing = three_block_model("plain", device=env.DEVICE)
+    message_passing = three_block_model("plain", device=default_device())
     assert message_passing.atomic_model.has_message_passing_across_ranks()
     assert (
         resolve_canonical_lower(message_passing, device=nvidia_target).evaluator is None

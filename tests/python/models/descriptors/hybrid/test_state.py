@@ -30,12 +30,12 @@ from deepmd.dpmodel.descriptor.se.se_r import (
 from deepmd.dpmodel.descriptor.se.se_t import (
     DescrptSeT,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
     build_neighbor_list,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.cluster import (
     five_atom_cluster,
@@ -257,9 +257,11 @@ def test_hybrid_conflicting_default_charge_spin_requires_explicit_state() -> Non
         )
 
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
 
     divergent = DescrptHybrid(
         list=[_make_dpa3([0.0, 1.0], 1), _make_dpa3([1.0, 2.0], 2)]
@@ -275,13 +277,13 @@ def test_hybrid_conflicting_default_charge_spin_requires_explicit_state() -> Non
     nlist = build_neighbor_list(
         coord, atype, 2, divergent.get_rcut(), divergent.get_sel(), False
     )
-    mapping = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    mapping = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
     with pytest.raises(ValueError, match="charge_spin"):
         divergent.call_graph(graph, atype.ravel())
     with pytest.raises(ValueError, match="charge_spin"):
         divergent(coord, atype, nlist, mapping)
 
-    explicit = torch.tensor([[2.0, 3.0]], dtype=torch.float64, device=env.DEVICE)
+    explicit = torch.tensor([[2.0, 3.0]], dtype=torch.float64, device=default_device())
     actual = divergent.call_graph(graph, atype.ravel(), charge_spin=explicit).invariant
     expected = torch.cat(
         [
@@ -331,8 +333,8 @@ def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() 
         )
 
     positions, types = five_atom_cluster()
-    coord = torch.tensor(positions, device=env.DEVICE)
-    atype = torch.tensor(types, device=env.DEVICE)
+    coord = torch.tensor(positions, device=default_device())
+    atype = torch.tensor(types, device=default_device())
     sample = {"coord": coord, "atype": atype}
 
     first = _make_dpa4c([0.0, 1.0], 1)
@@ -344,7 +346,9 @@ def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() 
         sample,
         {
             **sample,
-            "charge_spin": torch.zeros((1, 2), dtype=torch.float64, device=env.DEVICE),
+            "charge_spin": torch.zeros(
+                (1, 2), dtype=torch.float64, device=default_device()
+            ),
             "find_charge_spin": False,
         },
     ):

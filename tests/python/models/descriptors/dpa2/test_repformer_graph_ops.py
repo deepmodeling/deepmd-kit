@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.descriptor.blocks.message_passing import (
     _cal_hg,
     _make_nei_g1,
@@ -30,8 +33,8 @@ from deepmd.dpmodel.descriptor.dpa2.smooth_attention import (
 from deepmd.dpmodel.neighbor.local.edge_pairs import (
     center_edge_pairs,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 NF, NLOC, NNEI, NG = 2, 5, 7, 6
@@ -51,7 +54,7 @@ def _mk(
 
 
 def _torch_inputs(*arrays: np.ndarray) -> tuple[Any, ...]:
-    return tuple(torch.as_tensor(array, device=env.DEVICE) for array in arrays)
+    return tuple(torch.as_tensor(array, device=default_device()) for array in arrays)
 
 
 @pytest.mark.parametrize(
@@ -146,7 +149,7 @@ def test_update_g1_conv_graph_parity(g1_out_conv: bool) -> None:
     layer = _mk_layer(g1_out_conv)
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist()
     rng = np.random.default_rng(4)
-    g2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, NG)), device=env.DEVICE)
+    g2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, NG)), device=default_device())
     g1_ext = g1.reshape(NF, NLOC, 8)
     gg1 = _make_nei_g1(g1_ext, nlist.masked_fill(~mask, 0))
     ref = layer._update_g1_conv(gg1, g2, mask, sw)
@@ -256,12 +259,12 @@ def test_local_atten_below_phantom_dense_parity() -> None:
     """With all slots occupied, even logits below the vacant-slot logit sum to unit weight."""
     la = _constant_value_attention()
     nf, nloc, nnei = 1, 1, 2
-    g1 = torch.ones((nf * nloc, 1), dtype=torch.float64, device=env.DEVICE)
-    gg1 = torch.ones((nf, nloc, nnei, 1), dtype=torch.float64, device=env.DEVICE)
-    mask = torch.ones((nf, nloc, nnei), dtype=torch.bool, device=env.DEVICE)
-    sw = torch.ones((nf, nloc, nnei), dtype=torch.float64, device=env.DEVICE)
+    g1 = torch.ones((nf * nloc, 1), dtype=torch.float64, device=default_device())
+    gg1 = torch.ones((nf, nloc, nnei, 1), dtype=torch.float64, device=default_device())
+    mask = torch.ones((nf, nloc, nnei), dtype=torch.bool, device=default_device())
+    sw = torch.ones((nf, nloc, nnei), dtype=torch.float64, device=default_device())
     ref = la(g1.reshape(nf, nloc, 1), gg1, mask, sw)  # == [[[1.0]]]
-    dst = torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE)
+    dst = torch.zeros(nnei, dtype=torch.int64, device=default_device())
     got = la.call_graph(
         g1,
         dst,
@@ -281,18 +284,20 @@ def test_local_atten_cutoff_crossing_below_phantom_continuous() -> None:
 
     def run(sw_edges: torch.Tensor) -> float:
         nnei = sw_edges.shape[0]
-        g1 = torch.ones((n_total, 1), dtype=torch.float64, device=env.DEVICE)
-        mask = torch.ones(nnei, dtype=torch.bool, device=env.DEVICE)
-        dst = torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE)
+        g1 = torch.ones((n_total, 1), dtype=torch.float64, device=default_device())
+        mask = torch.ones(nnei, dtype=torch.bool, device=default_device())
+        dst = torch.zeros(nnei, dtype=torch.int64, device=default_device())
         rows = SmoothAttention.full(sw_edges, dst, n_total, sel)
         out = la.call_graph(g1, dst, mask, dst, rows)
         return out[0, 0].item()
 
-    outside = run(torch.ones(1, dtype=torch.float64, device=env.DEVICE))
+    outside = run(torch.ones(1, dtype=torch.float64, device=default_device()))
     np.testing.assert_allclose(outside, 1.0, rtol=1e-12)
     prev_gap = None
     for s in [1e-2, 1e-4, 1e-6, 1e-8, 1e-10, 1e-12]:
-        inside = run(torch.tensor([1.0, s], dtype=torch.float64, device=env.DEVICE))
+        inside = run(
+            torch.tensor([1.0, s], dtype=torch.float64, device=default_device())
+        )
         assert np.isfinite(inside)
         gap = abs(inside - outside)
         if prev_gap is not None:
@@ -311,14 +316,14 @@ def test_atten2map_below_phantom_dense_parity() -> None:
         a2m.mapqk.w.new_tensor([[1.0, -30.0]])
     )  # query 1, key -30 -> logits -30
     nf, nloc, nnei = 1, 1, 2
-    g2 = torch.ones((nf, nloc, nnei, 1), dtype=torch.float64, device=env.DEVICE)
-    h2 = torch.zeros((nf, nloc, nnei, 3), dtype=torch.float64, device=env.DEVICE)
+    g2 = torch.ones((nf, nloc, nnei, 1), dtype=torch.float64, device=default_device())
+    h2 = torch.zeros((nf, nloc, nnei, 3), dtype=torch.float64, device=default_device())
     h2[..., 0] = 1.0
-    mask = torch.ones((nf, nloc, nnei), dtype=torch.bool, device=env.DEVICE)
-    sw = torch.ones((nf, nloc, nnei), dtype=torch.float64, device=env.DEVICE)
+    mask = torch.ones((nf, nloc, nnei), dtype=torch.bool, device=default_device())
+    sw = torch.ones((nf, nloc, nnei), dtype=torch.float64, device=default_device())
     ref = a2m(g2, h2, mask, sw)  # (nf, nloc, nnei, nnei, nh)
     n_total = nf * nloc
-    dst = torch.arange(n_total, device=env.DEVICE).repeat_interleave(nnei)
+    dst = torch.arange(n_total, device=default_device()).repeat_interleave(nnei)
     q_e, k_e, pm = center_edge_pairs(
         dst,
         mask.reshape(-1),
@@ -385,8 +390,8 @@ def test_repformer_layer_call_graph_parity(case_name: str) -> None:
     layer = _mk_layer(seed=21, **_LAYER_CASES[case_name])
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(23)
     rng = np.random.default_rng(24)
-    g2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, NG)), device=env.DEVICE)
-    h2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, 3)), device=env.DEVICE)
+    g2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, NG)), device=default_device())
+    h2 = torch.as_tensor(rng.normal(size=(NF, NLOC, NNEI, 3)), device=default_device())
     g1_ext = g1.reshape(NF, NLOC, 8)
     nlist0 = nlist.clamp_min(0)
 
@@ -429,14 +434,14 @@ def test_local_atten_gradient_continuous_below_phantom() -> None:
     def out(x1: float) -> float:
         o = la.call_graph(
             torch.tensor(
-                [[1.0], [x1], [-18.0]], dtype=torch.float64, device=env.DEVICE
+                [[1.0], [x1], [-18.0]], dtype=torch.float64, device=default_device()
             ),
-            torch.tensor([1, 2], device=env.DEVICE),
-            torch.ones(2, dtype=torch.bool, device=env.DEVICE),
-            torch.zeros(2, dtype=torch.int64, device=env.DEVICE),
+            torch.tensor([1, 2], device=default_device()),
+            torch.ones(2, dtype=torch.bool, device=default_device()),
+            torch.zeros(2, dtype=torch.int64, device=default_device()),
             SmoothAttention.full(
-                torch.ones(2, dtype=torch.float64, device=env.DEVICE),
-                torch.zeros(2, dtype=torch.int64, device=env.DEVICE),
+                torch.ones(2, dtype=torch.float64, device=default_device()),
+                torch.zeros(2, dtype=torch.int64, device=default_device()),
                 n_total,
                 sel,
             ),
@@ -468,18 +473,18 @@ def test_atten2map_gradient_continuous_below_phantom() -> None:
     # segment max where the softmax renders it invisible to FD)
     a2m.mapqk.w.copy_(a2m.mapqk.w.new_tensor([[1.0, -1.0]]))
     n_total, nnei = 1, 2
-    dst = torch.arange(n_total, device=env.DEVICE).repeat_interleave(nnei)
-    mask = torch.ones(nnei, dtype=torch.bool, device=env.DEVICE)
+    dst = torch.arange(n_total, device=default_device()).repeat_interleave(nnei)
+    mask = torch.ones(nnei, dtype=torch.bool, device=default_device())
     q_e, k_e, pm = center_edge_pairs(
         dst, mask, n_total, include_self=True, ordered=True, static_nnei=nnei
     )
-    h2 = torch.zeros((nnei, 3), dtype=torch.float64, device=env.DEVICE)
+    h2 = torch.zeros((nnei, 3), dtype=torch.float64, device=default_device())
     h2[:, 0] = 1.0
 
     def out(x: float) -> float:
         # pair logits: {-x*x, -5x, -5x, -25}; -5x crosses -20 at x = 4 with
         # the self pair at -16 in-design and the (1,1) pair statically below
-        g2 = torch.tensor([[x], [5.0]], dtype=torch.float64, device=env.DEVICE)
+        g2 = torch.tensor([[x], [5.0]], dtype=torch.float64, device=default_device())
         rows = SmoothAttention.full(h2.new_ones(nnei), dst, n_total, 1).for_pairs(
             dst, q_e, k_e
         )
@@ -528,19 +533,21 @@ def test_local_atten_float32_high_logit_backward_finite() -> None:
 def test_local_atten_float32_log_spaced_sw_matches_float64() -> None:
     """Compare the active set for widely separated cutoff weights at fixed input rounding."""
     n_total, nnei, sel = 2, 4, 3
-    sw32 = torch.tensor([1.0, 0.1, 0.01, 5e-7], dtype=torch.float32, device=env.DEVICE)
+    sw32 = torch.tensor(
+        [1.0, 0.1, 0.01, 5e-7], dtype=torch.float32, device=default_device()
+    )
 
     def run(prec: str) -> float:
         la = _identity_attention(prec)
-        dt = env.PRECISION_DICT[prec]
+        dt = get_xp_precision(torch, prec)
         o = la.call_graph(
-            torch.tensor([[1.0], [-30.0]], dtype=dt, device=env.DEVICE),
-            torch.ones(nnei, dtype=torch.int64, device=env.DEVICE),
-            torch.ones(nnei, dtype=torch.bool, device=env.DEVICE),
-            torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE),
+            torch.tensor([[1.0], [-30.0]], dtype=dt, device=default_device()),
+            torch.ones(nnei, dtype=torch.int64, device=default_device()),
+            torch.ones(nnei, dtype=torch.bool, device=default_device()),
+            torch.zeros(nnei, dtype=torch.int64, device=default_device()),
             SmoothAttention.full(
                 sw32.to(dt),
-                torch.zeros(nnei, dtype=torch.int64, device=env.DEVICE),
+                torch.zeros(nnei, dtype=torch.int64, device=default_device()),
                 n_total,
                 sel,
             ),

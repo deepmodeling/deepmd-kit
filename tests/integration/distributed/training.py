@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -45,7 +45,7 @@ def _trainer(
     config: dict, source: TrainingSource | None = None, branch: str | None = None
 ) -> Trainer:
     trainer = Trainer(*resolve_training(config, source, source_task=branch))
-    assert next(trainer.wrapper.parameters()).device == DEVICE
+    assert next(trainer.wrapper.parameters()).device == default_device()
     return trainer
 
 

@@ -17,11 +17,11 @@ from deepmd.atomistic.frames import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.vesin import (
     is_vesin_torch_available,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.session.objective import (
     training_frames,
@@ -69,17 +69,17 @@ def test_prepared_full_cutoff(method: str) -> None:
 
 def test_prepared_frame_boundaries() -> None:
     """Moving the third atom to the first frame adds its bond to the first atom."""
-    model = build(_config()).to(DEVICE).eval()
+    model = build(_config()).to(default_device()).eval()
     evaluate = execution.bind(
         model,
         execution.Request(("energy",)),
-        execution.Target(DEVICE),
+        execution.Target(default_device()),
         graph_method="dense",
     )
-    coord = torch.zeros((5, 3), dtype=torch.float64, device=DEVICE)
+    coord = torch.zeros((5, 3), dtype=torch.float64, device=default_device())
     coord[:, 0] = coord.new_tensor([0, 8, 1, 12, 13])
-    types = torch.tensor([0, 1, 0, 1, 0], device=DEVICE)
-    counts = torch.tensor([2, 3], device=DEVICE)
+    types = torch.tensor([0, 1, 0, 1, 0], device=default_device())
+    counts = torch.tensor([2, 3], device=default_device())
     frames = training_frames(model, coord, types, n_node=counts)
     prepared = evaluate.prepare_graph(frames)
     rebuilt = training_frames(model, coord, types, n_node=counts)
@@ -94,16 +94,16 @@ def test_prepared_frame_boundaries() -> None:
 
 def test_prepared_condition_identity() -> None:
     """Condition names identify views independently of mapping insertion order."""
-    model = build(energy_model_params()).to(DEVICE).eval()
+    model = build(energy_model_params()).to(default_device()).eval()
     evaluate = execution.bind(
         model,
         execution.Request(("energy",)),
-        execution.Target(DEVICE),
+        execution.Target(default_device()),
         graph_method="dense",
     )
-    positions = torch.zeros((1, 2, 3), dtype=torch.float64, device=DEVICE)
+    positions = torch.zeros((1, 2, 3), dtype=torch.float64, device=default_device())
     positions[0, 1, 0] = 1
-    types = torch.tensor([[0, 1]], device=DEVICE)
+    types = torch.tensor([[0, 1]], device=default_device())
     frame = positions.new_ones((1, 1))
     atoms = positions.new_zeros((1, 2, 1))
     frames = AtomicFrames(

@@ -21,8 +21,8 @@ from deepmd.dpmodel.assembly.tasks import (
 from deepmd.execution.kernels.device.nv.launch.policy import (
     triton_available,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.gradients.clipping import (
     prepare_gradient_scale_,
@@ -106,7 +106,10 @@ def test_delayed_adam_activation_matches_restart(multiple_tasks: bool) -> None:
 def test_large_finite_updates(multiple_tasks: bool) -> None:
     """Scaling an aligned gradient preserves direction and the Adam first step."""
     shapes = ((4, 4), (4, 5), (4,), (4,))
-    params = [torch.nn.Parameter(torch.zeros(shape, device=DEVICE)) for shape in shapes]
+    params = [
+        torch.nn.Parameter(torch.zeros(shape, device=default_device()))
+        for shape in shapes
+    ]
     opt = HybridMuonOptimizer(params, lr=_LR, adam_betas=(0.99999996, 0.95))
     opt.bind_parameters(
         params, ("muon", "muon", "adam", "adamw"), multiple_tasks=multiple_tasks
@@ -205,7 +208,7 @@ def test_shared_update_rule_resolved_per_task() -> None:
 
 def test_partial_matrix_excludes_unselected_momentum() -> None:
     """A flat bank keeps its matrix scale and uses only active Nesterov rows."""
-    value = torch.nn.Parameter(torch.ones(2, 1, 4, device=DEVICE))
+    value = torch.nn.Parameter(torch.ones(2, 1, 4, device=default_device()))
     reference = deepcopy(value)
     second = deepcopy(value)
     rows = {value: (0, 1), second: (0, 1)}
@@ -242,7 +245,7 @@ def test_partial_matrix_excludes_unselected_momentum() -> None:
 
 def test_half_gradient_clipping_preserves_small_multiplier() -> None:
     """The multiplier can underflow in FP16 even when its product is normal."""
-    p = torch.nn.Parameter(torch.zeros(2, dtype=torch.float16, device=DEVICE))
+    p = torch.nn.Parameter(torch.zeros(2, dtype=torch.float16, device=default_device()))
     matrix = torch.nn.Parameter(p.new_zeros(2, 2))
     for param in (p, matrix):
         param.grad = torch.full_like(param, 49984)

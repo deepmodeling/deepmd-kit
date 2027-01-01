@@ -37,16 +37,13 @@ from deepmd.atomistic.virial import (
 from deepmd.data.reading.windows import (
     test_chunk_atoms,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
 )
 from deepmd.execution.runtime.batching import (
     AutoBatchSize,
 )
-from deepmd.execution.runtime.env import (
-    GLOBAL_PT_FLOAT_PRECISION,
-)
-from deepmd.execution.runtime.policy import (
+from deepmd.execution.runtime.precision import (
     validation_policy,
 )
 from deepmd.metrics.errors import (
@@ -54,6 +51,9 @@ from deepmd.metrics.errors import (
 )
 from deepmd.metrics.reduction import (
     WeightedMetrics,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.tensors.transfer import (
     to_torch_tensor,
@@ -249,7 +249,7 @@ class _DistributedStage(ValidationStage):
 
     def synchronize(self, error: str | None) -> str | None:
         payload: list[Any] = [error, self.records, self.path]
-        dist.broadcast_object_list(payload, src=0, device=env.DEVICE)
+        dist.broadcast_object_list(payload, src=0, device=default_device())
         error, self.records, self.path = payload
         return error
 
@@ -274,7 +274,7 @@ class _ValidationBatches:
         profile: FullValidationMetricProfile,
     ) -> None:
         self.validation_data = task.validation_data
-        self.auto_batch_size = AutoBatchSize(silent=True, device=env.DEVICE)
+        self.auto_batch_size = AutoBatchSize(silent=True)
         self.model = task.model
         self.validate_preset = task.validate_preset
         self.matmul_precision = matmul_precision
@@ -349,6 +349,8 @@ class _ValidationModel:
         auto_batch_size: AutoBatchSize,
     ) -> None:
         self.task = task
+        self.device = default_device()
+        self.dtype = get_xp_precision(torch, "default")
         self.model = task.model
         self._evaluators = {}
         if model_ema is not None:
@@ -422,7 +424,7 @@ class _ValidationModel:
                 self._evaluators[fields] = execution.bind(
                     self.model,
                     execution.Request(tuple(sorted(fields))),
-                    execution.Target(env.DEVICE),
+                    execution.Target(self.device, geometry_dtype=self.dtype),
                     graph_method=getattr(self.model, "neighbor_graph_method", "dense"),
                     compile=self.task.validation_policy.compiled_infer,
                 )
@@ -436,10 +438,8 @@ class _ValidationModel:
         ) -> dict[str, np.ndarray]:
             cell = batch.pop("box", None)
             frames = AtomicFrames(
-                torch.as_tensor(
-                    positions, dtype=GLOBAL_PT_FLOAT_PRECISION, device=env.DEVICE
-                ),
-                torch.as_tensor(types, dtype=torch.long, device=env.DEVICE),
+                torch.as_tensor(positions, dtype=self.dtype, device=self.device),
+                torch.as_tensor(types, dtype=torch.long, device=self.device),
                 pbc=cell is not None,
                 cell=to_torch_tensor(cell) if cell is not None else None,
                 conditions={

@@ -20,6 +20,9 @@ from deepmd.files.citation import (
     SOFTWARE_KEY,
     bibliography,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -48,15 +51,12 @@ def log_training_summary() -> None:
     """Report the build, execution device and distributed training environment."""
     import torch
 
-    from deepmd.execution.runtime import (
-        env,
-    )
-
     distributed = (
         torch.distributed.is_available() and torch.distributed.is_initialized()
     )
     if distributed and torch.distributed.get_rank() != 0:
         return
+    device = default_device()
     build_info = {
         "Installed to": "\n".join(deepmd.__path__),
         "DeePMD-kit": deepmd.__version__,
@@ -64,9 +64,9 @@ def log_training_summary() -> None:
         "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
     }
     build_info["Running on"] = socket.gethostname()
-    build_info["Computing Device"] = str(env.DEVICE).upper()
-    if env.DEVICE.type == "cuda":
-        build_info["Device Name"] = torch.cuda.get_device_name(env.DEVICE)
+    build_info["Computing Device"] = str(device).upper()
+    if device.type == "cuda":
+        build_info["Device Name"] = torch.cuda.get_device_name(device)
     if torch.version.cuda is not None:
         build_info["CUDA_VISIBLE_DEVICES"] = os.environ.get(
             "CUDA_VISIBLE_DEVICES", "unset"

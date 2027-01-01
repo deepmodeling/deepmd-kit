@@ -36,8 +36,8 @@ from deepmd.dpmodel.stats.bias import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.energy import (
     EnergyLoss,
@@ -377,7 +377,7 @@ def test_property_resume_with_omitted_distinguish_types(
 
     stored_params = copy.deepcopy(config["model"])
     stored_params["fitting_net"]["distinguish_types"] = False
-    model = build(copy.deepcopy(stored_params)).to(DEVICE)
+    model = build(copy.deepcopy(stored_params)).to(default_device())
     source = TaskModels(model, model_params=stored_params)
     saved_train_infos = {
         "lr": 0.001,
@@ -389,9 +389,11 @@ def test_property_resume_with_omitted_distinguish_types(
     table = model.atomic_model.descriptor.type_embedding.adam_type_embedding
     optimizer.selected_rows = {table: (0, 1)}
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], device=DEVICE)
+    atype = torch.tensor([[0, 1]], device=default_device())
     for _ in range(saved_train_infos["step"]):
         optimizer.zero_grad(set_to_none=True)
         (forward_graph(model, coord, atype)["property"] - 1.0).square().sum().backward()
@@ -463,7 +465,7 @@ def test_property_resume_with_omitted_distinguish_types(
     assert extra_state["model_params"]["fitting_net"]["distinguish_types"] is True
     assert extra_state["train_infos"] == expected_train_infos
 
-    restored = saved.restore().to(DEVICE)
+    restored = saved.restore().to(default_device())
     assert restored.get_fitting_net().get_distinguish_types() is True
     torch.testing.assert_close(restored.state_dict(), trained.state_dict())
     original = torch.load(stored_path, map_location="cpu", weights_only=True)
@@ -592,8 +594,8 @@ def test_property_constant_statistics_training(
         to_numpy_array(model.atomic_model.out_std), expected_std, rtol=1e-12, atol=1e-12
     )
 
-    coord = torch.as_tensor(coords_a, device=DEVICE)
-    atype = torch.tensor([[0, 1, 1], [0, 1, 1]], device=DEVICE)
+    coord = torch.as_tensor(coords_a, device=default_device())
+    atype = torch.tensor([[0, 1, 1], [0, 1, 1]], device=default_device())
     pred = forward_graph(model, coord, atype)["gap"]
     assert not torch.allclose(pred[0, 0], pred[1, 0])
     model.zero_grad(set_to_none=True)
@@ -655,7 +657,7 @@ def test_property_constant_statistics_training(
     # Reloading a saved record with zero out_std preserves its stored prediction.
     record = model.serialize()
     record["@variables"]["out_std"] = np.zeros((1, 3, 2))
-    legacy = type(model).deserialize(record).to(DEVICE).eval()
+    legacy = type(model).deserialize(record).to(default_device()).eval()
     assert not legacy.atomic_model.out_std.any()
     torch.testing.assert_close(
         forward_graph(legacy, coord[:1], atype[:1])["gap"],

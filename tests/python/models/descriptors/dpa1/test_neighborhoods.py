@@ -11,13 +11,13 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 from deepmd.dpmodel.neighbor.environment.matrix import (
     compute_smooth_weight,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -45,7 +45,9 @@ def _assert_ranked_features(
 
     # Only the explicit list exposes a switch for every slot.
     xyz = ext_coord.reshape(*ext_atype.shape, 3)
-    neighbors = xyz[torch.arange(len(xyz), device=env.DEVICE)[:, None, None], nlist]
+    neighbors = xyz[
+        torch.arange(len(xyz), device=default_device())[:, None, None], nlist
+    ]
     distance = torch.linalg.vector_norm(
         neighbors - xyz[:, : atype.shape[1], None], axis=-1
     )
@@ -93,9 +95,11 @@ class TestDpa1DescriptorCallGraph:
     def setup_method(self) -> None:
         rng = np.random.default_rng(2)
         self.coord = torch.as_tensor(
-            rng.normal(size=(1, 4, 3)) * 1.5, device=env.DEVICE
+            rng.normal(size=(1, 4, 3)) * 1.5, device=default_device()
         )
-        self.atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
+        self.atype = torch.tensor(
+            [[0, 1, 0, 1]], dtype=torch.int64, device=default_device()
+        )
 
     @pytest.mark.parametrize(
         "sel,exclude_types", [([30], []), ([1], []), ([30], [(0, 1)])]
@@ -133,7 +137,7 @@ class TestDpa1DescriptorCallGraph:
             self.coord.new_tensor(rng.normal(size=shape)),
             self.coord.new_tensor(0.1 + np.abs(rng.normal(size=shape))),
         )
-        box = torch.eye(3, dtype=torch.float64, device=env.DEVICE)[None] * 6.0
+        box = torch.eye(3, dtype=torch.float64, device=default_device())[None] * 6.0
         _assert_ranked_features(dd, self.coord, self.atype, box)
 
 
@@ -143,9 +147,11 @@ class TestDpa1StripRouting:
     def setup_method(self) -> None:
         rng = np.random.default_rng(7)
         self.coord = torch.as_tensor(
-            rng.normal(size=(1, 4, 3)) * 1.5, device=env.DEVICE
+            rng.normal(size=(1, 4, 3)) * 1.5, device=default_device()
         )
-        self.atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
+        self.atype = torch.tensor(
+            [[0, 1, 0, 1]], dtype=torch.int64, device=default_device()
+        )
 
     def _make(
         self,

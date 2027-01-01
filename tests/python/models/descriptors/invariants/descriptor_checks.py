@@ -10,6 +10,9 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     NeighborSelection,
@@ -20,14 +23,14 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.response.edges import (
     edge_force_virial,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
     build_neighbor_graph,
     build_neighbor_list,
     graph_from_dense_quartet,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
@@ -78,10 +81,10 @@ class DescriptorFrame(TestCaseSingleFrameWithNlist):
 
     def setUp(self, permutation: tuple[int, ...] = (2, 0, 1, 3)) -> None:
         super().setUp(permutation)
-        self.coord_ext = torch.as_tensor(self.coord_ext, device=env.DEVICE)
-        self.atype_ext = torch.as_tensor(self.atype_ext, device=env.DEVICE)
-        self.nlist = torch.as_tensor(self.nlist, device=env.DEVICE)
-        self.mapping = torch.as_tensor(self.mapping, device=env.DEVICE)
+        self.coord_ext = torch.as_tensor(self.coord_ext, device=default_device())
+        self.atype_ext = torch.as_tensor(self.atype_ext, device=default_device())
+        self.nlist = torch.as_tensor(self.nlist, device=default_device())
+        self.mapping = torch.as_tensor(self.mapping, device=default_device())
 
 
 def set_statistics(
@@ -129,8 +132,10 @@ def sample_graph(
     coord: np.ndarray = _COORD,
     atype: np.ndarray = _ATYPE,
 ) -> tuple[NeighborGraph, torch.Tensor]:
-    xyz = torch.as_tensor(coord, device=env.DEVICE, dtype=env.PRECISION_DICT[precision])
-    types = torch.as_tensor(atype, device=env.DEVICE)
+    xyz = torch.as_tensor(
+        coord, device=default_device(), dtype=get_xp_precision(torch, precision)
+    )
+    types = torch.as_tensor(atype, device=default_device())
     if full:
         graph = build_neighbor_graph(xyz, types, None, descriptor.get_rcut())
     else:
@@ -158,7 +163,7 @@ def check_consistency(
     kwargs = {} if charge_spin is None else {"charge_spin": charge_spin}
     result = descriptor.call_graph(graph, types, **kwargs)
     data = descriptor.serialize()
-    restored = type(descriptor).deserialize(data).to(env.DEVICE)
+    restored = type(descriptor).deserialize(data).to(default_device())
     rtol, default_atol = get_tols(precision)
     if atol is None:
         atol = default_atol
@@ -177,7 +182,7 @@ def check_consistency(
     mapping = np.broadcast_to(np.arange(_ATYPE.shape[1]), _ATYPE.shape)
     slots = descriptor(
         torch.as_tensor(
-            _COORD, device=types.device, dtype=env.PRECISION_DICT[precision]
+            _COORD, device=types.device, dtype=get_xp_precision(torch, precision)
         ),
         types.reshape(_ATYPE.shape),
         torch.as_tensor(nlist, device=types.device),

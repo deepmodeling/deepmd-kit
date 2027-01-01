@@ -11,6 +11,9 @@ import torch
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
+from deepmd.tensors.dtypes import (
+    interface_dtype,
+)
 from deepmd.train.session.input import (
     normalize,
 )
@@ -423,15 +426,12 @@ def test_curvature_follows_coordinate_precision(use_default: bool) -> None:
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.execution.runtime import (
-        env,
-    )
     from deepmd.train.session.objective import (
         predict,
     )
 
     model = build(se_a_water_model()).cpu().eval()
-    direction_dtype = env.GLOBAL_PT_FLOAT_PRECISION
+    direction_dtype = interface_dtype(torch)
     dtype = torch.float32 if direction_dtype == torch.float64 else torch.float64
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=dtype
@@ -445,7 +445,7 @@ def test_curvature_follows_coordinate_precision(use_default: bool) -> None:
     target = execution.Target(
         coord.device, geometry_dtype=None if use_default else dtype
     )
-    geometry_dtype = env.GLOBAL_PT_FLOAT_PRECISION if use_default else dtype
+    geometry_dtype = interface_dtype(torch) if use_default else dtype
     positions = coord.to(geometry_dtype)
     result = forward_graph(model, positions, atype, compute_hessian=True)
     exact = forward_graph(model, positions, atype, probes=probes)

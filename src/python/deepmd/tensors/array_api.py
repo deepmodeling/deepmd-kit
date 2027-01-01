@@ -267,6 +267,23 @@ def xp_complex_from_parts(real: Array, imag: Array) -> Array:
     return real + 1j * imag
 
 
+def xp_ldexp(x: Array, exponent: Array) -> Array:
+    """Scale by integer powers of two on the input device."""
+    xp = array_api_compat.array_namespace(x)
+    if array_api_compat.is_torch_array(x) and x.is_cuda:
+        import torch
+        from torch._subclasses.fake_tensor import (
+            is_fake,
+        )
+
+        # PyTorch's CUDA ldexp kernel launches on the current device. A fake
+        # tensor describes a trace and need not have a visible physical GPU.
+        if not is_fake(x) and torch.cuda.current_device() != x.device.index:
+            with torch.cuda.device(x.device):
+                return xp.ldexp(x, exponent)
+    return xp.ldexp(x, exponent)
+
+
 def xp_matmul(left: Array, right: Array) -> Array:
     """Multiply two arrays in their common namespace."""
     xp = array_api_compat.array_namespace(left, right)

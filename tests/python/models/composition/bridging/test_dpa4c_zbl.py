@@ -80,11 +80,11 @@ from deepmd.execution.kernels.matching.compact import (
     CanonicalStatus,
     resolve_canonical_lower,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.optimizer.hybrid_muon import (
     parameter_roles,
@@ -156,7 +156,7 @@ def _dimer(distance: float) -> np.ndarray:
 def test_bridging_adds_the_analytical_energy_with_long_range() -> None:
     """Adding ZBL changes only the close pair, with charges and clamp held fixed."""
     config = {**ZBL_CONFIG, "long_range": {"type": "latent_charge"}}
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     learned, inner = model.atomic_model.models
     assert learned.long_range is not None
     distances = (0.45, 2.0)
@@ -178,9 +178,9 @@ def _evaluate(
     return forward_graph(
         model,
         torch.tensor(
-            coord[None], dtype=torch.float64, device=env.DEVICE
+            coord[None], dtype=torch.float64, device=default_device()
         ).requires_grad_(True),
-        torch.tensor(atype[None], dtype=torch.int64, device=env.DEVICE),
+        torch.tensor(atype[None], dtype=torch.int64, device=default_device()),
         box=None,
     )
 
@@ -416,9 +416,9 @@ class TestDPA4CZBLBridging:
                 forward_graph(
                     model,
                     torch.tensor(
-                        isolated[None], dtype=torch.float64, device=env.DEVICE
+                        isolated[None], dtype=torch.float64, device=default_device()
                     ),
-                    torch.tensor([[0]], dtype=torch.int64, device=env.DEVICE),
+                    torch.tensor([[0]], dtype=torch.int64, device=default_device()),
                     box=None,
                 )["energy"].item()
             )
@@ -457,13 +457,13 @@ def test_force_matches_finite_difference(blocks: int) -> None:
     perturb_weights(model)
     distances = (0.3, 0.95, 1.1, 1.25) if blocks == 1 else (0.5, 0.95, 1.15)
     coord = torch.as_tensor(
-        np.stack([_cluster(r) for r in distances]), device=env.DEVICE
+        np.stack([_cluster(r) for r in distances]), device=default_device()
     )
-    atype = torch.as_tensor(ATYPE, device=env.DEVICE)
+    atype = torch.as_tensor(ATYPE, device=default_device())
     force = forward_graph(model, coord, atype.expand(len(coord), -1))["force"]
     # Group positive and negative displacements of every atom and axis by frame.
     step = 1.0e-5
-    shifts = torch.eye(len(atype) * 3, dtype=coord.dtype, device=env.DEVICE)
+    shifts = torch.eye(len(atype) * 3, dtype=coord.dtype, device=default_device())
     shifts = step * shifts.reshape(-1, len(atype), 3)
     shifted = (coord[:, None] + torch.cat((shifts, -shifts))).reshape(-1, len(atype), 3)
     energy = forward_graph(
@@ -490,10 +490,10 @@ def _evaluate_spin(
     return forward_graph(
         model,
         torch.tensor(
-            coord[None], dtype=torch.float64, device=env.DEVICE
+            coord[None], dtype=torch.float64, device=default_device()
         ).requires_grad_(True),
-        torch.tensor(ATYPE[None], dtype=torch.int64, device=env.DEVICE),
-        spin=torch.tensor(SPIN[None], dtype=torch.float64, device=env.DEVICE),
+        torch.tensor(ATYPE[None], dtype=torch.int64, device=default_device()),
+        spin=torch.tensor(SPIN[None], dtype=torch.float64, device=default_device()),
         box=None,
     )
 
@@ -538,7 +538,7 @@ _PRESET = pytest.param(
     64,
     marks=(
         pytest.mark.cuda_default_ci,
-        pytest.mark.skipif(not is_nvidia(env.DEVICE), reason="CUDA preset"),
+        pytest.mark.skipif(not is_nvidia(default_device()), reason="CUDA preset"),
     ),
 )
 _COMPRESSION = pytest.mark.parametrize("channels", [16, _PRESET], scope="class")
@@ -549,7 +549,7 @@ _CANONICAL = pytest.mark.parametrize(
 
 def _compressed_config(bridged: bool, channels: int) -> dict:
     """A float32 DPA4C model with a fixed degree-three scan width."""
-    if channels == 16 and is_nvidia(env.DEVICE) and not all_shapes_available():
+    if channels == 16 and is_nvidia(default_device()) and not all_shapes_available():
         pytest.skip("The custom width requires DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON")
     config = compressed_dpa4c(channels=channels)
     config["type_map"] = ["O", "H"]
@@ -572,20 +572,20 @@ def test_compression_keeps_the_default_charge_state(
     """
     config = _compressed_config(True, channels)
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     assert model.get_dim_chg_spin() == 0
     assert model.get_default_chg_spin() == [0.0, 1.0]
-    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=env.DEVICE)
-    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=default_device())
+    types = torch.tensor([[0, 1]], device=default_device())
     frames = coord.repeat(2, 1, 1), types.repeat(2, 1)
-    state = torch.tensor([0, 1], device=env.DEVICE)
+    state = torch.tensor([0, 1], device=default_device())
     expected = forward_graph(model, *frames)
     torch.testing.assert_close(
         forward_graph(model, *frames, charge_spin=state), expected
     )
     for pairs in ([[0, 1], [0, 2]], [1e-12, 1]):
-        conflict = torch.tensor(pairs, dtype=torch.float64, device=env.DEVICE)
+        conflict = torch.tensor(pairs, dtype=torch.float64, device=default_device())
         with pytest.raises(ValueError, match="folded"):
             forward_graph(model, *frames, charge_spin=conflict)
 
@@ -617,13 +617,13 @@ def test_compression_preserves_isolated_electronic_states(channels: int) -> None
         "energy": {"O": 0.1, "H": -0.2},
         "@charge_spin": [[0, 1], [0, 1]],
     }
-    learned = build(config).to(env.DEVICE).eval().atomic_model
+    learned = build(config).to(default_device()).eval().atomic_model
     with torch.no_grad():
         learned.descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.2)
     model = LinearEnergyModel([learned, learned], type_map=["O", "H"], weights="sum")
-    model.to(env.DEVICE).eval()
-    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=env.DEVICE)
-    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    model.to(default_device()).eval()
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=default_device())
+    types = torch.tensor([[0, 1]], device=default_device())
     expected = forward_graph(model, coord, types)["energy"]
     model.enable_compression()
     torch.testing.assert_close(
@@ -641,18 +641,20 @@ class TestCompressedDPA4CZBLBridging:
         # populate the frozen zone, the transition zone and the plain zone of
         # the clamp alike, and the end radius of the analytical term lies
         # inside the sample as well.
-        plain = build(_compressed_config(False, channels)).to(env.DEVICE).eval()
+        plain = build(_compressed_config(False, channels)).to(default_device()).eval()
         cls.inputs = graph_example(
             plain,
             nframes=2,
             nloc=9,
             dtype=torch.float32,
-            device=env.DEVICE,
+            device=default_device(),
         )
         edge_vec, edge_mask = cls.inputs.graph.edge_vec, cls.inputs.graph.edge_mask
         length = edge_vec[edge_mask].norm(dim=-1)
         edge = float(torch.quantile(length, 0.5))
-        cls.model = build(_compressed_config(True, channels)).to(env.DEVICE).eval()
+        cls.model = (
+            build(_compressed_config(True, channels)).to(default_device()).eval()
+        )
         perturb_weights(cls.model)
         descriptor = cls.model.atomic_model.models[0].descriptor
         assert descriptor.channels == channels
@@ -729,7 +731,8 @@ class TestCompressedDPA4CZBLBridging:
 
     @_CANONICAL
     @pytest.mark.skipif(
-        not is_nvidia(env.DEVICE), reason="the compact canonical route is CUDA only"
+        not is_nvidia(default_device()),
+        reason="the compact canonical route is CUDA only",
     )
     @pytest.mark.parametrize("tile", ["0", "4"])
     def test_canonical_route_matches_the_autograd_composition(
@@ -757,21 +760,22 @@ class TestCompressedDPA4CZBLBridging:
 
     @_CANONICAL
     @pytest.mark.skipif(
-        not is_nvidia(env.DEVICE), reason="the compact canonical route is CUDA only"
+        not is_nvidia(default_device()),
+        reason="the compact canonical route is CUDA only",
     )
     def test_automatic_compact_export(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The automatic short-range package retains the clamp, ZBL and biases."""
-        route = resolve_canonical_lower(self.model, device=env.DEVICE)
+        route = resolve_canonical_lower(self.model, device=default_device())
         assert route.evaluator == "dpa4c"
         path = tmp_path / "bridged.pt2"
         request = execution.Request(outputs=ENERGY_OUTPUTS)
         deploy.freeze(
-            self.model, path, entries=((request, execution.Target(env.DEVICE)),)
+            self.model, path, entries=((request, execution.Target(default_device())),)
         )
         coord, types, box = sample_geometry(
-            self.model, nframes=2, nloc=9, dtype=torch.float32, device=env.DEVICE
+            self.model, nframes=2, nloc=9, dtype=torch.float32, device=default_device()
         )
         frames = AtomicFrames(
             coord.double(), types, pbc=True, cell=box.double().reshape(2, 3, 3)
@@ -801,8 +805,8 @@ class TestCompressedDPA4CZBLBridging:
     def test_compressed_model_exports_like_its_learned_part(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        route = resolve_canonical_lower(self.model, device=env.DEVICE)
-        if is_nvidia(env.DEVICE):
+        route = resolve_canonical_lower(self.model, device=default_device())
+        if is_nvidia(default_device()):
             assert route.status is CanonicalStatus.SELECTED
         else:
             assert route.status is CanonicalStatus.FALLBACK
@@ -837,24 +841,26 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
 
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     types = ["O", "H"]
-    learned = build(_compressed_config(False, channels)).to(env.DEVICE).eval()
+    learned = build(_compressed_config(False, channels)).to(default_device()).eval()
     learned.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     rcut = learned.get_rcut()
     inner = InnerPotentialAtomicModel(
         type_map=types, rcut=rcut, precision="float64"
-    ).to(env.DEVICE)
+    ).to(default_device())
     standalone = (
-        LinearEnergyModel([inner], type_map=types, weights="sum").to(env.DEVICE).eval()
+        LinearEnergyModel([inner], type_map=types, weights="sum")
+        .to(default_device())
+        .eval()
     )
     assert (
-        resolve_canonical_lower(standalone, device=env.DEVICE).status
+        resolve_canonical_lower(standalone, device=default_device()).status
         is CanonicalStatus.FALLBACK
     )
     assert standalone.atomic_model.graph_edge_dtype() == "float64"
 
     mixed = (
         LinearEnergyModel([learned.atomic_model, inner], type_map=types, weights="sum")
-        .to(env.DEVICE)
+        .to(default_device())
         .eval()
     )
     assert mixed.atomic_model.fused_decomposition() == (
@@ -863,7 +869,7 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
     )
     assert mixed.atomic_model.graph_edge_dtype() == "float64"
     assert (
-        resolve_canonical_lower(mixed, device=env.DEVICE).status
+        resolve_canonical_lower(mixed, device=default_device()).status
         is CanonicalStatus.FALLBACK
     )
 
@@ -871,9 +877,9 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [0.6, 0.1234567890123, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
     batch = build_batch_graph(mixed, "dense", coord, atype, None, None, with_csr=True)
     inputs = GraphInputs.from_batch(
         mixed, batch, coord, fparam=None, aparam=None, charge_spin=None, spin=None
@@ -905,7 +911,7 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
     # Casting a float32 pair table buffer to float64 also declines FP32 paths.
     cast_inner = (
         InnerPotentialAtomicModel(type_map=types, rcut=rcut, precision="float32")
-        .to(device=env.DEVICE, dtype=torch.float64)
+        .to(device=default_device(), dtype=torch.float64)
         .eval()
     )
     assert cast_inner.graph_edge_dtype() == "float64"
@@ -914,24 +920,24 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
         LinearEnergyModel(
             [learned.atomic_model, cast_inner], type_map=types, weights="sum"
         )
-        .to(env.DEVICE)
+        .to(default_device())
         .eval()
     )
     cast_total = evaluate_graph_outputs(cast_mixed, inputs, do_atomic_virial=True)
     assert torch.isfinite(cast_total["energy_redu"]).all()
 
-    if is_nvidia(env.DEVICE):
+    if is_nvidia(default_device()):
         multiblock = _compressed_config(False, channels)
         multiblock["descriptor"]["n_blocks"] = 2
-        mb_learned = build(multiblock).to(env.DEVICE).eval()
+        mb_learned = build(multiblock).to(default_device()).eval()
         mb_learned.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
         mb_mixed = (
             LinearEnergyModel(
                 [mb_learned.atomic_model, inner], type_map=types, weights="sum"
             )
-            .to(env.DEVICE)
+            .to(default_device())
             .eval()
         )
-        route = resolve_canonical_lower(mb_mixed, device=env.DEVICE)
+        route = resolve_canonical_lower(mb_mixed, device=default_device())
         assert route.status is CanonicalStatus.REJECTED
         assert route.reason is not None and "float64" in route.reason

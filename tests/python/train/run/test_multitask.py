@@ -45,8 +45,8 @@ from deepmd.dpmodel.assembly.sharing import (
 from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.samples import (
     make_stat_input,
@@ -527,7 +527,7 @@ def test_change_type_map_stat(descriptor: dict) -> None:
     def model_with_stats(type_map: list[str]) -> torch.nn.Module:
         params = deepcopy(model_config)
         params["type_map"] = type_map
-        model = build(params).to(DEVICE)
+        model = build(params).to(default_device())
         data = DeepmdDataSystem(
             systems=process_systems([WATER_TRAIN]),
             batch_size=1,
@@ -1033,11 +1033,17 @@ def test_finetune_shared_owner_and_restart(
             other = fit_a.nets.get_parameter(name)
             assert (other is param) == share_fitting
             torch.testing.assert_close(
-                param, expected_fit.nets.get_parameter(name).to(DEVICE), rtol=0, atol=0
+                param,
+                expected_fit.nets.get_parameter(name).to(default_device()),
+                rtol=0,
+                atol=0,
             )
             assert share_fitting or not torch.equal(other, param)
         torch.testing.assert_close(
-            fit_b.fparam_avg, expected_fit.fparam_avg.to(DEVICE), rtol=0, atol=0
+            fit_b.fparam_avg,
+            expected_fit.fparam_avg.to(default_device()),
+            rtol=0,
+            atol=0,
         )
         assert (fit_a.fparam_avg is fit_b.fparam_avg) == share_fitting
         assert fit_a.dim_descrpt == fit_b.dim_descrpt == expected_fit.dim_descrpt

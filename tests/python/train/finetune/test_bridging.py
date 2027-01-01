@@ -36,8 +36,8 @@ from deepmd.dpmodel.neighbor.environment.contact_clamp import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.finetune import (
     finetune_definition,
@@ -162,7 +162,7 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
         state["atomic_model.descriptor.pair_film.periodic_prior"] = torch.as_tensor(
             table
         )
-    model = build(restore_definition(params, state, prefix="")).to(DEVICE)
+    model = build(restore_definition(params, state, prefix="")).to(default_device())
     prior = (
         "type_embedding.element_prior.prior_features"
         if family == "dpa4"
@@ -171,7 +171,7 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
     values = model.get_descriptor().get_buffer(prior)
     values[:-1].add_(0.25)
     coords = values.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])
-    types = torch.tensor([[0, 1, 1]], device=DEVICE)
+    types = torch.tensor([[0, 1, 1]], device=default_device())
     reference = forward_graph(model.eval(), coords.clone().requires_grad_(), types)
     composed = {
         "type": "linear_ener",
@@ -188,7 +188,7 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
         )
         params, rules = get_finetune_rules(source, target, change_model_params=True)
         rule = rules["Default"]
-        model = build(finetune_definition(source, params, rule)).to(DEVICE)
+        model = build(finetune_definition(source, params, rule)).to(default_device())
         transfer_finetune_weights(source, model, params, rule)
         if family == "dpa4c":
             rows.append(3)
@@ -212,12 +212,12 @@ class TestFinetuneComposition(CompositionTransfer):
             "type_map": ["O", "H"],
             "models": [{**plain, "type_map": ["H", "O"]}],
         }
-        model = build(plain).to(DEVICE).eval()
+        model = build(plain).to(default_device()).eval()
         model.atomic_model.descriptor.repinit.mean[1, :, 0] = 0.75
         bias = model.atomic_model.out_bias
         bias[0, :, 0] = bias.new_tensor([3.0, 5.0])
         coords = bias.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])
-        types = torch.tensor([[0, 1, 1]], device=DEVICE)
+        types = torch.tensor([[0, 1, 1]], device=default_device())
         reference = forward_graph(model, coords.clone().requires_grad_(), types)
 
         # Cross both model boundaries and change a child's order in place.
@@ -232,7 +232,7 @@ class TestFinetuneComposition(CompositionTransfer):
             params, rules = get_finetune_rules(
                 source, target, change_model_params=False
             )
-            model = build(params).to(DEVICE).eval()
+            model = build(params).to(default_device()).eval()
             transfer_finetune_weights(source, model, params, rules["Default"])
             torch.testing.assert_close(model.atomic_model.out_bias, bias)
             result = forward_graph(model, coords.clone().requires_grad_(), types)
@@ -262,19 +262,19 @@ class TestFinetuneComposition(CompositionTransfer):
             }
 
         params = composition(["O", "H"], values)
-        original = build(params).to(DEVICE).eval()
+        original = build(params).to(default_device()).eval()
         source = TrainingSource(
             "", "finetune", params, TaskModels(original, params).state_dict()
         )
         coord = original.get_out_bias().new_tensor([[[0, 0, 0], [1, 0, 0]]])
-        types = torch.zeros((1, 2), dtype=torch.long, device=DEVICE)
+        types = torch.zeros((1, 2), dtype=torch.long, device=default_device())
         prior = forward_graph(original, coord, types)
 
         def transfer(target: dict) -> dict[str, torch.Tensor]:
             params, rules = get_finetune_rules(
                 source, target, change_model_params=False
             )
-            tuned = build(params).to(DEVICE).eval()
+            tuned = build(params).to(default_device()).eval()
             transfer_finetune_weights(source, tuned, params, rules["Default"])
             return forward_graph(tuned, coord, types)
 
@@ -297,7 +297,7 @@ class TestFinetuneComposition(CompositionTransfer):
         """A learned child's exclusion applies to its own bias after reordering."""
         params = expand_bridging_method(deepcopy(ZBL_CONFIG))
         params["models"][0].update(pair_exclude_types=[[0, 1]], atom_exclude_types=[1])
-        original = build(params).to(DEVICE).eval()
+        original = build(params).to(default_device()).eval()
         self.assertIsNone(original.atomic_model.fused_decomposition())
         learned, analytical = original.atomic_model.models
         learned.out_bias.fill_(2.0)
@@ -309,11 +309,11 @@ class TestFinetuneComposition(CompositionTransfer):
         target["models"].reverse()
         target["models"][1]["fitting_net"]["seed"] = 20
         target, rules = get_finetune_rules(source, target, change_model_params=False)
-        model = build(target).to(DEVICE).eval()
+        model = build(target).to(default_device()).eval()
         transfer_finetune_weights(source, model, target, rules["Default"])
 
         coords = learned.out_bias.new_tensor([[[0, 0, 0], [0, 3.5, 0], [1.2, 0, 0]]])
-        types = torch.tensor([[0, 1, 0]], device=DEVICE)
+        types = torch.tensor([[0, 1, 0]], device=default_device())
         expected = forward_graph(original, coords, types)
         self.assertEqual(expected["atom_energy"][0, 1, 0].item(), 1.0)
         self.assertGreater(expected["force"].abs().max().item(), 1e-8)

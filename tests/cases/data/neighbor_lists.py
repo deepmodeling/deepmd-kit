@@ -3,8 +3,8 @@
 import numpy as np
 import torch
 
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -57,7 +57,7 @@ class DPA4Frame(TestCaseSingleFrameWithNlist):
 
     def setup_method(self) -> None:
         super().setUp()
-        self.device = env.DEVICE
+        self.device = default_device()
 
     def inputs(
         self, dtype: torch.dtype = torch.float64

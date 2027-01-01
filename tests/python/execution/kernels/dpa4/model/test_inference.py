@@ -57,12 +57,12 @@ from deepmd.execution.kernels.device.nv.launch.cutile_configs import (
 from deepmd.execution.kernels.dpa4.selection import (
     select_functions,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     backend_device_type,
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.native_spin import (
     NATIVE_SPIN_CONFIG,
@@ -379,7 +379,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         unbridged one.
         """
         _require_convolution()
-        if not dispatch.triton_available(env.DEVICE):
+        if not dispatch.triton_available(default_device()):
             pytest.skip("Triton is unavailable")
 
         data = kernel_descriptor(
@@ -551,7 +551,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             _require_convolution()
             if not (edge_radial.op_available() and wigner_dense.op_available()):
                 pytest.skip("Requires CUDA radial and Wigner operators")
-        if backend == "triton" and not dispatch.triton_available(env.DEVICE):
+        if backend == "triton" and not dispatch.triton_available(default_device()):
             pytest.skip("Triton is unavailable")
         if backend == "cutile" and not CUTILE_AVAILABLE:
             pytest.skip("cuda.tile is unavailable")
@@ -686,6 +686,7 @@ def test_launch_tables_follow_the_current_device(
 
 
 @pytest.mark.usefixtures("portable_baseline")
+@pytest.mark.usefixtures("cpu_policy")
 def test_compensated_stack_checks_reloaded_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -694,7 +695,6 @@ def test_compensated_stack_checks_reloaded_weights(
         so2_value_path,
     )
 
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     monkeypatch.setenv("DP_TRITON_INFER", "3")
     monkeypatch.setattr(so2_value_path, "TRITON_AVAILABLE", True)
     monkeypatch.setattr(so2_value_path, "stack_fp16x3_configs", lambda *a, **kw: ())
@@ -850,7 +850,7 @@ def test_o3_accelerated_model_matches_dense(
         _require_convolution()
     if gate == "DP_CUDA_TRAIN" and not so2_conv_train.op_available():
         pytest.skip("Requires CUDA training operators")
-    if gate.startswith("DP_TRITON") and not dispatch.triton_available(env.DEVICE):
+    if gate.startswith("DP_TRITON") and not dispatch.triton_available(default_device()):
         pytest.skip("Requires Triton")
     dense = build(config).to("cuda").train(training)
     perturb_parameters(dense, 541)

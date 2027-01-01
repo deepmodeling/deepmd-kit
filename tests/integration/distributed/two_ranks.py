@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Bind each distributed worker's device before importing DeePMD-kit."""
+"""Bind each distributed worker's device before its first allocation."""
 
 import importlib
 import os
@@ -24,6 +24,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from deepmd.tensors.device import (
+    default_device,
+)
+
 
 def _launch_worker(
     rank: int,
@@ -43,12 +47,8 @@ def _launch_worker(
     else:
         torch.set_num_threads(1)
 
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
-
     expected = torch.device("cuda", rank) if device == "cuda" else torch.device("cpu")
-    assert DEVICE == expected
+    assert default_device() == expected
     module = importlib.import_module(module_name)
     # Private output directories expose stray writes by non-chief ranks.
     directory = root if shared else root / str(rank)
@@ -108,13 +108,11 @@ def run_two_ranks(
     worker: Callable[..., dict], *args: Any, shared: bool = False
 ) -> tuple[dict, dict]:
     """Collect both CPU snapshots before releasing the workers' output directory."""
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
-
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        spawn_two_ranks(worker, root, *args, device=DEVICE.type, shared=shared)
+        spawn_two_ranks(
+            worker, root, *args, device=default_device().type, shared=shared
+        )
         return (
             torch.load(root / "0.pt", weights_only=True),
             torch.load(root / "1.pt", weights_only=True),

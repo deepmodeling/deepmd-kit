@@ -21,11 +21,11 @@ from deepmd.dpmodel.nn.layers.activation import (
 from deepmd.dpmodel.nn.layers.network import (
     NativeLayer,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -49,7 +49,7 @@ def test_activation(name: str) -> None:
     result = reference(array_api_strict.asarray(probe))
     np.testing.assert_allclose(expected, to_numpy_array(result), atol=1e-10)
 
-    x = torch.tensor(probe, device=DEVICE, requires_grad=True)
+    x = torch.tensor(probe, device=default_device(), requires_grad=True)
     output = get_activation_fn(name)(x)
     np.testing.assert_allclose(expected, to_numpy_array(output), atol=1e-10)
     (gradient,) = torch.autograd.grad(output.sum(), x)
@@ -63,12 +63,16 @@ def test_gelu_curvature(dtype: torch.dtype) -> None:
     """Compare the tanh GELU force pullback with its logistic form."""
     x = torch.tensor(
         [-8, -3, -1, -0.5, -(2**-12), 0, 2**-12, 0.5, 1, 3, 8],
-        device=DEVICE,
+        device=default_device(),
         dtype=dtype,
         requires_grad=True,
     )
-    upstream = torch.linspace(-0.75, 0.5, x.numel(), device=DEVICE, dtype=dtype)
-    direction = torch.linspace(0.25, -1, x.numel(), device=DEVICE, dtype=dtype)
+    upstream = torch.linspace(
+        -0.75, 0.5, x.numel(), device=default_device(), dtype=dtype
+    )
+    direction = torch.linspace(
+        0.25, -1, x.numel(), device=default_device(), dtype=dtype
+    )
 
     def derivatives(y: torch.Tensor) -> tuple[torch.Tensor, ...]:
         (gradient,) = torch.autograd.grad(y, x, upstream, create_graph=True)

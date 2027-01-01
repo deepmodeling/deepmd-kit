@@ -18,9 +18,6 @@ from typing import (
 
 import torch
 
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.train.gradients.clipping import (
     clip_grad_norm_,
     prepare_gradient_scale_,
@@ -128,7 +125,7 @@ def apply_gradients(trainer: Trainer, *, scaled: bool = False) -> bool:
 def _distributed_update(trainer: Trainer, reduction: GradientReduction) -> bool:
     """Average unscaled gradients only after all ranks accept the step."""
     overflow, active, flags = reduction.decision()
-    rows = trainer._element_rows.select(flags, device=env.DEVICE)
+    rows = trainer._element_rows.select(flags, device=trainer.device)
     if not any(
         used and (p not in rows or len(rows[p]))
         for p, used in zip(reduction.parameters, active, strict=True)

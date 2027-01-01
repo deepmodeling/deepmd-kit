@@ -5,6 +5,9 @@ import json
 
 import pytest
 
+from deepmd.tensors.device import (
+    default_device,
+)
 from tests.cases.data.paths import (
     REFERENCE,
 )
@@ -34,23 +37,20 @@ def test_tensor_prediction(task: str) -> None:
         GraphInputs,
         forward_graph,
     )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
     from deepmd.infer import (
         open_session,
     )
 
     record = read_weights(ROOT / f"{task}.json")
-    model = BaseModel.deserialize(record["model"]).to(DEVICE).eval()
+    model = BaseModel.deserialize(record["model"]).to(default_device()).eval()
     model.restore_neighborhood(record["bounded_neighbors"])
     case = json.loads((ROOT / "case.json").read_text())
-    coord = torch.tensor(case["coord"], dtype=torch.float64, device=DEVICE)
-    box = torch.tensor(case["box"], dtype=torch.float64, device=DEVICE)
-    atype = torch.tensor(case["atype"], device=DEVICE)
-    mapping = torch.tensor(case["mapping"], device=DEVICE)
-    shifts = torch.tensor(case["shifts"], dtype=coord.dtype, device=DEVICE)
-    nlist = torch.tensor(case["nlist"], device=DEVICE)
+    coord = torch.tensor(case["coord"], dtype=torch.float64, device=default_device())
+    box = torch.tensor(case["box"], dtype=torch.float64, device=default_device())
+    atype = torch.tensor(case["atype"], device=default_device())
+    mapping = torch.tensor(case["mapping"], device=default_device())
+    shifts = torch.tensor(case["shifts"], dtype=coord.dtype, device=default_device())
+    nlist = torch.tensor(case["nlist"], device=default_device())
 
     local = forward_graph(
         model, coord[None], atype[None], box[None], do_atomic_virial=True
@@ -74,7 +74,7 @@ def test_tensor_prediction(task: str) -> None:
     extended = inputs.evaluate(model, {}, do_atomic_virial=True)
 
     def check(key: str, actual: torch.Tensor) -> None:
-        expected = torch.tensor(case[key], dtype=torch.float64, device=DEVICE)
+        expected = torch.tensor(case[key], dtype=torch.float64, device=default_device())
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-11)
 
     frames = AtomicFrames(coord, atype, cell=box, pbc=True)

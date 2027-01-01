@@ -10,6 +10,7 @@ from deepmd.atomistic.quantities import (
 from deepmd.tensors.array_api import (
     to_numpy_array,
     xp_check_all,
+    xp_ldexp,
     xp_stop_gradient,
 )
 
@@ -39,7 +40,7 @@ def resolved_cells(cells: Array, reciprocal: bool, *, extended: bool = False) ->
     # Independent binary scaling preserves orientation and relative volume.
     # All six products then have magnitude at most one.
     _, exponent = xp.frexp(xp.max(xp.abs(work), axis=-1, keepdims=True))
-    scaled = xp.ldexp(work, -exponent)
+    scaled = xp_ldexp(work, -exponent)
     a, b, c = scaled[:, 0], scaled[:, 1], scaled[:, 2]
     terms = (
         a[:, 0] * b[:, 1] * c[:, 2],

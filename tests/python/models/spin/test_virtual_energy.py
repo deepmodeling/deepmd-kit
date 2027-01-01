@@ -38,8 +38,8 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.inheritance import (
     apply_checkpoint_defaults,
@@ -62,7 +62,7 @@ dtype = torch.float64
 
 
 def _make_model() -> SpinModel:
-    return build(SPIN_DATA).to(env.DEVICE).eval()
+    return build(SPIN_DATA).to(default_device()).eval()
 
 
 def _periodic_frame() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -71,8 +71,13 @@ def _periodic_frame() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.T
     cell = cell + cell.T + 5.0 * torch.eye(3, dtype=dtype)
     coord = torch.rand((1, 6, 3), dtype=dtype, generator=generator) @ cell
     spin = 0.5 * torch.rand(coord.shape, dtype=dtype, generator=generator)
-    atype = torch.tensor([[0, 0, 1, 0, 1, 1]], device=env.DEVICE)
-    return coord.to(env.DEVICE), atype, spin.to(env.DEVICE), cell[None].to(env.DEVICE)
+    atype = torch.tensor([[0, 0, 1, 0, 1, 1]], device=default_device())
+    return (
+        coord.to(default_device()),
+        atype,
+        spin.to(default_device()),
+        cell[None].to(default_device()),
+    )
 
 
 def _padded_frames(
@@ -81,11 +86,13 @@ def _padded_frames(
     generator = torch.Generator().manual_seed(GLOBAL_SEED)
     coord = scale * torch.rand((2, 6, 3), dtype=dtype, generator=generator)
     spin = torch.rand(coord.shape, dtype=dtype, generator=generator)
-    atype = torch.tensor([[0, 0, 1, 0, 1, 1], [0, 0, 1, 0, -1, -1]], device=env.DEVICE)
+    atype = torch.tensor(
+        [[0, 0, 1, 0, 1, 1], [0, 0, 1, 0, -1, -1]], device=default_device()
+    )
     coord[1, -2:] = 0.0
     spin[1, -2:] = 0.0
-    box = (8.0 * torch.eye(3, dtype=dtype, device=env.DEVICE)).repeat(2, 1, 1)
-    return coord.to(env.DEVICE), atype, spin.to(env.DEVICE), box
+    box = (8.0 * torch.eye(3, dtype=dtype, device=default_device())).repeat(2, 1, 1)
+    return coord.to(default_device()), atype, spin.to(default_device()), box
 
 
 @pytest.fixture
@@ -113,7 +120,7 @@ def test_output_shapes_and_reload() -> None:
     assert result["force"].shape == result["force_mag"].shape == (1, 6, 3)
     assert result["mask_mag"].shape == (1, 6, 1)
     assert result["virial"].shape == (1, 9)
-    restored = BaseModel.deserialize(model.serialize()).to(env.DEVICE).eval()
+    restored = BaseModel.deserialize(model.serialize()).to(default_device()).eval()
     assert isinstance(restored, SpinModel)
     torch.testing.assert_close(
         forward_graph(restored, coord, atype, spin=spin, box=box),
@@ -129,7 +136,7 @@ def test_mixed_size_padding_mask_is_public() -> None:
     spin[:, 0] = 0.0
     reference = forward_graph(_make_model(), coord, atype, spin=spin, box=box)
     spin[atype < 0] = torch.nan
-    model = build(normalize_model(SPIN_DATA)).to(env.DEVICE).eval()
+    model = build(normalize_model(SPIN_DATA)).to(default_device()).eval()
     with pytest.raises(ValueError, match="spin"):
         forward_graph(model, coord, atype, spin=spin.transpose(0, 1), box=box)
     result = forward_graph(model, coord, atype, spin=spin, box=box)
@@ -156,7 +163,7 @@ def test_virtual_site_geometry_precision(monkeypatch: pytest.MonkeyPatch) -> Non
     config = copy.deepcopy(SPIN_DATA)
     config["spin"]["virtual_scale"] = [0.25]
     model = build(config).cpu().eval()
-    monkeypatch.setattr(env, "GLOBAL_PT_FLOAT_PRECISION", torch.float32)
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
     coord = torch.tensor([[[2**24, 0, 0], [2**24 + 1, 0, 0]]], dtype=dtype)
     spin = coord.new_tensor([[[1, 0, 0], [-1, 0, 0]]])
     types = torch.zeros((1, 2), dtype=torch.int64)
@@ -253,18 +260,18 @@ def test_executor_virtual_neighbors(slots: int, eager_backend: Mock) -> None:
     config["spin"]["use_spin"] = [True]
     config["descriptor"]["sel"] = [slots]
     model = build(config)
-    model = model.to(env.DEVICE).train()
+    model = model.to(default_device()).train()
     # The opposing site crosses the cutoff in frame one. The farthest
     # owner carries a closer site in frame two. In frame three two real
     # atoms tie with the center's virtual site at the selection limit.
-    coord = torch.zeros((3, 3, 3), dtype=dtype, device=env.DEVICE)
+    coord = torch.zeros((3, 3, 3), dtype=dtype, device=default_device())
     coord[:, :, 0] = coord.new_tensor(
         [[0.0, 4.10, 7.0], [0.0, 3.7, 3.8], [0.0, 0.314, -0.314]]
     )
     spin = torch.zeros_like(coord)
     spin[:2, :, 0] = coord.new_tensor([[1.0, -1.0, 1.0], [1.0, 1.0, -1.0]])
     spin[2, :, 1] = 1.0
-    atype = torch.zeros(coord.shape[:2], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.zeros(coord.shape[:2], dtype=torch.int64, device=default_device())
     frames = slice(1, None) if slots == 1 else slice(1)
     coord, atype, spin = coord[frames], atype[frames], spin[frames]
     actual = forward_graph(
@@ -488,7 +495,7 @@ def test_graph_export(tmp_path: Path) -> None:
     path = tmp_path / "virtual.pt2"
     outputs = ("energy", "atom_energy", "force", "virial", "force_mag")
     request = execution.Request(outputs=outputs)
-    deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
+    deploy.freeze(model, path, entries=((request, execution.Target(default_device())),))
     frames = AtomicFrames(coord, atype, pbc=True, cell=box, conditions={"spin": spin})
     with infer.open_session(path) as session:
         actual = session.prepare(outputs=outputs)(frames)
@@ -538,17 +545,17 @@ def test_spin_hybrid_routes_explicit_env_protection(
     # The archived mask also determines the exclusions after a portable
     # round trip, even if the input declared a different local exclusion.
     del original["descriptor"]["list"][1]["exclude_types"]
-    unmasked = build(original).to(env.DEVICE).eval()
-    model = model.to(env.DEVICE).eval()
+    unmasked = build(original).to(default_device()).eval()
+    model = model.to(default_device()).eval()
     target_config = copy.deepcopy(config)
     target_config["atom_exclude_types"] = [0]
     target_config["descriptor"].pop("env_protection")
     for leaf in target_config["descriptor"]["list"]:
         leaf.pop("env_protection", None)
     apply_checkpoint_defaults(target_config, config, restart=True)
-    target = build(target_config).to(env.DEVICE).eval()
+    target = build(target_config).to(default_device()).eval()
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype, device=default_device()
     )
     inputs = {
         "coord": coord,
@@ -565,7 +572,7 @@ def test_spin_hybrid_routes_explicit_env_protection(
             target.get_fitting_net().exclude_types
             == source.get_fitting_net().exclude_types
         )
-        restored = BaseModel.deserialize(target.serialize()).to(env.DEVICE).eval()
+        restored = BaseModel.deserialize(target.serialize()).to(default_device()).eval()
         torch.testing.assert_close(
             forward_graph(restored, **inputs), forward_graph(source, **inputs)
         )

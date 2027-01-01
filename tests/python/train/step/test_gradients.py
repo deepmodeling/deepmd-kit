@@ -15,8 +15,8 @@ import torch
 from deepmd.execution.kernels.device.nv.launch.policy import (
     triton_available,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.gradients.clipping import (
     clip_grad_norm_,
@@ -58,7 +58,7 @@ def test_clipping_with_unrepresentable_multiplier(
     dtype: torch.dtype, magnitude: float, limit: float
 ) -> None:
     """The clipped components fit even when the multiplier rounds to zero."""
-    p = torch.nn.Parameter(torch.empty(2, dtype=dtype, device=DEVICE))
+    p = torch.nn.Parameter(torch.empty(2, dtype=dtype, device=default_device()))
     p.grad = p.new_tensor([magnitude, -magnitude])
     clip_grad_norm_([p], limit)
     # Round the analytical component only once at the target precision.

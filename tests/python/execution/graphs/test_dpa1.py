@@ -26,8 +26,8 @@ from deepmd.execution.binding.executor import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -56,7 +56,7 @@ from tests.support.execution.tracing import (
 
 class TestDpa1GraphLower:
     def setup_method(self) -> None:
-        self.device = env.DEVICE
+        self.device = default_device()
         self.rcut = 4.0
         self.rcut_smth = 0.5
         self.nt = 2
@@ -316,22 +316,27 @@ class TestDpa1GraphLower:
 @pytest.mark.parametrize("training", [False, True])
 def test_graph_forward_aparam_flattened_frames(training: bool) -> None:
     """Flattened training aparam must match the canonical per-atom layout."""
-    model = dpa1_graph_model(env.DEVICE, numb_aparam=2).train(training)
+    model = dpa1_graph_model(default_device(), numb_aparam=2).train(training)
     model.neighbor_graph_method = "dense"
     nframes, nloc, nda = 2, 3, 2
-    rng = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
+    rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
     coord = (
         torch.rand(
-            nframes, nloc, 3, dtype=torch.float64, device=env.DEVICE, generator=rng
+            nframes,
+            nloc,
+            3,
+            dtype=torch.float64,
+            device=default_device(),
+            generator=rng,
         )
         * 3.0
     )
-    atype = torch.tensor([[0, 1, 0], [1, 0, 1]], device=env.DEVICE)
-    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
+    atype = torch.tensor([[0, 1, 0], [1, 0, 1]], device=default_device())
+    box = torch.eye(3, dtype=torch.float64, device=default_device()).reshape(1, 9)
     box = box.repeat(nframes, 1) * 20.0
     # Distinct values across frames, atoms and components expose indexing errors.
     aparam = torch.linspace(
-        0.1, 1.2, nframes * nloc * nda, dtype=torch.float64, device=env.DEVICE
+        0.1, 1.2, nframes * nloc * nda, dtype=torch.float64, device=default_device()
     ).reshape(nframes, nloc, nda)
     kwargs = {"box": box, "do_atomic_virial": True}
     ref = forward_graph(model, coord, atype, aparam=aparam, **kwargs)

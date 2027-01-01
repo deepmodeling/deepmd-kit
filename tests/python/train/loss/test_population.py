@@ -2,8 +2,8 @@
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.properties.population import (
     PopulationLoss,
@@ -14,11 +14,13 @@ def test_population_totals_exclude_unobserved_frames() -> None:
     """The spin sum and mean atom count exclude frames with no included sites."""
     nan = torch.nan
     population = torch.tensor(
-        [[nan, nan], [1.0, 0.0], [0.0, 0.0]], device=DEVICE, requires_grad=True
+        [[nan, nan], [1.0, 0.0], [0.0, 0.0]],
+        device=default_device(),
+        requires_grad=True,
     )
     model = {
         "population": population,
-        "n_node": torch.tensor([1, 2], device=DEVICE),
+        "n_node": torch.tensor([1, 2], device=default_device()),
         "mask": population.new_tensor([0, 1, 1]),
     }
     loss = PopulationLoss(loss_func="mae", metric=["mae", "rmse"])
@@ -46,7 +48,7 @@ def test_population_totals_at_exact_fit(
 ) -> None:
     """Identical populations yield zero frame residuals and gradients."""
     # The total exceeds the FP16 range and its last term is below one FP32 ULP.
-    pred = torch.full((4096, 2), 20.0, dtype=prediction_dtype, device=DEVICE)
+    pred = torch.full((4096, 2), 20.0, dtype=prediction_dtype, device=default_device())
     pred[-1, 0] = 2.0**-10
     target = pred.to(label_dtype, copy=True)
     pred.requires_grad_()

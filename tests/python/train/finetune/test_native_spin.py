@@ -43,8 +43,8 @@ from deepmd.dpmodel.definition.presets import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.inheritance import (
     get_finetune_rules,
@@ -113,7 +113,7 @@ def _canonical_config(config: dict) -> dict:
 
 
 def _build(config: dict) -> torch.nn.Module:
-    return build(deepcopy(config)).to(DEVICE)
+    return build(deepcopy(config)).to(default_device())
 
 
 def _learned(model: torch.nn.Module) -> torch.nn.Module:
@@ -124,7 +124,7 @@ def _learned(model: torch.nn.Module) -> torch.nn.Module:
 def _pretrained(config: dict) -> torch.nn.Module:
     """Build a geometric model whose nonzero forces make transfer observable."""
     model = _build(config)
-    generator = torch.Generator(device=DEVICE).manual_seed(31)
+    generator = torch.Generator(device=default_device()).manual_seed(31)
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.add_(
@@ -152,14 +152,16 @@ def _inputs() -> dict[str, torch.Tensor]:
         "coord": torch.tensor(
             [[[0.0, 0.0, 0.0], [1.3, 0.2, 0.1], [0.3, 1.5, 0.4]]],
             dtype=torch.float64,
-            device=DEVICE,
+            device=default_device(),
         ),
-        "atype": torch.tensor([[0, 1, 0]], device=DEVICE),
-        "box": (6.0 * torch.eye(3, dtype=torch.float64, device=DEVICE)).reshape(1, 9),
+        "atype": torch.tensor([[0, 1, 0]], device=default_device()),
+        "box": (
+            6.0 * torch.eye(3, dtype=torch.float64, device=default_device())
+        ).reshape(1, 9),
         "spin": torch.tensor(
             [[[0.6, 0.2, -0.7], [0.1, 0.5, 0.1], [-0.4, 0.8, 0.3]]],
             dtype=torch.float64,
-            device=DEVICE,
+            device=default_device(),
         ),
     }
 
@@ -331,13 +333,15 @@ def test_native_spin_statistics_preserve_pretrained_geometry(magnitude: float) -
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = {
         "coord": torch.tensor(
-            [[[0.0, 0.0, 0.0], [1.3, 0.0, 0.0]]], dtype=torch.float64, device=DEVICE
+            [[[0.0, 0.0, 0.0], [1.3, 0.0, 0.0]]],
+            dtype=torch.float64,
+            device=default_device(),
         ),
-        "atype": torch.zeros((1, 2), dtype=torch.int64, device=DEVICE),
+        "atype": torch.zeros((1, 2), dtype=torch.int64, device=default_device()),
         "spin": torch.tensor(
             [[[0.0, 0.0, magnitude], [0.0, 0.0, magnitude]]],
             dtype=torch.float64,
-            device=DEVICE,
+            device=default_device(),
         ),
     }
     descriptor = _learned(target).descriptor
@@ -353,7 +357,9 @@ def test_native_spin_statistics_preserve_pretrained_geometry(magnitude: float) -
     for model in (target, replica):
         torch.testing.assert_close(
             model.get_descriptor().spin.spin_reference,
-            torch.tensor([reference, 1.0, 1.0], dtype=torch.float64, device=DEVICE),
+            torch.tensor(
+                [reference, 1.0, 1.0], dtype=torch.float64, device=default_device()
+            ),
             rtol=0,
             atol=0,
         )
@@ -528,7 +534,7 @@ def test_dpa4c_transfer_fitting_input_projection(
         gate.add_(-1e-3 * gate.grad)
     trained = _check_magnetic_activation(target, inputs, spin)
 
-    restored = type(target).deserialize(target.serialize()).to(DEVICE)
+    restored = type(target).deserialize(target.serialize()).to(default_device())
     reloaded = forward_graph(restored, **inputs, spin=spin)
     for key in ("energy", "force", "virial", "force_mag"):
         torch.testing.assert_close(reloaded[key], trained[key], rtol=1e-11, atol=1e-11)
@@ -648,9 +654,11 @@ def test_dpa4c_spin_transfer_preserves_fitting_parameter_tail(
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
-    inputs["fparam"] = torch.tensor([[0.2, -0.1]], dtype=torch.float64, device=DEVICE)
+    inputs["fparam"] = torch.tensor(
+        [[0.2, -0.1]], dtype=torch.float64, device=default_device()
+    )
     inputs["aparam"] = torch.tensor(
-        [[[0.3], [0.5], [0.7]]], dtype=torch.float64, device=DEVICE
+        [[[0.3], [0.5], [0.7]]], dtype=torch.float64, device=default_device()
     )
     expected = forward_graph(source, **inputs)
     actual = forward_graph(target, **inputs, spin=spin)
@@ -677,7 +685,7 @@ def test_dpa4c_preset_spin_free_transfer(grade: str) -> None:
     spin = inputs.pop("spin")
     inputs["atype"] = torch.tensor(
         [[source.get_type_map().index(name) for name in ("Fe", "C", "Fe")]],
-        device=DEVICE,
+        device=default_device(),
     )
     expected = forward_graph(source, **inputs)
     actual = forward_graph(target, **inputs, spin=spin)
@@ -984,7 +992,7 @@ def test_spin_free_native_finetune_cli(
         config["model"] = _canonical_config(target)
     _run_spin_transfer(config, ["--use-pretrain-script"] if inherit else [])
     saved = torch.load(
-        tmp_path / "model.ckpt.pt", map_location=DEVICE, weights_only=True
+        tmp_path / "model.ckpt.pt", map_location=default_device(), weights_only=True
     )
     params = saved["model"]["_extra_state"]["model_params"]
     model_params = params["model_dict"]["magnetic"] if multitask else params
@@ -1013,7 +1021,7 @@ def test_spin_free_native_finetune_cli(
     if bridged:
         torch.testing.assert_close(
             bias,
-            torch.tensor([1.25, -0.75], dtype=torch.float64, device=DEVICE),
+            torch.tensor([1.25, -0.75], dtype=torch.float64, device=default_device()),
             rtol=0,
             atol=0,
         )

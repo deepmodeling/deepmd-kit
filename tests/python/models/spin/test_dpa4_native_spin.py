@@ -34,7 +34,9 @@ from deepmd.execution.binding.outputs import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import env as _env
+from deepmd.tensors.device import (
+    default_device,
+)
 from deepmd.train.optimizer.hybrid_muon import (
     parameter_roles,
 )
@@ -84,7 +86,7 @@ def test_spin_backbone_input_projections() -> None:
 
 def _spin_frame() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate a periodic cluster with nonzero input spin on both species."""
-    device = _env.DEVICE
+    device = default_device()
     generator = torch.Generator(device=device).manual_seed(GLOBAL_SEED)
     cell = torch.rand((3, 3), dtype=torch.float64, device=device, generator=generator)
     cell = cell + cell.T + 5.0 * torch.eye(3, device=device)
@@ -103,7 +105,7 @@ def test_graph_magnetic_force_and_hessian() -> None:
     # Descriptor-level moments condition a plain energy model without a spin wrapper.
     config = nio_model_config()
     config["descriptor"]["use_spin"] = [True, False]
-    model = build_response_model(config, 99, _env.DEVICE)
+    model = build_response_model(config, 99, default_device())
     coord, atype, spin, box = _spin_frame()
     spin = spin * (atype == 0)[..., None]
     plain = forward_graph(model, coord, atype, box)
@@ -170,7 +172,7 @@ def test_native_spin_predictions_and_reload() -> None:
     )
 
     coord, atype, spin, box = _spin_frame()
-    model = build_response_model(seed=11, device=_env.DEVICE)
+    model = build_response_model(seed=11, device=default_device())
     out = forward_graph(model, coord, atype, spin=spin, box=box, do_atomic_virial=True)
     assert out["force_mag"].shape == out["force"].shape == (1, 6, 3)
     assert out["atom_virial"].shape == (1, 6, 9)
@@ -180,7 +182,7 @@ def test_native_spin_predictions_and_reload() -> None:
     assert torch.all(out["force_mag"][atype == 1] == 0)
     assert out["force_mag"][atype == 0].abs().max() > 1e-6
 
-    restored = BaseModel.deserialize(model.serialize()).to(_env.DEVICE).eval()
+    restored = BaseModel.deserialize(model.serialize()).to(default_device()).eval()
     assert isinstance(restored, NativeSpinEnergyModel)
     assert can_export_selected_graph(restored)
     actual = forward_graph(
@@ -194,7 +196,7 @@ def test_padding_is_not_magnetic_when_last_type_is() -> None:
     """An absent atom never aliases the last magnetic type."""
     config = copy.deepcopy(NATIVE_SPIN_CONFIG)
     config["spin"]["use_spin"] = [False, True]
-    model = build_response_model(config, device=_env.DEVICE)
+    model = build_response_model(config, device=default_device())
     coord, atype, spin, box = _spin_frame()
     atype[:, -1] = -1
     out = forward_graph(model, coord, atype, spin=spin, box=box)
@@ -380,11 +382,11 @@ def test_charge_and_moments() -> None:
 def test_spin_pair_exclusions(tmp_path: Path) -> None:
     """Model exclusions affect the physical graph and are preserved for the host."""
     config = {**NATIVE_SPIN_CONFIG, "pair_exclude_types": [[0, 1]]}
-    excluded = build_response_model(config, 11, _env.DEVICE)
+    excluded = build_response_model(config, 11, default_device())
     assert [list(pair) for pair in excluded.atomic_model.pair_exclude_types] == [[0, 1]]
     record = excluded.serialize()
     record["pair_exclude_types"] = []
-    baseline = BaseModel.deserialize(record).to(_env.DEVICE).eval()
+    baseline = BaseModel.deserialize(record).to(default_device()).eval()
     coord, atype, spin, box = _spin_frame()
     frames = AtomicFrames(
         coord, atype, pbc=True, cell=box.reshape(1, 3, 3), conditions={"spin": spin}
@@ -396,7 +398,7 @@ def test_spin_pair_exclusions(tmp_path: Path) -> None:
         reference = forward_graph(model, coord, atype, spin=spin, box=box)["energy"]
         path = tmp_path / f"{name}.pt2"
         artifact = deploy.freeze(
-            model, path, entries=((request, execution.Target(_env.DEVICE)),)
+            model, path, entries=((request, execution.Target(default_device())),)
         )
         assert artifact.info.spin_scheme == "native"
         assert artifact.info.virtual_scale is None

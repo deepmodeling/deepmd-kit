@@ -20,8 +20,8 @@ from deepmd.dpmodel.assembly.tasks import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.finetune import (
     prepare_finetune_layout,
@@ -90,7 +90,7 @@ def test_finetune_vacuum_bias(tmp_path: Path) -> None:
     params["descriptor"]["repinit"]["tebd_input_mode"] = "strip"
     params["fitting_net"].update(precision="float64", vacuum_ref=True)
     params["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
-    model = build(deepcopy(params)).to(DEVICE).eval()
+    model = build(deepcopy(params)).to(default_device()).eval()
     fitting = model.atomic_model.fitting_net
     bias = fitting.bias_atom_e.new_tensor([[0.01], [-0.025]])
     fitting.bias_atom_e.copy_(bias)
@@ -102,7 +102,7 @@ def test_finetune_vacuum_bias(tmp_path: Path) -> None:
         target = deepcopy(params)
         target["preset_out_bias"] = preset
         config, rules = get_finetune_rules(source, target)
-        tuned = build(deepcopy(config)).to(DEVICE)
+        tuned = build(deepcopy(config)).to(default_device())
         rule = rules["Default"]
         prepare_finetune_layout(source, tuned, rule)
         transfer_finetune_weights(source, tuned, config, rule)
@@ -111,8 +111,8 @@ def test_finetune_vacuum_bias(tmp_path: Path) -> None:
         assert fitting.vacuum_ref == (preset is not None)
         if preset is None:
             continue
-        coord = torch.zeros((2, 1, 3), device=DEVICE, dtype=torch.float64)
-        atype = torch.arange(2, device=DEVICE).reshape(2, 1)
+        coord = torch.zeros((2, 1, 3), device=default_device(), dtype=torch.float64)
+        atype = torch.arange(2, device=default_device()).reshape(2, 1)
         tuned.change_out_bias([{"atype": atype}])
         energy = forward_graph(tuned, coord, atype)["energy"].reshape(-1)
         expected = bias.flatten() + bias.new_tensor([2.0, -1.0])
@@ -123,7 +123,7 @@ def test_finetune_reference_conditions(tmp_path: Path) -> None:
     """Resolve the reference from the target table, then task and source defaults."""
     preset = {"energy": {"O": -3.0, "H": 0.5}}
     params = model_config(preset)
-    model = build(params).to(DEVICE)
+    model = build(params).to(default_device())
     path = tmp_path / "pretrained.pt"
     torch.save({"model": TaskModels(model, params).state_dict()}, path)
     source = TrainingSource.load(finetune_model=str(path))
@@ -142,7 +142,7 @@ def test_finetune_reference_conditions(tmp_path: Path) -> None:
         target = model_config(table, default)
         target["type_map"] = ["H", "O"]
         config, rules = get_finetune_rules(source, target)
-        tuned = build(config).to(DEVICE)
+        tuned = build(config).to(default_device())
         transfer_finetune_weights(source, tuned, config, rules["Default"])
         atomic = tuned.atomic_model
         if expected is None:

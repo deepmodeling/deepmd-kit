@@ -25,6 +25,9 @@ import torch
 from deepmd.dpmodel.composition.evaluation.reduction import (
     reduce_atomic_outputs,
 )
+from deepmd.dpmodel.definition.precision import (
+    energy_dtype,
+)
 from deepmd.dpmodel.fitting.projection.site_outputs import (
     FittingOutputDef,
     get_deriv_name,
@@ -48,9 +51,6 @@ from deepmd.execution.kernels.graph.frame_sum import (
 )
 from deepmd.execution.kernels.matching.composition import (
     fused_operators_enabled,
-)
-from deepmd.execution.runtime import (
-    env,
 )
 from deepmd.tensors.segments import (
     segment_sum,
@@ -395,7 +395,7 @@ def edge_energy_deriv(
         if selection.displacements is not None:
             edge_vec = selection.displacements
             g_e = g_e.to(edge_vec.dtype)
-        virial_precision = env.GLOBAL_PT_ENER_FLOAT_PRECISION
+        virial_precision = energy_dtype(torch)
     correction = project(g_e) if do_atomic_virial and project is not None else None
     # Higher derivatives require the differentiable array operations.
     # A ranked graph may use separate vectors for strain and site geometry.

@@ -461,6 +461,12 @@ def main(args: Sequence[str] | None = None) -> None:
     if options.command is None:
         parser.print_help()
         return
+    if options.command != "data":
+        from deepmd.execution.runtime.threads import (
+            configure_threads,
+        )
+
+        configure_threads()
     if getattr(options, "head_json", False):
         from dpa_adapt.data.labels import (
             label_key,

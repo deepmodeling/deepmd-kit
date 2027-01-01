@@ -25,9 +25,6 @@ from deepmd.atomistic.cell import (
 from deepmd.dpmodel.neighbor.local.images import (
     image_reach,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.batching import (
     AutoBatchSize,
 )
@@ -37,6 +34,9 @@ from deepmd.execution.search.dense import (
 from deepmd.tensors.array_api import (
     NativeOP,
     xp_scatter_sum,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.tensors.transfer import (
     host_tensor,
@@ -426,7 +426,7 @@ class NeighborStatDP:
 
 
 class NeighborStat(NeighborStatDP):
-    """Run neighbor statistics on ``env.DEVICE`` with adaptive batching."""
+    """Run neighbor statistics on the process device with adaptive batching."""
 
     def __init__(
         self,
@@ -435,7 +435,8 @@ class NeighborStat(NeighborStatDP):
         mixed_type: bool = False,
     ) -> None:
         super().__init__(ntypes, rcut, mixed_type)
-        self.auto_batch_size = AutoBatchSize()
+        self.device = default_device()
+        self.auto_batch_size = AutoBatchSize(device=self.device)
 
     def _evaluate_batch(
         self,
@@ -453,14 +454,14 @@ class NeighborStat(NeighborStatDP):
         atype: np.ndarray,
         cell: np.ndarray | None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Execute the operation on env.DEVICE."""
+        """Execute the operation on the process device."""
         # Lattice reduction and periodic wrapping require float64 geometry to
         # avoid catastrophic cancellation under DP_INTERFACE_PREC=low.
         minrr2, max_nnei = self.op(
-            host_tensor(coord, dtype=torch.float64, device=env.DEVICE),
-            host_tensor(atype, dtype=torch.long, device=env.DEVICE),
+            host_tensor(coord, dtype=torch.float64, device=self.device),
+            host_tensor(atype, dtype=torch.long, device=self.device),
             (
-                host_tensor(cell, dtype=torch.float64, device=env.DEVICE)
+                host_tensor(cell, dtype=torch.float64, device=self.device)
                 if cell is not None
                 else None
             ),

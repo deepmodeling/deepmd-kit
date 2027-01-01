@@ -18,11 +18,11 @@ import array_api_compat
 import numpy as np
 import torch
 
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.cache import (
     BoundedCache,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 log = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ class AutoBatchSize:
             raise ValueError(
                 "Batch size must be positive and growth factor finite and > 1"
             )
-        self._device = device if device is not None else env.DEVICE
+        self._device = device if device is not None else default_device()
         self.silent = silent
         self.factor = factor
         limit = int(os.environ.get("DP_INFER_BATCH_SIZE", 0))

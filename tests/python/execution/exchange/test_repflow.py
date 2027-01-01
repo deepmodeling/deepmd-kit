@@ -34,8 +34,8 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.virtual_spin import (
     SPIN_DPA3_DATA,
@@ -111,7 +111,7 @@ def _descriptor(name: str) -> DescrptDPA2 | DescrptDPA3:
 )
 def test_halo_exchange(name: str, exchange: str) -> None:
     """Only features follow the owner, each image keeps its own displacement."""
-    desc = _descriptor(name).to(DEVICE)
+    desc = _descriptor(name).to(default_device())
     _set_slot_statistics(desc)
 
     # Each center sees both the neighboring atom and its periodic image.
@@ -123,10 +123,12 @@ def test_halo_exchange(name: str, exchange: str) -> None:
             [[0, 0, 0], [0.8, 0, 0.1], [-1.4, 0, 0.1], [2.2, 0, 0]],
         ],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
     )[:nf].flatten(0, 1)
-    atype = torch.tensor([[0, 1, 1, 0], [1, 0, 0, 1]], device=DEVICE)[:nf].flatten()
-    start = 4 * torch.arange(nf, device=DEVICE)[:, None]
+    atype = torch.tensor([[0, 1, 1, 0], [1, 0, 0, 1]], device=default_device())[
+        :nf
+    ].flatten()
+    start = 4 * torch.arange(nf, device=default_device())[:, None]
     owners = (start + atype.new_tensor([0, 1, 1, 0])).flatten()
     local = (start + atype.new_tensor([0, 1])).flatten()
     src = (start + atype.new_tensor([1, 2, 0, 3])).flatten()

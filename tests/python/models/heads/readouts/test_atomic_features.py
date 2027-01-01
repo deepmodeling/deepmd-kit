@@ -16,8 +16,8 @@ from deepmd.dpmodel.fitting.heads.property import (
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -37,13 +37,15 @@ def test_atomic_features(
     cls: type, key: str, shape: tuple[int, ...], mixed: bool
 ) -> None:
     """Each atom reads the last hidden layer of its own network."""
-    rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+    rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
 
     def sample(*shape: int) -> torch.Tensor:
-        return torch.randn(*shape, generator=rng, device=DEVICE, dtype=torch.float64)
+        return torch.randn(
+            *shape, generator=rng, device=default_device(), dtype=torch.float64
+        )
 
     descriptor = sample(2, 3, 5)
-    atype = torch.tensor([[0, 0, 1], [1, 0, 0]], device=DEVICE)
+    atype = torch.tensor([[0, 0, 1], [1, 0, 0]], device=default_device())
     options = {"ntypes": 2, "dim_descrpt": 5, "neuron": [7, 6], "seed": GLOBAL_SEED}
     if cls is InvarFitting:
         fitting = cls(
@@ -65,7 +67,7 @@ def test_atomic_features(
         inputs = {"gr": sample(2, 3, 4, 3)}
         columns = descriptor
 
-    fitting.to(DEVICE)
+    fitting.to(default_device())
     plain = fitting(descriptor, atype, **inputs)
     features = {}
     result = fitting(descriptor, atype, feature_outputs=features, **inputs)
@@ -88,12 +90,14 @@ def test_atomic_features(
 @pytest.mark.parametrize("name", ["middle_output", "atomic_feature"])
 def test_linear_features_and_property_name(name: str) -> None:
     """A fitted property and the projection input retain independent names."""
-    descriptor = torch.arange(8, device=DEVICE, dtype=torch.float64).reshape(1, 2, 4)
-    types = torch.tensor([[0, 1]], device=DEVICE)
-    fitting = PropertyFittingNet(2, 4, neuron=[], seed=GLOBAL_SEED).to(DEVICE)
+    descriptor = torch.arange(8, device=default_device(), dtype=torch.float64).reshape(
+        1, 2, 4
+    )
+    types = torch.tensor([[0, 1]], device=default_device())
+    fitting = PropertyFittingNet(2, 4, neuron=[], seed=GLOBAL_SEED).to(default_device())
     named = PropertyFittingNet.deserialize(
         {**fitting.serialize(), "var_name": name}
-    ).to(DEVICE)
+    ).to(default_device())
     features = {}
     result = named(descriptor, types, feature_outputs=features)
     torch.testing.assert_close(features["atomic_feature"], descriptor, rtol=0, atol=0)

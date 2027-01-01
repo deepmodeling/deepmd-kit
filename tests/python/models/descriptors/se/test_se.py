@@ -22,11 +22,11 @@ from deepmd.dpmodel.descriptor.se.se_t import (
 from deepmd.dpmodel.descriptor.se.se_t_tebd import (
     DescrptSeTTebd,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -56,7 +56,7 @@ def _descriptor(cls: type, precision: str, **options: object) -> torch.nn.Module
         options["ntypes"] = NTYPES
     return cls(
         RCUT, RCUT_SMTH, SEL, precision=precision, seed=GLOBAL_SEED, **options
-    ).to(env.DEVICE)
+    ).to(default_device())
 
 
 @pytest.mark.parametrize("cls", _DESCRIPTORS)
@@ -126,9 +126,9 @@ def test_gradient_export(cls: type, compressed: bool) -> None:
 def test_excluded_overlap(cls: type) -> None:
     """A coincident excluded pair still occupies both selected slots."""
     model = cls(4.0, 2.0, [1, 1], ntypes=2, exclude_types=[[0, 1]], seed=8)
-    types = torch.tensor([[0, 1]], device=env.DEVICE)
-    slots = torch.tensor([[[-1, 1], [0, -1]]], device=env.DEVICE)
-    coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=env.DEVICE)
+    types = torch.tensor([[0, 1]], device=default_device())
+    slots = torch.tensor([[[-1, 1], [0, -1]]], device=default_device())
+    coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=default_device())
     overlap = model(coord, types, slots)[0]
     graph = build_neighbor_graph(coord, types, None, 4.0)
     features = model.call_graph(graph, types[0]).invariant
@@ -144,10 +144,10 @@ def test_angular_half_precision_normalization(cls: type) -> None:
     """Sixty-four finite pair terms overflow float16 before averaging."""
     corners = list(itertools.product((-1.0, 1.0), repeat=3))
     coord = torch.tensor(
-        [[(0.0, 0.0, 0.0), *corners]], device=env.DEVICE, dtype=torch.float64
+        [[(0.0, 0.0, 0.0), *corners]], device=default_device(), dtype=torch.float64
     ) * (2.5 / np.sqrt(3))
-    types = torch.zeros((1, 9), dtype=torch.int64, device=env.DEVICE)
-    slots = torch.arange(1, 9, device=env.DEVICE).reshape(1, 1, 8)
+    types = torch.zeros((1, 9), dtype=torch.int64, device=default_device())
+    slots = torch.arange(1, 9, device=default_device()).reshape(1, 1, 8)
     graph = build_neighbor_graph(coord, types, None, 6.0)
     options = {}
     if cls is DescrptSeTTebd:
@@ -188,10 +188,10 @@ def test_half_precision_moments(
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [0.3 if angular else 1.0, 0.0, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    types = torch.zeros((1, 2), dtype=torch.long, device=env.DEVICE)
+    types = torch.zeros((1, 2), dtype=torch.long, device=default_device())
     slots = types.new_full((1, 1, width), -1)
     slots[0, 0, 0] = 1
     for precision in ("float64", "float16"):
@@ -203,7 +203,7 @@ def test_half_precision_moments(
             seed=8,
             precision=precision,
             **options,
-        ).to(env.DEVICE)
+        ).to(default_device())
         offsets, scales = model.get_stat_mean_and_stddev()
         offsets[..., 0] = mean
         if angular:

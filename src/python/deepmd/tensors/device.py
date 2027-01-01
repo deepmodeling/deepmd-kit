@@ -96,3 +96,8 @@ def require_dtype(device: torch.device, dtype: torch.dtype, operation: str) -> N
 def default_device() -> torch.device:
     """Resolve the process default once, at the first tensor allocation."""
     return resolve_device()
+
+
+# A forked worker may receive a different rank before its first allocation.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=default_device.cache_clear)

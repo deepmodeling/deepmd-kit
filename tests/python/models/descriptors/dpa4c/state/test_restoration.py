@@ -5,8 +5,8 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.models.descriptors.dpa4c.features.descriptor_inputs import (
     SPIN_CONFIG,
@@ -21,7 +21,7 @@ def test_serialization_preserves_parameters() -> None:
     with torch.no_grad():
         descriptor.radial_basis.adam_freqs.add_(0.7)
     data = descriptor.serialize()
-    restored = DescrptDPA4C.deserialize(data).to(env.DEVICE)
+    restored = DescrptDPA4C.deserialize(data).to(default_device())
     original_parameters = dict(descriptor.named_parameters())
     restored_parameters = dict(restored.named_parameters())
     assert list(original_parameters) == list(restored_parameters)
@@ -42,14 +42,14 @@ def test_low_precision_spin_references_survive_storage() -> None:
         moments = torch.tensor(
             [[2e-6, 0.0, 0.0], [1.0, 1.0, 0.0]],
             dtype=torch.float32,
-            device=env.DEVICE,
+            device=default_device(),
             requires_grad=True,
         )
-        types = torch.arange(2, device=env.DEVICE)
+        types = torch.arange(2, device=default_device())
         reference = moments.new_tensor([2e-6, 1.0, 1.0])
         stored = reference.to(getattr(torch, precision))
         descriptor.spin.set_spin_reference(reference)
-        restored = DescrptDPA4C.deserialize(descriptor.serialize()).to(env.DEVICE)
+        restored = DescrptDPA4C.deserialize(descriptor.serialize()).to(default_device())
         torch.testing.assert_close(restored.spin.spin_reference, stored, atol=0, rtol=0)
         scaled = restored.spin.conditioned_spin(moments, types)
         gain = torch.zeros_like(moments)
@@ -87,7 +87,7 @@ def test_deserialization_preserves_version_one_raw_radial_basis() -> None:
     radial_basis["@version"] = 1
     radial_basis["config"]["exponent"] = 5
     radial_basis["config"]["apply_envelope"] = False
-    restored = DescrptDPA4C.deserialize(data).to(env.DEVICE)
+    restored = DescrptDPA4C.deserialize(data).to(default_device())
 
     assert restored.radial_basis.envelope is None
     cluster = tensor_cluster()
@@ -98,10 +98,10 @@ def test_deserialization_preserves_version_one_raw_radial_basis() -> None:
 
 
 def test_a_stored_gate_round_trips() -> None:
-    descriptor = DescrptDPA4C(**SPIN_CONFIG).to(env.DEVICE)
+    descriptor = DescrptDPA4C(**SPIN_CONFIG).to(default_device())
     with torch.no_grad():
         descriptor.spin.spin_gate.fill_(0.37)
-    restored = DescrptDPA4C(**SPIN_CONFIG).to(env.DEVICE)
+    restored = DescrptDPA4C(**SPIN_CONFIG).to(default_device())
     restored.load_state_dict(descriptor.state_dict())
     assert float(restored.spin.spin_gate.detach()) == pytest.approx(0.37)
 

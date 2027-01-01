@@ -25,6 +25,9 @@ import torch
 from deepmd.train.optimizer.hybrid_muon import (
     HybridMuonOptimizer,
 )
+from deepmd.train.session import (
+    loop,
+)
 from deepmd.train.session.loop import (
     Trainer,
 )
@@ -53,11 +56,7 @@ def test_mps_training_precision(
     water: dict, monkeypatch: pytest.MonkeyPatch, mps_target: torch.device
 ) -> None:
     """Even without clipping the optimizer checks a double-precision norm."""
-    from deepmd.execution.runtime import (
-        env,
-    )
-
-    monkeypatch.setattr(env, "DEVICE", mps_target)
+    monkeypatch.setattr(loop, "default_device", lambda: mps_target)
     with pytest.raises(ValueError, match=r"gradient norm.*float64.*MPS"):
         run(water)
 

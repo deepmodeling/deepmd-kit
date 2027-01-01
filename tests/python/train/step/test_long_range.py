@@ -23,11 +23,8 @@ from deepmd.dpmodel.long_range import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.bias import (
     change_model_out_bias,
@@ -99,7 +96,7 @@ def test_parameter_gradients_and_freezing(kernel: str) -> None:
     for frozen, active in (("kernel", "charge_net"), ("charge_net", "kernel")):
         config = _config(kernel)
         config["long_range"][frozen]["trainable"] = False
-        model = build(config).to(env.DEVICE).train()
+        model = build(config).to(default_device()).train()
         forward_graph(model, coord, atype)["energy"].sum().backward()
         interaction = model.atomic_model.long_range
         assert not any(
@@ -392,15 +389,16 @@ def test_shared_periodic_potential(
     script = deepcopy(config)
     config, _ = resolve_training(config)
     branches = config["model"]["model_dict"]
-    single = {k: build(branch).to(DEVICE) for k, branch in branches.items()}
+    single = {k: build(branch).to(default_device()) for k, branch in branches.items()}
     coord = torch.tensor(
         [[[0.1, 0.1, 0.1], [1.2, 0.2, 0.3], [0.3, 1.1, 0.2]]],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1, 1]], device=DEVICE)
+    atype = torch.tensor([[0, 1, 1]], device=default_device())
     cells = {
-        key: torch.eye(3, device=DEVICE, dtype=coord.dtype).reshape(1, 9) * length
+        key: torch.eye(3, device=default_device(), dtype=coord.dtype).reshape(1, 9)
+        * length
         for key, length in (("model_1", 6.5), ("model_2", 9.5))
     }
     for key, model in single.items():

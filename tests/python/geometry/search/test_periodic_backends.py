@@ -13,14 +13,14 @@ from deepmd.dpmodel.composition.evaluation.selection import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,
 )
 from deepmd.execution.search.vesin import (
     is_vesin_torch_available,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.integration.packaging.wheel.check_cuda import (
     periodic_neighbor_search,
@@ -40,13 +40,13 @@ def _eval(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rng = np.random.default_rng(0)
     coord = torch.tensor(
-        rng.random((nf, 6, 3)) * 4.0, dtype=torch.float64, device=env.DEVICE
+        rng.random((nf, 6, 3)) * 4.0, dtype=torch.float64, device=default_device()
     )
     atype = torch.tensor(
-        [[0, 1, 1, 0, 1, 1]] * nf, dtype=torch.int64, device=env.DEVICE
+        [[0, 1, 1, 0, 1, 1]] * nf, dtype=torch.int64, device=default_device()
     )
     box = (
-        (torch.eye(3, dtype=torch.float64, device=env.DEVICE) * 6.0)
+        (torch.eye(3, dtype=torch.float64, device=default_device()) * 6.0)
         .reshape(1, 3, 3)
         .expand(nf, 3, 3)
         .clone()
@@ -67,20 +67,21 @@ _NV_REQUIRED = pytest.mark.skipif(
         pytest.param(
             "vesin",
             marks=pytest.mark.skipif(
-                not is_vesin_torch_available(env.DEVICE), reason="Vesin is unavailable"
+                not is_vesin_torch_available(default_device()),
+                reason="Vesin is unavailable",
             ),
         ),
         pytest.param(
             "nv",
             marks=pytest.mark.skipif(
-                not is_nv_available(env.DEVICE), reason="NVALCHEMI is unavailable"
+                not is_nv_available(default_device()), reason="NVALCHEMI is unavailable"
             ),
         ),
     ],
 )
 def test_search_matches_dense_energy_force_and_virial(method: str) -> None:
     model = _make_model()
-    tol = 1e-12 if env.DEVICE.type == "cpu" else 1e-10
+    tol = 1e-12 if default_device().type == "cpu" else 1e-10
     # The seeded single-frame input is the first frame of the larger batch.
     expected = _eval(model, "dense", nf=4)
     assert expected[2].abs().max() > 0

@@ -46,9 +46,6 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.response.edges import (
     edge_force_virial,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
     build_bounded_graph,
@@ -68,6 +65,9 @@ from deepmd.execution.search.vesin import (
     VesinNeighborList,
     VesinNeighborSearch,
     is_vesin_torch_available,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.graphs import (
     FixedNeighbors,
@@ -264,7 +264,7 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
     unmasked = build({**config, "pair_exclude_types": []}).atomic_model
     assert unmasked.get_pair_exclude_types() == []
     assert unmasked.pair_excl is None
-    model = build(config).to(env.DEVICE)
+    model = build(config).to(default_device())
     atomic = model.atomic_model
     reference_model = type(atomic).deserialize(atomic.serialize())
     for component in (atomic, reference_model):
@@ -277,16 +277,16 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
     coord[0, :, 0] = [0, 0.5, 1, -1, 0]
     types = np.array([[0, 1, 0, 0, -1]])
     providers: list[NeighborList | None] = [None, DefaultNeighborList()]
-    if is_vesin_torch_available(env.DEVICE):
+    if is_vesin_torch_available(default_device()):
         providers.append(VesinNeighborList())
-    if is_nv_available(env.DEVICE):
+    if is_nv_available(default_device()):
         providers.append(NvNeighborList())
     for provider in providers:
         batch = build_batch_graph(
             model,
             None,
-            torch.as_tensor(coord, device=env.DEVICE),
-            torch.as_tensor(types, device=env.DEVICE),
+            torch.as_tensor(coord, device=default_device()),
+            torch.as_tensor(types, device=default_device()),
             None,
             None,
             neighbor_list=provider,
@@ -310,8 +310,8 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
             (None, [0, 1, 2]),
         ):
             graph = build_ranked_graph(
-                torch.as_tensor(coord, device=env.DEVICE),
-                torch.as_tensor(types, device=env.DEVICE),
+                torch.as_tensor(coord, device=default_device()),
+                torch.as_tensor(types, device=default_device()),
                 None,
                 1.1,
                 [6],
@@ -411,7 +411,7 @@ def test_final_species_slots(name: str, sel: list[int]) -> None:
     config = model_config(name)
     config["type_map"] = config["type_map"][: len(sel)]
     config["descriptor"].update(sel=sel, precision="float64")
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     atomic = model.atomic_model
     layout = selected_slots(AtomicNeighborhood(atomic, True))
     assert layout == tuple(sel)
@@ -423,10 +423,10 @@ def test_final_species_slots(name: str, sel: list[int]) -> None:
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
-    types = torch.tensor([[0, len(sel) - 1]], device=env.DEVICE)
+    types = torch.tensor([[0, len(sel) - 1]], device=default_device())
     width = sum(sel)
     rows = types.new_full((1, 2, width), -1)
     rows[0, 0, -1] = 1
@@ -457,11 +457,11 @@ def test_selected_hybrid_parent() -> None:
     config = model_config("hybrid")
     for child in config["descriptor"]["list"]:
         child["sel"] = [1, 1, 1]
-    atomic = build(config).to(env.DEVICE).eval().atomic_model
+    atomic = build(config).to(default_device()).eval().atomic_model
     layout = selected_slots(AtomicNeighborhood(atomic, True))
     assert layout == (3,)
-    types = torch.tensor([[0, 0, 1]], device=env.DEVICE)
-    coord = torch.zeros((1, 3, 3), dtype=torch.float64, device=env.DEVICE)
+    types = torch.tensor([[0, 0, 1]], device=default_device())
+    coord = torch.zeros((1, 3, 3), dtype=torch.float64, device=default_device())
     coord[0, :, 0] = coord.new_tensor([0, 1, 2])
     rows = CandidateRows(
         types.new_tensor([0, 3, 6, 9]),
@@ -479,10 +479,10 @@ def test_selected_hybrid_parent() -> None:
 
 def test_selected_row_validation() -> None:
     """Reject invalid records before gathering and recheck borrowed rows on reuse."""
-    types = torch.tensor([[0, 1, -1], [1, 0, 0]], device=env.DEVICE)
+    types = torch.tensor([[0, 1, -1], [1, 0, 0]], device=default_device())
     source = types.new_full((12,), -1)
     shifts = types.new_zeros((12, 3))
-    offsets = torch.arange(0, 13, 2, device=env.DEVICE)
+    offsets = torch.arange(0, 13, 2, device=default_device())
 
     def check() -> None:
         validate_selected_rows(offsets, source, shifts, types, True, (1, 1))
@@ -562,7 +562,7 @@ def test_external_ties_before_pair_exclusions() -> None:
     provider = FixedNeighbors(
         positions, types, rows, np.array([[0, 1, 2, 1]] * 2), selected=False
     )
-    coord = torch.as_tensor(positions[:, :3], device=env.DEVICE)
+    coord = torch.as_tensor(positions[:, :3], device=default_device())
     cell = torch.diag(coord.new_tensor([2, 8, 8])).repeat(2, 1, 1)
     graph = build_ranked_graph(
         coord,
@@ -586,7 +586,7 @@ requires_vesin = pytest.mark.skipif(
 )
 
 requires_device_vesin = pytest.mark.skipif(
-    not is_vesin_torch_available(env.DEVICE),
+    not is_vesin_torch_available(default_device()),
     reason="Vesin is unavailable on this device",
 )
 
@@ -610,11 +610,11 @@ def test_builder_matches_default(backend: str, periodic: bool) -> None:
         actual = VesinNeighborList().build(coord, atype, box, rcut, sel)
         assert all(isinstance(value, np.ndarray) for value in actual)
     else:
-        points = torch.as_tensor(coord, device=env.DEVICE)
+        points = torch.as_tensor(coord, device=default_device())
         tensors = VesinNeighborList().build(
             points,
-            torch.as_tensor(atype, device=env.DEVICE),
-            None if box is None else torch.as_tensor(box, device=env.DEVICE),
+            torch.as_tensor(atype, device=default_device()),
+            None if box is None else torch.as_tensor(box, device=default_device()),
             rcut,
             sel,
         )
@@ -651,10 +651,10 @@ def predictions(request: pytest.FixtureRequest) -> tuple:
     """Evaluate the bounded reference once for each model and geometry."""
     name, periodic, multiframe = request.param
     coord, atype, box = _system(multiframe)
-    model = build(model_config(name)).to(env.DEVICE).eval()
-    positions = torch.as_tensor(coord, device=env.DEVICE)
-    types = torch.as_tensor(atype, device=env.DEVICE)
-    cell = torch.as_tensor(box, device=env.DEVICE) if periodic else None
+    model = build(model_config(name)).to(default_device()).eval()
+    positions = torch.as_tensor(coord, device=default_device())
+    types = torch.as_tensor(atype, device=default_device())
+    cell = torch.as_tensor(box, device=default_device()) if periodic else None
 
     def evaluate(**kwargs: NeighborList) -> dict[str, torch.Tensor]:
         return forward_graph(

@@ -19,6 +19,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.tensors.device import (
+    default_device,
+)
 from deepmd.train.sampling.plan import rng as sampling_rng
 
 if TYPE_CHECKING:
@@ -130,11 +133,8 @@ def preserve_training_streams(readers: Mapping[str, Any]) -> Iterator[None]:
     """Isolate validation and compiler warmup from sampling and model RNGs."""
     import torch
 
-    from deepmd.execution.runtime import (
-        env,
-    )
-
-    devices = [env.DEVICE] if env.DEVICE.type == "cuda" else []
+    device = default_device()
+    devices = [device] if device.type == "cuda" else []
     with (
         preserve_training_data_progress(readers),
         torch.random.fork_rng(devices=devices),

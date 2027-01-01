@@ -25,11 +25,8 @@ from deepmd.execution.geometry.candidates import (
     build_candidates,
     with_candidates,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     _mesh_boundary_model,
@@ -48,7 +45,7 @@ from tests.cases.reference.pt_expt.trained_dimer import (
 
 def test_reciprocal_cell_precision(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the original cell determines whether relative volume exceeds 1e-6."""
-    monkeypatch.setattr(env, "GLOBAL_PT_FLOAT_PRECISION", torch.float32)
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
     model = _mesh_boundary_model()
     evaluate = execution.bind(
         model,
@@ -79,19 +76,21 @@ def test_reciprocal_cell_precision(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_domain_returns_owned_rows() -> None:
     """A copied endpoint contributes to its owner without adding a center."""
-    model = build(model_params()).to(DEVICE).eval()
+    model = build(model_params()).to(default_device()).eval()
     request = execution.Request(
         ("energy", "atom_energy", "force", "virial", "atom_virial")
     )
     positions = torch.tensor(
         [[[0.0, 0.0, 0.0], [0.9, 0.1, 0.0], [1.0, 0.0, 0.0]]],
-        device=DEVICE,
+        device=default_device(),
         dtype=torch.float64,
     )
-    types = torch.tensor([[0, 1, -1]], device=DEVICE)
-    whole = execution.bind(model, request, execution.Target(DEVICE))
+    types = torch.tensor([[0, 1, -1]], device=default_device())
+    whole = execution.bind(model, request, execution.Target(default_device()))
     expected = whole(AtomicFrames(positions, types))
-    domain = execution.bind(model, request, execution.Target(DEVICE, "domain"))
+    domain = execution.bind(
+        model, request, execution.Target(default_device(), "domain")
+    )
     ids = types.new_tensor([0, 1, 2, 0])
     actual = domain(
         AtomicFrames(positions[:, ids], types[:, ids]),
@@ -152,16 +151,18 @@ def test_periodic_candidates() -> None:
 
 def test_full_search_inclusive_cutoff() -> None:
     """Keep exactly the two self images on the x faces across batch sizes."""
-    model = build(_config()).to(DEVICE).eval()
+    model = build(_config()).to(default_device()).eval()
     evaluate = execution.bind(
-        model, execution.Request(("force",)), execution.Target(DEVICE)
+        model, execution.Request(("force",)), execution.Target(default_device())
     )
     cutoff = model.get_rcut()
     lengths = [cutoff, np.nextafter(cutoff, np.inf), 2 * cutoff]
-    cell = torch.diag(torch.tensor(lengths, dtype=torch.float64, device=DEVICE))
+    cell = torch.diag(
+        torch.tensor(lengths, dtype=torch.float64, device=default_device())
+    )
     for count in (1, 2):
         positions = cell.new_zeros((count, 1, 3))
-        types = torch.zeros((count, 1), dtype=torch.long, device=DEVICE)
+        types = torch.zeros((count, 1), dtype=torch.long, device=default_device())
         frames = AtomicFrames(positions, types, pbc=True, cell=cell.repeat(count, 1, 1))
         graph, _, _ = evaluate.computation.neighborhood(frames)
         vectors = graph.edge_vec[graph.edge_mask].abs()
@@ -173,21 +174,21 @@ def test_full_search_inclusive_cutoff() -> None:
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_periodic_cutoff_rounds_at_the_source_image(dtype: torch.dtype) -> None:
     """Adding the shift to the source can round only one direction onto the cutoff."""
-    model = build(_config()).to(DEVICE).eval()
+    model = build(_config()).to(default_device()).eval()
     evaluate = execution.bind(
-        model, execution.Request(("force",)), execution.Target(DEVICE)
+        model, execution.Request(("force",)), execution.Target(default_device())
     )
     for count, length, steps in ((1, 10.0, 1), (2, 1024.0, 128)):
         # The error of the image sum scales with the cell, even at fixed cutoff.
         right = 2.0 + steps * 2.0 * torch.finfo(dtype).eps
         x = torch.tensor(
-            [[length - 1, 0, 0], [right, 0, 0]], dtype=dtype, device=DEVICE
+            [[length - 1, 0, 0], [right, 0, 0]], dtype=dtype, device=default_device()
         )
         positions = x.repeat(count, 1, 1).requires_grad_()
         cell = (
             x.new_tensor([length, 10, 10]).diag().repeat(count, 1, 1).requires_grad_()
         )
-        types = torch.zeros((count, 2), dtype=torch.long, device=DEVICE)
+        types = torch.zeros((count, 2), dtype=torch.long, device=default_device())
         frames = AtomicFrames(positions, types, pbc=True, cell=cell)
         graph, _, _ = evaluate.computation.neighborhood(frames)
         vectors = graph.edge_vec[graph.edge_mask]
@@ -225,20 +226,24 @@ def test_bound_neighbor_precision(
                 },
             }
         )
-        .to(DEVICE)
+        .to(default_device())
         .eval()
     )
-    target = execution.Target(DEVICE, geometry_dtype=dtype)
+    target = execution.Target(default_device(), geometry_dtype=dtype)
     request = execution.Request(("energy", "force"))
     default = torch.float32 if dtype == torch.float64 else torch.float64
-    monkeypatch.setattr(env, "GLOBAL_PT_FLOAT_PRECISION", default)
-    implicit = execution.bind(model, request, execution.Target(DEVICE))
+    monkeypatch.setenv(
+        "DP_INTERFACE_PREC", "low" if default == torch.float32 else "high"
+    )
+    implicit = execution.bind(model, request, execution.Target(default_device()))
     assert implicit.target.geometry_dtype == default
     assert sample_frames(implicit, periodic=False).positions.dtype == default
     positions = torch.tensor(
-        [[[0, 0, 0], [1, 2**-12, 0], [-1, 0, 0]]], dtype=torch.float32, device=DEVICE
+        [[[0, 0, 0], [1, 2**-12, 0], [-1, 0, 0]]],
+        dtype=torch.float32,
+        device=default_device(),
     )
-    types = torch.zeros((1, 3), dtype=torch.int64, device=DEVICE)
+    types = torch.zeros((1, 3), dtype=torch.int64, device=default_device())
     reference = None
     for method in (None, "dense", "auto"):
         evaluate = execution.bind(model, request, target, graph_method=method)
@@ -267,11 +272,11 @@ def test_selected_periodic_slots(dtype: torch.dtype) -> None:
     config = model_params(rcut=1.8)
     config["descriptor"].update(sel=[1, 2], precision="float64")
     config["fitting_net"]["precision"] = "float64"
-    model = build(config).to(DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     _, scales = model.get_descriptor().get_stat_mean_and_stddev()
     scales[:, 2] = 2
     request = execution.Request(("energy", "force", "virial"))
-    target = execution.Target(DEVICE, layout="selected", geometry_dtype=dtype)
+    target = execution.Target(default_device(), layout="selected", geometry_dtype=dtype)
     evaluate = execution.bind(model, request, target)
     assert evaluate.neighbor_slots == (1, 2)
     assert not evaluate.domain_outputs
@@ -283,10 +288,10 @@ def test_selected_periodic_slots(dtype: torch.dtype) -> None:
     )
 
     positions = torch.tensor(
-        [[[0.25, 0, 0], [3.25, 0, 0]]], dtype=torch.float64, device=DEVICE
+        [[[0.25, 0, 0], [3.25, 0, 0]]], dtype=torch.float64, device=default_device()
     )
-    types = torch.tensor([[0, 1]], device=DEVICE)
-    cell = torch.eye(3, dtype=positions.dtype, device=DEVICE)[None] * 4
+    types = torch.tensor([[0, 1]], device=default_device())
+    cell = torch.eye(3, dtype=positions.dtype, device=default_device())[None] * 4
     frames = AtomicFrames(positions, types, cell=cell, pbc=True)
     source = types.new_tensor([-1, -1, 1, 0, -1, -1])
     shifts = types.new_zeros((6, 3))
@@ -313,7 +318,7 @@ def test_selected_periodic_slots(dtype: torch.dtype) -> None:
     shifts[1:3] = shifts[1:3].flip(0)
     compact = evaluate(frames, **rows)
     padded = execution.bind(
-        model, request, execution.Target(DEVICE, geometry_dtype=dtype)
+        model, request, execution.Target(default_device(), geometry_dtype=dtype)
     )(frames)
     for name in request.outputs:
         assert not torch.allclose(result[name], compact[name])
@@ -322,11 +327,11 @@ def test_selected_periodic_slots(dtype: torch.dtype) -> None:
 
 def test_selected_binding_contract() -> None:
     """The same bound model defines trace and verification rows."""
-    target = execution.Target(DEVICE, layout="selected")
+    target = execution.Target(default_device(), layout="selected")
     request = execution.Request(("energy",))
     with pytest.raises(ValueError, match="selected neighbor slots"):
-        execution.bind(build(_config()).to(DEVICE).eval(), request, target)
-    model = build(model_params()).to(DEVICE).eval()
+        execution.bind(build(_config()).to(default_device()).eval(), request, target)
+    model = build(model_params()).to(default_device()).eval()
     with pytest.raises(ValueError, match="force differences"):
         execution.bind(
             model,

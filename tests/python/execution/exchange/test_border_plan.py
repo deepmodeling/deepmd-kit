@@ -13,11 +13,8 @@ from deepmd.execution.exchange.local import (
     ensure_border_exchange_registered,
     supports_exchange,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.python.execution.graph_inputs.border_plans import (
     self_exchange,
@@ -30,8 +27,8 @@ from tests.support.pytest.targets import (
 @pytest.mark.native_ci
 def test_border_inputs_without_ghosts() -> None:
     """The empty exchange is an identity for values and their gradients."""
-    plan = BorderPlan.single_domain(DEVICE)
-    rows = torch.arange(12, dtype=torch.float64, device=DEVICE).reshape(4, 3)
+    plan = BorderPlan.single_domain(default_device())
+    rows = torch.arange(12, dtype=torch.float64, device=default_device()).reshape(4, 3)
     rows.requires_grad_()
     result = plan.exchange(rows)
     torch.testing.assert_close(result, rows)
@@ -46,16 +43,16 @@ def test_border_inputs_without_ghosts() -> None:
 def test_graph_exchange(paired: bool, local: bool) -> None:
     """Each real or virtual ghost returns its gradient to its own site."""
     if local:
-        owners = torch.tensor([0, 1, 1, 0, 1], device=env.DEVICE)
+        owners = torch.tensor([0, 1, 1, 0, 1], device=default_device())
         comm = HostExchange({"owner_index": owners})
     else:
-        _require_exchange(env.DEVICE.type)
-        owners = torch.tensor([1, 0, 1], dtype=torch.int32, device=env.DEVICE)
+        _require_exchange(default_device().type)
+        owners = torch.tensor([1, 0, 1], dtype=torch.int32, device=default_device())
         comm = self_exchange(owners, nlocal=2)
     if paired:
         # Owned real, owned virtual, ghost real, ghost virtual.
         pairs = torch.tensor(
-            [[0, 2], [1, 3], [4, 7], [5, 8], [6, 9]], device=env.DEVICE
+            [[0, 2], [1, 3], [4, 7], [5, 8], [6, 9]], device=default_device()
         )
         comm = SiteExchange(comm, pairs)
         source = [0, 1, 2, 3, 1, 0, 1, 3, 2, 3]
@@ -64,7 +61,7 @@ def test_graph_exchange(paired: bool, local: bool) -> None:
     # Isolated vacuum references follow the halo and stay on this rank.
     source.extend([len(source), len(source) + 1])
     rows = torch.arange(
-        len(source) * 4, dtype=torch.float64, device=env.DEVICE
+        len(source) * 4, dtype=torch.float64, device=default_device()
     ).reshape(-1, 4)
     rows.requires_grad_()
     if local or paired:

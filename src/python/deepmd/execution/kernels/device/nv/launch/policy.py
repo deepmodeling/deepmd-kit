@@ -11,15 +11,13 @@ from functools import (
 
 import torch
 
-from deepmd.execution.runtime.policy import (
-    BOOL_ENV_VALUES,
-    parse_boolean,
-)
 from deepmd.execution.runtime.target import (
+    BOOL_ENV_VALUES,
     backend_device,
     backend_device_type,
     is_nvidia,
     kernel_setting,
+    parse_boolean,
 )
 from deepmd.tensors.device import (
     resolve_device,

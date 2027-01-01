@@ -35,14 +35,14 @@ from deepmd.dpmodel.stats.envelope import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.stat_cache import (
     DirectoryCache,
@@ -272,11 +272,11 @@ def test_envelope_mass_is_the_training_degree() -> None:
         [system], [4.0], exponent=5, ntypes=3, exclude_types=[(0, 1)]
     )
     options = {**config(4.0), "ntypes": 3, "sel": 4, "exclude_types": [(0, 1), (1, 2)]}
-    descriptor = DescrptDPA4(**options).to(env.DEVICE).eval()
+    descriptor = DescrptDPA4(**options).to(default_device()).eval()
     numpy_graph = build_neighbor_graph(coord, atype, box, 4.0)
     graph = NeighborGraph(
         **{
-            name: torch.as_tensor(getattr(numpy_graph, name), device=env.DEVICE)
+            name: torch.as_tensor(getattr(numpy_graph, name), device=default_device())
             for name in ("n_node", "edge_index", "edge_vec", "edge_mask")
         }
     )
@@ -288,7 +288,7 @@ def test_envelope_mass_is_the_training_degree() -> None:
     handle = descriptor.blocks[0].register_forward_pre_hook(capture)
     try:
         descriptor.call_graph(
-            graph, torch.as_tensor(atype.reshape(-1), device=env.DEVICE)
+            graph, torch.as_tensor(atype.reshape(-1), device=default_device())
         )
     finally:
         handle.remove()

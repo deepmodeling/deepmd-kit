@@ -55,11 +55,11 @@ from deepmd.dpmodel.composition.evaluation.selection import (
 from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     ContactClamp,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.metrics.reduction import (
     MetricTotal,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train import (
     run,
@@ -389,7 +389,7 @@ def test_restart_preserves_spin_elements(
 
 @pytest.mark.usefixtures("preserve_data_rng")
 @pytest.mark.cuda_ci
-@pytest.mark.skipif(DEVICE.type != "cuda", reason="CUDA training precision")
+@pytest.mark.skipif(default_device().type != "cuda", reason="CUDA training precision")
 def test_hessian_precision_on_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -834,8 +834,10 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         assert progress["ranks"][0].pop("cursor_digest")
         saved_rng = progress["ranks"][0].pop("model_rng")
         assert torch.equal(saved_rng["cpu"], torch.get_rng_state())
-        if DEVICE.type == "cuda":
-            assert torch.equal(saved_rng["cuda"], torch.cuda.get_rng_state(DEVICE))
+        if default_device().type == "cuda":
+            assert torch.equal(
+                saved_rng["cuda"], torch.cuda.get_rng_state(default_device())
+            )
         assert progress == {
             "version": 2,
             "task_sampling": "synchronized",

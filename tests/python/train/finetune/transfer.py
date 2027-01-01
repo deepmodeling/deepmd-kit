@@ -20,8 +20,8 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -71,7 +71,7 @@ def _check_transfer(
     assert any(".descriptor." in name for name in names)
     assert any(".fitting_net." in name for name in names)
     if random_target is not None:
-        fresh = TaskModels(build(deepcopy(random_target))).to(DEVICE)
+        fresh = TaskModels(build(deepcopy(random_target))).to(default_device())
         assert _network_parameters(fresh) == names
     distinct = False
     for name, target_key in names.items():

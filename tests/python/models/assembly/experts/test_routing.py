@@ -39,8 +39,8 @@ from deepmd.execution.geometry.frames import (
     evaluate_batch,
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.gradients.participation import (
     ElementRows,
@@ -71,7 +71,7 @@ EVERY_FRAME = {**EXPERTS, "mat_prob": 0.0}
 
 def test_expert_parameters_energy_and_forces() -> None:
     batch = expert_inputs()
-    model = build(expert_model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
+    model = build(expert_model_params(EXPERTS, EXPERTS)).to(default_device()).eval()
     parameters = expert_parameters(model)
     expected = {
         "task_weight",
@@ -107,7 +107,7 @@ def test_expert_parameters_energy_and_forces() -> None:
         atol=1e-8,
     )
     # A state dict restores the model.
-    restored = build(expert_model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
+    restored = build(expert_model_params(EXPERTS, EXPERTS)).to(default_device()).eval()
     restored.load_state_dict(model.state_dict())
     assert_same_output(forward_graph(restored, *batch), out)
 
@@ -161,7 +161,7 @@ def test_absent_elements_train_no_row(
     coord, types, box = expert_inputs()
     params = expert_model_params(descriptor, fitting)
     params["fitting_net"]["vacuum_ref"] = vacuum_ref
-    model = activate_experts(build(params).to(DEVICE)).train()
+    model = activate_experts(build(params).to(default_device())).train()
     # Nonzero residual projections expose gradients of the edge embedding.
     resample_zero_parameters(model, seed=91, scale=0.01)
     # Neither H nor C occurs, and one atom of every frame is padding.
@@ -213,7 +213,9 @@ def test_merge_aware_training_acts_in_training_only(
     """Both components must drop their element weights on the same frames."""
     batch = expert_inputs()
     moe = {"n_experts": 2, "mat_prob": 0.5}
-    model = activate_experts(build(expert_model_params(moe, moe)).to(DEVICE)).eval()
+    model = activate_experts(
+        build(expert_model_params(moe, moe)).to(default_device())
+    ).eval()
     full = forward_graph(model, *batch)["energy"].detach()
 
     dropped = copy.deepcopy(model)
@@ -255,7 +257,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     params = expert_model_params(moe, moe)
     # Without a preset, the bias follows the statistics of the model.
     params.pop("preset_out_bias")
-    model = activate_experts(build(params).to(DEVICE)).eval()
+    model = activate_experts(build(params).to(default_device())).eval()
     energy = forward_graph(model, *batch)["energy"].detach().cpu().numpy()
     energy += np.array([[0.5], [-1.25]])
     COORD, ATYPE, BOX = expert_geometry()

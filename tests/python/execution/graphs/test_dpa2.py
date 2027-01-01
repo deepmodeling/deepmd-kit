@@ -41,8 +41,8 @@ from deepmd.execution.geometry.frames import (
     evaluate_graph,
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.periodic import (
     periodic_geometry,
@@ -106,7 +106,7 @@ def _make_dpa2_descriptor(
 
 class TestDpa2GraphLower:
     def setup_method(self) -> None:
-        self.device = env.DEVICE
+        self.device = default_device()
         self.natoms = 6
         self.nt = 2
         self.type_map = ["foo", "bar"]

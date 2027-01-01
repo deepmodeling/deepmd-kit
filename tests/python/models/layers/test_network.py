@@ -16,8 +16,8 @@ from deepmd.dpmodel.nn.layers.network import (
     NativeNet,
     NetworkCollection,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -47,14 +47,14 @@ def test_native_layer_storage(trainable: bool, precision: str) -> None:
 @pytest.mark.parametrize("precision", ["float16", "bfloat16"])
 def test_layer_norm_half_precision(precision: str) -> None:
     """Large finite inputs retain the normalized signal and its derivatives."""
-    layer = LayerNorm(3, precision=precision).to(env.DEVICE)
+    layer = LayerNorm(3, precision=precision).to(default_device())
     values = np.array(
         [[-1000, 1000, 0], [-2, 1, 3], [3, 3, 3]], dtype=PRECISION_DICT[precision]
     )
     x = torch.tensor(
         values.astype(np.float32),
         dtype=layer.w.dtype,
-        device=env.DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     # Compute the reference moments in double precision. The symmetric
@@ -73,8 +73,10 @@ def test_layer_norm_half_precision(precision: str) -> None:
 @pytest.mark.filterwarnings("error:var.*degrees of freedom")
 def test_layer_norm_empty_rows() -> None:
     """Empty batches preserve the gradient path to the affine parameters."""
-    layer = LayerNorm(4, precision="float64").to(env.DEVICE)
-    x = torch.empty(2, 0, 4, dtype=torch.float64, device=env.DEVICE, requires_grad=True)
+    layer = LayerNorm(4, precision="float64").to(default_device())
+    x = torch.empty(
+        2, 0, 4, dtype=torch.float64, device=default_device(), requires_grad=True
+    )
     y = layer(x)
     torch.testing.assert_close(y, x)
     for grad in torch.autograd.grad(y.sum(), (x, layer.w, layer.b)):
@@ -108,7 +110,7 @@ def test_network_construction_and_round_trip(
         assert all(isinstance(layer, NativeLayer) for layer in net.layers)
 
     values = np.random.default_rng(GLOBAL_SEED).standard_normal((5, 4))
-    x = torch.from_numpy(values).to(env.DEVICE)
+    x = torch.from_numpy(values).to(default_device())
     calls = []
     with model[0].register_forward_hook(
         lambda layer, inputs, output: calls.append(layer)

@@ -35,13 +35,13 @@ from deepmd.dpmodel import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.metrics.reduction import (
     MetricTotal,
     WeightedMetrics,
     merge_weighted_errors,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.potential.energy import (
     EnergyLoss,
@@ -123,7 +123,7 @@ def energy_model() -> torch.nn.Module:
     params["type_map"] = ["O", "H", "C"]
     params["descriptor"]["sel"] = [8, 6, 4]
     params["atom_exclude_types"] = [2]
-    model = build(params).to(DEVICE).eval()
+    model = build(params).to(default_device()).eval()
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.zero_()
@@ -253,7 +253,7 @@ def test_full_validation_checks_charge_before_ranking(tmp_path: Path) -> None:
     """A fractional charge must never reach the live or EMA checkpoint writer."""
     config = _config()
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
-    model = build(config).to(DEVICE)
+    model = build(config).to(default_device())
     data = write_system(
         tmp_path / "charged",
         np.array([0, 1, 1]),

@@ -26,8 +26,8 @@ from deepmd.dpmodel.definition.presets import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -45,7 +45,7 @@ def test_tensor_checkpoint_outputs(kind: str, tmp_path: Path) -> None:
     """Atomic responses use the original slot axis even after a component axis."""
     params = model_params()
     params["fitting_net"] = {"type": kind, "neuron": [8, 8], "seed": GLOBAL_SEED}
-    model = build(params).to(DEVICE).eval()
+    model = build(params).to(default_device()).eval()
     path = tmp_path / f"{kind}.pt"
     checkpoint.write(path, model)
     coords = np.random.default_rng(GLOBAL_SEED).uniform(0, 2, (2, 4, 3))
@@ -53,8 +53,8 @@ def test_tensor_checkpoint_outputs(kind: str, tmp_path: Path) -> None:
     frames = AtomicFrames(coords, types)
     reference = forward_graph(
         model,
-        torch.as_tensor(coords, device=DEVICE),
-        torch.as_tensor(types, device=DEVICE),
+        torch.as_tensor(coords, device=default_device()),
+        torch.as_tensor(types, device=default_device()),
         do_atomic_virial=True,
     )
     frame = f"global_{kind}"
@@ -151,7 +151,7 @@ def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
             },
         }
     )
-    model = build(params).to(DEVICE).eval()
+    model = build(params).to(default_device()).eval()
     model.atomic_model.out_bias[0, 1].fill_(0.5)
     if preset == "dpa4c-mini":
         activate_charge_projection(model)
@@ -161,10 +161,10 @@ def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
     types[1, 2:] = -1
     states = np.array([[0.0, 1.0], [1.0, 2.0]])
     inputs = (
-        torch.as_tensor(coords, device=DEVICE),
-        torch.as_tensor(types, device=DEVICE),
+        torch.as_tensor(coords, device=default_device()),
+        torch.as_tensor(types, device=default_device()),
     )
-    conditions = torch.as_tensor(states, device=DEVICE)
+    conditions = torch.as_tensor(states, device=default_device())
     with torch.no_grad():
         reference = forward_graph(model, *inputs, charge_spin=conditions)
         neutral = forward_graph(

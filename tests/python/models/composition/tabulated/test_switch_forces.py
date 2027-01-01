@@ -32,8 +32,11 @@ from deepmd.execution.geometry.candidates import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 from tests.cases.data.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
@@ -59,7 +62,7 @@ TYPE_MAP = ["O", "H", "B"]
 
 
 class TestDPZBLModel:
-    device = env.DEVICE
+    device = default_device()
 
     @classmethod
     def _make_model(cls, **switch: float) -> DPZBLModel:
@@ -89,9 +92,7 @@ class TestDPZBLModel:
         # At equal widths the table determines the switch. The learned term
         # has no neighbors and the third atom is isolated in both terms.
         learned.reinit_pair_exclude([(0, 1)])
-        coord = torch.zeros(
-            (1, 3, 3), device=self.device, dtype=env.GLOBAL_PT_FLOAT_PRECISION
-        )
+        coord = torch.zeros((1, 3, 3), device=self.device, dtype=interface_dtype(torch))
         coord[0, :, 0] = coord.new_tensor([0.0, 1.125, 6.0])
         atype = torch.tensor([[0, 1, 2]], device=self.device)
         dp, tab = (

@@ -33,6 +33,9 @@ from deepmd.dpmodel.descriptor.se.se_t import (
 from deepmd.dpmodel.descriptor.se.se_t_tebd import (
     DescrptSeTTebd,
 )
+from deepmd.dpmodel.nn.state.module import (
+    BufferList,
+)
 from deepmd.execution.runtime.precision import (
     hvp_method,
 )
@@ -41,14 +44,14 @@ from deepmd.execution.runtime.precision import (
 _HOST_GRIDS = WeakTensorKeyDictionary()
 
 
-def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Tensor:
+def _host_table_info(table_info: BufferList, index: int) -> torch.Tensor:
     """Read interpolation bounds on the host, as required by native launchers."""
     info = table_info[index]
     if info.is_cpu or table_info.training:
         return info.cpu().contiguous()
 
     # A module transfer or a new view of the same storage can change the
-    # grid without changing the parameter identity or version. The cache
+    # grid without changing the tensor identity or version. The cache
     # must not extend the lifetime of the device allocation.
     stamp = None
     if not info.is_inference():
@@ -73,8 +76,8 @@ def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Te
 
 
 def tabulate_points(
-    tables: torch.nn.ParameterList,
-    table_info: torch.nn.ParameterList,
+    tables: BufferList,
+    table_info: BufferList,
     x: torch.Tensor,
     *,
     index: int = 0,

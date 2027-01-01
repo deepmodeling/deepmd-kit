@@ -44,11 +44,11 @@ from deepmd.execution.geometry.layout import (
 from deepmd.execution.kernels.matching.compact import (
     resolve_canonical_lower,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.model_inputs.dpa4 import (
     THREE_BLOCK_CONFIG,
@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 
 
 _GPU = pytest.mark.skipif(
-    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    not is_nvidia(default_device()) or not torch.cuda.is_available(),
     reason="requires an NVIDIA GPU",
 )
 
@@ -94,11 +94,11 @@ def test_source_csr_placeholders(
 ) -> None:
     """Two-entry source CSR placeholders suppress only the per-atom virial."""
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    model = build(_compressed_config(channels)).to(env.DEVICE).eval()
+    model = build(_compressed_config(channels)).to(default_device()).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)
     inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
-    route = resolve_canonical_lower(model, device=env.DEVICE)
+    route = resolve_canonical_lower(model, device=default_device())
     assert route.evaluator == "dpa4c"
     program = trace_canonical_graph(
         model,
@@ -129,10 +129,10 @@ def test_multiblock_trace_reads_border_plan(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)
-    plan = BorderPlan.single_domain(env.DEVICE)
+    plan = BorderPlan.single_domain(default_device())
     inputs = CanonicalInputs.from_graph(
         compact,
         atype=sample.atype,
@@ -140,7 +140,7 @@ def test_multiblock_trace_reads_border_plan(monkeypatch: pytest.MonkeyPatch) -> 
         halo_send=plan.send_nodes,
         halo_swaps=plan.swaps,
     )
-    route = resolve_canonical_lower(model, device=env.DEVICE)
+    route = resolve_canonical_lower(model, device=default_device())
     traced = trace_canonical_graph(
         model,
         dict(inputs.named_tensors()),
@@ -171,7 +171,7 @@ def test_compact_case_embedding_with_vacuum_reference(
     config["type_map"] = ["O", "H"]
     config["fitting_net"].update({"dim_case_embd": 3, "vacuum_ref": True})
     config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     model.get_fitting_net().set_case_embd(1)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)
@@ -179,7 +179,7 @@ def test_compact_case_embedding_with_vacuum_reference(
     selected = copy.deepcopy(model)
     selected.get_fitting_net().fold_case_embedding()
     selected.fold_vacuum_reference()
-    route = resolve_canonical_lower(selected, device=env.DEVICE)
+    route = resolve_canonical_lower(selected, device=default_device())
     assert route.evaluator == "dpa4c"
     inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
     program = trace_canonical_graph(
@@ -229,11 +229,11 @@ def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     with monkeypatch.context() as eager:
         eager.setenv("DP_CUDA_INFER", "0")
         eager.setenv("DP_TRITON_INFER", "0")
-        model = three_block_model("plain", config, device=env.DEVICE)
+        model = three_block_model("plain", config, device=default_device())
         reference = forward_graph(
             model,
-            torch.as_tensor(coords[None], device=env.DEVICE),
-            torch.as_tensor(types[None], device=env.DEVICE),
+            torch.as_tensor(coords[None], device=default_device()),
+            torch.as_tensor(types[None], device=default_device()),
             do_atomic_virial=True,
         )
     monkeypatch.setenv("DP_CUDA_INFER", "2")
@@ -241,7 +241,7 @@ def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     path = tmp_path / "sphere.pt2"
     request = execution.Request(outputs=_ENERGY)
     artifact = deploy.freeze(
-        model, path, entries=((request, execution.Target(env.DEVICE)),)
+        model, path, entries=((request, execution.Target(default_device())),)
     )
     for entry in artifact.info.entries:
         assert {"dpa4_edge_radial", "dpa4_edge_radial_backward"} <= set(
@@ -266,7 +266,7 @@ def spin_archive(tmp_path_factory: pytest.TempPathFactory) -> Path:
     with pytest.MonkeyPatch.context() as policy:
         policy.delenv("DP_CUDA_INFER", raising=False)
         policy.setenv("DP_AMP_INFER", "0")
-        model = three_block_model("spin", device=env.DEVICE)
+        model = three_block_model("spin", device=default_device())
         deploy.freeze(model, archive)
     return archive
 
@@ -280,13 +280,15 @@ def test_compact_canonical_freeze(
     monkeypatch.setenv("DP_AMP_INFER", "0")
     points, atype = _frame(40, seed=23)
     generator = torch.Generator(device="cpu").manual_seed(29)
-    moment = torch.randn(40, 3, generator=generator).to(env.DEVICE)
-    charge_spin = torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE)
-    cell = _SIDE * torch.eye(3, dtype=points.dtype, device=env.DEVICE)
+    moment = torch.randn(40, 3, generator=generator).to(default_device())
+    charge_spin = torch.tensor(
+        [[1.0, 2.0]], dtype=torch.float64, device=default_device()
+    )
+    cell = _SIDE * torch.eye(3, dtype=points.dtype, device=default_device())
     with monkeypatch.context() as eager:
         eager.setenv("DP_CUDA_INFER", "0")
         eager.setenv("DP_TRITON_INFER", "0")
-        model = three_block_model("spin", device=env.DEVICE)
+        model = three_block_model("spin", device=default_device())
         expected = forward_graph(
             model,
             points[None],
@@ -313,7 +315,7 @@ def test_compact_canonical_freeze(
     shifts = ((images[src] - points[source]) / _SIDE).round().long()
     offsets = graph.destination_row_ptr[: len(points) + 1].long()
     names = (*_ENERGY, "force_mag")
-    target = execution.Target(env.DEVICE, "candidates")
+    target = execution.Target(default_device(), "candidates")
     with infer.open_session(spin_archive) as session:
         assert session.type_map == tuple(THREE_BLOCK_CONFIG["type_map"])
         assert session.input_specs["charge_spin"].axes == (2,)

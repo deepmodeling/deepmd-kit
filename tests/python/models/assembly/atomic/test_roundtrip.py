@@ -45,11 +45,11 @@ from deepmd.dpmodel.fitting.heads.polarizability import (
 from deepmd.dpmodel.fitting.heads.property import (
     PropertyFittingNet,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     extend_input_and_build_neighbor_list,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.graphs import (
     FixedNeighbors,
@@ -107,8 +107,8 @@ def test_atomic_model_roundtrip(
         model = DPZBLLinearEnergyAtomicModel(
             model, table, sw_rmin=0.2, sw_rmax=4.0, smin_alpha=0.1, type_map=elements
         )
-    model.to(DEVICE)
-    restored = type(model).deserialize(model.serialize()).to(DEVICE)
+    model.to(default_device())
+    restored = type(model).deserialize(model.serialize()).to(default_device())
     selected = [i for i in range(len(elements)) if i not in exclude]
     for module in (model, restored):
         assert module.get_type_map() == elements
@@ -131,13 +131,19 @@ def test_atomic_model_roundtrip(
         box=6.0 * np.eye(3).reshape(1, 9),
     )
     neighbors = FixedNeighbors(xyz, species, slots, owners)
-    graph, nodes = neighbors.graph(model, lambda x: torch.as_tensor(x, device=DEVICE))
+    graph, nodes = neighbors.graph(
+        model, lambda x: torch.as_tensor(x, device=default_device())
+    )
     conditions = {}
     if width:
-        rng = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+        rng = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
         conditions = {
             name: torch.rand(
-                count, width, generator=rng, dtype=torch.float64, device=DEVICE
+                count,
+                width,
+                generator=rng,
+                dtype=torch.float64,
+                device=default_device(),
             )
             for name, count in (("fparam", 1), ("aparam", types.size))
         }
@@ -145,7 +151,7 @@ def test_atomic_model_roundtrip(
     torch.testing.assert_close(
         restored(graph, nodes, **conditions), result, rtol=1e-7, atol=0
     )
-    mask = torch.tensor(np.isin(types.ravel(), selected), device=DEVICE)
+    mask = torch.tensor(np.isin(types.ravel(), selected), device=default_device())
     torch.testing.assert_close(result["mask"], mask.to(result["mask"]))
     for value in result.values():
         assert value.shape[0] == types.size

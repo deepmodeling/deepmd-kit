@@ -23,8 +23,8 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.compositions.long_range import (
     KERNELS,
@@ -90,8 +90,8 @@ def test_charges_follow_the_fitting_conditions(condition: str) -> None:
     config["fitting_net"][key] = 2
     short_range_config = copy.deepcopy(config)
     short_range_config.pop("long_range")
-    model = build(config).to(env.DEVICE).eval()
-    short_range = build(short_range_config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
+    short_range = build(short_range_config).to(default_device()).eval()
     neutral = copy.deepcopy(model)
     with torch.no_grad():
         for parameter in neutral.atomic_model.long_range.charge_net.parameters():
@@ -102,7 +102,10 @@ def test_charges_follow_the_fitting_conditions(condition: str) -> None:
         kwargs = {}
         if condition == "aparam":
             kwargs["aparam"] = torch.full(
-                (*atype.shape, 2), 1.5 * value, dtype=torch.float64, device=env.DEVICE
+                (*atype.shape, 2),
+                1.5 * value,
+                dtype=torch.float64,
+                device=default_device(),
             )
         else:
             for each in (model, short_range, neutral):
@@ -129,7 +132,10 @@ def test_long_range_exclusions_are_checked_before_replacement() -> None:
         atomic.reinit_atom_exclude([0])
     with pytest.raises(NotImplementedError, match="pair_exclude_types"):
         atomic.reinit_pair_exclude([(0, 1)])
-    for target in (model, type(model).deserialize(model.serialize()).to(env.DEVICE)):
+    for target in (
+        model,
+        type(model).deserialize(model.serialize()).to(default_device()),
+    ):
         actual = forward_graph(target, coord, atype)
         for key in ("energy", "force", "mask"):
             torch.testing.assert_close(actual[key], reference[key])
@@ -169,7 +175,7 @@ def test_atomic_reductions_and_padding() -> None:
         model,
         coord[keep],
         atype[keep],
-        n_node=torch.tensor(counts, device=env.DEVICE),
+        n_node=torch.tensor(counts, device=default_device()),
         do_atomic_virial=True,
     )
     for key in ENERGY_OUTPUTS:
@@ -202,7 +208,7 @@ def test_permutation_and_rigid_motion_invariance() -> None:
     coord, atype = _batch()
     coord, atype = coord[:1], atype[:1]
     out = forward_graph(model, coord, atype)
-    perm = torch.tensor([3, 0, 5, 1, 4, 2], device=env.DEVICE)
+    perm = torch.tensor([3, 0, 5, 1, 4, 2], device=default_device())
     permuted = forward_graph(model, coord[:, perm], atype[:, perm])
     torch.testing.assert_close(permuted["energy"], out["energy"])
     torch.testing.assert_close(permuted["force"], out["force"][:, perm])
@@ -228,7 +234,7 @@ def test_constraint_default_matches_explicit_target(source: str) -> None:
     explicit = _tensor(np.array([default, default]))
     other = explicit.clone()
     other[1, column] = 0.0
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     _set_constant_charges(model.atomic_model, np.zeros((2, 1)))
     coord, atype = _batch()
     coord, atype = coord[:2], atype[:2]
@@ -258,7 +264,7 @@ def test_pair_exclusion_removes_the_interaction() -> None:
     """Neutrality counts the excluded type when shifting (1, 1, -1) by -1/3."""
     config = _config("les")
     config["pair_exclude_types"] = [[0, 1]]
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     model.atomic_model.reinit_pair_exclude([])
     model.atomic_model.reinit_pair_exclude([(0, 1)])
     _set_constant_charges(model.atomic_model, np.array([[1.0], [-1.0]]))
@@ -282,7 +288,7 @@ def test_linear_composition_owns_pair_exclusions(descriptor: str) -> None:
         "models": [child],
         "pair_exclude_types": [[0, 1]],
     }
-    model = build(copy.deepcopy(composition)).to(env.DEVICE).eval()
+    model = build(copy.deepcopy(composition)).to(default_device()).eval()
     _set_constant_charges(model.atomic_model.models[0], np.array([[1.0], [-1.0]]))
     _assert_excluded_pair(model, 1.0)
     model.atomic_model.models[0].reinit_pair_exclude([(1, 0)])
@@ -333,7 +339,7 @@ def test_periodic_composition_restrictions() -> None:
     second["type_map"] = child["type_map"][::-1]
     shared = build(
         {**composition, "models": [child, second], "pair_exclude_types": [[0, 1]]}
-    ).to(env.DEVICE)
+    ).to(default_device())
     coord, _ = _batch()
     types = _tensor(np.array([0, 0, 1]), torch.int64)
     pairs = shared.atomic_model.build_topologies(
@@ -376,7 +382,7 @@ def test_vacuum_reference_with_long_range() -> None:
     )
     torch.testing.assert_close(
         isolated["energy"].reshape(()),
-        torch.tensor(-3.0, dtype=torch.float64, device=env.DEVICE),
+        torch.tensor(-3.0, dtype=torch.float64, device=default_device()),
         rtol=0,
         atol=1e-12,
     )
@@ -402,10 +408,10 @@ def test_linear_composition_combines_complete_energies() -> None:
                 "models": terms,
             }
         )
-        .to(env.DEVICE)
+        .to(default_device())
         .eval()
     )
-    standalone = [build(term).to(env.DEVICE).eval() for term in terms]
+    standalone = [build(term).to(default_device()).eval() for term in terms]
     for index, model in enumerate(standalone):
         model.atomic_model.load_state_dict(
             composition.atomic_model.models[index].state_dict()
@@ -470,7 +476,9 @@ def test_serialization_round_trip() -> None:
     record = model.serialize()
     assert record["@version"] == 3
     assert "long_range" in record and model.atomic_model.has_long_range()
-    restored = type(model).deserialize(copy.deepcopy(record)).to(env.DEVICE).eval()
+    restored = (
+        type(model).deserialize(copy.deepcopy(record)).to(default_device()).eval()
+    )
     rebuilt = _model("sog")
     rebuilt.load_state_dict(model.state_dict())
     for candidate in (restored, rebuilt):
@@ -498,7 +506,9 @@ def test_construction_is_reproducible() -> None:
 def test_incompatible_cell_and_missing_topologies() -> None:
     model = _model("les")
     coord, atype = _batch()
-    box = 10.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
+    box = 10.0 * torch.eye(3, dtype=torch.float64, device=default_device()).reshape(
+        1, 9
+    )
     with pytest.raises(NotImplementedError, match="non-periodic"):
         forward_graph(model, coord[:1], atype[:1], box=box)
     batch = build_batch_graph(model, "dense", coord, atype, None, None)

@@ -7,8 +7,8 @@ from deepmd.dpmodel.descriptor.dpa2.descriptor import (
     RepformerArgs,
     RepinitArgs,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -81,7 +81,7 @@ def _descriptor(
         use_econf_tebd=econf,
         type_map=["O", "H"] if econf else None,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
 
 
 @pytest.mark.parametrize(

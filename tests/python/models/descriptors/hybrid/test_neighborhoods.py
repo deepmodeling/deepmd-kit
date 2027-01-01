@@ -7,6 +7,9 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
 )
@@ -28,15 +31,15 @@ from deepmd.dpmodel.neighbor.local.exclusions import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
-from deepmd.execution.runtime.env import (
-    PRECISION_DICT,
-)
 from deepmd.execution.search.dense import (
     build_bounded_graph,
     build_neighbor_list,
+)
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 from deepmd.train.prepare.stat_cache import (
     DirectoryCache,
@@ -67,7 +70,7 @@ def _descriptor(precision: str) -> DescrptHybrid:
             DescrptSeA(RCUT, RCUT_SMTH, SEL, precision=precision, seed=GLOBAL_SEED),
             DescrptSeR(RCUT, RCUT_SMTH, SEL, precision=precision, seed=GLOBAL_SEED),
         ]
-    ).to(env.DEVICE)
+    ).to(default_device())
 
 
 def test_consistency() -> None:
@@ -111,19 +114,22 @@ def test_hybrid_ranked_graph() -> None:
         precision="float64",
         seed=GLOBAL_SEED,
     )
-    hybrid = DescrptHybrid(list=[angular, radial, attention]).to(env.DEVICE)
+    hybrid = DescrptHybrid(list=[angular, radial, attention]).to(default_device())
     # The translation distinguishes FP32 endpoint rounding from rounding
     # the displacement. Only the first center is used for the comparison.
-    coord = torch.zeros((1, 7, 3), dtype=torch.float64, device=env.DEVICE)
+    coord = torch.zeros((1, 7, 3), dtype=torch.float64, device=default_device())
     coord[..., 0] = coord.new_tensor([0, 0.3, 0.62, 0.87, 1.12, 1.32, 1.67]) + 10000
-    atype = torch.tensor([[0, 1, 0, 0, 0, 2, 2]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 0, 0, 0, 2, 2]], device=default_device())
+    precision = hybrid.ranked_edge_precision()
     graph = build_bounded_graph(
         coord,
         atype,
         None,
         hybrid.get_rcut(),
         hybrid.get_nsel(),
-        edge_dtype=PRECISION_DICT.get(hybrid.ranked_edge_precision()),
+        edge_dtype=get_xp_precision(torch, precision)
+        if precision is not None
+        else None,
         pair_excl=PairExclusions(3, [(0, 1)]),
     )
     features = hybrid.call_graph(graph, atype.flatten())
@@ -201,9 +207,9 @@ def test_hybrid_molecular_graph(child: str, exclude: bool) -> None:
             [[-0.2, 1.7, 0.5], [-0.8, 0.9, -1], [0, 0, 0], [1, 0.2, 1.3]],
         ],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1, 1, 0], [0, 1, -1, 0]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 1, 0], [0, 1, -1, 0]], device=default_device())
     if child == "dpa1":
         # A virtual first atom distinguishes padding from the first real type.
         # A nonzero mean makes vacant environment slots contribute.
@@ -273,9 +279,9 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
         coord = torch.tensor(
             [[[0.0, 0.0, 0.0], [dist, 0.0, 0.0]]],
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
-        atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+        atype = torch.tensor([[0, 1]], dtype=torch.int64, device=default_device())
         graph = build_bounded_graph(
             coord,
             atype,
@@ -288,9 +294,9 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
             0, : child.get_dim_out()
         ]
         nlist = (
-            torch.tensor([[[1, -1], [0, -1]]], device=env.DEVICE)
+            torch.tensor([[[1, -1], [0, -1]]], device=default_device())
             if dist <= descriptor.get_rcut()
-            else torch.full((1, 2, 2), -1, device=env.DEVICE)
+            else torch.full((1, 2, 2), -1, device=default_device())
         )
         explicit_out = descriptor(coord, atype, nlist)[0][0, 0, : child.get_dim_out()]
         torch.testing.assert_close(graph_out, explicit_out, atol=2e-14, rtol=0)
@@ -334,20 +340,23 @@ def test_hybrid_slot_policy_round_trip() -> None:
     )
     child.se_atten.mean[..., 0].fill_(0.25)
     wider = DescrptSeR(5.0, 2.0, [1, 1], neuron=[4], precision="float64", seed=68)
-    model = DescrptHybrid(list=[child, wider]).to(env.DEVICE)
+    model = DescrptHybrid(list=[child, wider]).to(default_device())
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]],
-        dtype=env.GLOBAL_PT_FLOAT_PRECISION,
-        device=env.DEVICE,
+        dtype=interface_dtype(torch),
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], device=default_device())
+    precision = model.ranked_edge_precision()
     graph = build_bounded_graph(
         coord,
         atype,
         None,
         model.get_rcut(),
         model.get_nsel(),
-        edge_dtype=PRECISION_DICT.get(model.ranked_edge_precision()),
+        edge_dtype=get_xp_precision(torch, precision)
+        if precision is not None
+        else None,
     )
     occupied = atype.new_tensor([[[1], [0]]])
     retained = child(coord, atype, occupied)[0]
@@ -356,7 +365,7 @@ def test_hybrid_slot_policy_round_trip() -> None:
 
     record = model.serialize()
     for data, expected in (({**record, "@version": 1}, retained), (record, vacant)):
-        restored = DescrptHybrid.deserialize(data).to(env.DEVICE)
+        restored = DescrptHybrid.deserialize(data).to(default_device())
         # Equal weights can belong to models with distinct slot layouts.
         restored.load_state_dict(model.state_dict())
         actual = restored.call_graph(graph, atype.flatten()).invariant
@@ -401,12 +410,12 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
     # The first atom supplies the vacant-slot type and is excluded from
     # the two type-zero endpoints separated by more than the child cutoff.
     coord = coord[:, [1, 0, 2, 3]]
-    atype = torch.tensor([[1, 0, 0, 0]], dtype=torch.int64, device=env.DEVICE)
+    atype = torch.tensor([[1, 0, 0, 0]], dtype=torch.int64, device=default_device())
     excl = PairExclusions(2, [(0, 1)])
     graph_h = build_bounded_graph(
         coord,

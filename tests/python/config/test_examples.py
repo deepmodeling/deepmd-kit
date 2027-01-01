@@ -14,6 +14,9 @@ import pytest
 from deepmd.config.input import (
     read_json,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 from deepmd.train.options.data import (
     data_group_configs,
 )
@@ -83,9 +86,6 @@ def test_explicit_dpa4c_matches_preset() -> None:
     from deepmd.execution.geometry.frames import (
         forward_graph,
     )
-    from deepmd.execution.runtime.env import (
-        DEVICE,
-    )
 
     preset = read_json(_QUICKSTART / "dpa4c.json")
     explicit = read_json(_QUICKSTART / "dpa4c_explicit.json")
@@ -100,11 +100,13 @@ def test_explicit_dpa4c_matches_preset() -> None:
     coord = np.load(data / "set.000" / "coord.npy")[:1].reshape(1, -1, 3)
     box = np.load(data / "set.000" / "box.npy")[:1].reshape(1, 3, 3)
     inputs = {
-        "coord": torch.as_tensor(coord, device=DEVICE),
-        "atype": torch.as_tensor(types[None], device=DEVICE),
-        "box": torch.as_tensor(box, device=DEVICE),
+        "coord": torch.as_tensor(coord, device=default_device()),
+        "atype": torch.as_tensor(types[None], device=default_device()),
+        "box": torch.as_tensor(box, device=default_device()),
     }
-    prediction = forward_graph(build(actual["model"]).to(DEVICE).eval(), **inputs)
+    prediction = forward_graph(
+        build(actual["model"]).to(default_device()).eval(), **inputs
+    )
     for key, shape in (("energy", (1, 1)), ("force", coord.shape), ("virial", (1, 9))):
         assert prediction[key].shape == shape
         assert torch.isfinite(prediction[key]).all()

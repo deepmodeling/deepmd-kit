@@ -6,8 +6,8 @@ import torch
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -25,10 +25,12 @@ def test_normalized_conditions() -> None:
         default_fparam=[0.5, -0.25],
         precision="float64",
         seed=7,
-    ).to(DEVICE)
-    features = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64, device=DEVICE)
-    types = torch.tensor([[0, 1]], device=DEVICE)
-    site = torch.tensor([[[1], [0]]], dtype=torch.int32, device=DEVICE)
+    ).to(default_device())
+    features = torch.tensor(
+        [[[1.0], [2.0]]], dtype=torch.float64, device=default_device()
+    )
+    types = torch.tensor([[0, 1]], device=default_device())
+    site = torch.tensor([[[1], [0]]], dtype=torch.int32, device=default_device())
     fitting.set_case_embd(1)
     fitting.bias_atom_e.copy_(features.new_tensor([[1.5], [-0.75]]))
     fitting.fparam_avg.fill_(0.25)
@@ -85,12 +87,14 @@ def test_bfloat16_condition_gradients() -> None:
         default_fparam=[0.5],
         precision="bfloat16",
         seed=7,
-    ).to(DEVICE)
+    ).to(default_device())
     fitting.set_case_embd(1)
     features = torch.ones(
-        1, 2, 3, dtype=torch.bfloat16, device=DEVICE, requires_grad=True
+        1, 2, 3, dtype=torch.bfloat16, device=default_device(), requires_grad=True
     )
-    result = fitting(features, torch.zeros((1, 2), dtype=torch.long, device=DEVICE))
+    result = fitting(
+        features, torch.zeros((1, 2), dtype=torch.long, device=default_device())
+    )
     result["energy"].sum().backward()
     assert torch.isfinite(features.grad).all()
     assert features.grad.abs().max() > 0

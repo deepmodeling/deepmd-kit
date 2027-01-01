@@ -38,8 +38,8 @@ from deepmd.dpmodel.assembly.tasks import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
@@ -348,7 +348,9 @@ class TestExpertTasks(unittest.TestCase):
 
         # === Give the task weights of its own, as a branch of several has ===
         checkpoint = os.path.join(self.tmpdir, "model.ckpt.pt")
-        pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
+        pretrained = torch.load(
+            checkpoint, map_location=default_device(), weights_only=True
+        )
         generator = torch.Generator(device="cpu").manual_seed(3)
         task_names = [f"model.Default.{name}" for name in _task_parameters(model)]
         for name in task_names:
@@ -421,9 +423,9 @@ class TestExpertTasks(unittest.TestCase):
         trainer = build_trainer(single_task_config("water", _PLAIN_FITTING))
         trainer.run()
         checkpoint = os.path.join(self.tmpdir, "model.ckpt.pt")
-        pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)[
-            "model"
-        ]
+        pretrained = torch.load(
+            checkpoint, map_location=default_device(), weights_only=True
+        )["model"]
         target = multi_task_config({"water": {}, "vapor": {}}, _PLAIN_FITTING)
         target["training"]["save_ckpt"] = "tuned/model.ckpt"
         trainer = build_trainer(target, finetune_model=checkpoint)
@@ -487,7 +489,7 @@ def test_expert_checkpoint(
     checkpoint = "model.ckpt-2.pt"
     saved = read(checkpoint, include_progress=True)
     weights = {
-        name.removeprefix("model."): value.to(DEVICE)
+        name.removeprefix("model."): value.to(default_device())
         for name, value in saved.state.items()
         if torch.is_tensor(value)
     }
@@ -517,7 +519,7 @@ def test_expert_checkpoint(
     assert moments
     torch.testing.assert_close(
         resumed.optimizer.state_dict()["state"],
-        tree_map_only(torch.Tensor, lambda value: value.to(DEVICE), moments),
+        tree_map_only(torch.Tensor, lambda value: value.to(default_device()), moments),
         rtol=0,
         atol=0,
     )
@@ -559,11 +561,13 @@ def test_growing_experts_preserves_energy_and_force(
     target_params = expert_model_params(EXPERTS, EXPERTS)
     for config in (params, target_params):
         config["fitting_net"]["trainable"] = trainable
-    original = activate_experts(build(copy.deepcopy(params)).to(DEVICE)).eval()
+    original = activate_experts(
+        build(copy.deepcopy(params)).to(default_device())
+    ).eval()
     with torch.no_grad():
         original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
     expected = forward_graph(original, *batch)
-    target = build(copy.deepcopy(target_params)).to(DEVICE).eval()
+    target = build(copy.deepcopy(target_params)).to(default_device()).eval()
     assert not torch.allclose(
         forward_graph(target, *batch)["energy"], expected["energy"]
     )
@@ -598,11 +602,13 @@ def test_growing_experts_preserves_energy_and_force(
 def test_existing_experts_require_complete_weights(tmp_path: Path) -> None:
     """A missing router or task increment must not fall back to its initial value."""
     params = hybrid_expert_params(EXPERTS, EXPERTS)
-    original = activate_experts(build(copy.deepcopy(params)).to(DEVICE)).eval()
+    original = activate_experts(
+        build(copy.deepcopy(params)).to(default_device())
+    ).eval()
     path = tmp_path / "experts.pt"
     save_checkpoint(path, original, params)
     record = TrainingSource.load(init_model=str(path))
-    target = build(copy.deepcopy(params)).to(DEVICE).eval()
+    target = build(copy.deepcopy(params)).to(default_device()).eval()
     record.restore_weights(TaskModels(target))
     assert_same_output(
         forward_graph(target, *expert_inputs()),

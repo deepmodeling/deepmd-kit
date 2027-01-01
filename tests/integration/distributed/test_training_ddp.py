@@ -25,8 +25,8 @@ import torch.distributed as dist
 from deepmd.dpmodel.assembly.expert_merge import (
     branch_local_parameters,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train import (
     run,
@@ -89,7 +89,7 @@ from tests.support.training.restart import (
 )
 
 pytestmark = pytest.mark.skipif(
-    DEVICE.type == "cuda" and torch.cuda.device_count() < 2,
+    default_device().type == "cuda" and torch.cuda.device_count() < 2,
     reason="NCCL training tests require at least two GPUs",
 )
 
@@ -132,7 +132,7 @@ def _worker_training_device(rank: int) -> None:
         assert dist.group.WORLD is group
 
 
-@pytest.mark.skipif(DEVICE.type != "cuda", reason="Requires two CUDA devices")
+@pytest.mark.skipif(default_device().type != "cuda", reason="Requires two CUDA devices")
 def test_training_restores_caller_device(tmp_path: Path) -> None:
     """Borrow NCCL across failed launches, direct training and a complete run."""
     spawn_two_ranks(_worker_training_device, tmp_path, device="cuda", timeout=60)
@@ -165,12 +165,16 @@ def _synchronize_contacts(rank: int) -> None:
     )
 
     values = torch.tensor(
-        ([0.5, 0.7], [0.6, 0.8])[rank], dtype=torch.float64, device=DEVICE
+        ([0.5, 0.7], [0.6, 0.8])[rank], dtype=torch.float64, device=default_device()
     )
     atom_type = torch.zeros_like(values, dtype=torch.int64)
-    clamp = ContactClamp(["O", "H"], inner=0.75, support=2).to(DEVICE)
+    clamp = ContactClamp(["O", "H"], inner=0.75, support=2).to(default_device())
     clamp.observe(
-        values, atom_type, atom_type + 1, values > 0, torch.arange(2, device=DEVICE)
+        values,
+        atom_type,
+        atom_type + 1,
+        values > 0,
+        torch.arange(2, device=default_device()),
     )
     synchronize_contact_edges([clamp])
     torch.testing.assert_close(clamp.contacts[0, 1], values.new_tensor([0.5, 0.6]))
@@ -178,7 +182,7 @@ def _synchronize_contacts(rank: int) -> None:
 
 
 def test_ranks_adopt_the_same_contact_record(tmp_path: Path) -> None:
-    spawn_two_ranks(_synchronize_contacts, tmp_path, device=DEVICE.type)
+    spawn_two_ranks(_synchronize_contacts, tmp_path, device=default_device().type)
 
 
 def test_ranks_share_the_chief_epoch_length(data: tuple[str, str]) -> None:
@@ -357,7 +361,11 @@ def test_partial_update_and_local_failure(
 ) -> None:
     """Every rank agrees on omitted, canceled and failed gradient updates."""
     spawn_two_ranks(
-        _worker_partial_update, tmp_path, data[0], device=DEVICE.type, timeout=30
+        _worker_partial_update,
+        tmp_path,
+        data[0],
+        device=default_device().type,
+        timeout=30,
     )
 
 
@@ -616,9 +624,9 @@ def test_ddp_gradient_equals_average(
             local.append(
                 _backward(
                     trainer,
-                    {key: value.to(DEVICE) for key, value in inputs.items()},
+                    {key: value.to(default_device()) for key, value in inputs.items()},
                     {
-                        key: torch.as_tensor(value, device=DEVICE)
+                        key: torch.as_tensor(value, device=default_device())
                         for key, value in labels.items()
                     },
                     left[2]["lr"],
@@ -756,7 +764,9 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
         gradients = torch.autograd.grad(
             loss(trainer.wrapper)[0], parameters.values(), allow_unused=True
         )
-        active = torch.tensor([g is not None for g in gradients], device=DEVICE)
+        active = torch.tensor(
+            [g is not None for g in gradients], device=default_device()
+        )
         dist.all_reduce(active, op=dist.ReduceOp.MAX)
         reduced = 0
         reduction = trainer._reduction
@@ -779,7 +789,9 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
         with patch.object(dist, "all_reduce", counting_all_reduce):
             overflow, used, mask = reduction.decision()
             assert overflow is None
-            reduction.average(used, trainer._element_rows.select(mask, device=DEVICE))
+            reduction.average(
+                used, trainer._element_rows.select(mask, device=default_device())
+            )
         counts.append(reduced)
         for (name, parameter), gradient, used in zip(
             parameters.items(), gradients, active.tolist(), strict=True
@@ -857,5 +869,9 @@ def _worker_inconsistent_schedule(rank: int, data: str) -> None:
 
 def test_inconsistent_schedule(data: tuple[str, str], tmp_path: Path) -> None:
     spawn_two_ranks(
-        _worker_inconsistent_schedule, tmp_path, data[0], device=DEVICE.type, timeout=30
+        _worker_inconsistent_schedule,
+        tmp_path,
+        data[0],
+        device=default_device().type,
+        timeout=30,
     )

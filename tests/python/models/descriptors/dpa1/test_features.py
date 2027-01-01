@@ -10,8 +10,8 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 from deepmd.dpmodel.descriptor.dpa1.embedding import (
     build_dpa1_moment_basis,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -45,7 +45,7 @@ def test_strip_virtual_neighbor_matches_unpadded_graph() -> None:
         tebd_input_mode="strip",
         type_one_side=False,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     set_statistics(descriptor)
     coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.1, 0.0]]])
     atype = np.array([[0, 1, -1]])
@@ -65,7 +65,7 @@ def test_strip_virtual_neighbor_matches_unpadded_graph() -> None:
     torch.testing.assert_close(actual.rot_mat[:2], expected.rot_mat)
 
     # In an explicit list, a negative type addresses the reserved padding row.
-    points = torch.as_tensor(coord, device=env.DEVICE)
+    points = torch.as_tensor(coord, device=default_device())
     neighbors = types.new_tensor([[[1, 2, -1, -1], [0, 2, -1, -1]]])
     torch.testing.assert_close(
         descriptor(points, types[None], neighbors),
@@ -103,7 +103,7 @@ def test_consistency(
         use_econf_tebd=econf,
         type_map=["O", "H"] if econf else None,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     check_consistency(descriptor)
 
 
@@ -119,7 +119,7 @@ def test_exportable(resnet_dt: bool, prec: str) -> None:
         resnet_dt=resnet_dt,
         exclude_types=[(0, 1)],
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     check_export(descriptor, prec)
 
 
@@ -128,7 +128,7 @@ def test_half_precision_angular_basis() -> None:
     for dtype in (torch.float64, torch.float16):
         diff = torch.tensor(
             [[1e-4, 0, 0], [0, 0, 0], [1e-4, 0, 0]],
-            device=env.DEVICE,
+            device=default_device(),
             dtype=dtype,
             requires_grad=True,
         )
@@ -138,7 +138,7 @@ def test_half_precision_angular_basis() -> None:
             diff,
             rows[:, :1],
             rows[:, :1] * 1e4,
-            torch.tensor([True, True, False], device=env.DEVICE),
+            torch.tensor([True, True, False], device=default_device()),
             2,
             1e-5,
         )[:, 4:]
@@ -166,7 +166,7 @@ def test_type_compression_with_empty_slots() -> None:
         attn_layer=2,
         precision="float16",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     descriptor.select_ranked_neighbors()
     descriptor.enable_compression(0.5)
     assert not descriptor.uses_full_neighbors()
@@ -188,7 +188,7 @@ def test_compressed_forward(cls: type, prec: str) -> None:
         attn_layer=0,
         seed=GLOBAL_SEED,
         **options,
-    ).to(env.DEVICE)
+    ).to(default_device())
     check_attention_compression(descriptor, prec)
 
 
@@ -202,7 +202,7 @@ def test_gradient_export(cls: type) -> None:
         attn_layer=2,
         precision="float64",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     set_statistics(descriptor)
     check_gradients(descriptor)
 
@@ -234,7 +234,7 @@ def test_gradient_trace(
         precision="float64",
         exclude_types=excl_types,
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     assert descriptor.get_numb_attn_layer() == attn_layer
     set_statistics(descriptor)
     for full in (False, True):

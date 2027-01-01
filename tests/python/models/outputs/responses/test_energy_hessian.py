@@ -28,11 +28,11 @@ from deepmd.dpmodel.fitting.projection.site_outputs import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -56,10 +56,10 @@ def test_noninteracting_energy(family: str) -> None:
     else:
         config = dpa4_model_config()
         config["descriptor"].update(n_blocks=0, use_env_seed=False)
-    model = build(config).to(env.DEVICE)
-    coord = torch.zeros(2, 2, 3, dtype=dtype, device=env.DEVICE)
-    coord[:, 1, 0] = torch.arange(1, 3, device=env.DEVICE)
-    atype = torch.tensor([[0, 1], [0, 1]], device=env.DEVICE)
+    model = build(config).to(default_device())
+    coord = torch.zeros(2, 2, 3, dtype=dtype, device=default_device())
+    coord[:, 1, 0] = torch.arange(1, 3, device=default_device())
+    atype = torch.tensor([[0, 1], [0, 1]], device=default_device())
     result = forward_graph(
         model, coord, atype, do_atomic_virial=True, compute_hessian=True
     )
@@ -112,7 +112,7 @@ class TestHessianModel:
             neuron=[4, 4, 4],
             seed=3,
         )
-        return EnergyModel(descriptor, fitting, type_map=type_map).to(env.DEVICE)
+        return EnergyModel(descriptor, fitting, type_map=type_map).to(default_device())
 
     @pytest.mark.parametrize("nv", [1, 2])  # number of energy components
     def test_hessian(self, nv: int) -> None:
@@ -121,14 +121,18 @@ class TestHessianModel:
         delta = 5e-4
         natoms = self.nloc
         nf = self.nf
-        generator = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
-        cell0 = torch.rand([3, 3], dtype=dtype, device=env.DEVICE, generator=generator)
-        cell0 = 1.0 * (cell0 + cell0.T) + 5.0 * torch.eye(3, device=env.DEVICE)
-        cell1 = torch.rand([3, 3], dtype=dtype, device=env.DEVICE, generator=generator)
-        cell1 = 1.0 * (cell1 + cell1.T) + 5.0 * torch.eye(3, device=env.DEVICE)
+        generator = torch.Generator(device=default_device()).manual_seed(GLOBAL_SEED)
+        cell0 = torch.rand(
+            [3, 3], dtype=dtype, device=default_device(), generator=generator
+        )
+        cell0 = 1.0 * (cell0 + cell0.T) + 5.0 * torch.eye(3, device=default_device())
+        cell1 = torch.rand(
+            [3, 3], dtype=dtype, device=default_device(), generator=generator
+        )
+        cell1 = 1.0 * (cell1 + cell1.T) + 5.0 * torch.eye(3, device=default_device())
         cell = torch.stack([cell0, cell1])
         coord = torch.rand(
-            [nf, natoms, 3], dtype=dtype, device=env.DEVICE, generator=generator
+            [nf, natoms, 3], dtype=dtype, device=default_device(), generator=generator
         )
         coord = torch.matmul(coord, cell)
         cell = cell.view([nf, 9])
@@ -141,14 +145,14 @@ class TestHessianModel:
                 ]
             )
             .view([nf, natoms])
-            .to(env.DEVICE)
+            .to(default_device())
         )
         nfp, nap = 2, 3
         fparam = torch.rand(
-            [nf, nfp], dtype=dtype, device=env.DEVICE, generator=generator
+            [nf, nfp], dtype=dtype, device=default_device(), generator=generator
         )
         aparam = torch.rand(
-            [nf, natoms, nap], dtype=dtype, device=env.DEVICE, generator=generator
+            [nf, natoms, nap], dtype=dtype, device=default_device(), generator=generator
         )
         # Coordinate gradients provide forces, virials and Hessians.
         coord = coord.requires_grad_(True)

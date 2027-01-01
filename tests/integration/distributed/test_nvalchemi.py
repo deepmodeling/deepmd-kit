@@ -11,14 +11,14 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
 )
 from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from tests.integration.distributed.two_ranks import (
     spawn_two_ranks,
@@ -61,7 +61,7 @@ def _halo_prediction(rank: int) -> None:
     for block in ("descriptor", "fitting_net"):
         config[block]["precision"] = "float64"
     with DeePMDModelWrapper(
-        three_block_model("plain", config, device=DEVICE), compute_stress=True
+        three_block_model("plain", config, device=default_device()), compute_stress=True
     ) as model:
         domain = DomainConfig(
             mesh=mesh,
@@ -191,7 +191,7 @@ def _spin_trajectory(
     # Rank zero sees a vacant domain, then just a copy, then a new owner.
     config = deepcopy(config)
     config["fitting_net"].update(numb_fparam=1, default_fparam=[0.25], numb_aparam=1)
-    potential = three_block_model("spin", config, device=DEVICE)
+    potential = three_block_model("spin", config, device=default_device())
     with DeePMDModelWrapper(
         potential,
         magnetic_moments_key="node_attrs",
@@ -387,10 +387,10 @@ def _open_clusters(
     atoms.positions[:, 0] = [4.1, 5.3, 6.4, 15.7, 17.3, 18.5, 19.8, 21.1]
     atoms.positions[1::2, 1] = 1.35
     atoms.positions += [0, 1.1, 1.2]
-    data = AtomicData.from_atoms(atoms, device=DEVICE, dtype=torch.float64)
+    data = AtomicData.from_atoms(atoms, device=default_device(), dtype=torch.float64)
     data.charge = data.positions.new_ones((1, 1))
     data.spin = data.positions.new_ones((1, 1))
-    source = three_block_model("plain", config, device=DEVICE)
+    source = three_block_model("plain", config, device=default_device())
     with ExitStack() as resources:
         model = resources.enter_context(DeePMDModelWrapper(source, compute_stress=True))
         domain = DomainConfig(
@@ -493,14 +493,18 @@ def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) ->
     # the edge between atoms on opposite sides of the split.
     atoms = Atoms("CONC", pbc=False)
     atoms.positions[:, 0] = [0.0, 11.8, 12.2, 24.0]
-    with DeePMDModelWrapper(three_block_model("plain", config, device=DEVICE)) as model:
+    with DeePMDModelWrapper(
+        three_block_model("plain", config, device=default_device())
+    ) as model:
         domain = DomainConfig(
             mesh=mesh,
             cutoff=model.rcut,
             grid_dims=(2, 1, 1),
             require_nondegenerate=True,
         )
-        data = AtomicData.from_atoms(atoms, device=DEVICE, dtype=torch.float64)
+        data = AtomicData.from_atoms(
+            atoms, device=default_device(), dtype=torch.float64
+        )
         physical = Batch.from_data_list([data])
         compute_neighbors(physical, config=model.model_config.neighbor_config)
         reference = model(physical)
@@ -527,7 +531,7 @@ def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) ->
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    not is_nvidia(DEVICE) or torch.cuda.device_count() < 2,
+    not is_nvidia(default_device()) or torch.cuda.device_count() < 2,
     reason="Requires two NVIDIA GPUs and a CUDA target",
 )
 def test_repartitioned_frames_match_single_domain(tmp_path: Path) -> None:
@@ -561,7 +565,7 @@ def _deploy_clusters(rank: int, kernel: str, constrained: bool) -> None:
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    not is_nvidia(DEVICE) or torch.cuda.device_count() < 2,
+    not is_nvidia(default_device()) or torch.cuda.device_count() < 2,
     reason="Requires two NVIDIA GPUs and a CUDA target",
 )
 @pytest.mark.parametrize("kernel", ["les", "sog"])

@@ -3,8 +3,8 @@
 
 import torch
 
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.loss.properties.tensor import (
     DOSLoss,
@@ -15,7 +15,10 @@ def test_equal_spectra_have_no_cumulative_gradient() -> None:
     loss = DOSLoss(1.0, 3, start_pref_cdf=1.0, limit_pref_cdf=1.0)
     for dtype, magnitude in ((torch.float16, 4e4), (torch.float32, 1e8)):
         spectrum = torch.tensor(
-            [[magnitude, 1, -magnitude]], dtype=dtype, device=DEVICE, requires_grad=True
+            [[magnitude, 1, -magnitude]],
+            dtype=dtype,
+            device=default_device(),
+            requires_grad=True,
         )
         labels = {"dos": spectrum.detach().double(), "find_dos": True}
         value, _ = loss(1.0, 1, {"dos": spectrum}, labels)
@@ -47,7 +50,7 @@ def test_cumulative_spectra_follow_bin_order() -> None:
     total = torch.tensor(
         [[1, 2, -3], [nan, nan, nan]],
         dtype=torch.float64,
-        device=DEVICE,
+        device=default_device(),
         requires_grad=True,
     )
     local = total.new_tensor(
@@ -67,7 +70,7 @@ def test_cumulative_spectra_follow_bin_order() -> None:
     }
     value, metrics = loss(0.5, 2, model, labels)
     # Multiplication by this matrix independently integrates consecutive bins.
-    integrate = torch.ones((3, 3), dtype=total.dtype, device=DEVICE).triu()
+    integrate = torch.ones((3, 3), dtype=total.dtype, device=default_device()).triu()
     sites = torch.cat((local[0, :1], local[1]))
     expected = (
         total[0].square().mean()

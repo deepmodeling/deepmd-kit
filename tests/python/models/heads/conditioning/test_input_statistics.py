@@ -21,11 +21,11 @@ from deepmd.dpmodel.fitting.heads.energy import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 from deepmd.train.prepare.stat_cache import (
     DirectoryCache,
@@ -144,10 +144,12 @@ def test_padding_does_not_overflow_half_precision_gradients() -> None:
         neuron=[8],
         seed=17,
     )
-    model = EnergyModel(descriptor, head, type_map=["H", "O"]).to(env.DEVICE)
-    types = torch.tensor([[0, 1, -1]], device=env.DEVICE)
+    model = EnergyModel(descriptor, head, type_map=["H", "O"]).to(default_device())
+    types = torch.tensor([[0, 1, -1]], device=default_device())
     coord = torch.tensor(
-        [[[0.0, 0, 0], [1.5, 0, 0], [0, 0, 0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0, 0], [1.5, 0, 0], [0, 0, 0]]],
+        dtype=torch.float64,
+        device=default_device(),
     )
     params = coord.new_tensor([[[1000.0], [1000.0], [0.0]]])
     head.compute_input_stats([{"atype": types, "aparam": params, "find_aparam": True}])
@@ -163,8 +165,8 @@ def test_padding_does_not_overflow_half_precision_gradients() -> None:
 def test_shared_normalization(resume: bool) -> None:
     """Restart reuses the stored values without counting a task twice."""
     options = {"neuron": [8], "numb_fparam": 3, "numb_aparam": 3}
-    base = EnergyFittingNet(2, 8, **options, seed=1).to(env.DEVICE)
-    link = EnergyFittingNet(2, 8, **options, seed=2).to(env.DEVICE)
+    base = EnergyFittingNet(2, 8, **options, seed=1).to(default_device())
+    link = EnergyFittingNet(2, 8, **options, seed=2).to(default_device())
     data = [_samples(1), _samples(2)[:1]]
     for index, task in enumerate(data):
         for system in task:
@@ -173,7 +175,7 @@ def test_shared_normalization(resume: bool) -> None:
     link.compute_input_stats(data[1])
     before = {name: value.clone() for name, value in base.named_buffers()}
     if not resume:
-        wrong_width = EnergyFittingNet(2, 9, **options, seed=3).to(env.DEVICE)
+        wrong_width = EnergyFittingNet(2, 9, **options, seed=3).to(default_device())
         wrong_width.compute_input_stats(data[1])
         with pytest.raises(ValueError, match="dim_descrpt"):
             wrong_width.share_params(base, shared_level=0)

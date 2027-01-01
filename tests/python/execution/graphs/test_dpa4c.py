@@ -29,11 +29,14 @@ from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.target import (
     is_nvidia,
+)
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 from tests.cases.model_inputs.dpa4c import (
     _compressed_config,
@@ -50,7 +53,7 @@ from tests.support.execution.tracing import (
 )
 
 _GPU = pytest.mark.skipif(
-    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    not is_nvidia(default_device()) or not torch.cuda.is_available(),
     reason="requires an NVIDIA GPU",
 )
 
@@ -71,19 +74,19 @@ def _padded_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Ten
     for i, count in enumerate(counts):
         coord[i, :count] = rng.uniform(0.0, 6.0, (count, 3))
         atype[i, :count] = rng.integers(0, 2, count)
-    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE) * 10
+    box = torch.eye(3, dtype=torch.float64, device=default_device()) * 10
     return (
-        torch.tensor(coord, device=env.DEVICE),
-        torch.tensor(atype, device=env.DEVICE),
+        torch.tensor(coord, device=default_device()),
+        torch.tensor(atype, device=default_device()),
         box.repeat(len(counts), 1, 1),
-        torch.tensor(counts, device=env.DEVICE),
+        torch.tensor(counts, device=default_device()),
     )
 
 
 def test_ragged_padded_and_single_frames_agree() -> None:
     """Padding leaves real atom predictions unchanged and has exactly zero force."""
-    model = build(_config()).to(env.DEVICE).eval()
-    generator = torch.Generator(device=env.DEVICE).manual_seed(1234)
+    model = build(_config()).to(default_device()).eval()
+    generator = torch.Generator(device=default_device()).manual_seed(1234)
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.normal_(std=0.1, generator=generator)
@@ -117,19 +120,19 @@ def test_ragged_padded_and_single_frames_agree() -> None:
 
 def test_ragged_full_graph_validates_real_atoms_and_empty_frames() -> None:
     """Full-graph ragged calls reject negative types and preserve empty-frame offsets."""
-    model = build(_config()).to(env.DEVICE).eval()
+    model = build(_config()).to(default_device()).eval()
     coord = torch.tensor(
         [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.5, 0.0]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    placeholder = torch.tensor([0, -1, 1], dtype=torch.int64, device=env.DEVICE)
-    counts = torch.tensor([2, 1], dtype=torch.int64, device=env.DEVICE)
+    placeholder = torch.tensor([0, -1, 1], dtype=torch.int64, device=default_device())
+    counts = torch.tensor([2, 1], dtype=torch.int64, device=default_device())
     with pytest.raises(ValueError, match="real atoms only"):
         forward_graph(model, coord, placeholder, n_node=counts)
 
-    real = torch.tensor([0, 1, 1], dtype=torch.int64, device=env.DEVICE)
-    with_empty = torch.tensor([2, 0, 1], dtype=torch.int64, device=env.DEVICE)
+    real = torch.tensor([0, 1, 1], dtype=torch.int64, device=default_device())
+    with_empty = torch.tensor([2, 0, 1], dtype=torch.int64, device=default_device())
     actual = forward_graph(model, coord, real, n_node=with_empty)
     first = forward_graph(model, coord[None, :2], real[None, :2])
     last = forward_graph(model, coord[None, 2:3], real[None, 2:3])
@@ -158,7 +161,7 @@ def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
     config["fitting_net"]["neuron"] = [8, 8]
     config["fitting_net"]["vacuum_ref"] = vacuum_ref
-    model = build(config).to(env.DEVICE).train()
+    model = build(config).to(default_device()).train()
     assert model.get_fitting_net().needs_vacuum_descriptor() == vacuum_ref
     compiled = ModelExecutor(model)
 
@@ -261,7 +264,7 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
             "seed": 19,
         },
     }
-    model = build(config).to(env.DEVICE).train()
+    model = build(config).to(default_device()).train()
     descriptor = model.get_descriptor()
     activate_blocks(descriptor)
     with torch.no_grad():
@@ -286,22 +289,22 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
         coord = torch.tensor(
             rng.uniform(0.0, cell, (nframes, nloc, 3)),
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
         atype = torch.tensor(
             rng.integers(0, 2, (nframes, nloc)),
             dtype=torch.long,
-            device=env.DEVICE,
+            device=default_device(),
         )
         box = torch.tensor(
             np.tile((np.eye(3) * cell).reshape(1, 9), (nframes, 1)),
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
         spin = torch.tensor(
             rng.normal(0.0, 1.0, (nframes, nloc, 3)),
             dtype=torch.float64,
-            device=env.DEVICE,
+            device=default_device(),
         )
 
         expected = forward_graph(model, coord, atype, box=box, spin=spin)
@@ -339,7 +342,7 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
         config["fitting_net"].update(neuron=[8, 8], dim_case_embd=3, vacuum_ref=True)
         if has_preset:
             config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
-        model = build(config).to(env.DEVICE).train()
+        model = build(config).to(default_device()).train()
         assert model.get_fitting_net().vacuum_ref == has_preset
         if tasks:
             base = tasks["base"]
@@ -350,10 +353,10 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
     coord = torch.tensor(
         [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]],
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([0, 1, 1], device=env.DEVICE)
-    n_node = torch.tensor([3], device=env.DEVICE)
+    atype = torch.tensor([0, 1, 1], device=default_device())
+    n_node = torch.tensor([3], device=default_device())
     executors = {key: ModelExecutor(model) for key, model in tasks.items()}
     share_task_graphs(executors)
 
@@ -376,13 +379,13 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
     (trace,) = cache.values()
     # Only the second task has observed three shorter O-H contacts.
     clamp = tasks["observed"].get_descriptor().contact_clamp
-    types = torch.zeros(3, dtype=torch.long, device=env.DEVICE)
+    types = torch.zeros(3, dtype=torch.long, device=default_device())
     clamp.observe(
-        torch.tensor([0.21, 0.22, 0.23], dtype=torch.float64, device=env.DEVICE),
+        torch.tensor([0.21, 0.22, 0.23], dtype=torch.float64, device=default_device()),
         types,
         types + 1,
         types == 0,
-        torch.arange(3, device=env.DEVICE),
+        torch.arange(3, device=default_device()),
     )
     assert not torch.allclose(evaluate("observed"), baseline)
     torch.testing.assert_close(evaluate("base"), baseline)
@@ -406,7 +409,7 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
     config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
     config["descriptor"].update({"channels": 8, "lmax": 2})
     config["fitting_net"].update({"neuron": [8, 8], "vacuum_ref": True})
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     am = model.atomic_model
     assert am.fitting_net.needs_vacuum_descriptor()
 
@@ -415,10 +418,10 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
 
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.1, 0.2, -0.1], [-0.4, 0.9, 0.3]]],
-        dtype=env.GLOBAL_PT_FLOAT_PRECISION,
-        device=env.DEVICE,
+        dtype=interface_dtype(torch),
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1, 1]], dtype=torch.long, device=env.DEVICE)
+    atype = torch.tensor([[0, 1, 1]], dtype=torch.long, device=default_device())
     graph = build_neighbor_graph(
         coord, atype, None, config["descriptor"]["rcut"], with_csr=True
     )
@@ -434,15 +437,15 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
 def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
     """The evaluation graph and direct inference share the physical input contract."""
     with torch.inference_mode():
-        model = build(native_spin_config()).to(env.DEVICE).eval()
+        model = build(native_spin_config()).to(default_device()).eval()
     with torch.no_grad():
         model.get_descriptor().spin.spin_gate.fill_(1.0)
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.123456, 0.0, 0.0]]],
         dtype=torch.float32,
-        device=env.DEVICE,
+        device=default_device(),
     )
-    atype = torch.tensor([[0, 1]], device=env.DEVICE)
+    atype = torch.tensor([[0, 1]], device=default_device())
     spin = torch.ones_like(coord)
     expected = forward_graph(model, coord, atype, spin=spin)
     with torch.inference_mode():
@@ -455,10 +458,10 @@ def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
 
 
 def test_graph_force_loss_trains_descriptor() -> None:
-    model = build(_config()).to(env.DEVICE).train()
+    model = build(_config()).to(default_device()).train()
     assert model.get_descriptor().uses_full_neighbors()
     inputs = graph_example(
-        model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
+        model, nframes=2, nloc=7, dtype=torch.float64, device=default_device()
     )
     result = evaluate_graph_outputs(model, inputs, do_atomic_virial=True)
     for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_c_redu"):
@@ -514,7 +517,7 @@ def test_canonical_atom_virial_sums_to_frame(
 ) -> None:
     """The complete source CSR attributes the frame virial to its atoms."""
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    model = build(_compressed_config(64)).to(env.DEVICE).eval()
+    model = build(_compressed_config(64)).to(default_device()).eval()
     inputs, graph = compact_sample(model)
     reference = inputs.evaluate(model, {}, do_atomic_virial=True)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
@@ -552,14 +555,14 @@ def test_charge_state_is_per_frame() -> None:
     config = _config()
     config["descriptor"]["add_chg_spin_ebd"] = True
     config["descriptor"]["default_chg_spin"] = [0.0, 1.0]
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     activate_charge_projection(model)
     inputs = graph_example(
         model,
         nframes=2,
         nloc=7,
         dtype=torch.float64,
-        device=env.DEVICE,
+        device=default_device(),
     )
 
     neutral, mixed = (
@@ -583,11 +586,11 @@ def test_compressed_level_two_matches_autograd(
     """Compare the fused composition against differentiation on the same graph."""
     from deepmd.execution.binding import outputs as make_model
 
-    model = build(_compressed_config(channels)).to(env.DEVICE).eval()
+    model = build(_compressed_config(channels)).to(default_device()).eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     inputs = graph_example(
-        model, nframes=2, nloc=7, dtype=torch.float32, device=env.DEVICE
+        model, nframes=2, nloc=7, dtype=torch.float32, device=default_device()
     )
 
     sliced = inputs._replace(atype=inputs.atype.int().repeat_interleave(2)[::2])
@@ -622,7 +625,7 @@ def test_compressed_spin_lowers_match_autograd(
     assert graph_compress.ef_op_available(spin=True)
     config = _compressed_config()
     config["descriptor"]["use_spin"] = [True, False]
-    model = build(config).to(env.DEVICE).eval()
+    model = build(config).to(default_device()).eval()
     descriptor = model.get_descriptor()
     descriptor.spin.set_spin_reference(np.array([1.7, 1.0, 1.0]))
     with torch.no_grad():
@@ -632,8 +635,8 @@ def test_compressed_spin_lowers_match_autograd(
         inputs.atype.numel(),
         3,
         dtype=torch.float32,
-        device=env.DEVICE,
-        generator=torch.Generator(device=env.DEVICE).manual_seed(32),
+        device=default_device(),
+        generator=torch.Generator(device=default_device()).manual_seed(32),
     )
     inputs = inputs._replace(spin=spin)
     descriptor.enable_compression(min_nbor_dist=0.5)

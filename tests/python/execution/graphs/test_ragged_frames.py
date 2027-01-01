@@ -6,6 +6,9 @@ from deepmd.dpmodel.composition.evaluation.selection import (
     DPModel,
     EnergyModel,
 )
+from deepmd.dpmodel.definition.precision import (
+    energy_dtype,
+)
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
 )
@@ -28,8 +31,11 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.runtime import (
-    env,
+from deepmd.tensors.device import (
+    default_device,
+)
+from deepmd.tensors.dtypes import (
+    interface_dtype,
 )
 from tests.cases.data.seed import (
     GLOBAL_SEED,
@@ -85,7 +91,7 @@ def _make_model() -> EnergyModel:
         type_one_side=True,
         precision="float64",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
+    ).to(default_device())
     ft = InvarFitting(
         "energy",
         _NT,
@@ -94,17 +100,17 @@ def _make_model() -> EnergyModel:
         mixed_types=ds.mixed_types(),
         precision="float64",
         seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    return EnergyModel(ds, ft, type_map=["A", "B"]).to(env.DEVICE)
+    ).to(default_device())
+    return EnergyModel(ds, ft, type_map=["A", "B"]).to(default_device())
 
 
 class TestGraphRagged:
     def setup_method(self) -> None:
         self.model = _make_model().eval()
-        self.device = env.DEVICE
+        self.device = default_device()
         self.coord = torch.tensor(
             [[0, 0, 0], [0.9, 0, 0], [0, 0.75, 0], [1, 0, 0], [1, 0.5, 1]],
-            dtype=env.GLOBAL_PT_FLOAT_PRECISION,
+            dtype=interface_dtype(torch),
             device=self.device,
         )
         self.atype = torch.tensor([0, 1, 0, 1, 0], device=self.device)
@@ -260,7 +266,7 @@ class TestGraphRagged:
             ret["energy"][[2, 4]],
             torch.zeros_like(ret["energy"][[2, 4]]),
         )
-        owned = ret["energy"].to(env.GLOBAL_PT_ENER_FLOAT_PRECISION)
+        owned = ret["energy"].to(energy_dtype(torch))
         expected = torch.stack((owned[:2].sum(0), owned[3]))
         torch.testing.assert_close(ret["energy_redu"], expected, rtol=0, atol=0)
         torch.testing.assert_close(

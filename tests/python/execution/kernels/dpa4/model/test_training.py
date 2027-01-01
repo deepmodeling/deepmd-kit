@@ -53,9 +53,6 @@ from deepmd.execution.kernels.device.nv.launch.triton_operands import (
 from deepmd.execution.kernels.dpa4.selection import (
     select_functions,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 from deepmd.execution.runtime.precision import (
     hvp_scope,
     precision_scope,
@@ -105,12 +102,6 @@ pytestmark = [
 requires_cuda = pytest.mark.skipif(
     not is_nvidia(backend_device_type()), reason="Requires an NVIDIA GPU"
 )
-
-
-@pytest.fixture
-def cpu_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Inspect the requested bindings independently of any active GPU driver."""
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
 
 
 @pytest.mark.usefixtures("cpu_policy")

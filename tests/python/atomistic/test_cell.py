@@ -14,11 +14,11 @@ from deepmd.atomistic.cell import (
 from deepmd.dpmodel.neighbor.local.images import (
     image_bounds,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
-)
 from deepmd.execution.search.dense import (
     image_shifts,
+)
+from deepmd.tensors.device import (
+    default_device,
 )
 
 
@@ -50,7 +50,7 @@ def test_periodic_cell_conditioning() -> None:
     extreme = np.diag([1e-200, 1e160, 1e160])
     # Cancellation must be resolved at the precision of the actual inverse.
     close = np.array([[1, 1, 0], [1, 1 + 2**-23, 0], [0, 0, 1]])
-    for array in (np.asarray, lambda x: torch.as_tensor(x, device=DEVICE)):
+    for array in (np.asarray, lambda x: torch.as_tensor(x, device=default_device())):
         validate_cells(array(close))
         with pytest.raises(ValueError, match="periodic cell"):
             validate_cells(array(close.astype(np.float32)))
@@ -61,6 +61,21 @@ def test_periodic_cell_conditioning() -> None:
         for bad in (singular, near, extreme, cell * 0, np.full_like(cell, np.nan)):
             with pytest.raises(ValueError, match="frame 1"):
                 validate_cells(array(np.stack([cell, bad])))
+
+
+@pytest.mark.cuda_ci
+def test_cell_on_another_device() -> None:
+    """Lattice normalization runs on the input GPU and restores the caller."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires two CUDA devices")
+    current = torch.cuda.current_device()
+    device = torch.device("cuda", 1 if current == 0 else 0)
+    cell = torch.eye(3, dtype=torch.float64, device=device)
+    validate_cells(cell, reciprocal=True)
+    assert torch.cuda.current_device() == current
+    with pytest.raises(ValueError, match="periodic cell"):
+        validate_cells(cell * 0)
+    assert torch.cuda.current_device() == current
 
 
 def test_image_table_extent() -> None:
@@ -112,7 +127,9 @@ def test_image_derivative_ignores_unread_positions() -> None:
 def test_skew_image_coordinates() -> None:
     """Both lattice orientations preserve the owner of a distant image."""
     box = torch.tensor(
-        [[3, 0.25, 0.5], [0.5, 4, 1], [0, 1, 5]], dtype=torch.float64, device=DEVICE
+        [[3, 0.25, 0.5], [0.5, 4, 1], [0, 1, 5]],
+        dtype=torch.float64,
+        device=default_device(),
     )
     cells = torch.stack((box, box.flip(0)))
     fractional = box.new_tensor([[0.25, 0.5, 0.125], [0.5, 0.75, 0.25]])

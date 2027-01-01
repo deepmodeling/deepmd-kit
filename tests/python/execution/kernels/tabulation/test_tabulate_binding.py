@@ -7,14 +7,17 @@ from torch._subclasses.fake_tensor import (
     FakeTensorMode,
 )
 
+from deepmd.dpmodel.nn.state.module import (
+    BufferList,
+)
 from deepmd.execution.kernels.graph.tabulation import (
     tabulate_points,
 )
 from deepmd.execution.kernels.matching.registration import (
     has_op,
 )
-from deepmd.execution.runtime.env import (
-    DEVICE,
+from deepmd.tensors.device import (
+    default_device,
 )
 
 pytestmark = pytest.mark.usefixtures("kernel_device")
@@ -26,9 +29,7 @@ def test_fake_tabulation_preserves_embedding_shape() -> None:
         table = torch.empty((6, 12), dtype=torch.float64)
         info = torch.tensor([0.0, 1.0, 2.0, 0.25, 0.5], dtype=torch.float64)
         values = torch.empty((3, 1), dtype=torch.float64)
-        result = tabulate_points(
-            torch.nn.ParameterList([table]), torch.nn.ParameterList([info]), values
-        )
+        result = tabulate_points(BufferList([table]), BufferList([info]), values)
         assert result.shape == (3, 2)
         assert result.dtype == values.dtype
         assert result.device == values.device
@@ -36,19 +37,21 @@ def test_fake_tabulation_preserves_embedding_shape() -> None:
 
 @pytest.mark.cuda_ci
 @pytest.mark.skipif(
-    DEVICE.type != "cuda" or not has_op("tabulate_points", DEVICE),
+    default_device().type != "cuda" or not has_op("tabulate_points", default_device()),
     reason="Requires native GPU tabulation",
 )
 def test_grid_updates_after_inference() -> None:
     """An in-place grid shift and a storage replacement change the active spline."""
-    x = torch.tensor([0.75], device=DEVICE, dtype=torch.float64, requires_grad=True)
+    x = torch.tensor(
+        [0.75], device=default_device(), dtype=torch.float64, requires_grad=True
+    )
     # The two unit intervals have distinct values and slopes.
     coefficients = x.new_tensor(
         [[1.0, 2.0, 0.0, 0.0, 0.0, 0.0], [3.0, -1.0, 0.0, 0.0, 0.0, 0.0]]
     )
-    tables = torch.nn.ParameterList([coefficients]).eval()
+    tables = BufferList([coefficients]).eval()
     info = x.new_tensor([0.0, 2.0, 2.0, 1.0, 1.0])
-    grid = torch.nn.ParameterList([info.clone()]).eval()
+    grid = BufferList([info.clone()]).eval()
     with torch.inference_mode():
         expected = tabulate_points(tables, grid, x)
         torch.testing.assert_close(expected, x.new_tensor([[2.5]]))
