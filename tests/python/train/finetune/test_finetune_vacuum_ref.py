@@ -23,9 +23,6 @@ from deepmd.execution.bindings.state import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.export.compress import (
-    compress_model,
-)
 from deepmd.train.prepare.finetune import (
     prepare_finetune_layout,
     transfer_finetune_weights,
@@ -84,8 +81,8 @@ def model_config(preset: dict | None, default: tuple[int, int] | None = (0, 1)) 
     )["model"]
 
 
-def test_finetune_folded_vacuum_bias(tmp_path: Path) -> None:
-    """Both targets recover the original fitting offsets before applying a preset."""
+def test_finetune_vacuum_bias(tmp_path: Path) -> None:
+    """Preserve the learned fitting offset independently of the target preset."""
     params = deepcopy(DPA2_CONFIG)
     params["descriptor"].update(precision="float64", seed=1)
     params["descriptor"]["repinit"]["tebd_input_mode"] = "strip"
@@ -95,11 +92,9 @@ def test_finetune_folded_vacuum_bias(tmp_path: Path) -> None:
     fitting = model.atomic_model.fitting_net
     bias = fitting.bias_atom_e.new_tensor([[0.01], [-0.025]])
     fitting.bias_atom_e.copy_(bias)
-    archive = str(tmp_path / "compressed.pte")
-    compress_model(
-        model, archive, min_nbor_dist=0.5, model_def_script=params, with_comm=False
-    )
-    source = TrainingSource.load(finetune_model=archive)
+    path = tmp_path / "pretrained.pt"
+    torch.save({"model": ModelState(model, params).state_dict()}, path)
+    source = TrainingSource.load(finetune_model=path)
 
     for preset in ({"energy": {"O": 2.0, "H": -1.0}}, None):
         target = deepcopy(params)

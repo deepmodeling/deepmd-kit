@@ -83,8 +83,8 @@ def export_model_record(
     model_file : str
         The model file to be saved (.pt2 by default or an explicit .pte).
     data : dict
-        A portable record with weights in ``model``. Include ``model_def_script``
-        to retain the selected training configuration for fine-tuning.
+        A model record with weights in ``model``. Use the source checkpoint
+        for fine-tuning.
     do_atomic_virial : bool
         Include per-atom virial corrections by default. Only bounded
         neighborhoods support export without these corrections.

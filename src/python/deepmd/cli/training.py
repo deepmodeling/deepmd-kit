@@ -109,8 +109,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "-t",
         "--finetune",
         metavar="FILE",
-        help="Transfer weights from a .pt checkpoint or a .pte or .pt2 archive "
-        "with weights and a model definition.",
+        help="Transfer weights from a .pt checkpoint to the target tasks.",
     )
     train.add_argument(
         "--use-pretrain-script",

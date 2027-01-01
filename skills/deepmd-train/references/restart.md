@@ -16,8 +16,8 @@ or fine-tuning can inherit the source model definition. Check the
 resolved model, especially when you specified overrides.
 
 Use `dp skills read deepmd-finetune` for head selection, family-specific
-transfer rules and supported `.pte` or `.pt2` archives. Keep the original
-training `.pt` for resuming. A deployment archive lacks the optimizer.
+transfer rules and supported `.pt` files. Resume only from a complete
+DeePMD-kit 4 training checkpoint.
 
 ## Resume with the same samples
 

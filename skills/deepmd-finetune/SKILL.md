@@ -15,11 +15,11 @@ parts to reuse before preparing the target input. For a supported model,
 use the PyTorch `.pt` checkpoint directly for prediction or `--finetune`.
 For `--restart`, use the version that saved the full training state.
 
-| Goal                                                          | Option for `dp train input.json` | Required source                                                                          |
-| ------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------- |
-| Continue the same run with its step and optimizer             | `--restart run.pt`               | Full training checkpoint                                                                 |
-| Start a new run with matching weights and their existing bias | `--init-model source.pt`         | Compatible checkpoint, including weights only                                            |
-| Adapt to a dataset, element order or task                     | `--finetune source.pt`           | Training checkpoint or a `.pte` or `.pt2` with a model definition and restorable weights |
+| Goal                                                          | Option for `dp train input.json` | Required source                                    |
+| ------------------------------------------------------------- | -------------------------------- | -------------------------------------------------- |
+| Continue the same run with its step and optimizer             | `--restart run.pt`               | Full training checkpoint                           |
+| Start a new run with matching weights and their existing bias | `--init-model source.pt`         | Compatible checkpoint, including weights only      |
+| Adapt to a dataset, element order or task                     | `--finetune source.pt`           | A `.pt` file with its model definition and weights |
 
 Choose one option. Initialization and fine-tuning start a fresh optimizer
 and schedule. A preset supplies an architecture. Obtain learned weights

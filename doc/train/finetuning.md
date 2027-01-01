@@ -2,11 +2,11 @@
 
 For a supported model, use its PyTorch `.pt` checkpoint directly for [prediction](../inference/python.md) or fine-tuning. Neither requires the original optimizer state. To resume an interrupted run, use the version that saved the full checkpoint.
 
-| Goal                                                        | Option                                              | Input                                                                                                             |
-| ----------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Continue the original run, including its optimizer and step | [`--restart`](training-advanced.md#resume-training) | Full training checkpoint (`.pt`)                                                                                  |
-| Start a new run with the same model weights                 | `--init-model`                                      | Compatible `.pt` weights, including EMA weights                                                                   |
-| Transfer weights to another dataset or task                 | `--finetune`                                        | Training checkpoint or a `.pte` or `.pt2` archive containing the model definition and recoverable network weights |
+| Goal                                                        | Option                                              | Input                                              |
+| ----------------------------------------------------------- | --------------------------------------------------- | -------------------------------------------------- |
+| Continue the original run, including its optimizer and step | [`--restart`](training-advanced.md#resume-training) | Full training checkpoint (`.pt`)                   |
+| Start a new run with the same model weights                 | `--init-model`                                      | Compatible `.pt` weights, including EMA weights    |
+| Transfer weights to another dataset or task                 | `--finetune`                                        | A `.pt` file with its model definition and weights |
 
 Use one option per run. Initialization and fine-tuning start with a fresh optimizer, schedule and sampling sequence.
 
@@ -37,8 +37,6 @@ For a [pair table](../model/interactions/pairtab.md), supply the table for the t
 
 For a descriptor with `add_chg_spin_ebd`, check `default_chg_spin` in `out.json`. A target value takes precedence over the pretrained default. Omitting this field in a DPA4.5 preset selects `[0, 1]`. Set it to `null` to inherit the source default when available.
 
-A frozen file must retain its `model_def_script` and network parameters. If either is missing, use the source training checkpoint.
-
 ## Fine-tuning from a multi-task pre-trained model
 
 For a single target, list the available heads, then select one with `--task`. A task name or its recorded alias selects the corresponding source weights. Without a selection, a multi-task source supplies its first descriptor and initializes a fresh conventional fitting network.
@@ -52,7 +50,7 @@ cd water &&
 dp train quickstart/dpa4c.json --finetune ../multitask/model.ckpt-4.pt --task water_2 --use-pretrain-script
 ```
 
-Check the log for the selected task and the first training batch. The inherited fitting network uses `dim_case_embd` equal to 2 in `out.json`. A frozen archive already contains one head. Use it directly without selecting a task again.
+Check the log for the selected task and the first training batch. The inherited fitting network uses `dim_case_embd` equal to 2 in `out.json`.
 
 ## Multi-task fine-tuning
 

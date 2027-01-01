@@ -5,9 +5,8 @@
 Use the target's training directory for all relative data paths. Check
 the source with `dp show source.pt --json`. If it contains several tasks,
 choose a head whose labels and reference method match the intended
-transfer. A frozen archive already represents a single task. If its
-training definition or network weights are missing, obtain the original
-checkpoint.
+transfer. Use source weights from a `.pt` file. A frozen `.pt2` package
+is for deployment only.
 
 | Command choice                                 | How to set up `model` in the target                                                                                                                                                                |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

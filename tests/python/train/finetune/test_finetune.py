@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Model transfer and fine-tuning from checkpoints and exported artifacts."""
+"""Model transfer and fine-tuning from training checkpoints."""
 
 import json
 import os
@@ -272,7 +272,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
 
 
 class TestFinetuneCLI(unittest.TestCase):
-    """Fine-tune checkpoints and exports of the same source model."""
+    """Transfer one pretrained checkpoint to independent target tasks."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -283,33 +283,12 @@ class TestFinetuneCLI(unittest.TestCase):
             trainer.run()
             cls.source_names = _network_parameters(trainer.wrapper)
             cls.checkpoint = os.path.join(source, "model.ckpt.pt")
-            assert os.path.isfile(cls.checkpoint), "Pretrained checkpoint not found"
-
-    def _check_finetune_artifact(self, suffix: str) -> None:
-        """Verify transfer from the requested checkpoint or deployment format."""
-        from deepmd.export.checkpoint import (
-            export_checkpoint,
-        )
-
-        pretrained = torch.load(self.checkpoint, map_location="cpu", weights_only=True)[
-            "model"
-        ]
-        artifact = self.checkpoint
-        if suffix != ".pt":
-            artifact = os.path.abspath("pretrained" + suffix)
-            export_checkpoint(model=self.checkpoint, output=artifact)
-        self._run_finetune_cli(artifact, pretrained, use_pretrain_script=False)
-        os.mkdir("inherit")
-        with chdir("inherit"):
-            self._run_finetune_cli(artifact, pretrained, use_pretrain_script=True)
+            cls.pretrained = torch.load(
+                cls.checkpoint, map_location="cpu", weights_only=True
+            )["model"]
 
     def _run_finetune_cli(
-        self,
-        artifact: str,
-        pretrained: dict,
-        use_pretrain_script: bool,
-        *,
-        random: bool = False,
+        self, *, use_pretrain_script: bool, random: bool = False
     ) -> None:
         """Fine-tune in an isolated output directory and verify the chosen policy."""
         from deepmd.cli.main import (
@@ -321,10 +300,7 @@ class TestFinetuneCLI(unittest.TestCase):
             config["model"]["descriptor"]["channels"] = 16
         with open("finetune_input.json", "w") as handle:
             json.dump(config, handle)
-        if not use_pretrain_script and artifact.endswith((".pte", ".pt2")):
-            with self.assertRaisesRegex(ValueError, "restart"):
-                main(["train", "finetune_input.json", "--restart", artifact])
-        flags = ["train", "finetune_input.json", "--finetune", artifact]
+        flags = ["train", "finetune_input.json", "--finetune", self.checkpoint]
         if use_pretrain_script:
             flags.append("--use-pretrain-script")
         if random:
@@ -334,7 +310,7 @@ class TestFinetuneCLI(unittest.TestCase):
         def check_and_train(trainer: Trainer) -> None:
             _check_transfer(
                 trainer.wrapper,
-                pretrained,
+                self.pretrained,
                 self.source_names,
                 random_target=trainer.wrapper.model_params if random else None,
             )
@@ -355,20 +331,31 @@ class TestFinetuneCLI(unittest.TestCase):
                 output_config = json.load(handle)
             self.assertEqual(
                 output_config["model"]["descriptor"]["channels"],
-                pretrained["_extra_state"]["model_params"]["descriptor"]["channels"],
+                self.pretrained["_extra_state"]["model_params"]["descriptor"][
+                    "channels"
+                ],
             )
 
     def test_finetune_cli(self) -> None:
         """Fine-tune a checkpoint with explicit or pretrained model configuration."""
-        self._check_finetune_artifact(".pt")
+        self._run_finetune_cli(use_pretrain_script=False)
+        os.mkdir("inherit")
+        with chdir("inherit"):
+            self._run_finetune_cli(use_pretrain_script=True)
 
-    def test_finetune_from_pte(self) -> None:
-        """Fine-tune a .pte artifact and reject a restart from that artifact."""
-        self._check_finetune_artifact(".pte")
+    def test_training_sources(self) -> None:
+        """Resolve a .pt beside its deployment and reject explicit package paths."""
+        from deepmd.cli.main import (
+            main,
+        )
 
-    def test_finetune_from_pt2(self) -> None:
-        """Fine-tune a .pt2 artifact and reject a restart from that artifact."""
-        self._check_finetune_artifact(".pt2")
+        shutil.copyfile(self.checkpoint, "source.pt")
+        Path("source.pt2").touch()
+        source = TrainingSource.load(finetune_model="source")
+        self.assertEqual(Path(source.path), Path("source.pt").absolute())
+        for flag in ("--init-model", "--restart", "--finetune"):
+            with self.assertRaisesRegex(ValueError, rf"{flag} requires a \.pt"):
+                main(["train", "input.json", flag, "source.pt2"])
 
     def test_finetune_shared_random_fitting(self) -> None:
         """Fresh tasks share trained weights and receive unoccupied case codes."""
@@ -429,10 +416,7 @@ class TestFinetuneCLI(unittest.TestCase):
 
     def test_finetune_random_fitting(self) -> None:
         """RANDOM reuses the descriptor and initializes a fresh fitting network."""
-        source = TrainingSource.load(finetune_model=self.checkpoint)
-        self._run_finetune_cli(
-            self.checkpoint, source.model_state, use_pretrain_script=False, random=True
-        )
+        self._run_finetune_cli(use_pretrain_script=False, random=True)
 
 
 def test_inherited_shared_descriptor_layout() -> None:

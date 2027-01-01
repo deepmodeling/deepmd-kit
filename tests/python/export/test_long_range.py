@@ -15,6 +15,7 @@ from deepmd.dpmodel.serialization import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
+    restore_checkpoint_head,
 )
 from deepmd.execution.bindings.records import (
     deserialize_export_model,
@@ -197,7 +198,11 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     mesh_model = copy.deepcopy(model)
     mesh_model.atomic_model.long_range.use_mesh_evaluation()
     reloaded = (
-        get_model({"type": "frozen", "model_file": str(frozen)}).to(env.DEVICE).eval()
+        deserialize_export_model(
+            read_archive(str(frozen)).model_record(deployment=True)
+        )
+        .to(env.DEVICE)
+        .eval()
     )
     assert reloaded.atomic_model.required_topologies() == ("all_pairs", "pme_mesh")
     assert (
@@ -247,8 +252,10 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     assert recorded["model"]["long_range"]["k_grid_mode"] == grid_mode
     if grid_mode == "fixed":
         assert recorded["model"]["long_range"]["k_grid_bounds"] == [14, 14, 14]
+    checkpoint = tmp_path / "source.pt"
+    torch.save(ModelState(model, config).state_dict(), checkpoint)
     ft_model, _ = TrainingSource.from_path(
-        str(frozen), mode="finetune"
+        str(checkpoint), mode="finetune"
     ).restore_finetune_model("Default")
     assert ft_model.atomic_model.long_range.k_grid_mode == grid_mode
     if grid_mode == "fixed":
@@ -265,15 +272,15 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
         ("sog", "fixed"),
     ],
 )
-def test_frozen_type_follows_deployed_mesh_and_preserves_source(
+def test_deployed_mesh_and_checkpoint_grid(
     tmp_path: pathlib.Path, kernel: str, grid_mode: str
 ) -> None:
-    """Loading a periodic .pte via type=frozen evaluates its deployed PME mesh.
+    """The periodic deployment evaluates its declared PME mesh.
 
     The original training grid and the deployed PME mesh produce clearly
     distinct energies, forces and virials on the two strained non-orthogonal
     frames, while the archive stores a single copy of the weights and
-    preserves the source grid for explicit extraction and fine-tuning.
+    preserves the source grid for explicit extraction.
     """
     config = _config(kernel, descriptor="dpa4c")
     config["long_range"].update(
@@ -286,17 +293,14 @@ def test_frozen_type_follows_deployed_mesh_and_preserves_source(
         config["long_range"]["k_grid_bounds"] = [2, 2, 2]
     model = get_model(config).to(env.DEVICE).eval()
 
-    # A training checkpoint loaded as type=frozen keeps its source grid.
+    # The training checkpoint retains its source grid.
     checkpoint = tmp_path / f"source_{kernel}_{grid_mode}.pt"
     torch.save(
         {"model": ModelState(model, model_params=config).state_dict()}, checkpoint
     )
-    frozen_ckpt = (
-        get_model({"type": "frozen", "model_file": str(checkpoint)})
-        .to(env.DEVICE)
-        .eval()
-    )
-    assert frozen_ckpt.atomic_model.long_range.k_grid_mode == grid_mode
+    restored, _, _ = restore_checkpoint_head(str(checkpoint))
+    restored.to(env.DEVICE)
+    assert restored.atomic_model.long_range.k_grid_mode == grid_mode
 
     frozen = tmp_path / f"discrim_{kernel}_{grid_mode}.pte"
     dp = _freeze(frozen, config, model, "graph")
@@ -311,7 +315,11 @@ def test_frozen_type_follows_deployed_mesh_and_preserves_source(
     assert dp.session.metadata["topology_params"] == {"pme_mesh": {"spacing": 1.2}}
 
     reloaded = (
-        get_model({"type": "frozen", "model_file": str(frozen)}).to(env.DEVICE).eval()
+        deserialize_export_model(
+            read_archive(str(frozen)).model_record(deployment=True)
+        )
+        .to(env.DEVICE)
+        .eval()
     )
     assert reloaded.atomic_model.required_topologies() == ("all_pairs", "pme_mesh")
     assert reloaded.atomic_model.topology_params() == {"pme_mesh": {"spacing": 1.2}}
@@ -327,10 +335,10 @@ def test_frozen_type_follows_deployed_mesh_and_preserves_source(
             if grid_mode == "fixed":
                 with pytest.warns(UserWarning, match="truncated"):
                     trained = model(c_t, a_t, box=b_t, do_atomic_virial=True)
-                    ckpt_out = frozen_ckpt(c_t, a_t, box=b_t, do_atomic_virial=True)
+                    ckpt_out = restored(c_t, a_t, box=b_t, do_atomic_virial=True)
             else:
                 trained = model(c_t, a_t, box=b_t, do_atomic_virial=True)
-                ckpt_out = frozen_ckpt(c_t, a_t, box=b_t, do_atomic_virial=True)
+                ckpt_out = restored(c_t, a_t, box=b_t, do_atomic_virial=True)
             actual = dp.eval(
                 coord[frame], box[frame], atype[frame], atomic=True, mixed_type=True
             )
@@ -357,7 +365,7 @@ def test_frozen_type_follows_deployed_mesh_and_preserves_source(
         assert extracted["model"]["long_range"]["k_grid_bounds"] == [2, 2, 2]
 
     # Fine-tuning and restore_network=True recover the source training definition.
-    ft_source = TrainingSource.from_path(str(frozen), mode="finetune")
+    ft_source = TrainingSource.from_path(str(checkpoint), mode="finetune")
     ft_model, ft_params = ft_source.restore_finetune_model("Default")
     assert ft_params["long_range"]["k_grid_mode"] == grid_mode
     assert ft_model.atomic_model.long_range.k_grid_mode == grid_mode
@@ -467,7 +475,9 @@ def test_mixed_tables_restore_frame_charge(tmp_path: pathlib.Path) -> None:
     reference = get_model(config).to(env.DEVICE).eval()
     path = str(tmp_path / "mixed.pte")
     compress_model(copy.deepcopy(reference), path, model_def_script=config)
-    source = TrainingSource.from_path(path, mode="finetune")
+    checkpoint = tmp_path / "mixed.pt"
+    torch.save(ModelState(reference, config).state_dict(), checkpoint)
+    source = TrainingSource.from_path(str(checkpoint), mode="finetune")
     restored, _ = source.restore_finetune_model("Default")
     restored.to(env.DEVICE).eval()
     coord = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=np.float64)

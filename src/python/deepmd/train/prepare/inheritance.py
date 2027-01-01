@@ -91,7 +91,7 @@ def get_finetune_rules(
     *,
     preserve_descriptor_task: bool = False,
 ) -> tuple[dict[str, Any], dict[str, FinetuneRuleItem]]:
-    """Derive per-task rules from a checkpoint or frozen model already in memory."""
+    """Derive per-task transfer rules from the loaded checkpoint."""
     multitask = "model_dict" in model_config
     if multitask and model_branch:
         raise ValueError(

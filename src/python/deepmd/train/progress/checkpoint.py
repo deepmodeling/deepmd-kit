@@ -66,7 +66,6 @@ from deepmd.loggers import (
     log_destinations,
 )
 from deepmd.pretrained import (
-    TORCH_MODEL_SUFFIXES,
     resolve_model_path,
 )
 from deepmd.train.progress import (
@@ -319,47 +318,6 @@ class TrainingProgress:
                     reader.load_state_dict(cursor)
 
 
-class _ArchiveModel(Mapping[str, Any]):
-    """Materialize a frozen archive's restored model and state only on weight access."""
-
-    def __init__(self, archive: Any, params: dict[str, Any]) -> None:
-        self._archive = archive
-        self._params = params
-        self._model: torch.nn.Module | None = None
-        self._state: dict[str, Any] | None = None
-
-    @property
-    def model(self) -> torch.nn.Module:
-        if self._model is None:
-            from deepmd.execution.bindings.records import (
-                deserialize_export_model,
-            )
-
-            self._model = deserialize_export_model(
-                self._archive.model_record(), restore_network=True
-            ).cpu()
-        return self._model
-
-    @property
-    def state(self) -> dict[str, Any]:
-        if self._state is None:
-            from deepmd.execution.bindings.state import (
-                ModelState,
-            )
-
-            self._state = ModelState(self.model, self._params).state_dict()
-        return self._state
-
-    def __getitem__(self, key: str) -> Any:
-        return self.state[key]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self.state)
-
-    def __len__(self) -> int:
-        return len(self.state)
-
-
 @dataclass(frozen=True)
 class TrainingSource:
     """Host-side weights and the run state needed by one training operation.
@@ -402,8 +360,7 @@ class TrainingSource:
         import torch.distributed as dist
 
         mode, path = requests[0]
-        suffixes = TORCH_MODEL_SUFFIXES if mode == "finetune" else (".pt",)
-        source = resolve_model_path(path, suffixes=suffixes)
+        source = resolve_model_path(path, suffixes=(".pt",))
         # The chief checks pending rank logs together, including when the
         # caller supplied the process group without using torchrun.
         distributed = "LOCAL_RANK" in os.environ or (
@@ -420,26 +377,8 @@ class TrainingSource:
         # the selected entry as well as any numbered target it points to.
         path = str(Path(path).absolute())
         if not path.endswith(".pt"):
-            if mode != "finetune":
-                option = "--init-model" if mode == "init" else "--restart"
-                raise ValueError(f"{option} requires a .pt checkpoint. Got {path!r}.")
-            if not path.endswith(TORCH_MODEL_SUFFIXES):
-                raise ValueError(
-                    f"--finetune accepts .pt, .pt2 or .pte files. Got {path!r}."
-                )
-            from deepmd.execution.programs.archive import (
-                read_archive,
-            )
-
-            archive = read_archive(path)
-            params = archive.model_def_script
-            if not isinstance(params, dict) or not params:
-                raise ValueError(
-                    f"Cannot fine-tune '{path}' without a model_def_script. "
-                    "Freeze the training checkpoint with its model configuration."
-                )
-            return cls(path, mode, params, _ArchiveModel(archive, params))
-
+            option = "--init-model" if mode == "init" else f"--{mode}"
+            raise ValueError(f"{option} requires a .pt checkpoint. Got {path!r}.")
         state, run = read_checkpoint(path)
         extra = state.get("_extra_state", {})
         if not isinstance(extra, dict):
@@ -484,8 +423,6 @@ class TrainingSource:
         self, head: str
     ) -> tuple[torch.nn.Module, dict[str, Any]]:
         """Return an independent model for type remapping and its source script."""
-        if isinstance(self.model_state, _ArchiveModel):
-            return deepcopy(self.model_state.model), self.model_params
         from deepmd.execution.bindings.factory import (
             restore_model_state,
         )
@@ -500,8 +437,6 @@ class TrainingSource:
     @cached_property
     def shared_links(self) -> dict[str, SharedGroup] | None:
         """Return the sharing topology of an expanded multi-task script."""
-        if isinstance(self.model_state, _ArchiveModel):
-            return None
         records = self.model_state.get("_extra_state", {}).get("shared_links")
         if records is None:
             return None
