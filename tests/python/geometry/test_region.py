@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
+import pytest
 import torch
 
+from deepmd.atomistic.cell import (
+    validate_cells,
+)
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
     image_bounds,
+    image_shifts,
     inter2phys,
     normalize_coord,
     phys2inter,
@@ -30,6 +35,42 @@ def test_batched_lattices() -> None:
     np.testing.assert_array_equal(image_bounds(4 * np.eye(3), 4.0), [1, 1, 1])
     heights = 1 / np.linalg.norm(np.linalg.inv(cells), axis=-2)
     np.testing.assert_allclose(to_face_distance(cells), heights, rtol=1e-8, atol=1e-8)
+
+
+def test_periodic_cell_conditioning() -> None:
+    """Binary row scaling separates cell orientation from conditioning."""
+    cell = np.diag([2.0**500, 2.0**-500, -1.0])
+    thin = np.array([[1, 0, 0], [1, 1e-7, 0], [0, 0, 1]])
+    singular = np.array([[2.6, 3.2, 4.3], [2.6, 3.2, 4.3], [2.3, 4.5, 1.4]])
+    # The determinant is resolvable in extended precision, but the inverse
+    # denominator cancels in the first lattice and overflows in the second.
+    near = np.array([[8, 7, 15], [8, 7.000000000000001, 15], [3, 10, 8]])
+    extreme = np.diag([1e-200, 1e160, 1e160])
+    # Cancellation must be resolved at the precision of the actual inverse.
+    close = np.array([[1, 1, 0], [1, 1 + 2**-23, 0], [0, 0, 1]])
+    for array in (np.asarray, lambda x: torch.as_tensor(x, device=DEVICE)):
+        validate_cells(array(close))
+        with pytest.raises(ValueError, match="periodic cell"):
+            validate_cells(array(close.astype(np.float32)))
+        validate_cells(array(cell), reciprocal=True)
+        validate_cells(array(thin))
+        with pytest.raises(ValueError, match="nearly singular"):
+            validate_cells(array(thin), reciprocal=True)
+        for bad in (singular, near, extreme, cell * 0, np.full_like(cell, np.nan)):
+            with pytest.raises(ValueError, match="frame 1"):
+                validate_cells(array(np.stack([cell, bad])))
+
+
+def test_image_table_extent() -> None:
+    """A valid reach along each lattice vector can overflow the sort axis."""
+    for xp in (np, torch):
+        # A reach exceeding int64 in one frame must survive batch reduction.
+        mixed = np.stack((np.diag([1e-20, 1.0, 1.0]), np.eye(3)))
+        for cell in (np.eye(3) / 2048, mixed):
+            with pytest.raises((ValueError, RuntimeError), match="32-bit sort range"):
+                image_shifts(image_bounds(xp.asarray(cell), 1.0))
+        flat = xp.asarray([2048, 0, 0])
+        assert image_shifts(flat).shape == (4097, 3)
 
 
 def test_parallel_shift_preserves_skew_face() -> None:

@@ -99,6 +99,17 @@ def test_build_k_grid_orthogonality_and_guards() -> None:
     assert {tuple(row) for row in ns} == expected
 
 
+def test_oversized_reciprocal_grids() -> None:
+    """Neither a single axis nor a product of valid axes may wrap int64."""
+    for huge in (np.diag([1e20, 10.0, 10.0]), 1e7 * np.eye(3)):
+        cells = np.stack([np.eye(3), huge])
+        for measure in (mesh_dims_of_cells, k_grid_bounds_of_cells):
+            with pytest.raises(ValueError, match="frame 1 exceeds"):
+                measure(cells, 1.0)
+    with pytest.raises(ValueError, match="int64"):
+        enumerate_k_grid_bounds([2**32, 2**32, 1])
+
+
 def test_build_topologies_periodic_branching() -> None:
     """A cell switches the pair topology to guards and the k grid on, and back."""
     coord = np.random.default_rng(1).normal(size=(4, 3))

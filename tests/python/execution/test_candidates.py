@@ -56,6 +56,16 @@ def test_periodic_candidates() -> None:
     with pytest.raises(ValueError, match="cross frames"):
         with_candidates(evaluate, offsets, source.flip(0), shifts)(frames)
 
+    # Repeated lattice rows can leave a nonzero floating determinant.
+    bad = cell.clone()
+    bad[-1] = cell.new_tensor([[2.6, 3.2, 4.3], [2.6, 3.2, 4.3], [2.3, 4.5, 1.4]])
+    invalid = AtomicFrames(positions, types, pbc=True, cell=bad)
+    for call in (evaluate, with_candidates(evaluate, offsets, source, shifts)):
+        with pytest.raises(ValueError, match=f"periodic cell in frame {len(cell) - 1}"):
+            call(invalid)
+    with pytest.raises(ValueError, match="periodic cell"):
+        build_candidates(invalid, 7.0)
+
     # Six equidistant self images compete for five slots. The second
     # atom slot is vacant, so its candidate row has zero length.
     frames = AtomicFrames(

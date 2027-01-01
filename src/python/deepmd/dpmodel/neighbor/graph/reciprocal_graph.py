@@ -31,6 +31,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.atomistic.cell import (
+    validate_cells,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_take_rows,
@@ -266,16 +269,7 @@ def check_periodic_cells(box: Array) -> np.ndarray:
     the three lattice vector lengths.
     """
     cells = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
-    spanned = np.isfinite(cells).all(axis=(1, 2))
-    if spanned.all():
-        volume = np.abs(np.linalg.det(cells))
-        spanned = volume > 1e-6 * np.prod(np.linalg.norm(cells, axis=-1), axis=-1)
-    if not np.all(spanned):
-        f = int(np.argmin(spanned))
-        raise ValueError(
-            f"The cell in frame {f} is nonfinite or nearly singular. Check "
-            "the three lattice vectors, or omit the cell for a nonperiodic system."
-        )
+    validate_cells(cells, reciprocal=True)
     return cells
 
 
@@ -314,7 +308,23 @@ def k_grid_bounds_of_cells(box: Array, k_max: float) -> np.ndarray:
         The per-frame, per-axis integer bounds with shape ``(nf, 3)``.
     """
     cell = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
-    return np.ceil(_mode_limits(cell, k_max)).astype(np.int64)
+    limits = np.ceil(_mode_limits(cell, k_max))
+    _check_grid_size(2 * limits + 1, components=3)
+    return limits.astype(np.int64)
+
+
+def _check_grid_size(sizes: np.ndarray, *, components: int = 1) -> None:
+    """Check each Cartesian product before conversion, allocation or indexing."""
+    # Each integer wave vector holds three indices. A mesh has at least
+    # one scalar per point. Use Python integers to avoid a wrapping product.
+    capacity = np.iinfo(np.int64).max // (8 * components)
+    for frame, row in enumerate(sizes.tolist()):
+        if not all(math.isfinite(n) and 0 < n <= capacity for n in row) or (
+            math.prod(int(n) for n in row) > capacity
+        ):
+            raise ValueError(
+                f"Reciprocal grid in frame {frame} exceeds the int64 address range"
+            )
 
 
 def _mode_limits(cells: np.ndarray, k_max: float) -> np.ndarray:
@@ -364,6 +374,7 @@ def enumerate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
 
 
 def _enumerate_grid(bounds: np.ndarray) -> np.ndarray:
+    _check_grid_size(2 * bounds[None].astype(object) + 1, components=3)
     grids = np.meshgrid(
         *[np.arange(-n, n + 1, dtype=np.int64) for n in bounds], indexing="ij"
     )
@@ -568,7 +579,7 @@ def build_fixed_k_grid(
         warnings.warn(
             f"The k-space sum for frame {f} may be truncated by the fixed "
             f"grid {bounds.tolist()}. Increase `k_grid_bounds` to "
-            f"{np.ceil(limits[f]).astype(np.int64).tolist()} to guarantee coverage.",
+            f"{[math.ceil(x) for x in limits[f]]} to guarantee coverage.",
             stacklevel=2,
         )
     modes, mask = _k_blocks([n_grid] * len(cells))
@@ -616,7 +627,7 @@ def minimum_mesh_size(cell: Array, spacing: float) -> Array:
     """Round each lattice-vector length in Å upward using float64 throughout."""
     xp = array_api_compat.array_namespace(cell)
     x, y, z = xp.unstack(xp.astype(cell, xp.float64, copy=False), axis=-1)
-    return xp.astype(xp.ceil(xp.sqrt(x * x + y * y + z * z) / spacing), xp.int64)
+    return xp.ceil(xp.sqrt(x * x + y * y + z * z) / spacing)
 
 
 def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[tuple[int, int, int], ...]:
@@ -636,7 +647,14 @@ def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[tuple[int, int, int]
     cell = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
     sizes = fft_axis_sizes()
     index = np.searchsorted(sizes, minimum_mesh_size(cell, spacing))
-    return tuple(tuple(row) for row in sizes[index].tolist())
+    if np.any(index == len(sizes)):
+        frame = int(np.nonzero(index == len(sizes))[0][0])
+        raise ValueError(
+            f"Reciprocal grid in frame {frame} exceeds the int64 axis range"
+        )
+    dimensions = sizes[index]
+    _check_grid_size(dimensions)
+    return tuple(tuple(row) for row in dimensions.tolist())
 
 
 def _mesh_geometry(box: Array, coord: Array, mask: Array) -> tuple[Array, ...]:

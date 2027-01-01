@@ -37,6 +37,7 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 )
 from deepmd.dpmodel.neighbor.region import (
     cell_indices,
+    image_reach,
     image_shifts,
     image_translations,
     inverse_cell,
@@ -193,8 +194,7 @@ def _periodic_images(
         xp.min(fractional, axis=1), zero
     )
     extent = rcut * xp.linalg.vector_norm(inverse, axis=1) + span
-    bounds = xp.astype(xp.ceil(xp.max(extent, axis=0)), xp.int64)
-    shifts = image_shifts(bounds)
+    shifts = image_shifts(image_reach(extent))
     return coord, image_translations(shifts, cells[:, None, :, :])
 
 

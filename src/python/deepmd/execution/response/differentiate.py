@@ -16,6 +16,10 @@ from typing import (
 
 import torch
 
+from deepmd.atomistic.cell import (
+    resolved_cells,
+    validate_cells,
+)
 from deepmd.dpmodel.array_api import (
     xp_check_all,
 )
@@ -25,6 +29,7 @@ from deepmd.dpmodel.computation import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    has_periodic_topology,
 )
 from deepmd.execution.geometry.derivatives import (
     differentiable_geometry,
@@ -154,10 +159,28 @@ def _prepare_frames(
         spin = torch.where(real, spin, 0.0)
         valid = valid & torch.isfinite(spin).all(dim=-1)
         conditions = {**conditions, "spin": spin}
-    xp_check_all(
-        valid,
-        f"Expected finite positions, moments and active fparam/aparam values with indices in type map {names} or -1",
-    )
+    if frames.pbc is True:
+        from torch._subclasses.fake_tensor import (
+            is_fake,
+        )
+
+        reciprocal = has_periodic_topology(computation.topologies)
+        if cell.is_cuda and not is_fake(cell):
+            # Keep a single device reduction for the entire input, even on
+            # a partition with zero atoms. Only ambiguous cells reach the host.
+            cells = cell.detach()
+            checks = resolved_cells(cells, reciprocal)
+            if not (valid.all() & checks.all()):
+                validate_cells(cells.cpu(), reciprocal=reciprocal)
+            else:
+                valid = None
+        else:
+            validate_cells(cell, reciprocal=reciprocal)
+    if valid is not None:
+        xp_check_all(
+            valid,
+            f"Expected finite positions, moments and active fparam/aparam values with indices in type map {names} or -1",
+        )
     if types.is_inference():
         types = types.clone()
     if cell is not None and cell.is_inference():

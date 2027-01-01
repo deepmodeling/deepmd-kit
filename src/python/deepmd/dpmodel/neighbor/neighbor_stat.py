@@ -15,6 +15,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.atomistic.cell import (
+    valid_cells,
+)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     xp_scatter_sum,
@@ -23,6 +26,7 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_coord_with_ghosts,
 )
 from deepmd.dpmodel.neighbor.region import (
+    image_reach,
     normalize_coord,
     to_face_distance,
 )
@@ -192,10 +196,8 @@ def _stat_image_bounds(reduced_cell: Array, rcut: float) -> Array:
         ),
         axis=-1,
     )
-    rcut_bounds = xp.ceil(float(rcut) / heights)
-    ones = xp.ones_like(rcut_bounds)
-    min_bounds = xp.where(needs_extra, xp.ceil(shortest[:, None] / heights), ones)
-    return xp.max(xp.astype(xp.maximum(rcut_bounds, min_bounds), xp.int64), axis=0)
+    minimum = xp.where(needs_extra, shortest[:, None] / heights, 1.0)
+    return image_reach(xp.maximum(float(rcut) / heights, minimum))
 
 
 def iter_neighbor_stat_batches(
@@ -233,10 +235,16 @@ def iter_neighbor_stat_batches(
                 positions = positions.copy()
                 positions.reshape(*types.shape, 3)[~finite] = 0.0
             if batch_cell is not None:
-                valid = np.isfinite(batch_cell.reshape(-1, 9)).all(axis=1)
+                valid = valid_cells(batch_cell)
                 if not valid.all():
+                    frame = int(valid.argmin())
+                    reason = (
+                        "Singular"
+                        if np.isfinite(batch_cell[frame]).all()
+                        else "Non-finite"
+                    )
                     raise ValueError(
-                        f"Non-finite cell in {set_path}, frame {start + valid.argmin()}."
+                        f"{reason} cell in {set_path}, frame {start + frame}."
                     )
             yield positions, types, batch_cell, set_path
 

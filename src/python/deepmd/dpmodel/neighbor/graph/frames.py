@@ -9,6 +9,7 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_check_all,
     xp_take_rows,
     xp_type_indices,
 )
@@ -42,6 +43,8 @@ def prepare_grid(
         raise ValueError("grid must contain at least one point per frame")
     xp = array_api_compat.array_namespace(coord, atype, grid)
     grid = xp.reshape(xp.astype(grid, coord.dtype, copy=False), (nf, -1, 3))
+    xp_check_all(xp.isfinite(grid), "Expected finite grid coordinates")
+    xp_check_all(atype < query_type, "The grid type is reserved for queries")
     types = xp.full(
         grid.shape[:2],
         query_type,

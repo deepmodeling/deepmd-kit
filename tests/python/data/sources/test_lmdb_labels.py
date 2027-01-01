@@ -482,3 +482,30 @@ def test_availability_groups_skip_an_empty_group(tmp_path: Path) -> None:
         assert reader.availability_groups(np.array([], dtype=np.int64)) == []
     empty = LmdbTestData(path, ["O", "H"])
     assert list(empty.iter_test(chunk_atoms=6, frame_indices=[])) == []
+
+
+def test_frame_component_axes(tmp_path: Path) -> None:
+    """Only declared Cartesian axes admit a structured 3 by 3 frame tensor."""
+    from deepmd.quantities import (
+        QuantitySpec,
+    )
+
+    path = _create_lmdb(str(tmp_path / "tensor.lmdb"), nframes=3)
+    values = np.arange(9)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        for i, array in enumerate((values.reshape(3, 3), values, values.astype(bool))):
+            frame = water_frame(seed=i)
+            frame["label"] = _array(array)
+            txn.put(f"{i:012d}".encode(), msgpack.packb(frame))
+    for axes in ((9,), ("xyz", "xyz")):
+        with closing(LmdbDataReader(path, ["O", "H"])) as reader:
+            field = DataRequirementItem("label", 9, quantity=QuantitySpec(axes))
+            reader.add_data_requirements([field])
+            np.testing.assert_array_equal(reader[1]["label"], values)
+            if axes == (9,):
+                with pytest.raises(ValueError, match=r"label.*frame 0"):
+                    reader[0]
+            else:
+                np.testing.assert_array_equal(reader[0]["label"], values)
+            with pytest.raises(ValueError, match=r"label.*frame 2"):
+                reader[2]

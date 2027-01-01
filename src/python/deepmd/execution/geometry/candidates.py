@@ -18,6 +18,12 @@ from typing import (
 
 import torch
 
+from deepmd.atomistic.cell import (
+    validate_cells,
+)
+from deepmd.atomistic.neighbors import (
+    stable_id_rows,
+)
 from deepmd.dpmodel.array_api import (
     xp_check_all,
 )
@@ -57,9 +63,6 @@ from deepmd.execution.neighbor.edge_list import (
     image_positions,
     image_search_radius,
     order_full_neighbors,
-)
-from deepmd.structures import (
-    stable_id_rows,
 )
 
 if TYPE_CHECKING:
@@ -410,7 +413,10 @@ def build_candidates(
     positions = frames.positions.reshape(frames.nframes, -1, 3)
     nf, width, _ = positions.shape
     types = frames.atom_types.expand(nf, width)
-    cell = frames.cell.expand(nf, 3, 3) if frames.pbc else None
+    cell = None
+    if frames.pbc:
+        validate_cells(frames.cell)
+        cell = frames.cell.expand(nf, 3, 3)
     extended, expanded, owners, centers = extend_coordinates(
         positions, types, cell, cutoff
     )

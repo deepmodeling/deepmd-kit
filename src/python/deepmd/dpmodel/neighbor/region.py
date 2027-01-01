@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import array_api_compat
 
+from deepmd.atomistic.cell import (
+    cell_cofactors,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -18,12 +21,7 @@ def inverse_cell(cell: Array) -> Array:
     the corresponding minor are equal.
     """
     xp = array_api_compat.array_namespace(cell)
-    left = xp.roll(cell, -1, axis=-2)
-    right = xp.roll(cell, 1, axis=-2)
-    # Antisymmetrization cancels a fused multiply-add residual when the
-    # products agree. The factor of two cancels in the signed volume.
-    normals = xp.linalg.cross(left, right) - xp.linalg.cross(right, left)
-    volume = xp.sum(cell[..., 0, :] * normals[..., 0, :], axis=-1)
+    normals, volume = cell_cofactors(cell)
     if str(array_api_compat.device(cell)) == "cpu":
         xp_check_all(volume != 0, "A periodic cell must have nonzero volume.")
     return xp.matrix_transpose(normals) / volume[..., None, None]
@@ -186,30 +184,54 @@ def cell_volume(cell: Array) -> Array:
     return xp.abs(xp.sum(a * xp.linalg.cross(b, c), axis=-1))
 
 
+def image_reach(extent: Array) -> Array:
+    """Round per-frame fractional extents to one integer reach per axis.
+
+    The largest reach covers all representable shifts on that axis. External
+    candidates use int64 shifts without enumerating the image table.
+    """
+    xp = array_api_compat.array_namespace(extent)
+    # A narrowing cast before the reduction can turn an oversized reach
+    # negative and let a smaller frame hide it.
+    reach = xp.ceil(xp.max(extent, axis=0))
+    fits = (reach >= 0) & (reach < float(2**63))
+    bounds = xp.astype(xp.where(fits, reach, 0.0), xp.int64)
+    return xp.where(fits, bounds, 2**63 - 1)
+
+
 def image_bounds(cell: Array, rcut: float) -> Array:
     """Bound translations on each lattice axis across all frames of a batch."""
     xp = array_api_compat.array_namespace(cell)
     cell = xp.reshape(cell, (-1, 3, 3))
     if cell.shape[0] == 0:
         return xp.zeros((3,), dtype=xp.int64, device=array_api_compat.device(cell))
-    heights = to_face_distance(cell)
-    return xp.max(xp.astype(xp.ceil(rcut / heights), xp.int64), axis=0)
+    return image_reach(rcut / to_face_distance(cell))
 
 
 def image_shifts(bounds: Array) -> Array:
     """Enumerate integer translations in shell order with lexicographic ties."""
     xp = array_api_compat.array_namespace(bounds)
     device = array_api_compat.device(bounds)
-    # A tensor list keeps symbolic image counts during tracing and performs
-    # a single host transfer for eager accelerator inputs.
+    # The portable stable sort uses signed 32-bit offsets for one segment.
+    # Preserve invalid reaches as invalid widths even if doubling overflows.
+    limit = 2**31 - 1
+    lengths = 2 * xp.clip(bounds, min=-1, max=limit // 2 + 1) + 1
+    message = "Periodic image table exceeds the signed 32-bit sort range"
     if array_api_compat.is_torch_array(bounds):
         import torch
 
-        widths = (2 * bounds + 1).tolist()
+        # Division bounds the product without overflowing it. Keep the
+        # capacity check in the traced graph, before allocation. A symbolic
+        # shape hint alone need not survive a second export of that graph.
+        widths = lengths.tolist()
         for width in widths:
-            torch._check(width >= 1)
+            torch._check(width >= 1, lambda: message)
+            torch.ops.aten._assert_scalar.default(width <= limit, message)
+            limit //= width
     else:
-        widths = (2 * to_numpy_array(bounds) + 1).tolist()
+        widths = to_numpy_array(lengths).tolist()
+        if min(widths) < 1 or widths[0] * widths[1] * widths[2] > limit:
+            raise ValueError(message)
     axes = [xp.arange(w, dtype=xp.int64, device=device) - w // 2 for w in widths]
     shifts = xp.reshape(xp.stack(xp.meshgrid(*axes, indexing="ij"), axis=-1), (-1, 3))
     return xp_take_rows(shifts, image_order(shifts))

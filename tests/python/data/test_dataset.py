@@ -455,3 +455,32 @@ def test_invalid_geometry_reports_original_frame(tmp_path: Path) -> None:
     with open_dataset(tmp_path) as dataset:
         with pytest.raises(ValueError, match=r"singular.*frame 2.*invertible"):
             dataset.reader(frames=FrameRequirements())(FrameSelection(0, [1, 2]))
+
+
+@pytest.mark.parametrize("domain", ["atom", "point", "real_atom"])
+def test_packed_row_count(domain: str) -> None:
+    offsets = {
+        "atom": "slot_offsets",
+        "point": "point_offsets",
+        "real_atom": "real_atom_offsets",
+    }
+    with pytest.raises(ValueError, match=offsets[domain]):
+        ModelOutputs(
+            {"rows": np.zeros(3)},
+            {"rows": QuantitySpec((domain,))},
+            **{offsets[domain]: np.array([0, 1, 4])},
+        )
+
+
+def test_shared_channels_on_selection() -> None:
+    frames = AtomicFrames(
+        np.zeros((2, 3, 3)),
+        [0, 0, 0],
+        conditions={"aparam": np.array([2, 3]), "fparam": np.array(4)},
+    )
+    selected = frames.take(
+        np.array([1, 0, 1]),
+        conditions={"aparam": QuantitySpec(("atom", 2)), "fparam": QuantitySpec((1,))},
+    )
+    np.testing.assert_array_equal(selected.conditions["aparam"].values, [2, 3])
+    np.testing.assert_array_equal(selected.conditions["fparam"].values, 4)

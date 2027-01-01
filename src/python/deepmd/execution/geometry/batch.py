@@ -13,6 +13,9 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.atomistic.cell import (
+    validate_cells,
+)
 from deepmd.dpmodel.array_api import (
     xp_type_indices,
 )
@@ -29,6 +32,7 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_bounded_graph,
+    has_periodic_topology,
 )
 from deepmd.dpmodel.neighbor.graph.builder import (
     ImageEdges,
@@ -324,6 +328,10 @@ def build_batch_graph(
             raise TypeError(f"Expected integer frame counts, got {n_node.dtype}.")
         n_node = n_node.long()
     atomic = model.atomic_model
+    if box is not None:
+        validate_cells(
+            box, reciprocal=has_periodic_topology(atomic.required_topologies())
+        )
     if grid is not None:
         if not model.has_grid():
             raise ValueError("The model does not accept grid queries.")

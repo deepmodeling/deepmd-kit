@@ -240,44 +240,6 @@ class Prefetchable(Protocol):
         ...
 
 
-def compact_hessian(
-    hessian: np.ndarray,
-    present: np.ndarray,
-    frame_index: int,
-    dataset: str,
-) -> np.ndarray:
-    """Read a Cartesian Hessian in real-atom order, removing stored padding."""
-    h = np.asarray(hessian)
-    d = 3 * int(present.sum())
-    if h.size == d * d:
-        return h.reshape(d, d)
-    width = 3 * len(present)
-    if h.size != width * width:
-        raise ValueError(
-            f"Invalid Hessian in frame {frame_index} of {dataset}: "
-            f"expected a {d} by {d} matrix for the real atoms, got {h.shape}"
-        )
-    keep = np.repeat(present, 3)
-    return h.reshape(width, width)[np.ix_(keep, keep)]
-
-
-def padded_hessian(
-    hessian: np.ndarray,
-    present: np.ndarray,
-    width: int,
-    frame_index: int,
-    dataset: str,
-) -> np.ndarray:
-    """Embed a frame's real Hessian into both Cartesian axes of its batch."""
-    matrix = compact_hessian(hessian, present, frame_index, dataset)
-    if matrix.shape[0] == 3 * width:
-        return matrix
-    padded = np.zeros((3 * width, 3 * width), dtype=matrix.dtype)
-    indices = np.flatnonzero(np.repeat(present, 3))
-    padded[np.ix_(indices, indices)] = matrix
-    return padded
-
-
 def _is_model_input(key: str, batch: dict[str, Any]) -> bool:
     # Readers retain the point axis only for a frame-major query grid.
     # A frame property named "grid" has shape (nframes, task_dim).

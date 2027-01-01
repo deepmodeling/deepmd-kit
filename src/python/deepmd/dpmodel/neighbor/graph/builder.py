@@ -18,13 +18,15 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.atomistic.neighbors import (
+    SelectedSlots,
+)
 from deepmd.dpmodel.array_api import (
     xp_take_first_n,
     xp_take_rows,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
-    SelectedSlots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     dense_pair_geometry,

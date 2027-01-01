@@ -2,6 +2,7 @@
 """Bind source columns to physical axes and place rows in request order."""
 
 from collections.abc import (
+    Collection,
     Mapping,
     Sequence,
 )
@@ -17,7 +18,6 @@ import numpy as np
 from deepmd.data.batch import (
     FrameSelection,
     SampleBatch,
-    compact_hessian,
 )
 from deepmd.numeric import (
     is_real_dtype,
@@ -34,6 +34,9 @@ from deepmd.structures import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.data.fields import (
+        DataRequirementItem,
+    )
     from deepmd.data.lmdb import (
         LmdbSource,
     )
@@ -48,6 +51,49 @@ _TYPES = QuantitySpec(("atom",), "1", "index")
 _POSITIONS = QuantitySpec(("atom", "xyz"), "Å")
 _CELL = QuantitySpec(("xyz", "xyz"), "Å")
 _CARTESIAN_MATRIX = ("atom", "xyz", "atom", "xyz")
+
+
+def canonical_data_key(key: str, *, atomic: bool = True) -> str:
+    """Resolve atomic label aliases while preserving literal frame field names."""
+    if not atomic:
+        return key
+    if key.startswith("atomic_"):
+        return "atom_" + key.removeprefix("atomic_")
+    if key.startswith("find_atomic_"):
+        return "find_atom_" + key.removeprefix("find_atomic_")
+    return key
+
+
+def _column_candidates(
+    key: str, atomic: bool, declared: Collection[str]
+) -> tuple[str, ...]:
+    """Keep a literal column distinct from another field's atomic alias."""
+    if atomic and key.startswith(("atom_", "atomic_")):
+        prefix, suffix = key.split("_", 1)
+        alias = ("atomic_" if prefix == "atom" else "atom_") + suffix
+        if alias not in declared:
+            return key, alias
+    return (key,)
+
+
+def source_columns(
+    requirements: Mapping[str, "DataRequirementItem"],
+) -> dict[str, tuple[str, ...]]:
+    """List source names for each stored field in order of preference.
+
+    A literal frame label takes precedence over an atomic alias. Derived
+    fields consume no source column, even when a frame label has their name.
+    """
+    names = {
+        key: field.source or key
+        for key, field in requirements.items()
+        if field.source_policy != "derived"
+    }
+    declared = set(names.values())
+    return {
+        key: _column_candidates(source, requirements[key].atomic, declared)
+        for key, source in names.items()
+    }
 
 
 def column_names(
@@ -72,21 +118,23 @@ def column_names(
             if spec.axes != _TYPES.axes or spec.value_kind != _TYPES.value_kind:
                 raise ValueError(f"Expected {_TYPES} for atom_types, got {spec}")
             continue
-        candidates = (key,)
-        if (
-            row is not None
-            and spec.axes[row] == "atom"
-            and key.startswith(("atom_", "atomic_"))
-        ):
-            name = key.split("_", 1)[1]
-            alias = ("atomic_" if key.startswith("atom_") else "atom_") + name
-            if alias not in specs:
-                candidates += (alias,)
-        names[key] = candidates
+        atomic = row is not None and spec.axes[row] == "atom"
+        names[key] = _column_candidates(key, atomic, specs)
     return names
 
 
-def _matches_shape(
+def source_shapes(
+    shape: tuple[int, ...], row: int | None, *, lmdb: bool
+) -> tuple[tuple[int, ...], ...]:
+    """Account for scalar channels and the optional frame axis of an LMDB record."""
+    if row is None and not shape:
+        return (shape, (1,))
+    if lmdb and len(shape) > 1 and shape[0] == 1:
+        return (shape, shape[1:])
+    return (shape,)
+
+
+def matches_shape(
     dimensions: tuple[int, ...], row: int | None, shapes: tuple[tuple[int, ...], ...]
 ) -> bool:
     """Accept structured values, a flat frame or contiguous component channels."""
@@ -101,6 +149,22 @@ def _matches_shape(
     return False
 
 
+def expand_atomic_labels(values: np.ndarray, selected: np.ndarray) -> np.ndarray:
+    """Scatter compact labels onto the full atom axis in source order.
+
+    Values have shape (..., nselected, ndof). The selection has shape
+    (natoms,) for a single frame or fixed types, or (nframes, natoms) for
+    mixed types. Excluded and unoccupied sites have zero components.
+    """
+    shape = (*values.shape[:-2], selected.shape[-1], values.shape[-1])
+    expanded = np.zeros(shape, dtype=values.dtype)
+    if selected.ndim == 1:
+        expanded[..., selected, :] = values
+    else:
+        expanded[selected] = values.reshape(-1, values.shape[-1])
+    return expanded
+
+
 def _decode(
     key: str,
     spec: QuantitySpec,
@@ -112,8 +176,12 @@ def _decode(
     rows, data, source = group
     path = source.path
     values = data[key]
-    if key == "charge_spin" and not is_real_dtype(values.dtype):
-        raise ValueError(f"Charge and multiplicity in {path} must be real integers.")
+    if spec.value_kind == "real" and not is_real_dtype(values.dtype):
+        expected = "real integers" if key == "charge_spin" else "real values"
+        raise ValueError(
+            f"Expected {expected} for {key} in {path}, "
+            f"frame {selection.frame_indices[rows[0]]}, got {values.dtype}"
+        )
     if (
         spec.value_kind == "index"
         and key != "atype"
@@ -150,13 +218,8 @@ def _decode(
         dimensions = (*components[:row], width, *components[row:])
     count = len(rows)
     shape = values.shape[1:]
-    shapes = (shape,)
-    if row is None and shape == ():
-        # A scalar frame value can represent a single-channel observable.
-        shapes += ((1,),)
-    if source.format == "lmdb" and len(shape) > 1 and shape[0] == 1:
-        shapes += (shape[1:],)
-    if _matches_shape(dimensions, row, shapes):
+    shapes = source_shapes(shape, row, lmdb=source.format == "lmdb")
+    if matches_shape(dimensions, row, shapes):
         block = values.reshape(count, *dimensions)
         if row:
             block = np.moveaxis(block, row + 1, 1)
@@ -165,12 +228,11 @@ def _decode(
         present = np.isin(data["atype"], selected) & (data["atype"] != -1)
         sizes = present.sum(axis=1)
         compact = (*components[:row], sizes[0], *components[row:])
-        if np.all(sizes == sizes[0]) and _matches_shape(compact, row, shapes):
-            expanded = np.zeros(
-                (count, present.shape[1], *components), dtype=values.dtype
-            )
+        if np.all(sizes == sizes[0]) and matches_shape(compact, row, shapes):
             block = np.moveaxis(values.reshape(count, *compact), row + 1, 1)
-            expanded[present] = block.reshape(-1, *components)
+            expanded = expand_atomic_labels(
+                block.reshape(count, sizes[0], prod(components)), present
+            ).reshape(count, present.shape[1], *components)
             return rows, expanded, present
     raise ValueError(
         f"{key} in {path}, frame {selection.frame_indices[rows[0]]} must have shape "
@@ -225,6 +287,73 @@ def _collect(
     return ObservedValues(values, frame_present=flags, row_present=row_present)
 
 
+def compact_hessian(
+    hessian: np.ndarray,
+    present: np.ndarray,
+    frame_index: int,
+    dataset: str,
+) -> np.ndarray:
+    """Read a Cartesian Hessian in real-atom order, removing stored padding."""
+    h = np.asarray(hessian)
+    d = 3 * int(present.sum())
+    if h.size == d * d:
+        return h.reshape(d, d)
+    width = 3 * len(present)
+    if h.size != width * width:
+        raise ValueError(
+            f"Invalid Hessian in frame {frame_index} of {dataset}: "
+            f"expected a {d} by {d} matrix for the real atoms, got {h.shape}"
+        )
+    keep = np.repeat(present, 3)
+    return h.reshape(width, width)[np.ix_(keep, keep)]
+
+
+def padded_hessian(
+    hessian: np.ndarray,
+    present: np.ndarray,
+    width: int,
+    frame_index: int,
+    dataset: str,
+) -> np.ndarray:
+    """Embed a frame's real Hessian into both Cartesian axes of its batch."""
+    matrix = compact_hessian(hessian, present, frame_index, dataset)
+    if matrix.shape[0] == 3 * width:
+        return matrix
+    padded = np.zeros((3 * width, 3 * width), dtype=matrix.dtype)
+    indices = np.flatnonzero(np.repeat(present, 3))
+    padded[np.ix_(indices, indices)] = matrix
+    return padded
+
+
+def cartesian_matrices(
+    observations: ObservedValues,
+    types: np.ndarray,
+    order: np.ndarray | None,
+    selection: FrameSelection,
+    source: str,
+    dtype: np.dtype,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Restore both Cartesian axes to the slot order used by the training loss."""
+    width = 3 * types.shape[1]
+    result = np.zeros((len(selection), width, width), dtype=dtype)
+    provided = np.zeros(len(selection), dtype=bool)
+    if order is not None:
+        axes = (3 * order[:, None] + np.arange(3, dtype=np.int64)).ravel()
+    for index, block in enumerate(observations.values):
+        if block is None:
+            continue
+        matrix = padded_hessian(
+            block,
+            types[index] != -1,
+            types.shape[1],
+            selection.frame_indices[index],
+            source,
+        )
+        provided[index] = True
+        result[index] = matrix if order is None else matrix[axes[:, None], axes]
+    return result.reshape(len(selection), -1), provided
+
+
 def _hessians(
     groups: list[Group], selection: FrameSelection, precision: str
 ) -> ObservedValues:
@@ -234,6 +363,10 @@ def _hessians(
         if "hessian" not in data:
             continue
         values = data["hessian"]
+        if not is_real_dtype(values.dtype):
+            raise ValueError(
+                f"Expected real hessian in {path}, frame {selection.frame_indices[rows[0]]}"
+            )
         dtype = np.result_type(values.dtype, precision)
         for row, matrix, types in zip(rows, values, data["atype"], strict=True):
             frame_index = selection.frame_indices[row]

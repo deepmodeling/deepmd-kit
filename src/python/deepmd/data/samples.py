@@ -29,10 +29,12 @@ from deepmd.data.batch import (
     restore_frame_labels,
     select_frames,
 )
+from deepmd.data.columns import (
+    canonical_data_key,
+)
 from deepmd.data.fields import (
     DataBatch,
     DataRequirementItem,
-    canonical_data_key,
 )
 from deepmd.dpmodel.stats.samples import (
     OutputRows,

@@ -33,6 +33,10 @@ from deepmd.data.array.sampling import (
 from deepmd.data.batch import (
     FrameSelection,
 )
+from deepmd.data.columns import (
+    canonical_data_key,
+    source_columns,
+)
 from deepmd.data.dataset import (
     Dataset,
 )
@@ -45,9 +49,7 @@ from deepmd.data.fields import (
     DataRequirementItem,
     availability_requirement_keys,
     batch_find_flag,
-    canonical_data_key,
     frame_type_counts,
-    source_columns,
 )
 from deepmd.data.paths import (
     SystemPath,

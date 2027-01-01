@@ -15,6 +15,9 @@ import array_api_compat
 import numpy as np
 import torch
 
+from deepmd.atomistic.neighbors import (
+    SelectedSlots,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -29,7 +32,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
-    SelectedSlots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,

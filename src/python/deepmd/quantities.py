@@ -18,8 +18,16 @@ from typing import (
 
 import numpy as np
 
+from deepmd.tensors.segments import (
+    check_offsets,
+)
+
 if TYPE_CHECKING:
     import torch
+
+    from deepmd.structures import (
+        AtomicFrames,
+    )
 
 
 type Array = np.ndarray | torch.Tensor
@@ -115,6 +123,7 @@ class ModelOutputs(Mapping[str, Output]):
         specs: Mapping[str, QuantitySpec],
         validity: Mapping[str, Array] | None = None,
         *,
+        frames: "AtomicFrames | None" = None,
         slot_offsets: Array | None = None,
         point_offsets: Array | None = None,
         real_atom_offsets: Array | None = None,
@@ -123,12 +132,18 @@ class ModelOutputs(Mapping[str, Output]):
         self._values = dict(values)
         self.specs = MappingProxyType({name: specs[name] for name in values})
         self._validity = dict(validity or {})
+        if frames is not None:
+            if slot_offsets is not None or point_offsets is not None:
+                raise ValueError("Supply row offsets either through frames or directly")
+            slot_offsets = frames.slot_offsets
+            point_offsets = frames.point_offsets
         self.slot_offsets = slot_offsets
         self.point_offsets = point_offsets
         self.real_atom_offsets = real_atom_offsets
         self._contributions = dict(contributions) if contributions else {}
         if self._contributions:
             self._check_contributions()
+        self._check_domains(frames)
         for name, mask in self._validity.items():
             expected = self._domain_shape(name)
             if mask.shape != expected or str(mask.dtype) not in ("bool", "torch.bool"):
@@ -150,16 +165,6 @@ class ModelOutputs(Mapping[str, Output]):
         """Contributions always refer to source slots, including vacant rows."""
         offsets = self.slot_offsets
         expected = next(iter(self._contributions.values())).shape
-        for name, spec in self.specs.items():
-            row = spec.row_axis
-            if (
-                row is not None
-                and spec.axes[row] == "atom"
-                and self._domain_shape(name) != expected
-            ):
-                raise ValueError(
-                    f"The contribution domain does not match the slots of {name!r}"
-                )
         for name, mask in self._contributions.items():
             if self.specs[name].row_axis is not None:
                 raise ValueError(f"Expected a frame reduction for {name!r}")
@@ -178,17 +183,52 @@ class ModelOutputs(Mapping[str, Output]):
                     f"got {mask.dtype} with shape {mask.shape}"
                 )
 
-        if offsets is not None:
-            message = "Packed contribution masks must cover exactly the source slots"
-            if isinstance(offsets, np.ndarray):
-                if offsets[-1] != expected[0]:
-                    raise ValueError(message)
-            elif offsets.device.type == "cpu":
-                import torch
-
-                torch._check_tensor_all_with(
-                    ValueError, offsets[-1] == expected[0], lambda: message
+    def _check_domains(self, frames: "AtomicFrames | None") -> None:
+        """Check each row domain once, reusing boundaries validated by the input."""
+        widths = {}
+        count = frames.nframes if frames is not None else None
+        if frames is not None:
+            if self.slot_offsets is not None:
+                widths["atom"] = frames.positions.shape[0]
+            grid = frames.conditions.get("grid")
+            if grid is not None:
+                widths["point"] = grid.values.shape[-2]
+        verified = set(widths)
+        if self._contributions:
+            mask = next(iter(self._contributions.values()))
+            if widths.setdefault("atom", mask.shape[-1]) != mask.shape[-1]:
+                raise ValueError(
+                    "Packed contribution masks must cover the source slots"
                 )
+        for name, spec in self.specs.items():
+            row = spec.row_axis
+            shape = self._domain_shape(name)
+            if row is not None:
+                domain = spec.axes[row]
+                if widths.setdefault(domain, shape[-1]) != shape[-1]:
+                    raise ValueError(f"Inconsistent {domain} row count for {name!r}")
+                if len(shape) == 1:
+                    continue
+            if count is None:
+                count = shape[0]
+            elif count != shape[0]:
+                raise ValueError(
+                    f"Expected {count} frames for {name!r}, got {shape[0]}"
+                )
+        for domain, key, offsets in (
+            ("atom", "slot_offsets", self.slot_offsets),
+            ("point", "point_offsets", self.point_offsets),
+            ("real_atom", "real_atom_offsets", self.real_atom_offsets),
+        ):
+            if offsets is None:
+                continue
+            if count is None:
+                count = len(offsets) - 1
+            if domain in verified:
+                continue
+            if domain == "atom" and self._contributions:
+                key = "slot_offsets for contribution masks"
+            check_offsets(offsets, key, widths.get(domain), count)
 
     def contributions(self, name: str) -> Array | None:
         """Return the source row mask of a reduction when explicitly supplied."""
@@ -214,7 +254,11 @@ class ModelOutputs(Mapping[str, Output]):
         row = self.specs[name].row_axis
         if row is None:
             return (len(value),)
-        if self.row_offsets(name) is not None:
+        packed = self.row_offsets(name) is not None
+        rank = len(self.specs[name].axes) + int(not packed)
+        if isinstance(value, tuple) or value.ndim != rank:
+            raise ValueError(f"Expected {name!r} with {rank} axes")
+        if packed:
             return (value.shape[row],)
         return (value.shape[0], value.shape[row + 1])
 

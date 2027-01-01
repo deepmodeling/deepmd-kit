@@ -104,3 +104,16 @@ def test_query_vacancies() -> None:
             torch.testing.assert_close(
                 result.valid("density"), torch.ones_like(reference, dtype=torch.bool)
             )
+
+    for method in ("dense", "auto", None):
+        evaluate = execution.bind(model, request, target, graph_method=method)
+        invalid = points.detach().clone()
+        invalid[0, 0] = torch.nan
+        with pytest.raises(ValueError, match="finite grid"):
+            evaluate(
+                AtomicFrames(positions, inputs["atype"], conditions={"grid": invalid})
+            )
+        reserved = inputs["atype"].clone()
+        reserved[0, 0] = model.get_ntypes() - 1
+        with pytest.raises(ValueError, match="reserved for queries"):
+            evaluate(AtomicFrames(positions, reserved, conditions={"grid": points}))

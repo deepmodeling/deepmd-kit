@@ -3,7 +3,6 @@
 
 from typing import (
     TYPE_CHECKING,
-    NamedTuple,
 )
 
 from deepmd.dpmodel.array_api import (
@@ -17,21 +16,6 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
         PairExclusions,
     )
-
-
-class SelectedSlots(NamedTuple):
-    """Physical slots supplied in model order, including any existing holes.
-
-    Each index in slots addresses the extended image table. Only the owner
-    mapping folds images back to the local atom axis. The supplied order
-    and vacancies are independent of row width. Model pair exclusions may
-    clear additional slots without changing any surviving position.
-    """
-
-    positions: Array
-    types: Array
-    slots: Array
-    owners: Array
 
 
 class NeighborList:

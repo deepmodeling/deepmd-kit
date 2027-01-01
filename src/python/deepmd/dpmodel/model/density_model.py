@@ -10,11 +10,8 @@ from typing import (
     ClassVar,
 )
 
-import array_api_compat
-
 from deepmd.dpmodel.array_api import (
     Array,
-    xp_check_all,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     CandidateSearch,
@@ -90,11 +87,6 @@ class DensityModelBase:
                 )
             if frames.point_offsets is not None:
                 raise ValueError("The selected neighborhood requires padded grids")
-            xp = array_api_compat.array_namespace(grid)
-            xp_check_all(xp.isfinite(grid), "Expected finite grid coordinates")
-            xp_check_all(
-                frames.atom_types < query_type, "The grid type is reserved for queries"
-            )
             coord, atype = prepare_grid(
                 frames.positions, frames.atom_types, grid, query_type
             )

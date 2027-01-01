@@ -39,14 +39,14 @@ from zipfile import (
 
 import numpy as np
 
+from deepmd.atomistic.neighbors import (
+    candidate_specs,
+)
 from deepmd.files import (
     InputFile,
 )
 from deepmd.quantities import (
     QuantitySpec,
-)
-from deepmd.structures import (
-    candidate_specs,
 )
 
 if TYPE_CHECKING:

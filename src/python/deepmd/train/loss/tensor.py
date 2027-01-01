@@ -11,9 +11,11 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.data.columns import (
+    canonical_data_key,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
-    canonical_data_key,
 )
 from deepmd.dpmodel.array_api import (
     Array,

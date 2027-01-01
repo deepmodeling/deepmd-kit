@@ -181,7 +181,7 @@ class Evaluator:
     ]:
         inputs = {"frames": self.frame_requirements}
         if self.target.layout != "padded":
-            from deepmd.structures import (
+            from deepmd.atomistic.neighbors import (
                 candidate_specs,
             )
 
@@ -312,7 +312,7 @@ class Evaluator:
                 raise ValueError("Ranked domain neighbors require stable atom IDs")
             first = None
             if "first_atom_type" in self.frame_requirements.conditions:
-                from deepmd.structures import (
+                from deepmd.atomistic.neighbors import (
                     original_first_types,
                 )
 
@@ -388,8 +388,7 @@ class Evaluator:
                     for name in self.request.outputs
                     if name in values.output_validity
                 },
-                slot_offsets=frames.slot_offsets,
-                point_offsets=frames.point_offsets,
+                frames=frames,
                 real_atom_offsets=real_offsets,
                 contributions={
                     name: values.output_contributions[name]
@@ -408,8 +407,7 @@ class Evaluator:
                 self.model.feature_specs,
                 values.feature_validity,
                 contributions=values.feature_contributions,
-                slot_offsets=frames.slot_offsets,
-                point_offsets=frames.point_offsets,
+                frames=frames,
             )
             return Prediction(outputs, features) if self.request.outputs else features
         return outputs

@@ -25,6 +25,10 @@ from typing import (
 from deepmd import (
     _library,
 )
+from deepmd.atomistic.neighbors import (
+    original_first_types,
+    stable_id_rows,
+)
 from deepmd.deploy.package import (
     Entry,
     Manifest,
@@ -43,8 +47,6 @@ from deepmd.structures import (
     AtomicFrames,
     FrameRequirements,
     condition_shape,
-    original_first_types,
-    stable_id_rows,
 )
 
 if TYPE_CHECKING:
@@ -355,27 +357,33 @@ def _vacant_inputs(entry: Entry, args: list[torch.Tensor], nf: int) -> None:
 
 def _check_cells(info: Manifest, cells: torch.Tensor) -> None:
     """Validate the cell before image enumeration and report fixed-grid truncation."""
-    from deepmd.dpmodel.neighbor.region import (
-        cell_volume,
+    from deepmd.atomistic.cell import (
+        validate_cells,
     )
 
-    cells = cells.double()
-    volume = cell_volume(cells)
-    if not torch.all(torch.isfinite(volume) & (volume > 0)):
-        raise ValueError("Periodic frames require finite, invertible cells")
+    validate_cells(cells, reciprocal=bool(info.periodic))
     if not info.periodic:
         return
-    lengths = torch.linalg.vector_norm(cells, dim=-1)
-    if torch.any(volume <= 1e-6 * lengths.prod(dim=-1)):
-        raise ValueError("Reciprocal-space evaluation requires a well-conditioned cell")
+    from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
+        k_grid_bounds_of_cells,
+        mesh_dims_of_cells,
+    )
+
+    # Validate dynamic extents before the compiled program narrows them
+    # to int64 and allocates mode indices or FFT buffers.
     for method in info.periodic:
-        if method["method"] == "fixed":
+        if method["method"] == "pme":
+            mesh_dims_of_cells(cells.detach(), method["spacing"])
+        elif method["method"] == "ragged":
+            k_grid_bounds_of_cells(cells.detach(), method["k_max"])
+        else:
+            lengths = torch.linalg.vector_norm(cells.double(), dim=-1)
             bounds = lengths.new_tensor(method["bounds"])
             limits = lengths * (method["k_max"] / (2 * math.pi))
             beyond = torch.any(limits >= bounds + 1, dim=-1).reshape(-1)
             if torch.any(beyond):
                 frame = torch.nonzero(beyond)[0, 0].item()
-                required = limits.reshape(-1, 3)[frame].ceil().long().tolist()
+                required = [math.ceil(x) for x in limits.reshape(-1, 3)[frame].tolist()]
                 warnings.warn(
                     f"The k-space sum for frame {frame} may be truncated by "
                     f"the fixed grid {method['bounds']}. Increase k_grid_bounds to {required}.",

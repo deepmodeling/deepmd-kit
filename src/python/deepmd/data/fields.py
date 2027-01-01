@@ -32,6 +32,10 @@ from deepmd.files.paths import (
     DPPath,
 )
 from deepmd.quantities import (
+    ENERGY,
+    FORCE,
+    MAGNETIC_FORCE,
+    VIRIAL,
     QuantitySpec,
 )
 
@@ -127,6 +131,30 @@ class DataRequirementItem:
             )
 
     @property
+    def source_quantity(self) -> QuantitySpec:
+        """Resolve structured axes before converting stored rows to training channels."""
+        if self.special_shape == "hessian":
+            return QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²")
+        if self.special_shape == "frame_major":
+            return QuantitySpec(("point", self.ndof))
+        if self.quantity is not None:
+            return self.quantity
+        name = self.source or self.key
+        if self.atomic:
+            if name == "force" and self.ndof == 3:
+                return FORCE
+            if name == "force_mag" and self.ndof == 3:
+                return MAGNETIC_FORCE
+            if name in {"atom_virial", "atomic_virial"} and self.ndof == 9:
+                return QuantitySpec(("atom", "xyz", "xyz"), "eV")
+            return QuantitySpec(("atom", self.ndof))
+        if name == "energy" and self.ndof == 1:
+            return ENERGY
+        if name == "virial" and self.ndof == 9:
+            return VIRIAL
+        return QuantitySpec((self.ndof,))
+
+    @property
     def resolved_dtype(self) -> np.dtype:
         """Resolve the storage precision of this field for both reader families."""
         if self.dtype is not None:
@@ -182,38 +210,6 @@ def condition_fields(
     if has_spin:
         fields.append(DataRequirementItem("spin", 3, atomic=True, must=True))
     return tuple(fields)
-
-
-def canonical_data_key(key: str, *, atomic: bool = True) -> str:
-    """Resolve atomic label aliases while preserving literal frame field names."""
-    if not atomic:
-        return key
-    if key.startswith("atomic_"):
-        return "atom_" + key.removeprefix("atomic_")
-    if key.startswith("find_atomic_"):
-        return "find_atom_" + key.removeprefix("find_atomic_")
-    return key
-
-
-def source_columns(
-    requirements: Mapping[str, DataRequirementItem],
-) -> dict[str, tuple[str, ...]]:
-    """List source names for each stored field in order of preference.
-
-    A literal frame label takes precedence over an atomic alias. Derived
-    fields consume no source column, even when a frame label has their name.
-    """
-    names = {}
-    for key, field in requirements.items():
-        if field.source_policy == "derived":
-            continue
-        sources: tuple[str, ...] = (field.source or key,)
-        if field.atomic and key.startswith("atom_"):
-            alias = f"atomic_{key[5:]}"
-            if alias not in requirements:
-                sources += (alias,)
-        names[key] = sources
-    return names
 
 
 def frame_point_count(shape: tuple[int, ...], ndof: int, source: DPPath | str) -> int:
@@ -332,22 +328,6 @@ def model_indices_for_source_types(
         [target.index(name) if name in target else -1 for name in source],
         dtype=np.int32,
     )
-
-
-def expand_atomic_labels(values: np.ndarray, selected: np.ndarray) -> np.ndarray:
-    """Scatter compact labels onto the full atom axis in source order.
-
-    Values have shape (..., nselected, ndof). The selection has shape
-    (natoms,) for a single frame or fixed types, or (nframes, natoms) for
-    mixed types. Excluded and unoccupied sites have zero components.
-    """
-    shape = (*values.shape[:-2], selected.shape[-1], values.shape[-1])
-    expanded = np.zeros(shape, dtype=values.dtype)
-    if selected.ndim == 1:
-        expanded[..., selected, :] = values
-    else:
-        expanded[selected] = values.reshape(-1, values.shape[-1])
-    return expanded
 
 
 def frame_type_counts(

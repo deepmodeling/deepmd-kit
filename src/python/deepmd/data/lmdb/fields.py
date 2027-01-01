@@ -22,8 +22,13 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.batch import (
+from deepmd.data.columns import (
+    canonical_data_key,
+    expand_atomic_labels,
+    matches_shape,
     padded_hessian,
+    source_columns,
+    source_shapes,
 )
 from deepmd.data.distance import (
     compute_min_pair_margin_single,
@@ -31,11 +36,8 @@ from deepmd.data.distance import (
 from deepmd.data.fields import (
     DataRequirementItem,
     SampledFrameTransform,
-    canonical_data_key,
-    expand_atomic_labels,
     frame_major_extent,
     frame_type_counts,
-    source_columns,
     validate_atom_types,
 )
 from deepmd.dpmodel.charge_state import (
@@ -46,6 +48,12 @@ from deepmd.dpmodel.charge_state import (
 from deepmd.dpmodel.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.numeric import (
+    is_real_dtype,
+)
+from deepmd.quantities import (
+    component_size,
 )
 
 from .codec import (
@@ -250,6 +258,7 @@ class LmdbDecodeConfig:
         self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS, 1)
         shapes = _SOURCE_SHAPES.copy()
         self.expanded_types = {}
+        self.components = {}
         self.frame_major = {}
         self.hessians = {}
         self.pair_margin = self.data_requirements.get("pair_margin")
@@ -273,6 +282,11 @@ class LmdbDecodeConfig:
                 shapes.pop(key, None)
             else:
                 shapes[key] = _field_shape(requirement, -1)
+                self.components[key] = tuple(
+                    component_size(axis)
+                    for axis in requirement.source_quantity.axes
+                    if axis != "atom"
+                )
         self.coord_dtype = _resolve_frame_dtype(self, "coord")
         self.box_dtype = _resolve_frame_dtype(self, "box")
         self.source_layouts = {
@@ -686,6 +700,17 @@ def decode_lmdb_frame(
     # are reshaped here. A transform can supply structured targets such as
     # integer tokens or Cartesian probes with their own component axes.
     for key, value in frame.items():
+        if (
+            value is not None
+            and key != "charge_spin"
+            and (key in requirements or key in _SOURCE_SHAPES)
+            and frame.get(f"find_{key}", True)
+            and not is_real_dtype(np.asarray(value).dtype)
+        ):
+            raise ValueError(
+                f"LMDB field {key!r} in frame {original_key} of {config.dataset} "
+                f"expects real values, got {np.asarray(value).dtype}"
+            )
         layout = config.source_layouts.get(key)
         if layout is None or value is None:
             continue
@@ -705,27 +730,24 @@ def decode_lmdb_frame(
         else:
             array = np.asarray(value, dtype=dtype)
         if array.shape != shape:
-            if len(shape) == 2 and array.ndim > 1:
-                # A leading singleton can be the atom axis of a single-site
-                # tensor. Strip a frame axis only if the row spans several sites.
-                axes = array.shape
-                if axes[0] == 1 and array.size != shape[1]:
-                    axes = axes[1:]
-                if len(axes) > 1 and math.prod(axes[1:]) != shape[1]:
-                    raise ValueError(
-                        f"LMDB field {key!r} in frame {original_key} of "
-                        f"{config.dataset} expects shape {shape}, got {array.shape}"
-                    )
-            if key in config.expanded_types and array.size != math.prod(shape):
-                # The decoded types are already in model order. A compact
-                # tensor follows the selected sites of this particular frame.
-                mask = np.isin(atype, config.expanded_types[key])
-                if array.size == mask.sum() * shape[-1]:
-                    array = expand_atomic_labels(array.reshape(-1, shape[-1]), mask)
-            if -1 not in shape and array.size != math.prod(shape):
+            components = config.components.get(key)
+            if components is None:
+                components = (3, 3) if key == "virial" else shape[-1:]
+            row = 0 if len(shape) == 2 else None
+            dimensions = (frame_natoms, *components) if row == 0 else components
+            choices = source_shapes(array.shape, row, lmdb=True)
+            if -1 not in shape and not matches_shape(dimensions, row, choices):
+                if key in config.expanded_types:
+                    mask = np.isin(atype, config.expanded_types[key]) & (atype >= 0)
+                    compact = (int(mask.sum()), *components)
+                    if matches_shape(compact, row, choices):
+                        frame[key] = expand_atomic_labels(
+                            array.reshape(-1, shape[-1]), mask
+                        )
+                        continue
                 raise ValueError(
                     f"LMDB field {key!r} in frame {original_key} of "
-                    f"{config.dataset} expects shape {shape}, got {array.shape}"
+                    f"{config.dataset} expects shape {dimensions}, got {array.shape}"
                 )
             array = array.reshape(shape)
         frame[key] = array

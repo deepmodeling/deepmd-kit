@@ -239,6 +239,8 @@ def test_skew_cell_and_unwrapped_single_frames(stat_type: type[NeighborStat]) ->
     # Invalid cells and real atoms must not disappear in the minimum reduction.
     with pytest.raises(ValueError, match="Non-finite cell in single"):
         stat_type.minimum_distance(single_frame(coords, cubic * np.nan))
+    with pytest.raises(ValueError, match="Singular cell in single, frame 0"):
+        stat_type.minimum_distance(single_frame(coords, cubic[[0, 0, 2]]))
     with pytest.raises(ValueError, match="Non-finite atom coordinates in single"):
         stat_type.minimum_distance(single_frame(coords * np.nan, cubic))
 

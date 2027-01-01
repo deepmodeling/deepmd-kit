@@ -27,7 +27,9 @@ import numpy as np
 from deepmd.data.batch import (
     FrameSelection,
     SampleBatch,
-    padded_hessian,
+)
+from deepmd.data.columns import (
+    cartesian_matrices,
 )
 from deepmd.data.dataset import (
     BatchReader,
@@ -48,12 +50,7 @@ from deepmd.files.paths import (
     DPPath,
 )
 from deepmd.quantities import (
-    ENERGY,
-    FORCE,
-    MAGNETIC_FORCE,
-    VIRIAL,
     ObservedValues,
-    QuantitySpec,
 )
 from deepmd.structures import (
     FrameRequirements,
@@ -180,25 +177,7 @@ def batch_columns(
             )
         if key in {"coord", "box"}:
             continue
-        if requirement.special_shape == "hessian":
-            spec = QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²")
-        elif requirement.special_shape == "frame_major":
-            spec = QuantitySpec(("point", requirement.ndof))
-        elif requirement.quantity is not None:
-            spec = requirement.quantity
-        elif requirement.atomic:
-            if name == "force" and requirement.ndof == 3:
-                spec = FORCE
-            elif name == "force_mag" and requirement.ndof == 3:
-                spec = MAGNETIC_FORCE
-            else:
-                spec = QuantitySpec(("atom", requirement.ndof))
-        elif name == "energy" and requirement.ndof == 1:
-            spec = ENERGY
-        elif name == "virial" and requirement.ndof == 9:
-            spec = VIRIAL
-        else:
-            spec = QuantitySpec((requirement.ndof,))
+        spec = requirement.source_quantity
         if requirement.atomic and requirement.type_sel is not None:
             selected[name] = requirement.type_sel
         if name in {"fparam", "aparam", "spin", "charge_spin"} or (
@@ -213,35 +192,6 @@ def batch_columns(
         columns=columns,
         selected_types=selected,
     )
-
-
-def _cartesian_matrices(
-    observations: ObservedValues,
-    types: np.ndarray,
-    order: np.ndarray | None,
-    selection: FrameSelection,
-    source: str,
-    dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Restore both Cartesian axes to the slot order used by the training loss."""
-    width = 3 * types.shape[1]
-    result = np.zeros((len(selection), width, width), dtype=dtype)
-    provided = np.zeros(len(selection), dtype=bool)
-    if order is not None:
-        axes = (3 * order[:, None] + np.arange(3, dtype=np.int64)).ravel()
-    for index, block in enumerate(observations.values):
-        if block is None:
-            continue
-        matrix = padded_hessian(
-            block,
-            types[index] != -1,
-            types.shape[1],
-            selection.frame_indices[index],
-            source,
-        )
-        provided[index] = True
-        result[index] = matrix if order is None else matrix[axes[:, None], axes]
-    return result.reshape(len(selection), -1), provided
 
 
 def _field_values(
@@ -275,7 +225,7 @@ def _field_values(
         present = np.float32(field.source_policy == "default")
     else:
         if field.special_shape == "hessian":
-            values, flags = _cartesian_matrices(
+            values, flags = cartesian_matrices(
                 observation, types, order, selection, source, dtype
             )
         else:

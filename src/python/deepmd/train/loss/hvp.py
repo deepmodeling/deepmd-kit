@@ -12,7 +12,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.batch import (
+from deepmd.data.columns import (
     compact_hessian,
 )
 from deepmd.data.fields import (
