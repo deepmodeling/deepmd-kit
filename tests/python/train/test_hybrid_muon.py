@@ -15,6 +15,9 @@ from weakref import (
 import pytest
 import torch
 
+from deepmd.execution.bindings.state import (
+    ModelState,
+)
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
@@ -26,6 +29,9 @@ from deepmd.train.update.gradient import (
 )
 from deepmd.train.update.hybrid_muon import (
     HybridMuonOptimizer,
+)
+from deepmd.train.update.optimizer import (
+    OptimizerPlan,
 )
 
 _LR = 0.1
@@ -129,6 +135,49 @@ def test_large_finite_updates(multiple_tasks: bool) -> None:
         for p in params[:2]:
             assert torch.isfinite(p).all()
             assert opt.state[p]["magma_score"].item() == pytest.approx(score)
+
+
+def test_shared_update_rule_resolved_per_task() -> None:
+    """Local declaration priority cannot silently change another task's update."""
+
+    class Projection(torch.nn.Module):
+        def __init__(self, weight: torch.nn.Parameter, *roles: str) -> None:
+            super().__init__()
+            self.weight = weight
+            self.roles = roles
+
+        def parameter_roles(self) -> list[tuple[torch.Tensor, str]]:
+            return [(self.weight, role) for role in self.roles]
+
+    config = {"type": "HybridMuon", "muon_mode": "slice"}
+    column = torch.nn.Parameter(torch.ones(4, 1))
+    tasks = ModelState(
+        {
+            "left": Projection(column, "sparse", "adam"),
+            "right": Projection(column, "sparse"),
+        }
+    )
+    with pytest.raises(ValueError, match=r"left.*adam.*right.*adamw"):
+        OptimizerPlan(tasks, config)
+
+    bank = torch.nn.Parameter(torch.ones(2, 3, 4))
+    tasks = ModelState(
+        {
+            "left": Projection(bank),
+            "right": Projection(bank, "sparse"),
+        }
+    )
+    with pytest.raises(ValueError, match=r"left.*muon.*right.*adamw"):
+        OptimizerPlan(tasks, config)
+    # The 2d mode routes this rank-three tensor to AdamW in both tasks.
+    plan = OptimizerPlan(tasks, {**config, "muon_mode": "2d"})
+    assert plan.roles == ("adamw",)
+    # Even an empty state has a saved update rule for delayed activation.
+    saved = HybridMuonOptimizer([bank], muon_mode="2d").state_dict()
+    assert OptimizerPlan(tasks, config, checkpoint=saved).roles == ("adamw",)
+    saved["param_groups"][0]["muon_mode"] = "slice"
+    with pytest.raises(ValueError, match=r"left.*muon.*right.*adamw"):
+        OptimizerPlan(tasks, {**config, "muon_mode": "2d"}, checkpoint=saved)
 
 
 def test_partial_matrix_excludes_unselected_momentum() -> None:

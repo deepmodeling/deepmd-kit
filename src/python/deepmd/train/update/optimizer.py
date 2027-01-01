@@ -18,10 +18,14 @@ from torch.distributed.optim import (
 from deepmd.config.optimization import (
     validate_adam_coefficients,
 )
+from deepmd.execution.bindings.state import (
+    ModelState,
+)
 
 from .hybrid_muon import (
     HybridMuonOptimizer,
     parameter_roles,
+    shared_parameter_roles,
     validate_muon_group,
 )
 from .optimizer_state import (
@@ -114,11 +118,22 @@ class OptimizerPlan:
         )
         self.config = config
         self.checkpoint = checkpoint
-        self.roles = (
-            parameter_roles(wrapper)
-            if self.optimizer_class is HybridMuonOptimizer
-            else ()
-        )
+        self.roles: tuple[str, ...] = ()
+        if self.optimizer_class is HybridMuonOptimizer:
+            if isinstance(wrapper, ModelState) and wrapper.multi_task:
+                # The restored group controls delayed activations as well
+                # as parameters with populated moments.
+                mode = config["muon_mode"]
+                if checkpoint is not None:
+                    (group,) = checkpoint["param_groups"]
+                    if "muon_mode" not in group:
+                        raise ValueError(
+                            "Expected a HybridMuon optimizer parameter group"
+                        )
+                    mode = group["muon_mode"]
+                self.roles = shared_parameter_roles(wrapper.model, mode)
+            else:
+                self.roles = parameter_roles(wrapper)
         if checkpoint is not None:
             self._validate_slots(wrapper, kind, checkpoint)
         if self.optimizer_class is not HybridMuonOptimizer:

@@ -149,8 +149,8 @@ def parameter_roles(module: torch.nn.Module) -> tuple[str, ...]:
     Each owner yields pairs of live tensors and roles from ``parameter_roles()``.
     Sparse input projections use AdamW on matrices, including singleton tables.
     Explicit Adam declarations protect biases and normalization scales within
-    those projections. When owners of a shared parameter explicitly declare
-    both Adam and AdamW, the AdamW declaration takes precedence.
+    those projections. Within a single model, AdamW declarations take
+    precedence over Adam declarations on the same parameter.
 
     Parameters
     ----------
@@ -280,6 +280,27 @@ def _route(
         return role, None
     matrix = get_matrix_view_shape(get_effective_shape(parameter.shape), mode)
     return ("muon", matrix) if matrix is not None else ("adamw", None)
+
+
+def shared_parameter_roles(models: torch.nn.ModuleDict, mode: str) -> tuple[str, ...]:
+    """Require all task references to a shared weight to agree on its update.
+
+    Resolve declarations inside each model before comparing the algorithms.
+    A Muon candidate without a supported matrix view uses AdamW, so it can
+    share a weight with an explicit AdamW projection in that mode.
+    """
+    resolved: dict[torch.Tensor, tuple[str, str]] = {}
+    for key, model in models.items():
+        declared = dict(zip(model.parameters(), parameter_roles(model), strict=True))
+        for name, parameter in model.named_parameters():
+            role, _ = _route(parameter, mode, declared)
+            first, expected = resolved.setdefault(parameter, (key, role))
+            if role != expected:
+                raise ValueError(
+                    f"Conflicting HybridMuon updates for shared parameter {name!r}: "
+                    f"task {first!r} uses {expected}, task {key!r} uses {role}."
+                )
+    return tuple(resolved[p][1] for p in models.parameters())
 
 
 def _validate_options(group: dict[str, Any]) -> None:
