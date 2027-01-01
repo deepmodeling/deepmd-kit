@@ -25,12 +25,7 @@ from weakref import (
     WeakValueDictionary,
 )
 
-import h5py
 import numpy as np
-from wcmatch.glob import (
-    GLOBSTAR,
-    globfilter,
-)
 
 from deepmd.files import (
     FileIdentity,
@@ -42,6 +37,7 @@ if TYPE_CHECKING:
         Mapping,
     )
 
+    import h5py
     from numpy.typing import (
         DTypeLike,
     )
@@ -86,14 +82,6 @@ class DPPath(ABC):
     @abstractmethod
     def save_numpy(self, arr: np.ndarray) -> None:
         """Write an array, replacing a previous value at this path."""
-
-    @abstractmethod
-    def glob(self, pattern: str) -> list[DPPath]:
-        """Match paths relative to this directory or group."""
-
-    def rglob(self, pattern: str) -> list[DPPath]:
-        """Match a pattern recursively."""
-        return self.glob("**/" + pattern)
 
     @abstractmethod
     def is_file(self) -> bool:
@@ -190,6 +178,8 @@ class DPOSPath(DPPath):
 
 def _check_dataset_path(file: h5py.File, name: str) -> None:
     """Reject indirect writes through links and replacement of non-datasets."""
+    import h5py
+
     parts = PurePosixPath(name.lstrip("/")).parts
     if not parts:
         raise ValueError(f"Expected a dataset path inside {file.filename}.")
@@ -225,6 +215,8 @@ class DPH5Path(DPPath):
         identity = file_identity(self.root_path) if mode == "r" else None
         handle = _readers.get(identity) if identity is not None else None
         if handle is None or not handle.id.valid:
+            import h5py
+
             handle = h5py.File(self.root_path, mode)
             if identity is not None:
                 _readers[identity] = handle
@@ -314,33 +306,14 @@ class DPH5Path(DPPath):
             del file[marker]
             file.flush()
 
-    def descendant_names(self) -> list[str]:
-        """List descendant names in HDF5 traversal order."""
-        group = self.root.get(self._name)
-        if not isinstance(group, h5py.Group):
-            return []
-        keys: list[str] = []
-        group.visit(keys.append)
-        return keys
-
-    def match_names(self, keys: list[str], pattern: str) -> list[DPPath]:
-        """Filter a name list without traversing the container again."""
-        return [self / name for name in globfilter(keys, pattern, flags=GLOBSTAR)]
-
-    def glob(self, pattern: str) -> list[DPPath]:
-        if "/" in pattern or "**" in pattern:
-            return self.match_names(self.descendant_names(), pattern)
-        group = self.root.get(self._name)
-        return (
-            self.match_names(list(group), pattern)
-            if isinstance(group, h5py.Group)
-            else []
-        )
-
     def is_file(self) -> bool:
+        import h5py
+
         return isinstance(self.root.get(self._name), h5py.Dataset)
 
     def is_dir(self) -> bool:
+        import h5py
+
         return isinstance(self.root.get(self._name), h5py.Group)
 
     def __truediv__(self, key: str) -> Self:
@@ -360,6 +333,8 @@ class DPH5Path(DPPath):
         return self._name.rsplit("/", 1)[-1]
 
     def mkdir(self, parents: bool = False, exist_ok: bool = False) -> None:
+        import h5py
+
         self._check_writable()
         entry = self.root.get(self._name)
         if entry is not None:

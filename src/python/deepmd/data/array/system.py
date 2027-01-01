@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""System selection and batch assembly for NumPy and HDF5 sources."""
+"""System selection and batch assembly for NPY sources."""
 
 import logging
 import warnings
@@ -46,7 +46,7 @@ log = logging.getLogger(__name__)
 
 
 class DeepmdDataSystem:
-    """Select, batch and checkpoint a group of NumPy or HDF5 systems."""
+    """Select, batch and checkpoint a group of NPY systems."""
 
     def __init__(
         self,
@@ -67,7 +67,7 @@ class DeepmdDataSystem:
         Parameters
         ----------
         systems
-            Paths to directories or HDF5 groups in sampling order.
+            Paths to NPY directories in sampling order.
         batch_size
             Frame count per system or the configured atom-budget rule.
         set_prefix

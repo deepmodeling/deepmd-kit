@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compact, lazy batch-progress restoration for directory and HDF5 sources."""
+"""Compact, lazy batch-progress restoration for NPY systems."""
 
 import copy
 import json
@@ -40,7 +40,6 @@ pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 def _write_system(
     root: Path,
     *,
-    hdf5: bool = False,
     nsets: int = 1,
     copies: bool = False,
     offset: int = 0,
@@ -60,10 +59,9 @@ def _write_system(
             columns["numb_copy"] = (np.arange(size) % 4)[:, None]
         sets.append(columns)
     return write_system(
-        root.with_suffix(".h5") if hdf5 else root,
+        root,
         np.zeros(2, dtype=np.int32),
         sets,
-        group="system" if hdf5 else "",
     )
 
 
@@ -74,23 +72,23 @@ def _assert_batch_equal(actual: dict, expected: dict) -> None:
 
 
 @pytest.mark.parametrize(
-    "hdf5,nsets,copies,consumed,batch_size",
+    "nsets,copies,consumed,batch_size",
     [
-        (False, 1, False, 0, 2),
-        (True, 1, True, 1, 2),
-        (False, 3, False, 3, 2),
-        (True, 3, False, 11, 2),
-        (False, 3, True, 11, 2),
-        (True, 3, True, 3, 2),
-        (False, 1, False, 5, 1),
-        (True, 1, True, 5, 1),
+        (1, False, 0, 2),
+        (1, True, 1, 2),
+        (3, False, 3, 2),
+        (3, False, 11, 2),
+        (3, True, 11, 2),
+        (3, True, 3, 2),
+        (1, False, 5, 1),
+        (1, True, 5, 1),
     ],
 )
 def test_reader_resume_multiple_rounds(
-    tmp_path: Path, hdf5: bool, nsets: int, copies: bool, consumed: int, batch_size: int
+    tmp_path: Path, nsets: int, copies: bool, consumed: int, batch_size: int
 ) -> None:
     """Resume across set boundaries and within a decoded block."""
-    path = _write_system(tmp_path / "data", hdf5=hdf5, nsets=nsets, copies=copies)
+    path = _write_system(tmp_path / "data", nsets=nsets, copies=copies)
     original = DeepmdData(path)
     original.add_data_requirements([DataRequirementItem("energy", 1)])
     sampling_rng.seed(482)
@@ -113,11 +111,8 @@ def test_reader_resume_multiple_rounds(
             assert sampling_rng.random() == random_value
 
 
-@pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])
-def test_restore_is_lazy_and_invalidates_changed_requirements(
-    tmp_path: Path, hdf5: bool
-) -> None:
-    path = _write_system(tmp_path / "data", hdf5=hdf5)
+def test_restore_is_lazy_and_invalidates_changed_requirements(tmp_path: Path) -> None:
+    path = _write_system(tmp_path / "data")
     data = DeepmdData(path)
     data.get_batch(2)
     progress = data.state_dict()
@@ -203,12 +198,11 @@ def test_batch_order_matches_canonical_shuffle(tmp_path, copies):
         assert sampling_rng.random() == rng.random_sample()
 
 
-@pytest.mark.parametrize("hdf5,batch_size", [(False, 2), (True, "mixed:3")])
-def test_system_resume_random_choices(tmp_path, hdf5, batch_size):
+@pytest.mark.parametrize("batch_size", [2, "mixed:3"])
+def test_system_resume_random_choices(tmp_path: Path, batch_size: int | str) -> None:
     paths = [
         _write_system(
             tmp_path / f"data{index}",
-            hdf5=hdf5,
             nsets=index + 1,
             copies=True,
             offset=index * 1000,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Read frame and atom columns from NumPy or HDF5 sets."""
+"""Read frame and atom columns from NPY sets."""
 
 import copy
 import hashlib
@@ -58,21 +58,20 @@ from deepmd.data.paths import (
 )
 from deepmd.files.paths import (
     DPOSPath,
-    DPPath,
 )
 
-# Bound both HDF5 point-selection work and decoded storage per active set.
+# Bound decoded storage per active set.
 _MAX_BLOCK_FRAMES = 128
 _MAX_BLOCK_BYTES = 1 << 20
 
 
 class DeepmdData:
-    """Read a system of NumPy or HDF5 sets with a shared field layout.
+    """Read a system of NPY sets with a shared field layout.
 
     Parameters
     ----------
     sys_path
-        Path to a directory or HDF5 group.
+        Path to an NPY system directory.
     set_prefix
         Prefix of the frame sets within the system.
     shuffle_test
@@ -97,22 +96,21 @@ class DeepmdData:
         sort_atoms: bool = True,
     ) -> None:
         self.source_name = str(sys_path)
-        root = DPPath(sys_path)
+        root = DPOSPath(sys_path)
         if not root.is_dir():
-            raise FileNotFoundError(f"System {sys_path} is not found!")
+            raise FileNotFoundError(f"Expected an NPY directory at {sys_path}")
         self.system_path = SystemPath(str(Path(sys_path).absolute()), set_prefix + ".*")
         self.dirs = sorted(
             path for path in root.glob(self.system_path.pattern) if path.is_dir()
         )
         if not self.dirs:
             raise FileNotFoundError(
-                f"No directories or groups matching {self.system_path.pattern!r} "
-                f"in {sys_path}."
+                f"No directories matching {self.system_path.pattern!r} in {sys_path}."
             )
         # Progress identifies sets by their configured names. Deferred reads
         # and output protection must stay bound to the original directory.
         self._set_names = [str(path) for path in self.dirs]
-        if isinstance(root, DPOSPath) and not root.path.is_absolute():
+        if not root.path.is_absolute():
             self.dirs = [DPOSPath(Path(name).absolute()) for name in self._set_names]
         self.mixed_type = self._check_mode(self.dirs[0])
         for directory in self.dirs[1:]:
@@ -741,7 +739,7 @@ class DeepmdData:
             return np.lexsort((idx, atom_type))
         return idx
 
-    def _load_type_map(self, sys_path: DPPath) -> list[str] | None:
+    def _load_type_map(self, sys_path: DPOSPath) -> list[str] | None:
         fname = sys_path / "type_map.raw"
         if not fname.is_file():
             return None
@@ -749,5 +747,5 @@ class DeepmdData:
         validate_stored_types(names, str(fname))
         return names
 
-    def _check_mode(self, set_path: DPPath) -> bool:
+    def _check_mode(self, set_path: DPOSPath) -> bool:
         return (set_path / "real_atom_types.npy").is_file()

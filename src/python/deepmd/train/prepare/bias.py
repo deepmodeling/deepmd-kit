@@ -270,7 +270,7 @@ def change_bias(
         paths = read_system_list(datafile) if datafile is not None else system
         data_systems = process_systems(paths, formats=("deepmd",))
         if not data_systems:
-            raise ValueError(f"No NumPy or HDF5 systems found for {paths!r}.")
+            raise ValueError(f"No NPY systems found for {paths!r}.")
         outputs = [output_path, *log_destinations()]
         check_output_paths(outputs, system_files(data_systems, outputs=outputs))
         data = DeepmdDataSystem(systems=data_systems, batch_size=1, type_map=type_map)

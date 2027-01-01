@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Copy-weighted training passes for NumPy and HDF5 readers."""
+"""Copy-weighted training passes for NPY readers."""
 
 import warnings
 from fractions import (
@@ -51,26 +51,25 @@ from ....cases.data.columns import (
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
-def _write_system(tmp_path: Path, hdf5: bool) -> str:
+def _write_system(tmp_path: Path) -> str:
     coord = np.zeros((2, 6))
     coord[:, 3] = [0.5, 2.0]
     box = np.tile(10.0 * np.eye(3).reshape(1, 9), (2, 1))
     return write_system(
-        tmp_path / "data.h5" if hdf5 else tmp_path,
+        tmp_path,
         np.array([0, 0]),
         [{"coord": coord, "box": box, "numb_copy": np.array([5, 1])}],
     )
 
 
-@pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])
 @pytest.mark.parametrize(
     ("batch_size", "pass_length", "epoch"), [(1, 6, 2), ("mixed:4", 2, 1)]
 )
 def test_filter_reaches_last_copy_weighted_draw(
-    tmp_path: Path, hdf5: bool, batch_size: int | str, pass_length: int, epoch: int
+    tmp_path: Path, batch_size: int | str, pass_length: int, epoch: int
 ) -> None:
     """Both one-frame and mixed batches reach the valid sixth draw."""
-    data = DeepmdDataSystem([_write_system(tmp_path, hdf5)], batch_size)
+    data = DeepmdDataSystem([_write_system(tmp_path)], batch_size)
     requirement = min_pair_dist_requirement(1.0)
     assert requirement is not None
     data.add_data_requirements([requirement])
@@ -223,7 +222,7 @@ def test_probability_remainder_is_not_rounded_away() -> None:
 
 
 def test_unassigned_group_with_no_remainder_is_excluded(tmp_path: Path) -> None:
-    path = _write_system(tmp_path, hdf5=False)
+    path = _write_system(tmp_path)
     systems = [DeepmdDataSystem([path], 1) for _ in range(4)]
     group = GroupedDataSystem(systems, [0.01, 0.29, 0.70, None], seed=0)
     assert group.component_probabilities[-1] == 0
@@ -236,7 +235,7 @@ def test_unassigned_group_with_no_remainder_is_excluded(tmp_path: Path) -> None:
 
 def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
     """Epochs use source probabilities. Reader passes also include copy weights."""
-    path = _write_system(tmp_path, hdf5=False)
+    path = _write_system(tmp_path)
     first = DeepmdDataSystem([path, path], [1, 2], sys_probs=[0.6, 0.4])
     second = DeepmdDataSystem([path], 1)
     group = GroupedDataSystem([first, second], [0.45, 0.55], seed=0)

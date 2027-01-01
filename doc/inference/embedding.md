@@ -4,7 +4,7 @@ Use `dp eval-desc` for per-atom descriptors or `dp embed` to include fitting and
 
 Start from a training checkpoint (`.pt`) or a [frozen model](../freeze/freeze.md) (`.pte` or `.pt2`) that includes weights. For a multi-task checkpoint, select the task with `--task`. Compare features from the same model and head so that each column has the same meaning.
 
-Use a NumPy or HDF5 [system](../data/system.md) with the same geometry, types and [model conditions](python.md#supply-model-conditions) as for prediction. For compressed models with state-dependent tables, group frames by charge and multiplicity.
+Use a NumPy [system](../data/system.md) with the same geometry, types and [model conditions](python.md#supply-model-conditions) as for prediction. For compressed models with state-dependent tables, group frames by charge and multiplicity.
 
 ## Save and read a feature file
 
@@ -18,7 +18,7 @@ dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
 - `dp eval-desc` writes `desc/tiny.npy` with shape `(2, 192, 70)`. Its axes are frame, atom and descriptor component. The default precision is `native`.
 - `dp embed` creates or replaces `embedding.hdf5` with one group per system. The default feature precision is `fp32`. Check each group's `system` attribute for the source path.
 
-For several NumPy systems, pass a parent directory to `-s`. For [HDF5](../data/data-conv.md#hdf5), specify the file or group directly, for example `-s 'converted/water.hdf5#/H2O'`. To combine the formats, use `-f systems.txt` with one system per line.
+For several NumPy systems, pass a parent directory to `-s` or use `-f systems.txt` with one system per line.
 
 Output filenames and group names use the final component of each system path. Repeated names receive suffixes such as `_1` and `_2`. Use fresh output paths to keep earlier results.
 

@@ -99,13 +99,13 @@ an atom budget. These examples use 512 atoms.
 
 A single frame larger than the `mix` budget forms its own batch.
 Check `n_bch` and `prob` in the startup summary. The default `auto_prob`
-of `"prob_sys_size"` uses batch counts for NumPy or HDF5 systems and
+of `"prob_sys_size"` uses batch counts for NPY systems and
 retained frame counts for systems within a single LMDB database.
 `"prob_uniform"` balances expected sampled frame counts per system,
 accounting for unequal batch sizes. Equal batch probabilities can yield
 unequal numbers of frames.
 
-For NPY or HDF5, give one `sys_probs` entry per retained system in
+For NPY, give one `sys_probs` entry per retained system in
 expansion order. With `filter:512`, omit systems with more than 512
 atom slots in `type.raw`. Normally each batch draws one system. With
 `mixed:4` each of the four frames draws a system separately. Omit

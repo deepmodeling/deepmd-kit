@@ -7,6 +7,7 @@ from pathlib import (
 
 import h5py
 import numpy as np
+import pytest
 
 from deepmd.data.paths import (
     is_lmdb,
@@ -16,6 +17,8 @@ from deepmd.files.paths import (
     DPH5Path,
     DPPath,
 )
+
+pytestmark = pytest.mark.cpu_ci
 
 
 class PathTest:
@@ -119,19 +122,12 @@ class TestSystemDiscovery(unittest.TestCase):
             (internal / "type.raw").touch()
             self.assertEqual(process_systems(str(root), patterns=["nested"]), [])
 
-    def test_hdf5_paths_expand_inside_containers(self) -> None:
+    def test_hdf5_datasets_require_conversion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             container = Path(directory) / "systems.h5"
             with h5py.File(container, "w") as handle:
-                handle.create_dataset("first/type.raw", data=[0])
-                handle.create_dataset("nested[1]/second.lmdb/type.raw", data=[0, 1])
-            expected = [f"{container}#/first", f"{container}#/nested[1]/second.lmdb"]
-            self.assertFalse(is_lmdb(expected[1]))
-            self.assertEqual(process_systems(str(container)), expected)
-            self.assertEqual(
-                process_systems([expected[1], expected[0]]), expected[::-1]
-            )
-            self.assertEqual(
-                process_systems(f"{container}#/nested[1]"),
-                [expected[1]],
-            )
+                handle.create_dataset("type.raw", data=[0])
+                handle.create_dataset("nested/second.lmdb/type.raw", data=[0, 1])
+            for path in (str(container), f"{container}#/nested/second.lmdb"):
+                with self.assertRaisesRegex(ValueError, "NPY or LMDB"):
+                    process_systems(path)

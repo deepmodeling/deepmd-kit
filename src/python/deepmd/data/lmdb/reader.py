@@ -133,9 +133,7 @@ class LmdbDataReader:
     ) -> None:
         self.batch_rule = BatchRule.parse(batch_size)
         if self.batch_rule.mode == "mixed":
-            raise ValueError(
-                "The 'mixed' batch_size rule requires NumPy or HDF5 systems."
-            )
+            raise ValueError("The 'mixed' batch_size rule requires NPY systems.")
         self.lmdb_path = str(Path(lmdb_path).resolve())
         # Read large metadata records sequentially before opening the
         # random-read environment for training.

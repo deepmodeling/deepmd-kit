@@ -22,7 +22,6 @@ from typing import (
     Literal,
 )
 
-import h5py
 import numpy as np
 
 from deepmd.files import (
@@ -40,6 +39,8 @@ if TYPE_CHECKING:
         Iterator,
         Sequence,
     )
+
+    import h5py
 
 StatFileMode = Literal["read", "update"]
 
@@ -468,6 +469,8 @@ class _H5StatFile:
     """Own one HDF5 handle for a single statistics initialization scope."""
 
     def __init__(self, path: Path, mode: StatFileMode) -> None:
+        import h5py
+
         self.path = path
         self.mode = mode
         self._writable = not path.exists()
@@ -487,6 +490,8 @@ class _H5StatFile:
             self._file.close()
 
     def _promote_to_writer(self) -> None:
+        import h5py
+
         if self.mode == "read":
             raise ValueError("Cannot write to a read-only statistics cache.")
         if self._writable:

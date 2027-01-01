@@ -19,7 +19,7 @@ Set `training.training_data.systems` to `["data/train"]`. Add `set.001` and furt
 
 ## Map atoms and store frame arrays
 
-Use whitespace-separated text for `type_map.raw` and `type.raw`. With `O H` in the map and `1 0 1` in the type file, each frame has the atom order H, O, H. The integer for each atom is a zero-based index into that map. If `model.type_map` is `["H", "O"]` the reader remaps the indices to `0 1 0` by name. Without a system map, integers must already index the model map. Include the names, ensure the model covers them and keep coordinates, forces and all atomic inputs in source atom order. When using `DeepPot.eval` directly, supply indices in **model** order.
+Use whitespace-separated text for `type_map.raw` and `type.raw`. With `O H` in the map and `1 0 1` in the type file, each frame has the atom order H, O, H. The integer for each atom is a zero-based index into that map. If `model.type_map` is `["H", "O"]` the reader remaps the indices to `0 1 0` by name. Without a system map, integers must already index the model map. Keep the full source table and ensure the model covers the elements in use. Keep coordinates, forces and all atomic inputs in source atom order. When using `DeepPot.eval` directly, supply indices in **model** order.
 
 For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`. Keep the frame axis even for a single frame. Flatten the remaining axes in C order. Store x, y, z consecutively per atom and matrices in xx, xy, xz, yx, yy, yz, zx, zy, zz order.
 
@@ -39,7 +39,7 @@ For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`
 | `drdq.npy`           | `(F, 3*N*G)` | Position derivatives for `G` generalized coordinates, in Å per generalized coordinate unit |
 | `hessian.npy`        | `(F, 9*N*N)` | Full energy Hessian in eV/Å², both Cartesian axes in the same atom order                   |
 
-NPY and HDF5 training, full validation and `dp test --shuffle-test` apply `numb_copy` before drawing frames. For example, `[2, 0]` gives two copies of the first frame and none of the second. Unshuffled `dp test -n 0` evaluates each stored frame once. Omit copy counts for equal weighting.
+NPY training, full validation and `dp test --shuffle-test` apply `numb_copy` before drawing frames. For example, `[2, 0]` gives two copies of the first frame and none of the second. Unshuffled `dp test -n 0` evaluates each stored frame once. Omit copy counts for equal weighting.
 
 Use consistent energy references and parameter units across partitions. Convert fractional positions with `fractional @ cell` for row-vector cells. Convert tensile-positive stress in eV/Å³ to the total virial with `-abs(det(cell)) * stress`. Check the stress sign and six-component order in the program that produced the data. Expand the tensor to the nine entries listed above.
 
@@ -81,45 +81,54 @@ PY
 
 Expect 2 frames and 192 atoms per frame. Check the first atom, energy and cell in the first and last frames of each block against the original records. A consistent shape cannot reveal shuffled labels.
 
-## Import calculations and use HDF5
+## Import calculations with dpdata
 
-To import a labeled calculation, install the optional converter with `python -m pip install dpdata` if needed. Use unused output paths. For example, run this beside your VASP `OUTCAR`. To convert raw DeePMD text, replace the first assignment with `system = dpdata.LabeledSystem("raw_system", fmt="deepmd/raw")`. Raw systems keep `type.raw`, `type_map.raw` and any `nopbc` marker at the root. Each `coord.raw`, `energy.raw`, `force.raw` or `box.raw` line holds one flattened frame in the units above.
+Run the following example beside a labeled VASP `OUTCAR` in the DeePMD-kit
+environment. It creates `converted/train` and verifies the saved arrays.
+Use a fresh directory for each partition. For a labeled DeePMD text
+system, use `dpdata.LabeledSystem("raw_system", fmt="deepmd/raw")` instead.
+Keep `type.raw`, `type_map.raw` and any `nopbc` marker at the system root.
+Each line of `coord.raw`, `energy.raw`, `force.raw` or `box.raw` holds one
+flattened frame in the units above.
 
 ```sh
 python - <<'PY'
+from pathlib import Path
+
 import dpdata
 import numpy as np
-from pathlib import Path
 
 system = dpdata.LabeledSystem("OUTCAR", fmt="vasp/outcar")
 Path("converted").mkdir()
-for fmt, path in [("deepmd/npy", "converted/train"),
-                  ("deepmd/hdf5", "converted/systems.hdf5#/train")]:
-    system.to(fmt, path, set_size=2000, comp_prec=np.float64)
-    saved = dpdata.LabeledSystem(path, fmt=fmt)
-    for key in ("atom_names", "atom_types", "coords", "cells", "energies", "forces"):
+system.to("deepmd/npy", "converted/train", set_size=2000, comp_prec=np.float64)
+saved = dpdata.LabeledSystem("converted/train", fmt="deepmd/npy")
+for key in ("atom_names", "atom_types", "coords", "cells", "energies", "forces", "virials"):
+    if key in system.data:
         np.testing.assert_array_equal(system[key], saved[key])
-    if "virials" in system.data:
-        np.testing.assert_array_equal(system["virials"], saved["virials"])
-    print(path, saved.get_nframes(), "frames", saved.get_natoms(), "atoms")
+print(saved.get_nframes(), "frames", saved.get_natoms(), "atoms")
 PY
 ```
 
-`set_size` limits the frames per storage block. For HDF5 each system is a group, each `set.*` a subgroup and each array a dataset with the NPY filename. Use `"systems": ["converted/systems.hdf5#/train"]` to select that group. Quote the complete path in shell commands. Check both outputs below with your element names after `-t`.
+For an unlabeled trajectory, use `dpdata.System` for both reads and select
+the matching input format, for example `dpdata.System("POSCAR", fmt="vasp/poscar")`.
+Keep label files absent. The `set_size` argument limits each storage
+block to 2,000 frames. Verify frame order against the original records.
+Check any model-specific inputs separately. For example, match each
+electronic state to its frame and write the pairs to `charge_spin.npy`
+in every set.
+
+For HDF5 systems or external LMDB records, follow the conversion guide.
 
 ```sh
-dp neighbor-stat -s converted/train -r 3 -t O H
-dp neighbor-stat -s 'converted/systems.hdf5#/train' -r 3 -t O H
+dp skills read deepmd-data references/conversion.md
 ```
-
-The two minimum distances and neighbor counts should agree. `dp neighbor-stat` checks geometry only. A converter may omit fields or reorder atoms. For electronic states, match the pairs to the converted frame order. Write `charge_spin.npy` as a file in every NPY set and a dataset in every HDF5 set. Read back each copy and compare the pairs and frame order with the original records.
 
 ## Vary the composition or the number of atoms
 
 For a mixed-type model such as DPA4.5, choose one of the following arrangements.
 
 - Keep ordinary NPY systems separate and use `"batch_size": "mixed:4"` to sample four frames across systems. Use one boundary condition within the mixed batch. This option counts frames.
-- Within one NPY system use a common number `N` of atom slots, `N` zeros in `type.raw` and all element names in `type_map.raw`. In **every** set store the actual zero-based types as `real_atom_types.npy` with shape `(F, N)`. Mark unused slots with `-1` and fill their positions and atomic labels with zeros. Use the same layout for every NPY or HDF5 system in one sampling group. Separate groups can use different layouts.
+- Within one NPY system use a common number `N` of atom slots, `N` zeros in `type.raw` and all element names in `type_map.raw`. In **every** set store the actual zero-based types as `real_atom_types.npy` with shape `(F, N)`. Mark unused slots with `-1` and fill their positions and atomic labels with zeros. Use the same layout for every NPY system in one sampling group. Separate groups can use different layouts.
 - For records of different lengths in LMDB, use `"batch_size": "mix:256"` for an atom budget.
 
 Store water and H₂ in three slots in a fresh `mixed/` directory. The padded position duplicates the first H position. The neighbor search must exclude it.

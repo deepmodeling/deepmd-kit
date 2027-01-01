@@ -22,11 +22,6 @@ from deepmd.files import (
     case_sensitive,
     file_identity,
 )
-from deepmd.files.paths import (
-    DPH5Path,
-    DPOSPath,
-    DPPath,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -38,20 +33,30 @@ if TYPE_CHECKING:
 DatasetFormat = Literal["deepmd", "lmdb"]
 
 
-def read_system_list(datafile: str) -> list[str]:
+def _reject_container(path: Path) -> None:
+    container, separator, _ = str(path).partition("#")
+    if path.is_file() or (separator and Path(container).is_file()):
+        raise ValueError(
+            f"Expected an NPY or LMDB directory, got {path}. "
+            "Convert file-based datasets before use."
+        )
+
+
+def read_system_list(datafile: str, *, base: str | Path = ".") -> list[str]:
     """Read nonempty paths in file order, preserving repeated entries."""
     with Path(datafile).open(encoding="utf-8") as stream:
         systems = [path for line in stream if (path := line.strip())]
     if not systems:
         raise RuntimeError(f"No system paths found in {datafile!r}.")
+    for system in systems:
+        path = Path(base) / system
+        if not path.is_dir():
+            _reject_container(path)
     return systems
 
 
 def is_lmdb(systems: str) -> bool:
     """Return whether a path identifies an LMDB dataset."""
-    # A group inside an HDF5 file may itself have a .lmdb suffix.
-    if "#" in systems and not Path(systems).is_dir():
-        return False
     return systems.endswith(".lmdb") or Path(systems, "data.mdb").is_file()
 
 
@@ -112,8 +117,7 @@ def system_files(
 ) -> Iterator[Path]:
     """Yield files protected from writes for the selected dataset paths.
 
-    HDF5 groups share the entire container. Creating a marker, a set or an
-    array column also changes the input. Only existing outputs can be hard
+    Creating a marker, a set or an array column also changes the input. Only existing outputs can be hard
     links, so new destinations need no per-column metadata lookups.
     """
     sources = dict.fromkeys(
@@ -142,7 +146,7 @@ def system_files(
         system = source.path
         path = Path(system)
         if not path.is_dir():
-            yield Path(system.partition("#")[0])
+            yield path
         elif is_lmdb(system):
             yield path / "data.mdb"
             yield path / "lock.mdb"
@@ -163,20 +167,9 @@ def _inside_lmdb(path: Path, root: Path) -> bool:
     return False
 
 
-def _system_candidates(root: DPPath, patterns: list[str] | None) -> Iterator[DPPath]:
-    """Visit matching directories and groups, preserving source traversal order."""
-    searches = ["*"] if patterns is None else patterns
-    if isinstance(root, DPH5Path):
-        # One traversal supplies all patterns. Only groups with a type marker
-        # need an HDF5 lookup to distinguish a dataset from a nested group.
-        keys = root.descendant_names()
-        marked = {key.rsplit("/", 1)[0] for key in keys if key.endswith("/type.raw")}
-        groups = [key for key in keys if key in marked]
-        for pattern in searches:
-            yield from root.match_names(groups, "**/" + pattern)
-    else:
-        for pattern in searches:
-            yield from root.rglob(pattern)
+def _system_candidates(root: Path, patterns: list[str] | None) -> Iterator[Path]:
+    for pattern in ("*",) if patterns is None else patterns:
+        yield from root.rglob(pattern)
     if patterns is None:
         yield root
 
@@ -187,46 +180,29 @@ def expand_sys_str(
     formats: tuple[DatasetFormat, ...] = ("deepmd",),
     patterns: list[str] | None = None,
 ) -> list[str]:
-    """Discover data systems beneath one directory or HDF5 container.
+    """Discover NPY systems and LMDB databases in traversal order.
 
-    Parameters
-    ----------
-    root_dir : str or Path
-        A data system, a parent directory, or a DeePMD HDF5 path.
-    formats : tuple of str
-        Accepted leaf formats. ``deepmd`` recognizes ``type.raw`` in NPY
-        directories and HDF5 groups; ``lmdb`` recognizes LMDB directories.
-    patterns : list of str, optional
-        Recursive glob patterns selecting system paths. A directly supplied
-        LMDB dataset is terminal and does not require a glob match.
-
-    Returns
-    -------
-    list[str]
-        Discovered system paths. Unpatterned DeePMD traversal retains its
-        established order, with the root system last. Overlapping patterns
-        include each matched path once.
+    An explicit database is terminal even when the patterns exclude it.
+    Overlapping patterns keep the first occurrence within a root. With no
+    patterns, a root system follows its descendants.
     """
-    root_name = str(root_dir)
-    if is_lmdb(root_name):
-        return [root_name] if "lmdb" in formats else []
+    root = Path(root_dir)
+    if not root.is_dir():
+        _reject_container(root)
+        if not is_lmdb(str(root)):
+            raise FileNotFoundError(f"Dataset directory {root} does not exist")
+    if is_lmdb(str(root)):
+        return [str(root)] if "lmdb" in formats else []
 
-    root = DPPath(root_name)
-    systems: dict[str, None] = {}
-    for candidate in _system_candidates(root, patterns):
-        name = str(candidate)
-        if isinstance(candidate, DPOSPath):
-            path = candidate.path
-            if not candidate.is_dir():
-                continue
-            if path != root.path and _inside_lmdb(path, root.path):
-                continue
-            if is_lmdb(name):
-                if "lmdb" in formats:
-                    systems[name] = None
-                continue
-        if "deepmd" in formats and (candidate / "type.raw").is_file():
-            systems[name] = None
+    systems = {}
+    for path in _system_candidates(root, patterns):
+        if not path.is_dir() or (path != root and _inside_lmdb(path, root)):
+            continue
+        if is_lmdb(str(path)):
+            if "lmdb" in formats:
+                systems[str(path)] = None
+        elif "deepmd" in formats and (path / "type.raw").is_file():
+            systems[str(path)] = None
     return list(systems)
 
 

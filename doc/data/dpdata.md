@@ -7,19 +7,11 @@ your data.
 
 ## Inspect one VASP frame
 
-Install dpdata in the environment where you run DeePMD-kit. From the root
-of a fresh source checkout, convert `examples/datasets/vasp/OUTCAR`.
-
-```sh
-python -m pip install dpdata
-cd examples
-python training/conversion/convert.py
+```{include} ../../examples/training/conversion/README.md
+---
+start-after: '# Convert a VASP calculation'
+---
 ```
-
-The script writes the same frame to a NumPy directory and an HDF5 group.
-It reads back both systems and checks their element tables, atom order,
-geometry and labels against the VASP calculation. Each output should report
-one frame with six atoms. Choose a fresh destination for another conversion.
 
 ```{literalinclude} ../../examples/training/conversion/convert.py
 ---
@@ -28,19 +20,9 @@ start-at: from pathlib
 ---
 ```
 
-From the same directory, check that DeePMD-kit sees the same neighbors
-within 3 Å in both systems. Quote the HDF5 path to keep the group name
-with the file.
-
-```sh
-dp neighbor-stat -s converted/water -r 3 -t O H
-dp neighbor-stat -s 'converted/water.hdf5#/H2O' -r 3 -t O H
-```
-
-Expect a minimum distance of about 1.0065 Å and maximum neighbor counts
-of 1 O and 2 H. If the counts change order, compare `type_map.raw` with the
-order after `-t`. If the minimum distance is implausible, check coordinate
-units, duplicate atoms and the cell before training.
+If the counts change order, compare `type_map.raw` with the order after
+`-t`. If the minimum distance is implausible, check coordinate units,
+duplicate atoms and the cell before training.
 
 ## Split a trajectory
 

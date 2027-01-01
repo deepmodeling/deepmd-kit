@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Set-local column reads and layout conversion for NumPy and HDF5 sources."""
+"""Set-local column reads and layout conversion for NPY systems."""
 
 import sys
 from collections.abc import (
@@ -10,7 +10,6 @@ from dataclasses import (
     field,
 )
 from functools import (
-    cached_property,
     lru_cache,
 )
 from pathlib import (
@@ -23,7 +22,6 @@ from weakref import (
     ref,
 )
 
-import h5py
 import numpy as np
 
 from deepmd.data.fields import (
@@ -37,7 +35,6 @@ from deepmd.dpmodel.charge_state import (
     check_charge_state_layout,
 )
 from deepmd.files.paths import (
-    DPH5Path,
     DPPath,
 )
 from deepmd.numeric import (
@@ -64,9 +61,7 @@ def _mmap(path: Path, device: int, inode: int, mtime_ns: int) -> np.memmap:
     return np.load(path, mmap_mode="r")
 
 
-def _array(path: DPPath) -> np.memmap | h5py.Dataset:
-    if isinstance(path, DPH5Path):
-        return path.dataset()
+def _array(path: DPPath) -> np.memmap:
     name = Path(str(path)).absolute()
     # Replacing a column can preserve its modification time.
     info = name.stat()
@@ -76,11 +71,8 @@ def _array(path: DPPath) -> np.memmap | h5py.Dataset:
 def frame_count(directory: DPPath) -> int:
     """Read only the coordinate header, including the flat one-frame format."""
     path = directory / "coord.npy"
-    if isinstance(path, DPH5Path):
-        shape = _array(path).shape
-    else:
-        # Counting systems must not keep a descriptor open for each set.
-        shape = np.load(str(path), mmap_mode="r").shape
+    # Counting systems must not keep a descriptor open for each set.
+    shape = np.load(str(path), mmap_mode="r").shape
     return shape[0] if len(shape) > 1 else 1
 
 
@@ -119,7 +111,7 @@ def grid_extent(
     return frame_point_count(shape[1:], ndof, path)
 
 
-Column = tuple[DPPath, np.memmap | h5py.Dataset]
+Column = tuple[DPPath, np.memmap]
 
 
 @dataclass
@@ -130,9 +122,7 @@ class SetColumns:
     nframes: int
     names: dict[str, tuple[str, ...]]
     _paths: dict[str, DPPath | None] = field(default_factory=dict, init=False)
-    _arrays: dict[str, ref[np.memmap] | h5py.Dataset] = field(
-        default_factory=dict, init=False
-    )
+    _arrays: dict[str, ref[np.memmap]] = field(default_factory=dict, init=False)
 
     def column(self, key: str, must: bool) -> Column | None:
         if key not in self._paths:
@@ -141,23 +131,17 @@ class SetColumns:
         if path is None:
             return None
         cached = self._arrays.get(key)
-        array = cached() if isinstance(cached, ref) else cached
+        array = cached() if cached is not None else None
         if array is None:
-            # An HDF5 dataset borrows the path's shared file. A NumPy mapping
-            # owns a descriptor and must be releasable on LRU eviction.
+            # A mapping must release its file descriptor on LRU eviction.
             array = _array(path)
-            self._arrays[key] = ref(array) if isinstance(array, np.memmap) else array
+            self._arrays[key] = ref(array)
         return path, array
 
 
 @dataclass(frozen=True)
 class SetRows:
-    """One selection shared by every column of a set.
-
-    NumPy can gather arbitrary source rows directly. HDF5 requires increasing
-    unique indices. The inverse permutation restores all sampled occurrences,
-    including repeated rows, after one read of each requested column.
-    """
+    """One selection shared by every column of a set."""
 
     source: SetColumns
     rows: np.ndarray | None = None
@@ -166,21 +150,7 @@ class SetRows:
     def count(self) -> int:
         return self.source.nframes if self.rows is None else len(self.rows)
 
-    @cached_property
-    def _hdf5_selection(self) -> tuple[slice | np.ndarray, np.ndarray | None]:
-        rows = self.rows
-        if rows is None:
-            return slice(None), None
-        if not len(rows):
-            return slice(0), None
-        if len(rows) == 1 or np.all(np.diff(rows) == 1):
-            return slice(rows[0], rows[-1] + 1), None
-        unique, inverse = np.unique(rows, return_inverse=True)
-        if unique[-1] - unique[0] == len(unique) - 1:
-            return slice(unique[0], unique[-1] + 1), inverse
-        return unique, inverse
-
-    def read(self, array: np.memmap | h5py.Dataset) -> np.ndarray:
+    def read(self, array: np.memmap) -> np.ndarray:
         """Read the selected frames before dtype conversion or reordering."""
         if self.rows is None:
             return array[...]
@@ -189,18 +159,8 @@ class SetRows:
             return array[...].reshape(1, -1)[self.rows]
         if array.ndim == 1 and array.size != self.source.nframes:
             # Flat Cartesian matrices span consecutive scalar entries.
-            width = array.size // self.source.nframes
-            if isinstance(array, np.memmap):
-                return array.reshape(self.source.nframes, width)[self.rows]
-            result = np.empty((len(self.rows), width), dtype=array.dtype)
-            for row, source in enumerate(self.rows):
-                result[row] = array[source * width : (source + 1) * width]
-            return result
-        if isinstance(array, np.memmap):
-            return array[self.rows]
-        selection, inverse = self._hdf5_selection
-        values = array[selection]
-        return values if inverse is None else values[inverse]
+            return array.reshape(self.source.nframes, -1)[self.rows]
+        return array[self.rows]
 
     def atom_types(self, natoms: int) -> np.ndarray:
         """Read the real types of just the selected mixed-type frames."""
@@ -213,7 +173,7 @@ class SetRows:
     def _check_shape(
         self,
         path: DPPath,
-        array: np.memmap | h5py.Dataset,
+        array: np.memmap,
         widths: tuple[int, ...],
     ) -> None:
         if (

@@ -20,9 +20,7 @@ To evaluate the NumPy and LMDB systems under `held_out`, run
 dp test -m selected.pt -s held_out -n 0
 ```
 
-Directory searches skip HDF5 files. Select a file or group explicitly,
-for example `-s 'converted/water.hdf5#/H2O'`. To combine formats, list
-each system, including its HDF5 group if applicable, in `systems.txt`
+To combine formats, list one system path per line in `systems.txt`
 and use `-f systems.txt`. Compare the reported paths and frame counts
 with your list.
 
@@ -49,7 +47,7 @@ Use one data source per command. The default `-n 0` evaluates all frames.
 A positive `-n` limits each system or, in LMDB, each group of frames
 with the same number of atom slots, including padding.
 For a reproducible sample add `--shuffle-test --rand-seed 7`.
-For NPY and HDF5, shuffling applies `numb_copy` before selection.
+For NPY, shuffling applies `numb_copy` before selection.
 Omit shuffling when matching details to stored frames.
 
 | Option                    | Data source                                                                                                |

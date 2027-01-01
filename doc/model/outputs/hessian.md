@@ -21,7 +21,7 @@ Use the same atom order as `coord` on **both** axes. A packed triangle or
 a mass-weighted dynamical matrix has different semantics.
 
 For full-matrix training, store `set.*/hessian.npy` with shape
-`(nframes, d * d)` for unpadded NumPy or HDF5 frames. In a [mixed-type
+`(nframes, d * d)` for unpadded NPY frames. In a [mixed-type
 system](../../data/system.md#mixed-type) with padding, allocate three rows
 and columns per atom slot and fill the padded rows and columns with zeros.
 Retain both axes for every real atom, including types excluded by the model.

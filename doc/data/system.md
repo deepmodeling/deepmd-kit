@@ -13,9 +13,9 @@ For example, `0 1 1` with `O H` in `type_map.raw` describes one oxygen followed
 by two hydrogens. Keep this order in coordinates, forces and every other
 atomic array. If the model's `type_map` is `["H", "O"]`, the reader uses the
 names to map those atoms to `1 0 0`. Without `type_map.raw` the integers
-must already index the model's type map. For NumPy and HDF5 systems, include
-every name in `type_map.raw` in the model's type map, even if no atom in
-the system uses that name.
+must already index the model's type map. Keep the complete source table in
+`type_map.raw`, including entries unused by this system. Check that the
+model covers the elements in the selected frames.
 
 For a periodic system, store a nonsingular cell in `box.npy` for every
 frame. The three rows give the cell vectors in Å. Use Cartesian coordinates
@@ -40,7 +40,7 @@ matrix, store xx, xy, xz, yx, yy, yz, zx, zy, zz.
 | `charge_spin.npy` | `(F, 2)`   | Total charge in elementary charge units, followed by spin multiplicity      |
 | `numb_copy.npy`   | `(F,)`     | Optional nonnegative integer copy count per frame, default 1                |
 
-For NumPy and HDF5, training, full validation and `dp test --shuffle-test`
+For NPY, training, full validation and `dp test --shuffle-test`
 apply `numb_copy` before selecting frames. For example, `[2, 0]` includes
 the first frame twice and omits the second. Unshuffled `dp test` visits
 each stored frame once when no limit is set. Omit `numb_copy` on a
@@ -98,7 +98,7 @@ Use zeros in its coordinates and atomic labels. Only real atoms contribute
 to the energy and force errors. A force loss averaged over all real force
 components gives a frame with more atoms proportionally more weight.
 
-In each training or validation group, NumPy and HDF5 systems must
+In each training or validation group, NPY systems must
 either all use `real_atom_types.npy` in every set or all omit it.
 To draw four frames in one batch, choosing a system independently for
 each frame, set [the batch size](../train/training-advanced.md#choose-batches)

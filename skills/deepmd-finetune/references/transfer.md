@@ -99,9 +99,7 @@ biases even in the default mode. For example, to increase a stored
 −8 eV bias by 0.1 eV, use −7.9 eV for that element. This operation
 requires no data and preserves input normalization.
 
-To fit biases from data, use labeled NPY systems or HDF5 groups.
-For LMDB data, supply the calibration frames in one of those formats.
-Run this example in `water/finetune`.
+Run this example with labeled NPY data in `water/finetune`.
 
 ```bash
 dp test -m ../model.ckpt-2.pt -s datasets/water/tiny -n 0 &&

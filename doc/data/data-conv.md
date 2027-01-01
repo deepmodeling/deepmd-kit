@@ -1,10 +1,11 @@
 # Choose a storage format
 
-Use a NumPy directory to inspect individual fields, an HDF5 group to
-keep several systems in one file, or an LMDB database for frame records
-of different sizes. In `training.training_data.systems` and
-`training.validation_data.systems`, use a path or a list of paths relative
-to the directory where you launch `dp train`.
+Use a DeePMD NumPy (NPY) directory to inspect individual fields or a
+DeePMD LMDB database for frame records of different sizes. Both formats
+can be used directly. [Convert HDF5 datasets and other LMDB schemas](conversion.md)
+before selecting the data. In `training.training_data.systems` and
+`training.validation_data.systems`, give a path or a list of paths relative
+to the directory where you launch the command.
 
 ## NumPy
 
@@ -29,49 +30,14 @@ For the six-atom frame above, `coord.npy` and `force.npy` each have shape
 `(1, 18)`. Check the [array conventions](system.md) before adding
 `set.001` or further fields.
 
-## HDF5
+## Import calculations and raw text
 
-Use the same names as for NumPy. Each system is an HDF5 group, each set
-a subgroup, and each file a dataset. Use `#` to join the filename to an
-absolute group path. The following training-data entry selects the
-`/H2O` group from the [converted file](dpdata.md).
-
-```json
-{
-  "systems": [
-    "converted/water.hdf5#/H2O"
-  ],
-  "batch_size": 1
-}
+```{include} ../../skills/deepmd-data/references/arrays.md
+---
+start-after: '## Import calculations with dpdata'
+end-before: '## Vary the composition'
+---
 ```
-
-The atom types are in `/H2O/type.raw` and the forces in
-`/H2O/set.000/force.npy`. Directory searches skip HDF5 files. Specify
-`converted/water.hdf5` to search the whole file or select a group as
-above to keep training and validation data separate. For commands with
-`-f systems.txt`, list one system per line, including the group path
-for each HDF5 system.
-
-## Raw text
-
-Convert raw text before training. Keep the system files `type.raw`,
-`type_map.raw` and, for isolated systems, `nopbc` at the root. Put one
-line per frame in each field file, for example `coord.raw`, `box.raw`,
-`energy.raw`, `force.raw` and `virial.raw`. Use the same order, frame count
-and units in every field. Each line of `force.raw` has three entries per
-atom, so two atoms have six entries.
-
-With [dpdata](dpdata.md) installed, run this from the parent of a labeled
-`raw_system` directory. Choose an unused output path.
-
-```python
-import dpdata
-
-system = dpdata.LabeledSystem("raw_system", fmt="deepmd/raw")
-system.to("deepmd/npy", "npy_system", set_size=2000)
-```
-
-Use `npy_system` as the system path. Each set holds at most 2,000 frames.
 
 ## LMDB
 
@@ -145,22 +111,18 @@ The index can change how frames are grouped into training batches and
 the number of updates per epoch. A read-only filter can keep the original
 keys and index.
 
-### Filter or merge records
+### Merge training databases for storage
 
-Merge only sources with matching element names, type order and boundary
-conditions. If all sources omit `type_map`, use `system_info.natoms`
-to declare the same number of types in each database. Any recorded
-`atom_names` must agree. Frames with missing or
-all-zero cells are nonperiodic. A missing frame key in a partially
-readable source triggers a warning and that frame is skipped.
+```{include} ../../skills/deepmd-data/references/lmdb.md
+---
+start-after: '## Merge training databases for storage'
+end-before: '## Optional label index'
+---
+```
 
-Before publishing the result, the merger checks geometry, array
-encoding and the numeric types of energy, force and virial labels.
-It leaves task-specific label shapes to the model. Read the required labels
-with the target model before training on the merged database.
-
-When writing a filtered or merged database, number the frames consecutively
-from zero. Rebuild `nframes`, `frame_nlocs` and any `frame_system_ids` in
-output order. Give each source system a distinct ID for
+The merger checks geometry, array encoding and the numeric types of
+energy, force and virial labels. Check task-specific label shapes with
+the target model. When filtering records yourself, rebuild `nframes`,
+`frame_nlocs` and any `frame_system_ids` in output order for
 [per-system sampling](../train/training-advanced.md#control-how-often-a-system-contributes).
 Rebuild or omit `label_availability`.

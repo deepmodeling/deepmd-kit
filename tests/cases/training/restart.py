@@ -47,7 +47,7 @@ from ..models.dpa4c import (
 )
 
 
-def _write_directory(path: Path, *, group: str = "") -> None:
+def _write_directory(path: Path) -> None:
     rng = np.random.RandomState(24)
     sets = [
         {
@@ -58,7 +58,7 @@ def _write_directory(path: Path, *, group: str = "") -> None:
         }
         for index in range(2)
     ]
-    write_system(path, np.array([0, 1, 1]), sets, type_map=["O", "H"], group=group)
+    write_system(path, np.array([0, 1, 1]), sets, type_map=["O", "H"])
 
 
 def _write_lmdb(

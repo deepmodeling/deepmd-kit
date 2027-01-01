@@ -1,6 +1,6 @@
 # Write and verify an LMDB dataset
 
-Use one LMDB directory per data split and boundary condition. Each record describes a single frame, so records can have different numbers of atoms. Point `systems` at the directory containing `data.mdb`. Keep the type names and units consistent with your NPY systems.
+Use one LMDB directory per data split and boundary condition. Each record describes a single frame, so records can have different numbers of atoms. Point `systems` at the directory containing `data.mdb`. Keep the type names and units consistent with your NPY systems. For other record formats, see `dp skills read deepmd-data references/conversion.md`.
 
 ## Record layout
 
@@ -18,7 +18,7 @@ Each record is a MessagePack mapping. Store arrays as a mapping of `type` (NumPy
 | `forces`      | `(N, 3)` | Forces in eV/Å                                                              |
 | `virials`     | `(3, 3)` | Total virial in eV                                                          |
 
-Use the same atom order for all per-atom fields. For isolated molecules the absence of `cells` specifies the boundary. The `nopbc` file belongs to the NPY system. Do not put periodic and isolated frames in one database, since evaluation determines periodicity for the database from a sampled cell.
+Use the same atom order for all per-atom fields. For isolated molecules the absence of `cells` specifies the boundary. The `nopbc` file belongs to the NPY system. Do not put periodic and isolated frames in one database, since a database has one boundary condition.
 
 ## Convert isolated NPY systems
 
@@ -124,6 +124,37 @@ A positive integer `batch_size` draws that many frames of a common stored width,
 For a variable-size database, `dp test` groups frames by stored width, including padding. Only real atoms count toward the per-atom energy error. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
 
 For custom `auto_prob` blocks, put the database in its own group. Record one system index per frame in `frame_system_ids` in the metadata. If omitted, all frames belong to one system. Choose nonoverlapping ranges of original system indices, then give each nonempty block positive weight after filtering. Each retained frame outside those ranges appears once per pass before distributed padding.
+
+## Merge training databases for storage
+
+Training can use separate databases directly. To archive two converted
+training shards in one database, run this beside `first.lmdb` and
+`second.lmdb`. The example creates a fresh `archive/` directory. Keep
+validation and test records separate.
+
+```sh
+python - <<'PY'
+from pathlib import Path
+from deepmd.data.lmdb import merge_lmdb
+
+Path("archive").mkdir()
+merge_lmdb(["first.lmdb", "second.lmdb"], "archive/train.lmdb")
+PY
+```
+
+Match boundary conditions and the complete ordered type maps. If both
+sources omit `type_map`, check that their numbering agrees and supply
+the same number of types through `system_info.natoms`. Check any
+`atom_names` too. The merger copies records in source order without
+remapping atoms. A missing key triggers a warning and is skipped. A
+nonempty source with no readable keys stops the merge.
+
+Check the output count against the records actually copied. The merger
+renumbers frames from zero, offsets system IDs across sources and retains
+a label index only when all inputs provide one. Without system IDs, an
+entire source counts as one system. The original assignments cannot be
+recovered. Recheck sampling probabilities and statistics budgets before
+using a merged database for training.
 
 ## Optional label index
 

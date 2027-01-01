@@ -37,8 +37,8 @@ from ....cases.data.columns import (
 pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
-@pytest.mark.parametrize("name", ["data.h5", "data"])
-def test_relative_readers_hold_distinct_files(tmp_path: Path, name: str) -> None:
+def test_relative_readers_hold_distinct_files(tmp_path: Path) -> None:
+    name = "data"
     readers = []
     for index in (1, 2):
         root = tmp_path / str(index)
@@ -51,14 +51,12 @@ def test_relative_readers_hold_distinct_files(tmp_path: Path, name: str) -> None
             readers.append(DeepmdData(name))
     assert [reader.get_test()["coord"][0, 0] for reader in readers] == [1, 2]
     assert readers[0].system_path.path == str(tmp_path / "1" / name)
-    separator = "#/" if name.endswith(".h5") else "/"
-    assert readers[0].state_dict()["identity"]["sets"] == [f"{name}{separator}set.000"]
+    assert readers[0].state_dict()["identity"]["sets"] == [f"{name}/set.000"]
 
 
-@pytest.mark.parametrize("name", ["data.h5", "data"])
-def test_only_directories_and_groups_are_sets(tmp_path: Path, name: str) -> None:
+def test_only_directories_are_sets(tmp_path: Path) -> None:
     path = write_system(
-        tmp_path / name,
+        tmp_path / "data",
         np.array([0]),
         [{"coord": np.ones((1, 3)), "box": np.eye(3)}],
     )
@@ -67,7 +65,7 @@ def test_only_directories_and_groups_are_sets(tmp_path: Path, name: str) -> None
     (root / "archive.000").save_numpy(np.zeros(1))
     (root / "incomplete.000").mkdir()
     np.testing.assert_array_equal(DeepmdData(path).get_batch(1)["coord"], 1)
-    with pytest.raises(FileNotFoundError, match=r"directories or groups.*archive"):
+    with pytest.raises(FileNotFoundError, match=r"directories.*archive"):
         DeepmdData(path, set_prefix="archive")
     with pytest.raises((FileNotFoundError, KeyError), match=r"coord\.npy"):
         DeepmdData(path, set_prefix="incomplete")
@@ -123,10 +121,9 @@ def test_cached_numpy_set_applies_copy_weights_once(tmp_path: Path) -> None:
         np.testing.assert_array_equal(np.sort(batch["coord"][:, 0]), [0, 0, 1])
 
 
-@pytest.mark.parametrize("hdf5", [False, True])
 @pytest.mark.parametrize("shuffle", [False, True])
 def test_labels_follow_source_frames(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hdf5: bool, shuffle: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shuffle: bool
 ) -> None:
     """Copy weights, shuffling and truncation apply equally to every label."""
     sets = []
@@ -148,9 +145,7 @@ def test_labels_follow_source_frames(
             columns["hessian"] = matrices[frames]
         sets.append(columns)
     sets[0]["numb_copy"] = np.array([1, 2])
-    path = write_system(
-        tmp_path / "system.h5" if hdf5 else tmp_path, np.array([1, 0]), sets
-    )
+    path = write_system(tmp_path, np.array([1, 0]), sets)
 
     monkeypatch.setattr(sampling_rng, "shuffle", np.random.RandomState(1).shuffle)
     data = DeepmdData(str(path), shuffle_test=shuffle)
@@ -213,12 +208,9 @@ def test_labels_follow_source_frames(
                 assert "hessian" not in chunk
 
 
-@pytest.mark.parametrize("name", ["system", "system.h5"])
-def test_duplicate_source_elements_cannot_collapse_type_indices(
-    tmp_path: Path, name: str
-) -> None:
+def test_duplicate_source_elements_cannot_collapse_type_indices(tmp_path: Path) -> None:
     path = write_system(
-        tmp_path / name,
+        tmp_path / "system",
         np.array([0, 1]),
         [{"coord": np.zeros((1, 6)), "box": np.eye(3).reshape(1, 9)}],
         type_map=["O", "O"],
@@ -241,10 +233,8 @@ def test_hessian_frame_count_before_slicing(tmp_path: Path) -> None:
         next(data.iter_test(chunk_atoms=36, numb_test=1))
 
 
-@pytest.mark.parametrize("hdf5", [False, True])
-def test_uniform_numpy_counts_whole_system_batches(tmp_path: Path, hdf5: bool) -> None:
+def test_uniform_numpy_counts_whole_system_batches(tmp_path: Path) -> None:
     paths = []
-    container = tmp_path / "systems.h5"
     for index, sizes in enumerate(((1, 5), (2, 8))):
         sets = [
             {
@@ -255,10 +245,9 @@ def test_uniform_numpy_counts_whole_system_batches(tmp_path: Path, hdf5: bool) -
         ]
         paths.append(
             write_system(
-                container if hdf5 else tmp_path,
+                tmp_path / f"system_{index}",
                 np.array([0]),
                 sets,
-                group=f"system_{index}",
             )
         )
     data = DeepmdDataSystem(paths, [3, 5], auto_prob_style="prob_uniform")
@@ -421,7 +410,7 @@ def test_data_system_imports_without_torch() -> None:
             sys.executable,
             "-c",
             "import sys; from deepmd.data.array.system import DeepmdDataSystem; "
-            "assert 'torch' not in sys.modules",
+            "assert 'torch' not in sys.modules and 'h5py' not in sys.modules",
         ],
         check=True,
     )

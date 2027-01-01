@@ -335,22 +335,21 @@ def test_dpa4_frozen_and_direct_graph_embeddings(
 
 @pytest.mark.usefixtures("isolated_logging")
 def test_feature_files_preserve_inputs(dpa4_models: dict, tmp_path: Path) -> None:
-    """HDF5 group paths and descriptor targets retain the original files."""
-    container = tmp_path / "sample.h5"
-    with h5py.File(container, "w") as stream:
-        stream["water/type.raw"] = [0, 1]
+    """Protect NPY files and the manifest even through output aliases."""
+    system = tmp_path / "water"
+    system.mkdir()
+    source = system / "type.raw"
+    source.write_text("0 1\n")
     manifest = tmp_path / "systems.txt"
-    manifest.write_text(f"{container}#/water\n")
+    manifest.write_text(f"{system}\n")
     options = ["-m", dpa4_models["torch"], "-f", str(manifest)]
-    with pytest.raises(ValueError, match="conflicts with input"):
-        main(["embed", *options, "-o", str(container)])
-    with h5py.File(container, "r") as stream:
-        np.testing.assert_array_equal(stream["water/type.raw"], [0, 1])
-    target = tmp_path / "water.npy"
-    target.hardlink_to(manifest)
-    with pytest.raises(ValueError, match="conflicts with input"):
-        main(["eval-desc", *options, "-o", str(tmp_path)])
-    assert manifest.read_text() == f"{container}#/water\n"
+    alias = tmp_path / "embedding.h5"
+    alias.hardlink_to(manifest)
+    for target in (source, alias):
+        with pytest.raises(ValueError, match="conflicts with input"):
+            main(["embed", *options, "-o", str(target)])
+    assert source.read_text() == "0 1\n"
+    assert manifest.read_text() == f"{system}\n"
 
 
 @pytest.mark.usefixtures("isolated_logging")

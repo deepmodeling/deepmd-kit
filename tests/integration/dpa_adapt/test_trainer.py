@@ -151,6 +151,35 @@ def test_conditions_per_set(systems_npy: list[str]) -> None:
     assert config["model"]["fitting_net"]["numb_fparam"] == 2
 
 
+@pytest.mark.cpu_ci
+def test_conditions_across_npy_sources(tmp_path: Path) -> None:
+    """Expand a glob across systems while retaining a literal validation path."""
+    from .systems import (
+        write_system,
+    )
+
+    # A sibling file cannot change the meaning of a directory pattern.
+    (tmp_path / "samples").touch()
+    first = write_system(tmp_path / "samples#0", fparam=np.ones((3, 1)))
+    second = write_system(tmp_path / "samples#1", nframes=2)
+    valid = write_system(tmp_path / "valid[0]", fparam=np.zeros((3, 1)))
+    trainer = DPATrainer(
+        train_systems=str(tmp_path / "samples#[01]"),
+        valid_systems=[valid],
+        type_map=["H", "O"],
+        fparam_dim=1,
+    )
+    with pytest.raises(
+        DPADataError, match=r"samples#1/set\.000/fparam\.npy is missing"
+    ):
+        trainer._build_config()
+
+    np.save(second / "set.000/fparam.npy", np.zeros((2, 1)))
+    _, selected = trainer._build_config()
+    assert selected["training_data"] == [str(first), str(second)]
+    assert selected["validation_data"] == [str(valid)]
+
+
 def test_joint_conditions(pretrained: str, systems_npy: list[str]) -> None:
     tuner = MFTFineTuner("model.pt", property_name="gap", fparam_dim=3)
     with pytest.raises(DPADataError, match="is missing"):

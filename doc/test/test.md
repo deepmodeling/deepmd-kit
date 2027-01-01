@@ -24,7 +24,7 @@ Use one data source per command. Supply the [input fields](../inference/python.m
 | `--train-data quickstart/dpa4c.json`            | Training systems from a configuration                     |
 | `--valid-data` followed by a configuration path | Validation systems from a configuration that defines them |
 
-A directory search finds NumPy and LMDB systems. For [HDF5](../data/data-conv.md#hdf5), pass the file or group explicitly, for example `-s 'converted/water.hdf5#/H2O'`. List individual paths in `systems.txt` to combine formats. Check the reported paths and frame counts against your selection.
+A directory search finds NumPy and LMDB systems. [Convert HDF5 systems](../data/conversion.md) first. List individual paths in `systems.txt` to combine formats. Check the reported paths and frame counts against your selection.
 
 Run configuration-based tests from the same working directory as `dp train`. The configuration supplies paths. Batch filters such as `"filter:128"` and sampling probabilities do not apply. When comparing with [full validation](../train/tensorboard.md#select-a-checkpoint-using-the-full-validation-set), check the frame selection and energy definition. Even with `--valid-data`, `dp test` uses the ordinary model energy and ignores the loss's [atomic coefficients](../model/outputs/energy.md#weighted-sums-of-atomic-energies).
 
@@ -32,7 +32,7 @@ Omit `-n` or use `-n 0` to test all frames. A positive limit applies per system.
 
 For example, two LMDB frames with energy and force labels and types `[0, 1, -1]` and `[0, 1, 1]` both have three slots. In that order, `-n 1 -d sample` writes one energy row and three force rows for the first frame. Only the first two atoms count toward the force error. The energy error per atom uses a divisor of two.
 
-Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. For NumPy and HDF5, shuffling also applies the [frame copy counts](../data/system.md#inputs-and-labels). Keep periodic and nonperiodic data in separate systems.
+Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. For NPY, shuffling also applies the [frame copy counts](../data/system.md#inputs-and-labels). Keep periodic and nonperiodic data in separate systems.
 
 For a [multi-task model](../train/multi-task-training.md), use `--task` with the checkpoint task name or alias. With a multi-task training or validation configuration, use `--data-task` to select a different data task. If omitted, the data selection follows `--task`. A single-head export already fixes the model task, so only the data need selection.
 

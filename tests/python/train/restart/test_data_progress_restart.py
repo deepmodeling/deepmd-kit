@@ -14,7 +14,6 @@ from pathlib import (
     Path,
 )
 from shutil import (
-    copyfile,
     copytree,
 )
 from unittest.mock import (
@@ -495,7 +494,7 @@ def test_progress_omission_during_restart_init_and_finetune(
     assert "training.reset_data_progress is true" not in caplog.text
 
 
-@pytest.mark.parametrize("mode", ["directory", "hdf5", "lmdb"])
+@pytest.mark.parametrize("mode", ["directory", "lmdb"])
 def test_relocated_restart_can_reset_only_data_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -508,15 +507,11 @@ def test_relocated_restart_can_reset_only_data_progress(
     if mode == "lmdb":
         path = tmp_path / "data.lmdb"
         _write_lmdb(path, mixed=False)
-    elif mode == "hdf5":
-        path = tmp_path / "data.h5"
-        _write_directory(path, group="system")
     else:
         path = tmp_path / "data"
         _write_directory(path)
-    system = str(path) + ("#/system" if mode == "hdf5" else "")
-    config_mode = "lmdb" if mode == "lmdb" else "directory"
-    config = _config(system, mode=config_mode)
+    system = str(path)
+    config = _config(system, mode=mode)
     config["training"].update(numb_steps=3, save_freq=3, enable_ema=True)
     # The configured seed isolates every data format from the caller's RNG.
     sampling_rng.seed(1)
@@ -537,12 +532,9 @@ def test_relocated_restart_can_reset_only_data_progress(
     checkpoint_optimizer = state["optimizer"]["state"]
     assert DATA_PROGRESS_CHECKPOINT_KEY in state
     relocated = path.with_name("relocated" + path.suffix)
-    if mode == "hdf5":
-        copyfile(path, relocated)
-    else:
-        copytree(path, relocated)
-    system = str(relocated) + ("#/system" if mode == "hdf5" else "")
-    config = _config(system, mode=config_mode)
+    copytree(path, relocated)
+    system = str(relocated)
+    config = _config(system, mode=mode)
     config["training"].update(numb_steps=5, save_freq=3, enable_ema=True)
     assert config["training"]["reset_data_progress"] is False
     with pytest.raises(ValueError, match=r"[Pp]rogress"):

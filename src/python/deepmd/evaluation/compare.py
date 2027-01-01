@@ -164,7 +164,7 @@ def evaluate_dataset(
     model : DeepEval or ModelInput
         An open evaluator, model path, live model or serialized model record.
     systems : str, PathLike, TestSystem or iterable thereof
-        One or more NumPy, HDF5, LMDB or open test data sources. Open
+        One or more NPY, LMDB or open test data sources. Open
         readers retain their selected frame order and element indices.
         Pass a path to shuffle frames or remap elements.
     head : CheckpointHead, optional

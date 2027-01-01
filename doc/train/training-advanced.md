@@ -19,7 +19,7 @@ A full checkpoint restores the model and optimizer and resumes the learning-rate
 
 ### Continue the sampling sequence
 
-Keep the data, paths, HDF5 groups, batching, sampling rules, seed and number of processes unchanged. With saved sampling state, training resumes after the last consumed batch. DeePMD checks the recorded settings, including task probabilities, `min_pair_dist`, array copy counts and LMDB frame groups. Older checkpoints may omit some of these settings. Keep the original files even if the paths and groups match. The checks cannot detect every change to coordinates or labels.
+Keep the data, paths, batching, sampling rules, seed and number of processes unchanged. With saved sampling state, training resumes after the last consumed batch. DeePMD checks the recorded settings, including task probabilities, `min_pair_dist`, array copy counts and LMDB frame groups. Older checkpoints may omit some of these settings. Keep the original files even if the paths match. The checks cannot detect every change to coordinates or labels.
 
 - If you move data, change sampling rules or have an incompatible LMDB sampling record, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
 - Changing the number of processes starts fresh sampling streams. The same applies to checkpoints without saved data positions. Batches may repeat.
@@ -36,7 +36,7 @@ For an exponential moving average (EMA) of the parameters, set `training.enable_
 
 ## Choose batches
 
-Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory searches find NumPy systems and LMDB directories. List each [HDF5 file or group](../data/data-conv.md#hdf5) explicitly. Use `file.hdf5#/train` to exclude other groups in that file. Check the expanded list at startup before assigning per-system settings.
+Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory searches find DeePMD NPY systems and LMDB directories. [Convert HDF5 systems](../data/conversion.md) first and point each partition at its own directory. Check the expanded list at startup before assigning per-system settings.
 
 Choose {ref}`batch_size <training/training_data/batch_size>` for each process. Let $n$ be the number of atoms in a frame. Use a positive integer $N$ for the frame count or atom budget.
 
@@ -46,7 +46,7 @@ Choose {ref}`batch_size <training/training_data/batch_size>` for each process. L
 | `"auto:N"`       | Request $\lceil N/n \rceil$ frames. A full batch contains at least $N$ atoms. `"auto"` uses 32.    |
 | `"max:N"`        | Request $\max(1, \lfloor N/n \rfloor)$ frames. A single larger frame forms its own batch.          |
 | `"filter:N"`     | Use `"max:N"` and exclude systems or LMDB frames larger than $N$. Check that training data remain. |
-| `"mixed:N"`      | NumPy and HDF5 only. Draw $N$ frames, choosing a system for each frame.                            |
+| `"mixed:N"`      | NPY only. Draw $N$ frames, choosing a system for each frame.                                       |
 | `"mix:N"`        | LMDB only. Pack frames of different sizes up to $N$ atoms. A larger frame forms its own batch.     |
 
 Keep logs, statistics caches and checkpoints separate from dataset files. Training rejects output paths that refer to these files, even for systems excluded by `"filter:N"`.
@@ -57,13 +57,13 @@ For `"mix:N"`, concatenated batches count the sum of the stored frame widths (`f
 
 Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `training.numb_epoch` for a single model or [`training.num_epoch_dict`](multi-task-training.md#allocate-the-training-steps) with `model_dict`, even for one named task. Epoch counts can be fractional.
 
-An epoch sets a nominal step budget. For each NumPy or HDF5 system with at least one positive copy count, the budget uses the stored set sizes. With two frames and a batch size of one, changing `numb_copy` from `[1, 1]` to `[4, 1]` leaves the budget at two steps. Drawing all copies takes five steps. Random sampling can also revisit a frame before it visits every other frame.
+An epoch sets a nominal step budget. For each NPY system with at least one positive copy count, the budget uses the total stored frame count across all sets. With two frames and a batch size of one, changing `numb_copy` from `[1, 1]` to `[4, 1]` leaves the budget at two steps. Drawing all copies takes five steps. Random sampling can also revisit a frame before it visits every other frame.
 
 ### Control how often a system contributes
 
-The data summary gives the batch count `n_bch` and system probability `prob`. A [training group](#combine-collections) is chosen once per batch. Within a NumPy or HDF5 group, the system is chosen once per batch or, for `"mixed:N"`, once per frame.
+The data summary gives the batch count `n_bch` and system probability `prob`. A [training group](#combine-collections) is chosen once per batch. Within an NPY group, the system is chosen once per batch or, for `"mixed:N"`, once per frame.
 
-- `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. Indices follow the expansion order after `filter:N`. The ending indices are exclusive. NumPy and HDF5 systems outside the ranges receive zero weight.
+- `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. Indices follow the expansion order after `filter:N`. The ending indices are exclusive. NPY systems outside the ranges receive zero weight.
 - `auto_prob: "prob_uniform"` balances the expected number of sampled frames per retained system. Systems yielding 1 and 10 frames per batch receive batch probabilities of $10/11$ and $1/11$. Actual shares can change if a geometry filter rejects frames.
 - {ref}`sys_probs <training/training_data/sys_probs>` sets explicit system probabilities. When selecting by batch, equal probabilities can give unequal frame counts.
 

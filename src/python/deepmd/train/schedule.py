@@ -168,7 +168,7 @@ def resolve_step_schedule(
         if is_node_main_process(rank):
             log.info(
                 "training.model_prob is not set or empty, defaulting to the "
-                "native data size per task (NumPy/HDF5 systems or LMDB frames)."
+                "native data size per task (NPY systems or LMDB frames)."
             )
         weights = np.asarray(
             [task.training_data.get_model_sampling_size() for task in tasks.values()],

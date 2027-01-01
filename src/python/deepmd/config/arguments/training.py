@@ -156,7 +156,7 @@ def training_args(multi_task: bool = False) -> Argument:
     )
     doc_model_prob_policy = (
         "Default task weights for fixed-step training with at least two tasks. "
-        "``native_size`` (default) counts NumPy or HDF5 systems and retained LMDB "
+        "``native_size`` (default) counts NPY systems and retained LMDB "
         "frames. Grouped inputs sum these counts without applying group probabilities. "
         "``epoch_length`` weights tasks by nominal batches per epoch. "
         "Explicit ``model_prob`` weights take precedence."

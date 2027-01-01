@@ -87,7 +87,7 @@ class DataSelection:
         rank: int = 0,
         world_size: int = 1,
     ) -> "DeepmdDataSystem | LmdbDataSystem | GroupedDataSystem":
-        """Build training or validation data from NPY, HDF5 and LMDB sources.
+        """Build training or validation data from NPY and LMDB sources.
 
         Parameters
         ----------
@@ -102,7 +102,7 @@ class DataSelection:
         rank
             Index of the current process in the LMDB sampler.
         world_size
-            Number of processes sharing LMDB draws. Directory and HDF5 readers
+            Number of processes sharing LMDB draws. NPY readers
             use the process-local data random generator.
 
         Returns

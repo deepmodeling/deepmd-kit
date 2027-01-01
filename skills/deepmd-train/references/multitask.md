@@ -109,9 +109,9 @@ Within each task, its own system probabilities govern batch selection.
 
 Omit `model_prob` and set `training.model_prob_policy` to
 `"epoch_length"` to give tasks the same expected number of nominal epochs.
-For NumPy and HDF5, changing `numb_copy` can change the draws needed
+For NPY, changing `numb_copy` can change the draws needed
 to visit every copy without changing the nominal batch count.
-Without either option, task weights count NPY or HDF5 systems and
+Without either option, task weights count NPY systems and
 retained LMDB frames. These units can differ substantially. For
 different epoch targets, replace `numb_steps` and `model_prob` with
 `"num_epoch_dict": {"water_1": 2, "water_2": 1}` inside `training`.

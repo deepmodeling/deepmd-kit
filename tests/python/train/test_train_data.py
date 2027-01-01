@@ -95,7 +95,7 @@ def test_property_training_observations(tmp_path: Path, name: str) -> None:
         "box": np.eye(3).reshape(1, 9) * 8,
         name: target,
     }
-    system = write_system(tmp_path / "data.h5", np.array([0, 1]), [frame])
+    system = write_system(tmp_path / "data", np.array([0, 1]), [frame])
     data = DeepmdDataSystem([system], 1)
     data.add_data_requirements(PropertyLoss(2, name).label_requirement)
     np.testing.assert_array_equal(make_stat_input(data, 1)[0][name], target)

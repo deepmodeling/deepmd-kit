@@ -19,9 +19,8 @@ dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o sprea
 dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o errors.out -f 10 --real_error
 ```
 
-Directory searches select NumPy systems. For HDF5, pass the file or
-group explicitly with `-s`. This command accepts neither LMDB nor a
-list file. Use `-f` for the step interval.
+Use `-s` for a NumPy system or a directory of systems. Use `-f` for
+the step interval.
 
 Supply the `fparam`, `aparam`, `charge_spin` or `spin` data the models
 require for prediction. Each model can use its own default for an

@@ -19,7 +19,7 @@ In the CPU example with `quickstart/dpa4c.json`, it falls from about 0.286 eV to
 This example reuses training frames to demonstrate the operation. Use separate calibration and validation sets to estimate transfer accuracy.
 
 The input must be a training checkpoint (`.pt`). For a multi-task checkpoint, supply `--task` with a [stored name or alias](../selection/inspect.md).
-Provide NumPy or HDF5 systems for a data fit. By default the fit makes one pass with the [frame copy counts](../../data/system.md#inputs-and-labels). Use `-n` to limit the number of samples per system.
+Use a labeled NPY system for this fit. By default the fit makes one pass with the [frame copy counts](../../data/system.md#inputs-and-labels). Use `-n` to limit the number of samples per system.
 [Freeze](../../freeze/freeze.md) the calibrated checkpoint again for deployment.
 
 ## Choose what to fit

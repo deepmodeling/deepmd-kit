@@ -26,10 +26,10 @@ cd water
 
 Run the following block from `water`. Replace `data/train` and `data/valid`
 with paths to your systems, absolute or relative to `water`, and set
-`type_map` to your ordered element names. For NPY and HDF5, cover every
-name in each `type_map.raw`, including unused entries. Check `type.raw`
-for fixed systems and `real_atom_types.npy` for per-frame types. For
-LMDB, cover every element in the selected frames.
+`type_map` to your ordered element names. Cover the elements in the
+selected frames. For NPY, keep each `type_map.raw` in source order.
+Check `type.raw` for fixed systems and `real_atom_types.npy` for per-frame
+types. For LMDB, check the `atom_types` in each record.
 For DPA4.5 use `quickstart/dpa4.5.json` as the template. For charged
 or open-shell molecules, follow `dp skills read deepmd-data references/molecules.md`
 before training.
@@ -104,7 +104,7 @@ last checkpoint on the entire validation split.
 For a one-pass comparison omit `filter:N` and `numb_copy` from the
 validation split. `--valid-data` selects the configured paths. The default
 test reads each stored frame once. Full validation uses the retained
-frames and applies NPY and HDF5 copy counts. For weighted samples check
+frames and applies NPY copy counts. For weighted samples check
 frame identities and multiplicities, even if the total counts agree.
 
 ```bash

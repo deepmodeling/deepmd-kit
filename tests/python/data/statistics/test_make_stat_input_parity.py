@@ -156,7 +156,7 @@ def test_spin() -> None:
 
 
 @pytest.fixture
-def sparse_sources(tmp_path: Path) -> tuple[str, str, str]:
+def sparse_sources(tmp_path: Path) -> tuple[str, str]:
     """Store two labeled energies after three force-only frames in each format."""
     lmdb_path = _create_lmdb(str(tmp_path / "frames.lmdb"), nframes=5, natoms=2)
     sets = []
@@ -196,27 +196,26 @@ def sparse_sources(tmp_path: Path) -> tuple[str, str, str]:
     types = np.array([0, 1])
     return (
         write_system(tmp_path / "data", types, sets),
-        write_system(tmp_path / "data.h5", types, sets),
         lmdb_path,
     )
 
 
 def _datasets(
-    paths: tuple[str, str, str], labels: list[DataRequirementItem], batch_size: int = 2
+    paths: tuple[str, str], labels: list[DataRequirementItem], batch_size: int = 2
 ) -> GroupedDataSystem:
     types = ["O", "H"]
     sources = [
-        DeepmdDataSystem([path], batch_size, type_map=types) for path in paths[:2]
+        DeepmdDataSystem([paths[0]], batch_size, type_map=types),
+        LmdbDataSystem(paths[1], types, batch_size, num_workers=0, seed=4),
     ]
-    sources.append(LmdbDataSystem(paths[2], types, batch_size, num_workers=0, seed=4))
-    group = GroupedDataSystem(sources, [0.1, 0.6, 0.3], seed=8)
+    group = GroupedDataSystem(sources, [0.7, 0.3], seed=8)
     group.add_data_requirements(labels)
     return group
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 3])
 def test_cached_energy_label_sources(
-    tmp_path: Path, sparse_sources: tuple[str, str, str], batch_size: int
+    tmp_path: Path, sparse_sources: tuple[str, str], batch_size: int
 ) -> None:
     """The same dataset supports distinct frame and atomic calibrations."""
     force = DataRequirementItem("force", 3, atomic=True)
@@ -264,7 +263,7 @@ def test_cached_energy_label_sources(
 
 
 def test_sparse_sample_weights_and_training_progress(
-    sparse_sources: tuple[str, str, str],
+    sparse_sources: tuple[str, str],
 ) -> None:
     """An optional tail search must not consume a training frame."""
     labels = [
@@ -276,7 +275,7 @@ def test_sparse_sample_weights_and_training_progress(
             source.get_batch()
         before = collect_training_data_progress({"training": group})
         for data in (*group.children, group):
-            systems = 3 if data is group else 1
+            systems = len(group.children) if data is group else 1
             limited = make_stat_input(data, 1)
             with pytest.raises(
                 RuntimeError, match="No available labels for output 'energy'"
@@ -300,10 +299,10 @@ def test_sparse_sample_weights_and_training_progress(
 
 
 def test_indexed_statistics_use_one_budget_per_label_group(
-    sparse_sources: tuple[str, str, str],
+    sparse_sources: tuple[str, str],
 ) -> None:
     """Only projected signatures divide one slot width into separate budgets."""
-    path = sparse_sources[2]
+    path = sparse_sources[1]
     with lmdb.open(path) as db, db.begin(write=True) as txn:
         metadata = msgpack.unpackb(txn.get(b"__metadata__"))
         metadata["label_availability"] = {
@@ -357,7 +356,7 @@ def test_indexed_statistics_use_one_budget_per_label_group(
         np.testing.assert_allclose(bias["energy"].sum(), 4.0)
 
 
-def test_atomic_energy_supplement(sparse_sources: tuple[str, str, str]) -> None:
+def test_atomic_energy_supplement(sparse_sources: tuple[str, str]) -> None:
     atomic = [
         DataRequirementItem("force", 3, atomic=True),
         DataRequirementItem("atom_ener", 1, atomic=True),

@@ -82,7 +82,7 @@ def open_dataset(
         if path.is_file() and not is_lmdb(str(path)):
             if path.suffix.lower() in (".h5", ".hdf5"):
                 raise ValueError(f"Expected an NPY or LMDB dataset, got {path}")
-            systems = read_system_list(str(path))
+            systems = read_system_list(str(path), base=base)
         else:
             systems = [systems]
     paths = []

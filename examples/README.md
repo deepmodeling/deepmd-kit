@@ -38,7 +38,7 @@ also contains the [tensor systems](properties/tensors/README.md).
 
 | Goal                                                                                       | Example                                               |
 | ------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| Convert VASP output and check NumPy and HDF5 systems                                       | [Data conversion](training/conversion/README.md)      |
+| Convert VASP output to NPY and check the saved frame                                       | [Data conversion](training/conversion/README.md)      |
 | Train and validate DPA4.5 with separate LMDB databases                                     | [Water in LMDB](training/lmdb/README.md)              |
 | Batch isolated molecules of different sizes                                                | [Nonperiodic systems](training/nonperiodic/README.md) |
 | Supply a temperature per frame or per atom                                                 | [Additional inputs](training/parameters/README.md)    |

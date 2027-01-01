@@ -71,7 +71,7 @@ saved predictions on identical frames.
 - **Task, parameter or element mismatch.** Compare the resolved network
   settings, element order and shared components with the original run.
   To extract one task, use `--finetune` or `dp freeze` with `--task`.
-- **Different data order.** Restore system paths, HDF5 groups, file
+- **Different data order.** Restore system paths, file
   contents, seeds and sampling rules. Changing the number of processes
   restarts the sampling streams. Older checkpoints without saved
   positions can also repeat batches. If model random states are missing,

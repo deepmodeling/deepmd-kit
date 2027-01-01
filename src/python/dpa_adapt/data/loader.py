@@ -40,7 +40,6 @@ from deepmd.data.sources import (
 )
 from deepmd.files.paths import (
     DPOSPath,
-    DPPath,
 )
 from dpa_adapt._validation import (
     label_name,
@@ -97,7 +96,7 @@ def _system_sets(system: dpdata.System) -> _NpySets:
     return getattr(system, _SETS_ATTR, ())
 
 
-def _set_directories[T: (Path, DPPath)](root: T) -> list[T]:
+def _set_directories(root: Path) -> list[Path]:
     """List array sets in frame order, excluding files such as archives."""
     return sorted(folder for folder in root.glob("set.*") if folder.is_dir())
 
@@ -112,7 +111,7 @@ def _set_nframes(set_dir: Path) -> int | None:
     coord = set_dir / "coord.npy"
     if not coord.is_file():
         return None
-    return frame_count(DPPath(str(set_dir)))
+    return frame_count(DPOSPath(set_dir))
 
 
 def _check_frame_parameters(
@@ -166,10 +165,10 @@ def training_selection(
         # on decode, without opening a second cursor over all frames.
         if is_lmdb(system):
             continue
-        directories = _set_directories(DPPath(system))
+        directories = _set_directories(Path(system))
         if not directories:
             raise DPADataError(f"No set.* directories in {system}.")
-        for folder in directories:
+        for folder in map(DPOSPath, directories):
             columns = SetColumns(folder, frame_count(folder), {})
             column = columns.column("fparam", must=False)
             if column is None:
