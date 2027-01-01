@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Any,
-)
 
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
@@ -23,9 +20,7 @@ class DescrptSeAttenV2(DescrptDPA1):
     switch scales the gates and the attention weights. A list of capacities
     sets one mixed neighborhood limit equal to the sum of its entries.
 
-    See :class:`DescrptDPA1` for shared parameters. Use DPA1 for concat
-    mode. The Python constructor also accepts the compatibility option
-    ``stripped_type_embedding=False`` to select that mode.
+    See :class:`DescrptDPA1` for shared parameters and concatenated embeddings.
     """
 
     def __init__(
@@ -55,8 +50,7 @@ class DescrptSeAttenV2(DescrptDPA1):
         trainable_ln: bool = True,
         ln_eps: float | None = 1e-5,
         concat_output_tebd: bool = True,
-        spin: Any | None = None,
-        stripped_type_embedding: bool | None = None,
+        spin: None = None,
         use_econf_tebd: bool = False,
         use_tebd_bias: bool = False,
         type_map: list[str] | None = None,
@@ -92,7 +86,6 @@ class DescrptSeAttenV2(DescrptDPA1):
             smooth_type_embedding=True,
             concat_output_tebd=concat_output_tebd,
             spin=spin,
-            stripped_type_embedding=stripped_type_embedding,
             use_econf_tebd=use_econf_tebd,
             use_tebd_bias=use_tebd_bias,
             type_map=type_map,
@@ -101,10 +94,9 @@ class DescrptSeAttenV2(DescrptDPA1):
         )
 
     def serialize(self) -> dict:
-        """Keep the default strip and smooth settings implicit in the record."""
+        """Keep the fixed strip and smooth settings implicit in the record."""
         data = super().serialize()
         data["type"] = "se_atten_v2"
-        if data.pop("tebd_input_mode") == "concat":
-            data["stripped_type_embedding"] = False
+        data.pop("tebd_input_mode")
         data.pop("smooth_type_embedding")
         return data

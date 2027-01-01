@@ -293,16 +293,6 @@ def descrpt_se_atten_args() -> list[Argument]:
             doc=fields.TEBD_INPUT_MODE,
         ),
         Argument(
-            "stripped_type_embedding",
-            bool,
-            optional=True,
-            default=None,
-            doc=(
-                "Prefer ``tebd_input_mode``. A non-null value here overrides it. "
-                "``true`` selects ``strip`` and ``false`` selects ``concat``."
-            ),
-        ),
-        Argument(
             "smooth_type_embedding",
             bool,
             optional=True,

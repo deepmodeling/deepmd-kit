@@ -22,20 +22,6 @@ from ..descriptor_cases import (
 )
 
 
-def test_concat_embedding_round_trip() -> None:
-    descriptor = DescrptSeAttenV2(
-        RCUT,
-        RCUT_SMTH,
-        [NSEL],
-        NTYPES,
-        attn_layer=0,
-        stripped_type_embedding=False,
-        seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    assert descriptor.se_atten.tebd_input_mode == "concat"
-    check_consistency(descriptor)
-
-
 def test_compressed_state_round_trip() -> None:
     """The task neighborhood and frozen table ownership survive reloads."""
     descriptor = DescrptSeAttenV2(

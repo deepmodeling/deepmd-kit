@@ -115,15 +115,32 @@ def _hybrid_child(child: dict[str, Any]) -> dict[str, Any]:
     return child
 
 
-def _descriptor_settings(descriptor: dict[str, Any], family: str | None = None) -> None:
-    """Keep the model definition independent of the training precision policy."""
+def _descriptor_settings(
+    descriptor: dict[str, Any], version: int, family: str | None = None
+) -> None:
+    """Recover the physical settings of archived descriptors."""
     for leaf in descriptor_leaves(descriptor):
-        if leaf.get("type", family) in DPA4_DESCRIPTOR_TYPES:
+        kind = canonical_descriptor_type(leaf.get("type", family or ""))
+        if kind in DPA4_DESCRIPTOR_TYPES:
             leaf.pop("use_amp", None)
+        if version != 3 or kind not in ("se_atten", "se_atten_v2"):
+            continue
+        # In pt_expt a non-null boolean overrides even the fixed strip
+        # mode of se_atten_v2. Its smooth switch remains active in concat.
+        stripped = leaf.pop("stripped_type_embedding", None)
+        if kind == "se_atten_v2" and stripped is False:
+            kind = "se_atten"
+            leaf["smooth_type_embedding"] = True
+        leaf["type"] = kind
+        if kind == "se_atten" and stripped is not None:
+            leaf["tebd_input_mode"] = "strip" if stripped else "concat"
+        if leaf is descriptor:
+            for key, value in _embedding_defaults(kind).items():
+                leaf.setdefault(key, deepcopy(value))
 
 
 def _decode_model_options(
-    model: dict[str, Any], shared: dict[str, Any] | None = None
+    model: dict[str, Any], version: int, shared: dict[str, Any] | None = None
 ) -> None:
     """Keep the effective model definition from an archived training record."""
     if model.get("type") == "frozen":
@@ -140,16 +157,16 @@ def _decode_model_options(
         # declarations used when rebuilding shared components.
         for entry in shared.values():
             if isinstance(entry, dict):
-                _descriptor_settings(entry)
+                _descriptor_settings(entry, version)
         for branch in model["model_dict"].values():
-            _decode_model_options(branch, shared)
+            _decode_model_options(branch, version, shared)
         return
 
     descriptor = model.get("descriptor")
     if isinstance(descriptor, str) and shared:
         descriptor = shared.get(split_shared_reference(descriptor)[0])
     if isinstance(descriptor, dict):
-        _descriptor_settings(descriptor, model.get("type"))
+        _descriptor_settings(descriptor, version, model.get("type"))
 
     for key in ("data_stat_full", "srtab_add_bias"):
         if isinstance(model.get(key), bool):
@@ -170,7 +187,7 @@ def _decode_model_options(
             if not has_bridging(child):
                 for key in BRIDGING_OPTIONS:
                     child.pop(key, None)
-            _decode_model_options(child, shared)
+            _decode_model_options(child, version, shared)
 
 
 def decode_definitions(model: dict[str, Any], version: int) -> None:
@@ -187,7 +204,7 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
         )
 
         resolve_presets(model)
-    _decode_model_options(model)
+    _decode_model_options(model, version)
     branches = model.get("model_dict", {DEFAULT_TASK_KEY: model})
     for task, branch in branches.items():
         for index, term in enumerate(branch.get("models", [branch])):

@@ -274,6 +274,19 @@ def test_implicit_component_types_use_the_selected_model(
         assert not validators[False].is_valid(_input(target))
 
 
+def test_attention_embedding_mode(validators: dict[bool, Draft202012Validator]) -> None:
+    descriptor = {"type": "dpa1", "sel": 4, "tebd_input_mode": "strip"}
+    data = _input({"type_map": ["O"], "descriptor": descriptor, "fitting_net": {}})
+    _assert_valid(validators[False], data)
+    assert (
+        resolve_training(data)[0]["model"]["descriptor"]["tebd_input_mode"] == "strip"
+    )
+    descriptor["stripped_type_embedding"] = False
+    assert not validators[False].is_valid(data)
+    with pytest.raises(ArgumentKeyError, match="stripped_type_embedding"):
+        resolve_training(data)
+
+
 def test_plain_models_keep_required_fields(
     validators: dict[bool, Draft202012Validator],
 ) -> None:

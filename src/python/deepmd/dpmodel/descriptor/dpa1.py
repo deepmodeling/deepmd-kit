@@ -161,9 +161,6 @@ class DescrptDPA1(SelectableDescriptor):
             Apply the cutoff switch to attention and to the type gate in strip mode.
     concat_output_tebd: bool
             Append the central atom's type embedding to the invariant features.
-    stripped_type_embedding: bool, Optional
-            Deprecated. When supplied, this overrides ``tebd_input_mode``.
-            True selects ``strip`` and false selects ``concat``.
     use_econf_tebd: bool, Optional
             Whether to use electronic configuration type embedding.
     use_tebd_bias : bool, Optional
@@ -217,15 +214,12 @@ class DescrptDPA1(SelectableDescriptor):
         smooth_type_embedding: bool = True,
         concat_output_tebd: bool = True,
         spin: None = None,
-        stripped_type_embedding: bool | None = None,
         use_econf_tebd: bool = False,
         use_tebd_bias: bool = False,
         type_map: list[str] | None = None,
         seed: int | list[int] | None = None,
         lmax: int = 1,
     ) -> None:
-        if stripped_type_embedding is not None:
-            tebd_input_mode = "strip" if stripped_type_embedding else "concat"
         if spin is not None:
             raise NotImplementedError("DPA1 requires spin=None.")
         if ln_eps is None:

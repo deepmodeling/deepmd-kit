@@ -99,6 +99,37 @@ def test_pt_expt_versioned_preset(
         assert "preset" not in branch
 
 
+@pytest.mark.parametrize(
+    "options",
+    [{"type": "se_atten_v2"}, {"type": "dpa1", "tebd_input_mode": "strip"}],
+)
+def test_pt_expt_attention_mode(tmp_path: Path, options: dict[str, str]) -> None:
+    """The v3 boolean takes precedence even over the fixed se_atten_v2 mode."""
+    geometry = {"rcut": 4.0, "rcut_smth": 0.5, "sel": 4, "attn_layer": 0}
+    definition = {
+        "type_map": ["C", "N"],
+        "descriptor": {"type": "se_atten", **geometry},
+        "fitting_net": {},
+    }
+    state = ModelState(get_model(definition)).state_dict()
+    extra = state["_extra_state"]
+    extra.pop("model_version")
+    extra["model_params"]["descriptor"] = {
+        **geometry,
+        **options,
+        "stripped_type_embedding": False,
+    }
+    path = tmp_path / "source.pt"
+    torch.save(state, path)
+    source = read(path)
+    descriptor = source.definition["descriptor"]
+    assert "stripped_type_embedding" not in descriptor
+    assert descriptor["tebd_input_mode"] == "concat"
+    assert descriptor["smooth_type_embedding"]
+    assert not descriptor["set_davg_zero"]
+    assert source.restore().get_descriptor().se_atten.tebd_input_mode == "concat"
+
+
 def test_pt_expt_scalar_les_width(tmp_path: Path) -> None:
     """Decode a v3 scalar LES width into its 1D axis and reject it in v4."""
     config = long_range_model_config("les")
