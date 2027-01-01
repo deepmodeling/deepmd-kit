@@ -221,12 +221,13 @@ def supervised_sum(
     A masked residual can have a materialized zero gradient even when none
     of its rows participate. Only observed outputs should trigger momentum
     and decay. Preserve the evaluation order and dtype of the scalar sum.
-    Mixed masks require one joint read of the per-output decisions.
+    Read the unscaled training loss with the per-output mask decisions.
+    A nonfinite observation can yield a finite absolute-error subgradient,
+    so checking gradients alone cannot protect the optimizer.
     """
-    if positions is None or not any(
-        getattr(value, "requires_grad", False) for _, value in terms
-    ):
-        return sum(value for _, value in terms)
+    total = sum(value for _, value in terms)
+    if positions is None or not array_api_compat.is_torch_array(total):
+        return total
 
     active = {name for name, mask in positions.items() if mask is True}
     masks = {
@@ -235,9 +236,20 @@ def supervised_sum(
         if not isinstance(mask, bool)
     }
     if masks:
-        xp = array_api_compat.array_namespace(*masks.values())
-        selected = xp.stack(list(masks.values())).tolist()
+        xp = array_api_compat.array_namespace(total)
+        scalar, *selected = xp.stack([total.detach(), *masks.values()]).tolist()
         active.update(name for name, keep in zip(masks, selected, strict=True) if keep)
+    else:
+        scalar = total.detach().item()
+    if not math.isfinite(scalar):
+        invalid = [
+            name for name, value in terms if not math.isfinite(value.detach().item())
+        ]
+        raise RuntimeError(
+            f"Non-finite training loss for {', '.join(invalid) or 'combined objective'}: {scalar}"
+        )
+    if all(name in active or not value.requires_grad for name, value in terms):
+        return total
     return sum(value if name in active else value.detach() for name, value in terms)
 
 

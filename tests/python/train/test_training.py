@@ -1023,14 +1023,33 @@ def test_compiled_restart(water: dict) -> None:
         eager.wrapper.load_state_dict(actual["model"], strict=True)
 
 
+def test_nonfinite_mae_rejected_before_update(water: dict) -> None:
+    """An invalid observed label can leave the absolute-error gradient finite."""
+    _create_small_system("water", nframes=2)
+    np.save("water/set.000/energy.npy", np.full(2, np.nan))
+    water["model"] = se_a_water_model()
+    water["model"]["preset_out_bias"] = {"energy": [0.0, 0.0]}
+    water["loss"].update(loss_func="mae", start_pref_f=0, limit_pref_f=0)
+    water["training"]["training_data"]["systems"] = ["water"]
+    water["training"]["disp_training"] = False
+    with closing(Trainer(*resolve_training(water))) as trainer:
+        with pytest.raises(RuntimeError, match="Non-finite training loss for energy"):
+            trainer.run()
+        assert not trainer.optimizer.state
+        assert trainer.scheduler.last_epoch == 0
+    assert not list(Path().glob("*.pt"))
+
+
 def test_diverged_interval_is_not_checkpointed(water: dict) -> None:
     """With display disabled the gradient guard must still reject a bad checkpoint."""
     water["training"].update(gradient_max_norm=1.0, disp_training=False)
     config, _ = resolve_training(water)
     trainer = Trainer(config)
-    with torch.no_grad():
-        next(trainer.tasks["Default"].model.parameters()).fill_(float("inf"))
-    with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
+    parameter = next(p for p in trainer.wrapper.parameters() if p.requires_grad)
+    with (
+        parameter.register_hook(lambda grad: torch.full_like(grad, math.inf)),
+        pytest.raises(RuntimeError, match="Non-finite gradient norm"),
+    ):
         trainer.run()
     assert not list(Path().glob("*.pt"))
 
