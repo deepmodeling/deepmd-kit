@@ -146,19 +146,25 @@ def has_labels(frames: Array | bool) -> Array | bool:
 def accumulate_weighted(
     previous: tuple[Any, Any], value: Any, weight: Any
 ) -> tuple[Any, Any]:
-    """Ignore absent labels without discarding NaNs from labeled samples."""
-    total, count = previous
+    """Accumulate a weighted value into ``(total, total_weight)``.
+
+    Ignore absent labels without discarding NaNs from labeled samples.
+    """
+    total, total_weight = previous
     if isinstance(weight, (int, float, np.generic, np.ndarray)):
         _check_weight(weight)
         if not weight:
             return previous
         contribution = value if weight == 1 else weight * value
-        return total + contribution, count + weight
+        return total + contribution, total_weight + weight
     xp = array_api_compat.array_namespace(weight)
     if xp.isdtype(weight.dtype, "bool"):
         product = weight * value
-        return total + xp.where(weight, product, xp.zeros_like(product)), count + weight
-    # Keep device accumulation sync-free; invalid weights poison count with NaN.
+        return (
+            total + xp.where(weight, product, xp.zeros_like(product)),
+            total_weight + weight,
+        )
+    # Keep device accumulation sync-free; invalid weights poison total_weight with NaN.
     numeric = (
         weight
         if xp.isdtype(weight.dtype, "real floating")
@@ -168,15 +174,18 @@ def accumulate_weighted(
         xp.isfinite(numeric) & (numeric >= 0), numeric, xp.full_like(numeric, xp.nan)
     )
     product = safe * value
-    return total + xp.where(numeric != 0, product, xp.zeros_like(product)), count + safe
+    return (
+        total + xp.where(numeric != 0, product, xp.zeros_like(product)),
+        total_weight + safe,
+    )
 
 
 def finalize_weighted(
-    total: Any, count: Any, *, reduction: Reduction = "mean"
+    total: Any, weight: Any, *, reduction: Reduction = "mean"
 ) -> tuple[float, float]:
-    """Read a weighted sum and denominator at the display boundary."""
+    """Read a weighted sum and total weight at the display boundary."""
     _check_reduction(reduction)
-    weight = _check_weight(float(count))
+    weight = _check_weight(float(weight))
     mean = float(total) / weight if weight else float("nan")
     if reduction == "rms":
         if mean < 0:
@@ -196,12 +205,12 @@ class WeightedMetrics:
         existing = self._entries.get(name)
         if existing is None:
             return 0.0, 0
-        total, count, kind = existing
+        total, total_weight, kind = existing
         if kind != checked:
             raise ValueError(
                 f"Conflicting reductions for metric {name!r}: {kind!r} vs {checked!r}."
             )
-        return total, count
+        return total, total_weight
 
     def merge(self, batch: Mapping[str, MetricTotal]) -> None:
         """Combine additive error totals and their effective weights."""
@@ -211,7 +220,7 @@ class WeightedMetrics:
                 raise TypeError(
                     f"Expected MetricTotal for {name!r}, got {type(entry).__name__}."
                 )
-            total, count = self._entry(name, entry.reduction)
+            total, total_weight = self._entry(name, entry.reduction)
             value, weight = entry.total, entry.weight
             if array_api_compat.is_torch_array(
                 value
@@ -230,20 +239,20 @@ class WeightedMetrics:
                 if entry.reduction == "rms":
                     valid = valid & ~(value < 0)
                 total = total + value
-                count = count + xp.where(valid, weight.double(), xp.nan)
+                total_weight = total_weight + xp.where(valid, weight.double(), xp.nan)
             elif weight:
-                total, count = total + value, count + weight
-            updates[name] = (total, count, entry.reduction)
+                total, total_weight = total + value, total_weight + weight
+            updates[name] = (total, total_weight, entry.reduction)
         self._entries.update(updates)
 
     def result(self) -> dict[str, tuple[float, float]]:
-        """Read the reduced metrics and their denominators at the display boundary."""
+        """Read the reduced metrics and their total weights at the display boundary."""
         # Read device scalars together, including when some metrics have
         # only seen missing batches and still carry host scalars.
         scalars = [
             value.double()
-            for total, count, _ in self._entries.values()
-            for value in (total, count)
+            for total, total_weight, _ in self._entries.values()
+            for value in (total, total_weight)
             if array_api_compat.is_torch_array(value)
         ]
         host = iter(())
@@ -257,15 +266,17 @@ class WeightedMetrics:
             )
 
         return {
-            name: finalize_weighted(read(total), read(count), reduction=reduction)
-            for name, (total, count, reduction) in self._entries.items()
+            name: finalize_weighted(
+                read(total), read(total_weight), reduction=reduction
+            )
+            for name, (total, total_weight, reduction) in self._entries.items()
         }
 
 
 def merge_weighted_errors(
     errors: Iterable[Mapping[str, MetricTotal]],
 ) -> dict[str, tuple[float, float]]:
-    """Finalize streamed sums and denominators, omitting unobserved errors."""
+    """Finalize streamed sums and total weights, omitting unobserved errors."""
     metrics = WeightedMetrics()
     for batch in errors:
         metrics.merge(batch)
