@@ -957,10 +957,10 @@ class TestBlockDenseGraphAttention:
         )
         from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
-            build_neighbor_graph,
         )
+        from deepmd.dpmodel.neighbor.graph import attention as attn_mod
         from deepmd.dpmodel.neighbor.graph import (
-            attention as attn_mod,
+            build_neighbor_graph,
         )
         from deepmd.pt_expt.descriptor.dpa1 import (
             DescrptDPA1,
