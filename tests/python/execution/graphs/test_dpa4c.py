@@ -4,6 +4,9 @@
 from collections.abc import (
     Iterator,
 )
+from dataclasses import (
+    replace,
+)
 from typing import (
     Any,
 )
@@ -19,16 +22,19 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.binding.compact import (
-    evaluate_canonical,
-)
 from deepmd.execution.binding.outputs import (
     evaluate_graph_outputs,
+)
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
 )
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
+from deepmd.execution.kernels.dpa4c.readout import (
+    dpa4c_canonical_compress_energy_force,
+)
 from deepmd.execution.runtime.target import (
     is_nvidia,
 )
@@ -521,29 +527,26 @@ def test_canonical_atom_virial_sums_to_frame(
     inputs, graph = compact_sample(model)
     reference = inputs.evaluate(model, {}, do_atomic_virial=True)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    result = evaluate_canonical(
-        model,
+    atomic = model.atomic_model
+    _, _, _, virial, atom_virial, _, mask = dpa4c_canonical_compress_energy_force(
+        atomic.descriptor,
+        atomic.fitting_net,
+        replace(graph, source=graph.source.to(index_dtype)),
         inputs.atype,
-        graph.n_node,
-        graph.n_local,
-        graph.source.to(index_dtype),
-        graph.edge_vec,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        do_atomic_virial=True,
+        fused_atom_bias(atomic, atomic),
     )
+    torch.testing.assert_close(mask, reference["mask"].int())
     torch.testing.assert_close(
-        result["atom_virial"],
+        atom_virial,
         reference["atom_virial"].unflatten(-1, (3, 3)),
         atol=8e-6,
         rtol=1e-4,
         check_dtype=False,
     )
-    assert result["atom_virial"].any()
+    assert atom_virial.any()
     torch.testing.assert_close(
-        result["atom_virial"].reshape(-1, 3, 3).sum(0),
-        result["virial"].reshape(3, 3),
+        atom_virial.reshape(-1, 3, 3).sum(0),
+        virial.reshape(3, 3),
         atol=8e-6,
         rtol=1e-4,
         check_dtype=False,
@@ -657,29 +660,29 @@ def test_compressed_spin_lowers_match_autograd(
     for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_r_mag"):
         torch.testing.assert_close(fused[key], reference[key], atol=8e-6, rtol=1e-4)
 
-    canonical = evaluate_canonical(
-        model,
-        inputs.atype,
-        graph.n_node,
-        graph.n_local,
-        graph.source.to(torch.int64),
-        graph.edge_vec,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        do_atomic_virial=False,
-        spin=spin,
+    atomic = model.atomic_model
+    _, _, force, _, atom_virial, force_mag, mask = (
+        dpa4c_canonical_compress_energy_force(
+            descriptor,
+            atomic.fitting_net,
+            replace(graph.without_source_csr(), source=graph.source.to(torch.int64)),
+            inputs.atype,
+            fused_atom_bias(atomic, atomic),
+            spin=spin,
+        )
     )
+    assert not atom_virial.any()
+    torch.testing.assert_close(mask, reference["mask"].int())
     # The canonical operator returns its fixed-point force sums in fp64.
     torch.testing.assert_close(
-        canonical["force_mag"].reshape(-1, 3),
+        force_mag.reshape(-1, 3),
         reference["energy_derv_r_mag"].reshape(-1, 3),
         atol=8e-6,
         rtol=1e-4,
         check_dtype=False,
     )
     torch.testing.assert_close(
-        canonical["force"].reshape(-1, 3),
+        force.reshape(-1, 3),
         reference["energy_derv_r"].reshape(-1, 3),
         atol=8e-6,
         rtol=1e-4,

@@ -531,9 +531,6 @@ class TestDpa2GraphLower:
         from deepmd.dpmodel.fitting.heads.property import (
             PropertyFittingNet,
         )
-        from deepmd.execution.kernels.matching.compact import (
-            can_export_selected_graph,
-        )
         from deepmd.train.loss.properties.frame import (
             PropertyLoss,
         )
@@ -548,7 +545,8 @@ class TestDpa2GraphLower:
         ).to(self.device)
         model = DPModel(ds, ft, type_map=self.type_map).to(self.device)
         assert not model_uses_bounded_neighbors(model)
-        assert can_export_selected_graph(model)
+        assert model.atomic_model.supports_graph_export()
+        assert model.can_use_full_neighbors()
 
         compiled_model = deepcopy(model)
         compiled = ModelExecutor(compiled_model)

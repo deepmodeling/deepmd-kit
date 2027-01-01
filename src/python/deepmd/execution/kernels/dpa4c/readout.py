@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Short-range, long-range and composed readouts on compressed DPA4C features."""
+"""Short-range and long-range readouts on compressed DPA4C features."""
 
 from __future__ import (
     annotations,
@@ -16,9 +16,6 @@ from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
     supports_compression_profile,
 )
 from deepmd.execution.kernels.dpa4c import compact_ops  # noqa: F401
-from deepmd.execution.kernels.dpa4c.reference import (
-    pullback_operand,
-)
 from deepmd.execution.kernels.dpa4c.tables import (
     compressed_operator_arguments,
 )
@@ -336,6 +333,8 @@ def dpa4c_canonical_compress_long_range_energy_force(
         interaction_arguments,
     )
 
+    if long_range.periodic and long_range.k_grid_mode != "pme":
+        raise ValueError("Explicit reciprocal sums require the ordinary graph.")
     blocks, cutoffs = _attention_arguments(descriptor, border)
     charge = _projection(
         long_range.charge_net if charge_fitting is None else charge_fitting
@@ -364,119 +363,4 @@ def dpa4c_canonical_compress_long_range_energy_force(
         *((None, None) if border is None else (border.send_nodes, border.swaps)),
         cutoffs,
         pair_table,
-    )
-
-
-@torch.inference_mode(False)
-@torch.no_grad()
-def composed_energy_force(
-    atomic: Any,
-    learned: Any,
-    graph: CanonicalGraph,
-    atype: torch.Tensor,
-    ownership: torch.Tensor,
-    atom_bias: torch.Tensor | None,
-    do_atomic_virial: bool,
-    coord: torch.Tensor | None,
-    communicator: torch.Tensor | None,
-    box: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Contract the local and optional interaction responses through one backbone.
-
-    The fitting network and charge projection read the same invariant features.
-    Their cotangents seed one descriptor pullback. The interaction also supplies
-    a direct force and cell response at fixed charges. A fused fitting consumes
-    its combined bias and overwrites the descriptor with the local cotangent.
-    The tensor fitting applies the model's own calibration and ownership mask.
-    """
-    from deepmd.execution.kernels.graph.force_virial import (
-        canonical_edge_force_virial,
-    )
-    from deepmd.execution.kernels.graph.frame_sum import (
-        frame_scalar_sum,
-    )
-    from deepmd.execution.kernels.readout.fitting import (
-        fitting_energy_and_gradient,
-        fitting_operator_arguments,
-    )
-    from deepmd.execution.kernels.readout.long_range import (
-        latent_charge_response,
-    )
-
-    # Both readouts differentiate the features locally. Autograd may need
-    # to save the node indices and mask even inside a caller's inference scope.
-    atype = pullback_operand(native_atom_types(atype))
-    ownership = pullback_operand(ownership)
-    descriptor, fitting = learned.descriptor, learned.fitting_net
-    operator_args = (
-        graph.source,
-        graph.destination_row_ptr,
-        atype,
-        *compressed_operator_arguments(descriptor),
-        int(descriptor.lmax),
-        *descriptor._compression_scalars,
-    )
-    features, state = torch.ops.deepmd.dpa4c_canonical_compress(
-        graph.edge_vec, *operator_args
-    )
-    interaction = None
-    if learned.has_long_range():
-        assert coord is not None
-        interaction = latent_charge_response(
-            learned.long_range,
-            features,
-            atype,
-            ownership,
-            graph.n_node,
-            coord,
-            communicator,
-            box,
-        )
-
-    if atom_bias is None:
-        leaf = features.detach().requires_grad_(True)
-        with torch.enable_grad():
-            value = fitting.call_graph(leaf, atype)
-            if learned is not atomic:
-                value = learned.apply_out_stat(value, atype)
-            energy = atomic._finalize_atomic_ret(value, ownership, atype)["energy"]
-            (gradient,) = torch.autograd.grad(energy.sum(), leaf)
-        atom_energy = energy.detach().double()
-    else:
-        atom_energy, gradient = fitting_energy_and_gradient(
-            fitting_operator_arguments(fitting), features, atype, ownership, atom_bias
-        )
-    if interaction is not None:
-        energy_lr, gradient_lr, direct, atom_stress, stress = interaction
-        atom_energy = atom_energy + energy_lr
-        gradient = gradient + gradient_lr
-    edge_gradient, _, _ = torch.ops.deepmd.dpa4c_canonical_compress_backward_inplace(
-        gradient.contiguous(),
-        state,
-        graph.edge_vec,
-        *operator_args,
-    )
-    force, atom_virial, virial, _ = canonical_edge_force_virial(
-        edge_gradient,
-        graph.edge_vec,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        graph.n_node,
-        graph.edge_vec.new_empty(0),
-        atype.shape[0],
-        do_atomic_virial,
-        source=graph.source,
-    )
-    if interaction is not None:
-        force = force + direct
-        virial = virial + stress.reshape(-1, 3, 3)
-        if do_atomic_virial:
-            atom_virial = atom_virial + atom_stress.reshape(-1, 3, 3)
-    return (
-        frame_scalar_sum(atom_energy, graph.n_node),
-        atom_energy,
-        force,
-        virial,
-        atom_virial,
     )

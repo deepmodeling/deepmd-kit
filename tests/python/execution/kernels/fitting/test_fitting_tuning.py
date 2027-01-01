@@ -222,7 +222,7 @@ def test_train_excludes_lead_in_and_times_a_median(
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
 
-    class Timer(fitting_routes._RouteBench):
+    class Timer(fitting_routes._BlockBench):
         def __init__(self) -> None:
             self.device = torch.device("cuda")
             self.replays = 0

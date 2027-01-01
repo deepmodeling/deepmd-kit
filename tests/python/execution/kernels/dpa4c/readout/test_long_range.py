@@ -1,21 +1,37 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Fused charge readout, message passing and halo forces."""
 
-from typing import (
-    Any,
-)
-
 import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.binding.compact import (
-    evaluate_canonical,
+from deepmd import (
+    execution,
 )
-from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
-from deepmd.execution.kernels.matching.compact import (
-    ReadoutMode,
-    resolve_canonical_lower,
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
+)
+from deepmd.execution.exchange.local import (
+    BorderPlan,
+)
+from deepmd.execution.geometry.compact import (
+    CanonicalGraph,
+    neighbor_graph_from_canonical,
+)
+from deepmd.execution.geometry.frames import (
+    GraphInputs,
+)
+from deepmd.execution.kernels.dpa4c.readout import (
+    dpa4c_canonical_compress_long_range_energy_force,
+)
+from deepmd.execution.kernels.matching.registration import (
+    torch_operators_only,
 )
 from tests.cases.compositions.long_range import (
     _fused_config,
@@ -54,36 +70,65 @@ def _assert_outputs(
     frames = len(expected["energy"])
     for key, value in actual.items():
         assert value.shape == expected[key].shape, key
+        if key == "mask":
+            assert value.dtype in (torch.bool, torch.int32)
+            assert torch.equal(value, expected[key])
+            continue
+        assert torch.isfinite(value).all() and torch.isfinite(expected[key]).all(), key
         reference = expected[key].double().reshape(frames, -1)
         error = (value.double().reshape(frames, -1) - reference).abs().amax(dim=1)
         scale = reference.abs().amax(dim=1)
         assert (error <= 1e-5 * scale + 1e-6).all(), (key, error, scale)
 
 
-def _evaluate(
+def _fused(
     model: torch.nn.Module,
-    graph: Any,
-    atype_t: torch.Tensor,
-    coord_t: torch.Tensor,
-    box_t: torch.Tensor | None,
-    do_atomic_virial: bool = True,
-    **border: torch.Tensor,
+    graph: CanonicalGraph,
+    atype: torch.Tensor,
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    border: BorderPlan | None = None,
 ) -> dict[str, torch.Tensor]:
-    return evaluate_canonical(
-        model,
-        atype_t,
-        graph.n_node,
-        graph.n_local,
-        graph.source,
-        graph.edge_vec,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        do_atomic_virial=do_atomic_virial,
-        coord=coord_t,
-        box=box_t,
-        **border,
+    atomic = model.atomic_model
+    values = dpa4c_canonical_compress_long_range_energy_force(
+        atomic.descriptor,
+        atomic.fitting_net,
+        atomic.long_range,
+        graph,
+        atype,
+        coord,
+        None if border is None else border.communicator,
+        box,
+        fused_atom_bias(atomic, atomic),
+        border=border,
     )
+    names = ("energy", "atom_energy", "force", "virial", "atom_virial", "mask")
+    return dict(zip(names, values, strict=True))
+
+
+def _reference(
+    model: torch.nn.Module,
+    graph: CanonicalGraph,
+    atype: torch.Tensor,
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+) -> dict[str, torch.Tensor]:
+    """Differentiate the charge network and the interaction on their physical graph."""
+    atomic = model.atomic_model
+    inputs = GraphInputs(neighbor_graph_from_canonical(graph, atype.numel()), atype)
+    topologies = build_topologies(
+        atomic.required_topologies(),
+        coord,
+        graph.n_node,
+        None if box is None else box.to(coord.device),
+        atype=atype,
+        topology_params=atomic.topology_params(),
+    )
+    with torch_operators_only():
+        outputs = inputs.evaluate(model, topologies, do_atomic_virial=True)
+    for name in ("virial", "atom_virial"):
+        outputs[name] = outputs[name].reshape(-1, 3, 3)
+    return outputs
 
 
 def _check_fitting_layout(
@@ -115,26 +160,44 @@ def _check_fitting_layout(
     )
 
 
-def test_composed_readouts_in_inference_mode() -> None:
+def test_composed_readouts_in_inference_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Both the local residual network and the charge head need feature gradients."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
     config = _fused_config("les", periodic=False)
     config["fitting_net"]["resnet_dt"] = True
     config["long_range"]["channels"] = 2
     model = _perturbed_model(config)
     model.atomic_model.enable_compression(0.5)
-    route = resolve_canonical_lower(model)
-    assert route.fitting is route.readout is ReadoutMode.COMPOSED
+    target = execution.Target(next(model.parameters()).device)
+    request = execution.Request(
+        ("energy", "atom_energy", "force", "virial", "atom_virial")
+    )
+    bound = execution.bind(model, request, target)
+    assert bound.kernel is None
+    assert {"dpa4c_graph_compress", "dpa4c_graph_compress_backward"} <= set(
+        bound.operators
+    )
+    atype, graph, coord, box = _canonical_inputs(
+        model,
+        np.array([[[0.0, 0.0, 0.0], [1.0, 0.2, 0.3]]]),
+        np.array([[0, 1]]),
+        None,
+    )
+    reference = _reference(model, graph, atype, coord, box)
+    expected = {
+        "energy": reference["energy"].squeeze(-1),
+        "atom_energy": reference["atom_energy"].squeeze(-1)[None],
+        "force": reference["force"][None],
+        "virial": reference["virial"],
+        "atom_virial": reference["atom_virial"][None],
+        "mask": reference["mask"].bool()[None],
+    }
 
     def evaluate() -> dict[str, torch.Tensor]:
-        atype, graph, coord, box = _canonical_inputs(
-            model,
-            np.array([[[0.0, 0.0, 0.0], [1.0, 0.2, 0.3]]]),
-            np.array([[0, 1]]),
-            None,
-        )
-        return _evaluate(model, graph, atype, coord, box)
+        result = bound(AtomicFrames(coord[None].clone(), atype[None].clone()))
+        return {**result, "mask": result.valid("atom_energy")}
 
-    expected = evaluate()
+    _assert_outputs(evaluate(), expected)
     assert expected["force"].abs().max() > 0
     with torch.no_grad():
         _assert_outputs(evaluate(), expected)
@@ -183,20 +246,19 @@ def test_further_blocks_with_long_range_read_halo_rows(
     )
 
     monkeypatch.setenv("DP_NODE_TILE", "0")
-    expected = _evaluate(model, graph, atype_t, coord_t, box_t)
+    expected = _fused(model, graph, atype_t, coord_t, box_t)
+    _assert_outputs(expected, _reference(model, graph, atype_t, coord_t, box_t))
     monkeypatch.setenv("DP_NODE_TILE", str(tile))
 
     points, owner, plan = periodic_images(coord_t, side, model.get_rcut())
     halo_graph = compact_graph(points, owned, model.get_rcut())
-    actual = _evaluate(
+    actual = _fused(
         model,
         halo_graph,
         atype_t[owner],
         points,
         box_t,
-        communicator=plan.communicator,
-        halo_send=plan.send_nodes,
-        halo_swaps=plan.swaps,
+        border=plan,
     )
     assert not actual["mask"][owned:].any()
     assert not actual["atom_energy"][owned:].any()
@@ -239,6 +301,7 @@ def test_fused_operator_matches_composition(
     include a partial tile and the final frame has padded atoms.
     """
     shape = FUSED_LAYOUTS[layout]
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
     monkeypatch.setenv("DP_NODE_TILE", str(tile))
     config = _fused_config(
         kernel, periodic, width=shape["width"], charge=shape["charge"]
@@ -265,14 +328,14 @@ def test_fused_operator_matches_composition(
     inputs = (model, graph, atype_t, coord_t, box_t)
     if periodic:
         with pytest.raises(ValueError, match="Explicit reciprocal sums"):
-            _evaluate(*inputs)
+            _fused(*inputs)
         model.atomic_model.long_range.use_mesh_evaluation()
-    assert resolve_canonical_lower(model).readout is ReadoutMode.FUSED
-    for do_atomic_virial in (True, False):
-        fused = _evaluate(*inputs, do_atomic_virial)
-        with monkeypatch.context() as patch:
-            patch.setattr(dpa4c_canonical, "long_range_op_available", lambda: False)
-            assert resolve_canonical_lower(model).readout is ReadoutMode.COMPOSED
-            composed = _evaluate(*inputs, do_atomic_virial)
-        assert ("atom_virial" in fused) == do_atomic_virial
-        _assert_outputs(fused, composed)
+    target = execution.Target(atype_t.device)
+    bound = execution.bind(model, execution.Request(("energy", "force")), target)
+    assert bound.kernel is not None and bound.kernel.charge is not None
+    expected = _reference(*inputs)
+    _assert_outputs(_fused(*inputs), expected)
+    declined = _fused(model, graph.without_source_csr(), atype_t, coord_t, box_t)
+    assert not declined.pop("atom_virial").any()
+    expected.pop("atom_virial")
+    _assert_outputs(declined, expected)

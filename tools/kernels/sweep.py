@@ -30,10 +30,6 @@ if TYPE_CHECKING:
         Mapping,
     )
 
-    from deepmd.execution.kernels.matching.compact import (
-        CanonicalRoute,
-    )
-
 log = logging.getLogger(__name__)
 
 
@@ -217,28 +213,3 @@ def launch_matches(
         if not relative_peak_error(value, target) <= tolerance:
             return False
     return True
-
-
-def run_autotune(
-    model: torch.nn.Module, device: torch.device, lower_kind: str | CanonicalRoute
-) -> None:
-    """Measure fitting launches for a compact evaluator.
-
-    Graph evaluators use the built-in launches.
-    A measurement failure leaves the built-in defaults available to the trace.
-    """
-    if not is_nvidia(device) or not torch.cuda.is_available():
-        return
-    route = None if isinstance(lower_kind, str) else lower_kind
-    if route is not None and route.fitting_networks:
-        from tools.kernels.fitting_routes import (
-            tune_fitting_routes,
-        )
-
-        try:
-            tune_fitting_routes(model, route)
-        except (ImportError, RuntimeError):
-            log.warning(
-                "Autotuner graph_fitting_routes failed. Keeping default launches.",
-                exc_info=True,
-            )

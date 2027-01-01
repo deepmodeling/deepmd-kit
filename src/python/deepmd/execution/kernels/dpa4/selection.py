@@ -73,9 +73,6 @@ from deepmd.execution.kernels.device.nv.launch.policy import (
     use_cute_infer,
     use_cutile_infer,
 )
-from deepmd.execution.kernels.matching.compact import (
-    CUDAFreezeProfile,
-)
 from deepmd.execution.runtime.precision import (
     _autocast_dtype,
     activation_checkpointing_enabled,
@@ -671,7 +668,7 @@ def _canonical_csr(
 
 
 @torch.autocast("cpu", enabled=False)
-def prepare_cuda_freeze(descriptor: DescrptDPA4) -> CUDAFreezeProfile:
+def prepare_cuda_freeze(descriptor: DescrptDPA4) -> None:
     """Prepare immutable FFN, grid projection, element prior and SO(2) weights.
 
     The branch projections compose algebraically. The product is
@@ -688,21 +685,10 @@ def prepare_cuda_freeze(descriptor: DescrptDPA4) -> CUDAFreezeProfile:
         or get_xp_precision(torch, descriptor.precision) != torch.float32
         or evaluation_amp_enabled()
     ):
-        return CUDAFreezeProfile()
+        return
     for module in descriptor.modules():
         if isinstance(module, BaseGridNet):
             prepare_sphere_grid(module)
-
-    # Estimate the edge width at mmax=1 for all angular schedules. This
-    # empirical threshold controls overlapping buffer lifetimes in the
-    # coordinate adjoint.
-    focus_width = descriptor.focus_dim or descriptor.channels
-    edge_width = (3 * descriptor.lmax + 1) * descriptor.n_focus * focus_width
-    return CUDAFreezeProfile(
-        sample_atoms=127,
-        realize_opcount_threshold=0 if edge_width >= 2048 else 30,
-        autotune_gemm=True,
-    )
 
 
 _IMPLEMENTATIONS = {

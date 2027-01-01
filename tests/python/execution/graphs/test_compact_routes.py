@@ -4,7 +4,6 @@ from __future__ import (
 )
 
 import copy
-import re
 from typing import (
     Any,
 )
@@ -12,8 +11,20 @@ from typing import (
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
+from deepmd.deploy.compression import (
+    compress,
+)
 from deepmd.dpmodel import (
     build,
+)
+from deepmd.dpmodel.composition.terms.linear import (
+    learned_atomic_models,
 )
 from deepmd.dpmodel.definition.presets import (
     expand_model_preset,
@@ -23,6 +34,9 @@ from deepmd.dpmodel.fitting.heads.energy import (
 )
 from deepmd.execution.binding.outputs import (
     evaluate_graph_outputs,
+)
+from deepmd.execution.exchange.local import (
+    supports_exchange,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -34,17 +48,15 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.dpa4c import (
-    availability,
+    frames,
 )
-from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
-from deepmd.execution.kernels.matching.compact import (
-    CanonicalStatus,
-    ReadoutMode,
-    resolve_canonical_lower,
+from deepmd.execution.kernels.matching import (
+    registration,
 )
-from deepmd.execution.kernels.readout import long_range as long_range_kernels
+from deepmd.tensors import (
+    device,
+)
 from deepmd.tensors.device import (
     default_device,
 )
@@ -58,22 +70,42 @@ from tests.cases.model_inputs.dpa4 import (
 )
 from tests.cases.model_inputs.dpa4c import (
     _compressed_config,
+    activate_blocks,
+)
+from tests.support.deployment.artifacts.responses import (
+    assert_energy_response,
+)
+
+
+@pytest.fixture
+def target(
+    nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
+) -> execution.Target:
+    """Match real equations on host tensors with a simulated NVIDIA installation."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    monkeypatch.setattr(
+        device, "resolve_device", lambda value=None: value or torch.device("cpu")
+    )
+    monkeypatch.setattr(frames, "cuda_shape_available", lambda desc: True)
+    monkeypatch.setattr(frames, "operator_available", lambda name, **kwargs: True)
+    return execution.Target(nvidia_target)
+
+
+_RESPONSE = execution.Request(
+    ("energy", "atom_energy", "force", "virial", "atom_virial")
 )
 
 
 def test_compact_canonical_eligibility(
-    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+    monkeypatch: pytest.MonkeyPatch, target: execution.Target
 ) -> None:
-    """Only unbounded FP32 models without parameters or excluded pairs are eligible."""
-    from deepmd.execution.kernels.matching import compact as contract
-
-    monkeypatch.setattr(contract, "supports_exchange", lambda device: True)
+    """Graph evaluation preserves the frame conditions and exchange requirements."""
     for variant in ("plain", "spin", "zbl"):
         model = three_block_model(variant, device=default_device())
-        assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "graph"
-        assert (
-            resolve_canonical_lower(model, device=torch.device("cpu")).evaluator is None
-        )
+        for destination in (target, execution.Target(torch.device("cpu"))):
+            bound = execution.bind(model, _RESPONSE, destination, graph_method="dense")
+            assert bound.plan is not None and bound.kernel is None
+            assert model.atomic_model.supports_canonical_graph()
     for region, key, value in (
         ("fitting_net", "numb_fparam", 2),
         ("fitting_net", "numb_aparam", 2),
@@ -82,36 +114,35 @@ def test_compact_canonical_eligibility(
     ):
         config = copy.deepcopy(THREE_BLOCK_CONFIG)
         (config if region is None else config[region])[key] = value
-        assert (
-            resolve_canonical_lower(build(config), device=nvidia_target).evaluator
-            is None
-        )
+        model = build(config).cpu().eval()
+        bound = execution.bind(model, _RESPONSE, target)
+        assert bound.kernel is None
+        if region == "fitting_net":
+            condition = bound.frame_requirements.conditions[key.removeprefix("numb_")]
+            assert condition.axes[-1] == 2
+        else:
+            assert not model.atomic_model.supports_canonical_graph()
 
-    monkeypatch.setattr(contract, "supports_exchange", lambda device: False)
     message_passing = three_block_model("plain", device=default_device())
     assert message_passing.atomic_model.has_message_passing_across_ranks()
-    assert (
-        resolve_canonical_lower(message_passing, device=nvidia_target).evaluator is None
-    )
+    for missing in (None, "border_exchange", "border_exchange_backward"):
+        monkeypatch.setattr(
+            registration, "has_op", lambda name, *args, **kwargs: name != missing
+        )
+        assert supports_exchange(target.device) is (missing is None)
 
 
 @pytest.mark.parametrize(
-    ("change", "condition"),
+    "change",
     [
-        ({"pair_exclude_types": [[0, 1]]}, "pair_exclude_types"),
-        ({"fitting_net": {"resnet_dt": True}}, "energy fitting"),
+        pytest.param({"pair_exclude_types": [[0, 1]]}, id="pair_exclude_types"),
+        pytest.param({"fitting_net": {"resnet_dt": True}}, id="energy_fitting"),
     ],
 )
-def test_reject_unsupported_multiblock_compression(
-    change: dict,
-    condition: str,
-    nvidia_target: torch.device,
-    monkeypatch: pytest.MonkeyPatch,
+def test_multiblock_compression_preserves_equations(
+    change: dict, target: execution.Target
 ) -> None:
-    """Preflight and export must reject the same unsupported multi-block configuration."""
-    # Generic operators support only one block. Simulate CUDA availability on CPU.
-    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
+    """An unsupported readout leaves every compressed block on the original graph."""
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
     for key, value in change.items():
@@ -120,22 +151,45 @@ def test_reject_unsupported_multiblock_compression(
         else:
             config[key] = value
     model = build(config).to("cpu").eval()
-    pattern = f"compact canonical.*{condition}"
-    route = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
-    assert route.status is CanonicalStatus.REJECTED
-    assert re.search(pattern, route.reason or "")
-    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    actual = resolve_canonical_lower(model, device=nvidia_target)
-    assert actual.status is CanonicalStatus.REJECTED and actual.reason == route.reason
+    activate_blocks(model.get_descriptor())
+    _check_table_fallback(model, target)
+
+
+def _check_table_fallback(model: torch.nn.Module, target: execution.Target) -> None:
+    positions = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [0.0, 1.2, 0.5]]], dtype=torch.float64
+    )
+    types = torch.tensor([[0, 1, 0]])
+    batch = AtomicFrames(positions, types)
+    cpu = execution.Target(positions.device)
+    assert execution.bind(model, _RESPONSE, target).kernel is None
+    expected = forward_graph(model, positions, types, do_atomic_virial=True)
+    report = compress(model, mode="required")
+    assert report is not None and report["tables"]
+    assert execution.bind(model, _RESPONSE, target).kernel is None
+    evaluate = execution.bind(model, _RESPONSE, cpu)
+    result = evaluate(batch)
+    assert expected["force"].abs().max() > 0
+    assert_energy_response(result, expected, _RESPONSE.outputs, rtol=1e-4, atol=8e-6)
+
+    # Vary the constant coefficient of one radial channel in each term alone.
+    for term in learned_atomic_models(model.atomic_model):
+        table = term.descriptor.compress_data
+        saved = table[:, 0].clone()
+        table[:, 0].add_(0.25)
+        changed = evaluate(batch)
+        assert not torch.allclose(changed["energy"], result["energy"])
+        assert not torch.allclose(changed["force"], result["force"])
+        table[:, 0].copy_(saved)
 
 
 def test_compression_checks_each_term_of_a_linear_model(
-    nvidia_target: torch.device,
+    target: execution.Target,
 ) -> None:
-    """A multi-block term needs a canonical evaluator for the entire composition."""
+    """Each term reads its own tables even when a joint kernel cannot serve both."""
     first = _compressed_config(32)
     second = _compressed_config(32)
-    second["descriptor"]["n_blocks"] = 2
+    second["descriptor"].update(n_blocks=2, seed=53)
     config = {
         "type": "linear_ener",
         "type_map": first["type_map"],
@@ -143,81 +197,69 @@ def test_compression_checks_each_term_of_a_linear_model(
         "weights": "mean",
     }
     model = build(config).to("cpu").eval()
-    route = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
-    assert route.status is CanonicalStatus.REJECTED
-    reason = route.reason
-    assert reason is not None and "composition cannot be fused" in reason
-    model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
-    actual = resolve_canonical_lower(model, device=nvidia_target)
-    assert actual.status is CanonicalStatus.REJECTED and actual.reason == reason
+    activate_blocks(model.atomic_model.models[1].descriptor)
+    _check_table_fallback(model, target)
+    assert all(term.descriptor.compress for term in model.atomic_model.models)
 
 
 def test_compression_preflight_checks_canonical_operator_availability(
-    nvidia_target: torch.device,
-    monkeypatch: pytest.MonkeyPatch,
+    target: execution.Target, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Multi-block frame evaluation needs no generic single-block kernel."""
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
-    model = build(config).to("cpu").eval()
-    # The generic single-block operator is not part of this deployment.
-    monkeypatch.setattr(graph_compress, "op_available", lambda spin=False: False)
-    from deepmd.execution.runtime.target import (
-        kernel_target,
-    )
-
-    target = nvidia_target
-    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
-    with kernel_target(target):
-        monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
-        assert resolve_canonical_lower(model, as_compressed=True).evaluator == "dpa4c"
-        monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
-        reason = resolve_canonical_lower(model, as_compressed=True).reason
-        assert reason is not None and "lacks the compact canonical operators" in reason
-    model.get_descriptor().enable_compression(0.5)
-    route = resolve_canonical_lower(model, device=target)
-    assert route.status is CanonicalStatus.REJECTED and route.reason == reason
-
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
-    assert resolve_canonical_lower(model, device=target).evaluator == "dpa4c"
+    model = build(config).cpu().eval()
+    model.atomic_model.enable_compression(0.5)
+    required = {"dpa4c_frames", "dpa4c_canonical_compress_energy_force"}
+    for missing in (None, *sorted(required)):
+        monkeypatch.setattr(
+            frames,
+            "operator_available",
+            lambda name, **kwargs: name in required and name != missing,
+        )
+        bound = execution.bind(model, _RESPONSE, target)
+        assert isinstance(bound.kernel, frames.FrameEnergy) is (missing is None)
+        assert not bound.operators
 
 
-@pytest.mark.parametrize("channels", [8, 64, 128])  # compressed channel width
+@pytest.mark.parametrize("channels", [8, 64, 128])
 def test_auto_lower_kind_selects_compact_canonical(
-    channels: int, monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+    channels: int, monkeypatch: pytest.MonkeyPatch, target: execution.Target
 ) -> None:
-    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
-    model = build(_compressed_config(channels)).to("cpu").eval()
-    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "dpa4c"
-    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: False)
-    assert resolve_canonical_lower(model, device=nvidia_target).evaluator != "dpa4c"
+    model = build(_compressed_config(channels)).cpu().eval()
+    model.atomic_model.enable_compression(0.5)
+    assert isinstance(
+        execution.bind(model, _RESPONSE, target).kernel, frames.FrameEnergy
+    )
+    monkeypatch.setattr(frames, "cuda_shape_available", lambda desc: False)
+    bound = execution.bind(model, _RESPONSE, target)
+    assert bound.kernel is None and not bound.operators
 
 
 def test_folded_charge_state_selects_compact_lower(
-    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+    monkeypatch: pytest.MonkeyPatch, target: execution.Target
 ) -> None:
-    """Only a compressed descriptor folds the condition into its tables."""
-    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
+    """Only the fixed descriptor state can enter a condition-free kernel."""
     config = _compressed_config()
-    config["descriptor"]["add_chg_spin_ebd"] = True
-    config["descriptor"]["default_chg_spin"] = [2.0, 3.0]
-    model = build(config).to("cpu").eval()
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[2.0, 3.0])
+    model = build(config).cpu().eval()
     assert model.get_dim_chg_spin() == 2
-    assert resolve_canonical_lower(model, device=nvidia_target).evaluator != "dpa4c"
-    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
+    assert execution.bind(model, _RESPONSE, target).kernel is None
+    report = compress(model, mode="required")
+    assert report is not None and tuple(report["charge_spin"]) == (2, 3)
     assert model.get_dim_chg_spin() == 0
-    assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "dpa4c"
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
-    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
-    route = resolve_canonical_lower(model, device=nvidia_target)
-    assert route.status is CanonicalStatus.SELECTED
-    assert route.fitting is ReadoutMode.COMPOSED
-    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: False)
-    route = resolve_canonical_lower(model, device=nvidia_target)
-    assert route.status is CanonicalStatus.FALLBACK
-    assert "dpa4c_canonical_compress" in route.reason
+    assert isinstance(
+        execution.bind(model, _RESPONSE, target).kernel, frames.FrameEnergy
+    )
+    kernels = {"dpa4c_graph_compress", "dpa4c_graph_compress_backward"}
+    monkeypatch.setattr(
+        frames, "operator_available", lambda name, **kwargs: name in kernels
+    )
+    bound = execution.bind(model, _RESPONSE, target)
+    assert bound.kernel is None and kernels <= set(bound.operators)
+    kernels.clear()
+    bound = execution.bind(model, _RESPONSE, target)
+    assert bound.kernel is None and not bound.operators
 
 
 @pytest.mark.parametrize(
@@ -225,108 +267,78 @@ def test_folded_charge_state_selects_compact_lower(
     [("les", 1, False), ("sog", 3, False), ("les", 1, True)],
 )
 def test_compressed_export_accounts_for_charge_folding(
-    nvidia_target: torch.device,
-    monkeypatch: pytest.MonkeyPatch,
-    kernel: str,
-    channels: int,
-    charge_state: bool,
+    target: execution.Target, kernel: str, channels: int, charge_state: bool
 ) -> None:
-    """The CUDA deployment check anticipates the folded charge state and readout.
-
-    A second block requires fused force assembly. The scalar projection is
-    supported, including a charge constraint folded by compression. Three
-    channels require the composed readout, which only serves a single block.
-    """
-    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
-    monkeypatch.setattr(long_range_kernels, "op_available", lambda: True)
+    """A scalar charge projection needs every external charge constraint folded."""
     config = _fused_config(kernel, periodic=False, dual_block=True)
     config["long_range"]["channels"] = channels
     if charge_state:
         config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1, 2])
         config["long_range"]["charge_constraint"] = {"source": "charge_spin"}
-    model = build(config).to("cpu").eval()
-    initial = resolve_canonical_lower(model, device=nvidia_target)
-    assert initial.status is not CanonicalStatus.REJECTED
-    before = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
-    model.atomic_model.enable_compression(0.5)
-    after = resolve_canonical_lower(model, device=nvidia_target)
+    model = build(config).cpu().eval()
+    assert execution.bind(model, _RESPONSE, target).kernel is None
+    report = compress(model, mode="required")
+    assert report is not None and report["tables"]
+    bound = execution.bind(model, _RESPONSE, target)
     if channels == 1:
-        assert before.status is not CanonicalStatus.REJECTED
-        assert after.readout is ReadoutMode.FUSED
+        assert bound.kernel is not None and bound.kernel.charge is not None
+        if charge_state:
+            field = model.atomic_model.long_range
+            assert not field.uses_charge_spin()
+            field.charge_state = None
+            assert execution.bind(model, _RESPONSE, target).kernel is None
     else:
-        assert before.status is CanonicalStatus.REJECTED
-        assert "fused long-range operator" in before.reason
-        assert (
-            after.status is CanonicalStatus.REJECTED and after.reason == before.reason
-        )
+        assert bound.kernel is None and not bound.operators
 
 
-def test_compact_readout_requires_mesh(
-    nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_compact_readout_requires_mesh(target: execution.Target) -> None:
     """A mesh operator cannot replace an explicit sum chosen by the model."""
-    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
     config = _fused_config("les", periodic=True)
     config["long_range"]["k_grid_mode"] = "ragged"
     model = build(config).cpu().eval()
     model.atomic_model.enable_compression(0.5)
-    for live in (True, False):
-        route = resolve_canonical_lower(model, device=nvidia_target, live=live)
-        assert route.evaluator is None
-        assert "Explicit reciprocal sums" in route.reason
+    assert execution.bind(model, _RESPONSE, target).kernel is None
+    assert model.atomic_model.long_range.k_grid_mode == "ragged"
     model.atomic_model.long_range.use_mesh_evaluation()
-    route = resolve_canonical_lower(model, device=nvidia_target)
-    assert route.readout is ReadoutMode.FUSED
+    assert execution.bind(model, _RESPONSE, target).kernel.charge is not None
 
 
 def test_canonical_operator_requirements(
-    nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
+    target: execution.Target, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only the explicit long-range composition needs the source CSR and pullback."""
+    """The fused charge head and the differentiable graph have distinct dependencies."""
     config = _compressible_config("les")
     config["long_range"]["charge_net"]["precision"] = "float32"
-    model = build(config).to("cpu").eval()
+    model = build(config).cpu().eval()
     model.atomic_model.enable_compression(0.5)
-    fused = {"dpa4c_canonical_compress_long_range_energy_force"}
-    composed = {
-        "dpa4c_canonical_compress",
-        "dpa4c_canonical_compress_backward_inplace",
+    fused = {"dpa4c_frames", "dpa4c_canonical_compress_long_range_energy_force"}
+    graph = {
+        "dpa4c_graph_compress",
+        "dpa4c_graph_compress_backward",
         "graph_fitting_energy_gradient",
         "canonical_edge_force_virial",
         "frame_scalar_sum",
         "latent_charge_sum",
     }
-    for kernels, expected in (
-        (fused | composed, ReadoutMode.FUSED),
-        (fused, ReadoutMode.FUSED),
-        (composed, ReadoutMode.COMPOSED),
-        (composed - {"graph_fitting_energy_gradient"}, ReadoutMode.COMPOSED),
-        (composed - {"dpa4c_canonical_compress_backward_inplace"}, None),
+    for kernels in (
+        fused | graph,
+        fused,
+        graph,
+        graph - {"graph_fitting_energy_gradient"},
+        graph - {"dpa4c_graph_compress_backward"},
     ):
         monkeypatch.setattr(
-            long_range_kernels,
-            "op_available",
-            lambda kernels=kernels: "latent_charge_sum" in kernels,
+            frames, "operator_available", lambda name, **kwargs: name in kernels
         )
-        monkeypatch.setattr(dpa4c_canonical, "operator_available", kernels.__contains__)
-        route = resolve_canonical_lower(model, device=nvidia_target)
-        if expected is None:
-            assert route.evaluator != "dpa4c"
-            assert "dpa4c_canonical_compress_backward_inplace" in route.reason
-            continue
-        assert route.status is CanonicalStatus.SELECTED
-        assert route.evaluator == "dpa4c"
-        assert route.readout is expected
-        tensor_fitting = (
-            expected is ReadoutMode.COMPOSED
-            and "graph_fitting_energy_gradient" not in kernels
+        bound = execution.bind(model, _RESPONSE, target)
+        assert (bound.kernel is not None) is (fused <= kernels)
+        assert ("dpa4c_graph_compress" in bound.operators) is (
+            "dpa4c_graph_compress_backward" in kernels
         )
-        assert (route.fitting is ReadoutMode.COMPOSED) == tensor_fitting
-        assert route.requires_source_csr is (expected is ReadoutMode.COMPOSED)
 
 
 def test_custom_fitting_and_hooks_in_compact_graph(
-    monkeypatch: pytest.MonkeyPatch,
+    target: execution.Target,
 ) -> None:
     """Custom fittings and hooks must participate in compact evaluation."""
 
@@ -378,22 +390,12 @@ def test_custom_fitting_and_hooks_in_compact_graph(
         comp_custom["energy_redu"], custom_out["energy"], rtol=1e-3, atol=1e-3
     )
 
-    # Canonical layout never fuses a custom fitting subclass.
-    monkeypatch.setattr(
-        "deepmd.execution.kernels.dpa4c.canonical.op_available", lambda: True
-    )
-    monkeypatch.setattr(
-        "deepmd.execution.kernels.dpa4c.availability.cuda_shape_available",
-        lambda _d: True,
-    )
-    route = resolve_canonical_lower(
-        model, device=torch.device("cuda:0"), as_compressed=True, live=True
-    )
-    assert route.engine is None or route.fitting is not ReadoutMode.FUSED
+    assert execution.bind(model, _RESPONSE, target).kernel is None
 
     # Forward hooks on atomic_model bypass _fused_energy_force_graph cleanly.
     hooked = build(cfg).cpu().eval()
     hooked.enable_compression(0.5)
+    assert execution.bind(hooked, _RESPONSE, target).kernel is not None
     ref_e = evaluate_graph_outputs(hooked, GraphInputs(graph, batch.atype))[
         "energy_redu"
     ]
@@ -405,6 +407,7 @@ def test_custom_fitting_and_hooks_in_compact_graph(
         )[1]
     )
     try:
+        assert execution.bind(hooked, _RESPONSE, target).kernel is None
         got_e = evaluate_graph_outputs(hooked, GraphInputs(graph, batch.atype))[
             "energy_redu"
         ]

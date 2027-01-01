@@ -23,26 +23,27 @@ from deepmd.atomistic.frames import (
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.binding.compact import (
-    trace_canonical_graph,
-)
 from deepmd.execution.binding.outputs import (
     evaluate_graph_outputs,
 )
-from deepmd.execution.exchange.local import (
-    BorderPlan,
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
 )
+from deepmd.execution.geometry.compact import (
+    neighbor_graph_from_canonical,
+)
 from deepmd.execution.geometry.frames import (
+    GraphInputs,
     forward_graph,
 )
-from deepmd.execution.geometry.layout import (
-    CanonicalInputs,
+from deepmd.execution.kernels.dpa4c.readout import (
+    dpa4c_canonical_compress_energy_force,
 )
-from deepmd.execution.kernels.matching.compact import (
-    resolve_canonical_lower,
+from deepmd.execution.kernels.readout.fitting import (
+    fitting_operator_arguments,
 )
 from deepmd.execution.runtime.target import (
     is_nvidia,
@@ -61,6 +62,7 @@ from tests.python.execution.graph_inputs.dpa4c import (
     compact_sample,
 )
 from tests.python.execution.graph_inputs.periodic import (
+    compact_graph,
     neighbor_graph,
     periodic_images,
 )
@@ -69,6 +71,9 @@ from tests.python.execution.graph_inputs.periodic_frames import (
     _SIDE,
     _assert_close,
     _frame,
+)
+from tests.support.deployment.artifacts.responses import (
+    assert_energy_response,
 )
 from tests.support.execution.graph_outputs import (
     assert_graph_outputs,
@@ -88,82 +93,9 @@ _GPU = pytest.mark.skipif(
 
 @pytest.mark.cuda_ci
 @_GPU
-@pytest.mark.parametrize("channels", [8, 64])
-def test_source_csr_placeholders(
-    monkeypatch: pytest.MonkeyPatch, channels: int
-) -> None:
-    """Two-entry source CSR placeholders suppress only the per-atom virial."""
-    monkeypatch.setenv("DP_CUDA_INFER", "2")
-    model = build(_compressed_config(channels)).to(default_device()).eval()
-    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    sample, compact = compact_sample(model)
-    inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
-    route = resolve_canonical_lower(model, device=default_device())
-    assert route.evaluator == "dpa4c"
-    program = trace_canonical_graph(
-        model,
-        dict(inputs.named_tensors()),
-        route=route.prepare_weights(snapshot=True),
-        do_atomic_virial=True,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-    )
-    complete = program(*inputs.tensor_args())
-    short = inputs._replace(
-        source_row_ptr=inputs.source_row_ptr.new_zeros(2),
-        source_order=inputs.source_order.new_zeros(2),
-    )
-    declined = program(*short.tensor_args())
-    assert complete["atom_virial"].any()
-    assert not declined["atom_virial"].any()
-    assert declined.keys() == complete.keys()
-    for key, value in complete.items():
-        if key != "atom_virial":
-            assert torch.equal(declined[key], value), key
-
-
-@pytest.mark.cuda_ci
-@_GPU
-def test_multiblock_trace_reads_border_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The communicator and both halo tensors must reach the fused operator."""
-    monkeypatch.setenv("DP_CUDA_INFER", "2")
-    config = _compressed_config(32)
-    config["descriptor"]["n_blocks"] = 2
-    model = build(config).to(default_device()).eval()
-    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    sample, compact = compact_sample(model)
-    plan = BorderPlan.single_domain(default_device())
-    inputs = CanonicalInputs.from_graph(
-        compact,
-        atype=sample.atype,
-        communicator=plan.communicator,
-        halo_send=plan.send_nodes,
-        halo_swaps=plan.swaps,
-    )
-    route = resolve_canonical_lower(model, device=default_device())
-    traced = trace_canonical_graph(
-        model,
-        dict(inputs.named_tensors()),
-        route=route.prepare_weights(snapshot=True),
-        do_atomic_virial=True,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-    )
-    placeholders = {
-        node.name: node for node in traced.graph.nodes if node.op == "placeholder"
-    }
-    for name in ("communicator", "halo_send", "halo_swaps"):
-        assert any(
-            user.target
-            is torch.ops.deepmd.dpa4c_canonical_compress_energy_force.default
-            for user in placeholders[name].users
-        ), name
-
-
-@pytest.mark.cuda_ci
-@_GPU
 def test_compact_case_embedding_with_vacuum_reference(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """The compact program reproduces a shared branch with a vacuum reference."""
     monkeypatch.setenv("DP_CUDA_INFER", "2")
@@ -179,19 +111,198 @@ def test_compact_case_embedding_with_vacuum_reference(
     selected = copy.deepcopy(model)
     selected.get_fitting_net().fold_case_embedding()
     selected.fold_vacuum_reference()
-    route = resolve_canonical_lower(selected, device=default_device())
-    assert route.evaluator == "dpa4c"
-    inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
-    program = trace_canonical_graph(
-        selected,
-        dict(inputs.named_tensors()),
-        route=route.prepare_weights(snapshot=True),
-        do_atomic_virial=False,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-    )
     assert model.get_fitting_net().dim_case_embd == 3
-    assert_graph_outputs(program(*inputs.tensor_args()), reference, compact=True)
+    atomic = selected.atomic_model
+    values = dpa4c_canonical_compress_energy_force(
+        atomic.descriptor,
+        fitting_operator_arguments(atomic.fitting_net, gated=False, prepack=True),
+        compact.without_source_csr(),
+        sample.atype,
+        fused_atom_bias(atomic, atomic),
+    )
+    names = (
+        "energy",
+        "atom_energy",
+        "force",
+        "virial",
+        "atom_virial",
+        "force_mag",
+        "mask",
+    )
+    actual = dict(zip(names, values, strict=True))
+    assert_graph_outputs(actual, reference, compact=True)
+    torch.testing.assert_close(
+        actual["atom_energy"], reference["energy"].double(), atol=8e-6, rtol=1e-4
+    )
+    torch.testing.assert_close(actual["mask"], reference["mask"].int())
+    assert not actual["atom_virial"].any()
+
+    # Isolated atoms retain the supplied per-type energy offsets after folding.
+    positions = torch.zeros((2, 1, 3), dtype=torch.float64, device=default_device())
+    types = torch.tensor([[0], [1]], device=default_device())
+    offsets = model.get_fitting_net().bias_atom_e[:, 0].double()
+    offsets = offsets + model.atomic_model.out_bias[0, :, 0].double()
+    request = execution.Request(("energy", "atom_energy", "force", "virial"))
+    target = execution.Target(default_device())
+    artifact = deploy.freeze(
+        selected, tmp_path / "vacuum.pt2", entries=((request, target),)
+    )
+    with deploy.load(artifact.path, request=request, target=target) as program:
+        result = program(AtomicFrames(positions, types))
+    assert set(result) == set(request.outputs)
+    torch.testing.assert_close(result["energy"], offsets, rtol=1e-5, atol=8e-6)
+    torch.testing.assert_close(
+        result["atom_energy"][:, 0], offsets, rtol=1e-5, atol=8e-6
+    )
+    assert not result["force"].any() and not result["virial"].any()
+
+
+def _spin_branch(
+    *,
+    add_chg_spin_ebd: bool = True,
+    descriptor_precision: str = "float32",
+    fitting_precision: str = "float32",
+) -> dict:
+    """Compact single-block DPA4.5 v20261111 branch for deployment checks."""
+    from deepmd.dpmodel.definition.presets import (
+        expand_model_preset,
+    )
+
+    config = expand_model_preset(
+        {
+            "preset": "dpa4.5-nano-v20261111",
+            "type_map": THREE_BLOCK_CONFIG["type_map"],
+            "descriptor": {
+                "rcut": 3.0,
+                "sel": 40,
+                "channels": 16,
+                "n_radial": 8,
+                "l_schedule": [1],
+                "mixing_layers": [1],
+                "focus_dim": 16,
+                "add_chg_spin_ebd": add_chg_spin_ebd,
+                "random_gamma": False,
+                "precision": descriptor_precision,
+                "seed": 3,
+            },
+            "fitting_net": {
+                "neuron": [16],
+                "precision": fitting_precision,
+                "seed": 3,
+            },
+        }
+    )
+    if not add_chg_spin_ebd:
+        config["descriptor"].pop("default_chg_spin", None)
+    return config
+
+
+def _check_spin_archive(model: torch.nn.Module, path: Path) -> None:
+    """Compare frame and site observables and masks with explicit graph derivatives."""
+    points = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.1]]], dtype=torch.float64
+    )
+    types = torch.tensor([[0, 1, 2]])
+    moments = points * 0.5
+    charge = torch.tensor([[1.0, 2.0]], dtype=torch.float64)
+    frames = AtomicFrames(
+        points, types, conditions={"spin": moments, "charge_spin": charge}
+    )
+    graph = compact_graph(points[0], 3, model.get_rcut(), torch.arange(3))
+    expected = GraphInputs(
+        neighbor_graph_from_canonical(graph, 3),
+        types.flatten(),
+        spin=moments[0].float(),
+        charge_spin=charge,
+    ).evaluate(model, {}, do_atomic_virial=False, input_precision=points.dtype)
+    for name in ("force", "force_mag", "atom_energy", "mask", "mask_mag"):
+        expected[name] = expected[name].unsqueeze(0)
+    assert expected["force_mag"].abs().max() > 0
+    request = execution.Request(
+        ("energy", "atom_energy", "force", "virial", "force_mag")
+    )
+    target = execution.Target(points.device)
+    artifact = deploy.freeze(model, path, entries=((request, target),))
+    for entry in artifact.info.entries:
+        assert entry.operator is None
+        state = next(slot for slot in entry.conditions if slot.name == "charge_spin")
+        assert state.dtype == "int64" and state.axes == (2,)
+    with deploy.load(path, request=request, target=target) as evaluate:
+        assert_energy_response(
+            evaluate(frames), expected, request.outputs, atol=1e-6, rtol=1e-5
+        )
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.parametrize(
+    ("second_chg_spin", "weights", "second_fitting_precision"),
+    [(True, "sum", "float32"), (False, [0.3, 0.7], "float64")],
+)
+def test_composite_native_spin_freeze(
+    tmp_path: Path,
+    second_chg_spin: bool,
+    weights: str | list[float],
+    second_fitting_precision: str,
+) -> None:
+    """Both learned branches contribute to the reopened magnetic program."""
+    first = _spin_branch(add_chg_spin_ebd=True, fitting_precision="float32")
+    second = _spin_branch(
+        add_chg_spin_ebd=second_chg_spin,
+        fitting_precision=second_fitting_precision,
+    )
+    config = {
+        "type": "linear_ener",
+        "type_map": first["type_map"],
+        "models": [first, second],
+        "weights": weights,
+    }
+    model = three_block_model("spin", config, device=default_device()).cpu().eval()
+    _check_spin_archive(model, tmp_path / "composite.pt2")
+
+    fp64_config = {
+        "type": "linear_ener",
+        "type_map": first["type_map"],
+        "models": [first, _spin_branch(descriptor_precision="float64")],
+        "weights": "sum",
+    }
+    fp64_model = (
+        three_block_model("spin", fp64_config, device=default_device()).cpu().eval()
+    )
+    assert fp64_model.atomic_model.graph_edge_dtype() == "float64"
+    assert not fp64_model.atomic_model.supports_canonical_graph()
+    assert (
+        execution.bind(
+            fp64_model,
+            execution.Request(("energy", "force", "force_mag")),
+            execution.Target(torch.device("cpu")),
+        ).kernel
+        is None
+    )
+
+
+@pytest.mark.cpu_ci
+def test_frozen_charge_spin_precision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep FP64 source conditions and export the validated integer index pair."""
+    model = (
+        three_block_model("spin", _spin_branch(), device=default_device()).cpu().eval()
+    )
+    descriptor = model.get_descriptor()
+    monkeypatch.setattr(descriptor, "has_additive_spin_energy", lambda: True)
+    seen_dtypes: list[torch.dtype] = []
+    original = type(descriptor).call_graph
+
+    def record_dtype(*args: object, **kwargs: object) -> object:
+        charge_spin = kwargs.get("charge_spin")
+        assert isinstance(charge_spin, torch.Tensor)
+        seen_dtypes.append(charge_spin.dtype)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(type(descriptor), "call_graph", record_dtype)
+    _check_spin_archive(model, tmp_path / "condition.pt2")
+    assert seen_dtypes[0] == torch.float64
+    assert all(dtype in (torch.float64, torch.int64) for dtype in seen_dtypes)
 
 
 _ENERGY = ("energy", "force", "virial", "atom_energy", "atom_virial")

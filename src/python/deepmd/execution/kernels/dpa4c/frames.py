@@ -57,7 +57,7 @@ from deepmd.execution.kernels.dpa4c.tables import (
     compressed_operator_arguments,
 )
 from deepmd.execution.kernels.matching.compact import (
-    resolve_readout,
+    charge_layout,
 )
 from deepmd.execution.kernels.matching.composition import (
     fused_energy_force_enabled,
@@ -317,19 +317,8 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         ):
             return bound
         if learned.has_long_range():
-            field = learned.long_range
-            readout = resolve_readout(
-                parts,
-                as_compressed=True,
-                fused=True,
-                composed=False,
-                vectors=False,
-                charge_input=False,
-            )
-            if isinstance(readout, str):
-                return bound
-            charge = fitting_layout(field.charge_net, gated=False)
-            if not isinstance(charge, FittingLayout):
+            charge = charge_layout(learned)
+            if charge is None:
                 return bound
             operators = ("dpa4c_canonical_compress_long_range_energy_force",)
         else:

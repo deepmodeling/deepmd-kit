@@ -58,7 +58,6 @@ from deepmd.dpmodel.nn.state.module import (
 class DPModel(DPModelBase, SharedState, Module, AtomicModelBinding, BaseModel):
     """Evaluate a fitted quantity on rectangular or frame-segmented inputs."""
 
-    graph_exportable = True
     atomic_model_cls = DPAtomicModel
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -150,7 +149,6 @@ class DensityModel(DensityModelBase, DPModel):
 class SpinModel(SharedState, Module, SpinModelBase, AtomicModelBinding, BaseModel):
     """Evaluate the real sites of a paired-site energy model."""
 
-    graph_exportable = True
     ragged_batches = False
     forward = DPModelBase.forward
 

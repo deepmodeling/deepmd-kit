@@ -25,21 +25,20 @@ from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
-from deepmd.execution.binding.compact import (
-    evaluate_canonical,
-    trace_canonical_graph,
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
 )
-from deepmd.execution.kernels.device.nv.readout import routes as route_tables
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
 )
 from deepmd.execution.kernels.matching.compact import (
-    resolve_canonical_lower,
+    ModelParts,
 )
 from deepmd.execution.kernels.readout.fitting import (
     SWIGLU,
     FittingArguments,
     fitting_operator_arguments,
+    fitting_probe_limit,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.graphs import (  # noqa: F401
     _canonical_cluster,
@@ -413,10 +412,12 @@ def _compiled_route_kernels(directory: str) -> None:
         aoti_compile_and_package,
         aoti_load_package,
     )
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
 
     from deepmd.execution.geometry.compact import (
         canonical_graph_from_rows,
-        canonical_index_bytes,
     )
     from deepmd.execution.geometry.layout import (
         CanonicalInputs,
@@ -426,9 +427,6 @@ def _compiled_route_kernels(directory: str) -> None:
     os.environ["DP_NODE_TILE"] = "0"
     model = _route_model()
     device = torch.device("cuda", torch.cuda.current_device())
-    route = resolve_canonical_lower(model, device=device)
-    workload = route_tables._workload(route)
-    key = route_tables.network_key(route.fitting_networks[0])
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
     node_count = 32 * multiprocessors * 4
     bulk = fitting_routes._bulk_graph(model.get_rcut(), node_count, device)
@@ -441,42 +439,42 @@ def _compiled_route_kernels(directory: str) -> None:
         with_source_csr=True,
     )
     atype = torch.arange(node_count, device=device) % 2
-    inputs = (
-        atype,
-        graph.n_node,
-        graph.n_local,
-        canonical_index_bytes(graph.source),
-        graph.edge_vec,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-    )
+    inputs = CanonicalInputs.from_graph(graph, atype=atype).tensor_args()
     model.to(device)
-    reference = evaluate_canonical(model, *inputs, do_atomic_virial=True)
-    assert reference["atom_virial"].any()
+    learned = model.atomic_model
+    fitting = learned.fitting_net
+    bias = fused_atom_bias(learned, learned)
+    reference = dpa4c_canonical_compress_energy_force(
+        learned.descriptor, fitting, graph, atype, bias
+    )
+    assert reference[4].any()
     torch.testing.assert_close(
-        reference["atom_virial"].double().sum(0),
-        reference["virial"][0],
+        reference[4].double().sum(0),
+        reference[3][0],
         atol=1e-5,
         rtol=1e-5,
     )
-    default = _default_kernels(
-        fitting_operator_arguments(route.fitting_networks[0]), node_count
-    )
-    named = dict(CanonicalInputs(*inputs).named_tensors())
+    packed = fitting_operator_arguments(fitting, gated=False, prepack=True)
+    default = _default_kernels(packed, node_count)
     for name, table in (
         ("per-layer", _single_route(PER_LAYER)),
         ("rules", []),
     ):
-        route_tables._ROUTE_TABLES[(workload, key)] = tuple(table)
         archive = os.path.join(directory, f"{name}.pt2")
-        traced = trace_canonical_graph(
-            model,
-            named,
-            route=route.prepare_weights(snapshot=True),
-            do_atomic_virial=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
+
+        def lower(*values: torch.Tensor, table: list[int] = table) -> tuple:
+            sample = CanonicalInputs(*values)
+            return dpa4c_canonical_compress_energy_force(
+                learned.descriptor,
+                packed,
+                sample.graph(),
+                sample.atype,
+                bias,
+                fitting_routes=table,
+            )
+
+        traced = make_fx(lower, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
+            *inputs
         )
         program = torch.export.export(traced, inputs, strict=False)
         aoti_compile_and_package(program, package_path=archive)
@@ -500,7 +498,7 @@ def _compiled_route_kernels(directory: str) -> None:
         torch.testing.assert_close(runner(*inputs), reference, rtol=0, atol=0)
 
 
-def test_the_measured_routes_reach_the_compiled_program(tmp_path: pathlib.Path) -> None:
+def test_explicit_routes_reach_the_compiled_program(tmp_path: pathlib.Path) -> None:
     """AOTInductor must reproduce the model under each recorded route."""
     run_in_process(_compiled_route_kernels, str(tmp_path))
 
@@ -583,82 +581,70 @@ def test_frozen_frame_projections(
             torch.ops.deepmd.dpa4c_frames(inputs, malformed, request.outputs)
 
 
-def test_canonical_autotune_failure(
+def test_autotune_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A failed benchmark preserves the default routes without hiding an unsupported fitting."""
-    from deepmd.execution.kernels.matching.compact import (
-        CanonicalStatus,
-    )
-    from tools.kernels.sweep import (
-        run_autotune,
-    )
-
+    """A failed benchmark preserves defaults without hiding an unsupported fitting."""
     device = torch.device("cuda", torch.cuda.current_device())
-    monkeypatch.setattr(route_tables, "_ROUTE_TABLES", {})
+    tables: dict = {}
     tune = Mock(side_effect=RuntimeError("fitting benchmark unavailable"))
     monkeypatch.setattr(fitting_routes, "_tune_network", tune)
     model = _route_model(n_blocks=2, channels=32)
     _require_cuda_shape(model.get_descriptor())
-    with caplog.at_level(logging.WARNING, logger="tools.kernels.sweep"):
-        route = resolve_canonical_lower(model, device=device)
-        run_autotune(model, device, route)
+    with caplog.at_level(logging.WARNING, logger="tools.kernels.fitting_routes"):
+        assert fitting_routes.tune_fitting_routes(model, device, tables) == [[]]
     tune.assert_called_once()
-    assert "graph_fitting_routes" in caplog.text
-    assert not route_tables._ROUTE_TABLES
-    assert route.evaluator == "dpa4c"
+    assert "fitting benchmark unavailable" in caplog.text
+    assert not tables
 
     unsupported = _route_model(n_blocks=2, channels=32, resnet_dt=True)
-    rejected = resolve_canonical_lower(unsupported, device=device)
-    assert rejected.status is CanonicalStatus.REJECTED
-    assert "resnet_dt" in rejected.reason
+    with pytest.raises(ValueError, match="resnet_dt"):
+        fitting_routes.tune_fitting_routes(unsupported, device, tables)
     tune.assert_called_once()
 
 
 def test_the_route_tuner_leaves_other_models_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Skip network tuning for models and lowerings without fused fitting."""
-    from tools.kernels.sweep import (
-        run_autotune,
+    """Skip unsupported shapes, uncompressed samples and missing operators."""
+    from deepmd.execution.kernels.matching.registration import (
+        torch_operators_only,
     )
 
     tables: dict = {}
-    monkeypatch.setattr(route_tables, "_ROUTE_TABLES", tables)
     device = torch.device("cuda", torch.cuda.current_device())
     for layers in ((64, 96), (64,) * 9):
         model = _route_model(neuron=layers)
-        route = resolve_canonical_lower(model, device=device)
-        assert route.fitting_networks
-        fitting_routes.tune_fitting_routes(model, route)
+        assert fitting_routes.tune_fitting_routes(model, device, tables) == [[]]
         assert not tables
     tune = Mock()
     monkeypatch.setattr(fitting_routes, "_tune_network", tune)
     for model in (_route_model(compressed=False), torch.nn.Linear(2, 2)):
-        fitting_routes.tune_fitting_routes(
-            model, resolve_canonical_lower(model, device=device)
-        )
-        tune.assert_not_called()
+        assert fitting_routes.tune_fitting_routes(model, device, tables) == []
+    cpu = torch.device("cpu")
     model = _route_model()
-    run_autotune(model, device, "graph")
+    assert fitting_routes.tune_fitting_routes(model, cpu, tables) == []
+    with torch_operators_only():
+        assert fitting_routes.tune_fitting_routes(model, device, tables) == []
     tune.assert_not_called()
-    assert tables == {}
-    route = resolve_canonical_lower(model, device=device)
-    assert route_tables.fitting_routes(route) == [[]]
+    assert not tables
 
 
 @pytest.mark.parametrize("width", [96, 192])
-def test_a_measured_table_names_only_its_departures_from_the_rules(width: int) -> None:
+def test_a_measured_table_names_only_its_departures_from_the_rules(
+    width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Keep only measured departures from the rule for the current device.
 
     The synthetic winner switches inside a band. Probe both sides of every
     band boundary and of the switch found by bisection.
     """
+    monkeypatch.setenv("DP_NODE_TILE", "0")
     fitting = _energy_fitting(_build_descriptor(8), width, 3, seed=31)
     network = fitting_operator_arguments(fitting)
     ws = network.weights
     device = torch.device("cuda", torch.cuda.current_device())
-    largest, block = route_tables.MAX_RUN_NODES, fitting_routes.BLOCK
+    largest, block = fitting_probe_limit(), fitting_routes.BLOCK
     bands = [
         int(bound)
         for bound in torch.ops.deepmd.graph_fitting_route_bands(
@@ -718,19 +704,15 @@ def test_the_route_tuner_times_the_first_block_of_several(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Capture the first block for tuning without dropping blocks from the model."""
-    from deepmd.execution.kernels.matching.compact import (
-        CanonicalStatus,
-    )
-
     model = _route_model(n_blocks=2, channels=32, neuron=(64, 64))
     device = torch.device("cuda", torch.cuda.current_device())
-    route = resolve_canonical_lower(model, device=device)
-    assert route.status is CanonicalStatus.SELECTED
-    (fitting,) = route.fitting_networks
+    parts = ModelParts.resolve(model.atomic_model)
+    assert parts is not None
+    fitting = parts.learned.fitting_net
     monkeypatch.setenv("DP_NODE_TILE", "512")
-    workload = route_tables._workload(route)
+    workload = fitting_routes._workload(parts, device)
     bench = fitting_routes._BlockBench(
-        route, workload, fitting, fitting.bias_atom_e[:, 0]
+        parts, workload, fitting, fitting.bias_atom_e[:, 0]
     )
     assert not bench.descriptor.has_message_passing()
     assert model.get_descriptor().has_message_passing()
@@ -750,7 +732,6 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     the operator gives the outputs of the rules bit for bit under it.
     """
     tables: dict = {}
-    monkeypatch.setattr(route_tables, "_ROUTE_TABLES", tables)
     # The numerical check needs a real table and CUDA captures. Device clock
     # stabilization is only material to the choice of the fastest route.
     monkeypatch.setattr(fitting_routes, "LEAD_IN_MS", 2.0)
@@ -759,10 +740,9 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     monkeypatch.setenv("DP_NODE_TILE", "16384")
     device = torch.device("cuda", torch.cuda.current_device())
     model = _route_model()
-    route = resolve_canonical_lower(model, device=device)
-    fitting_routes.tune_fitting_routes(model, route)
-    learned = model.atomic_model.fused_decomposition()[0]
-    fitting = learned.fitting_net.to(device).eval()
+    (table,) = fitting_routes.tune_fitting_routes(model, device, tables)
+    learned = model.to(device).atomic_model
+    fitting = learned.fitting_net
     network = fitting_operator_arguments(fitting)
     if not any(
         torch.ops.deepmd.graph_fitting_route_choices(
@@ -770,7 +750,7 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
         )
         for nodes in (1, 16384)
     ):
-        assert not tables
+        assert not table and not tables
         assert all(
             torch.ops.deepmd.graph_fitting_route_rule(
                 network.weights, nodes, network.activation
@@ -779,12 +759,16 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
             for nodes in (1, 16384)
         )
         return
-    (table,) = route_tables.fitting_routes(route)
     assert list(tables.values()) == [tuple(table)]
     # The fitting widths agree but the surrounding radial scans differ.
-    other = resolve_canonical_lower(_route_model(radial_modes=8), device=device)
-    assert route_tables.fitting_routes(other) == [[]]
-    fingerprint = list(route_tables._fingerprint(device))
+    other = _route_model(radial_modes=8)
+    measure = Mock(return_value=([], [RULES]))
+    monkeypatch.setattr(fitting_routes, "_measure", measure)
+    assert fitting_routes.tune_fitting_routes(model, device, tables) == [table]
+    measure.assert_not_called()
+    fitting_routes.tune_fitting_routes(other, device, tables)
+    measure.assert_called_once()
+    fingerprint = torch.ops.deepmd.graph_fitting_route_fingerprint(device.index)
     header = 1 + len(fingerprint)
     assert table[:header] == [ROUTE_TABLE_MAGIC, *fingerprint]
     intervals = table[header]
@@ -792,8 +776,8 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     choices = table[header + intervals :]
     assert len(choices) == intervals
     assert bounds == sorted(set(bounds)) and all(0 < b < 16384 for b in bounds)
-    descriptor = learned.descriptor.to(device).eval()
-    bias = fitting.bias_atom_e[:, 0]
+    descriptor = learned.descriptor
+    bias = fused_atom_bias(model.atomic_model, learned)
     for node_count, choice in zip([*bounds, 16384], choices, strict=True):
         if choice != RULES:
             resolved = torch.ops.deepmd.graph_fitting_route_resolve(

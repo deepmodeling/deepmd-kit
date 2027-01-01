@@ -51,7 +51,7 @@ __all__ = [
     "fitting_energy_and_gradient",
     "fitting_layout",
     "fitting_operator_arguments",
-    "fitting_rejection",
+    "fitting_probe_limit",
     "graph_fitting",
     "hidden_width",
     "node_tile",
@@ -75,6 +75,11 @@ def node_tile() -> int:
     if tile < 0:
         raise ValueError(f"DP_NODE_TILE must be a nonnegative integer, got {value!r}")
     return tile
+
+
+def fitting_probe_limit() -> int:
+    """Probe the full tile or a default-sized sample for untiled launches."""
+    return node_tile() or _DEFAULT_TILE
 
 
 def op_available(*, backward: bool = True) -> bool:
@@ -217,12 +222,6 @@ def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | st
     return FittingLayout(hidden, head, activation)
 
 
-def fitting_rejection(fit: Any, *, gated: bool | None = None) -> str | None:
-    """Explain why a compact operator cannot represent the fitting network."""
-    layout = fitting_layout(fit, gated=gated)
-    return layout if isinstance(layout, str) else None
-
-
 @dataclass(frozen=True)
 class FittingArguments:
     """Fused operator arguments derived from one fitting network.
@@ -311,10 +310,6 @@ def _pack_transposes(
     weights: list[torch.Tensor], activation: int
 ) -> torch.Tensor | None:
     """Pack immutable float4-aligned rows for a fused backward pass."""
-    from deepmd.execution.kernels.device.nv.readout.routes import (
-        MAX_RUN_NODES,
-    )
-
     # Full runs and tails select kernels independently. A per-layer full
     # run can still have a fused tail requiring all backward sheets.
     device = weights[0].device
@@ -322,7 +317,7 @@ def _pack_transposes(
         torch.ops.deepmd.graph_fitting_route_choices(
             device.index, weights, nodes, activation
         )
-        for nodes in (1, node_tile() or MAX_RUN_NODES)
+        for nodes in (1, fitting_probe_limit())
     ):
         return None
     return torch.cat(

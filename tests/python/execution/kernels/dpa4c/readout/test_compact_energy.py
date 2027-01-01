@@ -10,17 +10,23 @@ from typing import (
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
     build_compression_artifacts,
 )
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
+)
+from deepmd.execution.exchange.local import (
+    BorderPlan,
+)
 from deepmd.execution.geometry.compact import (
     canonical_graph_from_pairs,
-)
-from deepmd.execution.kernels.dpa4c.canonical import (
-    op_available,
 )
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
@@ -28,12 +34,29 @@ from deepmd.execution.kernels.dpa4c.readout import (
 from deepmd.execution.kernels.dpa4c.selection import (
     resolve_fused_energy_force,
 )
+from deepmd.execution.kernels.matching.registration import (
+    operator_available,
+)
+from deepmd.execution.kernels.readout.fitting import (
+    fitting_operator_arguments,
+)
 from deepmd.execution.runtime.target import (
     backend_device_type,
     is_nvidia,
 )
+from deepmd.tensors.device import (
+    default_device,
+)
 from tests.cases.model_inputs.dpa4c import (
+    _compressed_config,
     activate_blocks,
+)
+from tests.python.execution.graph_inputs.dpa4c import (
+    compact_sample,
+)
+from tests.python.execution.graph_inputs.periodic import (
+    compact_graph,
+    periodic_images,
 )
 from tests.python.execution.kernels.dpa4c.fixtures.compact_reference import (
     _check_canonical_against_reference,
@@ -66,13 +89,89 @@ from tests.python.execution.kernels.dpa4c.fixtures.operands import (
 )
 
 _CANONICAL = pytest.mark.skipif(
-    not is_nvidia(backend_device_type()) or not op_available(),
+    not is_nvidia(backend_device_type())
+    or not operator_available("dpa4c_canonical_compress_energy_force"),
     reason="Requires the CUDA canonical DPA4C operator",
 )
 _CANONICAL_MARKS = (pytest.mark.cuda_ci, _CANONICAL)
 
 
 pytestmark = pytest.mark.usefixtures("kernel_device")
+
+
+@pytest.mark.cuda_ci
+@_CANONICAL
+@pytest.mark.parametrize("channels", [8, 64])
+def test_source_csr_placeholders(
+    monkeypatch: pytest.MonkeyPatch, channels: int
+) -> None:
+    """Two-entry source CSR placeholders suppress only the per-atom virial."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    model = build(_compressed_config(channels)).to(default_device()).eval()
+    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
+    sample, compact = compact_sample(model)
+    atomic = model.atomic_model
+    fitting = fitting_operator_arguments(atomic.fitting_net, gated=False, prepack=True)
+    bias = fused_atom_bias(atomic, atomic)
+    complete = dpa4c_canonical_compress_energy_force(
+        atomic.descriptor, fitting, compact, sample.atype, bias
+    )
+    short = compact.without_source_csr()
+    assert short.source_row_ptr.numel() == short.source_order.numel() == 2
+    declined = dpa4c_canonical_compress_energy_force(
+        atomic.descriptor, fitting, short, sample.atype, bias
+    )
+    assert complete[4].any()
+    assert not declined[4].any()
+    for index, value in enumerate(complete):
+        if index != 4:
+            assert torch.equal(declined[index], value)
+    with pytest.raises(ValueError, match="n_blocks > 1"):
+        dpa4c_canonical_compress_energy_force(
+            atomic.descriptor,
+            fitting,
+            compact,
+            sample.atype,
+            bias,
+            border=BorderPlan.single_domain(default_device()),
+        )
+
+
+@pytest.mark.cuda_ci
+@_CANONICAL
+def test_multiblock_reads_border_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The communicator and both halo tensors must reach the fused operator."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    config = _compressed_config(32)
+    config["descriptor"]["n_blocks"] = 2
+    model = build(config).to(default_device()).eval()
+    atomic = model.atomic_model
+    activate_blocks(atomic.descriptor)
+    atomic.descriptor.enable_compression(min_nbor_dist=0.5)
+    fitting = fitting_operator_arguments(atomic.fitting_net, gated=False, prepack=True)
+    points = torch.tensor([[0.0, 0.1, 0.1], [4.0, 0.2, 0.2]], device=default_device())
+    images, owner, plan = periodic_images(points, 5.0, 3.0)
+    graph = compact_graph(images, 2, 3.0)
+    bias = fused_atom_bias(atomic, atomic)
+
+    def evaluate(border: BorderPlan) -> tuple[torch.Tensor, ...]:
+        return dpa4c_canonical_compress_energy_force(
+            atomic.descriptor, fitting, graph, owner, bias, border=border
+        )
+
+    expected = evaluate(plan)
+    assert plan.send_nodes.numel() == 2
+    padded = torch.cat((plan.send_nodes, plan.send_nodes.flip(0)))
+    torch.testing.assert_close(
+        evaluate(dataclasses.replace(plan, send_nodes=padded)), expected
+    )
+    changed = evaluate(dataclasses.replace(plan, send_nodes=plan.send_nodes.flip(0)))
+    assert not torch.equal(changed[0], expected[0])
+    for field in ("send_nodes", "swaps", "communicator"):
+        with pytest.raises(
+            RuntimeError, match="send list, the swaps and the communicator"
+        ):
+            evaluate(dataclasses.replace(plan, **{field: None}))
 
 
 def _compact_arguments(arguments: tuple, index_dtype: torch.dtype) -> tuple:

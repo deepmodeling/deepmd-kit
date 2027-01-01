@@ -52,14 +52,14 @@ from deepmd.dpmodel.elements.radii import (
 from deepmd.dpmodel.options.model.short_range import (
     DEFAULT_TRUNCATION,
 )
-from deepmd.execution.binding.compact import (
-    evaluate_canonical,
-)
 from deepmd.execution.binding.outputs import (
     evaluate_graph_outputs,
 )
 from deepmd.execution.binding.samples import (
     sample_geometry,
+)
+from deepmd.execution.binding.vacuum import (
+    fused_atom_bias,
 )
 from deepmd.execution.geometry.compact import (
     canonical_graph_from_neighbor_graph,
@@ -68,17 +68,13 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.geometry.layout import (
-    CanonicalInputs,
-)
 from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.device.nv.readout.dpa4c import (
     all_shapes_available,
     ef_op_available,
 )
-from deepmd.execution.kernels.matching.compact import (
-    CanonicalStatus,
-    resolve_canonical_lower,
+from deepmd.execution.kernels.dpa4c.readout import (
+    dpa4c_canonical_compress_energy_force,
 )
 from deepmd.execution.runtime.target import (
     is_nvidia,
@@ -743,17 +739,48 @@ class TestCompressedDPA4CZBLBridging:
         monkeypatch.setenv("DP_NODE_TILE", tile)
         reference = self._autograd_lower(monkeypatch, self.inputs)
         graph = canonical_graph_from_neighbor_graph(self.inputs.graph)
-        inputs = CanonicalInputs.from_graph(graph, atype=self.inputs.atype)
+        learned, pair = self.model.atomic_model.fused_decomposition()
+        bias = fused_atom_bias(self.model.atomic_model, learned)
         name = "dpa4c_canonical_compress_energy_force"
         operator = getattr(torch.ops.deepmd, name)
         with patch.object(torch.ops.deepmd, name, wraps=operator) as invoke:
-            canonical = evaluate_canonical(
-                self.model, *inputs.tensor_args(), do_atomic_virial=True
+            values = dpa4c_canonical_compress_energy_force(
+                learned.descriptor,
+                learned.fitting_net,
+                graph,
+                self.inputs.atype,
+                bias,
+                pair_table=pair.pair_table,
             )
+        names = (
+            "energy",
+            "atom_energy",
+            "force",
+            "virial",
+            "atom_virial",
+            "force_mag",
+            "mask",
+        )
+        canonical = dict(zip(names, values, strict=True))
         invoke.assert_called_once()
         fields = [arg.name for arg in operator.default._schema.arguments]
         assert invoke.call_args.args[fields.index("tile")] == int(tile)
         assert invoke.call_args.args[fields.index("pair_table")].numel() > 0
+        # The repulsive energy can dominate the total and conceal a learned-term error.
+        learned_only = dpa4c_canonical_compress_energy_force(
+            learned.descriptor,
+            learned.fitting_net,
+            graph,
+            self.inputs.atype,
+            fused_atom_bias(learned, learned),
+        )
+        expected = learned.forward_common_atomic_graph(
+            self.inputs.graph, self.inputs.atype
+        )
+        torch.testing.assert_close(
+            learned_only[1], expected["energy"].double(), atol=8e-6, rtol=1e-4
+        )
+        torch.testing.assert_close(canonical["mask"], reference["mask"].int())
         assert_graph_outputs(
             canonical, reference, compact=True, atomic=True, atol=2e-4, rtol=2e-4
         )
@@ -767,13 +794,12 @@ class TestCompressedDPA4CZBLBridging:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The automatic short-range package retains the clamp, ZBL and biases."""
-        route = resolve_canonical_lower(self.model, device=default_device())
-        assert route.evaluator == "dpa4c"
+        monkeypatch.setenv("DP_CUDA_INFER", "2")
         path = tmp_path / "bridged.pt2"
         request = execution.Request(outputs=ENERGY_OUTPUTS)
-        deploy.freeze(
-            self.model, path, entries=((request, execution.Target(default_device())),)
-        )
+        target = execution.Target(default_device())
+        artifact = deploy.freeze(self.model, path, entries=((request, target),))
+        assert all(entry.operator == "dpa4c_frames" for entry in artifact.info.entries)
         coord, types, box = sample_geometry(
             self.model, nframes=2, nloc=9, dtype=torch.float32, device=default_device()
         )
@@ -805,11 +831,13 @@ class TestCompressedDPA4CZBLBridging:
     def test_compressed_model_exports_like_its_learned_part(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        route = resolve_canonical_lower(self.model, device=default_device())
-        if is_nvidia(default_device()):
-            assert route.status is CanonicalStatus.SELECTED
-        else:
-            assert route.status is CanonicalStatus.FALLBACK
+        monkeypatch.setenv("DP_CUDA_INFER", "2")
+        bound = execution.bind(
+            self.model,
+            execution.Request(ENERGY_OUTPUTS),
+            execution.Target(default_device()),
+        )
+        assert (bound.kernel is not None) is is_nvidia(default_device())
         assert self.model.atomic_model.graph_edge_dtype() == "float32"
         assert not self.model.atomic_model.has_message_passing_across_ranks()
         args = self.inputs.tensor_args(magnetic=False)
@@ -853,8 +881,12 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
         .eval()
     )
     assert (
-        resolve_canonical_lower(standalone, device=default_device()).status
-        is CanonicalStatus.FALLBACK
+        execution.bind(
+            standalone,
+            execution.Request(ENERGY_OUTPUTS),
+            execution.Target(default_device()),
+        ).kernel
+        is None
     )
     assert standalone.atomic_model.graph_edge_dtype() == "float64"
 
@@ -869,8 +901,10 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
     )
     assert mixed.atomic_model.graph_edge_dtype() == "float64"
     assert (
-        resolve_canonical_lower(mixed, device=default_device()).status
-        is CanonicalStatus.FALLBACK
+        execution.bind(
+            mixed, execution.Request(ENERGY_OUTPUTS), execution.Target(default_device())
+        ).kernel
+        is None
     )
 
     # A non-binary-representable close contact distinguishes FP64 edges from FP32.
@@ -938,6 +972,9 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
             .to(default_device())
             .eval()
         )
-        route = resolve_canonical_lower(mb_mixed, device=default_device())
-        assert route.status is CanonicalStatus.REJECTED
-        assert route.reason is not None and "float64" in route.reason
+        monkeypatch.setenv("DP_CUDA_INFER", "2")
+        request = execution.Request(ENERGY_OUTPUTS)
+        target = execution.Target(default_device())
+        assert execution.bind(mb_learned, request, target).kernel is not None
+        assert execution.bind(mb_mixed, request, target).kernel is None
+        assert mb_mixed.atomic_model.graph_edge_dtype() == "float64"

@@ -361,14 +361,13 @@ def test_backward_operator_satisfies_its_schema(
         pytest.param(True, id="all-shapes", marks=pytest.mark.cuda_ci),
     ],
 )
-def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None:
-    """Every official DPA4C preset is compiled regardless of DEEPMD_ENABLE_DPA4_ALL_SHAPES.
-
-    Extended non-preset shapes match ``all_shapes_available()`` in both
-    ``cuda_shape_available`` and ``graph_operator_eligible``, and a multi-block
-    extended model emits an actionable diagnostic mentioning
-    ``DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`` when compiled without extended shapes.
-    """
+def test_selective_compilation_preset_union_and_fallback(
+    extended: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Official presets always run, while optional widths can use tensor tables."""
+    from deepmd import (
+        execution,
+    )
     from deepmd.dpmodel import (
         build,
     )
@@ -376,9 +375,8 @@ def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None
         MODEL_PRESETS,
         expand_model_preset,
     )
-    from deepmd.execution.kernels.matching.compact import (
-        CanonicalStatus,
-        resolve_canonical_lower,
+    from deepmd.tensors.device import (
+        default_device,
     )
     from tests.cases.model_inputs.dpa4c import (
         _compressed_config,
@@ -431,13 +429,13 @@ def test_selective_compilation_preset_union_and_fallback(extended: bool) -> None
     assert graph_operator_eligible(custom_single) is extended
 
     custom["descriptor"].update(n_blocks=2, rcut=[3.0, 2.5])
-    custom_duo = build(custom).cpu().eval()
-    route = resolve_canonical_lower(custom_duo, as_compressed=True)
-    if extended:
-        assert route.status is CanonicalStatus.SELECTED, route
-    else:
-        assert (
-            route.status is CanonicalStatus.REJECTED
-            and route.reason is not None
-            and "DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON" in route.reason
-        ), route
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    custom_duo = build(custom).to(default_device()).eval()
+    custom_duo.atomic_model.enable_compression(0.5)
+    bound = execution.bind(
+        custom_duo,
+        execution.Request(("energy", "force")),
+        execution.Target(default_device()),
+    )
+    assert (bound.kernel is not None) is extended
+    assert not bound.operators

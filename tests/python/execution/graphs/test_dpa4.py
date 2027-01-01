@@ -32,21 +32,14 @@ from deepmd.dpmodel.descriptor.dpa4.network import (
 from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
     DescrptDPA4,
 )
-from deepmd.execution.binding.compact import (
-    evaluate_canonical,
-    evaluate_canonical_graph,
-    trace_canonical_graph,
-)
 from deepmd.execution.geometry.compact import (
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
+    neighbor_graph_from_canonical,
 )
 from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
-)
-from deepmd.execution.geometry.layout import (
-    CanonicalInputs,
 )
 from deepmd.execution.kernels.dpa4 import (
     selection,
@@ -125,33 +118,11 @@ def _evaluate(
     moment: torch.Tensor | None,
     plan: BorderPlan | None = None,
 ) -> dict[str, torch.Tensor]:
-    """The compact canonical lower of a graph with the per-atom virial."""
-    charge_spin = torch.tensor(
-        [[1.0, 2.0]], dtype=torch.float64, device=default_device()
-    )
-    border = (
-        {}
-        if plan is None
-        else {
-            "communicator": plan.communicator,
-            "halo_send": plan.send_nodes,
-            "halo_swaps": plan.swaps,
-        }
-    )
-    return evaluate_canonical(
-        model,
-        atype,
-        graph.n_node,
-        graph.n_local,
-        graph.source,
-        graph.edge_vec,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        do_atomic_virial=True,
-        spin=moment,
-        charge_spin=charge_spin,
-        **border,
+    """Evaluate the compact geometry through the selected graph equations."""
+    charge_spin = torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=atype.device)
+    view = neighbor_graph_from_canonical(graph, atype.numel())
+    return GraphInputs(view, atype, spin=moment, charge_spin=charge_spin).evaluate(
+        model, {}, do_atomic_virial=True, comm_dict=plan
     )
 
 
@@ -307,181 +278,6 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
     assert torch.count_nonzero(expected["force"]) > 0
     for key in ("energy", "force", "virial", "atom_virial"):
         _assert_close(actual[key], expected[key])
-
-
-def _spin_branch(
-    *,
-    add_chg_spin_ebd: bool = True,
-    descriptor_precision: str = "float32",
-    fitting_precision: str = "float32",
-) -> dict:
-    """Compact single-block DPA4.5 v20261111 branch for canonical tracing checks."""
-    from deepmd.dpmodel.definition.presets import (
-        expand_model_preset,
-    )
-
-    config = expand_model_preset(
-        {
-            "preset": "dpa4.5-nano-v20261111",
-            "type_map": THREE_BLOCK_CONFIG["type_map"],
-            "descriptor": {
-                "rcut": 3.0,
-                "sel": 40,
-                "channels": 16,
-                "n_radial": 8,
-                "l_schedule": [1],
-                "mixing_layers": [1],
-                "focus_dim": 16,
-                "add_chg_spin_ebd": add_chg_spin_ebd,
-                "random_gamma": False,
-                "precision": descriptor_precision,
-                "seed": 3,
-            },
-            "fitting_net": {
-                "neuron": [16],
-                "precision": fitting_precision,
-                "seed": 3,
-            },
-        }
-    )
-    if not add_chg_spin_ebd:
-        config["descriptor"].pop("default_chg_spin", None)
-    return config
-
-
-def _cpu_canonical_inputs(
-    rcut: float,
-) -> tuple[CanonicalInputs, dict[str, torch.Tensor]]:
-    points = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.1]], dtype=torch.float64
-    )
-    types = torch.tensor([0, 1, 2], dtype=torch.int64)
-    moments = points.float() * 0.5
-    charge = torch.tensor([[1.0, 2.0]], dtype=torch.float64)
-    graph = compact_graph(points, 3, rcut, torch.arange(3))
-    inputs = CanonicalInputs.from_graph(
-        graph, atype=types, spin=moments, charge_spin=charge
-    )
-    return inputs, dict(inputs.named_tensors())
-
-
-@pytest.mark.parametrize(
-    ("second_chg_spin", "weights", "second_fitting_precision"),
-    [(True, "sum", "float32"), (False, [0.3, 0.7], "float64")],
-)
-def test_composite_dpa4_native_spin_canonical_trace(
-    monkeypatch: pytest.MonkeyPatch,
-    nvidia_target: torch.device,
-    second_chg_spin: bool,
-    weights: str | list[float],
-    second_fitting_precision: str,
-) -> None:
-    """Multi-DPA4 native-spin compositions trace through the generic canonical lower."""
-    from deepmd.execution.kernels.matching import compact as contract
-    from deepmd.execution.kernels.matching.compact import (
-        CanonicalStatus,
-        resolve_canonical_lower,
-    )
-    from deepmd.execution.runtime.target import (
-        kernel_target,
-    )
-
-    monkeypatch.setattr(contract, "supports_exchange", lambda device: True)
-    first = _spin_branch(add_chg_spin_ebd=True, fitting_precision="float32")
-    second = _spin_branch(
-        add_chg_spin_ebd=second_chg_spin,
-        fitting_precision=second_fitting_precision,
-    )
-    config = {
-        "type": "linear_ener",
-        "type_map": first["type_map"],
-        "models": [first, second],
-        "weights": weights,
-    }
-    model = three_block_model("spin", config, device=default_device()).cpu().eval()
-    route = resolve_canonical_lower(model, device=nvidia_target)
-    assert route.status is CanonicalStatus.SELECTED
-    assert route.evaluator == "graph"
-
-    inputs, named = _cpu_canonical_inputs(model.get_rcut())
-    with kernel_target(nvidia_target, trace_levels={}):
-        expected = evaluate_canonical_graph(
-            model, route, inputs, do_atomic_virial=False
-        )
-        traced = trace_canonical_graph(
-            model,
-            named,
-            route=route,
-            do_atomic_virial=False,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        actual = traced(*named.values())
-    torch.testing.assert_close(actual, expected)
-
-    # Mixed FP32/FP64 descriptor composition stays on the generic fallback graph.
-    fp64_config = {
-        "type": "linear_ener",
-        "type_map": first["type_map"],
-        "models": [first, _spin_branch(descriptor_precision="float64")],
-        "weights": "sum",
-    }
-    fp64_model = (
-        three_block_model("spin", fp64_config, device=default_device()).cpu().eval()
-    )
-    assert (
-        resolve_canonical_lower(fp64_model, device=nvidia_target).status
-        is CanonicalStatus.FALLBACK
-    )
-
-
-def test_canonical_trace_preserves_fp64_condition_precision(
-    monkeypatch: pytest.MonkeyPatch,
-    nvidia_target: torch.device,
-) -> None:
-    """Live and traced canonical calls both pass FP64 charge_spin to descriptors."""
-    from deepmd.execution.kernels.matching import compact as contract
-    from deepmd.execution.kernels.matching.compact import (
-        CanonicalStatus,
-        resolve_canonical_lower,
-    )
-    from deepmd.execution.runtime.target import (
-        kernel_target,
-    )
-
-    monkeypatch.setattr(contract, "supports_exchange", lambda device: True)
-    model = (
-        three_block_model("spin", _spin_branch(), device=default_device()).cpu().eval()
-    )
-    descriptor = model.get_descriptor()
-    monkeypatch.setattr(descriptor, "has_additive_spin_energy", lambda: True)
-    seen_dtypes: list[torch.dtype | None] = []
-    original = descriptor.call_graph
-
-    def record_dtype(*args: object, **kwargs: object) -> object:
-        charge_spin = kwargs.get("charge_spin")
-        seen_dtypes.append(None if charge_spin is None else charge_spin.dtype)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(descriptor, "call_graph", record_dtype)
-    route = resolve_canonical_lower(model, device=nvidia_target)
-    assert route.status is CanonicalStatus.SELECTED
-    inputs, named = _cpu_canonical_inputs(model.get_rcut())
-    with kernel_target(nvidia_target, trace_levels={}):
-        expected = evaluate_canonical_graph(
-            model, route, inputs, do_atomic_virial=False
-        )
-        traced = trace_canonical_graph(
-            model,
-            named,
-            route=route,
-            do_atomic_virial=False,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        actual = traced(*named.values())
-    assert seen_dtypes == [torch.float64, torch.float64]
-    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.usefixtures("kernel_device")

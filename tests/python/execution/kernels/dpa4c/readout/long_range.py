@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.kernels.dpa4c.canonical import (
-    long_range_op_available,
+from deepmd.execution.kernels.matching.registration import (
+    operator_available,
 )
 from deepmd.execution.runtime.target import (
     backend_device,
@@ -22,7 +22,8 @@ from tests.python.execution.kernels.dpa4c.fixtures.graphs import (
 )
 
 REQUIRES_CANONICAL = pytest.mark.skipif(
-    not is_nvidia(backend_device_type()) or not long_range_op_available(),
+    not is_nvidia(backend_device_type())
+    or not operator_available("dpa4c_canonical_compress_long_range_energy_force"),
     reason="Requires the NVIDIA compact long-range operator",
 )
 

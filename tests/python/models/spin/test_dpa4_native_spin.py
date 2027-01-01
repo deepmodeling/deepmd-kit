@@ -167,10 +167,6 @@ def test_graph_magnetic_force_and_hessian() -> None:
 
 def test_native_spin_predictions_and_reload() -> None:
     """Only magnetic sites respond to the unmasked input moments."""
-    from deepmd.execution.kernels.matching.compact import (
-        can_export_selected_graph,
-    )
-
     coord, atype, spin, box = _spin_frame()
     model = build_response_model(seed=11, device=default_device())
     out = forward_graph(model, coord, atype, spin=spin, box=box, do_atomic_virial=True)
@@ -184,7 +180,8 @@ def test_native_spin_predictions_and_reload() -> None:
 
     restored = BaseModel.deserialize(model.serialize()).to(default_device()).eval()
     assert isinstance(restored, NativeSpinEnergyModel)
-    assert can_export_selected_graph(restored)
+    assert restored.atomic_model.supports_graph_export()
+    assert restored.can_use_full_neighbors()
     actual = forward_graph(
         restored, coord, atype, spin=spin, box=box, do_atomic_virial=True
     )

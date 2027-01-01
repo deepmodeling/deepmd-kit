@@ -11,7 +11,7 @@ from deepmd.dpmodel import (
     build,
 )
 from deepmd.execution.kernels.matching.compact import (
-    resolve_canonical_lower,
+    ModelParts,
 )
 from deepmd.tensors.device import (
     default_device,
@@ -65,13 +65,16 @@ def _network_routes(regime: str) -> dict:
     from deepmd.execution.binding.vacuum import (
         fused_atom_bias,
     )
-    from deepmd.execution.kernels.device.nv.readout import routes as route_tables
     from deepmd.execution.kernels.dpa4c.readout import (
         dpa4c_canonical_compress_long_range_energy_force,
     )
     from deepmd.execution.kernels.readout.fitting import (
         FittingArguments,
+        fitting_layout,
         fitting_operator_arguments,
+    )
+    from tools.kernels import (
+        fitting_routes,
     )
     from tools.kernels.fitting_routes import (
         PER_LAYER,
@@ -81,8 +84,7 @@ def _network_routes(regime: str) -> dict:
     os.environ["DP_NODE_TILE"] = "0"
     model = _perturbed_model(_compressible_config("les", width=96, charge=(64, 64)))
     model.atomic_model.enable_compression(0.5)
-    route = resolve_canonical_lower(model, device=default_device())
-    device = route.device.index
+    device = model.get_descriptor().compress_data.device.index
     multiprocessors = torch.cuda.get_device_properties(
         default_device()
     ).multi_processor_count
@@ -152,12 +154,19 @@ def _network_routes(regime: str) -> dict:
         )
         measured = next((c for c in charge_choices if c != rule), None)
         if measured is not None:
-            workload = route_tables._workload(route)
-            key = (workload, route_tables.network_key(charge_net))
+            parts = ModelParts.resolve(model.atomic_model)
+            assert parts is not None
+            device_id = torch.device("cuda", device)
+            workload = fitting_routes._workload(parts, device_id)
+            energy_key = fitting_routes._layout_key(fitting_layout(learned.fitting_net))
+            charge_key = fitting_routes._layout_key(fitting_layout(charge_net))
             table = (ROUTE_TABLE_MAGIC, *fingerprint, 1, measured)
-            route_tables._ROUTE_TABLES[key] = table
-            energy_routes, charge_routes = route_tables.fitting_routes(route)
+            cache = {(workload, energy_key): (), (workload, charge_key): table}
+            energy_routes, charge_routes = fitting_routes.tune_fitting_routes(
+                model, device_id, cache
+            )
             assert not energy_routes and charge_routes == list(table)
+            tables.append(("charge", measured, energy_routes, charge_routes))
         for network, choice, routes, charge_routes in tables:
             routed = evaluate(routes, charge_routes)
             equal = all(
@@ -270,9 +279,9 @@ def test_the_route_tuner_measures_the_charge_network(
     monkeypatch: pytest.MonkeyPatch, charge_width: int, charge_supported: bool
 ) -> None:
     """Tune each supported network key once and leave unsupported heads on rules."""
-    from deepmd.execution.kernels.device.nv.readout import routes as route_tables
     from deepmd.execution.kernels.readout.fitting import (
         FittingArguments,
+        fitting_layout,
     )
     from tools.kernels import (
         fitting_routes,
@@ -285,9 +294,10 @@ def test_the_route_tuner_measures_the_charge_network(
     model = build(config).to(default_device()).eval()
     model.atomic_model.enable_compression(0.5)
     learned, _ = model.atomic_model.fused_decomposition()
-    energy_key = route_tables.network_key(learned.fitting_net)
-    charge_key = route_tables.network_key(learned.long_range.charge_net)
-    assert energy_key is not None and charge_key is not None
+    energy_key = fitting_routes._layout_key(fitting_layout(learned.fitting_net))
+    charge_key = fitting_routes._layout_key(
+        fitting_layout(learned.long_range.charge_net)
+    )
     assert (energy_key == charge_key) == (charge_width == 96)
 
     measured = []
@@ -306,20 +316,51 @@ def test_the_route_tuner_measures_the_charge_network(
         return [], [fitting_routes.RULES]
 
     tables: dict = {}
-    monkeypatch.setattr(route_tables, "_ROUTE_TABLES", tables)
     monkeypatch.setattr(fitting_routes, "_measure", measure)
     monkeypatch.setattr(torch.ops.deepmd, "graph_fitting_route_choices", choices)
     monkeypatch.setenv("DP_NODE_TILE", "512")
-    route = resolve_canonical_lower(model, device=default_device())
-    fitting_routes.tune_fitting_routes(model, route)
-    workload = route_tables._workload(route)
+    parts = ModelParts.resolve(model.atomic_model)
+    assert parts is not None
+    device = default_device()
+    energy, charge = fitting_routes.tune_fitting_routes(model, device, tables)
+    workload = fitting_routes._workload(parts, device)
     assert workload.largest == 512
     expected = {energy_key: 96}
     if charge_supported:
         expected[charge_key] = charge_width
     assert set(tables) == {(workload, key) for key in expected}
     assert sorted(measured) == sorted(expected.values())
-    energy, charge = route_tables.fitting_routes(route)
     assert energy and bool(charge) == charge_supported
     monkeypatch.setenv("DP_NODE_TILE", "1024")
-    assert route_tables.fitting_routes(route) == [[], []]
+    assert fitting_routes.tune_fitting_routes(model, device, tables) == [[], []]
+
+
+def test_charge_failure_discards_only_the_current_measurements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure on the second head cannot publish the first head's table."""
+    from unittest.mock import (
+        Mock,
+    )
+
+    from tools.kernels import (
+        fitting_routes,
+    )
+
+    model = _perturbed_model(_compressible_config("les", width=96, charge=(64, 64)))
+    model.atomic_model.enable_compression(0.5)
+    parts = ModelParts.resolve(model.atomic_model)
+    assert parts is not None
+    device = default_device()
+    monkeypatch.setenv("DP_NODE_TILE", "512")
+    workload = fitting_routes._workload(parts, device)
+    table = fitting_routes._encode_table(
+        workload.fingerprint, [], [fitting_routes.RULES]
+    )
+    previous = {(workload, ()): table}
+    tables = previous.copy()
+    tune = Mock(side_effect=[table, RuntimeError("charge benchmark unavailable")])
+    monkeypatch.setattr(fitting_routes, "_tune_network", tune)
+    assert fitting_routes.tune_fitting_routes(model, device, tables) == [[], []]
+    assert tune.call_count == 2
+    assert tables == previous
