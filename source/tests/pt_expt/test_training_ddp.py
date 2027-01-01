@@ -1,20 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for distributed (DDP) training in the pt_expt backend.
-
-Uses ``torch.multiprocessing.spawn`` with auto-detected backend
-(``nccl`` on CUDA, ``gloo`` on CPU).
-
-Verifies that:
-1. Single-task DDP training completes and produces correct outputs
-2. Multi-task DDP training completes and produces correct outputs
-3. DDP gradient averaging matches manual average of per-rank gradients
-4. Multi-task DDP gradient averaging works correctly
-5. Finetune + DDP: selective weight copy via _unwrapped
-6. Finetune + DDP with random fitting: descriptor from pretrained, fitting random
-7. Finetune + DDP with new type: exercises _unwrapped.model["Default"] + stat broadcast
-8. DDP + torch.compile: single-task and multi-task compile under DDP
-9. DPA4.5 with MoE: the MoE weights and the tasks train in lockstep
-"""
+"""Two-rank training, gradient reduction and checkpoint transfer on NCCL or Gloo."""
 
 import copy
 import os
@@ -28,6 +13,9 @@ from copy import (
 from pathlib import (
     Path,
 )
+from typing import (
+    Any,
+)
 from unittest.mock import (
     patch,
 )
@@ -37,29 +25,32 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
+)
+from deepmd.pt_expt.train.finetune import (
+    get_finetune_rules,
+)
+from deepmd.pt_expt.train.multi_task import (
+    preprocess_shared_params,
+)
 from deepmd.pt_expt.train.training import (
     Trainer,
 )
-from deepmd.pt_expt.utils.env import (
-    DEVICE,
-)
-from deepmd.pt_expt.utils.finetune import (
-    get_finetune_rules,
-)
-from deepmd.pt_expt.utils.multi_task import (
-    preprocess_shared_params,
-)
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 from .compile_utils import (
@@ -68,9 +59,11 @@ from .compile_utils import (
 from .ddp_launcher import (
     launch_worker,
 )
-
-# Paths to the water data used by PT tests
-_PT_DATA = str(Path(__file__).parent.parent / "pt" / "water" / "data" / "data_0")
+from .test_multitask import (
+    _PT_DATA,
+    _descriptor_se_e2_a,
+    _make_multitask_config,
+)
 
 EXAMPLE_DIR = os.path.join(
     os.path.dirname(__file__),
@@ -156,111 +149,6 @@ def _make_config(data_dir: str, numb_steps: int = 2) -> dict:
     }
 
 
-def _make_multitask_config(data_dir: str, numb_steps: int = 2) -> dict:
-    """Build a minimal multi-task config with shared descriptor."""
-    descriptor = {
-        "type": "se_e2_a",
-        "sel": [6, 12],
-        "rcut_smth": 0.50,
-        "rcut": 3.00,
-        "neuron": [8, 16],
-        "resnet_dt": False,
-        "axis_neuron": 4,
-        "type_one_side": True,
-        "seed": 1,
-    }
-    fitting = {
-        "neuron": [16, 16],
-        "resnet_dt": True,
-        "seed": 1,
-    }
-    return {
-        "model": {
-            "shared_dict": {
-                "my_type_map": ["O", "H"],
-                "my_descriptor": deepcopy(descriptor),
-            },
-            "model_dict": {
-                "model_1": {
-                    "type_map": "my_type_map",
-                    "descriptor": "my_descriptor",
-                    "fitting_net": deepcopy(fitting),
-                    "data_stat_nbatch": 1,
-                },
-                "model_2": {
-                    "type_map": "my_type_map",
-                    "descriptor": "my_descriptor",
-                    "fitting_net": deepcopy(fitting),
-                    "data_stat_nbatch": 1,
-                },
-            },
-        },
-        "learning_rate": {
-            "type": "exp",
-            "decay_steps": 500,
-            "start_lr": 0.001,
-            "stop_lr": 3.51e-8,
-        },
-        "loss_dict": {
-            "model_1": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
-            "model_2": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
-        },
-        "training": {
-            "model_prob": {
-                "model_1": 0.5,
-                "model_2": 0.5,
-            },
-            "data_dict": {
-                "model_1": {
-                    "stat_file": "./stat_files/model_1",
-                    "training_data": {
-                        "systems": [data_dir],
-                        "batch_size": 1,
-                    },
-                    "validation_data": {
-                        "systems": [data_dir],
-                        "batch_size": 1,
-                        "numb_btch": 1,
-                    },
-                },
-                "model_2": {
-                    "stat_file": "./stat_files/model_2",
-                    "training_data": {
-                        "systems": [data_dir],
-                        "batch_size": 1,
-                    },
-                    "validation_data": {
-                        "systems": [data_dir],
-                        "batch_size": 1,
-                        "numb_btch": 1,
-                    },
-                },
-            },
-            "numb_steps": numb_steps,
-            "seed": 10,
-            "disp_file": "lcurve.out",
-            "disp_freq": 1,
-            "save_freq": numb_steps,
-        },
-    }
-
-
 def _make_dpa1_config(data_dir: str, numb_steps: int = 2) -> dict:
     """Build a minimal DPA1 config (mixed_types) for finetune new-type tests."""
     return {
@@ -334,42 +222,27 @@ def _subsample_data(src_dir: str, dst_dir: str, nframes: int = 2) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _worker_single_task_train(rank, world_size, port, data_dir, result_dict):
-    """Worker: run single-task DDP training."""
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
-    try:
-        tmpdir = tempfile.mkdtemp(prefix=f"ddp_st_rank{rank}_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            config = _make_config(data_dir, numb_steps=2)
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config)
-            trainer = get_trainer(config)
-            trainer.run()
+def _run_two_ranks(worker: str, *args: Any) -> tuple[dict, dict]:
+    """Collect both workers' results before releasing their shared storage."""
+    with mp.Manager() as manager:
+        results = manager.dict()
+        mp.spawn(
+            launch_worker,
+            args=(worker, 2, _find_free_port(), *args, results),
+            nprocs=2,
+            join=True,
+        )
+        return results[0], results[1]
 
-            # Collect results
-            lcurve_exists = os.path.exists("lcurve.out")
-            ckpt_files = [f for f in os.listdir(".") if f.endswith(".pt")]
 
-            # Get final weights
-            weights = {
-                name: p.detach().cpu().clone()
-                for name, p in trainer._unwrapped.named_parameters()
-            }
-
-            result_dict[rank] = {
-                "lcurve_exists": lcurve_exists,
-                "num_ckpts": len(ckpt_files),
-                "weights": weights,
-            }
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    finally:
-        dist.destroy_process_group()
+def _training_weights(rank: int, trainer: Trainer) -> dict[str, torch.Tensor]:
+    """Only the chief writes the learning curve and checkpoints."""
+    assert Path("lcurve.out").is_file() == (rank == 0)
+    assert any(Path.cwd().glob("*.pt")) == (rank == 0)
+    return {
+        name: p.detach().cpu().clone()
+        for name, p in trainer._unwrapped.named_parameters()
+    }
 
 
 def _worker_filtered_train(rank, world_size, port, data_dir, result_dict):
@@ -409,10 +282,7 @@ def _worker_filtered_train(rank, world_size, port, data_dir, result_dict):
             trainer.run()
             result_dict[rank] = {
                 "sizes": sizes,
-                "weights": {
-                    name: p.detach().cpu().clone()
-                    for name, p in trainer._unwrapped.named_parameters()
-                },
+                "weights": _training_weights(rank, trainer),
             }
         finally:
             os.chdir(old_cwd)
@@ -421,47 +291,84 @@ def _worker_filtered_train(rank, world_size, port, data_dir, result_dict):
         dist.destroy_process_group()
 
 
-def _worker_multitask_train(rank, world_size, port, data_dir, result_dict):
-    """Worker: run multi-task DDP training."""
+def _worker_train(
+    rank: int, world_size: int, port: int, config: dict, result_dict: dict
+) -> None:
+    """Record the reduced gradients and task choices at the optimizer boundary."""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
+    previous = os.getcwd()
     try:
-        tmpdir = tempfile.mkdtemp(prefix=f"ddp_mt_rank{rank}_")
-        old_cwd = os.getcwd()
+        tmpdir = tempfile.mkdtemp(prefix=f"ddp_rank{rank}_")
         os.chdir(tmpdir)
         try:
-            config = _make_multitask_config(data_dir, numb_steps=2)
-            config["model"], shared_links = preprocess_shared_params(config["model"])
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config, multi_task=True)
+            shared_links = None
+            multi_task = "model_dict" in config["model"]
+            if multi_task:
+                config["model"], shared_links = preprocess_shared_params(
+                    config["model"]
+                )
+            config = normalize(
+                update_deepmd_input(config, warning=False), multi_task=multi_task
+            )
             trainer = get_trainer(config, shared_links=shared_links)
-            trainer.run()
+            gradients = []
 
-            lcurve_exists = os.path.exists("lcurve.out")
-            ckpt_files = [f for f in os.listdir(".") if f.endswith(".pt")]
+            def record_gradients(
+                optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
+            ) -> None:
+                gradients.append(
+                    {
+                        name: p.grad.detach().cpu().clone()
+                        for name, p in trainer._unwrapped.named_parameters()
+                        if p.grad is not None
+                    }
+                )
 
-            # Get shared descriptor params from model_1
-            desc_params = {}
-            for name, p in trainer._unwrapped.model[
-                "model_1"
-            ].atomic_model.descriptor.named_parameters():
-                desc_params[name] = p.detach().cpu().clone()
-
+            with (
+                trainer.optimizer.register_step_pre_hook(record_gradients),
+                patch.object(trainer, "train_step", wraps=trainer.train_step) as steps,
+            ):
+                trainer.run()
+            if config["training"].get("enable_compile"):
+                for key in trainer.models:
+                    assert trainer._unwrapped.executors[key]._graphs
             result_dict[rank] = {
-                "lcurve_exists": lcurve_exists,
-                "num_ckpts": len(ckpt_files),
-                "desc_params": desc_params,
+                "weights": _training_weights(rank, trainer),
+                "gradients": gradients,
+                "tasks": [call.args[0].key for call in steps.call_args_list],
             }
         finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            os.chdir(previous)
+            shutil.rmtree(tmpdir)
     finally:
         dist.destroy_process_group()
 
 
-def _worker_gradient_test(rank, world_size, port, data_dir, result_dict):
-    """Worker: run 1 step of DDP training, collect gradients and input data."""
+def _backward(
+    trainer: Trainer,
+    inputs: dict[str, torch.Tensor],
+    labels: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Run a backward pass without an optimizer update."""
+    trainer.wrapper.train()
+    trainer.optimizer.zero_grad(set_to_none=True)
+    loss, _, _ = trainer.wrapper(
+        **inputs, cur_lr=trainer.scheduler.get_last_lr()[0], label=labels
+    )
+    loss.backward()
+    return {
+        name: p.grad.detach().cpu().clone()
+        for name, p in trainer._unwrapped.named_parameters()
+        if p.grad is not None
+    }
+
+
+def _worker_gradient_test(
+    rank: int, world_size: int, port: int, data_dir: str, result_dict: dict
+) -> None:
+    """Return the reduced gradients and each rank's local batch for replay."""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
@@ -473,102 +380,25 @@ def _worker_gradient_test(rank, world_size, port, data_dir, result_dict):
             config = _make_config(data_dir, numb_steps=1)
             config["model"]["descriptor"]["precision"] = "float64"
             config["model"]["fitting_net"]["precision"] = "float64"
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config)
+            config = normalize(update_deepmd_input(config, warning=False))
             trainer = get_trainer(config)
-
-            # Run one forward/backward step manually
-            trainer.wrapper.train()
-            trainer.optimizer.zero_grad(set_to_none=True)
-            input_dict, label_dict = trainer.get_data(is_train=True, task_key="Default")
-
-            cur_lr_sched = trainer.scheduler.get_last_lr()[0]
-            _, loss, _ = trainer.wrapper(
-                **input_dict,
-                cur_lr=cur_lr_sched,
-                label=label_dict,
-            )
-            loss.backward()  # DDP all-reduces gradients here
-
-            # Collect post-all-reduce gradients
-            grads = {}
-            for name, p in trainer._unwrapped.named_parameters():
-                if p.grad is not None:
-                    grads[name] = p.grad.detach().cpu().clone()
-
-            # Collect input batch (for single-process replay)
-            batch = {}
-            for k, v in input_dict.items():
-                if isinstance(v, torch.Tensor):
-                    batch[k] = v.detach().cpu().clone()
-                else:
-                    batch[k] = v
-            for k, v in label_dict.items():
-                if isinstance(v, torch.Tensor):
-                    batch[f"label_{k}"] = v.detach().cpu().clone()
-
-            # Initial model state dict (before any optimizer step)
-            init_state = {
-                k: v.detach().cpu().clone()
-                for k, v in trainer._unwrapped.state_dict().items()
-                if k != "_extra_state"
-            }
-
+            inputs, labels = trainer.get_data(is_train=True)
             result_dict[rank] = {
-                "grads": grads,
-                "batch": batch,
-                "init_state": init_state,
+                "grads": _backward(trainer, inputs, labels),
+                "inputs": {key: value.detach().cpu() for key, value in inputs.items()},
+                "labels": {
+                    key: torch.as_tensor(value).cpu() for key, value in labels.items()
+                },
+                "init_state": {
+                    k: v.detach().cpu()
+                    for k, v in trainer._unwrapped.state_dict().items()
+                    if k != "_extra_state"
+                },
                 "config": config,
             }
         finally:
             os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    finally:
-        dist.destroy_process_group()
-
-
-def _worker_multitask_gradient_test(rank, world_size, port, data_dir, result_dict):
-    """Worker: run 1 step of multi-task DDP training, collect gradients."""
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
-    try:
-        tmpdir = tempfile.mkdtemp(prefix=f"ddp_mt_grad_rank{rank}_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            config = _make_multitask_config(data_dir, numb_steps=1)
-            config["model"], shared_links = preprocess_shared_params(config["model"])
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config, multi_task=True)
-            trainer = get_trainer(config, shared_links=shared_links)
-
-            # Run one step with deterministic task selection
-
-            # Force task_key = "model_1" for all ranks (deterministic)
-            trainer.wrapper.train()
-            trainer.optimizer.zero_grad(set_to_none=True)
-            input_dict, label_dict = trainer.get_data(is_train=True, task_key="model_1")
-            cur_lr_sched = trainer.scheduler.get_last_lr()[0]
-            _, loss, _ = trainer.wrapper(
-                **input_dict,
-                cur_lr=cur_lr_sched,
-                label=label_dict,
-                task_key="model_1",
-            )
-            loss.backward()
-
-            grads = {}
-            for name, p in trainer._unwrapped.named_parameters():
-                if p.grad is not None:
-                    grads[name] = p.grad.detach().cpu().clone()
-
-            result_dict[rank] = {
-                "grads": grads,
-            }
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            shutil.rmtree(tmpdir)
     finally:
         dist.destroy_process_group()
 
@@ -647,15 +477,16 @@ def _worker_finetune(
         os.chdir(tmpdir)
         try:
             config = deepcopy(config_dict)
+            source = TrainingSource.load(finetune_model=ckpt_path)
             config["model"], finetune_links = get_finetune_rules(
-                ckpt_path,
+                source,
                 config["model"],
                 model_branch=model_branch or "",
             )
 
             trainer = get_trainer(
                 config,
-                finetune_model=ckpt_path,
+                source=source,
                 finetune_links=finetune_links,
             )
 
@@ -806,16 +637,41 @@ def _worker_zero_stage_muon(rank, world_size, port, data_dir, run_dir, result_di
     old_cwd = os.getcwd()
     try:
         os.chdir(run_dir)
-        config = _make_config(data_dir, numb_steps=1)
+        config = _make_config(data_dir)
         config["training"]["zero_stage"] = 1
-        config["training"]["save_freq"] = 1
+        config["training"]["training_data"]["systems"] = data_dir
+        config["training"].pop("validation_data")
         config["optimizer"] = {"type": "HybridMuon"}
-        get_trainer(normalize(update_deepmd_input(config, warning=False))).run()
-
+        config = normalize(update_deepmd_input(config, warning=False))
+        trainer = get_trainer(deepcopy(config))
+        trainer.on_train_begin(trainer.training_tasks)
+        if DEVICE.type == "cuda":
+            assert trainer.wrapper.gradient_as_bucket_view
+            assert trainer.optimizer.parameters_as_bucket_view
+            assert trainer._prefetch is not None
+            trainer._prefetch.submit()
+        task = next(iter(trainer.training_tasks))
+        trainer.train_step(task, 0)
+        trainer.save_checkpoint(1)
+        if trainer._prefetch is not None:
+            trainer._prefetch.close()
+        dist.barrier()
+        path = os.path.join(run_dir, "model.ckpt-1.pt")
+        resumed = get_trainer(config, restart_model=path)
+        # Identical next gradients isolate optimizer restoration from the sampler.
+        for run in (trainer, resumed):
+            for param in run.wrapper.parameters():
+                if param.requires_grad:
+                    param.grad = torch.ones_like(param)
+            run.optimizer.step()
+        for a, b in zip(
+            trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
+        ):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
         if rank != 0:
             result_dict[rank] = {}
             return
-        state = torch.load(os.path.join(run_dir, "model.ckpt-1.pt"), weights_only=False)
+        state = torch.load(path, map_location="cpu", weights_only=True)
         result_dict[rank] = {
             "group_keys": sorted(state["optimizer"]["param_groups"][0]),
             "tensor_valued_keys": sorted(
@@ -905,15 +761,21 @@ class TestDDPZeroStage(unittest.TestCase):
         # or each checkpoint would carry a second copy of the model.
         port = _find_free_port()
         result_dict = mp.Manager().dict()
+        from .test_lmdb_training import (
+            _create_test_lmdb,
+        )
+
         run_dir = tempfile.mkdtemp(prefix="ddp_zero1_muon_")
         try:
+            data = os.path.join(run_dir, "train.lmdb")
+            _create_test_lmdb(data, nframes=8, natoms=6)
             mp.spawn(
                 launch_worker,
                 args=(
                     "_worker_zero_stage_muon",
                     2,
                     port,
-                    self.data_dir,
+                    data,
                     run_dir,
                     result_dict,
                 ),
@@ -981,47 +843,6 @@ class TestDDPEpochSchedule(unittest.TestCase):
         self.assertEqual(results[1]["num_steps"], _DRIFTED_EPOCH_LENGTH)
 
 
-class TestDDPSingleTaskTrain(unittest.TestCase):
-    """Smoke test: single-task DDP training with 2 ranks."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
-        cls.data_dir = os.path.join(data_dir, "data_0")
-
-    def test_ddp_single_task_trains(self) -> None:
-        """2 ranks, se_e2_a, 2 training steps — verify completion and outputs."""
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=("_worker_single_task_train", 2, port, self.data_dir, result_dict),
-            nprocs=2,
-            join=True,
-        )
-        results = dict(result_dict)
-
-        # Only rank 0 produces lcurve.out and checkpoints
-        self.assertTrue(results[0]["lcurve_exists"], "rank 0 should produce lcurve.out")
-        self.assertFalse(
-            results[1]["lcurve_exists"], "rank 1 should NOT produce lcurve.out"
-        )
-        self.assertGreater(results[0]["num_ckpts"], 0, "rank 0 should save checkpoints")
-        self.assertEqual(
-            results[1]["num_ckpts"], 0, "rank 1 should NOT save checkpoints"
-        )
-
-        # Final weights should be identical across ranks
-        for name in results[0]["weights"]:
-            torch.testing.assert_close(
-                results[0]["weights"][name],
-                results[1]["weights"][name],
-                msg=f"Weights differ across ranks: {name}",
-            )
-
-
 class TestDDPMinPairDistFilter(unittest.TestCase):
     """`min_pair_dist` filters per rank without breaking the DDP lockstep."""
 
@@ -1033,15 +854,7 @@ class TestDDPMinPairDistFilter(unittest.TestCase):
         cls.data_dir = os.path.join(data_dir, "data_0")
 
     def test_ranks_stay_in_lockstep(self) -> None:
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=("_worker_filtered_train", 2, port, self.data_dir, result_dict),
-            nprocs=2,
-            join=True,
-        )
-        results = dict(result_dict)
+        results = _run_two_ranks("_worker_filtered_train", self.data_dir)
         # Every rank contributes a non-empty batch to every step, and the
         # filter is active: at least one batch lost a frame.
         for rank in (0, 1):
@@ -1051,48 +864,43 @@ class TestDDPMinPairDistFilter(unittest.TestCase):
             min(results[0]["sizes"] + results[1]["sizes"]),
             2,
         )
-        for name in results[0]["weights"]:
-            torch.testing.assert_close(
-                results[0]["weights"][name],
-                results[1]["weights"][name],
-                msg=f"Weights differ across ranks: {name}",
-            )
+        torch.testing.assert_close(results[0]["weights"], results[1]["weights"])
 
 
-class TestDDPMultiTaskTrain(unittest.TestCase):
-    """Smoke test: multi-task DDP training with 2 ranks."""
+class TestDDPTraining(unittest.TestCase):
+    """Every rank applies the same update, even when the active heads differ."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        if not os.path.isdir(_PT_DATA):
-            raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
-        cls.data_dir = _PT_DATA
-
-    def test_ddp_multitask_trains(self) -> None:
-        """2 ranks, multi-task, 2 steps — verify completion."""
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=("_worker_multitask_train", 2, port, self.data_dir, result_dict),
-            nprocs=2,
-            join=True,
+    def _train(self, config: dict) -> tuple[list[str], list[str]]:
+        first, second = _run_two_ranks("_worker_train", config)
+        torch.testing.assert_close(first["weights"], second["weights"])
+        self.assertEqual(len(first["gradients"]), config["training"]["numb_steps"])
+        self.assertTrue(all(first["gradients"]))
+        torch.testing.assert_close(
+            first["gradients"], second["gradients"], atol=0, rtol=0
         )
-        results = dict(result_dict)
+        return first["tasks"], second["tasks"]
 
-        # Only rank 0 produces output files
-        self.assertTrue(results[0]["lcurve_exists"])
-        self.assertFalse(results[1]["lcurve_exists"])
-        self.assertGreater(results[0]["num_ckpts"], 0)
-        self.assertEqual(results[1]["num_ckpts"], 0)
+    def test_ddp_multitask_gradient(self) -> None:
+        config = _make_multitask_config(_descriptor_se_e2_a, numb_steps=2)
+        first, second = self._train(config)
+        self.assertEqual(first, second)
+        self.assertEqual(set(first), {"model_1", "model_2"})
 
-        # Shared descriptor params should be identical across ranks
-        for name in results[0]["desc_params"]:
-            torch.testing.assert_close(
-                results[0]["desc_params"][name],
-                results[1]["desc_params"][name],
-                msg=f"Shared descriptor param differs across ranks: {name}",
-            )
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_ddp_compile_single_task(self) -> None:
+        config = _make_config(os.path.join(EXAMPLE_DIR, "data", "data_0"))
+        config["training"]["enable_compile"] = True
+        self._train(config)
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_ddp_compile_multitask(self) -> None:
+        config = _make_multitask_config(_descriptor_se_e2_a, numb_steps=2)
+        # With this seed each rank visits both heads in a different order.
+        config["training"].update(enable_compile=True, task_sampling="independent")
+        first, second = self._train(config)
+        self.assertNotEqual(first, second)
+        for sequence in (first, second):
+            self.assertEqual(set(sequence), {"model_1", "model_2"})
 
 
 class TestDDPGradientAveraging(unittest.TestCase):
@@ -1112,143 +920,34 @@ class TestDDPGradientAveraging(unittest.TestCase):
         cls.data_dir = os.path.join(data_dir, "data_0")
 
     def test_ddp_gradient_equals_average(self) -> None:
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=("_worker_gradient_test", 2, port, self.data_dir, result_dict),
-            nprocs=2,
-            join=True,
+        first, second = _run_two_ranks("_worker_gradient_test", self.data_dir)
+        self.assertFalse(
+            torch.equal(first["inputs"]["coord"], second["inputs"]["coord"])
         )
-        results = dict(result_dict)
-        r0, r1 = results[0], results[1]
+        torch.testing.assert_close(first["grads"], second["grads"], atol=0, rtol=0)
 
-        # 1. Verify gradients are identical on both ranks (DDP guarantee)
-        for name in r0["grads"]:
-            self.assertIn(name, r1["grads"], f"Grad key missing on rank 1: {name}")
-            torch.testing.assert_close(
-                r0["grads"][name],
-                r1["grads"][name],
-                atol=0,
-                rtol=0,
-                msg=f"Gradients should be identical across ranks: {name}",
-            )
+        workdir = tempfile.TemporaryDirectory(prefix="ddp_grad_verify_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        trainer = get_trainer(first["config"])
+        state = trainer._unwrapped.state_dict()
+        state.update(first["init_state"])
+        trainer._unwrapped.load_state_dict(state)
+        local = []
+        for rank in (first, second):
+            inputs = {key: value.to(DEVICE) for key, value in rank["inputs"].items()}
+            labels = {key: value.to(DEVICE) for key, value in rank["labels"].items()}
+            local.append(_backward(trainer, inputs, labels))
 
-        # 2. Rebuild model in single process, replay each rank's batch on the
-        #    device of this process, compute manual average, compare to DDP
-        #    gradient
-        config = r0["config"]
-        tmpdir = tempfile.mkdtemp(prefix="ddp_grad_verify_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            trainer = get_trainer(config)
-            # Load same initial state as DDP workers
-            state_to_load = dict(trainer._unwrapped.state_dict())
-            for k in r0["init_state"]:
-                state_to_load[k] = r0["init_state"][k]
-            trainer._unwrapped.load_state_dict(state_to_load)
-            trainer.wrapper.train()
-
-            # Forward+backward with rank 0's batch
-            trainer.optimizer.zero_grad(set_to_none=True)
-            input_0 = {
-                k: v.clone().to(DEVICE)
-                for k, v in r0["batch"].items()
-                if not k.startswith("label_")
-            }
-            label_0 = {
-                k[len("label_") :]: v.clone().to(DEVICE)
-                for k, v in r0["batch"].items()
-                if k.startswith("label_")
-            }
-            cur_lr = trainer.scheduler.get_last_lr()[0]
-            _, loss_0, _ = trainer.wrapper(**input_0, cur_lr=cur_lr, label=label_0)
-            loss_0.backward()
-            grad_0 = {
-                name: p.grad.detach().cpu().clone()
-                for name, p in trainer._unwrapped.named_parameters()
-                if p.grad is not None
-            }
-
-            # Forward+backward with rank 1's batch
-            trainer.optimizer.zero_grad(set_to_none=True)
-            input_1 = {
-                k: v.clone().to(DEVICE)
-                for k, v in r1["batch"].items()
-                if not k.startswith("label_")
-            }
-            label_1 = {
-                k[len("label_") :]: v.clone().to(DEVICE)
-                for k, v in r1["batch"].items()
-                if k.startswith("label_")
-            }
-            _, loss_1, _ = trainer.wrapper(**input_1, cur_lr=cur_lr, label=label_1)
-            loss_1.backward()
-            grad_1 = {
-                name: p.grad.detach().cpu().clone()
-                for name, p in trainer._unwrapped.named_parameters()
-                if p.grad is not None
-            }
-
-            # Expected = average of the two
-            for name in r0["grads"]:
-                if name in grad_0 and name in grad_1:
-                    expected = (grad_0[name] + grad_1[name]) / 2.0
-                    torch.testing.assert_close(
-                        r0["grads"][name],
-                        expected,
-                        atol=1e-10,
-                        rtol=1e-10,
-                        msg=f"DDP grad != avg(rank0, rank1) for {name}",
-                    )
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        self.assertTrue(local[0])
+        self.assertEqual(local[0].keys(), local[1].keys())
+        expected = {key: (local[0][key] + local[1][key]) / 2 for key in local[0]}
+        torch.testing.assert_close(first["grads"], expected, atol=1e-10, rtol=1e-10)
 
 
-class TestDDPMultiTaskGradient(unittest.TestCase):
-    """Verify DDP gradient averaging with multi-task training."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        if not os.path.isdir(_PT_DATA):
-            raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
-        cls.data_dir = _PT_DATA
-
-    def test_ddp_multitask_gradient(self) -> None:
-        """Both ranks pick same task; gradients should be identical after all-reduce."""
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=(
-                "_worker_multitask_gradient_test",
-                2,
-                port,
-                self.data_dir,
-                result_dict,
-            ),
-            nprocs=2,
-            join=True,
-        )
-        results = dict(result_dict)
-        r0, r1 = results[0], results[1]
-
-        # Gradients should be identical across ranks
-        for name in r0["grads"]:
-            self.assertIn(name, r1["grads"], f"Grad key missing on rank 1: {name}")
-            torch.testing.assert_close(
-                r0["grads"][name],
-                r1["grads"][name],
-                atol=0,
-                rtol=0,
-                msg=f"Multi-task DDP gradients differ across ranks: {name}",
-            )
-
-
-class _DDPResumeBase(unittest.TestCase):
-    """Shared setup: train 2 steps in single process, save checkpoint + weights."""
+class TestDDPRestart(unittest.TestCase):
+    """Load one single-process checkpoint under each DDP resume policy."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1283,10 +982,6 @@ class _DDPResumeBase(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
-
-class TestDDPInitModel(_DDPResumeBase):
-    """DDP init_model: inherits weights but resets step to 0."""
-
     def test_ddp_init_model(self) -> None:
         port = _find_free_port()
         result_dict = mp.Manager().dict()
@@ -1308,7 +1003,7 @@ class TestDDPInitModel(_DDPResumeBase):
         results = dict(result_dict)
         r0, r1 = results[0], results[1]
 
-        from deepmd.dpmodel.utils.learning_rate import (
+        from deepmd.dpmodel.train.learning_rate import (
             LearningRateExp,
         )
 
@@ -1343,10 +1038,6 @@ class TestDDPInitModel(_DDPResumeBase):
                 msg=f"init_model weights differ across ranks: {name}",
             )
 
-
-class TestDDPRestart(_DDPResumeBase):
-    """DDP restart: continues training from saved step with restored optimizer."""
-
     def test_ddp_restart(self) -> None:
         port = _find_free_port()
         result_dict = mp.Manager().dict()
@@ -1368,7 +1059,7 @@ class TestDDPRestart(_DDPResumeBase):
         results = dict(result_dict)
         r0, r1 = results[0], results[1]
 
-        from deepmd.dpmodel.utils.learning_rate import (
+        from deepmd.dpmodel.train.learning_rate import (
             LearningRateExp,
         )
 
@@ -1418,8 +1109,8 @@ class TestDDPRestart(_DDPResumeBase):
 # ---------------------------------------------------------------------------
 
 
-class _DDPFinetuneBase(unittest.TestCase):
-    """Shared setup: train pretrained se_e2_a model, save checkpoint + weights."""
+class TestDDPFinetune(unittest.TestCase):
+    """Transfer one trained descriptor with inherited or fresh fitting weights."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1453,10 +1144,6 @@ class _DDPFinetuneBase(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls._tmpdir, ignore_errors=True)
-
-
-class TestDDPFinetune(_DDPFinetuneBase):
-    """DDP finetune: same type_map, descriptor + fitting from pretrained."""
 
     def test_ddp_finetune(self) -> None:
         port = _find_free_port()
@@ -1505,10 +1192,6 @@ class TestDDPFinetune(_DDPFinetuneBase):
                 r1["init_state"][name],
                 msg=f"Finetune init state differs across ranks: {name}",
             )
-
-
-class TestDDPFinetuneRandomFitting(_DDPFinetuneBase):
-    """DDP finetune with random fitting: descriptor from pretrained, fitting random."""
 
     def test_ddp_finetune_random_fitting(self) -> None:
         port = _find_free_port()
@@ -1780,12 +1463,13 @@ def _worker_multitask_finetune(
             config["model"], shared_links = preprocess_shared_params(config["model"])
             config = update_deepmd_input(config, warning=False)
             config = normalize(config, multi_task=True)
+            source = TrainingSource.load(finetune_model=ckpt_path)
             config["model"], finetune_links = get_finetune_rules(
-                ckpt_path, config["model"]
+                source, config["model"]
             )
             trainer = get_trainer(
                 config,
-                finetune_model=ckpt_path,
+                source=source,
                 finetune_links=finetune_links,
                 shared_links=shared_links,
             )
@@ -1800,114 +1484,6 @@ def _worker_multitask_finetune(
                 "init_state": init_state,
                 "lcurve_exists": os.path.exists("lcurve.out"),
                 "ckpt_files": [f for f in os.listdir(".") if f.endswith(".pt")],
-            }
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    finally:
-        dist.destroy_process_group()
-
-
-def _worker_single_task_compile_train(rank, world_size, port, data_dir, result_dict):
-    """Worker: run single-task DDP training with torch.compile enabled.
-
-    This exercises the ``_compile_model`` code path under DDP, which must
-    unwrap ``DistributedDataParallel`` to access ``wrapper.module.model``.
-    Before the fix, ``self.wrapper.model[task_key]`` raised ``AttributeError``
-    because ``DistributedDataParallel`` does not expose ``.model`` directly.
-    """
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
-    try:
-        tmpdir = tempfile.mkdtemp(prefix=f"ddp_compile_st_rank{rank}_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            config = _make_config(data_dir, numb_steps=2)
-            config["training"]["enable_compile"] = True
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config)
-            trainer = get_trainer(config)
-            trainer.run()
-
-            from deepmd.pt_expt.train.training import (
-                _CompiledModel,
-            )
-
-            # Check the compiled model is a _CompiledModel
-            is_compiled = isinstance(
-                trainer._unwrapped.model["Default"], _CompiledModel
-            )
-
-            lcurve_exists = os.path.exists("lcurve.out")
-            ckpt_files = [f for f in os.listdir(".") if f.endswith(".pt")]
-
-            weights = {
-                name: p.detach().cpu().clone()
-                for name, p in trainer._unwrapped.named_parameters()
-            }
-
-            result_dict[rank] = {
-                "lcurve_exists": lcurve_exists,
-                "num_ckpts": len(ckpt_files),
-                "weights": weights,
-                "is_compiled": is_compiled,
-            }
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    finally:
-        dist.destroy_process_group()
-
-
-def _worker_multitask_compile_train(rank, world_size, port, data_dir, result_dict):
-    """Worker: run multi-task DDP training with torch.compile enabled.
-
-    Exercises the per-branch compilation loop in ``_compile_model`` under DDP.
-    """
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
-    try:
-        tmpdir = tempfile.mkdtemp(prefix=f"ddp_compile_mt_rank{rank}_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            config = _make_multitask_config(data_dir, numb_steps=2)
-            config["training"]["enable_compile"] = True
-            config["model"], shared_links = preprocess_shared_params(config["model"])
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config, multi_task=True)
-            trainer = get_trainer(config, shared_links=shared_links)
-            trainer.run()
-
-            from deepmd.pt_expt.train.training import (
-                _CompiledModel,
-            )
-
-            # Check both branch models are compiled
-            compiled_flags = {}
-            for mk in ("model_1", "model_2"):
-                compiled_flags[mk] = isinstance(
-                    trainer._unwrapped.model[mk], _CompiledModel
-                )
-
-            lcurve_exists = os.path.exists("lcurve.out")
-            ckpt_files = [f for f in os.listdir(".") if f.endswith(".pt")]
-
-            # Get shared descriptor params from model_1
-            desc_params = {}
-            for name, p in trainer._unwrapped.model[
-                "model_1"
-            ].original_model.atomic_model.descriptor.named_parameters():
-                desc_params[name] = p.detach().cpu().clone()
-
-            result_dict[rank] = {
-                "lcurve_exists": lcurve_exists,
-                "num_ckpts": len(ckpt_files),
-                "desc_params": desc_params,
-                "compiled_flags": compiled_flags,
             }
         finally:
             os.chdir(old_cwd)
@@ -1936,7 +1512,7 @@ def _make_experts_config(
 ) -> dict:
     """DPA4.5-Nano with MoE, on the DDP configuration."""
     if multi_task:
-        config = _make_multitask_config(data_dir, numb_steps=4)
+        config = _make_multitask_config(_descriptor_se_e2_a, data_dir, numb_steps=4)
         config["model"]["preset"] = _EXPERTS_PRESET
         config["model"]["shared_dict"].update(
             my_descriptor=copy.deepcopy(_EXPERTS_DESCRIPTOR),
@@ -1967,7 +1543,7 @@ def _worker_experts_train(
     rank, world_size, port, data_dir, multi_task, compiled, zero_stage, result_dict
 ):
     """Worker: DDP training of a DPA4.5 MoE model."""
-    from deepmd.utils.model_preset import (
+    from deepmd.config.presets import (
         expand_model_preset,
     )
 
@@ -2019,7 +1595,7 @@ def _worker_experts_train(
 
 def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
     """Worker: reduced gradients of one step against their average over the ranks."""
-    from deepmd.utils.model_preset import (
+    from deepmd.config.presets import (
         expand_model_preset,
     )
 
@@ -2047,7 +1623,7 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
 
             def loss(module):
                 torch.manual_seed(rank)
-                _, value, _ = module(
+                value, _, _ = module(
                     **inputs, cur_lr=1e-3, label=labels, task_key="Default"
                 )
                 return value
@@ -2178,115 +1754,6 @@ class TestDDPExperts(unittest.TestCase):
         self._train(multi_task=False, compiled=True)
 
 
-@REQUIRES_SUPPORTED_COMPILE
-class TestDDPCompileSingleTask(unittest.TestCase):
-    """DDP + torch.compile: single-task training with 2 ranks.
-
-    Exercises ``_compile_model`` under DDP, which requires unwrapping
-    ``DistributedDataParallel`` to access ``wrapper.module.model``.
-    """
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
-        cls.data_dir = os.path.join(data_dir, "data_0")
-
-    def test_ddp_compile_single_task(self) -> None:
-        """2 ranks, se_e2_a, enable_compile=True, 2 steps."""
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=(
-                "_worker_single_task_compile_train",
-                2,
-                port,
-                self.data_dir,
-                result_dict,
-            ),
-            nprocs=2,
-            join=True,
-        )
-        results = dict(result_dict)
-
-        # Both ranks have compiled models
-        self.assertTrue(results[0]["is_compiled"], "rank 0 model should be compiled")
-        self.assertTrue(results[1]["is_compiled"], "rank 1 model should be compiled")
-
-        # Only rank 0 produces output files
-        self.assertTrue(results[0]["lcurve_exists"])
-        self.assertFalse(results[1]["lcurve_exists"])
-        self.assertGreater(results[0]["num_ckpts"], 0)
-        self.assertEqual(results[1]["num_ckpts"], 0)
-
-        # Final weights identical across ranks
-        for name in results[0]["weights"]:
-            torch.testing.assert_close(
-                results[0]["weights"][name],
-                results[1]["weights"][name],
-                msg=f"Compiled DDP weights differ across ranks: {name}",
-            )
-
-
-@REQUIRES_SUPPORTED_COMPILE
-class TestDDPCompileMultiTask(unittest.TestCase):
-    """DDP + torch.compile: multi-task training with 2 ranks.
-
-    Exercises the per-branch compilation loop in ``_compile_model`` under DDP.
-    """
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        if not os.path.isdir(_PT_DATA):
-            raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
-        cls.data_dir = _PT_DATA
-
-    def test_ddp_compile_multitask(self) -> None:
-        """2 ranks, multi-task, enable_compile=True, 2 steps."""
-        port = _find_free_port()
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=(
-                "_worker_multitask_compile_train",
-                2,
-                port,
-                self.data_dir,
-                result_dict,
-            ),
-            nprocs=2,
-            join=True,
-        )
-        results = dict(result_dict)
-
-        # Both ranks have compiled models for both branches
-        for mk in ("model_1", "model_2"):
-            self.assertTrue(
-                results[0]["compiled_flags"][mk],
-                f"rank 0 {mk} should be compiled",
-            )
-            self.assertTrue(
-                results[1]["compiled_flags"][mk],
-                f"rank 1 {mk} should be compiled",
-            )
-
-        # Only rank 0 produces output files
-        self.assertTrue(results[0]["lcurve_exists"])
-        self.assertFalse(results[1]["lcurve_exists"])
-        self.assertGreater(results[0]["num_ckpts"], 0)
-        self.assertEqual(results[1]["num_ckpts"], 0)
-
-        # Shared descriptor params identical across ranks
-        for name in results[0]["desc_params"]:
-            torch.testing.assert_close(
-                results[0]["desc_params"][name],
-                results[1]["desc_params"][name],
-                msg=f"Compiled DDP shared descriptor param differs: {name}",
-            )
-
-
 class TestDDPMultiTaskFinetune(unittest.TestCase):
     """DDP multi-task finetune with type_map change (new type).
 
@@ -2299,24 +1766,26 @@ class TestDDPMultiTaskFinetune(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        from deepmd.data.fields import (
+            DataRequirementItem,
+        )
+        from deepmd.data.paths import (
+            process_systems,
+        )
+        from deepmd.data.system import (
+            DeepmdDataSystem,
+        )
+        from deepmd.dpmodel.stats.samples import (
+            make_stat_input,
+        )
         from deepmd.pt_expt.model import (
             get_model,
         )
-        from deepmd.pt_expt.train.wrapper import (
-            ModelWrapper,
+        from deepmd.pt_expt.model.state import (
+            ModelState,
         )
-        from deepmd.pt_expt.utils.env import (
+        from deepmd.pt_expt.runtime.env import (
             DEVICE,
-        )
-        from deepmd.pt_expt.utils.stat import (
-            make_stat_input,
-        )
-        from deepmd.utils.data import (
-            DataRequirementItem,
-        )
-        from deepmd.utils.data_system import (
-            DeepmdDataSystem,
-            process_systems,
         )
 
         data_dir = os.path.join(EXAMPLE_DIR, "data")
@@ -2364,7 +1833,7 @@ class TestDDPMultiTaskFinetune(unittest.TestCase):
                 pretrained_models[pk] = get_model(
                     deepcopy(pretrained_model_params["model_dict"][pk])
                 ).to(DEVICE)
-            pretrained_wrapper = ModelWrapper(pretrained_models)
+            pretrained_wrapper = ModelState(pretrained_models)
             pretrained_wrapper.load_state_dict(state_dict_ckpt)
 
             # Record pretrained state BEFORE change_type_map for O/H

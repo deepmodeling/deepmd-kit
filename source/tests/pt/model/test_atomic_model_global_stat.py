@@ -22,7 +22,7 @@ from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
     save_dp_model,
 )
@@ -49,6 +49,8 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.path import (

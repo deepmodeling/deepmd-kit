@@ -16,7 +16,7 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotentialAtomicModel,
     nlh_provenance,
 )
-from deepmd.utils.element_radii import (
+from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
 )
 
@@ -165,8 +165,6 @@ def test_torch_namespace_smoke_and_gradient():
     atypes = np.array([0, 1], dtype=np.int64)
     ref = np.asarray(pot.call(edge_vec_np, edge_index, atypes, edge_mask, 2))
 
-    # The device is explicit: the pt test package, which other common tests
-    # import, points the default device at a nonexistent one on purpose.
     ev = torch.tensor(
         edge_vec_np, dtype=torch.float64, device="cpu", requires_grad=True
     )

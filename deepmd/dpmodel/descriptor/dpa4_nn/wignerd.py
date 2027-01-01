@@ -564,10 +564,12 @@ class WignerDCalculator(NativeOP):
             )
             blocks.append(D_poly)
 
-        # Gather the per-degree blocks into the dense block-diagonal layout.
+        # Off-diagonal entries gather a scalar zero block. Its (E, 1, 1)
+        # shape keeps the padding distinct from (E, 1) distance adjoints
+        # during common subexpression elimination.
+        blocks.append(xp.zeros_like(blocks[0]))
         values = xp.concat(
-            [xp.reshape(b, (n_edge, b.shape[-1] * b.shape[-1])) for b in blocks]
-            + [xp.zeros((n_edge, 1), dtype=dtype, device=device)],
+            [xp.reshape(b, (n_edge, b.shape[-1] * b.shape[-1])) for b in blocks],
             axis=1,
         )
         idx = xp_asarray_nodetach(xp, self.full_gather_idx, device=device)

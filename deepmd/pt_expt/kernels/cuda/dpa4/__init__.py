@@ -24,12 +24,16 @@ Modules
 
 from .so2_conv import (
     SO2ConvCuda,
+    WignerRuns,
     make_cuda_so2_conv,
     op_available,
+    runs_op_available,
 )
 
 __all__ = [
     "SO2ConvCuda",
+    "WignerRuns",
     "make_cuda_so2_conv",
     "op_available",
+    "runs_op_available",
 ]

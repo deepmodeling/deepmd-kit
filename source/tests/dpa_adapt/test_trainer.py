@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import json
 import os
 from pathlib import (
     Path,
@@ -149,59 +150,56 @@ def test_init_validation(tmp_path, systems):
 
 
 # ---------------------------------------------------------------------------
-# 2. FT config
+# Pretrained single-task configuration
 # ---------------------------------------------------------------------------
 
 
-def test_config_ft(systems, dummy_ckpt, tmp_path):
+@pytest.mark.parametrize("freeze_backbone", [False, True], ids=["ft", "lp"])
+def test_pretrained_config(
+    systems: tuple[str, str], dummy_ckpt: str, tmp_path: Path, freeze_backbone: bool
+) -> None:
     train_glob, valid_glob = systems
-    t = DPATrainer(
+    trainer = DPATrainer(
         pretrained=dummy_ckpt,
-        freeze_backbone=False,
+        freeze_backbone=freeze_backbone,
         train_systems=train_glob,
         valid_systems=valid_glob,
         type_map=DUMMY_TYPE_MAP,
         output_dir=str(tmp_path / "out"),
     )
     with _patch_torch_load():
-        config = t._build_config()
-    cmd = t._build_cmd("input.json")
+        config = json.loads(json.dumps(trainer._build_config()))
+    cmd = trainer._build_cmd("input.json")
 
+    # Single-task fine-tuning copies only the backbone. The randomly
+    # initialized property head has no branch-specific case embedding.
     assert "--finetune" in cmd
-    # pretrained must immediately follow --finetune
     assert cmd[cmd.index("--finetune") + 1] == dummy_ckpt
-    # Paper alignment: single-task fine-tune passes NO --model-branch.
     assert "--model-branch" not in cmd
     assert "--skip-neighbor-stat" in cmd
+    assert "dim_case_embd" not in config["model"]["fitting_net"]
 
-    assert config["model"]["descriptor"]["trainable"] is True
+    descriptor = config["model"]["descriptor"]
+    assert descriptor["trainable"] is (not freeze_backbone)
+    assert descriptor["activation_function"] == "silut:3.0"
+    assert descriptor["repflow"]["fix_stat_std"] == 0.3
+    assert config["learning_rate"]["decay_steps"] == 1000
+    assert config["training"]["gradient_max_norm"] == 5.0
+    loss = config["loss"]
+    assert loss["type"] == "property"
+    assert loss["loss_func"] == "mse"
+    assert loss["metric"] == ["mae", "rmse"]
 
 
-# ---------------------------------------------------------------------------
-# 4. LP config
-# ---------------------------------------------------------------------------
-
-
-def test_config_lp(systems, dummy_ckpt, tmp_path):
-    train_glob, valid_glob = systems
-    t = DPATrainer(
+def test_explicit_case_embedding(dummy_ckpt: str) -> None:
+    trainer = DPATrainer(
         pretrained=dummy_ckpt,
-        freeze_backbone=True,
-        train_systems=train_glob,
-        valid_systems=valid_glob,
+        train_systems=["/data/sys"],
+        valid_systems=["/data/sys"],
         type_map=DUMMY_TYPE_MAP,
-        output_dir=str(tmp_path / "out"),
+        fitting_net_params={"dim_case_embd": 99},
     )
-    with _patch_torch_load():
-        config = t._build_config()
-    cmd = t._build_cmd("input.json")
-
-    assert "--finetune" in cmd
-    assert cmd[cmd.index("--finetune") + 1] == dummy_ckpt
-    # Paper alignment: single-task fine-tune passes NO --model-branch.
-    assert "--model-branch" not in cmd
-    assert "--skip-neighbor-stat" in cmd
-    assert config["model"]["descriptor"]["trainable"] is False
+    assert trainer._build_fitting_net()["dim_case_embd"] == 99
 
 
 # ---------------------------------------------------------------------------

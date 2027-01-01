@@ -4,20 +4,54 @@
 import copy
 import json
 import zipfile
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
 
+from . import (
+    gen_common,
+)
 from .gen_common import (
     derive_pair_exclude_pt2,
     reuse_pt2,
 )
 
 
+def test_standalone_operator_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit build directory disambiguates independent SDK builds."""
+    source = tmp_path / "source"
+    monkeypatch.setattr(
+        gen_common, "__file__", str(source / "tests/infer/gen_common.py")
+    )
+    monkeypatch.chdir(tmp_path)
+    assert gen_common._standalone_op() is None
+    build = source / "build_tests"
+    name = "op/pt/libdeepmd_op_pt.so"
+    first = build / name
+    first.parent.mkdir(parents=True)
+    first.touch()
+    assert gen_common._standalone_op() == first
+    wheel = tmp_path / "build/py37-none-linux_x86_64"
+    second = wheel / name
+    second.parent.mkdir(parents=True)
+    second.touch()
+    with pytest.raises(RuntimeError, match="Multiple PyTorch operator libraries"):
+        gen_common._standalone_op()
+    monkeypatch.chdir(build)
+    assert gen_common._standalone_op() == first
+    monkeypatch.chdir(wheel)
+    assert gen_common._standalone_op() == second
+
+
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
     pytest.importorskip("torch")
-    from deepmd.pt_expt.utils import (
+    from deepmd.pt_expt.export import (
         serialization,
     )
 
@@ -99,18 +133,17 @@ def test_pair_exclusion_changes_only_metadata(tmp_path, in_place):
             assert value["pair_exclude_types"] == [[0, 1]]
 
 
-@pytest.mark.parametrize("lower_kind", ["nlist", "graph"])
 @pytest.mark.parametrize("exclude_types", [[], [[0, 1]]])
-def test_dpa1_serialization_keeps_pair_exclusion_metadata(lower_kind, exclude_types):
+def test_dpa1_serialization_keeps_pair_exclusion_metadata(exclude_types):
     pytest.importorskip("torch")
     from deepmd.dpmodel.model.model import (
         get_model,
     )
+    from deepmd.pt_expt.export.metadata import (
+        archive_metadata,
+    )
     from deepmd.pt_expt.model.model import (
         BaseModel,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        _collect_metadata,
     )
 
     # The CI fixtures reuse compiled lowers. Independently retain the real
@@ -136,8 +169,9 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(lower_kind, exclude_ty
     assert serialized["pair_exclude_types"] == exclude_types
     restored = BaseModel.deserialize(copy.deepcopy(serialized))
     assert restored.serialize()["pair_exclude_types"] == exclude_types
-    metadata = json.loads(
-        json.dumps(_collect_metadata(restored, lower_kind=lower_kind))
-    )
-    assert metadata["pair_exclude_types"] == exclude_types
-    assert metadata["lower_input_kind"] == lower_kind
+    for lower_kind in ("nlist", "graph"):
+        metadata = json.loads(
+            json.dumps(archive_metadata(restored, lower_kind=lower_kind))
+        )
+        assert metadata["pair_exclude_types"] == exclude_types
+        assert metadata["lower_input_kind"] == lower_kind

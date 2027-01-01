@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "common.h"
+
 #ifdef TF_PRIVATE
 #include "tf_private.h"
 #else

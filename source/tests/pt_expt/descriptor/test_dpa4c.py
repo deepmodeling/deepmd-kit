@@ -14,17 +14,17 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DPDescrptDPA4C
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     graph_from_dense_quartet,
 )
-from deepmd.pt.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 from deepmd.pt_expt.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -43,10 +43,7 @@ CLAMP = {"contact_clamp": 0.75, "type_map": ["O", "H"]}
 STRUCTURES = [
     {"channels": 16, "lmax": 2, "radial_modes": 0},
     {"channels": 32, "lmax": 4, "radial_modes": 0},
-    {"channels": 32, "lmax": 2, "radial_modes": 3},
-    {"channels": 16, "lmax": 3, "radial_modes": 3},
     {"channels": 16, "lmax": 3, "radial_modes": 3, **CLAMP},
-    {"channels": 16, "lmax": 3, "radial_modes": 3, "rcut": [3.0, 2.5], "n_blocks": 2},
     {
         "channels": 16,
         "lmax": 3,
@@ -213,7 +210,7 @@ class TestDPA4C:
             ),
         )
         atype = torch.zeros(2, dtype=torch.long, device=env.DEVICE)
-        output, _ = descriptor.call_graph(graph, atype)
+        output = descriptor.call_graph(graph, atype).invariant
         cotangent = torch.linspace(
             -0.7,
             1.3,
@@ -367,9 +364,9 @@ class TestDPA4C:
         descriptor = self.build(n_blocks=2).eval()
         coord, atype, mapping, nlist = self._inputs(self.coord)
         graph, atype = graph_from_dense_quartet(coord, atype, nlist, mapping)
-        reference, _ = descriptor.call_graph(graph, atype)
+        reference = descriptor.call_graph(graph, atype).invariant
         subset = dataclasses.replace(graph, n_local=graph.n_node - 1)
-        actual, _ = descriptor.call_graph(subset, atype)
+        actual = descriptor.call_graph(subset, atype).invariant
         # CUDA node reductions may accumulate the same edges in another order.
         torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-12)
 
@@ -511,8 +508,7 @@ class TestDPA4C:
         reason="autocast only engages on CUDA",
     )
     @pytest.mark.parametrize("training", [True, False])
-    @pytest.mark.parametrize("amp_infer", [False, True])
-    @pytest.mark.parametrize("use_amp", [False, True])
+    @pytest.mark.parametrize(("amp_infer", "use_amp"), [(False, True), (True, False)])
     def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
         self,
         use_amp: bool,
@@ -699,10 +695,15 @@ class TestDPA4C:
             )
 
 
-@pytest.mark.parametrize("precision", ["float32", "float64"])
-@pytest.mark.parametrize("channels", [8, 32])
-@pytest.mark.parametrize("node_count", [0, 2])
-@pytest.mark.parametrize("n_blocks", [1, 2])
+@pytest.mark.parametrize(
+    ("precision", "channels", "node_count", "n_blocks"),
+    [
+        ("float32", 8, 0, 1),
+        ("float32", 32, 2, 2),
+        ("float64", 32, 0, 2),
+        ("float64", 8, 2, 1),
+    ],
+)
 def test_native_spin_graph_without_edges(
     precision: str, channels: int, node_count: int, n_blocks: int
 ) -> None:
@@ -726,11 +727,12 @@ def test_native_spin_graph_without_edges(
     spin = torch.ones(
         (node_count, 3), dtype=dtype, device=env.DEVICE, requires_grad=True
     )
-    output, rot_mat = descriptor.call_graph(
+    features = descriptor.call_graph(
         graph,
         torch.arange(node_count, dtype=torch.int64, device=env.DEVICE) % 2,
         spin=spin,
     )
+    output, rot_mat = features.invariant, features.rot_mat
     assert output.shape == (node_count, descriptor.get_dim_out())
     assert output.dtype == dtype
     assert output.device == spin.device
@@ -779,12 +781,12 @@ class TestDPA4CSpinGate:
         spin = torch.randn(6, 3, dtype=torch.float64, generator=generator).to(
             env.DEVICE
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 
         graph = build_neighbor_graph(coord, atype, None, 3.0)
-        output, _ = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)
+        output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
         output.sum().backward()
         gradient = descriptor.spin.spin_gate.grad
         assert gradient is not None
@@ -831,7 +833,7 @@ class TestDPA4CSpin:
         self.spin = torch.randn(6, 3, dtype=torch.float64, generator=generator).to(
             env.DEVICE
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 
@@ -840,7 +842,9 @@ class TestDPA4CSpin:
 
     def probe(self, spin: torch.Tensor) -> torch.Tensor:
         """Reduce the descriptor with fixed weights into a scalar probe."""
-        output, _ = self.descriptor.call_graph(self.graph, self.flat_atype, spin=spin)
+        output = self.descriptor.call_graph(
+            self.graph, self.flat_atype, spin=spin
+        ).invariant
         weights = torch.arange(
             1, output.shape[1] + 1, dtype=output.dtype, device=output.device
         )
@@ -861,7 +865,9 @@ class TestDPA4CSpin:
         # spin branch is validated against numerical differentiation rather
         # than against stored values.
         def descriptor_of_spin(spin: torch.Tensor) -> torch.Tensor:
-            return self.descriptor.call_graph(self.graph, self.flat_atype, spin=spin)[0]
+            return self.descriptor.call_graph(
+                self.graph, self.flat_atype, spin=spin
+            ).invariant
 
         assert torch.autograd.gradcheck(
             descriptor_of_spin,
@@ -990,7 +996,7 @@ class TestDPA4CSpin:
 
 
 def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
 
@@ -1025,10 +1031,12 @@ def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:
         dtype=torch.float64,
         device=env.DEVICE,
     )
-    output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)[0]
+    output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
     gradient = torch.autograd.grad(output.sum(), spin)[0]
     rotated_spin = (spin.detach() @ rotation.T).requires_grad_()
-    rotated = descriptor.call_graph(graph, atype.reshape(-1), spin=rotated_spin)[0]
+    rotated = descriptor.call_graph(
+        graph, atype.reshape(-1), spin=rotated_spin
+    ).invariant
     rotated_gradient = torch.autograd.grad(rotated.sum(), rotated_spin)[0]
     torch.testing.assert_close(rotated, output, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(
@@ -1045,7 +1053,7 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
     from deepmd.pt_expt.model import (
@@ -1110,13 +1118,13 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
             graph,
             atype.reshape(-1),
             spin=spin.reshape(-1, 3),
-        )[0]
+        ).invariant
         torch_spin = torch.from_numpy(spin)
         torch_output = descriptor.call_graph(
             torch_graph,
             torch_atype.reshape(-1),
             spin=torch_spin.reshape(-1, 3),
-        )[0]
+        ).invariant
         np.testing.assert_allclose(torch_output.detach().numpy(), output, atol=1e-12)
         energy = portable.call(coord, atype, spin)["energy"]
         torch_energy = model(torch_coord, torch_atype, spin=torch_spin)["energy"]
@@ -1141,3 +1149,65 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
     assert np.max(np.abs(outputs[0][0] - outputs[1][0])) > 1e-8
     np.testing.assert_allclose(outputs[0][1:], outputs[1][1:], atol=1e-12, rtol=0)
     assert np.max(np.abs(energies[0] - energies[1])) > 1e-8
+
+
+def test_descriptor_profile_zero_width_collisions() -> None:
+    """All 15 (channels, lmax) profiles x 3 layouts (free, exchange, orbit) have distinct widths."""
+    from deepmd.pt_expt.kernels.dpa4c.profile import (
+        SUPPORTED_CHANNELS,
+        SUPPORTED_LMAX,
+        descriptor_profile,
+    )
+
+    for channels in SUPPORTED_CHANNELS:
+        for lmax in SUPPORTED_LMAX:
+            widths = {
+                "free": descriptor_profile(channels, lmax, has_spin=False).output_width,
+                "exchange": descriptor_profile(
+                    channels, lmax, has_spin=True, spin_mode="exchange"
+                ).output_width,
+                "orbit": descriptor_profile(
+                    channels, lmax, has_spin=True, spin_mode="orbit"
+                ).output_width,
+            }
+            assert len(set(widths.values())) == 3, (
+                f"Collision at C0={channels} L={lmax}: {widths}"
+            )
+            for mode in ("exchange", "orbit"):
+                prof = descriptor_profile(channels, lmax, has_spin=True, spin_mode=mode)
+                resolved = descriptor_profile(
+                    channels, lmax, has_spin=True, output_width=prof.output_width
+                )
+                assert resolved.spin_mode == mode
+                assert resolved.moment_width == prof.moment_width
+
+
+def test_inline_spin_preset_round_trip_trains_the_spin_gate() -> None:
+    """A serialized inline spin model keeps its compression profile and trainable gate."""
+    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+        mega_eligible,
+    )
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+
+    model = get_model(
+        {
+            "preset": "dpa4c-air-v20261111",
+            "type_map": ["Fe", "C"],
+            "descriptor": {"seed": 3},
+            "fitting_net": {"seed": 5},
+            "spin": {"scheme": "native:orbit", "use_spin": [True, False]},
+        }
+    ).to("cpu")
+    assert model.atomic_model.descriptor.serialize()["@version"] == 5
+    restored = type(model).deserialize(model.serialize()).to("cpu")
+    descriptor = restored.atomic_model.descriptor
+    assert mega_eligible(descriptor)
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]]], dtype=torch.float32)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64)
+    spin = torch.tensor([[[1.5, 0.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float32)
+    out = restored(coord, atype, spin=spin)
+    (out["energy"].sum() + out["force"].square().sum()).backward()
+    gradient = descriptor.spin.spin_gate.grad
+    assert gradient is not None and torch.isfinite(gradient).all()

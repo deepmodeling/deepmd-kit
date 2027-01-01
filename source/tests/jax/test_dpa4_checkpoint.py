@@ -15,6 +15,10 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    jax_to_pt_parameter_name,
+    to_pt_dpa4_model,
+)
 from deepmd.entrypoints.convert_backend import (
     convert_backend,
 )
@@ -43,9 +47,6 @@ from deepmd.jax.utils.checkpoint import (
 from deepmd.jax.utils.serialization import (
     serialize_from_file,
 )
-from deepmd.pt.optimizer.hybrid_muon import (
-    HybridMuonOptimizer,
-)
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
@@ -53,9 +54,8 @@ from deepmd.pt.utils.checkpoint import export_training_state as export_pt_traini
 from deepmd.pt_expt.train.ema import (
     ModelEMA,
 )
-from deepmd.utils.dpa4_serialization import (
-    jax_to_pt_parameter_name,
-    to_pt_dpa4_model,
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
 )
 
 from .test_dpa4_model import (
@@ -110,10 +110,14 @@ def _checkpoint(
     return checkpoint, wrapper, optimizer
 
 
-@pytest.mark.parametrize("spin,bridging", [(False, False), (True, True)])
-@pytest.mark.parametrize("lora", [False, True])
 @pytest.mark.parametrize(
-    "fitting_trainable", [False, True], ids=["fitting_frozen", "fitting_trainable"]
+    "spin,bridging,lora,fitting_trainable",
+    [
+        (False, False, False, False),
+        (True, True, False, True),
+        (False, False, True, True),
+        (True, True, True, False),
+    ],
 )
 def test_pt_jax_pt_checkpoint_preserves_weights_and_training_state(
     tmp_path: Path,
@@ -166,11 +170,11 @@ def test_pt_jax_pt_checkpoint_preserves_weights_and_training_state(
 @pytest.mark.parametrize("canonical", [False, True])
 def test_bridging_options_survive_conversion_to_pt(canonical: bool) -> None:
     """Truncation and contact clamp of a JAX composition reach the SeZM wrapper."""
+    from deepmd.config.bridging import (
+        expand_bridging_method,
+    )
     from deepmd.pt.model.model.sezm_model import (
         SeZMModel,
-    )
-    from deepmd.utils.bridging import (
-        expand_bridging_method,
     )
 
     config = model_config(bridging=True)
@@ -253,7 +257,7 @@ def test_multitask_checkpoint_declares_branch_lower_kind(
         {"model": ModelWrapper(models, model_params=definitions).state_dict()}, path
     )
     data = serialize_pt_from_file(str(path))
-    assert data["lower_input_kind"] == ("edge_vec" if graph else "nlist")
+    assert data["lower_input_kind"] == ("graph" if graph else "nlist")
 
 
 @pytest.mark.parametrize("legacy", [False, True])

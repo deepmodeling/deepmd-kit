@@ -11,8 +11,14 @@ import numpy as np
 import paddle
 import paddle.nn as nn
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pd.model.descriptor import (
     DescriptorBlock,
@@ -32,12 +38,6 @@ from deepmd.pd.utils.env_mat_stat import (
 from deepmd.pd.utils.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
-)
 from deepmd.utils.path import (
     DPPath,
 )
@@ -52,7 +52,7 @@ try:
 except ImportError:
     pass
 
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
 from deepmd.pd.model.network.mlp import (
     EmbeddingNet,
     NetworkCollection,

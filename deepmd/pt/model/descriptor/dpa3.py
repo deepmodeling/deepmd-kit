@@ -9,11 +9,18 @@ from typing import (
 
 import torch
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pt.model.network.mlp import (
@@ -23,12 +30,6 @@ from deepmd.pt.model.network.network import (
     TypeEmbedNet,
     TypeEmbedNetConsistent,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.update_sel import (
     UpdateSel,
 )
@@ -36,12 +37,11 @@ from deepmd.pt.utils.utils import (
     ActivationFn,
     to_numpy_array,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.pt_expt.runtime import (
+    env,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
 )
 from deepmd.utils.path import (
     DPPath,

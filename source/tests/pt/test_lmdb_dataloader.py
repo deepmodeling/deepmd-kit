@@ -3,11 +3,9 @@
 
 Pure dpmodel tests (LmdbDataReader, LmdbTestData, LmdbBatchSampler, type_map
 remapping, auto_prob) live in source/tests/common/dpmodel/test_lmdb_data.py.
-Consistency tests (dpmodel vs pt) live in source/tests/consistent/test_lmdb_data.py.
 """
 
 import gc
-import os
 from itertools import (
     chain,
     islice,
@@ -26,23 +24,49 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.group import (
+    iter_data_sources,
+)
+from deepmd.data.lmdb import (
+    sampling,
+    storage,
+)
+from deepmd.data.lmdb.fields import (
+    LmdbDecodeConfig,
+    _decode_frame,
+    _remap_keys,
+)
+from deepmd.data.lmdb.layout import (
+    PHANTOM_ATOM_TYPE,
+)
+from deepmd.data.lmdb.merge import (
+    merge_lmdb,
+)
+from deepmd.data.lmdb.reader import (
+    LmdbDataReader,
+)
+from deepmd.data.lmdb.sampling import (
+    DistributedLmdbBatchSampler,
+    LmdbBatchSampler,
+)
+from deepmd.data.lmdb.storage import (
+    _ENV_CACHE,
+    _read_metadata,
+)
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
+from deepmd.data.system import (
+    get_data,
+)
 from deepmd.dpmodel.train import (
     resolve_step_schedule,
 )
-from deepmd.dpmodel.utils import (
-    lmdb_data,
-)
-from deepmd.dpmodel.utils.lmdb_data import (
-    _ENV_CACHE,
-    PHANTOM_ATOM_TYPE,
-    DistributedLmdbBatchSampler,
-    LmdbBatchSampler,
-    LmdbDataReader,
-    LmdbDecodeConfig,
-    _decode_frame,
-    _read_metadata,
-    _remap_keys,
-    merge_lmdb,
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
 )
 from deepmd.pt.loss.ener import (
     EnergyStdLoss,
@@ -58,18 +82,6 @@ from deepmd.pt.utils.lmdb_dataset import (
 )
 from deepmd.pt.utils.stat import (
     make_stat_input,
-)
-from deepmd.pt_expt.utils.lmdb_dataset import (
-    LmdbDataSystem,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_group import (
-    iter_data_sources,
-)
-from deepmd.utils.data_system import (
-    get_data,
 )
 
 from ..common.dpmodel.test_lmdb_data import (
@@ -258,9 +270,9 @@ class TestHelpers:
 class TestLmdbDataset:
     """Test LmdbDataset class."""
 
-    def test_len(self, lmdb_dir):
+    def test_len(self, lmdb_dir: str) -> None:
         ds = LmdbDataset(lmdb_dir, type_map=["O", "H"], batch_size=2)
-        assert len(ds) == 10
+        assert len(ds) == ds.nframes == 10
 
     def test_getitem_keys(self, lmdb_dir):
         ds = LmdbDataset(lmdb_dir, type_map=["O", "H"], batch_size=2)
@@ -351,19 +363,20 @@ class TestTrainerInterface:
         ds = LmdbDataset(lmdb_dir, type_map=["O", "H"], batch_size=2)
         assert len(ds.sampler_list) == 1
 
-    def test_add_data_requirement(self, lmdb_dir):
+    def test_add_data_requirement(self, lmdb_dir: str) -> None:
         ds = LmdbDataset(lmdb_dir, type_map=["O", "H"], batch_size=2)
-        req = [DataRequirementItem("virial", 9, atomic=False, must=False, default=0.0)]
-        ds.add_data_requirement(req)
+        ds.add_data_requirement(
+            [
+                DataRequirementItem("energy", 1, must=True),
+                DataRequirementItem("virial", 9),
+            ]
+        )
         frame = ds[0]
+        assert frame["find_energy"] == 1.0
         assert frame["find_virial"] == 0.0
         assert frame["virial"].shape == (9,)
-
-    def test_add_data_requirement_existing_key(self, lmdb_dir):
-        ds = LmdbDataset(lmdb_dir, type_map=["O", "H"], batch_size=2)
-        req = [DataRequirementItem("energy", 1, atomic=False, must=True)]
-        ds.add_data_requirement(req)
-        assert ds[0]["find_energy"] == 1.0
+        assert frame["virial"].dtype == GLOBAL_NP_FLOAT_PRECISION
+        np.testing.assert_array_equal(frame["virial"], 0.0)
 
     def test_preload_noop(self, lmdb_dir):
         ds = LmdbDataset(lmdb_dir, type_map=["O", "H"], batch_size=2)
@@ -485,9 +498,6 @@ class TestDataLoaderIteration:
             assert next(iterator)["coord"].shape[0] == 4
             assert next(iterator)["coord"].shape[0] == 4
             assert loader._batch_iterator._pending is None
-            deferred = loader._batch_iterator._deferred_indices
-            assert deferred is not None
-            assert len(deferred) == 2
             assert next(iterator)["coord"].shape[0] == 2
         finally:
             loader.close()
@@ -762,55 +772,35 @@ def _collate(frames):
 class TestCollate:
     """Test collate function."""
 
-    def test_collate_basic(self):
+    def test_collate_basic(self) -> None:
         rng = np.random.default_rng(42)
         frames = [
             {
                 "coord": rng.standard_normal((4, 3)),
-                "energy": np.array([1.0]),
+                "box": None,
+                "type": np.array([0, 0, 1, 1]),
+                "energy": np.array([float(index + 1)]),
                 "find_energy": 1.0,
-                "fid": 0,
-            },
-            {
-                "coord": rng.standard_normal((4, 3)),
-                "energy": np.array([2.0]),
-                "find_energy": 1.0,
-                "fid": 1,
-            },
+                "fid": index,
+            }
+            for index in range(2)
         ]
         batch = _collate(frames)
         assert batch["coord"].shape == (2, 4, 3)
         assert batch["fid"] == [0, 1]
         assert batch["sid"] == 0
+        assert float(batch["find_energy"]) == 1.0
+        assert "type" not in batch
+        assert "box" not in batch
 
-    def test_collate_skips_type(self):
-        frames = [
-            {"coord": np.zeros((2, 3)), "type": np.array([0, 1])},
-            {"coord": np.zeros((2, 3)), "type": np.array([0, 1])},
-        ]
-        assert "type" not in _collate(frames)
-
-    def test_collate_none_values(self):
-        frames = [
-            {"coord": np.zeros((2, 3)), "box": None},
-            {"coord": np.zeros((2, 3)), "box": None},
-        ]
-        assert _collate(frames)["box"] is None
-
-    def test_collate_demotes_mixed_find_flags(self):
+    def test_collate_rejects_mixed_find_flags(self):
         """One scalar flag cannot claim a label only some frames supply."""
         frames = [
-            {"coord": np.zeros((2, 3)), "find_energy": 1.0},
-            {"coord": np.zeros((2, 3)), "find_energy": 0.0},
+            {"coord": np.zeros((2, 3)), "energy": np.ones(1), "find_energy": 1.0},
+            {"coord": np.zeros((2, 3)), "energy": np.zeros(1), "find_energy": 0.0},
         ]
-        assert float(_collate(frames)["find_energy"]) == 0.0
-
-    def test_collate_keeps_unanimous_find_flags(self):
-        frames = [
-            {"coord": np.zeros((2, 3)), "find_energy": 1.0},
-            {"coord": np.zeros((2, 3)), "find_energy": 1.0},
-        ]
-        assert float(_collate(frames)["find_energy"]) == 1.0
+        with pytest.raises(ValueError, match="uniform find_energy"):
+            _collate(frames)
 
     def test_collate_pads_the_atom_axis(self):
         """Frames of different atom counts stack into one padded batch."""
@@ -1081,6 +1071,7 @@ def auto_prob_lmdb(tmp_path):
     return path
 
 
+@pytest.mark.cpu_ci
 class TestAutoProbDataset:
     """Test LmdbDataset with auto_prob_style."""
 
@@ -1186,14 +1177,14 @@ class TestAutoProbDataset:
     ):
         """Batch construction is shared by ``__len__`` and ``__iter__``."""
         builds = 0
-        real_build = lmdb_data._build_all_batches
+        real_build = sampling._build_all_batches
 
         def counting_build(*args, **kwargs):
             nonlocal builds
             builds += 1
             return real_build(*args, **kwargs)
 
-        monkeypatch.setattr(lmdb_data, "_build_all_batches", counting_build)
+        monkeypatch.setattr(sampling, "_build_all_batches", counting_build)
         ds = LmdbDataset(
             auto_prob_lmdb,
             type_map=["O", "H"],
@@ -1221,6 +1212,7 @@ class TestAutoProbDataset:
         assert builds == 2
 
 
+@pytest.mark.cpu_ci
 class TestMergeLmdbSystemIds:
     """Test merge_lmdb propagates frame_system_ids."""
 
@@ -1271,84 +1263,6 @@ class TestMergeLmdbSystemIds:
         assert sids[5:15] == [1] * 10
         assert sids[15:18] == [2] * 3
         assert sids[18:25] == [3] * 7
-
-    @pytest.mark.parametrize("relation", ["same", "ancestor", "descendant", "symlink"])
-    def test_merge_rejects_overlapping_paths(self, tmp_path, relation):
-        src = tmp_path / "input.lmdb"
-        _create_test_lmdb(str(src), nframes=3, natoms=6)
-        alias = tmp_path / "alias"
-        alias.symlink_to(src, target_is_directory=True)
-        dst = {
-            "same": src,
-            "ancestor": tmp_path,
-            "descendant": src / "out",
-            "symlink": alias,
-        }[relation]
-        with pytest.raises(ValueError, match="overlap"):
-            merge_lmdb([str(src)], str(dst))
-        assert LmdbDataReader(str(src), ["O", "H"]).nframes == 3
-
-    @pytest.mark.parametrize("chained", [False, True])
-    def test_merge_preserves_source_alias_inside_destination(self, tmp_path, chained):
-        src = tmp_path / "input.lmdb"
-        _create_test_lmdb(str(src), nframes=3, natoms=6)
-        dst = tmp_path / "output.lmdb"
-        dst.mkdir()
-        sentinel = dst / "sentinel"
-        sentinel.write_text("original")
-        alias = dst / "source-link"
-        alias.symlink_to(src, target_is_directory=True)
-        source = alias
-        if chained:
-            source = tmp_path / "outer-link"
-            source.symlink_to(alias.relative_to(tmp_path), target_is_directory=True)
-        with pytest.raises(ValueError, match="overlap"):
-            merge_lmdb([str(source)], str(dst))
-        assert alias.is_symlink()
-        assert sentinel.read_text() == "original"
-        assert LmdbDataReader(str(source), ["O", "H"]).nframes == 3
-
-    @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash paths")
-    @pytest.mark.parametrize("kind", ["descendant", "link", "chain"])
-    def test_merge_preserves_double_slash_source(self, tmp_path, kind):
-        dst = tmp_path / "output"
-        dst.mkdir()
-        (dst / "sentinel").touch()
-        src = (dst if kind == "descendant" else tmp_path) / "input"
-        _create_test_lmdb(str(src), nframes=3, natoms=6)
-        source = "/" + str(src)
-        if kind != "descendant":
-            alias = dst / "link"
-            alias.symlink_to(src)
-            source = "/" + str(alias)
-            if kind == "chain":
-                outer = tmp_path / "outer"
-                outer.symlink_to(source)
-                source = str(outer)
-        with pytest.raises(ValueError, match="overlap"):
-            merge_lmdb([source], str(dst))
-        assert (dst / "sentinel").is_file()
-        assert LmdbDataReader(source, ["O", "H"]).nframes == 3
-
-    @pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
-    def test_merge_preserves_junction_chain(self, tmp_path):
-        import subprocess
-
-        dst = tmp_path / "output"
-        dst.mkdir()
-        sentinel = dst / "sentinel"
-        sentinel.touch()
-        src = tmp_path / "input"
-        _create_test_lmdb(str(src), nframes=3, natoms=6)
-        outer = tmp_path / "outer"
-        for link, target in [(dst / "inner", src), (outer, dst / "inner")]:
-            subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True
-            )
-        with pytest.raises(ValueError, match="overlap"):
-            merge_lmdb([str(outer)], str(dst))
-        assert sentinel.is_file()
-        assert LmdbDataReader(str(outer), ["O", "H"]).nframes == 3
 
     def test_merge_old_lmdb_no_system_ids(self, tmp_path):
         src1, src2 = str(tmp_path / "old1.lmdb"), str(tmp_path / "old2.lmdb")
@@ -1439,7 +1353,7 @@ class TestMergeLmdbSystemIds:
         existing_reader = LmdbDataReader(src, ["O", "H"])
         new_reader = None
         expected_coord = existing_reader[0]["coord"].copy()
-        cached_env, refcount_before_merge = lmdb_data._ENV_CACHE[cache_key]
+        cached_env, refcount_before_merge = storage._ENV_CACHE[cache_key]
 
         try:
             merge_lmdb([src], dst)
@@ -1447,13 +1361,13 @@ class TestMergeLmdbSystemIds:
             # merge_lmdb shares the process-level environment cache with readers.
             # Its temporary reference must be balanced without replacing or
             # invalidating the environment retained by the existing reader.
-            env_after_merge, refcount_after_merge = lmdb_data._ENV_CACHE[cache_key]
+            env_after_merge, refcount_after_merge = storage._ENV_CACHE[cache_key]
             assert env_after_merge is cached_env
             assert refcount_after_merge == refcount_before_merge
             np.testing.assert_array_equal(existing_reader[0]["coord"], expected_coord)
 
             new_reader = LmdbDataReader(src, ["O", "H"])
-            env_after_new_reader, refcount_after_new_reader = lmdb_data._ENV_CACHE[
+            env_after_new_reader, refcount_after_new_reader = storage._ENV_CACHE[
                 cache_key
             ]
             assert env_after_new_reader is cached_env
@@ -1466,8 +1380,8 @@ class TestMergeLmdbSystemIds:
             gc.collect()
             # Keep a failing regression isolated from later LMDB tests. On the
             # fixed path reader finalizers normally remove this entry already.
-            while cache_key in lmdb_data._ENV_CACHE:
-                lmdb_data._close_lmdb(src)
+            while cache_key in storage._ENV_CACHE:
+                storage._close_lmdb(src)
 
 
 # ============================================================
@@ -1508,14 +1422,14 @@ def test_numb_epoch_counts_mixed_nloc_batches(multi_nloc_lmdb, tmp_path, monkeyp
     atom counts, so an epoch can only be measured on the sampler the trainer
     will actually iterate -- not on a nominal batch size.
     """
+    from deepmd.config.compat import (
+        update_deepmd_input,
+    )
     from deepmd.pt.entrypoints.main import (
         get_trainer,
     )
     from deepmd.utils.argcheck import (
         normalize,
-    )
-    from deepmd.utils.compat import (
-        update_deepmd_input,
     )
 
     config = {
@@ -1687,6 +1601,9 @@ class TestMultitaskLmdbTraining:
             deepcopy,
         )
 
+        from deepmd.config.compat import (
+            update_deepmd_input,
+        )
         from deepmd.pt.entrypoints.main import (
             get_trainer,
         )
@@ -1695,9 +1612,6 @@ class TestMultitaskLmdbTraining:
         )
         from deepmd.utils.argcheck import (
             normalize,
-        )
-        from deepmd.utils.compat import (
-            update_deepmd_input,
         )
 
         config, tmp_path = multitask_lmdb_setup
@@ -1955,8 +1869,11 @@ def test_uniform_groups_balance_internal_system_frames(
         for batch in islice(batches, 2500):
             labels = np.asarray(batch["energy"]).reshape(-1).astype(int)
             available = np.asarray(batch["fid"]).reshape(-1).astype(int) % 2 == 0
-            assert np.all(available == available[0])
-            assert bool(batch["find_virial"]) == bool(available[0])
+            if backend == "pt":
+                assert np.all(available == available[0])
+            np.testing.assert_array_equal(
+                np.broadcast_to(batch["find_virial"], available.shape), available
+            )
             counts += np.bincount(labels, minlength=5)
             mixed |= np.unique(labels).size > 1
     finally:

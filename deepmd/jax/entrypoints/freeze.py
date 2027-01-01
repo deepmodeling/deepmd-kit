@@ -4,9 +4,18 @@
 from deepmd.backend.suffix import (
     format_model_suffix,
 )
+from deepmd.config.branches import (
+    select_model_branch,
+)
 from deepmd.jax.utils.serialization import (
     deserialize_to_file,
     serialize_from_file,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
 )
 
 
@@ -44,21 +53,14 @@ def freeze(
         strict_prefer=True,
     )
     data = serialize_from_file(checkpoint_folder, training=False)
-    model_dict = data["model"].get("model_dict")
-    if model_dict is not None:
-        if head is None or head not in model_dict:
-            raise ValueError(
-                "A multi-task checkpoint requires a valid --task; "
-                f"available tasks: {list(model_dict)}. Got {head!r}."
-            )
-        data = data.copy()
-        script = data["model_def_script"]
-        data["model"] = model_dict[head]
-        data["model_def_script"] = dict(script["model_dict"][head])
-        if "current_step" in script:
-            data["model_def_script"]["current_step"] = script["current_step"]
-        # Optimizer moments refer to the full shared graph, not a frozen head.
-        data.pop("training", None)
-    elif head is not None:
+    tasks = data["model_def_script"].get("model_dict")
+    if tasks is None and head is not None:
         raise ValueError("A single-task checkpoint does not accept --task.")
+    if tasks is not None and head not in tasks:
+        raise ValueError(
+            "A multi-task checkpoint requires a valid --task. "
+            f"Available tasks are {list(tasks)}. Got {head!r}."
+        )
+    data = select_model_branch(data, head)
     deserialize_to_file(output, data, hessian=hessian)
+    log_citations(model_citation_keys(data["model"]))

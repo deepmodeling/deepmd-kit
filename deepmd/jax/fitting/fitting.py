@@ -14,7 +14,7 @@ from deepmd.dpmodel.fitting.polarizability_fitting import (
 from deepmd.dpmodel.fitting.property_fitting import (
     PropertyFittingNet as PropertyFittingNetDP,
 )
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     reject_moe,
 )
 from deepmd.jax.common import (

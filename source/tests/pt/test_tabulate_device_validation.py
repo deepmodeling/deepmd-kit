@@ -8,7 +8,7 @@ from collections.abc import (
 
 import torch
 
-from deepmd.pt.cxx_op import (
+from deepmd.pt_expt.runtime.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
 )
 
@@ -16,7 +16,7 @@ from deepmd.pt.cxx_op import (
 @unittest.skipIf(not ENABLE_CUSTOMIZED_OP, "PyTorch customized OPs are not built")
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class TestTabulateDeviceValidation(unittest.TestCase):
-    """Reject mixed raw-pointer inputs before native kernel dispatch."""
+    """Check the device and storage contracts of native tabulation."""
 
     def setUp(self) -> None:
         self.table_info = torch.zeros(6, dtype=torch.float64, device="cpu")
@@ -103,6 +103,50 @@ class TestTabulateDeviceValidation(unittest.TestCase):
                     RuntimeError, r"em_x must be on the same device as table"
                 ):
                     op(table, self.table_info, em_x, em, 1)
+
+    def test_se_r_rejects_strided_embedding(self) -> None:
+        table, table_info, _ = self._se_r_cuda_inputs()
+        em = table.new_zeros((1, 4))[:, ::2]
+        with self.assertRaisesRegex(RuntimeError, "em must be contiguous"):
+            torch.ops.deepmd.tabulate_fusion_se_r(table, table_info, em, 1)
+
+    @unittest.skipUnless(torch.version.cuda, "Requires CUDA column tiling")
+    def test_wide_se_a_graph_replays_gradients(self) -> None:
+        """Capture a partial column tile and both derivatives on the caller stream."""
+        width = 513
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            # Every output column is x**2 times the environment basis.
+            table = torch.zeros((1, width * 6), dtype=torch.float64, device="cuda")
+            table[0, 2::6] = 1
+            info = self.table_info.new_tensor([0, 1, 1, 1, 1])
+            x = table.new_full((1, 1), 0.25, requires_grad=True)
+            basis = table.new_ones((1, 1, 25), requires_grad=True)
+            dy = table.new_ones((1, 25, width), requires_grad=True)
+
+            def evaluate() -> tuple[torch.Tensor, ...]:
+                y = torch.ops.deepmd.tabulate_fusion_se_a(table, info, x, basis, width)[
+                    0
+                ]
+                dx, db = torch.autograd.grad(y, (x, basis), dy, create_graph=True)
+                (ddy,) = torch.autograd.grad(dx.sum() + db.sum(), dy)
+                return y, dx, db, ddy
+
+            evaluate()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = evaluate()
+            for value in (0.5, 0.75):
+                x.detach().fill_(value)
+                graph.replay()
+                expected = (
+                    value**2,
+                    2 * value * 25 * width,
+                    value**2 * width,
+                    2 * value + value**2,
+                )
+                for actual, ref in zip(outputs, expected, strict=True):
+                    torch.testing.assert_close(actual, torch.full_like(actual, ref))
 
     def test_se_r_backward_checks_saved_tensor_devices(self) -> None:
         table, table_info, em = self._se_r_cuda_inputs()

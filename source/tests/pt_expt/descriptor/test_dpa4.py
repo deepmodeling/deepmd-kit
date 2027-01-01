@@ -16,17 +16,20 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.config.presets import (
+    get_model_preset,
+)
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescrptDPA4
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -68,12 +71,42 @@ def active_descriptor(nt, sel, rcut, **overrides) -> DescrptDPA4:
     return DescrptDPA4.deserialize(jitter_zero_arrays(data, np.random.default_rng(29)))
 
 
+def preset_descriptor_options(preset: str, **overrides: object) -> dict:
+    """Use a preset without model-level contact scaling or frame conditions."""
+    options = get_model_preset(preset)["descriptor"]
+    for key in (
+        "type",
+        "add_chg_spin_ebd",
+        "default_chg_spin",
+        "use_element_prior",
+    ):
+        options.pop(key, None)
+    options.update(basis_type="gaussian/fix", n_radial=8, **overrides)
+    return options
+
+
+def descriptor_cluster(
+    seed: int, n_atoms: int, nsel: int, rcut: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A two-element cluster with every neighbor within the cutoff."""
+    rng = np.random.default_rng(seed)
+    coord = rng.uniform(0.0, 3.2, size=(n_atoms, 3))
+    atype = rng.integers(0, 2, size=n_atoms)
+    dist = np.linalg.norm(coord[:, None] - coord[None], axis=-1)
+    nlist = np.full((n_atoms, nsel), -1, dtype=np.int64)
+    for i in range(n_atoms):
+        order = [j for j in np.argsort(dist[i]) if j != i and dist[i, j] < rcut]
+        nlist[i, : len(order)] = order
+    return coord.reshape(1, -1), atype.reshape(1, -1), nlist.reshape(1, n_atoms, nsel)
+
+
 # Descriptor options of DPA4.5, alone and combined with the configurations
 # that inversion symmetry reaches through its own code paths.
 DPA45_OPTIONS = [
     pytest.param({"l_schedule": [1, 2], "so3_readout": "glu"}, id="rising_l_schedule"),
     pytest.param({"density_floor": 8.0}, id="density_floor"),
     pytest.param({"mixing_layers": [1, 3]}, id="mixing_schedule"),
+    pytest.param({"ffn_blocks": [1, 2]}, id="ffn_block_schedule"),
     pytest.param({"readout_norm": True, "so3_readout": "glu"}, id="readout_norm"),
     pytest.param({"rcut": [1.6, 2.2]}, id="block_cutoffs"),
     pytest.param(
@@ -136,10 +169,12 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
         graph.edge_vec.requires_grad_(True)
         atype = torch.tensor([0, 1], dtype=torch.int64, device=self.device)
-        actual = descriptor.call_graph(graph, atype)[0]
-        reference = DPDescrptDPA4.deserialize(descriptor.serialize()).call_graph(
-            NeighborGraph(**graph_data), atype.cpu().numpy()
-        )[0]
+        actual = descriptor.call_graph(graph, atype).invariant
+        reference = (
+            DPDescrptDPA4.deserialize(descriptor.serialize())
+            .call_graph(NeighborGraph(**graph_data), atype.cpu().numpy())
+            .invariant
+        )
         np.testing.assert_allclose(
             actual.detach().cpu().numpy(), reference, rtol=1e-10, atol=1e-12
         )
@@ -190,6 +225,16 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
         difference = dd0(*inputs)[0] - plain(*inputs)[0]
         assert difference.abs().max() > 1e-6
+
+    def test_environment_seed_width_is_independent_of_node_width(self) -> None:
+        """The environment seed keeps its FiLM output width with a narrower edge MLP."""
+        descriptor = active_descriptor(
+            self.nt, self.sel_mix, self.rcut, channels=48, env_seed_embed_dim=32
+        ).to(self.device)
+        seed = descriptor.env_seed_embedding
+        assert (seed.embed_dim, seed.type_dim, seed.hidden_dim) == (32, 8, 64)
+        assert seed.output_proj.w.shape[-1] == 96
+        self._assert_consistent(descriptor, True, "independent environment seed width")
 
     @pytest.mark.parametrize("readout_kmax", [None, 1])  # follow kmax or set it
     def test_readout_kmax_sets_the_readout_frames(self, readout_kmax) -> None:
@@ -521,10 +566,8 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
 
     def test_trainable_parameters(self) -> None:
-        # `_promote_trainable_tree` must promote every weight that is a
-        # trainable nn.Parameter in the reference pt SeZM implementation
-        # (full 1:1 gradient parity is proven in
-        # source/tests/pt/model/test_dpa4_ptexpt_grad_parity.py)
+        # `promote_trainable_tree` promotes every learned weight to a trainable
+        # nn.Parameter while keeping structural constants as buffers.
         dd0 = make_descriptor(self.nt, self.sel_mix, self.rcut, use_env_seed=True).to(
             self.device
         )

@@ -24,6 +24,9 @@ from deepmd.pt.utils.utils import (
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..common import (
+    eval_model,
+)
 from .test_permutation import (
     model_dpa1,
     model_dpa2,
@@ -32,29 +35,6 @@ from .test_permutation import (
 )
 
 dtype = torch.float64
-
-
-def reduce_tensor(extended_tensor, mapping, nloc: int):
-    nframes, nall = extended_tensor.shape[:2]
-    ext_dims = extended_tensor.shape[2:]
-    reduced_tensor = torch.zeros(
-        [nframes, nloc, *ext_dims],
-        dtype=extended_tensor.dtype,
-        device=extended_tensor.device,
-    )
-    mldims = list(mapping.shape)
-    mapping = mapping.view(mldims + [1] * len(ext_dims)).expand(
-        [-1] * len(mldims) + list(ext_dims)
-    )
-    # nf x nloc x (*ext_dims)
-    reduced_tensor = torch.scatter_reduce(
-        reduced_tensor,
-        1,
-        index=mapping,
-        src=extended_tensor,
-        reduce="sum",
-    )
-    return reduced_tensor
 
 
 class SpinTest:
@@ -290,10 +270,49 @@ class SpinTest:
         self.assertEqual(model.get_nsel(), self.nsel)
         self.assertEqual(model.get_type_map(), self.type_map)
 
+
+class TestEnergyModelSpinSeA(unittest.TestCase, SpinTest):
+    def setUp(self) -> None:
+        SpinTest.setUp(self)
+        model_params = copy.deepcopy(model_spin)
+        model_params["descriptor"] = copy.deepcopy(model_se_e2_a["descriptor"])
+        self.rcut = model_params["descriptor"]["rcut"]
+        self.nsel = sum(model_params["descriptor"]["sel"])
+        self.type_map = model_params["type_map"]
+        self.model = get_model(model_params).to(env.DEVICE)
+
+    def test_virial_shear(self) -> None:
+        """Differentiate the cell at fixed fractional coordinates and Cartesian spin."""
+        generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
+        cell = torch.rand((3, 3), dtype=dtype, device="cpu", generator=generator)
+        cell = (cell + cell.T + 5.0 * torch.eye(3, device="cpu")).numpy()
+        frac = torch.rand(
+            (5, 3), dtype=dtype, device="cpu", generator=generator
+        ).numpy()
+        spin = torch.rand(
+            (1, 5, 3), dtype=dtype, device="cpu", generator=generator
+        ).numpy()
+        atype = np.array([0, 0, 0, 1, 1], dtype=np.int32)
+
+        def evaluate(box: np.ndarray) -> dict[str, np.ndarray]:
+            return eval_model(
+                self.model, (frac @ box)[None], box[None], atype, spins=spin
+            )
+
+        delta = 1e-4
+        derivative = np.empty_like(cell)
+        for index in np.ndindex(cell.shape):
+            step = np.zeros_like(cell)
+            step[index] = delta
+            plus = evaluate(cell + step)["energy"].item()
+            minus = evaluate(cell - step)["energy"].item()
+            derivative[index] = (plus - minus) / (2 * delta)
+
+        np.testing.assert_almost_equal(
+            evaluate(cell)["virial"].reshape(3, 3), -(derivative.T @ cell), decimal=5
+        )
+
     def test_self_consistency(self) -> None:
-        if hasattr(self, "serial_test") and not self.serial_test:
-            # not implement serialize and deserialize
-            return
         model1 = SpinEnergyModel.deserialize(self.model.serialize())
         result = model1(
             self.coord,
@@ -314,9 +333,6 @@ class SpinTest:
         model1 = torch.jit.script(model1)
 
     def test_dp_consistency(self) -> None:
-        if hasattr(self, "serial_test") and not self.serial_test:
-            # not implement serialize and deserialize
-            return
         dp_model = DPSpinModel.deserialize(self.model.serialize())
         # test call
         dp_ret = dp_model.call_common(
@@ -388,17 +404,6 @@ class SpinTest:
             atol=self.prec,
         )
 
-
-class TestEnergyModelSpinSeA(unittest.TestCase, SpinTest):
-    def setUp(self) -> None:
-        SpinTest.setUp(self)
-        model_params = copy.deepcopy(model_spin)
-        model_params["descriptor"] = copy.deepcopy(model_se_e2_a["descriptor"])
-        self.rcut = model_params["descriptor"]["rcut"]
-        self.nsel = sum(model_params["descriptor"]["sel"])
-        self.type_map = model_params["type_map"]
-        self.model = get_model(model_params).to(env.DEVICE)
-
     def test_jit_public_methods(self) -> None:
         scripted = torch.jit.script(self.model)
         archive = io.BytesIO()
@@ -418,8 +423,6 @@ class TestEnergyModelSpinDPA1(unittest.TestCase, SpinTest):
         self.rcut = model_params["descriptor"]["rcut"]
         self.nsel = model_params["descriptor"]["sel"]
         self.type_map = model_params["type_map"]
-        # not implement serialize and deserialize
-        self.serial_test = False
         self.model = get_model(model_params).to(env.DEVICE)
 
 
@@ -431,8 +434,6 @@ class TestEnergyModelSpinDPA2(unittest.TestCase, SpinTest):
         self.rcut = model_params["descriptor"]["repinit"]["rcut"]
         self.nsel = model_params["descriptor"]["repinit"]["nsel"]
         self.type_map = model_params["type_map"]
-        # not implement serialize and deserialize
-        self.serial_test = False
         self.model = get_model(model_params).to(env.DEVICE)
 
 

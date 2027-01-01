@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 # import customized OPs globally
-from deepmd.pt.cxx_op import (
+from deepmd.pt_expt.runtime.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
 )
 from deepmd.utils.entry_point import (

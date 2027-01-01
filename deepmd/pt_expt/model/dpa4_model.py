@@ -1,26 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPA4/SeZM-family energy model (pt_expt backend).
-
-A THIN subclass of the descriptor-agnostic :class:`EnergyModel` that owns
-exactly the dpa4-family concerns:
-
-- the family's registry wire types (``dpa4_ener``/``sezm_ener``
-  fitting-type dispatch keys and the pt model-type strings
-  ``dpa4``/``sezm``/``sezm_atomic``);
-- the pt-checkpoint conversion (pt's ``SeZMModel`` wrapper and
-  ``sezm_atomic`` dict layouts), moved here from ``BaseModel`` so the
-  generic base assumes nothing about a specific descriptor family.
-
-May later absorb the dpa4-family builder (``get_sezm_model``) as a
-``get_model`` classmethod, unifying dpa4 construction with the standard
-registry dispatch.
-"""
+"""DPA4 and SeZM energy registrations and PyTorch checkpoint conversion."""
 
 from typing import (
     Any,
 )
 
-from deepmd.utils.dpa4_serialization import (
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
     normalize_sezm_atomic,
 )
 from deepmd.utils.version import (

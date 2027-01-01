@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for spin model finetune: change_out_bias, change_type_map, and e2e finetune."""
+"""Spin model bias adjustment and fine-tuning with virtual atoms."""
 
 import json
 import os
@@ -16,6 +16,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
@@ -39,9 +42,6 @@ from deepmd.pt.utils.stat import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .model.test_permutation import (
@@ -159,7 +159,7 @@ class SpinFinetuneTest:
         os.unlink(tmp_model.name)
 
     def test_virtual_spin_rejects_full_stats(self) -> None:
-        from deepmd.utils.out_stat import (
+        from deepmd.dpmodel.stats.output import (
             ReduStatScanner,
         )
 
@@ -283,116 +283,9 @@ class TestSpinFinetuneSeA(SpinFinetuneTest, unittest.TestCase):
             "start_pref_fm": 1000,
             "limit_pref_fm": 1,
         }
-        self.mixed_types = False
 
 
-class SpinFinetuneE2ETest:
-    """End-to-end test mixin for spin model finetune workflow.
-
-    Tests the full workflow: train from scratch -> save -> finetune with change_out_bias.
-    """
-
-    def test_finetune_e2e(self) -> None:
-        """Test the full finetune workflow for a spin model."""
-        # Step 1: Train from scratch
-        config_pretrain = deepcopy(self.config)
-        config_pretrain["training"]["save_ckpt"] = "model"
-        trainer = get_trainer(config_pretrain)
-        trainer.run()
-        finetune_model = (
-            config_pretrain["training"].get("save_ckpt", "model.ckpt") + ".pt"
-        )
-
-        # Step 2: Finetune with the same type_map (should work after the fix)
-        config_finetune = deepcopy(self.config)
-        config_finetune["model"], finetune_links = get_finetune_rules(
-            finetune_model,
-            config_finetune["model"],
-        )
-        # This should NOT raise an error after the fix
-        trainer_finetune = get_trainer(
-            config_finetune,
-            finetune_model=finetune_model,
-            finetune_links=finetune_links,
-        )
-
-        # Verify the model is functional after finetune loading
-        data = DpLoaderSet(
-            self.data_file,
-            batch_size=1,
-            type_map=self.config["model"]["type_map"],
-        )
-        data.add_data_requirement(spin_data_requirement)
-        sampled = make_stat_input(
-            data.systems,
-            data.dataloaders,
-            nbatches=1,
-        )
-        # Run inference to verify model works
-        ntest = 1
-        result = trainer_finetune.model(
-            sampled[0]["coord"][:ntest],
-            sampled[0]["atype"][:ntest],
-            spin=sampled[0]["spin"][:ntest],
-            box=sampled[0]["box"][:ntest],
-        )
-        # Basic checks - model should produce valid outputs
-        assert "energy" in result
-        assert "force" in result
-        assert result["energy"].shape == (ntest, 1)
-        nloc = sampled[0]["atype"].shape[1]
-        assert result["force"].shape == (ntest, nloc, 3)
-
-    def test_finetune_change_type_map(self) -> None:
-        """Test change_type_map for spin model.
-
-        Only runs for mixed_types descriptors since se_e2_a
-        does not support type map extension.
-        """
-        if not self.mixed_types:
-            return
-        # Train a pretrained model
-        config_pretrain = deepcopy(self.config)
-        config_pretrain["training"]["save_ckpt"] = "model"
-        trainer = get_trainer(config_pretrain)
-        trainer.run()
-        finetune_model = (
-            config_pretrain["training"].get("save_ckpt", "model.ckpt") + ".pt"
-        )
-
-        # Finetune with a new type_map that has extra types
-        config_finetune = deepcopy(self.config)
-        config_finetune["model"]["type_map"] = self.config["model"]["type_map"] + ["Fe"]
-        # Extend spin config for the new type
-        config_finetune["model"]["spin"]["use_spin"] = self.config["model"]["spin"][
-            "use_spin"
-        ] + [False]
-        config_finetune["model"], finetune_links = get_finetune_rules(
-            finetune_model,
-            config_finetune["model"],
-        )
-        # This should NOT raise an error: the spin model should handle type_map change
-        trainer_finetune = get_trainer(
-            config_finetune,
-            finetune_model=finetune_model,
-            finetune_links=finetune_links,
-        )
-
-        # Verify the new type map is applied correctly
-        new_type_map = trainer_finetune.model.get_type_map()
-        assert "Fe" in new_type_map
-
-    def tearDown(self) -> None:
-        for f in os.listdir("."):
-            if f.startswith("model") and f.endswith(".pt"):
-                os.remove(f)
-            if f in ["lcurve.out", "checkpoint"]:
-                os.remove(f)
-            if f in ["stat_files"]:
-                shutil.rmtree(f)
-
-
-class TestSpinFinetuneE2ESeA(SpinFinetuneE2ETest, unittest.TestCase):
+class TestSpinFinetuneE2ESeA(unittest.TestCase):
     def setUp(self) -> None:
         input_json = str(Path(__file__).parent / "water/se_atten.json")
         with open(input_json) as f:
@@ -433,7 +326,65 @@ class TestSpinFinetuneE2ESeA(SpinFinetuneE2ETest, unittest.TestCase):
             "start_pref_fm": 1000,
             "limit_pref_fm": 1,
         }
-        self.mixed_types = False
+
+    def test_finetune_e2e(self) -> None:
+        """Test the full finetune workflow for a spin model."""
+        # === Step 1. Train from scratch ===
+        config_pretrain = deepcopy(self.config)
+        config_pretrain["training"]["save_ckpt"] = "model"
+        trainer = get_trainer(config_pretrain)
+        trainer.run()
+        finetune_model = (
+            config_pretrain["training"].get("save_ckpt", "model.ckpt") + ".pt"
+        )
+
+        # === Step 2. Fine-tune with the same type map ===
+        config_finetune = deepcopy(self.config)
+        config_finetune["model"], finetune_links = get_finetune_rules(
+            finetune_model,
+            config_finetune["model"],
+        )
+        trainer_finetune = get_trainer(
+            config_finetune,
+            finetune_model=finetune_model,
+            finetune_links=finetune_links,
+        )
+
+        # Verify the model is functional after finetune loading
+        data = DpLoaderSet(
+            self.data_file,
+            batch_size=1,
+            type_map=self.config["model"]["type_map"],
+        )
+        data.add_data_requirement(spin_data_requirement)
+        sampled = make_stat_input(
+            data.systems,
+            data.dataloaders,
+            nbatches=1,
+        )
+        # Run inference to verify model works
+        ntest = 1
+        result = trainer_finetune.model(
+            sampled[0]["coord"][:ntest],
+            sampled[0]["atype"][:ntest],
+            spin=sampled[0]["spin"][:ntest],
+            box=sampled[0]["box"][:ntest],
+        )
+        # Basic checks - model should produce valid outputs
+        assert "energy" in result
+        assert "force" in result
+        assert result["energy"].shape == (ntest, 1)
+        nloc = sampled[0]["atype"].shape[1]
+        assert result["force"].shape == (ntest, nloc, 3)
+
+    def tearDown(self) -> None:
+        for f in os.listdir("."):
+            if f.startswith("model") and f.endswith(".pt"):
+                os.remove(f)
+            if f in ["lcurve.out", "checkpoint"]:
+                os.remove(f)
+            if f in ["stat_files"]:
+                shutil.rmtree(f)
 
 
 class TestSpinFinetuneWithDefaultFparam(unittest.TestCase):

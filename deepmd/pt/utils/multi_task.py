@@ -3,7 +3,7 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.utils.multi_task import (
+from deepmd.config.multi_task import (
     preprocess_shared_params as preprocess_shared_params_common,
 )
 from deepmd.pt.model.descriptor import (

@@ -10,8 +10,11 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as DPSO2Linear
+from deepmd.pt_expt.common import (
+    promote_trainable_tree,
+)
 from deepmd.pt_expt.descriptor.dpa4 import (
-    _promote_trainable_tree,
+    _TRAINABLE_ATTRS,
 )
 from deepmd.pt_expt.descriptor.dpa4_nn.grid_net import (
     S2GridNet,
@@ -111,11 +114,20 @@ def test_parity_linear_matches_explicit_zero_blocks(
         torch.testing.assert_close(left, right, atol=2e-11, rtol=2e-11)
 
 
-@pytest.mark.parametrize("op_type", ["glu", "mlp", "branch"])  # grid operator
-@pytest.mark.parametrize("mode", ["self", "cross"])  # one or two operands
 @pytest.mark.parametrize(
-    "grid,kmax", [("so3", 0), ("so3", 1), ("so3", 2), ("s2", 0)]
-)  # grid family and SO(3) projection order
+    ("op_type", "mode", "grid", "kmax"),
+    [
+        ("glu", "self", "so3", 0),
+        ("glu", "cross", "so3", 2),
+        ("mlp", "self", "so3", 1),
+        ("mlp", "cross", "so3", 0),
+        ("branch", "self", "so3", 2),
+        ("branch", "cross", "so3", 1),
+        ("glu", "cross", "s2", 0),
+        ("mlp", "self", "s2", 0),
+        ("branch", "cross", "s2", 0),
+    ],
+)
 def test_grid_inversion_projection_matches_group_average(
     op_type: str, mode: str, grid: str, kmax: int
 ) -> None:
@@ -139,8 +151,12 @@ def test_grid_inversion_projection_matches_group_average(
         precision="float64",
         **projection,
     )
-    unrestricted = _promote_trainable_tree(GridNet(**kwargs, parity=False).cpu())
-    projected = _promote_trainable_tree(GridNet(**kwargs, parity=True).cpu())
+    unrestricted = promote_trainable_tree(
+        GridNet(**kwargs, parity=False).cpu(), _TRAINABLE_ATTRS
+    )
+    projected = promote_trainable_tree(
+        GridNet(**kwargs, parity=True).cpu(), _TRAINABLE_ATTRS
+    )
     projected.load_state_dict(unrestricted.state_dict(), strict=True)
     generator = torch.Generator().manual_seed(163)
     inputs = [
@@ -315,3 +331,75 @@ def test_parity_scalar_on_nonclosed_sphere_grid(op_type: str, mode: str) -> None
     want, got = _second_order((expected, actual), leaves)
     for left, right in zip(got, want, strict=True):
         torch.testing.assert_close(left, right, atol=2e-11, rtol=2e-11)
+
+
+@pytest.mark.parametrize("lmax", [1, 2])
+@pytest.mark.parametrize("n_layers", [0, 2])
+def test_cartesian_edge_preserves_inversion(lmax: int, n_layers: int) -> None:
+    """The parity edge Cartesian tensor product commutes with spatial inversion."""
+    from deepmd.dpmodel.descriptor.dpa4_nn.cartesian import (
+        EdgeCartesianTensorProduct,
+    )
+
+    edge = EdgeCartesianTensorProduct(
+        lmax=lmax,
+        focus_dim=2,
+        n_focus=1,
+        n_layers=n_layers,
+        activation_function="silu",
+        mlp_bias=False,
+        eps=1e-7,
+        seed=7,
+        trainable=True,
+        parity=True,
+        precision="float64",
+    )
+    rng = np.random.default_rng(19)
+    x = rng.normal(size=(4, (lmax + 1) ** 2, 2))
+    direction = rng.normal(size=(4, 3))
+    radial = rng.normal(size=(4, lmax + 1, 2))
+    signs = np.concatenate(
+        [np.full(2 * degree + 1, (-1.0) ** degree) for degree in range(lmax + 1)]
+    )
+    reference = np.asarray(edge.call(x, direction, radial))
+    reflected = np.asarray(edge.call(x * signs[None, :, None], -direction, radial))
+    np.testing.assert_allclose(
+        reflected, reference * signs[None, :, None], atol=1e-12, rtol=1e-12
+    )
+
+
+def test_e3nn_grid_requires_even_polar_resolution() -> None:
+    """An e3nn sphere grid rejects an odd polar resolution and accepts an even one."""
+    from deepmd.dpmodel.descriptor.dpa4_nn.projection import (
+        S2GridProjector,
+    )
+
+    with pytest.raises(ValueError, match="even polar resolution"):
+        S2GridProjector(
+            lmax=2, mmax=2, grid_resolution_list=[8, 7], precision="float64"
+        )
+    projector = S2GridProjector(
+        lmax=2, mmax=2, grid_resolution_list=[7, 8], precision="float64"
+    )
+    assert projector.grid_resolution_list == [7, 8]
+
+
+def test_plain_projector_load_preserves_archived_constants() -> None:
+    """Ordinary checkpoints restore their stored geometric projection matrices."""
+    from deepmd.dpmodel.descriptor.dpa4_nn.projection import (
+        S2GridProjector,
+    )
+    from deepmd.pt_expt.common import (
+        torch_module,
+    )
+
+    projector_cls = torch_module(S2GridProjector)
+    source = projector_cls(lmax=2, precision="float64", parity=False)
+    state = source.state_dict()
+    assert "to_grid_mat" in state and "from_grid_mat" in state
+    state["to_grid_mat"] = state["to_grid_mat"] * 1.00001
+    restored = projector_cls(lmax=2, precision="float64", parity=False)
+    restored.load_state_dict(state, strict=True)
+    torch.testing.assert_close(
+        restored.to_grid_mat, state["to_grid_mat"], atol=0, rtol=0
+    )

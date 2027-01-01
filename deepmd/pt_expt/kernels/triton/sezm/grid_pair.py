@@ -974,6 +974,11 @@ def _unpack(value: Tensor, shape: _Shape, n_frames: int) -> Tensor:
     )
 
 
+#: Device family whose tensor-core tiles the built-in table was swept on.
+_BLACKWELL_DEVICE = "NVIDIA RTX PRO 6000 Blackwell"
+#: Operand dtypes that reach the 16-bit tensor-core path.
+_HALF_PRECISION = (torch.float16, torch.bfloat16)
+
 # Exact production-shape winners on RTX PRO 6000 Blackwell.  The grid-pair
 # kernels hold one, two or three ``(P_PAD, C_BLK)`` accumulator tiles, so the
 # best channel width and grid tile change independently across differentiation
@@ -1098,9 +1103,25 @@ def _built_in_launch_config(
     device_name: str, shape_key: _ShapeKey
 ) -> _LaunchConfig | None:
     """Return the built-in launch for one exact grid-pair shape."""
-    if device_name.startswith("NVIDIA RTX PRO 6000 Blackwell"):
+    if device_name.startswith(_BLACKWELL_DEVICE):
         return _BLACKWELL_LAUNCH_CONFIGS.get(shape_key)
     return None
+
+
+def _wide_tile_needs_two_warpgroups(
+    device: torch.device, block_g: int, dtype: torch.dtype
+) -> bool:
+    """Return whether a 16-bit ``BLOCK_G >= 64`` grid tile requires two warpgroups.
+
+    Pre-Blackwell GPUs (compute capability < 10.0) lower 16-bit warpgroup MMAs
+    over a wide grid tile with an under-covered shared-memory descriptor when
+    dispatched with a single warpgroup, corrupting first- and second-order
+    backwards. Compute capability >= 10.0 uses the tcgen05 MMA path and keeps
+    its single-warpgroup launch schedule.
+    """
+    if block_g < 64 or dtype not in _HALF_PRECISION or device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) < (10, 0)
 
 
 def _slot_partition(p_dim: int) -> tuple[int, int]:
@@ -1115,16 +1136,20 @@ def _slot_partition(p_dim: int) -> tuple[int, int]:
 
 
 def _launch_kwargs(
-    shape_key: _ShapeKey, config: _LaunchConfig, even_count: int = 0
+    shape_key: _ShapeKey,
+    config: _LaunchConfig,
+    even_count: int,
+    device: torch.device,
 ) -> dict[str, int | bool]:
     """Share static geometry and tile parameters between validation and execution."""
-    _, p_dim, c_per, n_focus, n_frames, packed, n_grid, _ = shape_key
+    _, p_dim, c_per, n_focus, n_frames, packed, n_grid, dtype = shape_key
     p_hi, p_lo = (
         (max(16, _next_pow2(even_count)), max(16, _next_pow2(p_dim - even_count)))
         if even_count
         else _slot_partition(p_dim)
     )
     c_blk, block_g, stages = config
+    wide = _wide_tile_needs_two_warpgroups(device, block_g, dtype)
     return {
         "n_grid": n_grid,
         "PACKED": packed,
@@ -1138,7 +1163,7 @@ def _launch_kwargs(
         "C_BLK": c_blk,
         "ALLOW_TF32": False,
         "BLOCK_G": block_g,
-        "num_warps": 8 if c_blk >= 64 else 4,
+        "num_warps": 8 if c_blk >= 64 or wide else 4,
         "num_stages": stages,
     }
 
@@ -1197,7 +1222,7 @@ def _select_launch_config(
                     *signature,
                     2,
                     grid=(1, 1),
-                    **_launch_kwargs(shape_key, config, even_count),
+                    **_launch_kwargs(shape_key, config, even_count, device),
                 )
                 compiled._init_handles()
             except triton.runtime.errors.OutOfResources:
@@ -1242,7 +1267,7 @@ def _launch(
     c_blk = config[0]
     grid = (n_pair, (c_per + c_blk - 1) // c_blk)
     wrap_triton(kernel)[grid](
-        *args, n_pair, **_launch_kwargs(shape_key, config, even_count)
+        *args, n_pair, **_launch_kwargs(shape_key, config, even_count, value.device)
     )
 
 

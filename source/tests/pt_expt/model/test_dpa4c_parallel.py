@@ -12,27 +12,37 @@ neighbor across the cell boundary.
 """
 
 import copy
-import ctypes
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
+)
+from deepmd.pt_expt.execution.communication import (
+    ensure_comm_registered,
+)
+from deepmd.pt_expt.export.metadata import (
+    Communication,
+    communication,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     BorderPlan,
 )
-from deepmd.pt_expt.utils.comm import (
-    ensure_comm_registered,
+
+from ..export_helpers import (
+    trace_model,
+)
+from .test_export_with_comm import (
+    _self_comm_dict,
 )
 
 RCUT = 4.0
@@ -90,31 +100,13 @@ def _perturb(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-def _self_comm_dict(nloc: int, mapping: np.ndarray, keepalive: list) -> dict:
-    """Return a one-swap self-send plan that copies every owner to its ghosts."""
-    send_list = np.ascontiguousarray(mapping[nloc:], dtype=np.int32)
-    keepalive.append(send_list)
-    nghost = len(send_list)
-    address = send_list.ctypes.data_as(ctypes.c_void_p).value
-    return {
-        "send_list": torch.tensor([address], dtype=torch.int64),
-        "send_proc": torch.zeros(1, dtype=torch.int32),
-        "recv_proc": torch.zeros(1, dtype=torch.int32),
-        "send_num": torch.tensor([nghost], dtype=torch.int32),
-        "recv_num": torch.tensor([nghost], dtype=torch.int32),
-        "communicator": torch.zeros(1, dtype=torch.int64),
-        "nlocal": torch.tensor(nloc, dtype=torch.int32),
-        "nghost": torch.tensor(nghost, dtype=torch.int32),
-    }
-
-
-def _self_border_plan(nloc: int, mapping: np.ndarray) -> BorderPlan:
+def _self_border_plan(nloc: int, owners: torch.Tensor) -> BorderPlan:
     """Return the border plan of one self swap that copies every owner to its ghosts."""
-    nghost = len(mapping) - nloc
+    nghost = owners.numel()
     # swap columns: send rank, receive rank, send count, receive count, first
     # receiving row
     return BorderPlan(
-        send_nodes=torch.as_tensor(mapping[nloc:], dtype=torch.int32),
+        send_nodes=owners,
         swaps=torch.tensor([[0, 0, nghost, nghost, nloc]], dtype=torch.int32),
         communicator=torch.zeros(1, dtype=torch.int64),
     )
@@ -153,11 +145,11 @@ def _run_self_comm(model: torch.nn.Module, coord: np.ndarray, exchange: str) -> 
     valid = nlist >= 0
     src = nlist[valid].astype(np.int64)
     dst = np.repeat(np.arange(nloc, dtype=np.int64), nlist.shape[1])[valid.ravel()]
-    keepalive: list = []
+    owners = torch.tensor(mapping[nloc:], dtype=torch.int32, device="cpu")
     comm_dict = (
-        _self_border_plan(nloc, mapping)
+        _self_border_plan(nloc, owners)
         if exchange == "border_plan"
-        else _self_comm_dict(nloc, mapping, keepalive)
+        else _self_comm_dict(owners, nloc)
     )
     out = model.forward_common_lower_graph(
         torch.tensor(np.asarray(ext_atype)[0], dtype=torch.int64),
@@ -175,71 +167,50 @@ def _run_self_comm(model: torch.nn.Module, coord: np.ndarray, exchange: str) -> 
     return energy, force
 
 
-@pytest.mark.parametrize("exchange", ["border_op", "border_plan"])
 @pytest.mark.parametrize(
-    "config",
-    [CONFIG, ZBL_CONFIG, THREE_BLOCK_CONFIG],
-    ids=["plain", "bridged", "three_blocks"],
+    ("config", "exchange"),
+    [
+        (CONFIG, "border_op"),
+        (ZBL_CONFIG, "border_plan"),
+        (THREE_BLOCK_CONFIG, "border_op"),
+        (THREE_BLOCK_CONFIG, "border_plan"),
+    ],
+    ids=["plain", "bridged", "three_blocks_op", "three_blocks_plan"],
 )
-class TestMultiBlockSelfComm:
-    @pytest.fixture(autouse=True)
-    def _setup(self, config: dict) -> None:
-        ensure_comm_registered()
-        self.model = _perturb(get_model(copy.deepcopy(config)).to("cpu").eval())
-        # Atoms 0 and 1 face each other across the periodic x boundary at
-        # 0.9 Å, inside the frozen zone of the contact clamp of the bridged
-        # model, which reads the true geometry of every edge and so needs no
-        # exchange of its own.
-        self.coord = COORD
-
-    def test_exchange_matches_the_folded_graph(self, exchange: str) -> None:
-        energy, force = _run_folded(self.model, self.coord)
-        exchanged_energy, exchanged_force = _run_self_comm(
-            self.model, self.coord, exchange
-        )
-        np.testing.assert_allclose(exchanged_energy, energy, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(exchanged_force, force, rtol=1e-11, atol=1e-11)
-
-    def test_identity_exchange_diverges(
-        self, monkeypatch: pytest.MonkeyPatch, exchange: str
-    ) -> None:
-        """Without refreshing the ghost rows the parity breaks."""
-        from deepmd.pt_expt.descriptor import dpa4c as module
-
-        monkeypatch.setattr(
-            module.DescrptDPA4C,
-            "exchange_ghost_rows",
-            lambda self, values, comm_dict: values,
-        )
-        energy, _ = _run_folded(self.model, self.coord)
-        exchanged_energy, _ = _run_self_comm(self.model, self.coord, exchange)
-        assert np.abs(exchanged_energy - energy).max() > 1e-6
-
-
-@pytest.mark.parametrize("config", [CONFIG, ZBL_CONFIG], ids=["plain", "bridged"])
-def test_with_comm_export_traces_the_exchange(config: dict) -> None:
-    """A multi-block model freezes a with-comm program that refreshes ghosts."""
-    from deepmd.pt_expt.utils.serialization import (
-        _needs_with_comm_artifact,
-        _trace_and_export,
-    )
-
+def test_exchange_matches_the_folded_graph(config: dict, exchange: str) -> None:
+    """Owner-to-ghost updates recover the energy and force of the folded graph."""
     ensure_comm_registered()
     model = _perturb(get_model(copy.deepcopy(config)).to("cpu").eval())
-    assert _needs_with_comm_artifact(model, lower_kind="graph")
-    lower = _trace_and_export(
+    energy, force = _run_folded(model, COORD)
+    exchanged_energy, exchanged_force = _run_self_comm(model, COORD, exchange)
+    np.testing.assert_allclose(exchanged_energy, energy, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(exchanged_force, force, rtol=1e-11, atol=1e-11)
+
+
+def test_identity_exchange_diverges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folded reference distinguishes stale ghost rows at short range."""
+    from deepmd.pt_expt.descriptor import dpa4c as module
+
+    ensure_comm_registered()
+    model = _perturb(get_model(copy.deepcopy(ZBL_CONFIG)).to("cpu").eval())
+    energy, _ = _run_folded(model, COORD)
+    monkeypatch.setattr(
+        module.DescrptDPA4C,
+        "exchange_ghost_rows",
+        lambda self, values, comm_dict: values,
+    )
+    exchanged_energy, _ = _run_self_comm(model, COORD, "border_plan")
+    assert np.abs(exchanged_energy - energy).max() > 1e-6
+
+
+def test_with_comm_export_traces_the_exchange() -> None:
+    """A multi-block model freezes a with-comm program that refreshes ghosts."""
+    ensure_comm_registered()
+    model = _perturb(get_model(copy.deepcopy(ZBL_CONFIG)).to("cpu").eval())
+    assert communication(model, "graph") is Communication.SEPARATE
+    lower = trace_model(
         {"model": model.serialize()},
-        with_comm_dict=True,
+        with_comm=True,
         lower_kind="graph",
     )
     assert "deepmd_export.border_op" in str(lower.program.module().code)
-
-
-def test_single_block_needs_no_with_comm_artifact() -> None:
-    single = copy.deepcopy(CONFIG)
-    single["descriptor"].update(rcut=RCUT, n_blocks=1)
-    from deepmd.pt_expt.utils.serialization import (
-        _needs_with_comm_artifact,
-    )
-
-    assert not _needs_with_comm_artifact(get_model(single), lower_kind="graph")

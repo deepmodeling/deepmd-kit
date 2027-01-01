@@ -8,17 +8,17 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.utils import random as dp_random
-from deepmd.utils.data_config import (
+from deepmd.data.config import (
     resolve_data_groups,
 )
-from deepmd.utils.data_sampling import (
+from deepmd.data.sampling import (
     group_probabilities,
     system_probabilities,
 )
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     get_data,
 )
+from deepmd.utils import random as dp_random
 
 
 def test_group_probabilities_do_not_equalize_unweighted_groups() -> None:

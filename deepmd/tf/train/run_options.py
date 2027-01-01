@@ -15,6 +15,7 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
 from deepmd.tf.cluster import (
     get_resource,
 )
@@ -26,7 +27,6 @@ from deepmd.tf.env import (
 from deepmd.tf.loggers import (
     set_log_handles,
 )
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
 
 if TYPE_CHECKING:
     import horovod.tensorflow as HVD

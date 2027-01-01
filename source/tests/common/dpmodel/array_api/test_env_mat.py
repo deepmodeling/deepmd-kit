@@ -3,7 +3,7 @@ import unittest
 
 import array_api_strict as xp
 
-from deepmd.dpmodel.utils.env_mat import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
     compute_smooth_weight,
 )

@@ -246,21 +246,27 @@ def _route_parameter(
     shape: tuple[int, ...],
     muon_mode: str,
     adam_patterns: tuple[str, ...],
+    adamw_patterns: tuple[str, ...] = (),
 ) -> _Route:
-    segments = name.lower().split(".")
+    lowered = name.lower()
+    segments = lowered.split(".")
     while len(segments) > 1 and segments[-1].isdigit():
         segments.pop()
     leaf = segments[-1]
-    if leaf == "b" or "bias" in leaf or leaf.startswith("adam_"):
+    if leaf == "b" or "bias" in leaf:
+        return _Route("adam", None)
+    if any(pattern in lowered for pattern in adamw_patterns):
+        return _Route("adamw", None)
+    if leaf.startswith("adam_"):
         return _Route("adam", None)
     if leaf.startswith("adamw_"):
+        return _Route("adamw", None)
+    if len(shape) >= 2 and any(pattern in lowered for pattern in adam_patterns):
         return _Route("adamw", None)
     effective = tuple(dim for dim in shape if dim != 1)
     if len(effective) < 2:
         return _Route("adam", None)
-    if (muon_mode == "2d" and len(effective) > 2) or any(
-        pattern in name.lower() for pattern in adam_patterns
-    ):
+    if muon_mode == "2d" and len(effective) > 2:
         return _Route("adamw", None)
     if muon_mode == "flat":
         return _Route("muon", (1, math.prod(effective[:-1]), effective[-1]))
@@ -480,6 +486,7 @@ def build_hybrid_muon(
     enable_gram: bool = True,
     magma_muon: bool = True,
     adam_patterns: Sequence[str] = (),
+    adamw_patterns: Sequence[str] = (),
     matrix_sharding: NamedSharding | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """
@@ -509,6 +516,9 @@ def build_hybrid_muon(
         Apply per-matrix momentum-gradient alignment damping on the Muon route.
     adam_patterns : Sequence[str]
         Additional case-insensitive substrings selecting AdamW for matrix weights.
+    adamw_patterns : Sequence[str]
+        Explicit case-insensitive substrings selecting AdamW even for
+        ``adam_``-prefixed parameters, while leaving biases undecayed.
     matrix_sharding : NamedSharding, optional
         Batch-axis placement for independent orthogonalization matrices. Matrix
         rows and columns remain local, preserving the low-precision recurrence
@@ -534,11 +544,14 @@ def build_hybrid_muon(
             f"Invalid muon_mode {muon_mode!r}; expected '2d', 'flat', or 'slice'."
         )
     patterns = tuple(sorted({pattern.lower() for pattern in adam_patterns}))
+    w_patterns = tuple(sorted({pattern.lower() for pattern in adamw_patterns}))
 
     def routes_for(params: Any) -> tuple[list[jax.Array], Any, list[_Route]]:
         items, tree = jax.tree_util.tree_flatten_with_path(params)
         routes = [
-            _route_parameter(_parameter_name(path), value.shape, muon_mode, patterns)
+            _route_parameter(
+                _parameter_name(path), value.shape, muon_mode, patterns, w_patterns
+            )
             for path, value in items
         ]
         return [value for _, value in items], tree, routes

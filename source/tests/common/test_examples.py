@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""This module ensures input in the examples directory
-could pass the argument checking.
-"""
+"""Validate example inputs and their paths relative to each example directory."""
 
 import unittest
 from pathlib import (
@@ -11,15 +9,11 @@ from pathlib import (
 from deepmd.common import (
     j_loader,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
-from deepmd.utils.model_preset import (
+from deepmd.config.presets import (
     expand_model_preset,
 )
-
-from ..pt.test_multitask import (
-    preprocess_shared_params,
+from deepmd.utils.argcheck import (
+    normalize,
 )
 
 p_examples = Path(__file__).parent.parent.parent.parent / "examples"
@@ -100,69 +94,37 @@ input_files_multi = (
 
 class TestExamples(unittest.TestCase):
     def test_arguments(self) -> None:
-        for fn in input_files + input_files_multi:
-            multi_task = fn in input_files_multi
-            fn = str(fn)
-            with self.subTest(fn=fn):
-                jdata = j_loader(fn)
-                jdata["model"] = expand_model_preset(jdata["model"])
-                if multi_task:
-                    jdata["model"], _ = preprocess_shared_params(jdata["model"])
-                normalize(jdata, multi_task=multi_task)
+        for path in input_files:
+            with self.subTest(path=path):
+                config = j_loader(str(path))
+                config["model"] = expand_model_preset(config["model"])
+                normalize(config)
 
-    def test_arguments_pt_expt(self) -> None:
-        """The same configurations, through the PyTorch-Exportable path.
-
-        That backend does not cascade top-level ``model`` options into the
-        branches, which the pt one does, so a multi-task example can be valid
-        for pt and rejected here. ``test_arguments`` uses pt's preprocessing and
-        cannot see it.
-        """
-        from deepmd.pt_expt.utils.multi_task import (
-            preprocess_shared_params as preprocess_shared_params_pt_expt,
+    def test_multitask_arguments(self) -> None:
+        from deepmd.pt.utils.multi_task import (
+            preprocess_shared_params,
+        )
+        from deepmd.pt_expt.train.multi_task import (
+            preprocess_shared_params as preprocess_pt_expt,
         )
 
-        for fn in input_files + input_files_multi:
-            multi_task = fn in input_files_multi
-            fn = str(fn)
-            with self.subTest(fn=fn):
-                jdata = j_loader(fn)
-                jdata["model"] = expand_model_preset(jdata["model"])
-                if multi_task:
-                    jdata["model"], _ = preprocess_shared_params_pt_expt(jdata["model"])
-                normalize(jdata, multi_task=multi_task)
+        # PT and PT-expt propagate different model options into task branches.
+        for path in input_files_multi:
+            for preprocess in (preprocess_shared_params, preprocess_pt_expt):
+                with self.subTest(path=path, backend=preprocess.__module__):
+                    config = j_loader(str(path))
+                    model = expand_model_preset(config["model"])
+                    config["model"], _ = preprocess(model)
+                    config = normalize(config, multi_task=True)
+                    if preprocess is preprocess_pt_expt:
+                        self._check_tf32(config)
 
-    def test_tf32_says_what_pt_expt_will_do(self) -> None:
-        """Schema acceptance is not the same as taking effect.
-
-        The PyTorch-Exportable backend reads ``training.enable_tf32`` and
-        ignores the model-level key, which belongs to pt. An example that sets
-        the branch-level one alone passes every schema check and then trains
-        with TF32 off while saying it is on.
-        """
-        from deepmd.pt_expt.utils.multi_task import (
-            preprocess_shared_params as preprocess_shared_params_pt_expt,
-        )
-
-        for fn in input_files_multi:
-            jdata = j_loader(str(fn))
-            jdata["model"] = expand_model_preset(jdata["model"])
-            jdata["model"], _ = preprocess_shared_params_pt_expt(jdata["model"])
-            jdata = normalize(jdata, multi_task=True)
-            advertised = {
-                branch["enable_tf32"]
-                for branch in jdata["model"]["model_dict"].values()
-                if "enable_tf32" in branch
-            }
-            if not advertised:
-                continue
-            with self.subTest(fn=str(fn)):
+    def _check_tf32(self, config: dict) -> None:
+        """PT-expt applies TF32 at training scope for every task."""
+        for branch in config["model"]["model_dict"].values():
+            if "enable_tf32" in branch:
                 self.assertEqual(
-                    len(advertised), 1, "branches disagree about enable_tf32"
-                )
-                self.assertEqual(
-                    bool(jdata["training"].get("enable_tf32", False)),
-                    advertised.pop(),
+                    branch["enable_tf32"], config["training"].get("enable_tf32", False)
                 )
 
     def test_data_paths_exist(self) -> None:

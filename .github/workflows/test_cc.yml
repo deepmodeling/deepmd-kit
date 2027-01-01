@@ -66,6 +66,7 @@ jobs:
           source/install/uv_with_retry.sh pip install --system --group pin_tensorflow_cpu --group pin_pytorch_cpu --group pin_jax_cpu --torch-backend cpu
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
+          . source/install/build_parallel.sh
           source/install/uv_with_retry.sh pip install --system -e .[cpu,test,lmp,jax,torch] mpi4py mpich
         env:
           DP_ENABLE_PYTORCH: 1
@@ -115,14 +116,14 @@ jobs:
           source_fingerprint=$(git ls-files -s -- \
             uv.lock pyproject.toml \
             backend source/CMakeLists.txt source/cmake source/config \
-            source/install/test_cc_local.sh \
+            source/install/build_native.sh source/install/build_parallel.sh source/install/test_cc_local.sh \
             source/tests/dpa4_fixtures.py \
             'source/tests/infer/gen_*.py' \
             'source/tests/infer/*.yaml' \
             'source/tests/infer/*.pth' \
             'deepmd/*.py' \
             deepmd/dpmodel deepmd/pt deepmd/pt_expt deepmd/jax \
-            deepmd/infer deepmd/utils deepmd/backend \
+            deepmd/infer deepmd/utils deepmd/backend deepmd/config deepmd/data deepmd/evaluation deepmd/loggers \
             source/op/pt \
             source/lib/CMakeLists.txt source/lib/include source/lib/src \
             | sha256sum | cut -c1-16)
@@ -259,6 +260,9 @@ jobs:
           ENABLE_JAX: ${{ matrix.enable_tensorflow && '1' || '0' }}
           ENABLE_PADDLE: ${{ matrix.enable_paddle && '1' || '0' }}
         if: ${{ !matrix.check_memleak }}
+      - name: Check SDK uninstall ownership across CMake configurations
+        if: matrix.enable_pytorch && !matrix.check_memleak
+        run: source/install/test_sdk_install.sh dp_test
       - name: Upload coverage to Codecov (non-blocking)
         uses: codecov/codecov-action@v7
         continue-on-error: true

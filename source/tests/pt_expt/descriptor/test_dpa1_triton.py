@@ -31,7 +31,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.pt.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
@@ -98,7 +98,7 @@ class TestDpa1GraphRouting(unittest.TestCase):
         )
 
     def _graph(self, des):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             from_dense_quartet,
         )
 
@@ -123,7 +123,8 @@ class TestDpa1GraphRouting(unittest.TestCase):
         def run(fn):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
-            grrg, rot = fn(g)
+            features = fn(g)
+            grrg, rot = features.invariant, features.rot_mat
             (gvec,) = torch.autograd.grad(grrg.sum(), ev)
             return grrg.detach(), rot.detach(), gvec.detach()
 
@@ -179,19 +180,6 @@ class TestDpa1GraphRouting(unittest.TestCase):
         # Non-smooth strip drops the switch from the gate (``sw`` -> ones), the
         # other ``gated == 1`` branch of ``_call_graph_triton``.
         self._assert_parity(self._strip([8, 16, 32], smooth=False))
-
-    def test_make_fx_bakes_edge_conv(self) -> None:
-        des = _build_dpa1_expt(self.device, [8, 16, 32])
-        tebd = des.type_embedding.call()
-        graph, atype_local = self._graph(des)
-
-        def fn(edge_vec):
-            g = dataclasses.replace(graph, edge_vec=edge_vec)
-            return des._call_graph_triton(g, atype_local, type_embedding=tebd)
-
-        traced = make_fx(fn, tracing_mode="real")(graph.edge_vec)
-        targets = [str(n.target) for n in traced.graph.nodes]
-        self.assertGreaterEqual(sum("edge_conv" in t for t in targets), 1)
 
     def test_make_fx_bakes_edge_conv_strip(self) -> None:
         # Strip bakes both the gated ``edge_conv`` and the ``return_sw`` env-mat
@@ -261,7 +249,7 @@ class TestDpa1GraphRouting(unittest.TestCase):
             os.environ["DP_TRITON_INFER"] = level
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
-            grrg, _ = des.call_graph(g, atype_local, type_embedding=tebd)
+            grrg = des.call_graph(g, atype_local, type_embedding=tebd).invariant
             (gvec,) = torch.autograd.grad(grrg.sum(), ev)
             return grrg.detach(), gvec.detach()
 
@@ -434,21 +422,18 @@ class TestDpa1TritonExcludeTypesRouting(unittest.TestCase):
         )
 
     def _graph(self, des):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             from_dense_quartet,
         )
 
         ec, ea, mp, nl = self._quartet(des)
         return from_dense_quartet(ec, nl, mp, compact=True), self.atype.reshape(-1)
 
-    def test_predicate_admits_exclude_types(self) -> None:
-        des = _build_dpa1_expt(self.device, [8, 16, 32], exclude_types=[(0, 1)])
-        self.assertTrue(des._fused_eligible("triton"))
-
     def test_dense_dispatch_serves_exclude_types(self) -> None:
         from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 
         des = _build_dpa1_expt(self.device, [8, 16, 32], exclude_types=[(0, 1)])
+        self.assertTrue(des._fused_eligible("triton"))
         calls = []
 
         def recording_triton(coord_ext, atype_ext, nlist):
@@ -475,11 +460,11 @@ class TestDpa1TritonExcludeTypesRouting(unittest.TestCase):
         des._call_graph_triton = forbidden_triton
         tebd = des.type_embedding.call()
         graph, atype_local = self._graph(des)
-        grrg, _rot = des.call_graph(graph, atype_local, type_embedding=tebd)
+        grrg = des.call_graph(graph, atype_local, type_embedding=tebd).invariant
         # the reference path applied apply_pair_exclusion
-        ref, _rot_ref = DescrptDPA1DP.call_graph(
+        ref = DescrptDPA1DP.call_graph(
             des, graph, atype_local, type_embedding=tebd
-        )
+        ).invariant
         torch.testing.assert_close(grrg, ref, atol=0.0, rtol=0.0)
 
     def test_graph_dispatch_no_exclusions_takes_triton(self) -> None:

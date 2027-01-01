@@ -27,15 +27,15 @@ from deepmd.pt.model.model.transform_output import (
     communicate_extended_output,
     fit_output_to_model_output,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt.utils.nlist import (
+    extend_input_and_build_neighbor_list,
+    nlist_distinguish_types,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_ENER_FLOAT_PRECISION,
     GLOBAL_PT_FLOAT_PRECISION,
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
-)
-from deepmd.pt.utils.nlist import (
-    extend_input_and_build_neighbor_list,
-    nlist_distinguish_types,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -87,6 +87,12 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
             """Prefix the atomic model's AdamW patterns with its parameter path."""
             return [
                 f"atomic_model.{p}" for p in self.atomic_model.adam_route_patterns()
+            ]
+
+        def adamw_route_patterns(self) -> list[str]:
+            """Prefix the atomic model's explicit AdamW override patterns with its parameter path."""
+            return [
+                f"atomic_model.{p}" for p in self.atomic_model.adamw_route_patterns()
             ]
 
         def model_output_def(self) -> ModelOutputDef:

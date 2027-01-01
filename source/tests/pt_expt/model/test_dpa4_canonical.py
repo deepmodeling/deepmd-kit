@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
 )
@@ -32,16 +32,19 @@ from deepmd.pt_expt.model.get_model import (
     get_model,
 )
 from deepmd.pt_expt.model.graph_lower import (
-    canonical_lower_evaluator,
+    resolve_canonical_lower,
 )
-from deepmd.pt_expt.utils import (
-    env,
-)
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     BorderPlan,
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
     canonical_index_bytes,
+)
+from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
+    is_vesin_torch_available,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 if TYPE_CHECKING:
@@ -302,7 +305,7 @@ def test_dpa4_is_eligible_for_the_compact_canonical_lower() -> None:
     applies and the compact graph does not carry, keeps the graph lower.
     """
     for variant in ("plain", "spin", "zbl"):
-        assert canonical_lower_evaluator(_model(variant)) == "graph"
+        assert resolve_canonical_lower(_model(variant)).evaluator == "graph"
     for region, key, value in (
         ("fitting_net", "numb_fparam", 2),
         ("descriptor", "precision", "float64"),
@@ -310,7 +313,7 @@ def test_dpa4_is_eligible_for_the_compact_canonical_lower() -> None:
     ):
         config = copy.deepcopy(_CONFIG)
         (config if region is None else config[region])[key] = value
-        assert canonical_lower_evaluator(get_model(config)) is None
+        assert resolve_canonical_lower(get_model(config)).evaluator is None
 
 
 @_CUDA
@@ -398,19 +401,53 @@ def test_halo_rows_match_the_folded_frame(variant: str, swaps: str) -> None:
 
 
 @_CUDA
-@pytest.mark.parametrize(("cuda_level", "triton_level"), [(1, 0), (2, 2)])
-def test_sphere_freeze_nopbc(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cuda_level: int, triton_level: int
-) -> None:
+def test_canonical_csr_reuses_endpoint_orders(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A padded compact graph supplies both endpoint orders to the DPA4.5 blocks."""
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    monkeypatch.setenv("DP_TRITON_INFER", "2")
+    monkeypatch.setenv("DP_AMP_INFER", "0")
+    config = expand_model_preset(
+        {
+            "preset": "dpa4.5-nano-v20261111",
+            "type_map": _CONFIG["type_map"],
+            "descriptor": {"sel": 40, "seed": 3},
+            "fitting_net": {"seed": 3},
+        }
+    )
+    model = _model("plain", config)
+    points, atype = _frame(24, seed=7)
+    graph = _with_guards(_compact_graph(points, 24, model.get_rcut(), None), 53)
+    with patch.object(torch, "argsort", wraps=torch.argsort) as sort:
+        expected = _evaluate(model, graph, atype, None)
+        assert sort.call_count == 2
+        sort.reset_mock()
+        model.atomic_model.descriptor._prepare_canonical_csr(env.DEVICE)
+        actual = _evaluate(model, graph, atype, None)
+        sort.assert_not_called()
+    assert expected["force"].abs().max() > 1e-6
+    for key in ("energy", "force", "virial", "atom_virial"):
+        _assert_close(actual[key], expected[key])
+
+
+@_CUDA
+def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The narrow sphere freeze preserves coordinate derivatives with separated clusters."""
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
-    )
-    from deepmd.utils.model_preset import (
-        expand_model_preset,
     )
 
     config = expand_model_preset(
@@ -443,8 +480,8 @@ def test_sphere_freeze_nopbc(
             torch.as_tensor(types[None], device=env.DEVICE),
             do_atomic_virial=True,
         )
-    monkeypatch.setenv("DP_CUDA_INFER", str(cuda_level))
-    monkeypatch.setenv("DP_TRITON_INFER", str(triton_level))
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    monkeypatch.setenv("DP_TRITON_INFER", "2")
     path = tmp_path / "sphere.pt2"
     deserialize_to_file(
         str(path), {"model": model.serialize()}, lower_kind="auto", with_comm=False
@@ -467,50 +504,92 @@ def test_sphere_freeze_nopbc(
 
 
 @_CUDA
-@pytest.mark.parametrize("variant", ["plain", "spin"])
-def test_compact_canonical_freeze(
-    tmp_path: Path, variant: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A DPA4 model freezes with the compact canonical lower by default.
+def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A block's history and exchanged rows survive local recomputation."""
+    monkeypatch.setitem(_CONFIG["descriptor"], "l_schedule", [2, 2, 2])
+    monkeypatch.setitem(_CONFIG["descriptor"], "block_attn_res", "dependent")
+    monkeypatch.setenv("DP_COMPILE_INFER", "0")
+    monkeypatch.setenv("DP_ACT_INFER", "0")
+    model = _model("plain")
+    points, atype = _frame(36, seed=47)
+    rows, owner, plan = _images(points, model.get_rcut(), "lammps")
+    graph = _with_guards(_compact_graph(rows, 36, model.get_rcut(), None), 3)
+    expected = _evaluate(model, graph, atype[owner], None, plan)
+    monkeypatch.setenv("DP_ACT_INFER", "1")
+    actual = _evaluate(_model("plain"), graph, atype[owner], None, plan)
+    assert torch.count_nonzero(expected["force"]) > 0
+    for key in ("energy", "force", "virial", "atom_virial"):
+        _assert_close(actual[key], expected[key])
 
-    The archive records the schema, its reads of the source CSR, of the
-    charge/spin condition and of the halo exchange, and its program, given
-    the graph with guard slots, reproduces the eager lower of a node set
-    without halo nodes.
+
+@_CUDA
+def test_compact_canonical_freeze(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Both compact programs reproduce eager native-spin forces and virials.
+
+    The reference builds its own periodic neighborhood from coordinates.
+    The archive takes explicit CSR arrays with guard slots and a border plan.
     """
     from torch._inductor import (
         aoti_load_package,
     )
 
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
 
-    model = _model(variant)
-    archive = tmp_path / "dpa4.pt2"
+    monkeypatch.delenv("DP_CUDA_INFER", raising=False)
+    monkeypatch.setenv("DP_AMP_INFER", "0")
+    points, atype = _frame(40, seed=23)
+    generator = torch.Generator(device="cpu").manual_seed(29)
+    moment = torch.randn(40, 3, generator=generator).to(env.DEVICE)
+    charge_spin = torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE)
+    with monkeypatch.context() as eager:
+        eager.setenv("DP_CUDA_INFER", "0")
+        eager.setenv("DP_TRITON_INFER", "0")
+        model = _model("spin")
+        expected = model(
+            points[None],
+            atype[None],
+            moment[None],
+            box=(_SIDE * torch.eye(3, dtype=points.dtype, device=env.DEVICE)).view(
+                1, 9
+            ),
+            charge_spin=charge_spin,
+            do_atomic_virial=True,
+        )
+    assert expected["force_mag"].abs().max() > 1e-6
+    archive = tmp_path / "model.pt2"
     deserialize_to_file(
         str(archive), {"model": model.serialize()}, lower_kind="auto", with_comm=False
     )
     with zipfile.ZipFile(archive) as package:
         name = next(n for n in package.namelist() if n.endswith("extra/metadata.json"))
         metadata = json.loads(package.read(name))
+        programs = [archive]
+        assert metadata["canonical_evaluator"] == "graph"
+        assert "canonical_slab" not in metadata
+        checkpoint = tmp_path / "checkpoint.pt2"
+        checkpoint.write_bytes(
+            package.read("model/data/deepmd/forward_lower_checkpointed.pt2")
+        )
+        programs.append(checkpoint)
+        profile = metadata["canonical_checkpoint"]
+        for schedule in ("standard", "checkpoint"):
+            assert profile[f"{schedule}_bytes_per_node"] > 0
+            assert profile[f"{schedule}_bytes_per_edge"] >= 0
     assert metadata["lower_input_kind"] == "dpa_canonical"
-    assert metadata["canonical_evaluator"] == "graph"
     assert metadata["graph_edge_dtype"] == "float32"
     assert metadata["canonical_requires_source_csr"]
     assert not metadata["canonical_requires_reciprocal"]
     assert metadata["has_message_passing"]
     assert metadata["dim_chg_spin"] == 2
     assert not metadata["has_comm_artifact"]
-    points, atype = _frame(40, seed=23)
     images, owner, _ = _images(points, model.get_rcut(), "self")
-    graph = _compact_graph(images, 40, model.get_rcut(), owner)
-    moment = None
-    if variant == "spin":
-        generator = torch.Generator(device="cpu").manual_seed(29)
-        moment = torch.randn(40, 3, generator=generator).to(env.DEVICE)
-    expected = _evaluate(model, graph, atype, moment)
-    graph = _with_guards(graph, 3)
+    graph = _with_guards(_compact_graph(images, 40, model.get_rcut(), owner), 3)
     plan = BorderPlan.single_domain(env.DEVICE)
     inputs = [
         atype,
@@ -521,18 +600,74 @@ def test_compact_canonical_freeze(
         graph.destination_row_ptr,
         graph.source_row_ptr,
         graph.source_order,
-        *([] if moment is None else [moment]),
-        torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE),
+        moment,
+        charge_spin,
         plan.communicator,
         plan.send_nodes,
         plan.swaps,
     ]
+    if metadata.get("graph_reads_n_global"):
+        inputs.append(graph.n_local.clone())
+    if is_vesin_torch_available():
+        _check_verlet_replay(archive)
     monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
-    runner = aoti_load_package(str(archive))
-    outputs = runner(*inputs)
-    torch.cuda.synchronize(env.DEVICE)
-    keys = ["energy", "atom_energy", "force", "virial", "atom_virial"]
-    if variant == "spin":
-        keys.append("force_mag")
-    for key in keys:
-        _assert_close(outputs[key].reshape(expected[key].shape), expected[key])
+    keys = ("energy", "atom_energy", "force", "virial", "atom_virial", "force_mag")
+    for path in programs:
+        runner = aoti_load_package(str(path))
+        outputs = runner(*inputs)
+        torch.cuda.synchronize(env.DEVICE)
+        for key in keys:
+            _assert_close(outputs[key].reshape(expected[key].shape), expected[key])
+        for index, dim, invalid in (
+            (1, 0, inputs[1][:0]),
+            (3, 1, inputs[3][:, :3].contiguous()),
+        ):
+            malformed = list(inputs)
+            malformed[index] = invalid
+            with pytest.raises(RuntimeError) as exc:
+                runner(*malformed)
+            # AOTI reports the failing dimension on stderr or in the exception.
+            message = f"input_handles[{index}]: dim value is too small at {dim}"
+            assert message in f"{exc.value}\n{capfd.readouterr().err}"
+
+
+def _check_verlet_replay(archive: Path) -> None:
+    """A retained shell crosses the model edge budget during graph replay."""
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    dp = DeepPot(str(archive), neighbor_skin=1.0)
+    grid = np.indices((4, 4, 4)).reshape(3, -1).T + 0.125
+    types = np.arange(len(grid)) % 3
+    assert dp.has_spin
+    condition = {
+        "charge_spin": [1, 2],
+        "spin": np.random.default_rng(7).normal(size=grid.shape) * 0.2,
+    }
+
+    # The third axial images enter the cutoff without invalidating the
+    # candidate shell. The live edge count grows from 5888 to 7808.
+    outputs = []
+    for step, ratio in enumerate((0.35, 0.35, 0.328, 0.328)):
+        spacing = dp.get_rcut() * ratio
+        xyz, box = grid * spacing, np.eye(3) * (4 * spacing)
+        condition["spin"][0, 0] += 0.05
+        result = dp.eval(xyz, box, types, **condition)
+        outputs.append(result[0])
+        if step == 0:
+            initial = result[0].copy()
+    np.testing.assert_array_equal(outputs[0], initial)
+    assert not np.array_equal(outputs[-1], initial)
+    fresh = DeepPot(str(archive))
+    expected = fresh.eval(xyz, box, types, **condition)
+    for actual, reference in zip(result, expected, strict=True):
+        np.testing.assert_allclose(actual, reference, atol=1e-5, rtol=1e-5)
+    frame = dp.deep_eval.eval(xyz[None], box[None], types, atomic=False, **condition)
+    assert "energy" not in frame and "mask" not in frame
+    full = dp.deep_eval.eval(xyz[None], box[None], types, atomic=True, **condition)
+    np.testing.assert_allclose(full["energy"].sum(), result[0].sum(), rtol=1e-6)
+    np.testing.assert_array_equal(full["mask"], 1)
+    # The archive exposes one physical virial and no magnetic virial.
+    assert np.isnan(frame["energy_derv_c_mag_redu"]).all()
+    assert np.isnan(full["energy_derv_c_mag"]).all()

@@ -14,6 +14,10 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    canonical_shared_parameter_name,
+    jax_to_pt_parameter_name,
+)
 from deepmd.jax.common import (
     as_pure,
     from_flat_state,
@@ -38,10 +42,6 @@ from deepmd.jax.utils.checkpoint_state import (
     _convert_str_to_int_key,
     read_checkpoint_state,
     restore_checkpoint_state,
-)
-from deepmd.utils.dpa4_serialization import (
-    canonical_shared_parameter_name,
-    jax_to_pt_parameter_name,
 )
 
 log = logging.getLogger(__name__)

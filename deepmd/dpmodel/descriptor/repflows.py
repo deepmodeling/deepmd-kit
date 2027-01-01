@@ -15,30 +15,35 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_along_axis,
     xp_take_first_n,
+    xp_take_rows,
 )
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
-    EnvMat,
-    PairExcludeMask,
-    aggregate,
-    get_graph_index,
-)
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.utils.network import (
-    NativeLayer,
-    get_activation_fn,
-)
-from deepmd.dpmodel.utils.safe_gradient import (
+from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    segment_sum,
+)
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
+    get_activation_fn,
+    get_graph_index,
+)
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
+)
+from deepmd.dpmodel.stats.environment import (
     StatItem,
 )
 from deepmd.utils.path import (
@@ -50,6 +55,7 @@ from deepmd.utils.version import (
 
 from .descriptor import (
     DescriptorBlock,
+    FeatureMapping,
 )
 from .repformers import (
     _cal_grrg,
@@ -526,34 +532,21 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
     def _exchange_ghosts(
         self,
         node_ebd: Array,
-        mapping_tiled: Array | None,
+        feature_mapping: FeatureMapping | None,
         comm_dict: dict | None,
         nall: int,
         nloc: int,
     ) -> Array:
-        """Build node_ebd_ext (the ghost-aware embedding) for the per-layer loop.
-
-        Default: array-api gather via the pre-tiled `mapping_tiled`, or pass the
-        local-only `node_ebd` through when ``self.use_loc_mapping`` is set.
-        ``comm_dict``, ``nall``, ``nloc`` are unused in this default impl; they
-        exist so the pt_expt subclass can perform the per-layer MPI ghost
-        exchange (``deepmd_export::border_op``) when ``comm_dict is not None``.
-        """
+        """Extend local node rows unless the neighbor list addresses owners."""
         del comm_dict, nall, nloc
         if self.use_loc_mapping:
             return node_ebd
-        if mapping_tiled is None:
+        if feature_mapping is None:
             raise ValueError(
                 "`mapping` is required when use_loc_mapping=False unless "
                 "`_exchange_ghosts` is overridden for parallel comm handling."
             )
-        xp = array_api_compat.array_namespace(node_ebd, mapping_tiled)
-        mapping_mask = mapping_tiled >= 0
-        mapping_tiled = xp.where(
-            mapping_mask, mapping_tiled, xp.zeros_like(mapping_tiled)
-        )
-        node_ebd_ext = xp_take_along_axis(node_ebd, mapping_tiled, axis=1)
-        return xp.where(mapping_mask, node_ebd_ext, xp.zeros_like(node_ebd_ext))
+        return feature_mapping.gather(node_ebd)
 
     def call(
         self,
@@ -652,69 +645,31 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
                 nlist.shape,
             )
 
+        edge_index = angle_index = None
         if self.use_dynamic_sel:
-            # get graph index
+            edge_index, angle_index = get_graph_index(
+                nlist,
+                None if self._use_static_dynamic_sel else nlist_mask,
+                a_nlist_mask,
+                nall,
+                use_loc_mapping=self.use_loc_mapping,
+            )
+            a_sw = a_sw[:, :, :, None] * a_sw[:, :, None, :]
             if self._use_static_dynamic_sel:
-                # Keep the dynamic-selection math but use fixed capacities:
-                #   n_edge = nf * nloc * e_sel
-                #   n_angle = nf * nloc * a_sel * a_sel
-                # Invalid padded slots have sw=0 (or pair a_sw=0), so for every
-                # owner i:
-                #   sum_{j=1}^{e_sel} sw_ij m_ij
-                #     = sum_{j in N(i)} sw_ij m_ij.
-                # Thus the output matches compact dynamic selection while the
-                # tensor shapes remain trace/export friendly.
-                edge_index, angle_index = _get_static_graph_index(
-                    nlist,
-                    a_nlist_mask,
-                    nall,
-                    use_loc_mapping=self.use_loc_mapping,
-                )
-                # fixed-size flattened layout: (nf * nloc * sel) x ...
+                # Padded edges and pairs contribute zero through their switches.
                 edge_input = xp.reshape(edge_input, (-1, edge_input.shape[-1]))
                 h2 = xp.reshape(h2, (-1, h2.shape[-1]))
                 sw = xp.reshape(sw, (-1,))
-            else:
-                edge_index, angle_index = get_graph_index(
-                    nlist,
-                    nlist_mask,
-                    a_nlist_mask,
-                    nall,
-                    use_loc_mapping=self.use_loc_mapping,
-                )
-                # flat all the tensors
-                # n_edge x 1
-                edge_input = edge_input[nlist_mask]
-                # n_edge x 3
-                h2 = h2[nlist_mask]
-                # n_edge x 1
-                sw = sw[nlist_mask]
-            # nb x nloc x a_nnei x a_nnei
-            a_nlist_mask = xp.logical_and(
-                a_nlist_mask[:, :, :, None], a_nlist_mask[:, :, None, :]
-            )
-            if self._use_static_dynamic_sel:
-                # The angle graph keeps all (j, k) pairs in the a_sel square.
-                # Pairs involving padded angle neighbors are zeroed by
-                # a_sw_ij * a_sw_ik before reduction, preserving the compact
-                # dynamic result.
-                # fixed-size flattened layout: (nf * nloc * a_sel * a_sel) x ...
                 angle_input = xp.reshape(angle_input, (-1, angle_input.shape[-1]))
-                a_sw = xp.reshape(a_sw[:, :, :, None] * a_sw[:, :, None, :], (-1,))
+                a_sw = xp.reshape(a_sw, (-1,))
             else:
-                # n_angle x 1
-                angle_input = angle_input[a_nlist_mask]
-                # n_angle x 1
-                a_sw = (a_sw[:, :, :, None] * a_sw[:, :, None, :])[a_nlist_mask]
-        else:
-            edge_index = xp.zeros(
-                [2, 1], dtype=nlist.dtype, device=array_api_compat.device(nlist)
-            )
-            angle_index = xp.zeros(
-                [3, 1], dtype=nlist.dtype, device=array_api_compat.device(nlist)
-            )
+                edge_input = edge_input[nlist_mask]
+                h2 = h2[nlist_mask]
+                sw = sw[nlist_mask]
+                pairs = a_nlist_mask[:, :, :, None] & a_nlist_mask[:, :, None, :]
+                angle_input = angle_input[pairs]
+                a_sw = a_sw[pairs]
 
-        # get edge and angle embedding
         # nb x nloc x nnei x e_dim [OR] n_edge x e_dim
         if not self.edge_init_use_dist:
             edge_ebd = self.act(self.edge_embd(edge_input))
@@ -723,26 +678,31 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         # nf x nloc x a_nnei x a_nnei x a_dim [OR] n_angle x a_dim
         angle_ebd = self.angle_embd(angle_input)
 
-        # nb x nall x n_dim (pre-tiled mapping reused across layers when not
-        # using comm_dict). Skip the tile when mapping is None — pt_expt's
-        # parallel-mode override consults comm_dict instead.
-        mapping_tiled = (
-            xp.tile(xp.expand_dims(mapping, axis=-1), (1, 1, self.n_dim))
-            if mapping is not None
+        feature_mapping = (
+            FeatureMapping.from_mapping(mapping, self.n_dim)
+            if not self.use_loc_mapping and mapping is not None
             else None
         )
-        for idx, ll in enumerate(self.layers):
+        for layer in self.layers:
             # node_ebd:     nb x nloc x n_dim
             # node_ebd_ext: nb x nall x n_dim (or nb x nloc x n_dim when
             #               use_loc_mapping=True)
             node_ebd_ext = self._exchange_ghosts(
                 node_ebd,
-                mapping_tiled,
+                feature_mapping,
                 comm_dict,
                 nall,
                 nloc,
             )
-            node_ebd, edge_ebd, angle_ebd = ll.call(
+            # Local mapping already addresses the owner rows. Only a
+            # gathered or exchanged tensor needs its owner prefix selected.
+            centers = (
+                node_ebd
+                if self.use_loc_mapping
+                else xp_take_first_n(node_ebd_ext, 1, nloc)
+            )
+            node_ebd, edge_ebd, angle_ebd = layer.call(
+                centers,
                 node_ebd_ext,
                 edge_ebd,
                 h2,
@@ -760,7 +720,7 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         # nb x nloc x 3 x e_dim
         h2g2 = (
             _cal_hg(edge_ebd, h2, nlist_mask, sw)
-            if not self.use_dynamic_sel
+            if edge_index is None
             else _cal_hg_dynamic(
                 edge_ebd,
                 h2,
@@ -878,77 +838,6 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         }
 
 
-def _get_static_graph_index(
-    nlist: Array,
-    a_nlist_mask: Array,
-    nall: int,
-    use_loc_mapping: bool = True,
-) -> tuple[Array, Array]:
-    """Build graph indices with fixed edge/angle capacities.
-
-    This mirrors ``get_graph_index`` but keeps all padded slots instead of
-    compacting with masks, so the first dimension is shape-static.
-
-    Edge slot formula, for frame ``f``, local atom ``i``, edge slot ``j``:
-
-        ``p = (f * nloc + i) * nnei + j``
-        ``n2e[p] = f * nloc + i``
-        ``n_ext2e[p] = f * nall + nlist[f, i, j]``
-
-    If ``use_loc_mapping`` is true, ``nlist`` has already been remapped to local
-    indices, so the frame stride is ``nloc`` instead of ``nall``.
-
-    Angle slot formula, for angle pair ``(j, k)``:
-
-        ``q = ((f * nloc + i) * a_sel + j) * a_sel + k``
-        ``n2a[q] = f * nloc + i``
-        ``eij2a[q] = p(f, i, j)``
-        ``eik2a[q] = p(f, i, k)``
-
-    Padded edge/angle slots are intentionally included. Their messages vanish
-    because the corresponding switch weights are zero before owner reductions.
-    """
-    xp = array_api_compat.array_namespace(nlist, a_nlist_mask)
-
-    nf, nloc, nnei = nlist.shape
-    _, _, a_nnei = a_nlist_mask.shape
-    dev = array_api_compat.device(nlist)
-
-    nlist_loc_index = xp.arange(nf * nloc, dtype=nlist.dtype, device=dev)
-    n2e_index = xp.broadcast_to(
-        xp.reshape(nlist_loc_index, (nf, nloc, 1)), (nf, nloc, nnei)
-    )
-    n2e_index = xp.reshape(n2e_index, (-1,))
-
-    frame_shift = xp.arange(nf, dtype=nlist.dtype, device=dev) * (
-        nall if not use_loc_mapping else nloc
-    )
-    shifted_nlist = nlist + frame_shift[:, xp.newaxis, xp.newaxis]
-    n_ext2e_index = xp.reshape(shifted_nlist, (-1,))
-
-    n2a_index = xp.broadcast_to(
-        xp.reshape(nlist_loc_index, (nf, nloc, 1, 1)), (nf, nloc, a_nnei, a_nnei)
-    )
-    n2a_index = xp.reshape(n2a_index, (-1,))
-
-    edge_id = xp.reshape(
-        xp.arange(nf * nloc * nnei, dtype=nlist.dtype, device=dev),
-        (nf, nloc, nnei),
-    )[:, :, :a_nnei]
-    eij2a_index = xp.broadcast_to(
-        edge_id[:, :, :, xp.newaxis], (nf, nloc, a_nnei, a_nnei)
-    )
-    eij2a_index = xp.reshape(eij2a_index, (-1,))
-    eik2a_index = xp.broadcast_to(
-        edge_id[:, :, xp.newaxis, :], (nf, nloc, a_nnei, a_nnei)
-    )
-    eik2a_index = xp.reshape(eik2a_index, (-1,))
-
-    edge_index_result = xp.stack([n2e_index, n_ext2e_index], axis=0)
-    angle_index_result = xp.stack([n2a_index, eij2a_index, eik2a_index], axis=0)
-    return edge_index_result, angle_index_result
-
-
 def _cal_hg_dynamic(
     flat_edge_ebd: Array,
     flat_h2: Array,
@@ -988,9 +877,8 @@ def _cal_hg_dynamic(
         The transposed rotation matrix, with shape nf x nloc x 3 x e_dim.
     """
     xp = array_api_compat.array_namespace(flat_edge_ebd, flat_h2, flat_sw, owner)
-    n_edge, e_dim = flat_edge_ebd.shape
-    # n_edge x e_dim
-    flat_edge_ebd = flat_edge_ebd * xp.expand_dims(flat_sw, axis=-1)
+    e_dim = flat_edge_ebd.shape[-1]
+    flat_edge_ebd = flat_edge_ebd * flat_sw[:, None]
     # n_edge x 3 x e_dim
     flat_h2g2 = xp.reshape(
         (xp.expand_dims(flat_h2, axis=-1) * xp.expand_dims(flat_edge_ebd, axis=1)),
@@ -998,7 +886,7 @@ def _cal_hg_dynamic(
     )
 
     # nf x nloc x 3 x e_dim
-    h2g2 = aggregate(flat_h2g2, owner, average=False, num_owner=num_owner)
+    h2g2 = segment_sum(flat_h2g2, owner, num_owner)
     h2g2 = xp.reshape(h2g2, (nb, nloc, 3, e_dim)) * scale_factor
 
     return h2g2
@@ -1063,6 +951,8 @@ def symmetrization_op_dynamic(
 
 class RepFlowLayer(NativeOP):
     r"""Residual node/edge/angle update :math:`(n,e,a)^{l+1}=\Phi_l(n,e,a)`."""
+
+    _gather_features = staticmethod(xp_take_rows)
 
     # Mirrors the descriptor-block internal switch.  The owning block writes the
     # instance value during construction/deserialization.
@@ -1143,8 +1033,11 @@ class RepFlowLayer(NativeOP):
         self._use_static_dynamic_sel = type(self)._use_static_dynamic_sel
         self.sel_reduce_factor = sel_reduce_factor
         self.sequential_update = sequential_update
-        self.dynamic_e_sel = self.nnei / self.sel_reduce_factor
-        self.dynamic_a_sel = self.a_sel / self.sel_reduce_factor
+        factor = self.sel_reduce_factor if self.use_dynamic_sel else 1.0
+        self.edge_norm = self.nnei / factor
+        # A zero-width angular prefix contributes a zero sum to the biased
+        # edge projection. It has no angular neighbors to normalize over.
+        self.angle_norm = (self.a_sel / factor) ** 0.5 if self.a_sel else 1.0
         if self.sequential_update and self.update_style != "res_residual":
             raise NotImplementedError(
                 "sequential_update only supports update_style='res_residual'!"
@@ -1339,6 +1232,33 @@ class RepFlowLayer(NativeOP):
             self.a_compress_e_linear = None
             self.angle_dim = 0
 
+    def _angle_projections(
+        self,
+        angles: Array,
+        nodes: Array,
+        edges: Array,
+        feat: str,
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        """Project channels before expanding the node and edge axes to pairs."""
+        xp = array_api_compat.array_namespace(angles, nodes, edges)
+        if feat == "edge":
+            linear = self.edge_angle_linear1
+        elif feat == "angle":
+            linear = self.angle_self_linear
+        else:
+            raise NotImplementedError
+        assert linear is not None and linear.b is not None
+        # The projection follows the concatenation order (angle, center, ik, ij).
+        a = angles.shape[-1]
+        n = a + nodes.shape[-1]
+        k = n + edges.shape[-1]
+        assert k + edges.shape[-1] == linear.w.shape[0]
+        angle = xp.matmul(angles, linear.w[:a, :])
+        center = xp.matmul(nodes, linear.w[a:n, :])
+        ik = xp.matmul(edges, linear.w[n:k, :])
+        ij = xp.matmul(edges, linear.w[k:, :])
+        return linear.b, angle, center, ik, ij
+
     def optim_angle_update(
         self,
         angle_ebd: Array,
@@ -1346,46 +1266,16 @@ class RepFlowLayer(NativeOP):
         edge_ebd: Array,
         feat: str = "edge",
     ) -> Array:
-        xp = array_api_compat.array_namespace(angle_ebd, node_ebd, edge_ebd)
-
-        if feat == "edge":
-            assert self.edge_angle_linear1 is not None
-            matrix, bias = self.edge_angle_linear1.w, self.edge_angle_linear1.b
-        elif feat == "angle":
-            assert self.angle_self_linear is not None
-            matrix, bias = self.angle_self_linear.w, self.angle_self_linear.b
-        else:
-            raise NotImplementedError
-        assert bias is not None
-
-        angle_dim = angle_ebd.shape[-1]
-        node_dim = node_ebd.shape[-1]
-        edge_dim = edge_ebd.shape[-1]
-        assert angle_dim + node_dim + 2 * edge_dim == matrix.shape[0]
-        # Array API does not provide a way to split the array
-        sub_angle = matrix[:angle_dim, ...]  # angle_dim
-        sub_node = matrix[angle_dim : angle_dim + node_dim, ...]  # node_dim
-        sub_edge_ik = matrix[
-            angle_dim + node_dim : angle_dim + node_dim + edge_dim, ...
-        ]  # edge_dim
-        sub_edge_ij = matrix[angle_dim + node_dim + edge_dim :, ...]  # edge_dim
-
-        # nf * nloc * a_sel * a_sel * angle_dim
-        sub_angle_update = xp.matmul(angle_ebd, sub_angle)
-        # nf * nloc * angle_dim
-        sub_node_update = xp.matmul(node_ebd, sub_node)
-        # nf * nloc * a_nnei * angle_dim
-        sub_edge_update_ik = xp.matmul(edge_ebd, sub_edge_ik)
-        sub_edge_update_ij = xp.matmul(edge_ebd, sub_edge_ij)
-
-        result_update = (
-            bias
-            + sub_node_update[:, :, xp.newaxis, xp.newaxis, :]
-            + sub_edge_update_ik[:, :, xp.newaxis, :, :]
-            + sub_edge_update_ij[:, :, :, xp.newaxis, :]
-            + sub_angle_update
+        bias, angle, center, ik, ij = self._angle_projections(
+            angle_ebd, node_ebd, edge_ebd, feat
         )
-        return result_update
+        return (
+            bias
+            + center[:, :, None, None, :]
+            + ik[:, :, None, :, :]
+            + ij[:, :, :, None, :]
+            + angle
+        )
 
     def optim_angle_update_dynamic(
         self,
@@ -1397,54 +1287,28 @@ class RepFlowLayer(NativeOP):
         eik2a_index: Array,
         feat: str = "edge",
     ) -> Array:
-        xp = array_api_compat.array_namespace(
-            flat_angle_ebd, node_ebd, flat_edge_ebd, n2a_index, eij2a_index, eik2a_index
+        xp = array_api_compat.array_namespace(node_ebd)
+        bias, angle, center, ik, ij = self._angle_projections(
+            flat_angle_ebd, node_ebd, flat_edge_ebd, feat
         )
+        center = self._gather_features(
+            xp.reshape(center, (-1, center.shape[-1])), n2a_index
+        )
+        ik = self._gather_features(ik, eik2a_index)
+        ij = self._gather_features(ij, eij2a_index)
+        return bias + center + ik + ij + angle
 
-        if feat == "edge":
-            matrix, bias = self.edge_angle_linear1.w, self.edge_angle_linear1.b
-        elif feat == "angle":
-            matrix, bias = self.angle_self_linear.w, self.angle_self_linear.b
+    def _edge_weights(self, feat: str) -> tuple[Array, Array, Array, Array]:
+        """Partition the affine map by center, neighbor and edge channel."""
+        if feat == "node":
+            linear = self.node_edge_linear
+        elif feat == "edge":
+            linear = self.edge_self_linear
         else:
             raise NotImplementedError
-        assert bias is not None
-
-        nf, nloc, node_dim = node_ebd.shape
-        edge_dim = flat_edge_ebd.shape[-1]
-        angle_dim = flat_angle_ebd.shape[-1]
-        assert angle_dim + node_dim + 2 * edge_dim == matrix.shape[0]
-
-        # Array API does not provide a way to split the array
-        sub_angle = matrix[:angle_dim, ...]  # angle_dim
-        sub_node = matrix[angle_dim : angle_dim + node_dim, ...]  # node_dim
-        sub_edge_ik = matrix[
-            angle_dim + node_dim : angle_dim + node_dim + edge_dim, ...
-        ]  # edge_dim
-        sub_edge_ij = matrix[angle_dim + node_dim + edge_dim :, ...]  # edge_dim
-
-        sub_angle_update = xp.matmul(flat_angle_ebd, sub_angle)
-
-        sub_node_update = xp.matmul(node_ebd, sub_node)
-        sub_node_update = xp.take(
-            xp.reshape(sub_node_update, (nf * nloc, sub_node_update.shape[-1])),
-            n2a_index,
-            axis=0,
-        )
-
-        sub_edge_update_ik = xp.matmul(flat_edge_ebd, sub_edge_ik)
-        sub_edge_update_ij = xp.matmul(flat_edge_ebd, sub_edge_ij)
-
-        sub_edge_update_ik = xp.take(sub_edge_update_ik, eik2a_index, axis=0)
-        sub_edge_update_ij = xp.take(sub_edge_update_ij, eij2a_index, axis=0)
-
-        result_update = (
-            bias
-            + sub_node_update
-            + sub_edge_update_ik
-            + sub_edge_update_ij
-            + sub_angle_update
-        )
-        return result_update
+        n = self.n_dim
+        assert linear.b is not None and linear.w.shape[0] == self.edge_info_dim
+        return linear.b, linear.w[:n, :], linear.w[n : 2 * n, :], linear.w[2 * n :, :]
 
     def optim_edge_update(
         self,
@@ -1454,40 +1318,11 @@ class RepFlowLayer(NativeOP):
         nlist: Array,
         feat: str = "node",
     ) -> Array:
-        xp = array_api_compat.array_namespace(node_ebd, node_ebd_ext, edge_ebd, nlist)
-
-        if feat == "node":
-            matrix, bias = self.node_edge_linear.w, self.node_edge_linear.b
-        elif feat == "edge":
-            matrix, bias = self.edge_self_linear.w, self.edge_self_linear.b
-        else:
-            raise NotImplementedError
-        node_dim = node_ebd.shape[-1]
-        edge_dim = edge_ebd.shape[-1]
-        assert node_dim * 2 + edge_dim == matrix.shape[0]
-        # Array API does not provide a way to split the array
-        node = matrix[:node_dim, ...]  # node_dim
-        node_ext = matrix[node_dim : 2 * node_dim, ...]  # node_dim
-        edge = matrix[2 * node_dim : 2 * node_dim + edge_dim, ...]  # edge_dim
-
-        # nf * nloc * node/edge_dim
-        sub_node_update = xp.matmul(node_ebd, node)
-
-        # nf * nall * node/edge_dim
-        sub_node_ext_update = xp.matmul(node_ebd_ext, node_ext)
-        # nf * nloc * nnei * node/edge_dim
-        sub_node_ext_update = _make_nei_g1(sub_node_ext_update, nlist)
-
-        # nf * nloc * nnei * node/edge_dim
-        sub_edge_update = xp.matmul(edge_ebd, edge)
-
-        result_update = (
-            bias
-            + sub_node_update[:, :, xp.newaxis, :]
-            + sub_edge_update
-            + sub_node_ext_update
-        )
-        return result_update
+        xp = array_api_compat.array_namespace(node_ebd)
+        bias, local, extended, edge = self._edge_weights(feat)
+        center = xp.matmul(node_ebd, local)
+        neighbor = _make_nei_g1(xp.matmul(node_ebd_ext, extended), nlist)
+        return bias + center[:, :, None, :] + xp.matmul(edge_ebd, edge) + neighbor
 
     def optim_edge_update_dynamic(
         self,
@@ -1498,47 +1333,21 @@ class RepFlowLayer(NativeOP):
         n_ext2e_index: Array,
         feat: str = "node",
     ) -> Array:
-        xp = array_api_compat.array_namespace(
-            node_ebd, node_ebd_ext, flat_edge_ebd, n2e_index, n_ext2e_index
+        xp = array_api_compat.array_namespace(node_ebd)
+        bias, local, extended, edge = self._edge_weights(feat)
+        center = xp.matmul(node_ebd, local)
+        center = self._gather_features(
+            xp.reshape(center, (-1, center.shape[-1])), n2e_index
         )
-
-        if feat == "node":
-            matrix, bias = self.node_edge_linear.w, self.node_edge_linear.b
-        elif feat == "edge":
-            matrix, bias = self.edge_self_linear.w, self.edge_self_linear.b
-        else:
-            raise NotImplementedError
-        nf, nall, node_dim = node_ebd_ext.shape
-        _, nloc, _ = node_ebd.shape
-        edge_dim = flat_edge_ebd.shape[-1]
-        assert node_dim * 2 + edge_dim == matrix.shape[0]
-        # Array API does not provide a way to split the array
-        node = matrix[:node_dim, ...]  # node_dim
-        node_ext = matrix[node_dim : 2 * node_dim, ...]  # node_dim
-        edge = matrix[2 * node_dim : 2 * node_dim + edge_dim, ...]  # edge_dim
-
-        # nf * nloc * node/edge_dim
-        sub_node_update = xp.matmul(node_ebd, node)
-        sub_node_update = xp.take(
-            xp.reshape(sub_node_update, (nf * nloc, sub_node_update.shape[-1])),
-            n2e_index,
-            axis=0,
+        neighbor = xp.matmul(node_ebd_ext, extended)
+        neighbor = self._gather_features(
+            xp.reshape(neighbor, (-1, neighbor.shape[-1])), n_ext2e_index
         )
-
-        sub_node_ext_update = xp.matmul(node_ebd_ext, node_ext)
-        sub_node_ext_update = xp.take(
-            xp.reshape(sub_node_ext_update, (nf * nall, sub_node_ext_update.shape[-1])),
-            n_ext2e_index,
-            axis=0,
-        )
-
-        sub_edge_update = xp.matmul(flat_edge_ebd, edge)
-
-        result_update = bias + sub_node_update + sub_edge_update + sub_node_ext_update
-        return result_update
+        return bias + center + xp.matmul(flat_edge_ebd, edge) + neighbor
 
     def call(
         self,
+        node_ebd: Array,  # nf x nloc x n_dim
         node_ebd_ext: Array,  # nf x nall x n_dim
         edge_ebd: Array,  # nf x nloc x nnei x e_dim
         h2: Array,  # nf x nloc x nnei x 3
@@ -1549,14 +1358,16 @@ class RepFlowLayer(NativeOP):
         a_nlist: Array,  # nf x nloc x a_nnei
         a_nlist_mask: Array,  # nf x nloc x a_nnei
         a_sw: Array,  # switch func, nf x nloc x a_nnei
-        edge_index: Array,  # 2 x n_edge
-        angle_index: Array,  # 3 x n_angle
+        edge_index: Array | None,  # 2 x n_edge
+        angle_index: Array | None,  # 3 x n_angle
     ) -> tuple[Array, Array, Array]:
         """
         Parameters
         ----------
+        node_ebd : nf x nloc x n_dim
+            Center embeddings in local atom order.
         node_ebd_ext : nf x nall x n_dim
-            Extended node embedding.
+            Embeddings addressed by neighbor indices.
         edge_ebd : nf x nloc x nnei x e_dim
             Edge embedding.
         h2 : nf x nloc x nnei x 3
@@ -1582,7 +1393,7 @@ class RepFlowLayer(NativeOP):
                 Broadcast indices from extended node(j) to edge(ij).
         angle_index : Optional for dynamic sel, 3 x n_angle
             n2a_index : n_angle
-                Broadcast indices from extended node(j) to angle(ijk).
+                Owner index of angle(ijk), also given by the center of edge(ik).
             eij2a_index : n_angle
                 Broadcast indices from extended edge(ij) to angle(ijk), or reduction indices from angle(ijk) to edge(ij).
             eik2a_index : n_angle
@@ -1597,762 +1408,331 @@ class RepFlowLayer(NativeOP):
         a_updated : nf x nloc x a_nnei x a_nnei x a_dim
             Updated angle embedding.
         """
-        xp = array_api_compat.array_namespace(
-            node_ebd_ext,
-            edge_ebd,
-            h2,
-            angle_ebd,
-            nlist,
-            nlist_mask,
-            sw,
-            a_nlist,
-            a_nlist_mask,
-            a_sw,
-            edge_index,
-            angle_index,
-        )
         nb, nloc, nnei = nlist.shape
-        nall = node_ebd_ext.shape[1]
-        # In compact dynamic mode ``n_edge`` is the number of real edges.  In
-        # static dynamic mode it is the fixed edge capacity; padded entries carry
-        # zero switch weights, so owner reductions are unchanged.
-        # int cannot jit; do not run it when self.use_dynamic_sel == False
-        n_edge = (
-            h2.shape[0]
-            if self.use_dynamic_sel and self._use_static_dynamic_sel
-            else int(xp.sum(xp.astype(nlist_mask, xp.int32)))
-            if self.use_dynamic_sel
-            else 0
-        )
-        node_ebd = xp_take_first_n(node_ebd_ext, 1, nloc)
         assert _statically_compatible_shape(node_ebd.shape[:2], (nb, nloc))
-        if not self.use_dynamic_sel:
-            assert _statically_compatible_shape(h2.shape[:3], (nb, nloc, nnei))
-        else:
+        edge_rows = angle_rows = None
+        if self.use_dynamic_sel:
+            assert edge_index is not None and angle_index is not None
+            owner = edge_index[0, :]
+            n_edge = (
+                nb * nloc * nnei if self._use_static_dynamic_sel else owner.shape[0]
+            )
             assert _statically_compatible_shape(h2.shape, (n_edge, 3))
-        del a_nlist  # may be used in the future
+            edge_rows = (owner, edge_index[1, :])
+            angle_rows = (angle_index[0, :], angle_index[1, :], angle_index[2, :])
+        else:
+            assert _statically_compatible_shape(h2.shape[:3], (nb, nloc, nnei))
 
-        n2e_index, n_ext2e_index = edge_index[0, :], edge_index[1, :]
-        n2a_index, eij2a_index, eik2a_index = (
-            angle_index[0, :],
-            angle_index[1, :],
-            angle_index[2, :],
-        )
-
-        # nb x nloc x nnei x n_dim [OR] n_edge x n_dim
-        nei_node_ebd = (
-            _make_nei_g1(node_ebd_ext, nlist)
-            if not self.use_dynamic_sel
-            else xp.take(
-                xp.reshape(node_ebd_ext, (-1, self.n_dim)), n_ext2e_index, axis=0
-            )
-        )
-
-        if self.sequential_update and self.update_angle:
-            return self._call_sequential(
-                xp,
-                node_ebd,
-                node_ebd_ext,
-                edge_ebd,
-                h2,
-                angle_ebd,
-                nei_node_ebd,
-                nlist,
-                nlist_mask,
-                sw,
-                a_nlist_mask,
-                a_sw,
-                n2e_index,
-                n_ext2e_index,
-                n2a_index,
-                eij2a_index,
-                eik2a_index,
-                nb,
-                nloc,
-                n_edge,
-            )
-
-        n_update_list: list[Array] = [node_ebd]
-        e_update_list: list[Array] = [edge_ebd]
-        a_update_list: list[Array] = [angle_ebd]
-
-        # node self mlp
-        node_self_mlp = self.act(self.node_self_mlp(node_ebd))
-        n_update_list.append(node_self_mlp)
-
-        # node sym (grrg + drrd)
-        node_sym = self._compute_node_sym(
-            xp,
+        nodes, edges, angles = self._update(
+            node_ebd,
+            node_ebd_ext,
             edge_ebd,
-            nei_node_ebd,
             h2,
-            nlist_mask,
-            sw,
-            n2e_index,
-            nb,
-            nloc,
-        )
-        n_update_list.append(node_sym)
-
-        # node edge message
-        node_edge_update = self._compute_node_edge_message(
-            xp,
-            node_ebd,
-            node_ebd_ext,
-            edge_ebd,
-            nei_node_ebd,
-            sw,
-            nlist,
-            n2e_index,
-            n_ext2e_index,
-            nb,
-            nloc,
-        )
-        if self.n_multi_edge_message > 1:
-            # nb x nloc x h x n_dim
-            node_edge_update_mul_head = xp.reshape(
-                node_edge_update, (nb, nloc, self.n_multi_edge_message, self.n_dim)
-            )
-            for head_index in range(self.n_multi_edge_message):
-                n_update_list.append(node_edge_update_mul_head[:, :, head_index, :])
-        else:
-            n_update_list.append(node_edge_update)
-        # update node_ebd
-        n_updated = self.list_update(n_update_list, "node")
-
-        # edge self message
-        edge_self_update = self._compute_edge_self_update(
-            xp,
-            node_ebd,
-            node_ebd_ext,
-            edge_ebd,
-            nei_node_ebd,
-            nlist,
-            n2e_index,
-            n_ext2e_index,
-            nb,
-            nloc,
-        )
-        e_update_list.append(edge_self_update)
-
-        if self.update_angle:
-            assert self.angle_self_linear is not None
-            assert self.edge_angle_linear1 is not None
-            assert self.edge_angle_linear2 is not None
-
-            node_ebd_for_angle, edge_ebd_for_angle = self._prepare_angle_embeddings(
-                xp, node_ebd, edge_ebd, a_nlist_mask
-            )
-
-            # edge angle message
-            edge_angle_update = self._compute_angle_update(
-                xp,
-                angle_ebd,
-                node_ebd_for_angle,
-                edge_ebd_for_angle,
-                "edge",
-                n2a_index,
-                eij2a_index,
-                eik2a_index,
-                nb,
-                nloc,
-            )
-            e_update_list.append(
-                self._compute_edge_angle_reduction(
-                    xp,
-                    edge_angle_update,
-                    edge_ebd,
-                    a_sw,
-                    a_nlist_mask,
-                    nb,
-                    nloc,
-                    n_edge,
-                    eij2a_index,
-                )
-            )
-            # update edge_ebd
-            e_updated = self.list_update(e_update_list, "edge")
-
-            # angle self message
-            angle_self_update = self._compute_angle_update(
-                xp,
-                angle_ebd,
-                node_ebd_for_angle,
-                edge_ebd_for_angle,
-                "angle",
-                n2a_index,
-                eij2a_index,
-                eik2a_index,
-                nb,
-                nloc,
-            )
-            a_update_list.append(angle_self_update)
-        else:
-            # update edge_ebd
-            e_updated = self.list_update(e_update_list, "edge")
-
-        # update angle_ebd
-        a_updated = self.list_update(a_update_list, "angle")
-        return n_updated, e_updated, a_updated
-
-    def _call_sequential(
-        self,
-        xp: object,
-        node_ebd: Array,
-        node_ebd_ext: Array,
-        edge_ebd: Array,
-        h2: Array,
-        angle_ebd: Array,
-        nei_node_ebd: Array,
-        nlist: Array,
-        nlist_mask: Array,
-        sw: Array,
-        a_nlist_mask: Array,
-        a_sw: Array,
-        n2e_index: Array,
-        n_ext2e_index: Array,
-        n2a_index: Array,
-        eij2a_index: Array,
-        eik2a_index: Array,
-        nb: int,
-        nloc: int,
-        n_edge: int,
-    ) -> tuple[Array, Array, Array]:
-        """Sequential update path: edge_self -> angle_self -> edge_angle -> node.
-
-        Each phase consumes the most recent update of its inputs (instead of
-        the parallel path which uses the same ``edge_ebd``/``angle_ebd`` for
-        all branches). Residuals are applied immediately after each phase.
-        """
-        assert self.update_style == "res_residual"
-        assert self.update_angle
-        assert self.angle_self_linear is not None
-        assert self.edge_angle_linear1 is not None
-        assert self.edge_angle_linear2 is not None
-
-        # Phase 1: edge self update -> apply residual immediately.
-        edge_self_update = self._compute_edge_self_update(
-            xp,
-            node_ebd,
-            node_ebd_ext,
-            edge_ebd,
-            nei_node_ebd,
-            nlist,
-            n2e_index,
-            n_ext2e_index,
-            nb,
-            nloc,
-        )
-        edge_ebd_s1 = edge_ebd + self.e_residual[0] * edge_self_update
-
-        # Phase 2: angle self message uses the updated edge embedding.
-        node_ebd_for_angle, edge_ebd_for_angle = self._prepare_angle_embeddings(
-            xp, node_ebd, edge_ebd_s1, a_nlist_mask
-        )
-        angle_self_update = self._compute_angle_update(
-            xp,
             angle_ebd,
-            node_ebd_for_angle,
-            edge_ebd_for_angle,
-            "angle",
-            n2a_index,
-            eij2a_index,
-            eik2a_index,
-            nb,
-            nloc,
-        )
-        a_updated = angle_ebd + self.a_residual[0] * angle_self_update
-
-        # Phase 3: edge angle message uses the updated angle embedding.
-        edge_angle_update = self._compute_angle_update(
-            xp,
-            a_updated,
-            node_ebd_for_angle,
-            edge_ebd_for_angle,
-            "edge",
-            n2a_index,
-            eij2a_index,
-            eik2a_index,
-            nb,
-            nloc,
-        )
-        edge_angle_reduced = self._compute_edge_angle_reduction(
-            xp,
-            edge_angle_update,
-            edge_ebd_s1,
+            sw,
             a_sw,
             a_nlist_mask,
-            nb,
-            nloc,
-            n_edge,
-            eij2a_index,
+            edge_index=edge_rows,
+            angle_index=angle_rows,
+            nlist=nlist,
+            nlist_mask=nlist_mask,
         )
-        e_updated = edge_ebd_s1 + self.e_residual[1] * edge_angle_reduced
+        assert angles is not None
+        return nodes, edges, angles
 
-        # Phase 4: node updates use the fully updated edge embedding.
-        n_update_list: list[Array] = [node_ebd]
-        n_update_list.append(self.act(self.node_self_mlp(node_ebd)))
-        n_update_list.append(
-            self._compute_node_sym(
-                xp,
-                e_updated,
-                nei_node_ebd,
-                h2,
-                nlist_mask,
-                sw,
-                n2e_index,
-                nb,
-                nloc,
+    def _update(
+        self,
+        node_ebd: Array,
+        node_ebd_ext: Array,
+        edge_ebd: Array,
+        h2: Array,
+        angle_ebd: Array | None,
+        sw: Array,
+        a_sw: Array | None,
+        angular: Array | None,
+        *,
+        edge_index: tuple[Array, Array] | None,
+        angle_index: tuple[Array, Array, Array] | None,
+        nlist: Array | None = None,
+        nlist_mask: Array | None = None,
+    ) -> tuple[Array, Array, Array | None]:
+        """Apply one RepFlow layer with either indexed or rectangular messages.
+
+        Indexed edges carry (center, neighbor). The angle tuple holds the
+        center index and the two edge IDs (ij, ik) for each angle.
+        The storage layout is independent of the selection normalization.
+        Sequential updates propagate each residual immediately, while
+        parallel updates read the inputs of the layer throughout.
+        """
+        xp = array_api_compat.array_namespace(node_ebd)
+        if edge_index is None:
+            assert nlist is not None
+            neighbors = _make_nei_g1(node_ebd_ext, nlist)
+        else:
+            neighbors = self._gather_features(
+                xp.reshape(node_ebd_ext, (-1, self.n_dim)), edge_index[1]
             )
-        )
-        node_edge_update = self._compute_node_edge_message(
-            xp,
+
+        # Parallel layers evaluate node messages on the input edges first.
+        # Keeping the gather next to its reductions preserves their ordering
+        # in the compiled backward of the force loss.
+        node_inputs = (
             node_ebd,
             node_ebd_ext,
-            e_updated,
-            nei_node_ebd,
+            neighbors,
+            h2,
             sw,
+            edge_index,
             nlist,
-            n2e_index,
-            n_ext2e_index,
-            nb,
-            nloc,
+            nlist_mask,
         )
-        if self.n_multi_edge_message > 1:
-            node_edge_update_mul_head = xp.reshape(
-                node_edge_update,
-                (nb, nloc, self.n_multi_edge_message, self.n_dim),
-            )
-            for head_index in range(self.n_multi_edge_message):
-                n_update_list.append(node_edge_update_mul_head[:, :, head_index, :])
-        else:
-            n_update_list.append(node_edge_update)
-        n_updated = self.list_update(n_update_list, "node")
-        return n_updated, e_updated, a_updated
+        if not self.sequential_update:
+            node_updated = self._update_nodes(edge_ebd, *node_inputs)
 
-    def _compute_node_sym(
+        edge_self = self._edge_message(
+            node_ebd, node_ebd_ext, edge_ebd, neighbors, edge_index, nlist, "edge"
+        )
+        if self.update_angle:
+            assert angle_ebd is not None and a_sw is not None and angular is not None
+            edges_for_angle = (
+                edge_ebd + self.e_residual[0] * edge_self
+                if self.sequential_update
+                else edge_ebd
+            )
+            node_input, edge_input = self._prepare_angle_embeddings(
+                node_ebd, edges_for_angle, angular if angle_index is None else None
+            )
+            if self.sequential_update:
+                angle_ebd = self._update_angles(
+                    angle_ebd, node_input, edge_input, angle_index
+                )
+            edge_angle = self._reduce_angles(
+                self._angle_message(
+                    angle_ebd,
+                    node_input,
+                    edge_input,
+                    angle_index,
+                    "edge",
+                ),
+                edges_for_angle,
+                a_sw,
+                angular,
+                angle_index,
+            )
+            if self.sequential_update:
+                edge_updated = edges_for_angle + self.e_residual[1] * edge_angle
+            else:
+                edge_updated = self.list_update(
+                    [edge_ebd, edge_self, edge_angle], "edge"
+                )
+                angle_ebd = self._update_angles(
+                    angle_ebd, node_input, edge_input, angle_index
+                )
+        else:
+            edge_updated = self.list_update([edge_ebd, edge_self], "edge")
+
+        if self.sequential_update:
+            node_updated = self._update_nodes(edge_updated, *node_inputs)
+        return node_updated, edge_updated, angle_ebd
+
+    def _update_nodes(
         self,
-        xp: object,
-        edge_ebd: Array,
-        nei_node_ebd: Array,
+        edges: Array,
+        node_ebd: Array,
+        node_ebd_ext: Array,
+        neighbors: Array,
         h2: Array,
-        nlist_mask: Array,
         sw: Array,
-        n2e_index: Array,
-        nb: int,
-        nloc: int,
+        edge_index: tuple[Array, Array] | None,
+        nlist: Array | None,
+        nlist_mask: Array | None,
     ) -> Array:
-        """Compute node symmetrization update (grrg + drrd)."""
-        node_sym_list: list[Array] = []
-        node_sym_list.append(
-            symmetrization_op(
-                edge_ebd,
-                h2,
-                nlist_mask,
-                sw,
-                self.axis_neuron,
-            )
-            if not self.use_dynamic_sel
-            else symmetrization_op_dynamic(
-                edge_ebd,
-                h2,
-                sw,
-                owner=n2e_index,
-                num_owner=nb * nloc,
-                nb=nb,
-                nloc=nloc,
-                scale_factor=self.dynamic_e_sel ** (-0.5),
-                axis_neuron=self.axis_neuron,
-            )
+        """Combine node self, symmetrization and per-head edge messages."""
+        xp = array_api_compat.array_namespace(node_ebd)
+        node_updates = [node_ebd, self.act(self.node_self_mlp(node_ebd))]
+        node_updates.append(
+            self._node_sym(edges, neighbors, h2, sw, edge_index, nlist_mask, node_ebd)
         )
-        node_sym_list.append(
-            symmetrization_op(
-                nei_node_ebd,
-                h2,
-                nlist_mask,
-                sw,
-                self.axis_neuron,
-            )
-            if not self.use_dynamic_sel
-            else symmetrization_op_dynamic(
-                nei_node_ebd,
-                h2,
-                sw,
-                owner=n2e_index,
-                num_owner=nb * nloc,
-                nb=nb,
-                nloc=nloc,
-                scale_factor=self.dynamic_e_sel ** (-0.5),
-                axis_neuron=self.axis_neuron,
-            )
+        message = self._edge_message(
+            node_ebd, node_ebd_ext, edges, neighbors, edge_index, nlist, "node"
         )
-        return self.act(self.node_sym_linear(xp.concat(node_sym_list, axis=-1)))
+        message = message * sw[..., None]
+        nb, nloc = node_ebd.shape[:2]
+        if edge_index is None:
+            message = xp.sum(message, axis=-2)
+        else:
+            message = segment_sum(message, edge_index[0], nb * nloc)
+        message = (
+            xp.reshape(message, (nb, nloc, self.n_multi_edge_message, self.n_dim))
+            / self.edge_norm
+        )
+        for head in range(self.n_multi_edge_message):
+            node_updates.append(message[:, :, head, :])
+        return self.list_update(node_updates, "node")
 
-    def _compute_node_edge_message(
+    def _node_sym(
         self,
-        xp: object,
-        node_ebd: Array,
-        node_ebd_ext: Array,
-        edge_ebd: Array,
-        nei_node_ebd: Array,
+        edges: Array,
+        neighbors: Array,
+        h2: Array,
         sw: Array,
-        nlist: Array,
-        n2e_index: Array,
-        n_ext2e_index: Array,
-        nb: int,
-        nloc: int,
-    ) -> Array:
-        """Compute node edge message and reduce over neighbor dimension."""
-        if not self.optim_update:
-            if not self.use_dynamic_sel:
-                edge_info = xp.concat(
-                    [
-                        xp.tile(
-                            xp.reshape(node_ebd, (nb, nloc, 1, self.n_dim)),
-                            (1, 1, self.nnei, 1),
-                        ),
-                        nei_node_ebd,
-                        edge_ebd,
-                    ],
-                    axis=-1,
-                )
-            else:
-                edge_info = xp.concat(
-                    [
-                        xp.take(
-                            xp.reshape(node_ebd, (-1, self.n_dim)),
-                            n2e_index,
-                            axis=0,
-                        ),
-                        nei_node_ebd,
-                        edge_ebd,
-                    ],
-                    axis=-1,
-                )
-            node_edge_update = self.act(
-                self.node_edge_linear(edge_info)
-            ) * xp.expand_dims(sw, axis=-1)
-        else:
-            node_edge_update = self.act(
-                self.optim_edge_update(
-                    node_ebd,
-                    node_ebd_ext,
-                    edge_ebd,
-                    nlist,
-                    "node",
-                )
-                if not self.use_dynamic_sel
-                else self.optim_edge_update_dynamic(
-                    node_ebd,
-                    node_ebd_ext,
-                    edge_ebd,
-                    n2e_index,
-                    n_ext2e_index,
-                    "node",
-                )
-            ) * xp.expand_dims(sw, axis=-1)
-
-        node_edge_update = (
-            (xp.sum(node_edge_update, axis=-2) / self.nnei)
-            if not self.use_dynamic_sel
-            else (
-                xp.reshape(
-                    aggregate(
-                        node_edge_update,
-                        n2e_index,
-                        average=False,
-                        num_owner=nb * nloc,
-                    ),
-                    (nb, nloc, node_edge_update.shape[-1]),
-                )
-                / self.dynamic_e_sel
-            )
-        )
-        return node_edge_update
-
-    def _compute_edge_self_update(
-        self,
-        xp: object,
+        edge_index: tuple[Array, Array] | None,
+        nlist_mask: Array | None,
         node_ebd: Array,
-        node_ebd_ext: Array,
-        edge_ebd: Array,
-        nei_node_ebd: Array,
-        nlist: Array,
-        n2e_index: Array,
-        n_ext2e_index: Array,
-        nb: int,
-        nloc: int,
     ) -> Array:
-        """Compute edge self update."""
-        if not self.optim_update:
-            if not self.use_dynamic_sel:
-                edge_info = xp.concat(
-                    [
-                        xp.tile(
-                            xp.reshape(node_ebd, (nb, nloc, 1, self.n_dim)),
-                            (1, 1, self.nnei, 1),
-                        ),
-                        nei_node_ebd,
-                        edge_ebd,
-                    ],
-                    axis=-1,
-                )
+        """Contract edge and neighboring node channels with the same vectors."""
+        xp = array_api_compat.array_namespace(edges)
+        nb, nloc = node_ebd.shape[:2]
+        invariants = []
+        for features in (edges, neighbors):
+            if edge_index is None:
+                assert nlist_mask is not None
+                sym = symmetrization_op(features, h2, nlist_mask, sw, self.axis_neuron)
             else:
-                edge_info = xp.concat(
-                    [
-                        xp.take(
-                            xp.reshape(node_ebd, (-1, self.n_dim)),
-                            n2e_index,
-                            axis=0,
-                        ),
-                        nei_node_ebd,
-                        edge_ebd,
-                    ],
-                    axis=-1,
+                sym = symmetrization_op_dynamic(
+                    features,
+                    h2,
+                    sw,
+                    owner=edge_index[0],
+                    num_owner=nb * nloc,
+                    nb=nb,
+                    nloc=nloc,
+                    scale_factor=self.edge_norm ** (-0.5),
+                    axis_neuron=self.axis_neuron,
                 )
-            return self.act(self.edge_self_linear(edge_info))
+            invariants.append(sym)
+        return self.act(self.node_sym_linear(xp.concat(invariants, axis=-1)))
+
+    def _edge_message(
+        self,
+        nodes: Array,
+        extended: Array,
+        edges: Array,
+        neighbors: Array,
+        edge_index: tuple[Array, Array] | None,
+        nlist: Array | None,
+        feat: str,
+    ) -> Array:
+        """Project the center, neighbor and edge channels in checkpoint order."""
+        if self.optim_update:
+            if edge_index is not None:
+                return self.act(
+                    self.optim_edge_update_dynamic(
+                        nodes, extended, edges, *edge_index, feat
+                    )
+                )
+            assert nlist is not None
+            return self.act(self.optim_edge_update(nodes, extended, edges, nlist, feat))
+        xp = array_api_compat.array_namespace(edges)
+        if edge_index is None:
+            centers = xp.broadcast_to(nodes[:, :, None, :], neighbors.shape)
         else:
-            return self.act(
-                self.optim_edge_update(
-                    node_ebd,
-                    node_ebd_ext,
-                    edge_ebd,
-                    nlist,
-                    "edge",
-                )
-                if not self.use_dynamic_sel
-                else self.optim_edge_update_dynamic(
-                    node_ebd,
-                    node_ebd_ext,
-                    edge_ebd,
-                    n2e_index,
-                    n_ext2e_index,
-                    "edge",
-                )
+            centers = self._gather_features(
+                xp.reshape(nodes, (-1, self.n_dim)), edge_index[0]
             )
+        linear = self.node_edge_linear if feat == "node" else self.edge_self_linear
+        return self.act(linear(xp.concat([centers, neighbors, edges], axis=-1)))
 
     def _prepare_angle_embeddings(
         self,
-        xp: object,
-        node_ebd: Array,
-        edge_ebd: Array,
-        a_nlist_mask: Array,
+        nodes: Array,
+        edges: Array,
+        slot_mask: Array | None,
     ) -> tuple[Array, Array]:
-        """Prepare compressed node/edge embeddings for angle computation."""
+        """Compress angle channels and select the prefix for rectangular edges."""
         if self.a_compress_rate != 0:
-            if not self.a_compress_use_split:
+            if self.a_compress_use_split:
+                nodes = nodes[..., : self.n_a_compress_dim]
+                edges = edges[..., : self.e_a_compress_dim]
+            else:
                 assert self.a_compress_n_linear is not None
                 assert self.a_compress_e_linear is not None
-                node_ebd_for_angle = self.a_compress_n_linear(node_ebd)
-                edge_ebd_for_angle = self.a_compress_e_linear(edge_ebd)
-            else:
-                node_ebd_for_angle = node_ebd[..., : self.n_a_compress_dim]
-                edge_ebd_for_angle = edge_ebd[..., : self.e_a_compress_dim]
-        else:
-            node_ebd_for_angle = node_ebd
-            edge_ebd_for_angle = edge_ebd
+                nodes = self.a_compress_n_linear(nodes)
+                edges = self.a_compress_e_linear(edges)
+        if slot_mask is not None:
+            xp = array_api_compat.array_namespace(edges)
+            edges = edges[..., : self.a_sel, :]
+            edges = xp.where(slot_mask[..., None], edges, xp.zeros_like(edges))
+        return nodes, edges
 
-        if not self.use_dynamic_sel:
-            edge_ebd_for_angle = edge_ebd_for_angle[..., : self.a_sel, :]
-            edge_ebd_for_angle = xp.where(
-                xp.expand_dims(a_nlist_mask, axis=-1),
-                edge_ebd_for_angle,
-                xp.zeros_like(edge_ebd_for_angle),
-            )
-        return node_ebd_for_angle, edge_ebd_for_angle
-
-    def _compute_angle_update(
+    def _update_angles(
         self,
-        xp: object,
-        angle_ebd: Array,
-        node_ebd_for_angle: Array,
-        edge_ebd_for_angle: Array,
+        angles: Array,
+        nodes: Array,
+        edges: Array,
+        angle_index: tuple[Array, Array, Array] | None,
+    ) -> Array:
+        message = self._angle_message(angles, nodes, edges, angle_index, "angle")
+        return self.list_update([angles, message], "angle")
+
+    def _angle_message(
+        self,
+        angles: Array,
+        nodes: Array,
+        edges: Array,
+        angle_index: tuple[Array, Array, Array] | None,
         feat: str,
-        n2a_index: Array,
-        eij2a_index: Array,
-        eik2a_index: Array,
-        nb: int,
-        nloc: int,
     ) -> Array:
-        """Compute angle-based update (for edge_angle or angle_self).
+        """Project (angle, center, ik, ij) for the message reduced onto ij."""
+        if self.optim_update:
+            if angle_index is not None:
+                return self.act(
+                    self.optim_angle_update_dynamic(
+                        angles, nodes, edges, *angle_index, feat
+                    )
+                )
+            return self.act(self.optim_angle_update(angles, nodes, edges, feat))
 
-        Parameters
-        ----------
-        feat : str
-            "edge" for edge_angle_linear1, "angle" for angle_self_linear.
-        """
-        if not self.optim_update:
-            node_for_angle_info = (
-                xp.tile(
-                    xp.reshape(
-                        node_ebd_for_angle,
-                        (nb, nloc, 1, 1, self.n_a_compress_dim),
-                    ),
-                    (1, 1, self.a_sel, self.a_sel, 1),
-                )
-                if not self.use_dynamic_sel
-                else xp.take(
-                    xp.reshape(node_ebd_for_angle, (-1, self.n_a_compress_dim)),
-                    n2a_index,
-                    axis=0,
-                )
+        xp = array_api_compat.array_namespace(angles)
+        if angle_index is None:
+            shape = angles.shape[:-1]
+            center = xp.broadcast_to(
+                nodes[:, :, None, None, :], (*shape, nodes.shape[-1])
             )
-            edge_for_angle_k = (
-                xp.tile(
-                    xp.reshape(
-                        edge_ebd_for_angle,
-                        (nb, nloc, 1, self.a_sel, self.e_a_compress_dim),
-                    ),
-                    (1, 1, self.a_sel, 1, 1),
-                )
-                if not self.use_dynamic_sel
-                else xp.take(
-                    edge_ebd_for_angle,
-                    eik2a_index,
-                    axis=0,
-                )
-            )
-            edge_for_angle_j = (
-                xp.tile(
-                    xp.reshape(
-                        edge_ebd_for_angle,
-                        (nb, nloc, self.a_sel, 1, self.e_a_compress_dim),
-                    ),
-                    (1, 1, 1, self.a_sel, 1),
-                )
-                if not self.use_dynamic_sel
-                else xp.take(
-                    edge_ebd_for_angle,
-                    eij2a_index,
-                    axis=0,
-                )
-            )
-            edge_for_angle_info = xp.concat(
-                [edge_for_angle_k, edge_for_angle_j], axis=-1
-            )
-            angle_info = xp.concat(
-                [angle_ebd, node_for_angle_info, edge_for_angle_info], axis=-1
-            )
-            if feat == "edge":
-                assert self.edge_angle_linear1 is not None
-                return self.act(self.edge_angle_linear1(angle_info))
-            else:
-                assert self.angle_self_linear is not None
-                return self.act(self.angle_self_linear(angle_info))
+            edge_k = xp.broadcast_to(edges[:, :, None, :, :], (*shape, edges.shape[-1]))
+            edge_j = xp.broadcast_to(edges[:, :, :, None, :], (*shape, edges.shape[-1]))
         else:
-            if feat == "edge":
-                return self.act(
-                    self.optim_angle_update(
-                        angle_ebd,
-                        node_ebd_for_angle,
-                        edge_ebd_for_angle,
-                        "edge",
-                    )
-                    if not self.use_dynamic_sel
-                    else self.optim_angle_update_dynamic(
-                        angle_ebd,
-                        node_ebd_for_angle,
-                        edge_ebd_for_angle,
-                        n2a_index,
-                        eij2a_index,
-                        eik2a_index,
-                        "edge",
-                    )
-                )
-            else:
-                return self.act(
-                    self.optim_angle_update(
-                        angle_ebd,
-                        node_ebd_for_angle,
-                        edge_ebd_for_angle,
-                        "angle",
-                    )
-                    if not self.use_dynamic_sel
-                    else self.optim_angle_update_dynamic(
-                        angle_ebd,
-                        node_ebd_for_angle,
-                        edge_ebd_for_angle,
-                        n2a_index,
-                        eij2a_index,
-                        eik2a_index,
-                        "angle",
-                    )
-                )
+            owner, ij, ik = angle_index
+            center = self._gather_features(
+                xp.reshape(nodes, (-1, self.n_a_compress_dim)), owner
+            )
+            edge_k = self._gather_features(edges, ik)
+            edge_j = self._gather_features(edges, ij)
+        linear = self.edge_angle_linear1 if feat == "edge" else self.angle_self_linear
+        assert linear is not None
+        return self.act(linear(xp.concat([angles, center, edge_k, edge_j], axis=-1)))
 
-    def _compute_edge_angle_reduction(
+    def _reduce_angles(
         self,
-        xp: object,
-        edge_angle_update: Array,
-        edge_ebd_fallback: Array,
+        message: Array,
+        edges: Array,
         a_sw: Array,
-        a_nlist_mask: Array,
-        nb: int,
-        nloc: int,
-        n_edge: int,
-        eij2a_index: Array,
+        angular: Array,
+        angle_index: tuple[Array, Array, Array] | None,
     ) -> Array:
-        """Reduce edge angle update over angle dimension, pad, and apply linear2.
-
-        Parameters
-        ----------
-        edge_ebd_fallback : Array
-            Edge embedding used for non-smooth padding fallback.
-        """
+        """Sum over k and restore the edge domain before the second projection."""
+        xp = array_api_compat.array_namespace(edges)
         assert self.edge_angle_linear2 is not None
-        if not self.use_dynamic_sel:
-            weighted_edge_angle_update = (
-                a_sw[:, :, :, xp.newaxis, xp.newaxis]
-                * a_sw[:, :, xp.newaxis, :, xp.newaxis]
-                * edge_angle_update
-            )
-            reduced_edge_angle_update = xp.sum(weighted_edge_angle_update, axis=-2) / (
-                self.a_sel**0.5
-            )
-            padding_edge_angle_update = xp.concat(
-                [
-                    reduced_edge_angle_update,
-                    xp.zeros(
-                        (nb, nloc, self.nnei - self.a_sel, self.e_dim),
-                        dtype=edge_ebd_fallback.dtype,
-                        device=array_api_compat.device(edge_ebd_fallback),
-                    ),
-                ],
-                axis=2,
-            )
-        else:
-            weighted_edge_angle_update = edge_angle_update * xp.expand_dims(
-                a_sw, axis=-1
-            )
-            padding_edge_angle_update = aggregate(
-                weighted_edge_angle_update,
-                eij2a_index,
-                average=False,
-                num_owner=n_edge,
-            ) / (self.dynamic_a_sel**0.5)
-
-        if not self.smooth_edge_update:
-            if self.use_dynamic_sel:
-                raise NotImplementedError(
-                    "smooth_edge_update must be True when use_dynamic_sel is True!"
+        if angle_index is None:
+            weight = a_sw[:, :, :, None] * a_sw[:, :, None, :]
+            reduced = xp.sum(weight[..., None] * message, axis=-2) / self.angle_norm
+            suffix = edges[:, :, self.a_sel :, :]
+            reduced = xp.concat([reduced, xp.zeros_like(suffix)], axis=2)
+            if not self.smooth_edge_update:
+                angular = xp.concat(
+                    [angular, xp.zeros_like(suffix[..., 0], dtype=xp.bool)], axis=-1
                 )
-            full_mask = xp.concat(
-                [
-                    a_nlist_mask,
-                    xp.zeros(
-                        (nb, nloc, self.nnei - self.a_sel),
-                        dtype=a_nlist_mask.dtype,
-                        device=array_api_compat.device(a_nlist_mask),
-                    ),
-                ],
-                axis=-1,
-            )
-            padding_edge_angle_update = xp.where(
-                xp.expand_dims(full_mask, axis=-1),
-                padding_edge_angle_update,
-                edge_ebd_fallback,
+        else:
+            reduced = (
+                segment_sum(message * a_sw[:, None], angle_index[1], edges.shape[0])
+                / self.angle_norm
             )
 
-        return self.act(self.edge_angle_linear2(padding_edge_angle_update))
+        # Edges outside the angular neighborhood receive the projected zero
+        # row (including its bias) or the projected edge embedding.
+        if not self.smooth_edge_update:
+            reduced = xp.where(angular[..., None], reduced, edges)
+        return self.act(self.edge_angle_linear2(reduced))
 
     def list_update_res_avg(
         self,

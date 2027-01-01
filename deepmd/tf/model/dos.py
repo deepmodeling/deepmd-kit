@@ -3,6 +3,9 @@ from typing import (
     Any,
 )
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.env import (
     MODEL_VERSION,
     global_cvt_2_ener_float,
@@ -10,9 +13,6 @@ from deepmd.tf.env import (
 )
 from deepmd.tf.utils.type_embed import (
     TypeEmbedNet,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,

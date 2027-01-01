@@ -13,6 +13,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -25,17 +28,14 @@ from deepmd.pt_expt.entrypoints.main import (
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.multi_task import (
+from deepmd.pt_expt.train.multi_task import (
     preprocess_shared_params,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 
@@ -566,6 +566,16 @@ class TestMultiTaskFittingStat(unittest.TestCase):
 
         # record base's aparam_avg before share_params
         orig_base_avg = fit_base.aparam_avg.clone()
+
+        # An incompatible descriptor width must fail before the merge.
+        incompatible = EnergyFittingNet(
+            ntypes, dim_out + 1, neuron=[16, 16], numb_aparam=3
+        ).to(env.DEVICE)
+        incompatible.compute_input_stats(data_link, protection=1e-2)
+        with self.assertRaisesRegex(ValueError, "dim_descrpt"):
+            incompatible.share_params(fit_base, shared_level=0)
+        torch.testing.assert_close(fit_base.aparam_avg, orig_base_avg)
+        self.assertIsNot(incompatible.nets, fit_base.nets)
 
         # share_params with model_prob=0.6 — should do weighted merging
         model_prob = 0.6

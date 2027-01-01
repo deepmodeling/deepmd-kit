@@ -8,8 +8,11 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pt.model.descriptor.descriptor import (
     DescriptorBlock,
@@ -23,12 +26,6 @@ from deepmd.pt.model.network.mlp import (
 from deepmd.pt.model.network.utils import (
     get_graph_index,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.env_mat_stat import (
     EnvMatStatSe,
 )
@@ -38,14 +35,17 @@ from deepmd.pt.utils.exclude_mask import (
 from deepmd.pt.utils.safe_gradient import (
     safe_for_norm,
 )
-from deepmd.pt.utils.spin import (
-    concat_switch_virtual,
-)
 from deepmd.pt.utils.utils import (
     ActivationFn,
 )
-from deepmd.utils.env_mat_stat import (
-    StatItem,
+from deepmd.pt_expt.neighbor.virtual import (
+    concat_switch_virtual,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
 )
 from deepmd.utils.path import (
     DPPath,

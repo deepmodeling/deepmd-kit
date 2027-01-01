@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     angle_padding_fraction,
     angle_to_edge_sum,
@@ -212,58 +212,21 @@ def test_build_angle_index_ordered_no_self():
             assert rev_pair in got  # symmetric pairs should both exist
 
 
-# ---------------------------------------------------------------------------
-# Task 3: attach_angles tests
-# ---------------------------------------------------------------------------
-
-
-def test_attach_angles_sets_fields_and_preserves_edges():
-    """attach_angles populates angle_index/mask; edge fields are unchanged."""
+def test_attach_angles_preserves_edges_and_respects_cutoff() -> None:
+    """Only the first center has two neighbors inside the angular cutoff."""
     coord = np.array([[[0.0, 0, 0], [0.8, 0, 0], [0, 0.8, 0]]])
-    atype = np.array([[0, 0, 0]])  # (nf, nloc)
-    ng = build_neighbor_graph(coord, atype, None, 2.0)
-    # default carry-all builder leaves angles None
-    assert ng.angle_index is None
-    assert ng.angle_mask is None
-    ng2 = attach_angles(ng, a_rcut=1.5)
-    assert ng2.angle_index is not None and ng2.angle_mask is not None
-    # edge fields must be identical (by value and shape)
-    np.testing.assert_array_equal(np.asarray(ng2.edge_index), np.asarray(ng.edge_index))
-    np.testing.assert_array_equal(np.asarray(ng2.edge_mask), np.asarray(ng.edge_mask))
-    np.testing.assert_array_equal(np.asarray(ng2.edge_vec), np.asarray(ng.edge_vec))
-
-
-def test_attach_angles_angle_shape_consistent():
-    """angle_index has shape (2, A) and angle_mask has shape (A,)."""
-    coord = np.array([[[0.0, 0, 0], [0.5, 0, 0], [0, 0.5, 0]]])
-    atype = np.array([[0, 0, 0]])  # (nf, nloc)
-    ng = build_neighbor_graph(coord, atype, None, 2.0)
-    ng2 = attach_angles(ng, a_rcut=1.5)
-    assert ng2.angle_index.shape[0] == 2
-    assert ng2.angle_mask.shape[0] == ng2.angle_index.shape[1]
-
-
-def test_attach_angles_valid_angles_reference_valid_edges():
-    """All valid angle pairs (q_e, k_e) must index edges that are within a_rcut."""
-    coord = np.array([[[0.0, 0, 0], [0.6, 0, 0], [0, 0.6, 0]]])
-    atype = np.array([[0, 0, 0]])  # (nf, nloc)
-    ng = build_neighbor_graph(coord, atype, None, 2.0)
-    ng2 = attach_angles(ng, a_rcut=1.0)
-    ei = np.asarray(ng2.edge_index)
-    ev = np.asarray(ng2.edge_vec)
-    em = np.asarray(ng2.edge_mask)
-    ai = np.asarray(ng2.angle_index)
-    am = np.asarray(ng2.angle_mask)
-    for p in range(am.shape[0]):
-        if not am[p]:
-            continue
-        q, k = int(ai[0, p]), int(ai[1, p])
-        # both referenced edges must be valid and within a_rcut
-        assert em[q] and em[k]
-        assert np.linalg.norm(ev[q]) < 1.0
-        assert np.linalg.norm(ev[k]) < 1.0
-        # both referenced edges must share the same center (dst)
-        assert ei[1, q] == ei[1, k]
+    graph = build_neighbor_graph(coord, np.array([[0, 0, 0]]), None, 2.0)
+    assert graph.angle_index is None and graph.angle_mask is None
+    result = attach_angles(graph, a_rcut=1.0)
+    np.testing.assert_array_equal(result.edge_index, graph.edge_index)
+    np.testing.assert_array_equal(result.edge_mask, graph.edge_mask)
+    np.testing.assert_array_equal(result.edge_vec, graph.edge_vec)
+    assert result.angle_index.shape == (2, result.angle_mask.size)
+    assert result.angle_mask.any()
+    pairs = result.angle_index[:, result.angle_mask]
+    assert result.edge_mask[pairs].all()
+    assert (np.linalg.norm(result.edge_vec[pairs], axis=-1) < 1.0).all()
+    assert (result.edge_index[1, pairs] == 0).all()
 
 
 def test_attach_angles_with_layout():

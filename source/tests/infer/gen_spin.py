@@ -30,8 +30,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     reuse_pt2,
     write_expected_ref,
 )
@@ -42,7 +41,7 @@ def _build_yaml(yaml_path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -107,7 +106,7 @@ def _build_dpa3_mpi_yaml(yaml_path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -174,7 +173,7 @@ def _build_dpa3_single_yaml(yaml_path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -232,6 +231,8 @@ def main(*, dpa3_only=False, reuse_model_devi=False):
     if dpa3_only and reuse_model_devi:
         raise ValueError("dpa3_only and reuse_model_devi are mutually exclusive")
 
+    prepare_runtime()
+
     from deepmd.entrypoints.convert_backend import (
         convert_backend,
     )
@@ -265,8 +266,6 @@ def main(*, dpa3_only=False, reuse_model_devi=False):
                     f"first; missing {required}"
                 )
 
-    ensure_inductor_compiler()
-
     # ---- 1. Build .yamls if they don't exist ----
     if not dpa3_only:
         if not os.path.exists(yaml_path):
@@ -289,11 +288,9 @@ def main(*, dpa3_only=False, reuse_model_devi=False):
     # Import deepmd.pt to register the backend (needed for convert_backend)
     import deepmd.pt  # noqa: F401
 
-    load_custom_ops()
-
     if not dpa3_only:
         if reuse_model_devi:
-            from deepmd.dpmodel.utils.serialization import (
+            from deepmd.dpmodel.serialization import (
                 load_dp_model,
             )
 

@@ -14,10 +14,13 @@ from packaging.version import (
     Version,
 )
 
-from deepmd.dpmodel.utils.env_mat import (
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     LayerNorm,
     NativeLayer,
@@ -76,9 +79,6 @@ from deepmd.tf.utils.type_embed import (
 )
 from deepmd.tf.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -761,10 +761,9 @@ class DescrptSeAtten(DescrptSeA):
                 inputs_i = tf.where(
                     tf.cast(mask, tf.bool),
                     inputs_i,
-                    # (nframes * nloc, 1) -> (nframes * nloc, ndescrpt)
-                    tf.tile(
-                        tf.reshape(self.avg_looked_up, [-1, 1]), [1, self.ndescrpt]
-                    ),
+                    # An excluded neighbor has the same normalized environment
+                    # as an empty slot, including its angular components.
+                    tf.nn.embedding_lookup(-self.t_avg / self.t_std, self.atype_nloc),
                 )
                 #  (nframes, nloc, nnei)
                 self.recovered_switch *= tf.reshape(

@@ -26,16 +26,16 @@ from deepmd.dpmodel import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pt.model.task.sezm_ener import (
     SeZMEnergyFittingNet,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
 )

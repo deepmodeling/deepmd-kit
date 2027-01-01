@@ -1,40 +1,36 @@
-# Install Node.js interface
+# Install the Node.js interface
 
-DeePMD-kit has an inference interface for Node.js, the most common programming language in the world, via a wrapper of the header-only C++ interface created by SWIG.
+The Node.js interface uses the header-only C++ wrapper of the DeePMD-kit C API.
 
 ## Install from npm
 
 ```sh
-npm i deepmd-kit
-# Or if you want to install globally
-npm i -g deepmd-kit
+npm install deepmd-kit
 ```
 
 ## Build from source
 
-Before building DeePMD-kit, install [Node.js](https://nodejs.org/), [SWIG](https://www.swig.org) (v4.1.0 for Node.js v12-v18 support), and [node-gyp](https://github.com/nodejs/node-gyp) globally.
+Install [Node.js](https://nodejs.org/), [SWIG](https://www.swig.org) with support for your Node.js version, and [node-gyp](https://github.com/nodejs/node-gyp). Set `NODEJS_INCLUDE_DIRS` to the directory containing `node.h`. Set `CMAKE_CXX_STANDARD` if the Node.js headers require a newer C++ standard than the configured build.
 
-When using CMake to [build DeePMD-kit from source](./install-from-source.md), set argument `BUILD_NODEJS_IF=ON` and `NODEJS_INCLUDE_DIRS=/path/to/nodejs/include` (the path to the include directory of Node.js):
+From the repository root, add the Node.js interface to a [configured C++ build](./install-from-source.md). This example uses `build` as the build directory and `deepmd_root` as the SDK installation prefix.
 
 ```sh
-cmake -D BUILD_NODEJS_IF=ON \
-    -D NODEJS_INCLUDE_DIRS=/path/to/nodejs/include \
-    .. # and other arguments
-make
-make install
+cmake -S source -B build -DBUILD_NODEJS_IF=ON \
+    -DNODEJS_INCLUDE_DIRS=/path/to/node/include/node
+cmake --build build
+cmake --install build --component sdk --prefix "$deepmd_root"
 ```
 
-After installing DeePMD-kit, two files, `bind.gyp` and `deepmdJAVASCRIPT_wrap.cxx` will be generated in `$deepmd_source_dir/source/nodejs`.
+To use an existing C API installation, pass `-DDEEPMD_C_ROOT=/path/to/prefix` when configuring the build. The Node.js package uses that installation's headers and library.
 
-Go to this directory, and install the Node.js package globally:
+The generated npm package is in `build/nodejs/package`. To work in `source/nodejs` instead, copy `binding.gyp` and `deepmdJAVASCRIPT_wrap.cxx` from the generated package into that directory. Run the following commands in the chosen package directory.
 
 ```sh
-cd $deepmd_source_dir/source/nodejs
-npm i
+npm install
 npm link
 ```
 
-The `deepmd-kit` package should be globally available in Node.js environments:
+In your application directory, run `npm link deepmd-kit` and load the package.
 
 ```js
 const deepmd = require("deepmd-kit");

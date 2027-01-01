@@ -10,7 +10,7 @@ from deepmd.dpmodel.entrypoints.compress_common import (
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
     save_dp_model,
 )

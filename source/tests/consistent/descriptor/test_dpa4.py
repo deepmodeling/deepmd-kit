@@ -5,15 +5,12 @@ from typing import (
     ClassVar,
 )
 
-import numpy as np
+import pytest
 from dargs import (
     Argument,
 )
 
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4DP
-from deepmd.env import (
-    GLOBAL_NP_FLOAT_PRECISION,
-)
 from deepmd.utils.argcheck import (
     descrpt_se_zm_args,
 )
@@ -24,7 +21,6 @@ from ..common import (
     INSTALLED_PT,
     INSTALLED_PT_EXPT,
     INSTALLED_TF2,
-    CommonTest,
     parameterized_cases,
 )
 from .common import (
@@ -54,6 +50,24 @@ else:
 
 # not implemented
 DescrptDPA4TF = None
+
+
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        impl
+        for impl in (DescrptDPA4PT, DescrptDPA4JAX, DescrptDPA4TF2)
+        if impl is not None
+    ],
+)
+def test_unsupported_descriptor_options(descriptor: type) -> None:
+    """Backends without the corresponding architecture reject active options."""
+    for option in (
+        {"env_seed_embed_dim": 32},
+        {"use_element_prior": True},
+    ):
+        with pytest.raises(NotImplementedError, match="pt_expt"):
+            descriptor(rcut=4.0, sel=8, ntypes=2, type_map=["O", "H"], **option)
 
 
 DPA4_CASE_FIELDS = (
@@ -126,7 +140,28 @@ DPA4_CURATED_CASES = (
 
 
 @parameterized_cases(*DPA4_CURATED_CASES)
-class TestDPA4(CommonTest, DescriptorTest, unittest.TestCase):
+class TestDPA4(DescriptorTest, unittest.TestCase):
+    mixed_types = True
+    skip_dp = False
+    skip_tf = True
+    skip_tf2 = not INSTALLED_TF2 or DescrptDPA4TF2 is None
+    skip_jax = not INSTALLED_JAX or DescrptDPA4JAX is None
+    skip_pd = True
+    skip_pt_expt = not INSTALLED_PT_EXPT
+    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
+    tf_class = DescrptDPA4TF
+    tf2_class = DescrptDPA4TF2
+    dp_class = DescrptDPA4DP
+    pt_class = DescrptDPA4PT
+    pt_expt_class = DescrptDPA4PTExpt
+    jax_class = DescrptDPA4JAX
+    pd_class = None
+    array_api_strict_class = DescrptDPA4Strict
+    args: ClassVar[list] = [
+        *descrpt_se_zm_args(),
+        Argument("ntypes", int, optional=False),
+    ]
+
     @property
     def data(self) -> dict:
         (
@@ -165,149 +200,5 @@ class TestDPA4(CommonTest, DescriptorTest, unittest.TestCase):
             "seed": 20251208,
         }
 
-    @property
-    def skip_pt(self) -> bool:
-        return CommonTest.skip_pt
-
-    skip_dp = False
-    skip_tf = True
-    skip_tf2 = not INSTALLED_TF2 or DescrptDPA4TF2 is None
-    skip_jax = not INSTALLED_JAX or DescrptDPA4JAX is None
-    skip_pd = True
-    skip_pt_expt = not INSTALLED_PT_EXPT
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-
-    tf_class = DescrptDPA4TF
-    tf2_class = DescrptDPA4TF2
-    dp_class = DescrptDPA4DP
-    pt_class = DescrptDPA4PT
-    pt_expt_class = DescrptDPA4PTExpt
-    jax_class = DescrptDPA4JAX
-    pd_class = None
-    array_api_strict_class = DescrptDPA4Strict
-    args: ClassVar[list] = [
-        *descrpt_se_zm_args(),
-        Argument("ntypes", int, optional=False),
-    ]
-
-    def setUp(self) -> None:
-        CommonTest.setUp(self)
-
-        self.ntypes = 2
-        self.coords = np.array(
-            [
-                12.83,
-                2.56,
-                2.18,
-                12.09,
-                2.87,
-                2.74,
-                00.25,
-                3.32,
-                1.68,
-                3.36,
-                3.00,
-                1.81,
-                3.51,
-                2.51,
-                2.60,
-                4.27,
-                3.22,
-                1.56,
-            ],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        )
-        self.atype = np.array([0, 1, 1, 0, 1, 1], dtype=np.int32)
-        self.box = np.array(
-            [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        )
-        self.natoms = np.array([6, 6, 2, 4], dtype=np.int32)
-
     def build_tf(self, obj: Any, suffix: str) -> tuple[list, dict]:
         raise NotImplementedError("DPA4 is not implemented in TensorFlow")
-
-    def eval_dp(self, dp_obj: Any) -> Any:
-        return self.eval_dp_descriptor(
-            dp_obj,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-            mixed_types=True,
-        )
-
-    def eval_pt(self, pt_obj: Any) -> Any:
-        return self.eval_pt_descriptor(
-            pt_obj,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-            mixed_types=True,
-        )
-
-    def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
-        return self.eval_pt_expt_descriptor(
-            pt_expt_obj,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-            mixed_types=True,
-        )
-
-    def eval_tf2(self, tf2_obj: Any) -> Any:
-        return self.eval_tf2_descriptor(
-            tf2_obj,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-            mixed_types=True,
-        )
-
-    def eval_jax(self, jax_obj: Any) -> Any:
-        return self.eval_jax_descriptor(
-            jax_obj,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-            mixed_types=True,
-        )
-
-    def eval_array_api_strict(self, array_api_strict_obj: Any) -> Any:
-        return self.eval_array_api_strict_descriptor(
-            array_api_strict_obj,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-            mixed_types=True,
-        )
-
-    def extract_ret(self, ret: Any, backend) -> tuple[np.ndarray, ...]:
-        return (ret[0],)
-
-    @property
-    def rtol(self) -> float:
-        """Relative tolerance for comparing the return value."""
-        precision = self.param[0]
-        if precision == "float64":
-            return 1e-10
-        elif precision == "float32":
-            return 1e-4
-        else:
-            raise ValueError(f"Unknown precision: {precision}")
-
-    @property
-    def atol(self) -> float:
-        """Absolute tolerance for comparing the return value."""
-        precision = self.param[0]
-        if precision == "float64":
-            return 1e-10
-        elif precision == "float32":
-            return 1e-4
-        else:
-            raise ValueError(f"Unknown precision: {precision}")

@@ -32,11 +32,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_einsum,
 )
-from deepmd.dpmodel.utils.lebedev import (
+from deepmd.dpmodel.math.lebedev import (
     LEBEDEV_PRECISION_TO_NPOINTS,
     load_lebedev_rule,
 )
-from deepmd.dpmodel.utils.spherical_harmonics import (
+from deepmd.dpmodel.math.spherical_harmonics import (
     real_spherical_harmonics,
 )
 from deepmd.utils.version import (

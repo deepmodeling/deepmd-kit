@@ -13,7 +13,7 @@ from deepmd.pt_expt.fitting import (
 from deepmd.pt_expt.model import (
     EnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 

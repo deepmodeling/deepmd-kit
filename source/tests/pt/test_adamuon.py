@@ -3,15 +3,7 @@
 
 import unittest
 
-# NOTE: avoid torch thread reconfiguration errors during import.
 import torch
-
-torch_set_num_interop_threads = getattr(torch, "set_num_interop_threads", None)
-torch_set_num_threads = getattr(torch, "set_num_threads", None)
-if torch_set_num_interop_threads is not None:
-    torch.set_num_interop_threads = lambda *args, **kwargs: None  # type: ignore[assignment]
-if torch_set_num_threads is not None:
-    torch.set_num_threads = lambda *args, **kwargs: None  # type: ignore[assignment]
 
 from deepmd.pt.optimizer.adamuon import (
     AdaMuonOptimizer,

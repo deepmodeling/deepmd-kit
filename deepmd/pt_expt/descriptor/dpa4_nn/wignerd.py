@@ -3,9 +3,8 @@
 
 The dpmodel :class:`WignerDCalculator` is array-API only and evaluates the
 degree ``l >= 2`` monomial design matrices through the dense power-table chain.
-This wrapper injects the reference pt inference fast path around the two
-monomial hot paths -- the shared ``l >= 3`` kernel and the ``l = 2`` degree-4
-contraction -- mirroring ``deepmd.pt.model.descriptor.sezm_nn.wignerd``.
+The accelerated path covers the shared ``l >= 3`` kernel and the
+``l = 2`` degree-4 contraction.
 
 The monomial operator is supplied by the selected Triton or cuTile inference
 backend. It runs only during inference (``not self.training``) on CUDA; training
@@ -42,6 +41,9 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     use_cutile_infer,
+)
+from deepmd.pt_expt.runtime.precision import (
+    supports_block_kernels,
 )
 
 # Prefix under which the low-order polynomial kernels are held as buffers of
@@ -186,6 +188,7 @@ class WignerDCalculator(WignerDCalculatorDP):
             and edge_quaternion.is_cuda
             and not self.training
             and (self._use_triton_monomials or self._use_cutile_monomials)
+            and supports_block_kernels(self.training)
         ):
             if self._use_cutile_monomials:
                 from deepmd.pt_expt.kernels.cutile.sezm.wigner_monomials import (
@@ -213,6 +216,7 @@ class WignerDCalculator(WignerDCalculatorDP):
             and edge_quaternion.is_cuda
             and not self.training
             and (self._use_triton_monomials or self._use_cutile_monomials)
+            and supports_block_kernels(self.training)
         ):
             if self._use_cutile_monomials:
                 from deepmd.pt_expt.kernels.cutile.sezm.wigner_monomials import (

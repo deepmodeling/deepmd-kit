@@ -15,6 +15,7 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -28,8 +29,12 @@ from sklearn.preprocessing import (
 
 from dpa_adapt.data.loader import (
     _get_source,
-    _resolve_label_key,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
 
 _LOG = logging.getLogger("dpa_adapt.cv")
 
@@ -126,88 +131,97 @@ def _build_sklearn_head(predictor_type: str, seed: int = 42) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def _load_system_labels(system: Any, label_key: str) -> np.ndarray:
-    """Load labels for a single system, shape (n_frames, ...)."""
-    resolved = _resolve_label_key(label_key)
-    return np.asarray(system.data[resolved])
+def _resolve_groups(systems: list, group_by: str | list[str]) -> list[str]:
+    """Validate explicit groups or derive them from system formulas."""
+    n = len(systems)
+    if isinstance(group_by, str) and group_by == "formula":
+        groups = _formula_to_group(systems)
+    elif isinstance(group_by, (list, tuple)):
+        if len(group_by) != n:
+            raise ValueError(
+                f"group_by list length ({len(group_by)}) must match systems ({n})."
+            )
+        groups = list(group_by)
+    else:
+        raise ValueError(
+            f"group_by must be 'formula' or a list of strings; got {group_by!r}."
+        )
+    return groups
 
 
-def _assemble_from_per_system_cache(
-    systems: list,
-    groups: list[str],
-    selected_groups: set[str],
-    label_key: str,
-    granularity: str,
-    pretrained: str,
-    model_branch: str | None,
-    pooling: str,
-    type_map: list[str] | tuple[str, ...] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build X, y for systems whose group is in *selected_groups*.
-
-    Reads one system's descriptors at a time from the per-system cache.
-    Peak memory is proportional to the fold, not the full dataset.
-
-    Parameters
-    ----------
-    systems : list[dpdata.System]
-        All systems (same order as *groups*).
-    groups : list[str]
-        Group label per system.
-    selected_groups : set[str]
-        Which groups to include.
-    label_key : str
-        Label key in system data (e.g. ``"energies"``).
-    granularity : str
-        ``"frame"`` or ``"composition"``.
-    pretrained : str
-        Path to the pretrained model checkpoint.
-    model_branch : str or None
-        Model branch name for descriptor extraction.
-    pooling : str
-        Pooling strategy for descriptor aggregation.
-    type_map : list[str] or tuple[str, ...] or None
-        Optional type map for the system.
-
-    Returns
-    -------
-    X : np.ndarray
-    y : np.ndarray (1D)
-    """
+def _fold_reader(
+    systems: list, groups: list[str], label_key: str, granularity: str, model: Any
+) -> Callable[[set[str]], tuple[np.ndarray, np.ndarray]]:
+    """Pool compositions once or read frame descriptors on demand."""
     from dpa_adapt.data.desc_cache import (
         get_per_system_descriptor,
     )
+    from dpa_adapt.finetuner import (
+        _load_labels,
+    )
 
-    X_list, y_list = [], []
-
-    for system, grp in zip(systems, groups, strict=True):
-        if grp not in selected_groups:
-            continue
+    def read(system: Any) -> tuple[np.ndarray, np.ndarray]:
         desc = get_per_system_descriptor(
             system,
-            pretrained=pretrained,
-            model_branch=model_branch,
-            pooling=pooling,
-            type_map=type_map,
-        )  # (n_frames, feat_dim)
-        lab = _load_system_labels(system, label_key)  # (n_frames, ...)
+            pretrained=model.pretrained,
+            model_branch=model.model_branch,
+            pooling=model.pooling,
+            type_map=getattr(model, "type_map", None),
+        )
+        labels = _load_labels([system], label_key)
+        if labels.shape not in ((len(desc),), (len(desc), 1)):
+            raise ValueError(
+                f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
+            )
+        return desc, labels.ravel().astype(np.float64, copy=False)
+
+    pooled = {}
+    if granularity == "composition":
+        for group, indices in _group_indices(groups).items():
+            features, target, count = 0, 0, 0
+            for index in indices:
+                x, y = read(systems[index])
+                features = features + x.sum(axis=0, keepdims=True)
+                target += y.sum()
+                count += len(x)
+            pooled[group] = (features / count, np.array([target / count]))
+
+    def assemble(selected: set[str]) -> tuple[np.ndarray, np.ndarray]:
         if granularity == "composition":
-            desc = desc.mean(axis=0, keepdims=True)
-            lab = lab.mean(axis=0, keepdims=True)
-        X_list.append(desc)
-        y_list.append(lab)
+            rows = [pooled[group] for group in sorted(selected)]
+        else:
+            rows = [
+                read(system)
+                for system, group in zip(systems, groups, strict=True)
+                if group in selected
+            ]
+        x, y = zip(*rows, strict=True)
+        return np.concatenate(x), np.concatenate(y)
 
-    if not X_list:
-        return np.empty((0, 0)), np.empty((0,))
-
-    X = np.concatenate(X_list, axis=0)
-    y = np.concatenate(y_list, axis=0).ravel()
-    return X, y
+    return assemble
 
 
 # ---------------------------------------------------------------------------
 # train_test_split
 # ---------------------------------------------------------------------------
+
+
+def _match_manifest(
+    manifest: str, groups: list[str]
+) -> tuple[list[set[str]], set[str]]:
+    """Validate the manifest before restricting it to available systems."""
+    folds, test = _build_fold_groups(manifest)
+    if not folds:
+        raise ValueError("Manifest contains no non-empty folds.")
+    available = set(groups)
+    return [fold & available for fold in folds], test & available
+
+
+def _require_split(train: list | set, valid: list | set) -> None:
+    if not train or not valid:
+        raise ValueError(
+            "The manifest must select both training and validation systems."
+        )
 
 
 def train_test_split(
@@ -247,23 +261,20 @@ def train_test_split(
     """
     n = len(systems)
     if n == 0:
-        return [], [], []
+        raise ValueError("At least one system is required.")
 
-    # --- manifest path ---
     if manifest is not None:
-        folds, test_formulas = _build_fold_groups(manifest)
-        if not folds:
-            raise ValueError("Manifest contains no non-empty folds.")
-
+        grp = _formula_to_group(systems)
+        folds, test_formulas = _match_manifest(manifest, grp)
         valid_formulas = folds[-1]
         train_formulas: set[str] = set()
         for f in folds[:-1]:
             train_formulas.update(f)
 
-        grp = _formula_to_group(systems)
         train = [s for s, g in zip(systems, grp, strict=True) if g in train_formulas]
         valid = [s for s, g in zip(systems, grp, strict=True) if g in valid_formulas]
         test = [s for s, g in zip(systems, grp, strict=True) if g in test_formulas]
+        _require_split(train, valid)
         return train, valid, test
 
     # --- group_by ---
@@ -273,18 +284,7 @@ def train_test_split(
             "to ensure leak-proof splitting."
         )
 
-    if isinstance(group_by, str) and group_by == "formula":
-        groups = _formula_to_group(systems)
-    elif isinstance(group_by, (list, tuple)):
-        if len(group_by) != n:
-            raise ValueError(
-                f"group_by list length ({len(group_by)}) must match systems ({n})."
-            )
-        groups = list(group_by)
-    else:
-        raise ValueError(
-            f"group_by must be 'formula' or a list of strings; got {group_by!r}."
-        )
+    groups = _resolve_groups(systems, group_by)
 
     unique_groups = sorted(set(groups))
     n_groups = len(unique_groups)
@@ -295,9 +295,13 @@ def train_test_split(
     perm = rng.permutation(n_groups)
     shuffled = [unique_groups[i] for i in perm]
 
+    if not (0 < test_size < 1 and 0 < valid_size < 1):
+        raise ValueError("test_size and valid_size must be between 0 and 1.")
     n_test = max(1, int(np.ceil(n_groups * test_size)))
     n_valid = max(1, int(np.ceil((n_groups - n_test) * valid_size)))
 
+    if n_test + n_valid >= n_groups:
+        raise ValueError("The requested split leaves no training groups.")
     test_groups = set(shuffled[:n_test])
     valid_groups = set(shuffled[n_test : n_test + n_valid])
     train_groups = set(shuffled[n_test + n_valid :])
@@ -354,11 +358,11 @@ def cross_validate(
     group_by : str or list[str] or None
         ``"formula"`` (default) — extract formula from system path.
         ``list[str]`` — explicit groups.
-        ``None`` — no grouping (random split; not recommended for small data).
+        ``None`` — treat each system as a separate group.
     granularity : str
         ``"frame"`` (default) — one prediction per frame.
-        ``"composition"`` — mean-pool descriptors and labels per formula,
-        yielding one prediction per independent sample.
+        ``"composition"`` — average descriptors and labels over all frames in
+        each group selected by ``group_by``, yielding one prediction per group.
     allow_expensive_cv : bool
         Must be ``True`` to run k-fold CV on a training paradigm.  Ignored
         for ``frozen_sklearn``.
@@ -390,23 +394,22 @@ def cross_validate(
             f"granularity must be 'frame' or 'composition'; got {granularity!r}."
         )
 
-    # ---- resolve groups ----
-    if group_by is None:
-        groups = [f"sys_{i}" for i in range(len(systems))]
-    elif isinstance(group_by, str) and group_by == "formula":
-        groups = _formula_to_group(systems)
-    elif isinstance(group_by, (list, tuple)):
-        if len(group_by) != len(systems):
-            raise ValueError(
-                f"group_by list length ({len(group_by)}) must match "
-                f"systems ({len(systems)})."
-            )
-        groups = list(group_by)
-    else:
-        raise ValueError(f"Invalid group_by: {group_by!r}")
+    groups = (
+        [f"sys_{i}" for i in range(len(systems))]
+        if group_by is None
+        else _resolve_groups(systems, group_by)
+    )
 
-    gmap = _group_indices(groups)
-    unique_groups = sorted(gmap.keys())
+    if manifest is not None:
+        manifest_folds, _ = _match_manifest(manifest, groups)
+        participating = set().union(*manifest_folds)
+        systems = [
+            system
+            for system, group in zip(systems, groups, strict=True)
+            if group in participating
+        ]
+        groups = [group for group in groups if group in participating]
+    unique_groups = sorted(set(groups))
     n_groups = len(unique_groups)
 
     # ---- resolve cv ----
@@ -439,31 +442,17 @@ def cross_validate(
     fold_assignments: list[tuple[set[str], set[str]]] = []
 
     if manifest is not None:
-        # Deterministic folds from split_manifest.json.
-        # Each part is a validation fold; test formulas are excluded.
-        manifest_folds, test_formulas = _build_fold_groups(manifest)
-        if not manifest_folds:
-            raise ValueError("Manifest contains no non-empty folds.")
-
-        # Exclude test formulas from CV
-        if test_formulas:
-            _LOG.info(
-                "Excluding %d test formula(s) from cross_validate: %s",
-                len(test_formulas),
-                sorted(test_formulas)[:10],
-            )
-
-        for fi, fold_formulas in enumerate(manifest_folds):
-            val_groups = set(fold_formulas)
-            train_groups: set[str] = set()
-            for fj, other in enumerate(manifest_folds):
-                if fj != fi:
-                    train_groups.update(other)
-            if val_groups and train_groups:
-                fold_assignments.append((train_groups, val_groups))
+        for val_groups in manifest_folds:
+            train_groups = participating - val_groups
+            _require_split(train_groups, val_groups)
+            fold_assignments.append((train_groups, val_groups))
     else:
         # Deterministic GroupKFold: sort groups, split by index (no shuffle).
         # Reproducible given the same set of systems and groups.
+        if n_groups < max(2, n_splits):
+            raise ValueError(
+                f"Need at least {max(2, n_splits)} groups for cv={cv!r}, got {n_groups}."
+            )
         groups_sorted = list(unique_groups)  # already sorted from dict keys
 
         if n_splits == 1:
@@ -483,6 +472,7 @@ def cross_validate(
     # ---- ensure per-system descriptor cache (once, lazy) ----
     # This reuses existing desc_mean.npy when present, extracts only missing
     # systems one-by-one.  Peak memory is one system's descriptors at a time.
+    assemble = None
     if is_cheap:
         from dpa_adapt.finetuner import (
             ensure_per_system_cache,
@@ -496,34 +486,16 @@ def cross_validate(
             type_map=getattr(model, "type_map", None),
         )
 
+        assemble = _fold_reader(systems, groups, label_key, granularity, model)
+
     # ---- per-fold loop (reads per-system cache on demand) ----
     train_mae_list, test_mae_list = [], []
     test_rmse_list, test_r2_list = [], []
 
     for train_groups, val_groups in fold_assignments:
-        if is_cheap:
-            Xtr, ytr = _assemble_from_per_system_cache(
-                systems,
-                groups,
-                train_groups,
-                label_key,
-                granularity,
-                pretrained=model.pretrained,
-                model_branch=model.model_branch,
-                pooling=model.pooling,
-                type_map=getattr(model, "type_map", None),
-            )
-            Xva, yva = _assemble_from_per_system_cache(
-                systems,
-                groups,
-                val_groups,
-                label_key,
-                granularity,
-                pretrained=model.pretrained,
-                model_branch=model.model_branch,
-                pooling=model.pooling,
-                type_map=getattr(model, "type_map", None),
-            )
+        if assemble is not None:
+            Xtr, ytr = assemble(train_groups)
+            Xva, yva = assemble(val_groups)
             if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
                 continue
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
-from deepmd.utils.batch_size import (
+from deepmd.infer.batch_size import (
     AutoBatchSize,
     RetrySignal,
 )

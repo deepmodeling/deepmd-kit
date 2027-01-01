@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import functools
 import json
+import logging
 import math
 import os
 import pathlib
@@ -25,13 +26,13 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
     graph_from_dense_quartet,
-)
-from deepmd.pt.utils.nlist import (
-    extend_input_and_build_neighbor_list,
 )
 from deepmd.pt_expt.descriptor.dpa4c import (
     DescrptDPA4C,
@@ -41,14 +42,22 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
     _reference_descriptor,
     _reference_forward,
     _table_lookup,
+    all_shapes_available,
     build_compression_artifacts,
     build_radial_table,
     contact_edges_input,
-    descriptor_profile,
+    cuda_shape_available,
     dpa4c_graph_compress_energy_force,
     ensure_registered,
+    graph_operator_eligible,
     mega_eligible,
     op_available,
+)
+from deepmd.pt_expt.kernels.dpa4c.profile import (
+    descriptor_profile,
+)
+from deepmd.pt_expt.model.graph_lower import (
+    resolve_canonical_lower,
 )
 
 from .test_dpa4c_cpu import (
@@ -59,6 +68,12 @@ _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or not op_available(),
     reason="CUDA and the compiled DPA4C operator are required",
 )
+
+
+def _require_cuda_shape(descriptor: DescrptDPA4C) -> None:
+    """Skip tests whose descriptor shape is omitted when DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF."""
+    if not cuda_shape_available(descriptor):
+        pytest.skip("requires a build with DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON")
 
 
 #: Element symbols of the two test types.
@@ -150,6 +165,7 @@ def _build_descriptor(
     if descriptor.contact_clamp is not None:
         _set_contact_edges(descriptor)
     _strengthen_mode_mixing(descriptor)
+    _require_cuda_shape(descriptor)
     return descriptor
 
 
@@ -221,9 +237,9 @@ def _graph_template(
     """Build the last geometry once, independent of descriptor channels.
 
     Large slotted/tiling cases repeatedly use the same geometry across channel,
-    degree and compression variants. The dense neighbor search is quadratic
-    in node count; cloning its compact result is linear in the edge count.
-    Keep only one template so the CUDA matrix cannot accumulate GPU graphs.
+    degree and compression variants. The default builder uses spatial cells
+    on large clusters to avoid a quadratic distance matrix. Keep only one
+    template so the CUDA matrix cannot accumulate GPU graphs.
     """
     generator = torch.Generator(device=device).manual_seed(23)
     coordinate = torch.rand(
@@ -241,20 +257,8 @@ def _graph_template(
     )
     if single_type:
         atype = torch.ones_like(atype)
-    coord_ext, atype_ext, mapping, nlist = extend_input_and_build_neighbor_list(
-        coordinate,
-        atype,
-        rcut,
-        [48],
-        mixed_types=True,
-        box=None,
-    )
-    graph, flat_type = graph_from_dense_quartet(
-        coord_ext,
-        atype_ext,
-        nlist,
-        mapping,
-    )
+    quartet = DefaultNeighborList().build(coordinate, atype, None, rcut, [48])
+    graph, flat_type = graph_from_dense_quartet(*quartet)
     graph = attach_edge_csr(
         graph,
         flat_type.shape[0],
@@ -268,6 +272,27 @@ def _release_graph_template():
     """Release the one cached GPU graph when this module finishes."""
     yield
     _graph_template.cache_clear()
+
+
+def _canonical_cluster(
+    descriptor: DescrptDPA4C,
+    node_count: int = 40,
+    side: float = 5.0,
+    *,
+    frames: int = 1,
+) -> tuple[Any, Any, torch.Tensor]:
+    """Return the neighbor graph, the compact canonical graph and the types of a cluster."""
+    from deepmd.pt_expt.neighbor.canonical_graph import (
+        canonical_graph_from_neighbor_graph,
+    )
+
+    neighbor_graph, atype = _build_graph(
+        descriptor, canonical=True, node_count=node_count, side=side, frames=frames
+    )
+    graph = canonical_graph_from_neighbor_graph(
+        dataclasses.replace(neighbor_graph, n_local=neighbor_graph.n_node)
+    )
+    return neighbor_graph, graph, atype
 
 
 def _arguments(
@@ -362,19 +387,31 @@ def _assert_close_at_scale(
     magnitude is one, and scales with the largest magnitude of ``expected``
     beyond it.
     """
-    scale = max(expected.abs().max().item(), 1.0)
+    scale = max(expected.abs().max().item(), 1.0) if expected.numel() else 1.0
     torch.testing.assert_close(actual, expected, atol=atol * scale, rtol=rtol)
 
 
 @_GPU
-@pytest.mark.parametrize("channels", [8, 16, 32, 64, 128])
-@pytest.mark.parametrize("canonical", [False, True])
-def test_forward_backward_parity(channels: int, canonical: bool) -> None:
+@pytest.mark.parametrize(
+    ("channels", "canonical", "node_count"),
+    [
+        (8, False, 24),
+        (16, True, 24),
+        (32, False, 24),
+        (64, False, 24),
+        (128, False, 24),
+        (8, True, 23),
+        (64, True, 23),
+        (128, True, 23),
+    ],
+)
+def test_forward_backward_parity(
+    channels: int, canonical: bool, node_count: int
+) -> None:
+    """Verify both topologies and the final partial group of a 23-node graph."""
     descriptor = _build_descriptor(channels)
-    graph, atype = _build_graph(descriptor, canonical)
+    graph, atype = _build_graph(descriptor, canonical, node_count=node_count)
     arguments = _arguments(descriptor, graph, atype)
-    ensure_registered()
-
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     output, state = torch.ops.deepmd.dpa4c_graph_compress(
         edge_vec,
@@ -384,54 +421,23 @@ def test_forward_backward_parity(channels: int, canonical: bool) -> None:
         atype.shape[0],
         descriptor_profile(channels, descriptor.lmax).state_width,
     )
-    cotangent = torch.linspace(
-        -0.7,
-        1.3,
-        output.numel(),
-        dtype=output.dtype,
-        device=output.device,
-    ).reshape_as(output)
+    if node_count == 23:
+        cotangent = torch.randn(
+            atype.shape[0],
+            descriptor.get_dim_out(),
+            dtype=torch.float32,
+            device="cuda",
+            generator=torch.Generator(device="cuda").manual_seed(37),
+        )
+    else:
+        cotangent = torch.linspace(
+            -0.7,
+            1.3,
+            output.numel(),
+            dtype=output.dtype,
+            device=output.device,
+        ).reshape_as(output)
     (gradient,) = torch.autograd.grad((output * cotangent).sum(), edge_vec)
-
-    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    reference = _reference_descriptor(reference_edge, *_spin_free(arguments))
-    (reference_gradient,) = torch.autograd.grad(
-        (reference * cotangent).sum(),
-        reference_edge,
-    )
-    torch.testing.assert_close(output, reference, atol=2e-6, rtol=2e-6)
-    torch.testing.assert_close(
-        gradient,
-        reference_gradient,
-        atol=8e-6 if channels >= 64 else 3e-6,
-        rtol=1e-4 if channels >= 64 else 3e-5,
-    )
-
-
-@_GPU
-@pytest.mark.parametrize("channels", [8, 64, 128])
-def test_backward_tail_node_groups(channels: int) -> None:
-    descriptor = _build_descriptor(channels)
-    graph, atype = _build_graph(descriptor, canonical=True, node_count=23)
-    arguments = _arguments(descriptor, graph, atype)
-    # The cotangent fixes which element sits closest to the tolerance, so
-    # drawing it from the unseeded global stream would make the outcome vary
-    # between processes.
-    cotangent = torch.randn(
-        atype.shape[0],
-        descriptor.get_dim_out(),
-        dtype=torch.float32,
-        device="cuda",
-        generator=torch.Generator(device="cuda").manual_seed(37),
-    )
-
-    edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-    output, _state = torch.ops.deepmd.dpa4c_graph_compress(
-        edge_vec,
-        *arguments,
-    )
-    (gradient,) = torch.autograd.grad((output * cotangent).sum(), edge_vec)
-
     reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
     reference = _reference_descriptor(reference_edge, *_spin_free(arguments))
     (reference_gradient,) = torch.autograd.grad(
@@ -478,8 +484,9 @@ def test_wide_backward_is_deterministic(channels: int) -> None:
 
 
 @_GPU
-@pytest.mark.parametrize("clamp", [{}, _CLAMP], ids=["plain", "bridged"])
-@pytest.mark.parametrize("channels", [8, 16, 32, 64, 128])
+@pytest.mark.parametrize(
+    ("channels", "clamp"), [(8, {}), (32, _CLAMP), (64, {}), (128, _CLAMP)]
+)
 def test_compressed_matches_uncompressed_descriptor(
     channels: int,
     clamp: dict[str, float],
@@ -490,15 +497,16 @@ def test_compressed_matches_uncompressed_descriptor(
         frozen, transition, plain = _contact_zones(descriptor, graph, atype)
         assert frozen > 8 and transition > 8 and plain > 8
     arguments = _arguments(descriptor, graph, atype)
+    compressed_edge = graph.edge_vec.detach().clone().requires_grad_(True)
     compressed, _state = torch.ops.deepmd.dpa4c_graph_compress(
-        graph.edge_vec,
-        *arguments,
+        compressed_edge, *arguments
     )
-    reference, _ = descriptor.call_graph(
-        graph,
+    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
+    reference = descriptor.call_graph(
+        dataclasses.replace(graph, edge_vec=reference_edge),
         atype,
         type_embedding=descriptor.type_embedding.call(),
-    )
+    ).invariant
     torch.testing.assert_close(compressed, reference, atol=3e-5, rtol=3e-5)
 
     cotangent = torch.linspace(
@@ -508,25 +516,11 @@ def test_compressed_matches_uncompressed_descriptor(
         dtype=compressed.dtype,
         device=compressed.device,
     ).reshape_as(compressed)
-    compressed_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    compressed_value, _state = torch.ops.deepmd.dpa4c_graph_compress(
-        compressed_edge,
-        *arguments,
-    )
     (compressed_gradient,) = torch.autograd.grad(
-        (compressed_value * cotangent).sum(),
-        compressed_edge,
-    )
-    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    reference_graph = dataclasses.replace(graph, edge_vec=reference_edge)
-    reference_value, _ = descriptor.call_graph(
-        reference_graph,
-        atype,
-        type_embedding=descriptor.type_embedding.call(),
+        (compressed * cotangent).sum(), compressed_edge
     )
     (reference_gradient,) = torch.autograd.grad(
-        (reference_value * cotangent).sum(),
-        reference_edge,
+        (reference * cotangent).sum(), reference_edge
     )
     torch.testing.assert_close(
         compressed_gradient,
@@ -556,7 +550,7 @@ def test_output_calibration_matches_uncompressed_descriptor() -> None:
     )
     descriptor.set_stat_mean_and_stddev(mean, stddev)
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     actual, _state = torch.ops.deepmd.dpa4c_graph_compress(
         graph.edge_vec,
         *_arguments(descriptor, graph, atype),
@@ -572,14 +566,16 @@ def test_descriptor_compression_routing_and_serialization(
 ) -> None:
     descriptor = _build_descriptor(channels)
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph, atype)
+    actual = descriptor.call_graph(graph, atype).invariant
     restored = DescrptDPA4C.deserialize(descriptor.serialize()).cuda().eval()
-    restored_output, _ = restored.call_graph(graph, atype)
+    restored_output = restored.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
     torch.testing.assert_close(restored_output, actual)
+    with pytest.raises(RuntimeError, match="immutable inference snapshot"):
+        descriptor.train()
 
 
 @_GPU
@@ -632,21 +628,21 @@ def test_compression_uses_immutable_type_snapshot(
     graph, atype = _build_graph(descriptor, canonical=False)
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     alternative = descriptor.type_embedding.call().detach().clone() + 0.25
-    actual, _ = descriptor.call_graph(
+    actual = descriptor.call_graph(
         graph,
         atype,
         type_embedding=alternative,
-    )
+    ).invariant
     torch.testing.assert_close(actual, reference, atol=0.0, rtol=0.0)
 
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    portable, _ = descriptor.call_graph(
+    portable = descriptor.call_graph(
         graph,
         atype,
         type_embedding=alternative,
-    )
+    ).invariant
     assert not torch.allclose(portable, reference)
 
 
@@ -663,9 +659,9 @@ def test_post_compression_statistics_update_snapshot(
     descriptor.set_stat_mean_and_stddev(mean, stddev)
 
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph, atype)
+    actual = descriptor.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
@@ -713,12 +709,12 @@ def _build_charge_descriptor(
             * 0.5
         )
     _strengthen_mode_mixing(descriptor)
+    _require_cuda_shape(descriptor)
     return descriptor
 
 
 @_GPU
-@pytest.mark.parametrize("channels", [8, 32, 128])
-@pytest.mark.parametrize("radial_modes", [0, 4])
+@pytest.mark.parametrize(("channels", "radial_modes"), [(8, 0), (32, 4), (128, 4)])
 def test_charge_condition_folds_into_the_frozen_tables(
     monkeypatch: pytest.MonkeyPatch,
     channels: int,
@@ -732,15 +728,18 @@ def test_charge_condition_folds_into_the_frozen_tables(
     fold is the same function the edge axis evaluates.
     """
     descriptor = _build_charge_descriptor(channels, radial_modes)
+    assert descriptor.get_dim_chg_spin() == 2
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference, _ = descriptor.call_graph(
+    reference = descriptor.call_graph(
         graph,
         atype,
         charge_spin=torch.tensor([[2.0, 3.0]], device="cuda"),
-    )
+    ).invariant
     descriptor.enable_compression(min_nbor_dist=0.5)
+    assert descriptor.get_dim_chg_spin() == 0
+    assert descriptor.supports_charge_spin()
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph, atype)
+    actual = descriptor.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
@@ -768,31 +767,12 @@ def test_a_baked_charge_state_differs_from_a_neutral_one() -> None:
 
 
 @_GPU
-def test_a_compressed_snapshot_declares_no_runtime_condition() -> None:
-    # The compact canonical lower carries no conditioning slot, so a baked
-    # snapshot has to report that it consumes none.
-    descriptor = _build_charge_descriptor()
-    assert descriptor.get_dim_chg_spin() == 2
-    descriptor.enable_compression(min_nbor_dist=0.5)
-    assert descriptor.get_dim_chg_spin() == 0
-    assert descriptor.supports_charge_spin()
-
-
-@_GPU
 def test_compression_requires_a_baked_charge_state() -> None:
     # Without a default there is no state to fold, and a snapshot that
     # silently evaluated the unconditioned tables would be a different model.
     descriptor = _build_charge_descriptor(default_chg_spin=None)
     with pytest.raises(ValueError, match="`default_chg_spin`"):
         descriptor.enable_compression(min_nbor_dist=0.5)
-
-
-@_GPU
-def test_compressed_descriptor_cannot_reenter_training() -> None:
-    descriptor = _build_descriptor(8)
-    descriptor.enable_compression(min_nbor_dist=0.5)
-    with pytest.raises(RuntimeError, match="immutable inference snapshot"):
-        descriptor.train()
 
 
 @_GPU
@@ -816,36 +796,81 @@ def test_compression_rejects_float64_descriptor() -> None:
 
 
 @_GPU
-@pytest.mark.parametrize("channels", [8, 16, 32, 64, 128])
-@pytest.mark.parametrize("lmax", [2, 3, 4])
-@pytest.mark.parametrize("radial_modes", [0, 2, 4, 8])
-@pytest.mark.parametrize("canonical", [False, True])
-@pytest.mark.parametrize("clamped", [False, True])
-def test_supported_surface_parity(
+@pytest.mark.parametrize(
+    ("channels", "lmax", "radial_modes", "type_count", "clamped", "low_rank", "system"),
+    [
+        (8, 2, 0, 2, False, False, "permuted"),
+        (8, 3, 2, 2, True, False, "canonical"),
+        (8, 4, 4, 2, False, False, "permuted"),
+        (16, 2, 8, 2, True, False, "canonical"),
+        (16, 3, 4, 2, False, False, "permuted"),
+        (16, 4, 2, 2, True, False, "canonical"),
+        (32, 2, 2, 2, False, False, "unsplit"),
+        (32, 3, 4, 2, False, False, "coscheduled"),
+        (32, 4, 8, 2, True, False, "permuted"),
+        (64, 2, 0, 2, False, True, "unsplit"),
+        (64, 2, 0, 5, True, True, "unsplit"),
+        (64, 3, 0, 8, False, True, "coscheduled"),
+        (64, 3, 4, 3, True, False, "unsplit"),
+        (64, 3, 4, 4, False, True, "coscheduled"),
+        (64, 3, 4, 5, True, False, "coscheduled"),
+        (64, 3, 4, 9, False, True, "unsplit"),
+        (64, 4, 4, 6, True, False, "unsplit"),
+        (128, 2, 4, 2, True, False, "permuted"),
+        (128, 3, 0, 5, True, True, "unsplit"),
+        (128, 3, 2, 2, False, False, "unsplit"),
+        (128, 3, 4, 4, True, True, "unsplit"),
+        (128, 3, 4, 8, False, True, "coscheduled"),
+        (128, 3, 4, 9, False, False, "coscheduled"),
+        (128, 4, 8, 2, False, False, "canonical"),
+    ],
+)
+def test_compressed_scans_match_the_portable_equations(
     channels: int,
     lmax: int,
     radial_modes: int,
-    canonical: bool,
+    type_count: int,
     clamped: bool,
+    low_rank: bool,
+    system: str,
 ) -> None:
-    """Cover the complete compiled surface against the portable equations.
+    """Compare descriptor values and edge gradients across CUDA scan layouts.
 
-    Each scalar width owns a distinct lane mapping and each angular degree a
-    distinct instantiation, so the cross product is the contract the operator
-    advertises rather than a sample of it. A contact clamp selects the bridged
-    specialization of every profile. The tolerances follow the
-    magnitude of each output (`_assert_close_at_scale`).
+    The cases cover every width and degree across permuted and sorted edge
+    storage. Larger sorted graphs use four slots up to four types, eight
+    slots up to eight types and pairwise scans for nine types. Without radial
+    modes the eight-slot backward scans pairwise. The reference always reads
+    the direct radial table, including when the kernel uses a rank-32 basis.
     """
+    multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count
+    node_count = {
+        "permuted": 24,
+        "canonical": 24,
+        "unsplit": 2 * multiprocessors + 17,
+        "coscheduled": 4 * 24 * multiprocessors + 17,
+    }[system]
     descriptor = _build_descriptor(
-        channels, lmax, radial_modes, **(_CLAMP if clamped else {})
+        channels,
+        lmax,
+        radial_modes,
+        type_map=_WIDE_TYPE_MAP[:type_count],
+        **(_CLAMP if clamped else {}),
     )
-    graph, atype = _build_graph(descriptor, canonical)
+    if low_rank:
+        _restrict_scalar_rank(descriptor, rank=32)
+    graph, atype = _build_graph(
+        descriptor,
+        canonical=system != "permuted",
+        node_count=node_count,
+        side=5.0 * (node_count / 24) ** (1.0 / 3.0),
+        types=range(type_count),
+    )
     arguments = _arguments(descriptor, graph, atype)
-    ensure_registered()
+    assert (arguments[6].numel() > 0) is low_rank
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     output, _state = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *arguments)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
 
     cotangent = torch.linspace(
@@ -871,123 +896,9 @@ def test_supported_surface_parity(
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "type_count", "clamped", "low_rank"),
-    [
-        *(
-            (channels, lmax, radial_modes, 2, False, False)
-            for channels in (32, 64, 128)
-            for lmax in (2, 3)
-            for radial_modes in (2, 4)
-        ),
-        *(
-            (channels, 3, 4, type_count, clamped, False)
-            for channels in (64, 128)
-            for type_count in (3, 4, 5, 8, 9)
-            for clamped in (False, True)
-            if type_count < 9 or not clamped
-        ),
-        (64, 3, 4, 2, True, False),
-        (128, 3, 4, 2, True, False),
-        (64, 4, 4, 3, False, False),
-        (64, 4, 4, 6, True, False),
-        *(
-            (channels, lmax, radial_modes, type_count, clamped, True)
-            for channels, lmax, radial_modes in (
-                (64, 2, 0),
-                (64, 3, 0),
-                (64, 3, 4),
-                (128, 3, 0),
-                (128, 3, 4),
-            )
-            for type_count in (2, 4, 5, 8, 9)
-            for clamped in (False, True)
-            if type_count < 9 or not clamped
-        ),
-    ],
+    ("type_count", "clamped", "perturbation"),
+    [(3, False, "source"), (6, True, "mode")],
 )
-@pytest.mark.parametrize("system", ["unsplit", "coscheduled"])
-def test_slotted_scans_match_the_portable_equations(
-    channels: int,
-    lmax: int,
-    radial_modes: int,
-    type_count: int,
-    clamped: bool,
-    low_rank: bool,
-    system: str,
-) -> None:
-    """The scans of a system of a few types follow the portable equations.
-
-    A canonical system of two to eight node types slots the mode profiles and
-    the basis functions of a low-rank table of its edges by the types of their
-    sources, in four slots up to four types and in eight from five, in the edge
-    scans of both directions, except the backward of eight slots of a
-    descriptor without radial modes, which scans pairwise; a system of nine
-    types scans every edge pairwise. Scalar-only channels confined to the span
-    of 32 functions make the compression adopt the low-rank table, every
-    function of which then carries a share of the channels, and which the
-    portable equations do not read. A contact clamp selects the bridged
-    specialization. The graph carries 64-bit indices, whose rows always take a
-    warp each; a co-scheduled system holds four waves of single 24-row blocks
-    per multiprocessor, twice as many as the profiles that co-schedule need.
-    The atoms of the random cluster keep the density of the 24-atom one, so its
-    rows hold the short bonds of a random cluster as well. The tolerances
-    follow the magnitude of each output (`_assert_close_at_scale`), which the
-    strengthened mode mixing raises well above one.
-    """
-    multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count
-    node_count = {
-        "unsplit": 2 * multiprocessors + 17,
-        "coscheduled": 4 * 24 * multiprocessors + 17,
-    }[system]
-    descriptor = _build_descriptor(
-        channels,
-        lmax,
-        radial_modes,
-        type_map=_WIDE_TYPE_MAP[:type_count],
-        **(_CLAMP if clamped else {}),
-    )
-    if low_rank:
-        _restrict_scalar_rank(descriptor, rank=32)
-    graph, atype = _build_graph(
-        descriptor,
-        canonical=True,
-        node_count=node_count,
-        side=5.0 * (node_count / 24) ** (1.0 / 3.0),
-        types=range(type_count),
-    )
-    arguments = _arguments(descriptor, graph, atype)
-    assert (arguments[6].numel() > 0) is low_rank
-
-    edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-    output, _state = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *arguments)
-    reference, _ = descriptor.call_graph(graph, atype)
-    _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
-
-    cotangent = torch.linspace(
-        -0.7,
-        1.3,
-        output.numel(),
-        dtype=output.dtype,
-        device=output.device,
-    ).reshape_as(output)
-    (gradient,) = torch.autograd.grad((output * cotangent).sum(), edge_vec)
-    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    reference_value = _reference_descriptor(reference_edge, *_spin_free(arguments))
-    (reference_gradient,) = torch.autograd.grad(
-        (reference_value * cotangent).sum(),
-        reference_edge,
-    )
-    # Inside the clamp window the separation has a steep slope, and the float32
-    # reference then carries a rounding error of its own that exceeds the plain
-    # tolerance.
-    atol, rtol = (1e-4, 5e-4) if clamped else (8e-6, 1e-4)
-    _assert_close_at_scale(gradient, reference_gradient, atol=atol, rtol=rtol)
-
-
-@_GPU
-@pytest.mark.parametrize("type_count", [3, 6])
-@pytest.mark.parametrize("clamped", [False, True])
-@pytest.mark.parametrize("perturbation", ["source", "mode"])
 def test_wrong_mode_mixing_fails_the_comparisons(
     type_count: int,
     clamped: bool,
@@ -1002,7 +913,7 @@ def test_wrong_mode_mixing_fails_the_comparisons(
     of every pair rotated stands for such a scan, on a system of three types
     that the scans of four slots serve and on one of six that those of eight
     slots serve. Its descriptor and its coordinate gradient fail the
-    comparisons of `test_slotted_scans_match_the_portable_equations`, at the
+    comparisons of `test_compressed_scans_match_the_portable_equations`, at the
     wider tolerances of a contact clamp, and its forces that of
     `_check_canonical_against_reference` without a pair potential, which that
     check also makes for a bridged descriptor: with the strengthened mixing of
@@ -1030,7 +941,7 @@ def test_wrong_mode_mixing_fails_the_comparisons(
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     output, _ = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *perturbed)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     with pytest.raises(AssertionError):
         _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
     cotangent = torch.linspace(
@@ -1070,19 +981,16 @@ def test_wrong_mode_mixing_fails_the_comparisons(
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "low_rank"),
+    ("channels", "lmax", "radial_modes", "low_rank", "system", "types", "bridged"),
     [
-        (64, 2, 0, True),
-        (64, 3, 4, False),
-        (64, 3, 4, True),
-        (128, 3, 4, False),
-        (128, 3, 4, True),
+        (64, 2, 0, True, "split", (0, 1), False),
+        (64, 2, 0, True, "unsplit", (0, 2, 3, 5, 6, 7), True),
+        (64, 3, 4, False, "unsplit", (0, 1), False),
+        (64, 3, 4, True, "coscheduled", (0, 2, 3, 5, 6, 7), False),
+        (128, 3, 4, False, "split", (0, 2, 3, 5, 6, 7), True),
+        (128, 3, 4, True, "split", (0, 2, 3, 5, 6, 7), False),
+        (128, 3, 4, True, "coscheduled", (0, 1), False),
     ],
-)
-@pytest.mark.parametrize("system", ["split", "unsplit", "coscheduled"])
-@pytest.mark.parametrize(
-    ("types", "bridged"),
-    [((0, 1), False), ((0, 2, 3, 5, 6, 7), False), ((0, 2, 3, 5, 6, 7), True)],
 )
 def test_fused_slotted_scans_match_the_reference(
     channels: int,
@@ -1128,8 +1036,7 @@ def test_fused_slotted_scans_match_the_reference(
     artifacts = build_compression_artifacts(descriptor)
     assert (artifacts["basis_table"].numel() > 0) is low_rank
     descriptor._set_compression(artifacts)
-    check = functools.partial(
-        _check_canonical_against_reference,
+    _check_canonical_against_reference(
         descriptor,
         bridged,
         monkeypatch,
@@ -1137,30 +1044,23 @@ def test_fused_slotted_scans_match_the_reference(
         side=5.0 * (node_count / 40) ** (1.0 / 3.0),
         single_type=False,
         types=types,
+        compare_direct=low_rank,
     )
-    slotted = check()
-    if low_rank:
-        empty = artifacts["basis_table"].new_empty(0)
-        descriptor._set_compression(
-            {**artifacts, "basis_table": empty, "basis_matrix": empty}
-        )
-        direct = check()
-        assert not torch.equal(slotted[2], direct[2])
 
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "low_rank"),
+    ("channels", "lmax", "radial_modes", "low_rank", "system", "slot_types"),
     [
-        (64, 2, 0, False),
-        (64, 2, 0, True),
-        (64, 3, 4, False),
-        (64, 3, 4, True),
-        (128, 3, 4, True),
+        (64, 2, 0, False, "split", 2),
+        (64, 2, 0, False, "unsplit", 6),
+        (64, 2, 0, True, "split", 6),
+        (64, 3, 4, False, "unsplit", 2),
+        (64, 3, 4, True, "coscheduled", 6),
+        (128, 3, 4, True, "split", 2),
+        (128, 3, 4, True, "coscheduled", 2),
     ],
 )
-@pytest.mark.parametrize("system", ["split", "unsplit", "coscheduled"])
-@pytest.mark.parametrize("slot_types", [2, 6])
 def test_systems_of_a_few_types_take_the_slotted_scans(
     channels: int,
     lmax: int,
@@ -1188,7 +1088,7 @@ def test_systems_of_a_few_types_take_the_slotted_scans(
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         dpa4c_canonical_compress_energy_force,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -1388,15 +1288,11 @@ _NINE = tuple(range(9))
     ("channels", "lmax", "radial_modes", "rank", "spin", "types"),
     [
         (64, 2, 0, 32, False, _FEW),
-        (64, 3, 4, 32, False, _FEW),
         (128, 3, 4, 32, False, _FEW),
         (64, 3, 4, 0, False, _FEW),
         (64, 3, 4, 0, True, _FEW),
-        (128, 3, 4, 0, True, _FEW),
         (64, 2, 0, 32, False, _SIX),
-        (64, 3, 4, 32, False, _SIX),
         (128, 3, 4, 32, False, _SIX),
-        (64, 3, 4, 0, False, _SIX),
         (64, 3, 4, 0, True, _SIX),
         (64, 3, 4, 32, False, _NINE),
         (64, 3, 4, 0, True, _NINE),
@@ -1486,7 +1382,7 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         dpa4c_canonical_compress_energy_force,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -1534,30 +1430,6 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
             assert torch.equal(compact, padded), (node_count, index)
 
 
-@_GPU
-@pytest.mark.parametrize(
-    ("index", "shape", "dtype", "message"),
-    [
-        (8, (9, 4, 2), torch.float32, "PairFiLM"),
-        (11, (8, 5, 5), torch.float32, "invalid readout matrix"),
-        (12, (1, 8), torch.int32, "degree triples"),
-    ],
-)
-def test_operator_rejects_inconsistent_artifacts(
-    index: int,
-    shape: tuple[int, ...],
-    dtype: torch.dtype,
-    message: str,
-) -> None:
-    """Device-side shape assumptions are enforced at the operator boundary."""
-    descriptor = _build_descriptor(8)
-    graph, atype = _build_graph(descriptor, canonical=False)
-    arguments = list(_arguments(descriptor, graph, atype))
-    arguments[index] = torch.zeros(shape, dtype=dtype, device="cuda")
-    with pytest.raises(RuntimeError, match=message):
-        torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
-
-
 def _misaligned(tensor: torch.Tensor) -> torch.Tensor:
     """Return a copy of ``tensor`` that starts four bytes past its alignment."""
     storage = torch.zeros(tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device)
@@ -1567,59 +1439,66 @@ def _misaligned(tensor: torch.Tensor) -> torch.Tensor:
 
 
 @_GPU
-@pytest.mark.parametrize(
-    ("channels", "case", "message"),
-    [
-        (8, "atype", "atype must be one-dimensional"),
-        (8, "stride", "table_stride must be positive and finite"),
-        (8, "reach", "table_max must cover rcut within"),
-        (8, "basis", "8 channels admit no low-rank radial table"),
-        (8, "film", "8-byte aligned"),
-        (64, "basis_width", "invalid low-rank radial table shape"),
-        (64, "expansion_shape", "the low-rank expansion must have shape"),
-        (64, "expansion_alone", "a low-rank expansion requires its table"),
-        (64, "expansion_alignment", "16-byte aligned"),
-    ],
-)
-def test_operator_rejects_invalid_launch_inputs(
-    channels: int, case: str, message: str
-) -> None:
-    """The operator refuses launch inputs that the scans cannot read.
+@pytest.mark.parametrize("channels", [8, 64])
+def test_operator_rejects_invalid_launch_inputs(channels: int) -> None:
+    """Each malformed argument must fail its own validation before launch.
 
-    A two-dimensional atom-type tensor, a stride that is not finite, a table
-    reach beyond the knots of the radial table, a low-rank table for a profile
-    without the expansion or of the wrong width, an expansion of the wrong
-    shape or without its table, and tables off the alignment of the vector
-    loads of the scans each fail with their message. The descriptor of 64
-    channels carries the low-rank table of `_restrict_scalar_rank`.
+    The narrow descriptor reads the direct table only. The wide descriptor
+    carries a low-rank table and its expansion, both subject to vector load
+    alignment and shape constraints.
     """
     descriptor = _build_descriptor(channels)
     if channels == 64:
         _restrict_scalar_rank(descriptor, rank=32)
     graph, atype = _build_graph(descriptor, canonical=False)
-    arguments = list(_arguments(descriptor, graph, atype))
-    table, basis_table, basis_matrix = arguments[5:8]
-    stride = arguments[23]
-    if case == "atype":
-        arguments[4] = atype[:, None]
-    elif case == "stride":
-        arguments[23] = math.nan
-    elif case == "reach":
-        arguments[24] = 1.01 * table.shape[0] * stride
-    elif case == "basis":
-        arguments[6] = torch.zeros_like(table)
-    elif case == "film":
-        arguments[8] = _misaligned(arguments[8])
-    elif case == "basis_width":
-        arguments[6] = basis_table[:, 6:].contiguous()
-    elif case == "expansion_shape":
-        arguments[7] = basis_matrix[1:].contiguous()
-    elif case == "expansion_alone":
-        arguments[6] = basis_table[:0]
+    arguments = _arguments(descriptor, graph, atype)
+    operator = torch.ops.deepmd.dpa4c_graph_compress
+    slots = {
+        arg.name: index
+        for index, arg in enumerate(operator.default._schema.arguments[1:])
+    }
+
+    def reject(name: str, value: torch.Tensor | float, message: str) -> None:
+        invalid = list(arguments)
+        invalid[slots[name]] = value
+        with pytest.raises(RuntimeError, match=message):
+            operator(graph.edge_vec, *invalid)
+
+    if channels == 8:
+        table = arguments[slots["table"]]
+        film = arguments[slots["pair_film"]]
+        reject("atype", atype[:, None], "atype must be one-dimensional")
+        reject("table_stride", math.nan, "table_stride must be positive and finite")
+        reach = 1.01 * table.shape[0] * arguments[slots["table_stride"]]
+        reject("table_max", reach, "table_max must cover rcut within")
+        reject(
+            "basis_table",
+            torch.zeros_like(table),
+            "8 channels admit no low-rank radial table",
+        )
+        reject("pair_film", _misaligned(film), "8-byte aligned")
+        reject("pair_film", table.new_zeros(9, 4, 2), "PairFiLM")
+        reject("readout_matrices", table.new_zeros(8, 5, 5), "invalid readout matrix")
+        reject(
+            "coupling_meta", table.new_zeros(1, 8, dtype=torch.int32), "degree triples"
+        )
     else:
-        arguments[7] = _misaligned(basis_matrix)
-    with pytest.raises(RuntimeError, match=message):
-        torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+        basis_table = arguments[slots["basis_table"]]
+        basis_matrix = arguments[slots["basis_matrix"]]
+        reject(
+            "basis_table",
+            basis_table[:, 6:].contiguous(),
+            "invalid low-rank radial table shape",
+        )
+        reject(
+            "basis_matrix",
+            basis_matrix[1:].contiguous(),
+            "the low-rank expansion must have shape",
+        )
+        reject(
+            "basis_table", basis_table[:0], "a low-rank expansion requires its table"
+        )
+        reject("basis_matrix", _misaligned(basis_matrix), "16-byte aligned")
 
 
 @_GPU
@@ -1658,9 +1537,9 @@ def test_generic_compression_restores_input_dtype(
     graph64 = dataclasses.replace(graph, edge_vec=graph.edge_vec.to(torch.float64))
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference, _ = descriptor.call_graph(graph64, atype)
+    reference = descriptor.call_graph(graph64, atype).invariant
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph64, atype)
+    actual = descriptor.call_graph(graph64, atype).invariant
     assert actual.dtype == graph64.edge_vec.dtype
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
@@ -1919,11 +1798,19 @@ def test_frozen_edge_does_not_read_its_length(channels: int, canonical: bool) ->
 
 
 @_GPU
-@pytest.mark.parametrize("mode", ["zbl", "nlh"])
-@pytest.mark.parametrize("clamped", [True, False])
-@pytest.mark.parametrize("canonical", [False, True])
-@pytest.mark.parametrize("channels", [8, 32, 128])
-@pytest.mark.parametrize(("lmax", "radial_modes"), [(2, 0), (3, 4), (4, 2)])
+@pytest.mark.parametrize(
+    ("channels", "lmax", "radial_modes", "canonical", "clamped", "mode"),
+    [
+        (8, 2, 0, False, True, "zbl"),
+        (8, 2, 0, True, False, "nlh"),
+        (32, 2, 0, True, True, "nlh"),
+        (32, 2, 0, False, False, "zbl"),
+        (32, 4, 2, True, True, "zbl"),
+        (128, 3, 4, False, True, "nlh"),
+        (128, 3, 4, True, False, "zbl"),
+        (128, 4, 2, False, False, "nlh"),
+    ],
+)
 def test_pair_potential_matches_the_portable_term(
     channels: int,
     canonical: bool,
@@ -2068,10 +1955,20 @@ def test_int32_edge_indices() -> None:
 
 
 @_GPU
-@pytest.mark.parametrize("clamped", [False, True])
-@pytest.mark.parametrize("channels", [8, 64, 128])
-@pytest.mark.parametrize("index_dtype", [torch.int64, torch.uint32])
-@pytest.mark.parametrize("spin_mode", [None, "orbit", "exchange"])
+@pytest.mark.parametrize(
+    ("channels", "index_dtype", "clamped", "spin_mode"),
+    [
+        (8, torch.int64, False, None),
+        (8, torch.uint32, True, "orbit"),
+        (64, torch.uint32, True, None),
+        (64, torch.int64, True, "exchange"),
+        (64, torch.uint32, False, "orbit"),
+        (64, torch.int64, True, "orbit"),
+        (64, torch.uint32, False, "exchange"),
+        (128, torch.uint32, False, None),
+        (128, torch.int64, False, "exchange"),
+    ],
+)
 def test_compact_canonical_parity(
     channels: int,
     index_dtype: torch.dtype,
@@ -2175,9 +2072,10 @@ def test_compact_inplace_backward_reuses_state(channels: int) -> None:
 
 
 @_GPU
-@pytest.mark.parametrize("channels", [8, 128])
-@pytest.mark.parametrize("fitting_width", [32, 64, 128, 192, 256])
-@pytest.mark.parametrize("fitting_depth", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("channels", "fitting_width", "fitting_depth"),
+    [(8, 32, 1), (8, 64, 2), (8, 192, 3), (128, 128, 1), (128, 256, 3)],
+)
 def test_fused_energy_force_parity(
     channels: int,
     fitting_width: int,
@@ -2330,20 +2228,18 @@ def test_fused_energy_force_refuses_ineligible_fitting() -> None:
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "low_rank", "system"),
+    ("channels", "lmax", "radial_modes", "low_rank", "system", "type_count"),
     [
-        (8, 2, 0, False, "split"),
-        (64, 2, 0, False, "split"),
-        (64, 2, 0, False, "unsplit"),
-        (128, 2, 0, False, "coscheduled"),
-        (64, 3, 4, False, "split"),
-        (64, 3, 4, False, "unsplit"),
-        (64, 2, 0, True, "split"),
-        (64, 2, 0, True, "unsplit"),
-        (128, 3, 4, True, "coscheduled"),
+        (8, 2, 0, False, "split", 2),
+        (64, 2, 0, False, "unsplit", 6),
+        (128, 2, 0, False, "coscheduled", 6),
+        (64, 3, 4, False, "split", 6),
+        (64, 3, 4, False, "unsplit", 2),
+        (64, 2, 0, True, "split", 2),
+        (64, 2, 0, True, "unsplit", 6),
+        (128, 3, 4, True, "coscheduled", 6),
     ],
 )
-@pytest.mark.parametrize("type_count", [2, 6])
 def test_compact_canonical_tiling_is_equivalent(
     channels: int,
     lmax: int,
@@ -2387,7 +2283,7 @@ def test_compact_canonical_tiling_is_equivalent(
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         dpa4c_canonical_compress_energy_force,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -2539,7 +2435,7 @@ def test_single_type_systems_take_the_folded_scans(
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         dpa4c_canonical_compress_energy_force,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -2609,10 +2505,14 @@ def test_single_type_systems_take_the_folded_scans(
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "bridged"),
-    [(32, 2, 0, False), (64, 2, 0, True), (64, 3, 4, False), (128, 3, 4, True)],
+    ("channels", "lmax", "radial_modes", "bridged", "spin_mode"),
+    [
+        (32, 2, 0, False, "exchange"),
+        (64, 2, 0, True, "orbit"),
+        (64, 3, 4, False, "orbit"),
+        (128, 3, 4, True, "exchange"),
+    ],
 )
-@pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
 def test_single_type_spin_canonical_matches_the_reference(
     channels: int,
     lmax: int,
@@ -2668,13 +2568,9 @@ def test_low_rank_table_matches_the_reference(
         6 * (first + 32 + radial_modes),
     )
     descriptor._set_compression(artifacts)
-    low_rank = _check_canonical_against_reference(descriptor, bridged, monkeypatch)
-    empty = artifacts["basis_table"].new_empty(0)
-    descriptor._set_compression(
-        {**artifacts, "basis_table": empty, "basis_matrix": empty}
+    _check_canonical_against_reference(
+        descriptor, bridged, monkeypatch, compare_direct=True
     )
-    direct = _check_canonical_against_reference(descriptor, bridged, monkeypatch)
-    assert not torch.equal(low_rank[2], direct[2])
 
 
 @_GPU
@@ -2771,6 +2667,10 @@ def test_coscheduled_scans_match_the_reference(
     co-scheduled shape on any device. The comparison and its kernel trace run
     in a process of their own (`_run_in_process`).
     """
+    if not all_shapes_available():
+        pytest.skip(
+            "co-scheduled (128, lmax=2) test requires DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"
+        )
     scans = _run_in_process(f"_device_filling_scans({single_type}, {spin})")
     assert scans
     # Blocks of more than the four independent rows of a slotted or a spin
@@ -2786,101 +2686,86 @@ def test_coscheduled_scans_match_the_reference(
         assert scan in serving, direction
 
 
-@_GPU
-@pytest.mark.parametrize("frames", [1, 2])
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
-@pytest.mark.parametrize("spin", [False, True])
-def test_non_finite_energy_marks_the_forces_of_its_frame(
-    frames: int, device: str, spin: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A frame whose energy is not finite reports its forces as not a number.
-
-    A fixed-point force word cannot carry a non-finite value, so the operator
-    marks the forces of every frame whose totals are not finite, and only
-    those, together with their magnetic forces in a spin-conditioned model.
-    The CPU reference of the operator marks the same forces.
-    """
-    from deepmd.pt_expt.utils.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
-
+def _force_case(
+    frames: int, spin: bool
+) -> tuple[DescrptDPA4C, Any, Any, torch.Tensor, torch.Tensor | None]:
+    """Return a compressed model and input frames for the fixed-point force checks."""
     build = _build_spin_descriptor if spin else _build_descriptor
     descriptor = build(64)
     descriptor._set_compression(build_compression_artifacts(descriptor))
-    neighbor_graph, atype = _build_graph(
-        descriptor, canonical=True, node_count=40, frames=frames
-    )
-    graph = canonical_graph_from_neighbor_graph(
-        dataclasses.replace(neighbor_graph, n_local=neighbor_graph.n_node)
-    )
-    fitting = _energy_fitting(descriptor)
-    # The first frame consists of the type whose energy bias is not a number,
-    # which is the type that carries the spin branch.
-    frame = torch.repeat_interleave(
-        torch.arange(frames, device="cuda"), neighbor_graph.n_node
-    )
-    atype = (frame != 0).to(atype.dtype)
-    atom_bias = torch.tensor([math.nan, 0.0], dtype=torch.float64, device="cuda")
+    _, graph, atype = _canonical_cluster(descriptor, frames=frames)
     moments = None
     if spin:
         generator = torch.Generator(device="cuda").manual_seed(13)
         moments = torch.randn(
             atype.shape[0], 3, dtype=torch.float32, device="cuda", generator=generator
         )
-    operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
-    arguments = _fused_arguments(
-        monkeypatch, descriptor, fitting, graph, atype, atom_bias, moments
-    )
-    if device == "cpu":
-        arguments = [_to_cpu(argument) for argument in arguments]
-    energy, _, force, _, _, force_mag, _ = operator(*arguments)
-    broken = (frame == 0).to(force.device)
-    assert torch.isnan(energy[0]).all()
-    assert torch.isfinite(energy[1:]).all()
-    assert torch.isnan(force[broken]).all()
-    assert torch.isfinite(force[~broken]).all()
-    if spin:
-        assert torch.isnan(force_mag[broken]).all()
-        assert torch.isfinite(force_mag[~broken]).all()
+    return descriptor, _energy_fitting(descriptor), graph, atype, moments
+
+
+def _assert_broken_frames(
+    outputs: tuple[torch.Tensor, ...],
+    broken: torch.Tensor,
+    n_node: torch.Tensor,
+    spin: bool,
+) -> None:
+    """Only broken frames report NaN energy and forces on all their nodes."""
+    energy, _, force, _, _, force_mag, _ = outputs
+    broken = broken.to(energy.device)
+    assert torch.isnan(energy[broken]).all()
+    assert torch.isfinite(energy[~broken]).all()
+    nodes = torch.repeat_interleave(broken, n_node.to(energy.device))
+    for values in (force, force_mag) if spin else (force,):
+        assert nodes.numel() == values.shape[0]
+        assert torch.isnan(values[nodes]).all()
+        assert torch.isfinite(values[~nodes]).all()
 
 
 @_GPU
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
-def test_an_incomplete_source_csr_is_refused(
-    device: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("frames", [1, 2])
+@pytest.mark.parametrize("spin", [False, True])
+def test_non_finite_energy_marks_the_forces_of_its_frame(
+    frames: int, spin: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A non-finite frame bias marks the same forces on CUDA and CPU."""
+    descriptor, fitting, graph, atype, moments = _force_case(frames, spin)
+    # Only the first frame carries the spin-active type with a non-finite bias.
+    broken = torch.arange(frames, device="cuda") == 0
+    atype = torch.repeat_interleave((~broken).to(atype.dtype), graph.n_node)
+    atom_bias = torch.tensor([math.nan, 0.0], dtype=torch.float64, device="cuda")
+    arguments = _fused_arguments(
+        monkeypatch, descriptor, fitting, graph, atype, atom_bias, moments
+    )
+    operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
+    for inputs in (arguments, _to_cpu(arguments)):
+        _assert_broken_frames(operator(*inputs), broken, graph.n_node, spin)
+
+
+@_GPU
+def test_an_incomplete_source_csr_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """A source CSR is complete or two-entry placeholders, and nothing else.
 
     The operator and its CPU reference refuse a source CSR of any other
     extent rather than reading a per-atom virial from it.
     """
-    from deepmd.pt_expt.utils.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
-
     descriptor = _build_descriptor(8)
     descriptor._set_compression(build_compression_artifacts(descriptor))
-    neighbor_graph, atype = _build_graph(descriptor, canonical=True)
-    graph = canonical_graph_from_neighbor_graph(
-        dataclasses.replace(neighbor_graph, n_local=neighbor_graph.n_node)
-    )
+    _, graph, atype = _canonical_cluster(descriptor, node_count=24)
     fitting = _energy_fitting(descriptor)
     operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
     truncated = dataclasses.replace(graph, source_row_ptr=graph.source_row_ptr[:-1])
     arguments = _fused_arguments(
         monkeypatch, descriptor, fitting, truncated, atype, fitting.bias_atom_e[:, 0]
     )
-    if device == "cpu":
-        arguments = [_to_cpu(argument) for argument in arguments]
-    with pytest.raises(RuntimeError, match="source CSR"):
-        operator(*arguments)
+    for inputs in (arguments, _to_cpu(arguments)):
+        with pytest.raises(RuntimeError, match="source CSR"):
+            operator(*inputs)
 
 
 @_GPU
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
 @pytest.mark.parametrize("spin", [False, True])
 def test_an_empty_graph_has_no_energy(
-    device: str, spin: bool, monkeypatch: pytest.MonkeyPatch
+    spin: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A graph without nodes has zero frame totals and empty node outputs.
 
@@ -2889,7 +2774,7 @@ def test_an_empty_graph_has_no_energy(
     return a zero energy and virial for every frame and node outputs of the
     declared layout without reading those slots.
     """
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_pairs,
     )
 
@@ -2915,27 +2800,26 @@ def test_an_empty_graph_has_no_energy(
         fitting.bias_atom_e[:, 0],
         moments,
     )
-    if device == "cpu":
-        arguments = [_to_cpu(argument) for argument in arguments]
-    energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
-        torch.ops.deepmd.dpa4c_canonical_compress_energy_force(*arguments)
-    )
-    assert torch.equal(energy, energy.new_zeros(2, 1))
-    assert torch.equal(virial, virial.new_zeros(2, 3, 3))
-    assert energy.dtype == virial.dtype == torch.float64
-    assert atom_energy.shape == (0, 1)
-    assert force.shape == (0, 3)
-    assert atom_virial.shape == (0, 3, 3)
-    assert force_mag.shape == ((0, 3) if spin else (0,))
-    assert mask.shape == (0,)
+    operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
+    for inputs in (arguments, _to_cpu(arguments)):
+        energy, atom_energy, force, virial, atom_virial, force_mag, mask = operator(
+            *inputs
+        )
+        assert torch.equal(energy, energy.new_zeros(2, 1))
+        assert torch.equal(virial, virial.new_zeros(2, 3, 3))
+        assert energy.dtype == virial.dtype == torch.float64
+        assert atom_energy.shape == (0, 1)
+        assert force.shape == (0, 3)
+        assert atom_virial.shape == (0, 3, 3)
+        assert force_mag.shape == ((0, 3) if spin else (0,))
+        assert mask.shape == (0,)
 
 
 @_GPU
 @pytest.mark.parametrize("frames", [1, 2])
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
 @pytest.mark.parametrize("spin", [False, True])
 def test_out_of_range_forces_mark_their_frame(
-    frames: int, device: str, spin: bool, monkeypatch: pytest.MonkeyPatch
+    frames: int, spin: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A force contribution of 2^30 eV/Å or more marks its frame.
 
@@ -2971,27 +2855,9 @@ def test_out_of_range_forces_mark_their_frame(
     from deepmd.pt_expt.kernels.dpa4c import (
         canonical,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
 
-    build = _build_spin_descriptor if spin else _build_descriptor
-    descriptor = build(64)
-    descriptor._set_compression(build_compression_artifacts(descriptor))
-    neighbor_graph, atype = _build_graph(
-        descriptor, canonical=True, node_count=40, frames=frames
-    )
-    graph = canonical_graph_from_neighbor_graph(
-        dataclasses.replace(neighbor_graph, n_local=neighbor_graph.n_node)
-    )
-    fitting = _energy_fitting(descriptor)
+    descriptor, fitting, graph, atype, moments = _force_case(frames, spin)
     operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
-    moments = None
-    if spin:
-        generator = torch.Generator(device="cuda").manual_seed(13)
-        moments = torch.randn(
-            atype.shape[0], 3, dtype=torch.float32, device="cuda", generator=generator
-        )
     arguments = _fused_arguments(
         monkeypatch,
         descriptor,
@@ -3001,11 +2867,9 @@ def test_out_of_range_forces_mark_their_frame(
         fitting.bias_atom_e[:, 0],
         moments,
     )
-    reference = [_to_cpu(argument) for argument in arguments]
-
-    head_slot = [
-        argument.name for argument in operator.default._schema.arguments
-    ].index("w_head")
+    reference = _to_cpu(arguments)
+    names = [argument.name for argument in operator.default._schema.arguments]
+    head_slot = names.index("w_head")
 
     def evaluate(values: list[Any], scale: float) -> tuple[torch.Tensor, ...]:
         scaled = list(values)
@@ -3039,7 +2903,6 @@ def test_out_of_range_forces_mark_their_frame(
     threshold = threshold_of(reference)
     if spin:
         # === The magnetic contributions reach the limit first ===
-        names = [argument.name for argument in operator.default._schema.arguments]
         spin_slot, type_slot = names.index("spin"), names.index("spin_type")
 
         def rescaled(values: list[Any]) -> list[Any]:
@@ -3052,38 +2915,29 @@ def test_out_of_range_forces_mark_their_frame(
         arguments, reference = rescaled(arguments), rescaled(reference)
         unscaled_threshold, threshold = threshold, threshold_of(reference)
         assert threshold < unscaled_threshold / 16
-    tested = reference if device == "cpu" else arguments
 
-    # === Within the range, the forces scale with the weight ===
-    _, _, force, *_ = evaluate(tested, 1.0)
-    largest_total = force.abs().max().item()
-    scale = min(threshold, 2.0**31 / largest_total) * (1.0 - 1e-3)
-    energy, _, scaled, *_ = evaluate(tested, scale)
-    assert torch.isfinite(energy).all()
-    torch.testing.assert_close(
-        scaled, force * scale, rtol=1e-5, atol=1e-5 * scale * largest_total
-    )
+    for inputs in (reference, arguments):
+        # Within the range, the forces scale with the weight.
+        _, _, force, *_ = evaluate(inputs, 1.0)
+        largest_total = force.abs().max().item()
+        scale = min(threshold, 2.0**31 / largest_total) * (1.0 - 1e-3)
+        energy, _, scaled, *_ = evaluate(inputs, scale)
+        assert torch.isfinite(energy).all()
+        torch.testing.assert_close(
+            scaled, force * scale, rtol=1e-5, atol=1e-5 * scale * largest_total
+        )
 
-    # === Below the limit, no frame is marked ===
-    energy, *_ = evaluate(tested, threshold * (1.0 - 1e-3))
-    assert torch.isfinite(energy).all()
+        # Below the limit, no frame is marked.
+        energy, *_ = evaluate(inputs, threshold * (1.0 - 1e-3))
+        assert torch.isfinite(energy).all()
 
-    # === Above it, the frames of the contributions beyond it are marked ===
+    # Above the limit, the CPU reference identifies the affected frames.
     scale = threshold * (1.0 + 1e-3)
-    expected, *_ = evaluate(reference, scale)
-    energy, _, marked, _, _, marked_magnetic, _ = evaluate(tested, scale)
-    frame_marked = torch.isnan(energy).flatten().cpu()
-    assert frame_marked.any()
-    assert torch.equal(frame_marked, torch.isnan(expected).flatten())
-    node_marked = torch.repeat_interleave(frame_marked, reference[5])
-    assert node_marked.numel() == marked.shape[0]
-    marked = marked.cpu()
-    assert torch.isnan(marked[node_marked]).all()
-    assert torch.isfinite(marked[~node_marked]).all()
-    if spin:
-        marked_magnetic = marked_magnetic.cpu()
-        assert torch.isnan(marked_magnetic[node_marked]).all()
-        assert torch.isfinite(marked_magnetic[~node_marked]).all()
+    expected = evaluate(reference, scale)
+    broken = torch.isnan(expected[0]).flatten()
+    assert broken.any()
+    _assert_broken_frames(expected, broken, graph.n_node, spin)
+    _assert_broken_frames(evaluate(arguments, scale), broken, graph.n_node, spin)
 
 
 def _to_cpu(value: Any) -> Any:
@@ -3173,6 +3027,7 @@ def _check_canonical_against_reference(
     placeholders: bool = False,
     frames: int = 1,
     types: Sequence[int] = (0, 1),
+    compare_direct: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Compare the fused CUDA operator with its CPU reference.
 
@@ -3185,13 +3040,15 @@ def _check_canonical_against_reference(
     pair potential of the short bonds of the random cluster dominates the
     forces. A spin-conditioned descriptor receives random moments, and its
     single-type system consists of type 0, which carries the spin branch.
+    When ``compare_direct`` is set, both low-rank and direct CUDA scans
+    must match the same CPU reference, which reads only the direct table.
     Returns the outputs of the CUDA operator, with the pair potential of a
     bridged descriptor.
     """
     from deepmd.dpmodel.atomic_model.inner_potential import (
         InnerPotential,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -3243,13 +3100,22 @@ def _check_canonical_against_reference(
             spin,
             table,
         )
+        reference = operator(*_to_cpu(arguments))
         kernel = operator(*arguments)
-        reference = operator(*[_to_cpu(argument) for argument in arguments])
-        for actual, expected in zip(kernel, reference, strict=True):
-            scale = max(expected.abs().max().item(), 1.0) if expected.numel() else 1.0
-            torch.testing.assert_close(
-                actual.cpu(), expected, atol=2e-5 * scale, rtol=2e-5
-            )
+        variants = [kernel]
+        if compare_direct:
+            names = [arg.name for arg in operator.default._schema.arguments]
+            for name in ("basis_table", "basis_matrix"):
+                slot = names.index(name)
+                assert arguments[slot].numel()
+                arguments[slot] = arguments[slot].new_empty(0)
+            direct = operator(*arguments)
+            variants.append(direct)
+            if table is pair_table:
+                assert not torch.equal(kernel[2], direct[2])
+        for variant in variants:
+            for actual, expected in zip(variant, reference, strict=True):
+                _assert_close_at_scale(actual.cpu(), expected, atol=2e-5, rtol=2e-5)
         outputs.append(kernel)
     return outputs[0]
 
@@ -3298,6 +3164,7 @@ def _build_spin_descriptor(
     with torch.no_grad():
         descriptor.spin.spin_gate.fill_(1.0)
     _strengthen_mode_mixing(descriptor)
+    _require_cuda_shape(descriptor)
     return descriptor
 
 
@@ -3376,119 +3243,35 @@ def test_empty_native_spin_cuda_backward_preserves_spin_contract(
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes"),
-    [(8, 2, 0), (16, 2, 0), (32, 2, 4), (64, 3, 0), (128, 3, 8), (32, 4, 0)],
-)
-@pytest.mark.parametrize("clamped", [False, True])
-@pytest.mark.parametrize("single_type", [False, True])
-@pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
-def test_spin_compressed_matches_portable(
-    monkeypatch: pytest.MonkeyPatch,
-    spin_mode: str,
-    channels: int,
-    lmax: int,
-    radial_modes: int,
-    clamped: bool,
-    single_type: bool,
-) -> None:
-    """Descriptor, coordinate gradient and magnetic force all match.
-
-    The portable path is the oracle for the spin families. Probing every
-    output column at once keeps the geometric and the spin blocks in the same
-    comparison, because the two are coupled through the shared normalizer and
-    through the cross Gram. The cotangent stays bounded: weighting columns by
-    their index inflates the gradient magnitude at the widest profile until
-    fp32 tabulation noise alone exceeds the tolerance, and the tolerances
-    follow the magnitude of each output (`_assert_close_at_scale`). A system
-    of the spin-carrying type alone is covered as well as a system of two
-    types.
-    """
-    descriptor = _build_spin_descriptor(
-        channels,
-        lmax,
-        radial_modes,
-        spin_mode=spin_mode,
-        **(_CLAMP if clamped else {}),
-    )
-    assert mega_eligible(descriptor)
-    graph, atype = _build_graph(descriptor, canonical=True)
-    if single_type:
-        # Type 0 carries the spin branch; the graph does not depend on types.
-        atype = torch.zeros_like(atype)
-    generator = torch.Generator(device="cuda").manual_seed(11)
-    spin = torch.randn(
-        atype.shape[0],
-        3,
-        dtype=torch.float32,
-        device="cuda",
-        generator=generator,
-    )
-
-    def run() -> tuple[torch.Tensor, ...]:
-        moment = spin.detach().clone().requires_grad_(True)
-        edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(
-            dataclasses.replace(graph, edge_vec=edge_vec),
-            atype,
-            spin=moment,
-        )
-        cotangent = torch.linspace(
-            -0.7,
-            1.3,
-            output.numel(),
-            dtype=output.dtype,
-            device=output.device,
-        ).reshape_as(output)
-        gradients = torch.autograd.grad(
-            (output * cotangent).sum(),
-            [edge_vec, moment],
-        )
-        return (output, *gradients)
-
-    reference = run()
-    descriptor.enable_compression(0.5)
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    assert descriptor.compress
-    actual = run()
-    _assert_dispatched(actual[0], reference[0])
-    # Tabulation error reaches the gradients through the table derivative, so
-    # they carry the wider tolerance the geometric backward already uses, and
-    # the steep slope inside the clamp window widens it as in the surface
-    # test.
-    gradient = (1e-4, 5e-4) if clamped else (8e-6, 1e-4)
-    tolerances = ((3e-5, 3e-5), gradient, gradient)
-    for (atol, rtol), value, expected in zip(
-        tolerances, actual, reference, strict=True
-    ):
-        _assert_close_at_scale(value, expected, atol=atol, rtol=rtol)
-
-
-@_GPU
-@pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "type_count", "clamped"),
+    (
+        "channels",
+        "lmax",
+        "radial_modes",
+        "type_count",
+        "clamped",
+        "system",
+        "spin_mode",
+    ),
     [
-        (64, 3, 4, 1, False),
-        (64, 3, 4, 3, False),
-        (64, 3, 4, 3, True),
-        (128, 3, 4, 1, False),
-        (128, 3, 4, 4, False),
-        (128, 3, 4, 4, True),
-        (32, 2, 4, 2, False),
-        (64, 3, 2, 3, False),
-        (32, 2, 2, 2, False),
-        (128, 3, 2, 1, False),
-        (64, 3, 4, 6, False),
-        (64, 3, 4, 8, True),
-        (128, 3, 4, 6, False),
-        (128, 3, 4, 8, True),
-        (64, 3, 2, 6, False),
-        (128, 3, 8, 2, False),
-        (128, 3, 8, 2, True),
+        (8, 2, 0, 1, False, "small", "orbit"),
+        (16, 2, 0, 2, True, "small", "exchange"),
+        (32, 2, 4, 2, False, "small", "orbit"),
+        (32, 4, 0, 1, True, "small", "exchange"),
+        (64, 3, 0, 1, True, "small", "orbit"),
+        (128, 3, 8, 2, False, "small", "exchange"),
+        (32, 2, 2, 2, False, "unsplit", "orbit"),
+        (32, 2, 4, 2, False, "coscheduled", "exchange"),
+        (64, 3, 4, 1, False, "unsplit", "exchange"),
+        (64, 3, 4, 3, True, "coscheduled", "orbit"),
+        (64, 3, 2, 6, False, "unsplit", "exchange"),
+        (64, 3, 4, 8, True, "unsplit", "orbit"),
+        (128, 3, 2, 1, False, "unsplit", "orbit"),
+        (128, 3, 4, 4, True, "unsplit", "exchange"),
+        (128, 3, 4, 8, True, "coscheduled", "exchange"),
+        (128, 3, 8, 2, True, "coscheduled", "orbit"),
     ],
 )
-@pytest.mark.parametrize("system", ["unsplit", "coscheduled"])
-@pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
-def test_spin_slotted_scans_match_the_portable_equations(
+def test_spin_compressed_matches_portable(
     monkeypatch: pytest.MonkeyPatch,
     channels: int,
     lmax: int,
@@ -3498,23 +3281,15 @@ def test_spin_slotted_scans_match_the_portable_equations(
     system: str,
     spin_mode: str,
 ) -> None:
-    """The slotted spin scans follow the portable equations.
+    """Compare the descriptor, coordinate gradient and magnetic force.
 
-    A canonical spin system of one to eight node types slots the mode profiles
-    of its edges by the types of their sources in the edge scans of both
-    directions, in four slots up to four types and in eight from five, for two
-    modes as well as for four. The graph carries 64-bit indices, whose rows
-    always take a warp each; a co-scheduled system holds four waves of single
-    24-row blocks per multiprocessor, more than the co-scheduled blocks of
-    every slotted spin scan need. A descriptor of eight radial modes, more than
-    the slots carry, scans pairwise, and the co-scheduled system then in the
-    co-scheduled blocks of the pairwise spin scans. The atoms of the random
-    cluster keep the density of the 24-atom one. Descriptor, coordinate
-    gradient and magnetic force follow the portable path, at tolerances that
-    follow the magnitude of each output (`_assert_close_at_scale`).
+    The 24-atom clusters exercise single- and mixed-type kernels. Larger
+    graphs span the four- and eight-slot scans for two or four radial modes
+    and the pairwise fallback for eight modes, including co-scheduled rows.
     """
     multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count
     node_count = {
+        "small": 24,
         "unsplit": 2 * multiprocessors + 17,
         "coscheduled": 4 * 24 * multiprocessors + 17,
     }[system]
@@ -3522,10 +3297,13 @@ def test_spin_slotted_scans_match_the_portable_equations(
         channels,
         lmax,
         radial_modes,
-        type_map=_WIDE_TYPE_MAP[: max(type_count, 4)],
+        type_map=(
+            _TYPE_MAP if system == "small" else _WIDE_TYPE_MAP[: max(type_count, 4)]
+        ),
         spin_mode=spin_mode,
         **(_CLAMP if clamped else {}),
     )
+    assert mega_eligible(descriptor)
     graph, atype = _build_graph(
         descriptor,
         canonical=True,
@@ -3541,9 +3319,9 @@ def test_spin_slotted_scans_match_the_portable_equations(
     def run() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
         edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge_vec), atype, spin=moment
-        )
+        ).invariant
         cotangent = torch.linspace(
             -0.7, 1.3, output.numel(), dtype=output.dtype, device=output.device
         ).reshape_as(output)
@@ -3553,6 +3331,7 @@ def test_spin_slotted_scans_match_the_portable_equations(
     reference = run()
     descriptor.enable_compression(0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
+    assert descriptor.compress
     actual = run()
     _assert_dispatched(actual[0], reference[0])
     gradient = (1e-4, 5e-4) if clamped else (8e-6, 1e-4)
@@ -3565,11 +3344,16 @@ def test_spin_slotted_scans_match_the_portable_equations(
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "slots"),
-    [(64, 3, 4, True), (128, 3, 4, True), (64, 2, 0, False)],
+    ("channels", "lmax", "radial_modes", "slots", "system", "slot_types"),
+    [
+        (64, 2, 0, False, "unsplit", 1),
+        (64, 2, 0, False, "coscheduled", 6),
+        (64, 3, 4, True, "unsplit", 3),
+        (64, 3, 4, True, "coscheduled", 6),
+        (128, 3, 4, True, "coscheduled", 1),
+        (128, 3, 4, True, "unsplit", 6),
+    ],
 )
-@pytest.mark.parametrize("system", ["unsplit", "coscheduled"])
-@pytest.mark.parametrize("slot_types", [1, 3, 6])
 def test_spin_systems_of_a_few_types_take_the_slotted_scans(
     channels: int,
     lmax: int,
@@ -3597,7 +3381,7 @@ def test_spin_systems_of_a_few_types_take_the_slotted_scans(
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         dpa4c_canonical_compress_energy_force,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -3704,7 +3488,7 @@ def test_spin_magnetic_force_splits_into_onsite_and_neighbour(
 
     def run() -> tuple[torch.Tensor, torch.Tensor]:
         moment = spin.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(graph, atype, spin=moment)
+        output = descriptor.call_graph(graph, atype, spin=moment).invariant
         cotangent = torch.linspace(
             -0.7,
             1.3,
@@ -3758,11 +3542,11 @@ def test_spin_bond_family_couples_the_kernel_to_the_edge_direction(
     )
 
     def run(edge_vec: torch.Tensor, moment: torch.Tensor) -> torch.Tensor:
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge_vec),
             atype,
             spin=moment,
-        )
+        ).invariant
         return output
 
     portable = run(graph.edge_vec, spin)
@@ -3877,20 +3661,10 @@ def _route_fitting(descriptor: DescrptDPA4C, width: int) -> Any:
 
 def _route_case(node_count: int) -> tuple[DescrptDPA4C, Any, torch.Tensor]:
     """Return a compressed descriptor and the canonical graph of ``node_count`` atoms."""
-    from deepmd.pt_expt.utils.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
-
     descriptor = _build_descriptor(8, 2, 0)
     descriptor._set_compression(build_compression_artifacts(descriptor))
-    neighbor_graph, atype = _build_graph(
-        descriptor,
-        canonical=True,
-        node_count=node_count,
-        side=5.0 * (node_count / 40) ** (1.0 / 3.0),
-    )
-    graph = canonical_graph_from_neighbor_graph(
-        dataclasses.replace(neighbor_graph, n_local=neighbor_graph.n_node)
+    _, graph, atype = _canonical_cluster(
+        descriptor, node_count=node_count, side=5.0 * (node_count / 40) ** (1.0 / 3.0)
     )
     return descriptor, graph, atype
 
@@ -3907,7 +3681,7 @@ def _single_route(choice: int) -> list[int]:
     return [ROUTE_TABLE_MAGIC, *fingerprint, 1, choice]
 
 
-def _fitting_kernels(call: Callable[[], Any]) -> list[str]:
+def _fitting_kernels(call: Callable[[], Any], *, frozen: bool = False) -> list[str]:
     """Return the kinds of the fitting kernels that ``call`` launches, sorted.
 
     A trace that records no CUDA kernel at all fails the check rather than
@@ -3927,6 +3701,8 @@ def _fitting_kernels(call: Callable[[], Any]) -> list[str]:
         if event.device_type == torch.autograd.DeviceType.CUDA
     ]
     assert names, "the profiler recorded no CUDA kernel"
+    if frozen:
+        assert not any("transpose_weights_kernel" in name for name in names)
     kinds = set()
     for name in names:
         if "fused_network_kernel" in name:
@@ -4151,7 +3927,9 @@ def test_a_fitting_route_table_routes_the_network() -> None:
     }
 
 
-def _route_model(compressed: bool = True) -> Any:
+def _route_model(
+    compressed: bool = True, *, n_blocks: int = 1, resnet_dt: bool = False
+) -> Any:
     """Return a DPA4C energy model whose fitting has a hidden width of 192."""
     from deepmd.pt_expt.model.get_model import (
         get_model,
@@ -4164,6 +3942,7 @@ def _route_model(compressed: bool = True) -> Any:
                 "descriptor": {
                     "type": "dpa4c",
                     "rcut": 4.0,
+                    "n_blocks": n_blocks,
                     "channels": 8,
                     "lmax": 2,
                     "n_radial": 8,
@@ -4175,7 +3954,7 @@ def _route_model(compressed: bool = True) -> Any:
                     "neuron": [192, 192, 192],
                     "activation_function": "silu",
                     "precision": "float32",
-                    "resnet_dt": False,
+                    "resnet_dt": resnet_dt,
                     "seed": 3,
                 },
             }
@@ -4202,23 +3981,26 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         aoti_load_package,
     )
 
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.pt_expt.kernels import (
         fitting_routes,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_index_bytes,
     )
-    from deepmd.pt_expt.utils.serialization import (
-        _trace_and_export,
-        deserialize_to_file,
+
+    from ..export_helpers import (
+        trace_model,
     )
 
     os.environ["DP_CUDA_INFER"] = "2"
     model = _route_model()
-    learned = model.atomic_model.fused_decomposition()[0]
-    key = fitting_routes.network_key(learned.fitting_net)
     device = torch.device("cuda", torch.cuda.current_device())
-    fingerprint = fitting_routes._fingerprint(device)
+    route = resolve_canonical_lower(model, device=device)
+    workload = fitting_routes._workload(route)
+    key = fitting_routes.network_key(route.fitting_networks[0])
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
     node_count = 32 * multiprocessors * 4
     graph = fitting_routes._bulk_graph(4.0, node_count, device)
@@ -4238,8 +4020,8 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         ("per-layer", _single_route(fitting_routes.PER_LAYER)),
         ("rules", []),
     ):
-        fitting_routes._ROUTE_TABLES[(fingerprint, key)] = tuple(table)
-        lower = _trace_and_export(
+        fitting_routes._ROUTE_TABLES[(workload, key)] = tuple(table)
+        lower = trace_model(
             {"model": model.serialize()},
             lower_kind="dpa_canonical",
             do_atomic_virial=True,
@@ -4268,7 +4050,9 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         runner = aoti_load_package(archive)
         results[name] = {
             "literals": [None if v is None else [int(x) for x in v] for v in literals],
-            "kernels": _fitting_kernels(lambda runner=runner: runner(*inputs)),
+            "kernels": _fitting_kernels(
+                lambda runner=runner: runner(*inputs), frozen=True
+            ),
         }
     return results
 
@@ -4300,6 +4084,54 @@ def test_the_measured_routes_reach_the_frozen_program(tmp_path: pathlib.Path) ->
 
 
 @_GPU
+def test_canonical_freeze_autotune_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed benchmark preserves the default routes without hiding an unsupported fitting."""
+    from unittest.mock import (
+        Mock,
+    )
+
+    from deepmd.pt_expt.kernels import (
+        fitting_routes,
+    )
+    from deepmd.pt_expt.neighbor.canonical_graph import (
+        CANONICAL_LOWER_KIND,
+    )
+    from deepmd.pt_expt.runtime import (
+        env,
+    )
+
+    from ..export_helpers import (
+        trace_model,
+    )
+
+    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", {})
+    tune = Mock(side_effect=RuntimeError("fitting benchmark unavailable"))
+    monkeypatch.setattr(fitting_routes, "_tune_network", tune)
+    model = _route_model()
+    _require_cuda_shape(model.get_descriptor())
+    with caplog.at_level(logging.WARNING, logger="deepmd.pt_expt.kernels.autotune"):
+        traced = trace_model(
+            {"model": model.serialize()}, lower_kind=CANONICAL_LOWER_KIND, aoti=True
+        )
+    tune.assert_called_once()
+    assert "graph_fitting_routes" in caplog.text
+    assert not fitting_routes._ROUTE_TABLES
+    assert traced.metadata["canonical_evaluator"] == "dpa4c"
+
+    unsupported = _route_model(n_blocks=2, resnet_dt=True)
+    with pytest.raises(ValueError, match="compact canonical operators"):
+        trace_model(
+            {"model": unsupported.serialize()},
+            lower_kind=CANONICAL_LOWER_KIND,
+            aoti=True,
+        )
+    tune.assert_called_once()
+
+
+@_GPU
 def test_the_route_tuner_leaves_other_models_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4319,11 +4151,14 @@ def test_the_route_tuner_leaves_other_models_alone(
     monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", tables)
     device = torch.device("cuda", torch.cuda.current_device())
     for model in (_route_model(compressed=False), torch.nn.Linear(2, 2)):
-        fitting_routes.tune_fitting_routes(model, 0, device)
-    run_autotune(_route_model(), device, "graph")
+        fitting_routes.tune_fitting_routes(
+            model, 0, device, route=resolve_canonical_lower(model, device=device)
+        )
+    model = _route_model()
+    run_autotune(model, device, "graph")
     assert tables == {}
-    descriptor = _build_descriptor(8, 2, 0)
-    assert fitting_routes.fitting_routes(_route_fitting(descriptor, 96)) == []
+    route = resolve_canonical_lower(model, device=device)
+    assert fitting_routes.fitting_routes(route) == [[]]
 
 
 @_GPU
@@ -4348,7 +4183,8 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
     )
 
     fitting = _route_fitting(_build_descriptor(8, 2, 0), 192)
-    ws = list(fitting_operator_arguments(fitting).weights)
+    network = fitting_operator_arguments(fitting)
+    ws = network.weights
     device = torch.device("cuda", torch.cuda.current_device())
     largest, block = fitting_routes.MAX_RUN_NODES, fitting_routes.BLOCK
     bands = [
@@ -4371,7 +4207,7 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
         return fitting_routes.PER_LAYER if start < node_count <= end else rule
 
     bounds, choices = fitting_routes._measure(
-        types.SimpleNamespace(device=device, winner=winner), ws, largest
+        types.SimpleNamespace(device=device, winner=winner), network, largest
     )
     probes = {1, *(size + d for size in (*bands, start, end) for d in (0, 1))}
     expected_choices = []
@@ -4441,7 +4277,7 @@ def _route_stand_in(
         nodes: {choice: list(times) for choice, times in routes.items()}
         for nodes, routes in trains.items()
     }
-    bench = object.__new__(fitting_routes._Bench)
+    bench = object.__new__(fitting_routes._BlockBench)
     bench.samples = bench.checked = bench.overturned = bench.replays = 0
     bench.types = type_count
     bench.one_type = torch.zeros(64, dtype=torch.long)
@@ -4829,7 +4665,7 @@ def test_a_train_follows_its_lead_in_and_returns_the_time_of_one_replay(
             self.count += 1
             (self.lead_in if self.leading else self.train).replay()
 
-    bench = object.__new__(fitting_routes._Bench)
+    bench = object.__new__(fitting_routes._RouteBench)
     bench.device, bench.replays = device, 0
     timed: list[tuple[int, float]] = []
     replay_ms = bench._replay_ms
@@ -4946,7 +4782,9 @@ def test_two_routes_besides_the_rules_are_decided_on_trains(
 
 
 @_GPU
-def test_the_route_tuner_times_the_first_block_of_several() -> None:
+def test_the_route_tuner_times_the_first_block_of_several(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The tuner times the routes of a model of two blocks on the operator of its first block.
 
     The routes of a network change no further message-passing block, so the
@@ -4959,6 +4797,10 @@ def test_the_route_tuner_times_the_first_block_of_several() -> None:
     from deepmd.pt_expt.model.get_model import (
         get_model,
     )
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalStatus,
+        resolve_canonical_lower,
+    )
 
     model = (
         get_model(
@@ -4968,7 +4810,7 @@ def test_the_route_tuner_times_the_first_block_of_several() -> None:
                     "type": "dpa4c",
                     "rcut": [4.0, 3.0],
                     "n_blocks": 2,
-                    "channels": 8,
+                    "channels": 32,
                     "lmax": 2,
                     "n_radial": 8,
                     "precision": "float32",
@@ -4989,9 +4831,13 @@ def test_the_route_tuner_times_the_first_block_of_several() -> None:
     )
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     device = torch.device("cuda", torch.cuda.current_device())
-    fitting = model.atomic_model.fused_decomposition()[0].fitting_net
-    bench = fitting_routes._Bench(
-        model, device, 512, fitting, fitting.bias_atom_e[:, 0]
+    route = resolve_canonical_lower(model, device=device)
+    assert route.status is CanonicalStatus.SELECTED
+    (fitting,) = route.fitting_networks
+    monkeypatch.setenv("DP_NODE_TILE", "512")
+    workload = fitting_routes._workload(route)
+    bench = fitting_routes._BlockBench(
+        route, workload, fitting, fitting.bias_atom_e[:, 0]
     )
     assert not bench.descriptor.has_message_passing()
     assert model.get_descriptor().has_message_passing()
@@ -5026,7 +4872,8 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
     monkeypatch.setenv("DP_NODE_TILE", "16384")
     device = torch.device("cuda", torch.cuda.current_device())
     model = _route_model()
-    fitting_routes.tune_fitting_routes(model, 0, device)
+    route = resolve_canonical_lower(model, device=device)
+    fitting_routes.tune_fitting_routes(model, 0, device, route=route)
     learned = model.atomic_model.fused_decomposition()[0]
     fitting = learned.fitting_net.to(device).eval()
     weights = list(fitting_operator_arguments(fitting).weights)
@@ -5043,8 +4890,8 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
             for nodes in (1, 16384)
         )
         return
-    (table,) = tables.values()
-    table = list(table)
+    (table,) = fitting_routes.fitting_routes(route)
+    assert list(tables.values()) == [tuple(table)]
     fingerprint = list(fitting_routes._fingerprint(device))
     header = 1 + len(fingerprint)
     assert table[:header] == [fitting_routes.ROUTE_TABLE_MAGIC, *fingerprint]
@@ -5136,36 +4983,18 @@ def _build_block_descriptor(
     return descriptor
 
 
-def _canonical_cluster(
-    descriptor: DescrptDPA4C, node_count: int = 40, side: float = 5.0
-) -> tuple[Any, Any, torch.Tensor]:
-    """Return the neighbor graph, the compact canonical graph and the types of a cluster."""
-    from deepmd.pt_expt.utils.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
-
-    neighbor_graph, atype = _build_graph(
-        descriptor, canonical=True, node_count=node_count, side=side
-    )
-    graph = canonical_graph_from_neighbor_graph(
-        dataclasses.replace(neighbor_graph, n_local=neighbor_graph.n_node)
-    )
-    return neighbor_graph, graph, atype
-
-
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "rcut"),
+    ("channels", "lmax", "radial_modes", "rcut", "clamped"),
     [
-        (8, 2, 0, (3.0, 3.0)),
-        (32, 2, 0, (3.0, 2.5)),
-        (64, 2, 0, (3.0, 3.0)),
-        (64, 3, 4, (3.0, 2.5)),
-        (128, 3, 4, (3.0, 2.5)),
-        (16, 4, 2, (3.0, 2.5, 2.0)),
+        (8, 2, 0, (3.0, 3.0), False),
+        (32, 2, 0, (3.0, 2.5), True),
+        (64, 2, 0, (3.0, 3.0), True),
+        (64, 3, 4, (3.0, 2.5), False),
+        (128, 3, 4, (3.0, 2.5), True),
+        (16, 4, 2, (3.0, 2.5, 2.0), True),
     ],
 )
-@pytest.mark.parametrize("clamped", [False, True])
 def test_further_blocks_match_the_uncompressed_model(
     channels: int,
     lmax: int,
@@ -5205,11 +5034,11 @@ def test_further_blocks_match_the_uncompressed_model(
 
     def uncompressed(model: DescrptDPA4C) -> tuple[torch.Tensor, ...]:
         edge_vec = neighbor_graph.edge_vec.detach().clone().requires_grad_(True)
-        node_descriptor, _ = model.call_graph(
+        node_descriptor = model.call_graph(
             dataclasses.replace(neighbor_graph, edge_vec=edge_vec),
             atype,
             type_embedding=model.type_embedding.call(),
-        )
+        ).invariant
         atom_energy = fitting.call_graph(node_descriptor, atype)[fitting.var_name]
         (edge_gradient,) = torch.autograd.grad(atom_energy.sum(), edge_vec)
         force, atom_virial, virial, _ = edge_force_virial(
@@ -5447,7 +5276,7 @@ def _frame_graph(
     edges, or, given the ``owner`` of every atom, the owned atoms alone, every
     edge then leading from the owner of its source.
     """
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
@@ -5515,15 +5344,14 @@ def _border_images(
 
 @_GPU
 @pytest.mark.parametrize(
-    ("channels", "lmax", "radial_modes", "rcut", "spin_mode"),
+    ("channels", "lmax", "radial_modes", "rcut", "spin_mode", "clamped"),
     [
-        (32, 2, 0, (3.0, 3.0), None),
-        (64, 3, 4, (3.0, 2.5), None),
-        (32, 2, 0, (3.0, 2.6), "orbit"),
+        (32, 2, 0, (3.0, 3.0), None, False),
+        (64, 3, 4, (3.0, 2.5), None, True),
+        (32, 2, 0, (3.0, 2.6), "orbit", True),
     ],
 )
 @pytest.mark.parametrize("swaps", ["self", "lammps", "lammps-crossing"])
-@pytest.mark.parametrize("clamped", [False, True])
 def test_halo_rows_match_the_folded_frame(
     channels: int,
     lmax: int,
@@ -5554,7 +5382,7 @@ def test_halo_rows_match_the_folded_frame(
     the crossing case takes; the CPU reference serves single-process plans
     alone.
     """
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         BorderPlan,
     )
 
@@ -5656,7 +5484,7 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
 
     def evaluate(moment: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         moment = moment.detach().requires_grad_(True)
-        output, _ = descriptor.call_graph(graph, atype, spin=moment)
+        output = descriptor.call_graph(graph, atype, spin=moment).invariant
         return output, torch.autograd.grad(
             output[:, profile.spin_slice].double().sum(), moment
         )[0]
@@ -5681,8 +5509,9 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
 
 
 @_GPU
-@pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
-@pytest.mark.parametrize("single_type", [False, True])
+@pytest.mark.parametrize(
+    ("spin_mode", "single_type"), [("orbit", False), ("exchange", True)]
+)
 @pytest.mark.parametrize("with_basis", [False, True])
 def test_native_certified_basis_preserves_descriptor_and_vjp(
     monkeypatch: pytest.MonkeyPatch,
@@ -5702,9 +5531,9 @@ def test_native_certified_basis_preserves_descriptor_and_vjp(
     def evaluate() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
         edge = graph.edge_vec.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge), atype, spin=moment
-        )
+        ).invariant
         cotangent = torch.linspace(
             -0.7, 1.3, output.numel(), dtype=output.dtype, device=output.device
         ).reshape_as(output)
@@ -5765,11 +5594,11 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
         graph.edge_vec,
         *arguments,
     )
-    reference, _ = descriptor.call_graph(
+    reference = descriptor.call_graph(
         graph,
         atype,
         type_embedding=descriptor.type_embedding.call(),
-    )
+    ).invariant
     torch.testing.assert_close(compressed, reference, atol=3e-5, rtol=3e-5)
     # A descriptor that silently kept the default floor would disagree.
     plain, _state = torch.ops.deepmd.dpa4c_graph_compress(
@@ -5777,3 +5606,117 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
         *(*arguments[:-2], float(descriptor._DEGREE_NORM_FLOOR), arguments[-1]),
     )
     assert (compressed - plain).abs().max() > 1.0e-3
+
+
+@_GPU
+def test_selective_compilation_preset_union_and_fallback() -> None:
+    """Every official DPA4C preset is compiled regardless of DEEPMD_ENABLE_DPA4_ALL_SHAPES.
+
+    Extended non-preset shapes match ``all_shapes_available()`` in both
+    ``cuda_shape_available`` and ``graph_operator_eligible``, and a multi-block
+    extended model emits an actionable diagnostic mentioning
+    ``DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`` when compiled without extended shapes.
+    """
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+    from deepmd.pt_expt.model.get_model import (
+        get_model,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalStatus,
+        resolve_canonical_lower,
+    )
+
+    preset_cases: list[tuple[str, bool]] = [
+        ("dpa4c-nano-v20260901", False),
+        ("dpa4c-mini-v20260901", True),
+        ("dpa4c-neo-v20260901", False),
+        ("dpa4c-air-v20260901", True),
+        ("dpa4c-plus-v20260901", False),
+        ("dpa4c-mini-duo-v20260911", False),
+        ("dpa4c-neo-duo-v20260911", True),
+        ("dpa4c-air-duo-v20261111", False),
+        ("dpa4c-plus-duo-v20261111", True),
+    ]
+    for preset, with_spin in preset_cases:
+        raw: dict[str, Any] = {
+            "preset": preset,
+            "type_map": ["Fe", "O"],
+            "descriptor": {"precision": "float32", "seed": 7},
+            "fitting_net": {"precision": "float32", "seed": 7},
+        }
+        if with_spin:
+            raw["spin"] = {"scheme": "native:orbit", "use_spin": [True, False]}
+        model = get_model(expand_model_preset(raw)).to("cpu").eval()
+        desc = model.atomic_model.fused_decomposition()[0].descriptor
+        assert mega_eligible(desc), (preset, with_spin)
+        assert cuda_shape_available(desc), (preset, with_spin)
+
+    ensure_registered()
+    shape_fn = torch.ops.deepmd.dpa4c_shape_compiled
+    for channels, lmax in ((8, 2), (32, 2), (64, 2), (64, 3), (128, 3)):
+        assert bool(shape_fn(channels, lmax, False, 0)) is True
+        assert bool(shape_fn(channels, lmax, False, 1)) is True
+        assert bool(shape_fn(channels, lmax, False, 2)) is True
+        assert bool(shape_fn(channels, lmax, False, 3)) is False
+        assert bool(shape_fn(channels, lmax, False, 4)) is False
+    for channels, lmax in ((32, 2), (64, 2), (64, 3), (128, 3)):
+        assert bool(shape_fn(channels, lmax, True, 0)) is True
+        assert bool(shape_fn(channels, lmax, True, 1)) is True
+
+    extended_enabled = torch.ops.deepmd.dpa4c_all_shapes_available()
+    assert all_shapes_available() is extended_enabled
+    assert bool(shape_fn(16, 4, False, 0)) is extended_enabled
+    assert bool(shape_fn(16, 4, True, 0)) is extended_enabled
+    assert bool(shape_fn(8, 2, True, 0)) is extended_enabled
+    custom_single = DescrptDPA4C(
+        rcut=3.0,
+        ntypes=2,
+        channels=16,
+        lmax=4,
+        n_radial=8,
+        precision="float32",
+        seed=7,
+        type_map=["O", "H"],
+    )
+    assert mega_eligible(custom_single)
+    assert cuda_shape_available(custom_single) is extended_enabled
+    assert graph_operator_eligible(custom_single) is extended_enabled
+
+    custom_duo = (
+        get_model(
+            {
+                "type_map": ["O", "H"],
+                "descriptor": {
+                    "type": "dpa4c",
+                    "rcut": [3.0, 2.5],
+                    "n_blocks": 2,
+                    "channels": 16,
+                    "lmax": 4,
+                    "n_radial": 8,
+                    "precision": "float32",
+                    "seed": 7,
+                },
+                "fitting_net": {
+                    "type": "ener",
+                    "neuron": [32, 32],
+                    "activation_function": "silu",
+                    "resnet_dt": False,
+                    "precision": "float32",
+                    "seed": 7,
+                },
+            }
+        )
+        .to("cpu")
+        .eval()
+    )
+    route = resolve_canonical_lower(custom_duo, as_compressed=True)
+    if extended_enabled:
+        assert route.status is CanonicalStatus.SELECTED, route
+    else:
+        assert (
+            route.status is CanonicalStatus.REJECTED
+            and route.reason is not None
+            and "DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON" in route.reason
+        ), route

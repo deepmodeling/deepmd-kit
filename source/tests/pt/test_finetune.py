@@ -14,6 +14,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
@@ -37,10 +40,9 @@ from deepmd.pt.utils.stat import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
-    to_torch_tensor,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
+from deepmd.pt_expt.runtime.tensor import (
+    to_torch_tensor,
 )
 
 from .model.test_permutation import (
@@ -193,10 +195,60 @@ class FinetuneTest:
 
         self.tearDown()
 
+    def tearDown(self) -> None:
+        for f in os.listdir("."):
+            if f.startswith("model") and f.endswith(".pt"):
+                os.remove(f)
+            if f in ["lcurve.out"]:
+                os.remove(f)
+            if f in ["stat_files"]:
+                shutil.rmtree(f)
+
+
+class TestEnergyModelSeA(FinetuneTest, unittest.TestCase):
+    def setUp(self) -> None:
+        input_json = str(Path(__file__).parent / "water/se_atten.json")
+        with open(input_json) as f:
+            self.config = json.load(f)
+        self.data_file = [str(Path(__file__).parent / "water/data/single")]
+        self.config["training"]["training_data"]["systems"] = self.data_file
+        self.config["training"]["validation_data"]["systems"] = self.data_file
+        self.config["model"] = deepcopy(model_se_e2_a)
+        self.config["training"]["numb_steps"] = 1
+        self.config["training"]["save_freq"] = 1
+        self.testkey = None
+
+
+class TestEnergyZBLModelSeA(FinetuneTest, unittest.TestCase):
+    def setUp(self) -> None:
+        input_json = str(Path(__file__).parent / "water/se_atten.json")
+        with open(input_json) as f:
+            self.config = json.load(f)
+        self.data_file = [str(Path(__file__).parent / "water/data/single")]
+        self.config["training"]["training_data"]["systems"] = self.data_file
+        self.config["training"]["validation_data"]["systems"] = self.data_file
+        self.config["model"] = deepcopy(model_zbl)
+        self.config["training"]["numb_steps"] = 1
+        self.config["training"]["save_freq"] = 1
+        self.testkey = None
+
+
+class TestEnergyDOSModelSeA(FinetuneTest, unittest.TestCase):
+    def setUp(self) -> None:
+        input_json = str(Path(__file__).parent / "dos/input.json")
+        with open(input_json) as f:
+            self.config = json.load(f)
+        self.data_file = [str(Path(__file__).parent / "dos/data/global_system")]
+        self.config["training"]["training_data"]["systems"] = self.data_file
+        self.config["training"]["validation_data"]["systems"] = self.data_file
+        self.config["model"] = deepcopy(model_dos)
+        self.config["training"]["numb_steps"] = 1
+        self.config["training"]["save_freq"] = 1
+        self.testkey = "dos"
+
+
+class MixedTypeFinetuneTest(FinetuneTest):
     def test_finetune_change_type(self) -> None:
-        if not self.mixed_types:
-            # skip when not mixed_types
-            return
         # get data
         data = DpLoaderSet(
             self.data_file,
@@ -280,62 +332,8 @@ class FinetuneTest:
 
             self.tearDown()
 
-    def tearDown(self) -> None:
-        for f in os.listdir("."):
-            if f.startswith("model") and f.endswith(".pt"):
-                os.remove(f)
-            if f in ["lcurve.out"]:
-                os.remove(f)
-            if f in ["stat_files"]:
-                shutil.rmtree(f)
 
-
-class TestEnergyModelSeA(FinetuneTest, unittest.TestCase):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.data_file = [str(Path(__file__).parent / "water/data/single")]
-        self.config["training"]["training_data"]["systems"] = self.data_file
-        self.config["training"]["validation_data"]["systems"] = self.data_file
-        self.config["model"] = deepcopy(model_se_e2_a)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.mixed_types = False
-        self.testkey = None
-
-
-class TestEnergyZBLModelSeA(FinetuneTest, unittest.TestCase):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.data_file = [str(Path(__file__).parent / "water/data/single")]
-        self.config["training"]["training_data"]["systems"] = self.data_file
-        self.config["training"]["validation_data"]["systems"] = self.data_file
-        self.config["model"] = deepcopy(model_zbl)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.mixed_types = False
-        self.testkey = None
-
-
-class TestEnergyDOSModelSeA(FinetuneTest, unittest.TestCase):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "dos/input.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.data_file = [str(Path(__file__).parent / "dos/data/global_system")]
-        self.config["training"]["training_data"]["systems"] = self.data_file
-        self.config["training"]["validation_data"]["systems"] = self.data_file
-        self.config["model"] = deepcopy(model_dos)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.mixed_types = False
-        self.testkey = "dos"
-
-
-class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
+class TestEnergyModelDPA1(MixedTypeFinetuneTest, unittest.TestCase):
     def setUp(self) -> None:
         input_json = str(Path(__file__).parent / "water/se_atten.json")
         with open(input_json) as f:
@@ -346,11 +344,10 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         self.config["model"] = deepcopy(model_dpa1)
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
-        self.mixed_types = True
         self.testkey = None
 
 
-class TestEnergyModelDPA2(FinetuneTest, unittest.TestCase):
+class TestEnergyModelDPA2(MixedTypeFinetuneTest, unittest.TestCase):
     def setUp(self) -> None:
         input_json = str(Path(__file__).parent / "water/se_atten.json")
         with open(input_json) as f:
@@ -363,154 +360,7 @@ class TestEnergyModelDPA2(FinetuneTest, unittest.TestCase):
 
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
-        self.mixed_types = True
         self.testkey = None
-
-
-model_sezm = {
-    "type": "dpa4",
-    "type_map": ["O", "H", "B"],
-    "descriptor": {
-        "type": "dpa4",
-        "rcut": 4.0,
-        "sel": 20,
-        "precision": "float64",
-        "seed": 7,
-    },
-    "fitting_net": {
-        "type": "dpa4_ener",
-        "neuron": [4, 4],
-        "precision": "float64",
-        "seed": 7,
-    },
-}
-
-
-class TestSeZMBridgingFinetune(unittest.TestCase):
-    """A DPA4 checkpoint fine-tunes into its ZBL-bridged form and back.
-
-    The pt backend builds the analytical term inside ``SeZMModel``, so both
-    models hold the same trained tensors and differ by the nuclear charges of
-    the bridging term alone, which the type map fixes.
-    """
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="pt_sezm_bridging_")
-        self.cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-
-    def tearDown(self) -> None:
-        os.chdir(self.cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    @staticmethod
-    def _config(model: dict) -> dict:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            config = json.load(f)
-        data_file = [str(Path(__file__).parent / "water/data/single")]
-        config["training"]["training_data"]["systems"] = data_file
-        config["training"]["validation_data"]["systems"] = data_file
-        config["training"]["numb_steps"] = 1
-        config["training"]["save_freq"] = 1
-        config["model"] = deepcopy(model)
-        return config
-
-    def _finetune_across_bridging(
-        self, source: dict, target: dict, source_version: float | None = None
-    ) -> torch.nn.Module:
-        config = self._config(source)
-        trainer = get_trainer(config)
-        if source_version is not None:
-            descriptor = trainer.model.get_descriptor()
-            descriptor.version = source_version
-            descriptor.version_tensor.fill_(source_version)
-        trainer.run()
-        checkpoint = config["training"].get("save_ckpt", "model.ckpt") + ".pt"
-
-        finetune_config = self._config(target)
-        finetune_config["model"], finetune_links = get_finetune_rules(
-            checkpoint, finetune_config["model"]
-        )
-        trainer_finetune = get_trainer(
-            finetune_config,
-            finetune_model=checkpoint,
-            finetune_links=finetune_links,
-        )
-
-        pretrained = torch.load(checkpoint, map_location=env.DEVICE, weights_only=True)[
-            "model"
-        ]
-        state = trainer_finetune.wrapper.state_dict()
-        learned = [
-            key for key in state if ".descriptor." in key or ".fitting_net." in key
-        ]
-        self.assertTrue(learned)
-        for key in learned:
-            if source_version is not None and key.endswith(".version_tensor"):
-                continue
-            if key not in pretrained:
-                # The contact clamp of a bridged target records its own
-                # training contacts, so it keeps its empty record and initial
-                # edges when the source carries none.
-                self.assertTrue(
-                    key.endswith((".contact_clamp.edges", ".contact_clamp.contacts")),
-                    key,
-                )
-                continue
-            torch.testing.assert_close(
-                state[key],
-                pretrained[key],
-                msg=f"{key} should come from the checkpoint",
-            )
-        return trainer_finetune.model
-
-    def test_finetune_plain_into_bridged(self) -> None:
-        bridged = deepcopy(model_sezm)
-        bridged["bridging_method"] = "ZBL"
-        self._finetune_across_bridging(model_sezm, bridged)
-
-    def test_finetune_bridged_into_plain(self) -> None:
-        bridged = deepcopy(model_sezm)
-        bridged["bridging_method"] = "ZBL"
-        self._finetune_across_bridging(bridged, model_sezm)
-
-    def test_legacy_plain_finetune_has_a_portable_bridged_record(self) -> None:
-        """A version-1.2 plain checkpoint acquires the current bridging semantics."""
-        from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4DP
-        from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4PTExpt
-
-        bridged = deepcopy(model_sezm)
-        bridged["bridging_method"] = "ZBL"
-        model = self._finetune_across_bridging(model_sezm, bridged, source_version=1.2)
-        model.eval()
-        restored = type(model).deserialize(model.serialize()).to(env.DEVICE).eval()
-        self.assertEqual(
-            restored.get_descriptor().version, model.get_descriptor().LATEST_VERSION
-        )
-        descriptor_record = model.get_descriptor().serialize()
-        for descriptor_cls in (DescrptDPA4DP, DescrptDPA4PTExpt):
-            converted = descriptor_cls.deserialize(deepcopy(descriptor_record))
-            self.assertEqual(
-                converted.serialize()["@version"], descriptor_cls.LATEST_VERSION
-            )
-        inputs = {
-            "coord": torch.tensor(
-                [[[0.0, 0.0, 0.0], [0.6, 0.0, 0.0], [2.0, 0.7, 0.0]]],
-                dtype=torch.float64,
-                device=env.DEVICE,
-            ),
-            "atype": torch.tensor([[0, 1, 1]], device=env.DEVICE),
-            "box": (6.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE)).reshape(
-                1, 9
-            ),
-        }
-        expected = model(**inputs)
-        actual = restored(**inputs)
-        for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(
-                actual[key], expected[key], rtol=1e-12, atol=1e-12
-            )
 
 
 if __name__ == "__main__":

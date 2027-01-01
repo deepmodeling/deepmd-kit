@@ -15,6 +15,15 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.data.stat_file import (
+    load_required_items,
+)
+from deepmd.dpmodel.elements.vacuum_reference import (
+    reference_charge_spin,
+    reference_spin,
+    resolve_vacuum_ref,
+    store_reference_charge_spin,
+)
 from deepmd.pt.model.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
@@ -35,20 +44,11 @@ from deepmd.pt.model.task.ener import (
 from deepmd.pt.model.task.sezm_ener import (
     SeZMEnergyFittingNet,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.stat_file import (
-    load_required_items,
-)
-from deepmd.utils.vacuum_reference import (
-    reference_charge_spin,
-    reference_spin,
-    resolve_vacuum_ref,
-    store_reference_charge_spin,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -141,7 +141,7 @@ class SeZMAtomicModel(DPAtomicModel):
 
         A table exists for every condition the descriptor takes when the
         fitting references the isolated atoms (see
-        :mod:`deepmd.utils.vacuum_reference`). With the native spin, a type
+        :mod:`deepmd.dpmodel.elements.vacuum_reference`). With the native spin, a type
         whose spin moment the preset does not name must be named by its
         element symbol. A type whose charge/spin condition the preset does not
         name is referenced to the default condition of the model; that

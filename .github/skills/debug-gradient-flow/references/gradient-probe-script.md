@@ -22,7 +22,7 @@ import torch
 
 from deepmd.pt_expt.entrypoints.main import get_trainer
 from deepmd.utils.argcheck import normalize
-from deepmd.utils.compat import update_deepmd_input
+from deepmd.config.compat import update_deepmd_input
 
 # Adapt this path to your training data
 EXAMPLE_DIR = os.path.join(

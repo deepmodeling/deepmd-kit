@@ -8,6 +8,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
     GLOBAL_TF_FLOAT_PRECISION,
@@ -17,9 +20,6 @@ from deepmd.tf.env import (
 )
 from deepmd.tf.utils.sess import (
     run_sess,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .descriptor import (

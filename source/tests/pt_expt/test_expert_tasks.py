@@ -12,31 +12,35 @@ from pathlib import (
     Path,
 )
 
+import pytest
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    expand_model_preset,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
 )
-from deepmd.pt_expt.utils.finetune import (
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
+)
+from deepmd.pt_expt.train.finetune import (
     get_finetune_rules,
 )
-from deepmd.pt_expt.utils.multi_task import (
+from deepmd.pt_expt.train.multi_task import (
     preprocess_shared_params,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
 )
 
 from .compile_utils import (
@@ -130,24 +134,41 @@ def build_trainer(
     if multi_task:
         config["model"], shared_links = preprocess_shared_params(config["model"])
     finetune_links = None
-    if finetune_model is not None:
-        config["model"], finetune_links = get_finetune_rules(
-            finetune_model, config["model"]
-        )
+    source = TrainingSource.load(finetune_model=finetune_model)
+    if source is not None:
+        config["model"], finetune_links = get_finetune_rules(source, config["model"])
     config = update_deepmd_input(config, warning=False)
     config = normalize(config, multi_task=multi_task)
     return get_trainer(
         config,
         init_model=init_model,
         restart_model=restart_model,
-        finetune_model=finetune_model,
+        source=source,
         finetune_links=finetune_links,
         shared_links=shared_links,
     )
 
 
-def task_state(model: torch.nn.Module) -> list[torch.Tensor]:
-    return [parameter.detach().clone() for parameter in branch_local_parameters(model)]
+def task_state(models: dict[str, torch.nn.Module]) -> dict[str, list[torch.Tensor]]:
+    return {
+        key: [p.detach().clone() for p in branch_local_parameters(model)]
+        for key, model in models.items()
+    }
+
+
+def changed_tasks(
+    before: dict[str, list[torch.Tensor]], models: dict[str, torch.nn.Module]
+) -> set[str]:
+    return {
+        key
+        for key, model in models.items()
+        if any(
+            not torch.equal(old, new)
+            for old, new in zip(
+                before[key], branch_local_parameters(model), strict=True
+            )
+        )
+    }
 
 
 class TestExpertTasks(unittest.TestCase):
@@ -176,12 +197,16 @@ class TestExpertTasks(unittest.TestCase):
         config["training"]["enable_compile"] = compiled
         trainer = build_trainer(config)
         try:
-            task = next(iter(trainer.training_tasks))
-            input_dict, label_dict = trainer.get_data(is_train=True, task_key=task.key)
-            _, loss, _ = trainer.wrapper(
-                **input_dict, cur_lr=1e-3, label=label_dict, task_key=task.key
+            inputs, labels = trainer.get_data(is_train=True, task_key="water")
+            loss, _, _ = trainer.wrapper(
+                **inputs, cur_lr=1e-3, label=labels, task_key="water"
             )
             loss.backward()
+            active = branch_local_parameters(trainer.models["water"])
+            inactive = branch_local_parameters(trainer.models["ice"])
+            self.assertTrue(any(p.grad is not None and p.grad.any() for p in active))
+            self.assertTrue(inactive)
+            self.assertTrue(all(p.grad is None for p in inactive))
             gradients = [
                 parameter.grad
                 for parameter in trainer.wrapper.parameters()
@@ -278,7 +303,7 @@ class TestExpertTasks(unittest.TestCase):
             )
         # Several tasks train the weights of their own, and a single task
         # fixes nothing else.
-        before = {key: task_state(trainer.models[key]) for key in trainer.model_keys}
+        before = task_state(trainer.models)
         for key in trainer.model_keys:
             self.assertTrue(
                 all(
@@ -295,16 +320,7 @@ class TestExpertTasks(unittest.TestCase):
                 fixed,
             )
         trainer.run()
-        moved = {
-            key: any(
-                not torch.equal(old, new)
-                for old, new in zip(
-                    before[key], task_state(trainer.models[key]), strict=True
-                )
-            )
-            for key in trainer.model_keys
-        }
-        self.assertTrue(any(moved.values()), moved)
+        self.assertTrue(changed_tasks(before, trainer.models))
 
     def test_new_task_initializes_a_fitting_without_moe(self) -> None:
         trainer = build_trainer(single_task_config("water", _PLAIN_FITTING))
@@ -346,64 +362,84 @@ class TestExpertTasks(unittest.TestCase):
                     state[name.replace("model.Default.", "model.vapor.")], value
                 )
 
-    def test_an_unmerged_model_continues_training(self) -> None:
-        """A checkpoint that still holds MoE restarts and initializes a model.
 
-        MoE is part of the model, so a checkpoint of a model that has it holds
-        the increments and the router along with the shared weights, and a
-        training that starts from it continues the MoE model rather than a
-        plain one.
-        """
-        trainer = build_trainer(single_task_config("water"))
-        trainer.run()
-        checkpoint = os.path.join(self.tmpdir, "model.ckpt.pt")
-        saved = torch.load(checkpoint, map_location=DEVICE, weights_only=True)["model"]
-        expert = {
-            name
-            for name in saved
-            if any(
-                key in name
-                for key in ("task_weight", "element_weight", "expert_weight")
-            )
-        }
-        self.assertTrue(expert)
-        self.assertTrue(any(bool(saved[name].any()) for name in expert))
-        self.assertTrue(any("expert_router" in name for name in saved))
+@pytest.mark.usefixtures("deterministic_reductions")
+@pytest.mark.parametrize(
+    ("config", "active"),
+    [
+        pytest.param(single_task_config("water"), set(), id="single"),
+        pytest.param(
+            multi_task_config({"water": {}, "vapor": {}}, _PLAIN_FITTING),
+            {"water"},
+            id="multi",
+        ),
+    ],
+)
+def test_expert_checkpoint(
+    config: dict,
+    active: set[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initialization takes the weights alone. Restart reproduces the next update."""
+    monkeypatch.chdir(tmp_path)
+    # Seed 6 selects vapor, water, water, so resetting the sampler changes
+    # the third task. Dense search fixes the input order of edge reductions.
+    config["training"].update(numb_steps=3, seed=6, neighbor_graph_method="dense")
+    uninterrupted = build_trainer(config)
+    uninterrupted.run()
 
-        for mode in ("restart_model", "init_model"):
-            resumed = build_trainer(single_task_config("water"), **{mode: checkpoint})
-            state = resumed._unwrapped.state_dict()
-            for name in expert:
-                torch.testing.assert_close(state[name], saved[name], msg=name)
-            resumed.run()
+    checkpoint = "model.ckpt-2.pt"
+    saved = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
+    weights = {
+        name.removeprefix("model."): value
+        for name, value in saved["model"].items()
+        if torch.is_tensor(value)
+    }
+    keys = list(config["model"].get("model_dict", ["Default"]))
+    for key in keys:
+        branch = {n: v for n, v in weights.items() if n.startswith(f"{key}.")}
+        assert any("expert_router" in name for name in branch)
+        for part in ("element_weight", "expert_weight"):
+            assert any(part in name and value.any() for name, value in branch.items())
+        task = [value for name, value in branch.items() if "task_weight" in name]
+        assert task and any(value.any() for value in task) == (len(keys) > 1)
 
-    def test_a_multi_task_model_continues_training(self) -> None:
-        """A multi-task checkpoint keeps the MoE of every branch.
+    initialized = build_trainer(config, init_model=checkpoint)
+    initialized._close_data_systems()
+    assert initialized.start_step == 0
+    assert not initialized.optimizer.state
 
-        The branches share the descriptor, so they share its MoE as well; a
-        restart and an initialization restore those weights along with the
-        task increments of every branch.
-        """
-        branches = {"water": {}, "vapor": {}}
-        trainer = build_trainer(multi_task_config(branches, _PLAIN_FITTING))
-        trainer.run()
-        checkpoint = os.path.join(self.tmpdir, "model.ckpt.pt")
-        saved = torch.load(checkpoint, map_location=DEVICE, weights_only=True)["model"]
-        expert = {
-            name
-            for name in saved
-            if any(
-                key in name
-                for key in ("task_weight", "element_weight", "expert_weight")
-            )
-        }
-        self.assertTrue(expert)
-        for mode in ("restart_model", "init_model"):
-            resumed = build_trainer(
-                multi_task_config(branches, _PLAIN_FITTING), **{mode: checkpoint}
-            )
-            self.assertEqual(set(resumed.model_keys), set(branches))
-            state = resumed._unwrapped.state_dict()
-            for name in expert:
-                torch.testing.assert_close(state[name], saved[name], msg=name)
-            resumed.run()
+    config["training"].update(save_ckpt="resumed.ckpt", disp_file="resumed.out")
+    resumed = build_trainer(config, restart_model=checkpoint)
+    assert resumed.start_step == 2
+    for trainer in (initialized, resumed):
+        assert trainer.model_keys == keys
+        torch.testing.assert_close(
+            trainer.wrapper.model.state_dict(), weights, rtol=0, atol=0
+        )
+    assert saved["optimizer"]["state"]
+    torch.testing.assert_close(
+        resumed.optimizer.state_dict()["state"],
+        saved["optimizer"]["state"],
+        rtol=0,
+        atol=0,
+    )
+
+    before = task_state(resumed.models)
+    resumed.run()
+    for trainer in (uninterrupted, resumed):
+        assert trainer.scheduler.last_epoch == 3
+        assert changed_tasks(before, trainer.models) == active
+        state = trainer.wrapper.model.state_dict()
+        assert any(
+            "expert_weight" in name and not torch.equal(state[name], value)
+            for name, value in weights.items()
+        )
+    torch.testing.assert_close(
+        resumed.wrapper.model.state_dict(), uninterrupted.wrapper.model.state_dict()
+    )
+    actual = resumed.optimizer.state_dict()
+    expected = uninterrupted.optimizer.state_dict()
+    assert actual["param_groups"] == expected["param_groups"]
+    torch.testing.assert_close(actual["state"], expected["state"])

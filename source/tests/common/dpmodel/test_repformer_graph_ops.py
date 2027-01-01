@@ -21,7 +21,7 @@ from deepmd.dpmodel.descriptor.repformers import (
     symmetrization_op,
     symmetrization_op_graph,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     center_edge_pairs,
 )
 

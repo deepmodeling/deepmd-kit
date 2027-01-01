@@ -6,6 +6,9 @@ from abc import (
 import numpy as np
 import torch
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -13,17 +16,18 @@ from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
 from deepmd.dpmodel.modifier.base_modifier import (
     make_base_modifier,
 )
-from deepmd.pt.utils.env import (
-    DEVICE,
+from deepmd.pt.utils.utils import (
+    to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
     RESERVED_PRECISION_DICT,
 )
-from deepmd.pt.utils.utils import (
-    to_numpy_array,
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.data import (
-    DeepmdData,
 )
 
 
@@ -124,18 +128,18 @@ class BaseModifier(torch.nn.Module, make_base_modifier()):
         coord_input = torch.tensor(
             data["coord"].reshape([nframes, natoms, 3]).astype(prec),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         type_input = torch.tensor(
             atom_types.astype(NP_PRECISION_DICT[RESERVED_PRECISION_DICT[torch.long]]),
             dtype=torch.long,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         if data["box"] is not None:
             box_input = torch.tensor(
                 data["box"].reshape([nframes, 3, 3]).astype(prec),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
+                device=env.DEVICE,
             )
         else:
             box_input = None

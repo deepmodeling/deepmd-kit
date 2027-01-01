@@ -6,20 +6,20 @@ import logging
 
 import pytest
 
-from deepmd.dpmodel.utils.multi_task import (
-    preprocess_shared_params,
-)
-from deepmd.utils.argcheck import (
-    normalize,
-)
-from deepmd.utils.compat import (
+from deepmd.config.compat import (
     update_deepmd_input,
 )
-from deepmd.utils.model_preset import (
+from deepmd.config.multi_task import (
+    preprocess_shared_params,
+)
+from deepmd.config.presets import (
     MODEL_PRESETS,
     PERIODIC_TABLE,
     expand_model_preset,
     get_model_preset,
+)
+from deepmd.utils.argcheck import (
+    normalize,
 )
 
 TRAINING = {"training_data": {"systems": ["fake"]}, "numb_steps": 10}
@@ -56,7 +56,7 @@ def test_explicit_entries_override_and_supplement(caplog) -> None:
         "use_compile": False,
     }
     original = copy.deepcopy(model)
-    with caplog.at_level(logging.INFO, logger="deepmd.utils.model_preset"):
+    with caplog.at_level(logging.INFO, logger="deepmd.config.presets"):
         expanded = expand_model_preset(model)
     assert model == original
     preset = get_model_preset("dpa4-nano-v20260911")
@@ -237,12 +237,13 @@ def test_version_descriptor_options(family: str, version: str, options: dict) ->
             assert {key: descriptor[key] for key in options} == options
 
 
-@pytest.mark.parametrize("grade", ["mini", "neo", "air", "plus"])
-def test_duo_preset_adds_one_block_to_its_grade(grade: str) -> None:
-    single = get_model_preset(f"dpa4c-{grade}-v20260911")
-    duo = get_model_preset(f"dpa4c-{grade}-duo-v20260911")
+@pytest.mark.parametrize("name", [name for name in MODEL_PRESETS if "-duo-" in name])
+def test_duo_preset_adds_one_block_to_its_grade(name: str) -> None:
+    single = get_model_preset(name.replace("-duo-", "-"))
+    duo = get_model_preset(name)
     assert duo["descriptor"] == {**single["descriptor"], "n_blocks": 2}
     assert duo["fitting_net"] == single["fitting_net"]
+    assert duo.get("bridging_method") == single.get("bridging_method")
 
 
 def test_presets_carry_no_runtime_options() -> None:
@@ -268,7 +269,7 @@ def test_presets_carry_no_runtime_options() -> None:
 
 
 def test_periodic_table_matches_econf_type_map() -> None:
-    from deepmd.utils.econf_embd import (
+    from deepmd.dpmodel.elements.configuration import (
         type_map,
     )
 

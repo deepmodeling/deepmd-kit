@@ -7,14 +7,14 @@ from typing import (
 
 import paddle
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
 )
 from deepmd.pd.model.model.model import (
     BaseModel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 

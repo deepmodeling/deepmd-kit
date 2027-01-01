@@ -4,9 +4,12 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     segment_max,
     segment_softmax,
+)
+from deepmd.dpmodel.neighbor.graph.attention import (
+    attention_tiles,
 )
 
 
@@ -45,6 +48,24 @@ class TestSegmentSoftmax:
         ref0 = ref0 / ref0.sum()
         np.testing.assert_allclose(w[:3], ref0, atol=1e-12)
         np.testing.assert_allclose(w[3], 1.0, atol=1e-12)
+
+    def test_attention_tiles_with_vacancies(self) -> None:
+        """Short and long rows share blocks without sharing softmax denominators."""
+        rng = np.random.default_rng(42)
+        dst = rng.permutation(np.repeat(np.arange(3), [3, 64, 5]))
+        active = np.arange(dst.size) % 11 != 0
+        query, key, value = rng.normal(size=(3, dst.size, 4))
+        tiles = attention_tiles(dst, active, 3, presorted=False)
+        vacancies = np.arange(dst.size) % 3
+        weights = tiles.softmax(tiles.dot(query, key), vacant_count=vacancies)
+        result = tiles.combine(weights, value)
+        expected = np.zeros_like(value)
+        for center in range(3):
+            take = active & (dst == center)
+            ex = np.exp(query[take] @ key[take].T)
+            denom = ex.sum(axis=1) + vacancies[take]
+            expected[take] = (ex @ value[take]) / denom[:, None]
+        np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12)
 
     def test_stable_large_logits(self) -> None:
         logits = np.array([1e30, 1e30 + 1.0])
@@ -442,7 +463,7 @@ class TestSlotOccupancy:
         return cls._h(sw * hi)
 
     def test_unbinding_capacity_is_bitwise_one(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -453,7 +474,7 @@ class TestSlotOccupancy:
         np.testing.assert_array_equal(theta, np.ones(6))  # bitwise
 
     def test_binding_matches_bisection(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -471,7 +492,7 @@ class TestSlotOccupancy:
             assert theta[4:].sum() <= cap1 + 1e-10
 
     def test_ties_and_zeros(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -481,7 +502,7 @@ class TestSlotOccupancy:
         np.testing.assert_allclose(theta, [1 / 3, 1 / 3, 1 / 3, 0.0], rtol=1e-12)
 
     def test_empty_segment_no_nan(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -494,7 +515,7 @@ class TestSlotOccupancy:
     def test_torch_matches_numpy(self) -> None:
         import torch
 
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -543,7 +564,7 @@ class TestGradientContinuity:
         makes the FD derivative of theta continuous.  A pole or kink would
         keep an O(1) derivative step under grid refinement.
         """
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -658,7 +679,7 @@ class TestFloat32WaterFillingStability:
         return h(sw * hi)
 
     def test_reviewer_repro_float32(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 
@@ -672,7 +693,7 @@ class TestFloat32WaterFillingStability:
         np.testing.assert_allclose(float(theta.sum()), 3.0, rtol=1e-5)
 
     def test_log_spaced_float32_weights_match_bisection(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.segment import (
+        from deepmd.dpmodel.neighbor.graph.segment import (
             _slot_occupancy,
         )
 

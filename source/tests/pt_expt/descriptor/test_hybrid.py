@@ -17,10 +17,10 @@ from deepmd.pt_expt.descriptor.se_e2_a import (
 from deepmd.pt_expt.descriptor.se_r import (
     DescrptSeR,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 

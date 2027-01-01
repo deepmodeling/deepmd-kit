@@ -6,6 +6,10 @@ from collections.abc import (
 import numpy as np
 import paddle
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.neighbor.statistics import NeighborStat as BaseNeighborStat
 from deepmd.pd.utils.auto_batch_size import (
     AutoBatchSize,
 )
@@ -15,10 +19,6 @@ from deepmd.pd.utils.env import (
 from deepmd.pd.utils.nlist import (
     extend_coord_with_ghosts,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.neighbor_stat import NeighborStat as BaseNeighborStat
 
 
 class NeighborStatOP(paddle.nn.Layer):

@@ -2,19 +2,18 @@
 //
 // Fused rotate-to-local + radial degree mixing for SeZM / DPA4 training.
 //
-// The operator gathers the source-node features of every edge, applies the
+// The operator gathers the endpoint features of every edge, applies the
 // block-diagonal Wigner-D rotation over its structural non-zeros only (the
 // m-major reduced rows |m| <= 1), applies the edge-conditioned radial degree
 // mixing, and stores straight into the focus-major layout (F, E, ROW) with
 // ROW = (3 lmax + 1) Cf that the mixing stack consumes:
 //
-//   x_local[e, r, c] = sum_j D_e[row_sel(r), col(r, j)] x[src[e], col(r, j), c]
+//   x_local[e, r, c] = sum_j D_e[row_sel(r), col(r, j)] x_e[col(r, j), c]
 //   u[f, e, r, cf]   = mix(x_local)[e, r, c],  c = f Cf + cf
 //
-// with the mixing one of
+// Here x_e is the source row or the sum of both endpoint rows. The mixer is
 //   RANK == 0:  x_local[e, r, c] * rad[e, deg(r), c]
-//   RANK == 1:  (sum_i k[e, i, o] x_local[e, i, c]) * cb[c]
-//   RANK >= 2:  sum_i (sum_t k[e, i, o, t] cb[t, c]) x_local[e, i, c]
+//   RANK >= 1:  sum_i (sum_t k[e, i, o, t] cb[t, c]) x_local[e, i, c]
 // where the degree kernel contracts the m = 0 rows over (L+1)^2 pairs and
 // the |m| = 1 rows over L^2 pairs shared by the two signed halves.
 //
@@ -75,13 +74,16 @@ using namespace dpa4_sezm_kernels;
 
 namespace {
 
-void check_rotate_inputs(const at::Tensor& x,
-                         const at::Tensor& src,
+void check_rotate_inputs(const dpa4_sezm::EdgeOperand& operand,
                          const at::Tensor& runs,
+                         const at::Tensor& kc,
+                         const at::Tensor& cb,
                          int64_t lmax,
                          int64_t n_focus,
                          int64_t rank,
                          const char* who) {
+  const auto& x = operand.x;
+  const auto& src = operand.index;
   TORCH_CHECK(x.is_cuda() && x.dim() == 3 && x.stride(2) == 1, who,
               ": x must be (N, D, C_wide) with unit channel stride");
   TORCH_CHECK(1 <= lmax && lmax <= kMaxLmax, who, ": unsupported lmax");
@@ -95,11 +97,17 @@ void check_rotate_inputs(const at::Tensor& x,
   TORCH_CHECK(x.size(2) <= kNarrowChannelLanes ||
                   (lmax == kMaxLmax && x.size(2) <= kWideChannelLanes),
               who, ": channel width exceeds the supported block lane count");
+  TORCH_CHECK(!operand.destination.defined() ||
+                  x.size(2) <= paired_max_channels((int)lmax),
+              who,
+              ": paired channel width exceeds the supported paired lane count");
   const int64_t dim = (lmax + 1) * (lmax + 1);
   TORCH_CHECK(runs.is_contiguous() && runs.dim() == 2 &&
                   runs.size(0) == src.size(0) && runs.size(1) == 3 * dim - 2,
               who, ": runs must be contiguous (E, 3 * DIM - 2)");
   TORCH_CHECK(src.scalar_type() == at::kLong, who, ": src must be int64");
+  dpa4_sezm_kernels::check_mixer_layout(src.size(0), x.size(2), kc, cb, lmax,
+                                        rank, who);
 }
 
 // Dispatch helper over the compile-time (L, RANK) grid.
@@ -137,18 +145,18 @@ void dispatch_l_rank(int64_t lmax, int64_t rank, const F& f) {
 // ---------------------------------------------------------------------------
 namespace dpa4_sezm {
 
-at::Tensor rotate_mix_fwd(const at::Tensor& x_in,
-                          const at::Tensor& src,
+at::Tensor rotate_mix_fwd(const EdgeOperand& operand,
                           const at::Tensor& runs_in,
                           const at::Tensor& kc_in,
                           const at::Tensor& cb_in,
                           int64_t lmax,
                           int64_t n_focus,
                           int64_t rank) {
-  check_rotate_inputs(x_in, src, runs_in, lmax, n_focus, rank,
+  const auto& x = operand.x;
+  const auto& src = operand.index;
+  check_rotate_inputs(operand, runs_in, kc_in, cb_in, lmax, n_focus, rank,
                       "sezm_rotate_mix_fwd");
-  const c10::cuda::CUDAGuard guard(x_in.device());
-  const at::Tensor x = x_in.stride(2) == 1 ? x_in : x_in.contiguous();
+  const c10::cuda::CUDAGuard guard(x.device());
   const at::Tensor runs = runs_in.contiguous();
   const at::Tensor kc = kc_in.contiguous();
   const at::Tensor cb = cb_in.contiguous();
@@ -165,10 +173,9 @@ at::Tensor rotate_mix_fwd(const at::Tensor& x_in,
   DPA4_SEZM_DISPATCH_TYPES(x.scalar_type(), "rotate_mix_fwd", [&] {
     dispatch_l_rank(lmax, rank, [&](auto lc, auto rc) {
       launch_rotate_mix_fwd<scalar_t, decltype(lc)::value, decltype(rc)::value>(
-          x.data_ptr<scalar_t>(), src.data_ptr<long>(),
-          runs.data_ptr<scalar_t>(), kc.data_ptr<scalar_t>(),
-          cb.data_ptr<scalar_t>(), u.data_ptr<scalar_t>(), n_edge, x.stride(0),
-          x.stride(1), cf, c_wide, threads, stream);
+          operand.rows<scalar_t>(), runs.data_ptr<scalar_t>(),
+          kc.data_ptr<scalar_t>(), cb.data_ptr<scalar_t>(),
+          u.data_ptr<scalar_t>(), n_edge, cf, c_wide, threads, stream);
     });
   });
   DPA4_RM_CHECK_LAUNCH("sezm_rotate_mix_fwd");
@@ -176,9 +183,7 @@ at::Tensor rotate_mix_fwd(const at::Tensor& x_in,
 }
 
 std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
-    const at::Tensor& x_in,
-    const at::Tensor& h_gx_in,
-    const at::Tensor& src,
+    const EdgeOperand& operand,
     const at::Tensor& runs_in,
     const c10::optional<at::Tensor>& h_gruns,
     const at::Tensor& kc_in,
@@ -187,12 +192,11 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
     int64_t lmax,
     int64_t n_focus,
     int64_t rank) {
-  check_rotate_inputs(x_in, src, runs_in, lmax, n_focus, rank,
+  const auto& x = operand.x;
+  const auto& src = operand.index;
+  check_rotate_inputs(operand, runs_in, kc_in, cb_in, lmax, n_focus, rank,
                       "sezm_rotate_mix_fwd_pair");
-  const c10::cuda::CUDAGuard guard(x_in.device());
-  const at::Tensor x = x_in.stride(2) == 1 ? x_in : x_in.contiguous();
-  const at::Tensor h_gx =
-      h_gx_in.stride(2) == 1 ? h_gx_in : h_gx_in.contiguous();
+  const c10::cuda::CUDAGuard guard(x.device());
   const at::Tensor runs = runs_in.contiguous();
   const at::Tensor kc = kc_in.contiguous();
   const at::Tensor cb = cb_in.contiguous();
@@ -215,14 +219,13 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
     dispatch_l_rank(lmax, rank, [&](auto lc, auto rc) {
       launch_rotate_mix_fwd_pair<scalar_t, decltype(lc)::value,
                                  decltype(rc)::value>(
-          x.data_ptr<scalar_t>(), h_gx.data_ptr<scalar_t>(),
-          src.data_ptr<long>(), runs.data_ptr<scalar_t>(),
+          operand.rows<scalar_t>(), operand.rows<scalar_t>(true),
+          runs.data_ptr<scalar_t>(),
           h_gruns_t.defined() ? h_gruns_t.data_ptr<scalar_t>() : nullptr,
           kc.data_ptr<scalar_t>(),
           h_gkc_t.defined() ? h_gkc_t.data_ptr<scalar_t>() : nullptr,
           cb.data_ptr<scalar_t>(), u0.data_ptr<scalar_t>(),
-          hgu0.data_ptr<scalar_t>(), n_edge, x.stride(0), x.stride(1),
-          h_gx.stride(0), h_gx.stride(1), cf, c_wide, threads, stream);
+          hgu0.data_ptr<scalar_t>(), n_edge, cf, c_wide, threads, stream);
     });
   });
   DPA4_RM_CHECK_LAUNCH("sezm_rotate_mix_fwd_pair");
@@ -231,19 +234,19 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
     const at::Tensor& grad_u_in,
-    const at::Tensor& x_in,
-    const at::Tensor& src,
+    const EdgeOperand& operand,
     const at::Tensor& runs_in,
     const at::Tensor& kc_in,
     const at::Tensor& cb_in,
     int64_t lmax,
     int64_t n_focus,
     int64_t rank) {
-  check_rotate_inputs(x_in, src, runs_in, lmax, n_focus, rank,
+  const auto& x = operand.x;
+  const auto& src = operand.index;
+  check_rotate_inputs(operand, runs_in, kc_in, cb_in, lmax, n_focus, rank,
                       "sezm_rotate_mix_bwd");
-  const c10::cuda::CUDAGuard guard(x_in.device());
+  const c10::cuda::CUDAGuard guard(x.device());
   const at::Tensor grad_u = grad_u_in.contiguous();
-  const at::Tensor x = x_in.stride(2) == 1 ? x_in : x_in.contiguous();
   const at::Tensor runs = runs_in.contiguous();
   const at::Tensor kc = kc_in.contiguous();
   const at::Tensor cb = cb_in.contiguous();
@@ -252,13 +255,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
   const int cf = c_wide / (int)n_focus;
   const long dim = (lmax + 1) * (lmax + 1);
   auto grad_x_edge = at::empty({n_edge, dim, c_wide}, x.options());
-  auto grad_runs = at::zeros_like(runs);
+  auto grad_runs = at::empty_like(runs);
   auto grad_kc = at::empty_like(kc);
   // Per-edge channel-basis partials; the reduction over edges runs as one
   // sum below (a direct atomic accumulation would serialize every edge on
   // the tiny (rank, C) output).
   auto pcb = at::empty({rank > 0 ? n_edge : 0, rank, c_wide}, x.options());
-  auto grad_cb = at::zeros_like(cb);
+  auto grad_cb = n_edge && rank ? at::Tensor() : at::zeros_like(cb);
   if (n_edge == 0) {
     return {grad_x_edge, grad_runs, grad_kc, grad_cb};
   }
@@ -267,13 +270,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
   DPA4_SEZM_DISPATCH_TYPES(x.scalar_type(), "rotate_mix_bwd", [&] {
     dispatch_l_rank(lmax, rank, [&](auto lc, auto rc) {
       launch_rotate_mix_bwd<scalar_t, decltype(lc)::value, decltype(rc)::value>(
-          grad_u.data_ptr<scalar_t>(), x.data_ptr<scalar_t>(),
-          src.data_ptr<long>(), runs.data_ptr<scalar_t>(),
-          kc.data_ptr<scalar_t>(), cb.data_ptr<scalar_t>(),
-          grad_x_edge.data_ptr<scalar_t>(), grad_runs.data_ptr<scalar_t>(),
-          grad_kc.data_ptr<scalar_t>(),
-          rank > 0 ? pcb.data_ptr<scalar_t>() : nullptr, n_edge, x.stride(0),
-          x.stride(1), cf, c_wide, threads, stream);
+          grad_u.data_ptr<scalar_t>(), operand.rows<scalar_t>(),
+          runs.data_ptr<scalar_t>(), kc.data_ptr<scalar_t>(),
+          cb.data_ptr<scalar_t>(), grad_x_edge.data_ptr<scalar_t>(),
+          grad_runs.data_ptr<scalar_t>(), grad_kc.data_ptr<scalar_t>(),
+          rank > 0 ? pcb.data_ptr<scalar_t>() : nullptr, n_edge, cf, c_wide,
+          threads, stream);
     });
   });
   DPA4_RM_CHECK_LAUNCH("sezm_rotate_mix_bwd");
@@ -288,9 +290,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     const at::Tensor& grad_u_in,
-    const at::Tensor& x_in,
-    const at::Tensor& h_gx_in,
-    const at::Tensor& src,
+    const EdgeOperand& operand,
     const at::Tensor& runs_in,
     const c10::optional<at::Tensor>& h_gruns,
     const at::Tensor& kc_in,
@@ -299,13 +299,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     int64_t lmax,
     int64_t n_focus,
     int64_t rank) {
-  check_rotate_inputs(x_in, src, runs_in, lmax, n_focus, rank,
+  const auto& x = operand.x;
+  const auto& src = operand.index;
+  check_rotate_inputs(operand, runs_in, kc_in, cb_in, lmax, n_focus, rank,
                       "sezm_rotate_mix_bwd2");
-  const c10::cuda::CUDAGuard guard(x_in.device());
+  const c10::cuda::CUDAGuard guard(x.device());
   const at::Tensor grad_u = grad_u_in.contiguous();
-  const at::Tensor x = x_in.stride(2) == 1 ? x_in : x_in.contiguous();
-  const at::Tensor h_gx =
-      h_gx_in.stride(2) == 1 ? h_gx_in : h_gx_in.contiguous();
   const at::Tensor runs = runs_in.contiguous();
   const at::Tensor kc = kc_in.contiguous();
   const at::Tensor cb = cb_in.contiguous();
@@ -320,10 +319,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
   const long dim = (lmax + 1) * (lmax + 1);
   auto grad_x_edge =
       at::empty({wants_gxe ? n_edge : 0, dim, c_wide}, x.options());
-  auto grad_runs = at::zeros_like(runs);
+  auto grad_runs = at::empty_like(runs);
   auto grad_kc = at::empty_like(kc);
   auto pcb = at::empty({rank > 0 ? n_edge : 0, rank, c_wide}, x.options());
-  auto grad_cb = at::zeros_like(cb);
+  auto grad_cb = n_edge && rank ? at::Tensor() : at::zeros_like(cb);
   if (n_edge == 0) {
     return {grad_x_edge, grad_runs, grad_kc, grad_cb};
   }
@@ -333,18 +332,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     dispatch_l_rank(lmax, rank, [&](auto lc, auto rc) {
       launch_rotate_mix_bwd2<scalar_t, decltype(lc)::value,
                              decltype(rc)::value>(
-          grad_u.data_ptr<scalar_t>(), x.data_ptr<scalar_t>(),
-          h_gx.data_ptr<scalar_t>(), src.data_ptr<long>(),
-          runs.data_ptr<scalar_t>(),
+          grad_u.data_ptr<scalar_t>(), operand.rows<scalar_t>(),
+          operand.rows<scalar_t>(true), runs.data_ptr<scalar_t>(),
           h_gruns_t.defined() ? h_gruns_t.data_ptr<scalar_t>() : nullptr,
           kc.data_ptr<scalar_t>(),
           h_gkc_t.defined() ? h_gkc_t.data_ptr<scalar_t>() : nullptr,
           cb.data_ptr<scalar_t>(),
           wants_gxe ? grad_x_edge.data_ptr<scalar_t>() : nullptr,
           grad_runs.data_ptr<scalar_t>(), grad_kc.data_ptr<scalar_t>(),
-          rank > 0 ? pcb.data_ptr<scalar_t>() : nullptr, n_edge, x.stride(0),
-          x.stride(1), h_gx.stride(0), h_gx.stride(1), cf, c_wide, threads,
-          stream);
+          rank > 0 ? pcb.data_ptr<scalar_t>() : nullptr, n_edge, cf, c_wide,
+          threads, stream);
     });
   });
   DPA4_RM_CHECK_LAUNCH("sezm_rotate_mix_bwd2");

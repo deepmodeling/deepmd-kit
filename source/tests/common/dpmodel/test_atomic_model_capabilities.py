@@ -76,20 +76,13 @@ def _dpa4_descriptor(bridging: bool) -> DescrptDPA4:
     return DescrptDPA4(**kwargs)
 
 
-@pytest.mark.parametrize(
-    "cap,default",
-    [
-        ("has_message_passing_across_ranks", False),  # needs-exchange: opt-in
-        ("supports_edge_parallel", True),  # nothing to veto by default
-        ("dense_lower_supports_comm", True),  # dense comm is the norm (dpa2/dpa3)
-        ("uses_compact_edge_pairs", False),  # torch>=2.6 guard: opt-in
-        ("supports_graph_export", True),  # only compression restricts export
-    ],
-)
-def test_base_defaults(cap, default) -> None:
-    """BaseAtomicModel answers each capability with a concrete default."""
+def test_base_defaults() -> None:
     model = _inner_potential()
-    assert getattr(model, cap)() is default
+    assert not model.has_message_passing_across_ranks()
+    assert model.supports_edge_parallel()
+    assert model.dense_lower_supports_comm()
+    assert not model.uses_compact_edge_pairs()
+    assert model.supports_graph_export()
 
 
 def test_base_graph_edge_dtype_default() -> None:

@@ -331,7 +331,7 @@ def _eval_with_jax_md_neighbor(
     am = getattr(model, "atomic_model", None)
     pair_excl = am.pair_excl if am is not None else None
     if pair_excl is not None:
-        from deepmd.dpmodel.utils.nlist import (
+        from deepmd.dpmodel.neighbor.nlist import (
             apply_pair_exclusion_nlist,
         )
 

@@ -23,7 +23,7 @@ from deepmd.pt.utils.nlist import (
     build_directional_neighbor_list,
     extend_input_and_build_neighbor_list,
 )
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     normalize_coord,
 )
 

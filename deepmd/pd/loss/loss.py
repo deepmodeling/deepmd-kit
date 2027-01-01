@@ -9,7 +9,7 @@ from typing import (
 
 import paddle
 
-from deepmd.utils.data import (
+from deepmd.data.fields import (
     DataRequirementItem,
 )
 from deepmd.utils.plugin import (

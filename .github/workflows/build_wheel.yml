@@ -67,8 +67,13 @@ jobs:
         with:
           version: "0.12.0"
         if: runner.os != 'Linux'
+      - name: Set the Linux wheel build budget
+        if: runner.os == 'Linux'
+        run: |
+          . source/install/build_parallel.sh
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$CMAKE_BUILD_PARALLEL_LEVEL" >> "$GITHUB_ENV"
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3
+        uses: pypa/cibuildwheel@v4.4
         env:
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: all

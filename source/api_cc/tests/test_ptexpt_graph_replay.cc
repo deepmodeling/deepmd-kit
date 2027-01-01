@@ -6,7 +6,7 @@
 #if defined(BUILD_PYTORCH) && defined(DEEPMD_TORCH_HAS_CUDA) && BUILD_PT_EXPT
 #include <stdexcept>
 
-#include "../src/commonPTExpt.h"
+#include "graph_replay.h"
 
 TEST(PTExptGraphReplay, PartialCaptureDoesNotDisableAnotherLayout) {
   if (!torch::cuda::is_available()) {
@@ -38,5 +38,37 @@ TEST(PTExptGraphReplay, PartialCaptureDoesNotDisableAnotherLayout) {
   }
   EXPECT_EQ(evaluations, 6);
   EXPECT_EQ(output.item<float>(), 6.0f);
+}
+
+TEST(PTExptGraphReplay, ProducerRecapturesChangedOutputs) {
+  if (!torch::cuda::is_available()) {
+    GTEST_SKIP() << "CUDA is required";
+  }
+  using Replay = deepmd::ptexpt::GraphReplay;
+  auto output = torch::zeros({3}, torch::TensorOptions().device(torch::kCUDA));
+  const auto device = output.get_device();
+  const auto stream = c10::cuda::getCurrentCUDAStream(device);
+  at::cuda::CUDAEvent done;
+  Replay replay(done);
+  void* bound = nullptr;
+  const Replay::Producer producer{&bound, [](void* context, void* stream) {
+                                    *static_cast<void**>(context) = stream;
+                                  }};
+
+  for (int i = 0; i < 3; ++i) {
+    replay.invalidate(Replay::Pool::Retain);
+    auto slot = output.select(0, i);
+    auto evaluate = [&] { slot.add_(torch::full_like(slot, i + 1)); };
+    replay.warmup(evaluate, producer);
+    ASSERT_TRUE(replay.capture(device, evaluate, producer));
+    EXPECT_EQ(bound, nullptr);
+    // A rank can retire a capture before its first collective launch.
+    if (i != 1) {
+      replay.replay();
+    }
+    done.record(stream);
+  }
+  replay.invalidate();
+  EXPECT_TRUE(torch::equal(output.cpu(), torch::tensor({2.0f, 2.0f, 6.0f})));
 }
 #endif

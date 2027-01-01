@@ -40,11 +40,6 @@
 #include "neighbor_list.h"
 #include "test_utils.h"
 
-// Spin models need relaxed epsilon (same bound as
-// test_deepspin_dpa4_graph_ptexpt.cc).
-#undef EPSILON
-#define EPSILON (std::is_same<VALUETYPE, double>::value ? 1e-10 : 1e-4)
-
 namespace {
 constexpr const char* kExclModel =
     "../../tests/infer/deeppot_dpa4_spin_pairexcl.pt2";
@@ -73,11 +68,7 @@ class TestInferDeepSpinDpa4PairExclPtExpt : public ::testing::Test {
   std::vector<VALUETYPE> expected_f;
   std::vector<VALUETYPE> expected_fm;
   std::vector<VALUETYPE> expected_tot_v;
-  // NoPBC twin: an explicit nghost=0 InputNlist carries no periodic images,
-  // so the LAMMPS-nlist case below is the gas-phase system and must be
-  // compared against the gas-phase reference (same convention as
-  // test_deepspin_dpa4_graph_ptexpt.cc, which runs cpu_lmp_nlist only in its
-  // Nopbc fixture).
+  // An external list without ghosts represents the isolated cluster.
   std::vector<VALUETYPE> expected_e_nopbc;
   std::vector<VALUETYPE> expected_f_nopbc;
   std::vector<VALUETYPE> expected_fm_nopbc;
@@ -101,7 +92,6 @@ class TestInferDeepSpinDpa4PairExclPtExpt : public ::testing::Test {
     }
     dp_excl.init(kExclModel);
     dp_base.init(kBaseModel);
-
     deepmd_test::ExpectedRef ref;
     ref.load(kExclRef);
     expected_e = ref.get<VALUETYPE>("pbc", "expected_e");
@@ -122,114 +112,80 @@ class TestInferDeepSpinDpa4PairExclPtExpt : public ::testing::Test {
       expected_tot_e += expected_e[ii];
       expected_tot_e_nopbc += expected_e_nopbc[ii];
     }
-  };
+  }
 
-  void TearDown() override {};
+  // Standalone branch: NativeSpinPTExpt::compute_frame -> buildGraphTensors
+  // -> run_graph_payload -> applyPairExclusion.
+  void cpu_build_nlist() {
+    double ener;
+    std::vector<VALUETYPE> force, force_mag, virial;
+    dp_excl.compute(ener, force, force_mag, virial, coord, spin, atype, box);
+
+    EXPECT_EQ(force.size(), natoms * 3);
+    EXPECT_EQ(force_mag.size(), natoms * 3);
+    EXPECT_LT(fabs(ener - expected_tot_e), EPSILON)
+        << "model-level pair_exclude_types is dropped on the NativeSpinPTExpt "
+           "standalone graph seam";
+    for (int ii = 0; ii < natoms * 3; ++ii) {
+      EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
+      EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
+    }
+    EXPECT_EQ(virial.size(), 9);
+    for (int ii = 0; ii < 9; ++ii) {
+      EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+    }
+
+    // Both models share their weights. Dropping Ni-O edges must affect the
+    // energy and the forces independently of the reference comparison.
+    double baseline;
+    std::vector<VALUETYPE> f, fm, v;
+    dp_base.compute(baseline, f, fm, v, coord, spin, atype, box);
+    EXPECT_GT(fabs(ener - baseline), 1e-6);
+    ASSERT_EQ(f.size(), force.size());
+    double max_diff = 0.;
+    for (std::size_t i = 0; i < f.size(); ++i) {
+      max_diff = std::max<double>(max_diff, fabs(f[i] - force[i]));
+    }
+    EXPECT_GT(max_diff, 1e-6);
+  }
+
+  // Cached-nlist (LAMMPS) branch: NativeSpinPTExpt::compute ->
+  // compactEdgeTensors -> run_graph_payload -> applyPairExclusion.
+  void cpu_lmp_nlist() {
+    std::vector<VALUETYPE>& expected_f = expected_f_nopbc;
+    std::vector<VALUETYPE>& expected_fm = expected_fm_nopbc;
+    double& expected_tot_e = expected_tot_e_nopbc;
+    // An nghost=0 InputNlist carries no periodic images, so this is the
+    // gas-phase system: empty box + the NoPBC reference.
+    std::vector<VALUETYPE> box = {};
+
+    double ener;
+    std::vector<VALUETYPE> force, force_mag, virial;
+    // All-pairs nlist: the model's own rcut cut and the exclusion must both be
+    // applied at the ingestion seam.
+    std::vector<std::vector<int> > nlist_data = {
+        {1, 2, 3, 4, 5}, {0, 2, 3, 4, 5}, {0, 1, 3, 4, 5},
+        {0, 1, 2, 4, 5}, {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
+    std::vector<int> ilist(natoms), numneigh(natoms);
+    std::vector<int*> firstneigh(natoms);
+    deepmd::InputNlist inlist(natoms, &ilist[0], &numneigh[0], &firstneigh[0]);
+    convert_nlist(inlist, nlist_data);
+    dp_excl.compute(ener, force, force_mag, virial, coord, spin, atype, box, 0,
+                    inlist, 0);
+
+    EXPECT_LT(fabs(ener - expected_tot_e), EPSILON)
+        << "model-level pair_exclude_types is dropped on the NativeSpinPTExpt "
+           "cached-nlist graph seam";
+    for (int ii = 0; ii < natoms * 3; ++ii) {
+      EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
+      EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
+    }
+  }
 };
 
 TYPED_TEST_SUITE(TestInferDeepSpinDpa4PairExclPtExpt, ValueTypes);
 
-// Standalone branch: NativeSpinPTExpt::compute_frame -> buildGraphTensors
-// -> run_graph_payload -> applyPairExclusion.
-TYPED_TEST(TestInferDeepSpinDpa4PairExclPtExpt, cpu_build_nlist) {
-  using VALUETYPE = TypeParam;
-  const std::vector<VALUETYPE>& coord = this->coord;
-  const std::vector<VALUETYPE>& spin = this->spin;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& box = this->box;
-  std::vector<VALUETYPE>& expected_f = this->expected_f;
-  std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
-  int& natoms = this->natoms;
-  double& expected_tot_e = this->expected_tot_e;
-
-  double ener;
-  std::vector<VALUETYPE> force, force_mag, virial;
-  this->dp_excl.compute(ener, force, force_mag, virial, coord, spin, atype,
-                        box);
-
-  EXPECT_EQ(force.size(), natoms * 3);
-  EXPECT_EQ(force_mag.size(), natoms * 3);
-  EXPECT_LT(fabs(ener - expected_tot_e), EPSILON)
-      << "model-level pair_exclude_types is dropped on the NativeSpinPTExpt "
-         "standalone graph seam";
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-    EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
-  }
-  EXPECT_EQ(virial.size(), 9);
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  }
-}
-
-// Cached-nlist (LAMMPS) branch: NativeSpinPTExpt::compute ->
-// compactEdgeTensors -> run_graph_payload -> applyPairExclusion.
-TYPED_TEST(TestInferDeepSpinDpa4PairExclPtExpt, cpu_lmp_nlist) {
-  using VALUETYPE = TypeParam;
-  const std::vector<VALUETYPE>& coord = this->coord;
-  const std::vector<VALUETYPE>& spin = this->spin;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& expected_f = this->expected_f_nopbc;
-  std::vector<VALUETYPE>& expected_fm = this->expected_fm_nopbc;
-  int& natoms = this->natoms;
-  double& expected_tot_e = this->expected_tot_e_nopbc;
-  // An nghost=0 InputNlist carries no periodic images, so this is the
-  // gas-phase system: empty box + the NoPBC reference.
-  std::vector<VALUETYPE> box = {};
-
-  double ener;
-  std::vector<VALUETYPE> force, force_mag, virial;
-  // All-pairs nlist: the model's own rcut cut and the exclusion must both be
-  // applied at the ingestion seam.
-  std::vector<std::vector<int> > nlist_data = {
-      {1, 2, 3, 4, 5}, {0, 2, 3, 4, 5}, {0, 1, 3, 4, 5},
-      {0, 1, 2, 4, 5}, {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
-  std::vector<int> ilist(natoms), numneigh(natoms);
-  std::vector<int*> firstneigh(natoms);
-  deepmd::InputNlist inlist(natoms, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(inlist, nlist_data);
-  this->dp_excl.compute(ener, force, force_mag, virial, coord, spin, atype, box,
-                        0, inlist, 0);
-
-  EXPECT_LT(fabs(ener - expected_tot_e), EPSILON)
-      << "model-level pair_exclude_types is dropped on the NativeSpinPTExpt "
-         "cached-nlist graph seam";
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-    EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
-  }
-}
-
-// Anti-vacuity: the two archives share weights and differ ONLY by the
-// model-level exclusion, so equal predictions would mean the exclusion never
-// reached the graph build and both comparisons above would pass for the wrong
-// reason.
-TYPED_TEST(TestInferDeepSpinDpa4PairExclPtExpt,
-           excluded_differs_from_baseline) {
-  using VALUETYPE = TypeParam;
-  const std::vector<VALUETYPE>& coord = this->coord;
-  const std::vector<VALUETYPE>& spin = this->spin;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& box = this->box;
-  int& natoms = this->natoms;
-
-  double ener_excl, ener_base;
-  std::vector<VALUETYPE> f_excl, fm_excl, v_excl;
-  std::vector<VALUETYPE> f_base, fm_base, v_base;
-  this->dp_excl.compute(ener_excl, f_excl, fm_excl, v_excl, coord, spin, atype,
-                        box);
-  this->dp_base.compute(ener_base, f_base, fm_base, v_base, coord, spin, atype,
-                        box);
-
-  EXPECT_GT(fabs(ener_excl - ener_base), 1e-6)
-      << "excluding every Ni-O pair left the energy unchanged; the fixture or "
-         "the exclusion seam is vacuous";
-  double max_df = 0.;
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    max_df =
-        std::max(max_df, static_cast<double>(fabs(f_excl[ii] - f_base[ii])));
-  }
-  EXPECT_GT(max_df, 1e-6)
-      << "excluding every Ni-O pair left the forces unchanged";
+TYPED_TEST(TestInferDeepSpinDpa4PairExclPtExpt, Inference) {
+  ASSERT_NO_FATAL_FAILURE(this->cpu_build_nlist());
+  ASSERT_NO_FATAL_FAILURE(this->cpu_lmp_nlist());
 }

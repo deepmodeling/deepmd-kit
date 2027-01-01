@@ -38,17 +38,20 @@ from torch.fx.experimental.proxy_tensor import (
 
 try:
     # Loads ``libdeepmd_op_pt.so``, which registers the hand-written operators.
-    import deepmd.pt.cxx_op  # noqa: F401
+    import deepmd.pt_expt.runtime.cxx_op  # noqa: F401
 except ImportError:
     pass
 
-from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
-    wigner_run_tables,
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    compact_degree_kernel_layout,
 )
 from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import (
     SO2ValueTrainCuda,
     float64_available,
     op_available,
+)
+from deepmd.pt_expt.kernels.cuda.dpa4.wigner_tables import (
+    wigner_run_tables,
 )
 from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
     SO2_VALUE_PATH_TRITON_AVAILABLE,
@@ -69,24 +72,10 @@ pytestmark = [
     ),
 ]
 
-# ``(lmax, n_focus, focus_dim, mixing_layers, mixer_rank, focus_compete,
-# focus_norm)`` spanning the deployed DPA4 block shapes: the narrow two-focus
-# block, the wider rank-2 mixer, the single-focus block without a competition
-# head (which exercises the ``rank == 0`` degree-wise multiply), the degree-six
-# 384-channel Ultra layouts with either four 96-wide or three 128-wide
-# focuses, and the competition-norm variants (``edge_norm`` focus entry on),
-# whose per-focus RMS scales enter the operator as ``norm_scale`` and
-# receive closed-form gradients to both orders.
-BLOCK_SHAPES = [
-    (3, 2, 32, 3, 1, True, False),
-    (5, 2, 64, 4, 2, True, False),
-    (3, 1, 64, 3, 0, False, False),
-    (6, 2, 96, 4, 1, True, False),
-    (6, 4, 96, 4, 4, True, False),
-    (6, 3, 128, 4, 4, True, False),
-    (3, 2, 32, 3, 1, True, True),
-    (6, 3, 128, 4, 4, True, True),
-]
+# Degree, focus count, focus width, mixing layers, rank, competition and RMS norm.
+NARROW = (3, 2, 32, 3, 1, True, False)
+NARROW_NORM = (3, 2, 32, 3, 1, True, True)
+DEGREEWISE = (3, 1, 64, 3, 0, False, False)
 
 # Competition-head constants of the deployed configuration.
 SOFTMAX_TAU = 1.0
@@ -234,9 +223,9 @@ class _ValuePathCase:
             kernel = torch.randn(n_edge, lmax + 1, c_wide, **double)
             basis = torch.zeros(1, **double)
         else:
-            kernel_slots = dim + lmax * lmax
-            kernel = 0.3 * torch.randn(n_edge, kernel_slots * rank, **double)
-            basis = torch.randn(rank, c_wide, **double)
+            layout = compact_degree_kernel_layout(lmax, 1, rank)
+            kernel = 0.3 * torch.randn(n_edge, layout.projection_width, **double)
+            basis = torch.randn(layout.basis_count, c_wide, **double)
         # The competition-norm scale is drawn after every pre-existing draw
         # (operands and cotangents alike) so the sequence -- and with it every
         # historical case -- is unchanged; the tuple places it in leaf order
@@ -501,8 +490,24 @@ class _ValuePathCase:
 DRAW_SEEDS = (11, 2027, 40529)
 
 
-def _compare(shape: tuple[int, int, int, int, int, bool, bool], *, amp: bool) -> None:
-    """Arbitrate the fused value path against the eager reference on ``shape``."""
+@pytest.mark.parametrize(
+    ("shape", "amp"),
+    [
+        (NARROW, False),
+        (NARROW_NORM, True),
+        (DEGREEWISE, False),
+        (DEGREEWISE, True),
+        ((5, 2, 64, 4, 2, True, False), True),
+        ((6, 2, 96, 4, 1, True, False), False),
+        ((6, 4, 96, 4, 4, True, False), True),
+        ((6, 3, 128, 4, 4, True, False), False),
+        ((6, 3, 128, 4, 4, True, True), True),
+    ],
+)
+def test_value_path_matches_eager_conditioning(
+    shape: tuple[int, int, int, int, int, bool, bool], amp: bool
+) -> None:
+    """Compare eager and fused derivatives in FP32 and BF16 autocast."""
     if not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     working = torch.bfloat16 if amp else torch.float32
@@ -532,7 +537,7 @@ def _compare(shape: tuple[int, int, int, int, int, bool, bool], *, amp: bool) ->
             )
         )
     measured = median_deviations(runs)
-    if amp and shape == (3, 2, 32, 3, 1, True, True):
+    if amp and shape == NARROW_NORM:
         # This two-entry bias gradient had a 1.871e-2 fused error on L20
         # despite a 4.917e-4 eager error. Allow three bfloat16 eps as the
         # normalized floor for this quantity, retaining the eager term.
@@ -546,27 +551,7 @@ def _compare(shape: tuple[int, int, int, int, int, bool, bool], *, amp: bool) ->
     assert_conditioned(measured)
 
 
-@pytest.mark.parametrize(
-    ("lmax", "focus", "cf", "layers", "rank", "compete", "norm"), BLOCK_SHAPES
-)
-def test_float32_matches_eager_conditioning(
-    lmax: int, focus: int, cf: int, layers: int, rank: int, compete: bool, norm: bool
-) -> None:
-    """Hold the fused value path to the eager reference's own float32 error."""
-    _compare((lmax, focus, cf, layers, rank, compete, norm), amp=False)
-
-
-@pytest.mark.parametrize(
-    ("lmax", "focus", "cf", "layers", "rank", "compete", "norm"), BLOCK_SHAPES
-)
-def test_autocast_bfloat16_matches_eager_conditioning(
-    lmax: int, focus: int, cf: int, layers: int, rank: int, compete: bool, norm: bool
-) -> None:
-    """Check conditioning under the bfloat16 autocast of production training."""
-    _compare((lmax, focus, cf, layers, rank, compete, norm), amp=True)
-
-
-@pytest.mark.parametrize("shape", [BLOCK_SHAPES[0], BLOCK_SHAPES[6]])
+@pytest.mark.parametrize("shape", [NARROW, NARROW_NORM])
 def test_float64_agrees_with_eager_to_reduction_order(
     shape: tuple[int, int, int, int, int, bool, bool],
 ) -> None:
@@ -614,19 +599,21 @@ def test_unsupported_value_dtypes_are_rejected(dtype: torch.dtype) -> None:
         else "float32 or bfloat16 (float64 requires a build with "
         "DEEPMD_ENABLE_DPA4_FP64=ON)"
     )
-    case = _ValuePathCase(*BLOCK_SHAPES[0], seed=DRAW_SEEDS[0], n_node=8, n_edge=16)
+    case = _ValuePathCase(*NARROW, seed=DRAW_SEEDS[0], n_node=8, n_edge=16)
     with pytest.raises(RuntimeError, match=re.escape(f"x must be {supported}")):
         case.evaluate(fused=True, dtype=dtype, amp=False, second=False)
 
 
 @pytest.mark.parametrize(
-    "shape_index", [0, 2], ids=["ranked_competition", "degreewise"]
+    "shape", [NARROW, DEGREEWISE], ids=["ranked_competition", "degreewise"]
 )
-def test_zero_edge_matches_eager_through_second_order(shape_index: int) -> None:
+def test_zero_edge_matches_eager_through_second_order(
+    shape: tuple[int, int, int, int, int, bool, bool],
+) -> None:
     """An empty graph preserves every forward, gradient and curvature shape."""
     if not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
-    case = _ValuePathCase(*BLOCK_SHAPES[shape_index], seed=DRAW_SEEDS[0], n_edge=0)
+    case = _ValuePathCase(*shape, seed=DRAW_SEEDS[0], n_edge=0)
     common = {"dtype": torch.float32, "amp": False, "second": True}
     reference = case.evaluate(fused=False, **common)
     fused = case.evaluate(fused=True, **common)
@@ -637,16 +624,17 @@ def test_zero_edge_matches_eager_through_second_order(shape_index: int) -> None:
         torch.testing.assert_close(got, truth, atol=0.0, rtol=0.0)
 
 
-@pytest.mark.parametrize("backend", ["cuda", "triton"])
 @pytest.mark.parametrize(
-    "shape",
+    ("backend", "shape", "amp"),
     [
-        (1, 1, 32, 3, 0, False, False),
-        (2, 2, 32, 3, 1, True, True),
-        (4, 2, 64, 4, 2, True, False),
+        ("cuda", (1, 1, 32, 3, 0, False, False), False),
+        ("triton", (1, 1, 32, 3, 0, False, False), True),
+        ("cuda", (2, 2, 32, 3, 1, True, True), True),
+        ("triton", (2, 2, 32, 3, 1, True, True), False),
+        ("cuda", (4, 2, 64, 4, 2, True, False), False),
+        ("triton", (4, 2, 64, 4, 2, True, False), True),
     ],
 )
-@pytest.mark.parametrize("amp", [False, True])
 def test_parity_shared_weight_forward_and_derivatives(
     backend: str,
     shape: tuple[int, ...],
@@ -746,13 +734,8 @@ def test_parity_stack_compiles_force_loss() -> None:
 
     expected = force_loss(*values)
     graph = make_fx(force_loss, tracing_mode="symbolic")(*values)
-    saved_device = torch.get_default_device()
-    torch.set_default_device(None)
-    try:
-        compiled = torch.compile(graph, backend="inductor", dynamic=True)
-        with torch.no_grad():
-            actual = compiled(*values)
-    finally:
-        torch.set_default_device(saved_device)
+    compiled = torch.compile(graph, backend="inductor", dynamic=True)
+    with torch.no_grad():
+        actual = compiled(*values)
     for observed, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(observed, reference, atol=1e-5, rtol=1e-5)

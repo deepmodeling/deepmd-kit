@@ -5,7 +5,7 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
 from deepmd.pt.model.descriptor.dpa1 import (
     DescrptDPA1,
 )
@@ -15,10 +15,10 @@ from deepmd.pt.model.network.mlp import (
 from deepmd.pt.model.network.network import (
     TypeEmbedNetConsistent,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     RESERVED_PRECISION_DICT,
 )
 from deepmd.utils.version import (

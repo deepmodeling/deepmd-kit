@@ -22,7 +22,7 @@ from deepmd.jax.env import (
 from deepmd.jax.fitting.fitting import (
     PropertyFittingNet,
 )
-from deepmd.jax.model.property_model import (
+from deepmd.jax.model import (
     PropertyModel,
 )
 

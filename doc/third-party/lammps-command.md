@@ -119,7 +119,9 @@ Every element selected by `pair_coeff` must have the same index in every
 model's type map. Elements not selected by the simulation may differ.
 On CUDA, `deepmd/kk` and `dpa4spin/kk` load their models on the device selected by Kokkos. These Kokkos pair styles require a CUDA execution space.
 
-The Kokkos variant `deepmd/kk` computes the model deviation in the same way, for models of one cutoff frozen alike: either every model carries the compact canonical lower, which a compressed DPA4C model and a single-precision DPA4 model frozen with `dp --pt-expt freeze` on a CUDA device carry, or none does and all are frozen in the same precision; and either every model carries a long-range module or none does.
+For `deepmd/kk`, freeze a graph model to `.pt2` on CUDA and set `atom_modify map yes` before reading the system. Use `deepmd` for models with fixed-size neighbor lists.
+
+For model deviation with `deepmd/kk`, freeze every model on CUDA with the same cutoff, graph format and edge-vector precision. Use either models that all include a long-range module or models that all omit it.
 
 By default, the model deviation is output in absolute value. If the keyword `relative` is set, then the relative model deviation of the force will be output, including values output by the keyword `atomic`. The relative model deviation of the force on atom $i$ is defined by
 
@@ -226,6 +228,7 @@ Other settings and output for this pair style is the same as `deepmd` pair style
 ### Restrictions
 
 - The `deepspin` pair style is provided in the USER-DEEPMD package, which is compiled from the DeePMD-kit, visit the [DeePMD-kit website](https://github.com/deepmodeling/deepmd-kit) for more information.
+- For virtual-spin `.pt2` models, use `run ... pre yes` to recompute the neighbor cutoff if larger spin magnitudes increase the maximum virtual-atom displacement beyond its initial value.
 
 ## pair_style `dpa4spin`
 
@@ -289,7 +292,8 @@ The model deviation of the force and the magnetic force is written as by [pair_s
 - For virtual-atom spin models, use [pair_style `deepspin`](#pair_style-deepspin).
 - Use one source per frame or atomic parameter. Fix values must be available when pair forces are evaluated. An atomic fix must supply per-atom values every force step. A fix updated at the end of a step supplies its last stored value.
 - For compute-backed parameters during minimization, see the [`deepmd` minimization restriction](#pair_style-deepmd).
-- `dpa4spin/kk` requires archives of the compact canonical lower, which a compressed DPA4C model and a single-precision DPA4 model frozen with `dp --pt-expt freeze` on a CUDA device carry, for every model of an ensemble, and LAMMPS 4 Jul 2026 or newer with the KOKKOS package on the GPU backend. Earlier releases can corrupt ghost spin-field communication and migrated atom velocities.
+- For `dpa4spin/kk`, freeze every model on CUDA with `dp --pt-expt freeze`. Use a single-precision DPA4 model without frame or atomic parameters, or a compressed DPA4C model. Each archive must use the compact canonical graph format.
+- Use LAMMPS 4 Jul 2026 or newer with the KOKKOS CUDA backend for `dpa4spin/kk`. Earlier releases can corrupt ghost spin-field communication and migrated atom velocities.
 - In [plugin mode](../install/install-lammps.md#install-lammps-plugin-mode), `dpa4spin/kk` requires a DeePMD-kit plugin built with `DEEPMD_LAMMPS_KOKKOS=ON`.
 - The `fix nve/spin` of a stock LAMMPS build does not use the magnetic force of this pair style: the fix evaluates the magnetic force itself, through the pair styles whose names begin with `spin`. With no such pair style, the fix runs silently on a single MPI rank and stops with a sectoring error on several. Spin dynamics with this pair style uses the TSPIN fixes, which LAMMPS provides in its releases after 30 Sep 2026.
 - The `dpa4spin` pair style is provided in the USER-DEEPMD package, which is compiled from the DeePMD-kit, visit the [DeePMD-kit website](https://github.com/deepmodeling/deepmd-kit) for more information.
@@ -366,7 +370,15 @@ $$dvatom=-\sum_{m}( \mathbf{r}_n- \mathbf{r}_m) \frac{de_m}{d\mathbf{r}_n}$$
 
 Where $\mathbf{r}_n$ is the atomic position of nth atom, $\mathbf{v}_n$ velocity of the atom and $\frac{de_m}{d\mathbf{r}_n}$ the derivative of the atomic energy.
 
-In LAMMPS one can get the per-atom stress using the command `centroid/stress/atom`:
+Graph models frozen to `.pt2` include per-atom virials automatically.
+For a model with a fixed-size neighbor list, enable the correction when
+converting the model. Forces and the total virial do not require this option.
+
+```bash
+dp convert-backend --atomic-virial model.pth model.pt2
+```
+
+In LAMMPS, request the per-atom stress with `centroid/stress/atom`.
 
 ```lammps
 compute ID group-ID centroid/stress/atom NULL virial

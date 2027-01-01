@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Test the TF2 ZBL model factory deep-copies input and injects type_map.
-
-The TF2 (and JAX) ZBL factory used to mutate the caller's config in place and
-did not propagate ``type_map`` into the descriptor and fitting sub-configs,
-unlike the standard and dpmodel factories. This checks the factory leaves the
-input dict unchanged and that the constructed descriptor and fitting carry the
-model ``type_map``. Gated on the TF2 backend (``DEEPMD_TEST_TF2=1``).
-"""
+"""Type-map propagation and input preservation in the TF2 ZBL model."""
 
 import os
 import unittest
@@ -20,7 +13,7 @@ from .common import (
 
 if INSTALLED_TF2:
     from deepmd.tf2.model.model import (
-        get_zbl_model,
+        get_model,
     )
 
 TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -62,15 +55,11 @@ def _zbl_config() -> dict:
 
 @unittest.skipUnless(INSTALLED_TF2, "TF2 backend is not installed")
 class TestTF2ZBLModelFactory(unittest.TestCase):
-    def test_does_not_mutate_input(self) -> None:
+    def test_zbl_factory_preserves_configuration(self) -> None:
         data = _zbl_config()
-        orig = deepcopy(data)
-        get_zbl_model(data)
-        self.assertEqual(data, orig)
-
-    def test_injects_type_map_into_subconfigs(self) -> None:
-        data = _zbl_config()
-        model = get_zbl_model(data)
+        original = deepcopy(data)
+        model = get_model(data)
+        self.assertEqual(data, original)
         dp_atomic = model.atomic_model.models[0]
         self.assertEqual(list(dp_atomic.descriptor.get_type_map()), data["type_map"])
         self.assertEqual(list(dp_atomic.fitting_net.get_type_map()), data["type_map"])

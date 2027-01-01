@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
+// Single source of truth for compiled DPA4C CUDA kernel shapes.
+//
+// Parsed by dpa4c/sources.cmake to generate only the active CUDA
+// shards, and included by C++ dispatch and runtime capability query units
+// (graph_compress.cu).
+//
+// Build tiers:
+//   - Preset tier (always compiled, default DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF):
+//     exact union of all official DPA4C presets across v20260901, v20260911 and
+//     v20261111 (ordinary, Duo, inline spin, and long-range).
+//   - Extended tier (compiled when DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON):
+//     full custom width/degree/spin matrix beyond official presets.
+//
+// Callers define any subset of the two X-macros before including this file;
+// undefined macros default to no-ops and both are undefined at EOF:
+//   DPA4C_BISPECTRUM_FIRST(Channels, Lmax, SpinTag, SpinLayoutEnum)
+//   DPA4C_BISPECTRUM_BLOCK(Channels, Lmax)
+//
+// Format constraint for the CMake line parser in dpa4c/sources.cmake:
+// conditional compilation must use only flat ``#if DEEPMD_ENABLE_DPA4_ALL_SHAPES``
+// ... ``#endif`` blocks (no ``#else`` and no nested ``#if`` directives).
+
+#ifndef DEEPMD_ENABLE_DPA4_ALL_SHAPES
+#define DEEPMD_ENABLE_DPA4_ALL_SHAPES 0
+#endif
+
+#ifndef DPA4C_BISPECTRUM_FIRST
+#define DPA4C_BISPECTRUM_FIRST(Channels, Lmax, SpinTag, SpinLayoutEnum)
+#endif
+#ifndef DPA4C_BISPECTRUM_BLOCK
+#define DPA4C_BISPECTRUM_BLOCK(Channels, Lmax)
+#endif
+
+// === Preset tier (official v20260901 / v20260911 / v20261111) ===
+
+// Bispectrum first-block (v20260901..v20261111: Nano, Mini, Neo, Air, Plus)
+DPA4C_BISPECTRUM_FIRST(8, 2, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(8, 2, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(32, 2, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(32, 2, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(64, 2, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(64, 2, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(64, 3, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(64, 3, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(128, 3, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(128, 3, inline, SpinLayout::Inline)
+
+// Bispectrum further-block (v20260911..v20261111: Mini-duo..Plus-duo)
+DPA4C_BISPECTRUM_BLOCK(32, 2)
+DPA4C_BISPECTRUM_BLOCK(64, 2)
+DPA4C_BISPECTRUM_BLOCK(64, 3)
+DPA4C_BISPECTRUM_BLOCK(128, 3)
+
+#if DEEPMD_ENABLE_DPA4_ALL_SHAPES
+// === Extended tier (custom non-preset widths and degrees) ===
+
+// Bispectrum first-block extended (channels, lmax) combinations
+DPA4C_BISPECTRUM_FIRST(8, 3, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(8, 3, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(8, 4, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(8, 4, inline, SpinLayout::Inline)
+
+DPA4C_BISPECTRUM_FIRST(16, 2, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(16, 2, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(16, 3, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(16, 3, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(16, 4, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(16, 4, inline, SpinLayout::Inline)
+
+DPA4C_BISPECTRUM_FIRST(32, 3, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(32, 3, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(32, 4, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(32, 4, inline, SpinLayout::Inline)
+
+DPA4C_BISPECTRUM_FIRST(64, 4, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(64, 4, inline, SpinLayout::Inline)
+
+DPA4C_BISPECTRUM_FIRST(128, 2, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(128, 2, inline, SpinLayout::Inline)
+DPA4C_BISPECTRUM_FIRST(128, 4, none, SpinLayout::None)
+DPA4C_BISPECTRUM_FIRST(128, 4, inline, SpinLayout::Inline)
+
+// Bispectrum further-block extended (channels, lmax) combinations
+DPA4C_BISPECTRUM_BLOCK(8, 2)
+DPA4C_BISPECTRUM_BLOCK(8, 3)
+DPA4C_BISPECTRUM_BLOCK(8, 4)
+DPA4C_BISPECTRUM_BLOCK(16, 2)
+DPA4C_BISPECTRUM_BLOCK(16, 3)
+DPA4C_BISPECTRUM_BLOCK(16, 4)
+DPA4C_BISPECTRUM_BLOCK(32, 3)
+DPA4C_BISPECTRUM_BLOCK(32, 4)
+DPA4C_BISPECTRUM_BLOCK(64, 4)
+DPA4C_BISPECTRUM_BLOCK(128, 2)
+DPA4C_BISPECTRUM_BLOCK(128, 4)
+#endif
+
+#undef DPA4C_BISPECTRUM_FIRST
+#undef DPA4C_BISPECTRUM_BLOCK

@@ -67,6 +67,8 @@ class PropertyFittingNet(InvarFitting):
             this value will be used as the default value for the frame parameter in the fitting net.
     distinguish_types : bool
             Whether to distinguish atom types when computing output statistics.
+    seed : int, optional
+        Random seed for fitting weights.
     """
 
     def __init__(
@@ -92,7 +94,6 @@ class PropertyFittingNet(InvarFitting):
         type_map: list[str] | None = None,
         default_fparam: list | None = None,
         distinguish_types: bool = True,
-        # not used
         seed: int | None = None,
     ) -> None:
         self.task_dim = task_dim
@@ -117,6 +118,7 @@ class PropertyFittingNet(InvarFitting):
             exclude_types=exclude_types,
             vacuum_ref=vacuum_ref,
             type_map=type_map,
+            seed=seed,
             default_fparam=default_fparam,
         )
 

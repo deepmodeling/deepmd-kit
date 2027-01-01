@@ -6,7 +6,7 @@ slot-free analogue used only by the pt_expt graph lower: the relative vector
 ``edge_vec`` is given directly (no neighbor gather) and the backward
 differentiates ``edge_vec`` (the graph-path force leaf), so no scatter is
 needed. These tests check parity against the dpmodel reference
-(:func:`deepmd.dpmodel.utils.neighbor_graph.env.edge_env_mat`) in fp32 and fp64,
+(:func:`deepmd.dpmodel.neighbor.graph.env.edge_env_mat`) in fp32 and fp64,
 including padding (zero-vector) edges, the optionally returned smooth switch
 ``sw`` and its gradient (the strip type-pair gate consumes it), and
 composability under ``make_fx``. The Triton kernel handles fp32 inference and
@@ -51,7 +51,7 @@ class TestEdgeEnvMatTriton(unittest.TestCase):
         os.environ.pop("DP_TRITON_INFER", None)
 
     def test_forward_and_edge_grad_parity(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph.env import edge_env_mat as edge_ref
+        from deepmd.dpmodel.neighbor.graph.env import edge_env_mat as edge_ref
 
         rcut, rcut_smth = 6.0, 2.0
         for dtype in (torch.float32, torch.float64):
@@ -81,7 +81,7 @@ class TestEdgeEnvMatTriton(unittest.TestCase):
         # independent cotangents into ``env`` and ``sw`` so the backward
         # exercises the env path, the switch path (the fused ``g_sw * s'`` term)
         # and their sum into the ``edge_vec`` leaf.
-        from deepmd.dpmodel.utils.neighbor_graph.env import edge_env_mat as edge_ref
+        from deepmd.dpmodel.neighbor.graph.env import edge_env_mat as edge_ref
 
         rcut, rcut_smth = 6.0, 2.0
         for dtype in (torch.float32, torch.float64):

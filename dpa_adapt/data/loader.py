@@ -15,6 +15,7 @@ from pathlib import (
 )
 
 import dpdata
+import numpy as np
 
 from dpa_adapt.data.errors import (
     DPADataError,
@@ -46,20 +47,42 @@ def _get_source(system: dpdata.System) -> str | None:
     return getattr(system, _SOURCE_ATTR, None)
 
 
-def _find_label_npys(source: str | Path, key: str) -> list[Path]:
-    """Return existing ``set.*/{key}.npy`` paths under *source*, sorted by set.
+def _set_nframes(set_dir: Path) -> int | None:
+    """Frame count of a deepmd/npy ``set.*`` directory.
 
-    Custom labels (e.g. ``homo.npy``, ``bandgap.npy``) are not loaded into
-    ``dpdata.System.data``.  This is the shared label-discovery used by both
-    ``dataset.load_dataset`` (existence check) and ``finetuner._load_labels``
-    (loading), so the two stay in sync.
+    Read from the ``coord.npy`` header (memory-mapped, so no array data is
+    loaded).  Returns ``None`` when the set has no ``coord.npy`` to count
+    against.
     """
-    source_path = Path(source)
-    return [
-        npy
-        for set_dir in sorted(source_path.glob("set.*"))
-        if (npy := set_dir / f"{key}.npy").exists()
+    coord = set_dir / "coord.npy"
+    if not coord.is_file():
+        return None
+    return int(np.load(str(coord), mmap_mode="r").shape[0])
+
+
+def _find_label_npys(source: str | Path, key: str) -> list[Path]:
+    """Validate label headers against each coordinate set in loading order."""
+    paths = [
+        folder / f"{key}.npy"
+        for folder in sorted(Path(source).glob("set.*"))
+        if folder.is_dir()
     ]
+    if not any(path.is_file() for path in paths):
+        return []
+    labels = []
+    for path in paths:
+        count = _set_nframes(path.parent)
+        if count is None and not path.exists():
+            continue
+        if count is None or not path.is_file():
+            raise DPADataError(f"{path.parent} requires both coord.npy and {path.name}")
+        shape = np.load(path, mmap_mode="r").shape
+        if not shape or shape[0] != count:
+            raise DPADataError(
+                f"{path} must match the {count} coordinate frames, got shape {shape}"
+            )
+        labels.append(path)
+    return labels
 
 
 def load_data(
@@ -92,6 +115,10 @@ def load_data(
     list[dpdata.System]
         One ``dpdata.System`` (or ``LabeledSystem``) per resolved input.
     """
+    load_fmt = fmt.lower() if fmt is not None else "deepmd/npy"
+    if load_fmt == "deepmd/comp":
+        load_fmt = "deepmd/npy"
+
     # 1. List → recurse and flatten
     if isinstance(data, list):
         result: list[dpdata.System] = []
@@ -108,7 +135,6 @@ def load_data(
             )
 
         # Fail-fast: deepmd/npy (the default) only works on directories.
-        load_fmt = fmt if fmt is not None else "deepmd/npy"
         if load_fmt == "deepmd/npy":
             non_dirs = [str(m) for m in matches if not m.is_dir()]
             if non_dirs:
@@ -132,7 +158,8 @@ def load_data(
     if not Path(path).exists():
         raise DPADataError(f"Path does not exist: {path!r}")
 
-    load_fmt = fmt if fmt is not None else "deepmd/npy"
+    if load_fmt == "deepmd/npy":
+        _find_label_npys(path, "energy")
 
     # Try labeled first so that training labels are preserved when present.
     try:

@@ -10,7 +10,10 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.config.presets import (
+    PERIODIC_TABLE,
+)
+from deepmd.dpmodel.stats.env_mat import (
     EnvMatStatSe,
 )
 from deepmd.pt.model.descriptor.base_descriptor import (
@@ -26,11 +29,8 @@ from deepmd.pt.utils.nlist import (
     build_directional_neighbor_list,
     extend_input_and_build_neighbor_list,
 )
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     normalize_coord,
-)
-from deepmd.utils.model_preset import (
-    PERIODIC_TABLE,
 )
 from deepmd.utils.path import (
     DPPath,

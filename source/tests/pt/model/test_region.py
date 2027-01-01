@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import torch
 
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     inter2phys,
     to_face_distance,
 )

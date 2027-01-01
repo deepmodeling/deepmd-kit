@@ -110,11 +110,6 @@ _REGISTRATION_MODULES = (
     f"{_PACKAGE_ROOT}.descriptor.hybrid",
     f"{_PACKAGE_ROOT}.fitting",
     f"{_PACKAGE_ROOT}.atomic_model.dp_atomic_model",
-    f"{_PACKAGE_ROOT}.atomic_model.energy_atomic_model",
-    f"{_PACKAGE_ROOT}.atomic_model.dipole_atomic_model",
-    f"{_PACKAGE_ROOT}.atomic_model.dos_atomic_model",
-    f"{_PACKAGE_ROOT}.atomic_model.polar_atomic_model",
-    f"{_PACKAGE_ROOT}.atomic_model.property_atomic_model",
     f"{_PACKAGE_ROOT}.atomic_model.pairtab_atomic_model",
     f"{_PACKAGE_ROOT}.atomic_model.linear_atomic_model",
     f"{_PACKAGE_ROOT}.model",
@@ -248,6 +243,16 @@ def tf2_setattr(obj: Any, name: str, value: Any) -> Any:
     return convert_tf2_value(value)
 
 
+def track_array(module: tf.Module, name: str, value: Any, *, trainable: bool) -> None:
+    """Back a model array with a TensorFlow variable at its owning module."""
+    attrs = set(getattr(module, "_tf2_array_variable_attrs", ()))
+    policies = dict(getattr(module, "_tf2_array_variable_trainable", {}))
+    policies[name] = trainable
+    tf.Module.__setattr__(module, "_tf2_array_variable_attrs", attrs | {name})
+    tf.Module.__setattr__(module, "_tf2_array_variable_trainable", policies)
+    setattr(module, name, value)
+
+
 T = TypeVar("T")
 
 
@@ -280,19 +285,22 @@ def tf2_module(module: type[T]) -> type[T]:
                 object.__getattribute__(self, "__dict__").pop(name, None)
                 return
             tensor = to_tf_tensor(value)
-            variable = tf.Variable(
-                tensor,
-                trainable=bool(
-                    trainable_by_name.get(
-                        name,
-                        getattr(self, "trainable", True),
-                    )
-                ),
-                name=name,
+            trainable = bool(
+                trainable_by_name.get(name, getattr(self, "trainable", True))
             )
+            current = getattr(self, storage_name, None)
+            if (
+                current is not None
+                and current.shape == tensor.shape
+                and current.dtype == tensor.dtype
+                and current.trainable == trainable
+            ):
+                current.assign(tensor)
+                return
+            variable = tf.Variable(tensor, trainable=trainable, name=name)
             tf.Module.__setattr__(self, storage_name, variable)
-            # The variable-backed accessor owns this value now. Keeping the
-            # original eager tensor in the public slot doubles parameter RAM.
+            # The accessor reads the variable directly, so the initial eager
+            # tensor can be released.
             object.__getattribute__(self, "__dict__").pop(name, None)
 
         def _set_tf2_array_variable_list(self, name: str, value: Any) -> None:

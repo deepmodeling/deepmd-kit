@@ -13,6 +13,9 @@ from scipy.special import (
 )
 
 import deepmd
+from deepmd.dpmodel.compression.base import (
+    BaseTabulate,
+)
 from deepmd.tf.common import (
     ACTIVATION_FN_DICT,
 )
@@ -26,9 +29,6 @@ from deepmd.tf.env import (
 from deepmd.tf.utils.graph import (
     get_embedding_net_nodes_from_graph_def,
     get_tensor_by_name_from_graph,
-)
-from deepmd.utils.tabulate import (
-    BaseTabulate,
 )
 
 log = logging.getLogger(__name__)

@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 
+from functools import (
+    cache,
+)
+
 import tensorflow as tf
 
 from deepmd.jax.jax2tf.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
+    nlist_distinguish_types,
 )
 from deepmd.jax.jax2tf.region import (
     inter2phys,
@@ -191,3 +196,47 @@ class TestNeighList(tf.test.TestCase):
             rtol=self.prec,
             atol=self.prec,
         )
+
+
+class TestNlistDistinguishTypesJax2TF(tf.test.TestCase):
+    def test_eager_traced_dynamic_shapes_and_no_tile(self) -> None:
+        from source.tests.common.dpmodel.case_single_frame_with_nlist import (
+            asymmetric_nlist_distinguish_types_cases,
+            empty_nlist_distinguish_types_cases,
+            large_nall_nlist_distinguish_types_case,
+        )
+
+        @cache
+        def traced_for(sel: tuple[int, ...]):
+            @tf.function(
+                input_signature=[
+                    tf.TensorSpec([None, None, None], dtype=tf.int64),
+                    tf.TensorSpec([None, None], dtype=tf.int32),
+                ]
+            )
+            def traced(nlist: tf.Tensor, atype: tf.Tensor) -> tf.Tensor:
+                return nlist_distinguish_types(nlist, atype, list(sel))
+
+            concrete = traced.get_concrete_function()
+            ops = {node.op for node in concrete.graph.as_graph_def().node}
+            self.assertNotIn("Tile", ops)
+            self.assertIn("GatherV2", ops)
+            return concrete
+
+        def as_tf(nlist, atype) -> tuple[tf.Tensor, tf.Tensor]:
+            return tf.constant(nlist, dtype=tf.int64), tf.constant(
+                atype, dtype=tf.int32
+            )
+
+        for nlist, atype, sel, expected in asymmetric_nlist_distinguish_types_cases():
+            inputs = as_tf(nlist, atype)
+            self.assertAllEqual(nlist_distinguish_types(*inputs, sel), expected)
+            self.assertAllEqual(traced_for(tuple(sel))(*inputs), expected)
+
+        for name, nlist, atype, sel, shape in empty_nlist_distinguish_types_cases():
+            with self.subTest(name):
+                result = traced_for(tuple(sel))(*as_tf(nlist, atype))
+                self.assertEqual(tuple(result.shape), shape)
+
+        nlist, atype, sel, expected = large_nall_nlist_distinguish_types_case()
+        self.assertAllEqual(traced_for(tuple(sel))(*as_tf(nlist, atype)), expected)

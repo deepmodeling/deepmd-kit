@@ -56,6 +56,16 @@ def validate_charge_maps(
         )
 
 
+def mask_virtual_coordinates(coord: Any, atype: Any) -> Any:
+    """Zero virtual positions before straining the cell or evaluating phases.
+
+    The strain gradient contracts positions with forces. A nonfinite virtual
+    position would contaminate this contraction even when its force is zero.
+    """
+    xp = array_api_compat.array_namespace(coord, atype)
+    return xp.where(atype[..., None] >= 0, coord, 0.0)
+
+
 def extend_dplr_system(
     coord: Any,
     atype: Any,
@@ -100,8 +110,10 @@ def extend_dplr_system(
         xp.sum(type_one_hot * wc_charge_by_type, axis=-1),
         xp.zeros_like(coord[..., 0]),
     )
+    # Zero charge cannot suppress a nonfinite phase in the Ewald sum.
+    coord = mask_virtual_coordinates(coord, atype)
     selected_mask = wc_charge != 0
-    wc_coord = coord + dipole * xp.astype(selected_mask[..., None], coord.dtype)
+    wc_coord = coord + xp.where(selected_mask[..., None], dipole, 0.0)
     return (
         xp.concat((coord, wc_coord), axis=1),
         xp.concat((real_charge, wc_charge), axis=1),

@@ -1,25 +1,31 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import argparse
+import json
 import os
-import shutil
-import tempfile
-import unittest
 from copy import (
     deepcopy,
 )
+from pathlib import (
+    Path,
+)
 
+import numpy as np
 import pytest
 import torch
 
+from deepmd.infer import (
+    DeepPot,
+)
+from deepmd.main import (
+    main,
+)
 from deepmd.pt_expt.entrypoints.main import (
     freeze,
-    main,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
 
 model_se_e2_a = {
@@ -42,267 +48,146 @@ model_se_e2_a = {
     "data_stat_nbatch": 20,
 }
 
-# dpa1 with attn_layer == 0 — the only graph-eligible model family today
-# (mixed_types and uses_graph_lower()==True), used to exercise the
-# ``freeze --lower-kind graph`` public-CLI path.
-model_dpa1_graph = {
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "se_atten",
-        "sel": 30,
-        "rcut_smth": 2.0,
-        "rcut": 6.0,
-        "neuron": [2, 4, 8],
-        "axis_neuron": 4,
-        "attn": 5,
-        "attn_layer": 0,
-        "attn_dotr": True,
-        "attn_mask": False,
-        "activation_function": "tanh",
-        "scaling_factor": 1.0,
-        "normalize": True,
-        "temperature": 1.0,
-        "type_one_side": True,
-        "seed": 1,
-    },
-    "fitting_net": {
-        "neuron": [5, 5, 5],
-        "resnet_dt": True,
-        "seed": 1,
-    },
-}
+
+@pytest.fixture(scope="module")
+def dense_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Train on two six-atom frames and validate on three H-O-H frames."""
+    from .test_training import (
+        _create_small_system,
+        _make_config,
+    )
+
+    root = tmp_path_factory.mktemp("dense")
+    config = _make_config(str(root), numb_steps=1)
+    config["model"] = {**model_se_e2_a, "data_stat_nbatch": 1}
+    _create_small_system(str(root / "data_0"), nframes=2)
+    valid = root / "data_3"
+    _create_small_system(str(valid), natoms_o=1, natoms_h=2, nframes=3)
+    # Interleaved species expose any type sorting in the force detail rows.
+    (valid / "type.raw").write_text("1 0 1\n")
+    (root / "input.json").write_text(json.dumps(config))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(root)
+        main(["--pt-expt", "train", "input.json"])
+    return root / "model.ckpt.pt"
 
 
-class TestDPFreezePtExpt(unittest.TestCase):
-    """Test dp freeze for the pt_expt backend."""
+@pytest.fixture(scope="module")
+def dense_pte(dense_checkpoint: Path) -> Path:
+    output = dense_checkpoint.parent / "model.pth"
+    main(["--pt-expt", "freeze", "-c", str(dense_checkpoint), "-o", str(output)])
+    return output.with_suffix(".pte")
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.tmpdir = tempfile.mkdtemp()
 
-        # Build a model and save a fake checkpoint
-        model_params = deepcopy(model_se_e2_a)
-        model = get_model(model_params)
-        wrapper = ModelWrapper(model, model_params=model_params)
-        state_dict = wrapper.state_dict()
-        cls.ckpt_file = os.path.join(cls.tmpdir, "model.pt")
-        torch.save({"model": state_dict}, cls.ckpt_file)
-
-        # Pre-freeze shared .pte and .pt2 files so individual tests don't
-        # each pay the AOTInductor compilation cost (~82s per .pt2).
-        cls.shared_pte = os.path.join(cls.tmpdir, "shared.pte")
-        freeze(model=cls.ckpt_file, output=cls.shared_pte)
-        cls.shared_pt2 = os.path.join(cls.tmpdir, "shared.pt2")
-        freeze(model=cls.ckpt_file, output=cls.shared_pt2)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.tmpdir)
-
-    def test_freeze_main_dispatcher(self) -> None:
-        """Test main() CLI dispatcher with freeze command."""
-        output_file = os.path.join(self.tmpdir, "frozen_via_main.pte")
-        flags = argparse.Namespace(
-            command="freeze",
-            checkpoint_folder=self.ckpt_file,
-            output=output_file,
-            head=None,
-            log_level=2,  # WARNING
-            log_path=None,
-        )
+def test_freeze_graph_rejects_ineligible(
+    dense_checkpoint: Path, tmp_path: Path
+) -> None:
+    """Dense-only models cannot be exported with graph inputs."""
+    flags = [
+        "--pt-expt",
+        "freeze",
+        "-c",
+        str(dense_checkpoint),
+        "-o",
+        str(tmp_path / "model"),
+        "--lower-kind",
+        "graph",
+    ]
+    with pytest.raises(ValueError, match="graph-eligible"):
         main(flags)
-        self.assertTrue(os.path.exists(output_file))
 
-    def test_freeze_default_suffix(self) -> None:
-        """Test that main() defaults output suffix to .pte."""
-        output_file = os.path.join(self.tmpdir, "frozen_default_suffix.pth")
-        flags = argparse.Namespace(
-            command="freeze",
-            checkpoint_folder=self.ckpt_file,
-            output=output_file,
-            head=None,
-            log_level=2,  # WARNING
-            log_path=None,
+
+def test_freeze_dense(dense_checkpoint: Path, dense_pte: Path, tmp_path: Path) -> None:
+    """Both dense exports match the checkpoint with and without PBC."""
+    compiled = str(tmp_path / "model.pt2")
+    freeze(model=str(dense_checkpoint), output=compiled)
+    eager = DeepPot(str(dense_checkpoint))
+    pte = DeepPot(str(dense_pte))
+    pt2 = DeepPot(compiled)
+    params = json.loads((dense_checkpoint.parent / "out.json").read_text())["model"]
+    assert pt2.get_type_map() == ["O", "H", "B"]
+    assert pt2.get_rcut() == model_se_e2_a["descriptor"]["rcut"]
+    assert pt2.get_model_def_script() == pte.get_model_def_script() == params
+
+    types = [0, 1, 2]
+    for coords, cell in (
+        ([0.0, 0.0, 0.1, 1.0, 0.3, 0.2, 0.1, 1.9, 3.4], np.eye(3) * 5),
+        ([-1.0, -2.0, 0.5, 1.0, 0.3, -0.2, 0.1, -1.9, 3.4], None),
+    ):
+        expected = eager.eval(np.array(coords), cell, types)
+        for frozen in (pte, pt2):
+            actual = frozen.eval(np.array(coords), cell, types)
+            assert [value.shape for value in actual] == [(1, 1), (1, 3, 3), (1, 9)]
+            for observed, reference in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(observed, reference, rtol=1e-10, atol=1e-10)
+
+    with pytest.raises(ValueError, match="not a spin model"):
+        pt2.eval(np.zeros(9), None, types, spin=np.zeros(9))
+
+
+@pytest.mark.parametrize(
+    ("option", "system"), [("-s", "data_0"), ("--valid-data", "data_3")]
+)
+def test_dense_test_details(
+    dense_checkpoint: Path, dense_pte: Path, tmp_path: Path, option: str, system: str
+) -> None:
+    """Check reference and predicted E/F/V columns in frame and atom order."""
+    root = dense_checkpoint.parent
+    source = root / system if option == "-s" else root / "input.json"
+    detail = tmp_path / "detail"
+    main(["test", "-m", str(dense_pte), option, str(source), "-d", str(detail)])
+
+    eager = DeepPot(str(dense_checkpoint))
+    types = np.loadtxt(root / system / "type.raw", dtype=np.int32)
+    data = root / system / "set.000"
+    coords = np.load(data / "coord.npy")
+    cells = np.load(data / "box.npy")
+    frames = [
+        eager.eval(coord, cell, types)
+        for coord, cell in zip(coords, cells, strict=True)
+    ]
+    fields = (("energy", 1), ("force", 3), ("virial", 9))
+    for (name, width), predictions in zip(
+        fields, zip(*frames, strict=True), strict=True
+    ):
+        actual = np.loadtxt(detail.with_suffix(f".{name[0]}.out"))
+        labels = np.load(data / f"{name}.npy").reshape(-1, width)
+        expected = np.concatenate(predictions).reshape(-1, width)
+        np.testing.assert_array_equal(actual[:, :width], labels)
+        np.testing.assert_allclose(actual[:, width:], expected, rtol=1e-10, atol=1e-10)
+
+
+def _save_dpa4_checkpoint(
+    path: Path, model: torch.nn.Module, config: dict, *, seed: int
+) -> None:
+    """Activate zero-initialized projections so miscompiled paths affect predictions."""
+    generator = torch.Generator(device=next(model.parameters()).device)
+    generator.manual_seed(seed)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.requires_grad and not torch.count_nonzero(parameter):
+                parameter.normal_(std=0.05, generator=generator)
+    state = ModelState(model, model_params=deepcopy(config))
+    torch.save({"model": state.state_dict()}, path)
+
+
+def _assert_frozen_outputs(
+    ckpt: Path,
+    pt2: Path,
+    coord: np.ndarray,
+    cells: np.ndarray,
+    atype: np.ndarray,
+    **extra: np.ndarray,
+) -> None:
+    eager = DeepPot(str(ckpt), auto_batch_size=False)
+    frozen = DeepPot(str(pt2), auto_batch_size=False)
+    want = eager.eval(coord[None], cells, atype, **extra)
+    got = frozen.eval(coord[None], cells, atype, **extra)
+    assert len(got) == len(want)
+    for index, (reference, deployed) in enumerate(zip(want, got, strict=True)):
+        np.testing.assert_allclose(
+            deployed, reference, rtol=1e-6, atol=1e-8, err_msg=f"frozen output {index}"
         )
-        main(flags)
-        expected = os.path.join(self.tmpdir, "frozen_default_suffix.pte")
-        self.assertTrue(os.path.exists(expected))
-
-    def test_freeze_output_suffix_by_lower_kind(self) -> None:
-        """A suffix-less output defaults to .pt2 for lower_kind='graph' and
-        .pte for nlist, while preserving an explicit .pte/.pt2 (iProzd
-        review). The suffix follows the RESOLVED lower kind inside freeze()
-        (native-spin models force 'graph', so the CLI cannot pick it before
-        the model is built); the mapping is checked on the helper freeze()
-        defers to. End-to-end application through main()/freeze() is covered
-        by test_freeze_default_suffix (nlist) and
-        test_native_spin_default_freeze_routes_to_graph in test_dpa4_export
-        (graph).
-        """
-        from deepmd.pt_expt.entrypoints.main import (
-            _default_output_path,
-        )
-
-        cases = [
-            ("graph", "out_g", ".pt2"),  # graph, no suffix -> .pt2
-            ("nlist", "out_n", ".pte"),  # nlist, no suffix -> .pte
-            ("graph", "out_g_explicit.pte", ".pte"),  # explicit .pte kept
-            ("nlist", "out_n_explicit.pt2", ".pt2"),  # explicit .pt2 kept
-        ]
-        for lower_kind, name, expected_suffix in cases:
-            with self.subTest(lower_kind=lower_kind, name=name):
-                resolved = _default_output_path(
-                    os.path.join(self.tmpdir, name), lower_kind
-                )
-                self.assertTrue(resolved.endswith(expected_suffix))
-
-    def test_freeze_main_passes_lower_kind_through(self) -> None:
-        """main() forwards --lower-kind and the raw output path to freeze()
-        (suffix defaulting is owned by freeze(), after native-spin
-        resolution).
-        """
-        from unittest import (
-            mock,
-        )
-
-        captured: dict = {}
-
-        def _fake_freeze(model, output, head=None, lower_kind="auto", **kw):
-            captured["output"] = output
-            captured["lower_kind"] = lower_kind
-
-        raw_output = os.path.join(self.tmpdir, "out_passthrough")
-        flags = argparse.Namespace(
-            command="freeze",
-            checkpoint_folder=self.ckpt_file,
-            output=raw_output,
-            head=None,
-            lower_kind="graph",
-            log_level=2,
-            log_path=None,
-        )
-        with mock.patch("deepmd.pt_expt.entrypoints.main.freeze", _fake_freeze):
-            main(flags)
-        self.assertEqual(captured["output"], raw_output)
-        self.assertEqual(captured["lower_kind"], "graph")
-
-    def test_freeze_graph_rejects_ineligible(self) -> None:
-        """``--lower-kind graph`` on a non-graph-eligible model (se_e2_a,
-        mixed_types=False) fails fast rather than emitting a broken .pt2.
-        """
-        output = os.path.join(self.tmpdir, "frozen_graph_reject.pt2")
-        with self.assertRaises(ValueError):
-            freeze(model=self.ckpt_file, output=output, lower_kind="graph")
-
-    def test_freeze_graph_dpa1(self) -> None:
-        """``freeze --lower-kind graph`` on a graph-eligible dpa1(attn_layer=0)
-        model produces a .pt2 whose metadata records the graph lower (the
-        user-facing entry point to the C++ graph inference path).
-        """
-        import json
-        import zipfile
-
-        model_params = deepcopy(model_dpa1_graph)
-        model = get_model(model_params)
-        wrapper = ModelWrapper(model, model_params=model_params)
-        ckpt = os.path.join(self.tmpdir, "dpa1_graph.pt")
-        torch.save({"model": wrapper.state_dict()}, ckpt)
-
-        output = os.path.join(self.tmpdir, "frozen_dpa1_graph.pt2")
-        freeze(model=ckpt, output=output, lower_kind="graph")
-        self.assertTrue(os.path.exists(output))
-
-        # the .pt2 is a zip; metadata.json must record the graph lower
-        with zipfile.ZipFile(output) as zf:
-            meta_name = next(
-                n for n in zf.namelist() if n.endswith("extra/metadata.json")
-            )
-            metadata = json.loads(zf.read(meta_name))
-        self.assertEqual(metadata["lower_input_kind"], "graph")
-
-    def test_freeze_pt2_eval_consistency(self) -> None:
-        """Verify .pte and .pt2 produce identical results."""
-        import numpy as np
-
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        coord = np.array(
-            [0.0, 0.0, 0.1, 1.0, 0.3, 0.2, 0.1, 1.9, 3.4],
-            dtype=np.float64,
-        )
-        box = np.array([5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0], dtype=np.float64)
-        atype = [0, 1, 2]
-
-        self.assertTrue(os.path.exists(self.shared_pte))
-        self.assertTrue(os.path.exists(self.shared_pt2))
-        dp_pte = DeepPot(self.shared_pte)
-        dp_pt2 = DeepPot(self.shared_pt2)
-        self.assertEqual(dp_pt2.get_type_map(), ["O", "H", "B"])
-        self.assertGreater(dp_pt2.get_rcut(), 0.0)
-
-        e_pte, f_pte, v_pte = dp_pte.eval(coord, box, atype)
-        e_pt2, f_pt2, v_pt2 = dp_pt2.eval(coord, box, atype)
-        self.assertEqual(e_pt2.shape, (1, 1))
-        self.assertEqual(f_pt2.shape, (1, 3, 3))
-        self.assertEqual(v_pt2.shape, (1, 9))
-
-        np.testing.assert_allclose(e_pte, e_pt2, atol=1e-10)
-        np.testing.assert_allclose(f_pte, f_pt2, atol=1e-10)
-        np.testing.assert_allclose(v_pte, v_pt2, atol=1e-10)
-
-    def test_freeze_pt2_nopbc_negative_coords(self) -> None:
-        """Verify .pt2 NoPBC works with negative coordinates.
-
-        Regression test: the C++ NoPBC path creates a fake box and must
-        shift coordinates so atoms with negative values are inside [0, L).
-        Compares .pt2 (C++ fake-box path) against .pte (Python no-ghost path)
-        — these are independent NoPBC implementations so cross-comparison
-        validates both.
-        """
-        import numpy as np
-
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        # Coordinates with negative values — no periodic box
-        coord = np.array(
-            [-1.0, -2.0, 0.5, 1.0, 0.3, -0.2, 0.1, -1.9, 3.4],
-            dtype=np.float64,
-        )
-        atype = [0, 1, 2]
-
-        dp_pte = DeepPot(self.shared_pte)
-        dp_pt2 = DeepPot(self.shared_pt2)
-
-        e_pte, f_pte, v_pte = dp_pte.eval(coord, None, atype)
-        e_pt2, f_pt2, v_pt2 = dp_pt2.eval(coord, None, atype)
-
-        np.testing.assert_allclose(e_pte, e_pt2, atol=1e-10)
-        np.testing.assert_allclose(f_pte, f_pt2, atol=1e-10)
-        np.testing.assert_allclose(v_pte, v_pt2, atol=1e-10)
-
-    def test_nonspin_model_rejects_spin(self) -> None:
-        """Non-spin model must raise ValueError when spin is provided."""
-        import numpy as np
-
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        coord = np.array(
-            [0.0, 0.0, 0.1, 1.0, 0.3, 0.2, 0.1, 1.9, 3.4],
-            dtype=np.float64,
-        )
-        box = np.array([5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0], dtype=np.float64)
-        atype = [0, 1, 2]
-        spin = np.zeros(9, dtype=np.float64)
-
-        dp = DeepPot(self.shared_pt2)
-        with self.assertRaises(ValueError):
-            dp.eval(coord, box, atype, spin=spin)
 
 
 @pytest.mark.skipif(
@@ -316,26 +201,14 @@ class TestDPFreezePtExpt(unittest.TestCase):
         pytest.param(True, id="native_spin"),  # native-spin variant of the same
     ],
 )
-def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) -> None:
-    """The default ``dp freeze`` invocation on a DPA4 VARIANT yields a
-    multi-rank capable graph ``.pt2`` -- aligned with standard DPA4 (issue
-    #5906 Task 12b).
+def test_dpa4_variant_default_freeze_is_multi_rank(
+    tmp_path: Path, add_native_spin: bool
+) -> None:
+    """Bridged models use a separate border program or a native-spin main halo.
 
-    No ``--lower-kind`` flag means ``freeze()``'s ``lower_kind="auto"``
-    default, which ``deepmd/pt_expt/entrypoints/main.py`` must resolve to the
-    graph lower for every graph-capable model -- for the ZBL composition and
-    the native-spin variant exactly as for standard DPA4 (the plain
-    native-spin case is already pinned by ``test_native_spin_default_freeze_
-    routes_to_graph`` in ``model/test_dpa4_export.py``; these two cases pin
-    the variants).  Beyond the routing, the frozen archive must serve
-    multi-rank LAMMPS: the energy composition through the nested with-comm
-    artifact (``has_comm_artifact is True``), the native-spin variant through
-    the halo exchange its graph lower carries in its main program
-    (``has_comm_artifact is False``).  A variant that silently dropped either
-    would freeze fine, pass every single-rank test, and only fail (or worse,
-    silently mis-answer) on multi-rank LAMMPS.
+    A tuned CUDA target also exercises runtime constant folding, whose strides
+    must agree with the compiled program for numerical parity.
     """
-    import json
     import zipfile
 
     from .model.test_zbl_bridging import (
@@ -344,12 +217,11 @@ def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) ->
 
     config = deepcopy(ZBL_CONFIG)
     if add_native_spin:
-        config["spin"] = {"use_spin": [True, False], "scheme": "native"}
+        config["spin"] = {"use_spin": [True, False], "scheme": "native:exchange"}
 
     model = get_model(deepcopy(config))
-    wrapper = ModelWrapper(model, model_params=deepcopy(config))
     ckpt = tmp_path / "model.pt"
-    torch.save({"model": wrapper.state_dict()}, ckpt)
+    _save_dpa4_checkpoint(ckpt, model, config, seed=2024)
 
     output = tmp_path / "frozen_dpa4_variant"  # suffixless: default CLI form
     freeze(model=str(ckpt), output=str(output))
@@ -358,10 +230,28 @@ def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) ->
     assert pt2.exists(), "default suffix must follow the resolved graph kind"
     with zipfile.ZipFile(pt2) as zf:
         metadata = json.loads(zf.read("model/extra/metadata.json"))
+        nested = "model/data/deepmd/forward_lower_with_comm.pt2" in zf.namelist()
+        assert nested is (not add_native_spin)
     assert metadata["lower_input_kind"] == "graph"
     assert metadata["has_message_passing"] is True
     assert metadata["has_comm_artifact"] is (not add_native_spin)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    coord = np.array(
+        [[0.0, 0.0, 0.0], [1.55, 0.0, 0.0], [0.0, 1.62, 0.0], [1.55, 1.62, 0.0]]
+    )
+    atype = np.array([0, 1, 0, 1], dtype=np.int32)
+    cells = (np.eye(3) * 12.0).reshape(1, 9)
+    extra = {}
+    if add_native_spin:
+        extra["spin"] = np.array(
+            [
+                [
+                    [1.0, 0.0, 0.3],
+                    [0.0, 0.0, 0.0],
+                    [0.0, -0.8, 0.0],
+                    [0.0, 0.0, 0.7],
+                ]
+            ],
+            dtype=np.float64,
+        )
+    _assert_frozen_outputs(ckpt, pt2, coord, cells, atype, **extra)

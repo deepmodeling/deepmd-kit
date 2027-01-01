@@ -311,6 +311,7 @@ def test_validation_weights_chief_batches_by_physical_atoms() -> None:
                 "type": np.array([[*([0] * count), -1]]),
                 "coord": np.zeros((1, count + 1, 3)),
                 "energy": np.array([[10.0 + round_index * 10 + group * 1000]]),
+                "find_energy": True,
                 "pair_margin": np.array([0.5]),
                 "find_pair_margin": True,
             }
@@ -318,10 +319,12 @@ def test_validation_weights_chief_batches_by_physical_atoms() -> None:
     data = Data()
     trainer = SimpleNamespace(
         distributed=distributed,
+        losses={"Default": EnergyLoss(starter_learning_rate=1.0)},
         _prepare_batch=lambda batches, task_key, **kwargs: batches,
-        _evaluate_prepared_batch=lambda task_key, step, batches: {
-            "mae_e": float(batches[0]["energy"][0, 0]),
-        },
+        _evaluate_prepared_batch=lambda task_key, step, batches: (
+            {"mae_e": float(batches[0]["energy"][0, 0])},
+            None,
+        ),
     )
     task = TrainingTask(
         key="Default", training_data=None, validation_data=data, valid_numb_batch=2
@@ -354,7 +357,7 @@ def test_device_groups_match_independent_rank_gradients() -> None:
                 local[key] = value[frames]
             else:
                 local[key] = value
-        local["find_force"] = group == 0
+        local["find_force"] = np.array([False, True]) if group == 0 else False
         local["find_virial"] = group == 1
         local_batches.append(local)
         local_labels, local_inputs = prepare_graph_batch(local, rcut=3.0, ntypes=2)
@@ -574,29 +577,10 @@ def test_shared_task_state_and_checkpoint(tmp_path: Path) -> None:
 def test_native_spin_zbl_sharded_restart(tmp_path: Path) -> None:
     """A magnetic-force run restores sharded optimizer, augmentation, and EMA state."""
     from .test_dpa4_training import (
-        _assert_states_equal,
-        _config,
-        _dataset,
-        _run,
+        _check_restart,
     )
 
-    dataset = _dataset(tmp_path / "data")
-    continuous_config = _config(tmp_path / "continuous", 3, spin=True)
-    continuous_config["training"]["zero_stage"] = 1
-    continuous_config["model"]["descriptor"]["random_gamma"] = True
-    continuous = _run(continuous_config, dataset)
-    partial_config = _config(tmp_path / "resumed", 2, spin=True)
-    partial_config["training"]["zero_stage"] = 1
-    partial_config["model"]["descriptor"]["random_gamma"] = True
-    _run(partial_config, dataset)
-    partial_config["training"]["numb_steps"] = 3
-    resumed = _run(
-        partial_config, dataset, restart=str(tmp_path / "resumed" / "model.jax")
-    )
-    assert resumed.start_step == 2
-    _assert_states_equal(continuous.models, resumed.models)
-    _assert_states_equal(continuous.optimizer, resumed.optimizer)
-    _assert_states_equal(continuous.ema_models, resumed.ema_models)
+    resumed = _check_restart(tmp_path, spin=True, zero_stage=1)
     assert any(
         not value.sharding.is_fully_replicated
         for value in jax.tree_util.tree_leaves(nnx.state(resumed.optimizer))

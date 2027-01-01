@@ -43,7 +43,7 @@ from deepmd.dpmodel.fitting.unimol_pretrain import (
 from deepmd.dpmodel.loss.unimol import (
     UniMolLoss,
 )
-from deepmd.dpmodel.utils.unimol_transform import (
+from deepmd.dpmodel.loss.unimol_transform import (
     mask_points,
     unimol_frame_transform,
 )
@@ -408,6 +408,10 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
         desc = self.build_descriptor()
         coord, atype, nlist = self.deepmd_inputs()
         out = desc.forward_tokens(coord, atype, nlist)
+        types = np.where(np.any(nlist >= 0, axis=-1), atype, -1)
+        molecular = desc.forward_tokens(coord, types)
+        np.testing.assert_array_equal(molecular["tokens"], out["tokens"])
+        np.testing.assert_allclose(molecular["node_ebd"], out["node_ebd"])
         ref = self.golden["small_fp64/enc_out/x"].astype(np.float64)
         for f in range(len(self.n_real)):
             n = int(self.n_real[f])
@@ -587,6 +591,10 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             "mask": mask,
         }
         explicit, _ = UniMolLoss().call(1.0, 0, pred, labels)
+        self.assertTrue(np.isfinite(explicit))
+        labels["unimol_token_target"][mask == 0] = -1
+        labels["unimol_coord_target"][mask == 0] = np.nan
+        pred["x_norm"][mask == 0] = np.nan
         derived, _ = UniMolLoss().call(
             1.0,
             0,

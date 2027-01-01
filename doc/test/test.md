@@ -40,8 +40,9 @@ Plot only frames with reference labels. A zero can be a real value or a placehol
 
 For mixed atom counts, `dp test` appends groups to the same energy and force files in increasing order of atom count. Without `--shuffle-test`, frames within each group retain their input order.
 
-- **Energy:** Plot column 2 (predicted total energy) against column 1 (reference) in `run_sysA.e.out`. Compare offsets from the equality line within each system. Use `run_sysA.e_peratom.out` for unpadded frames. For padded frames, divide each total by the real atom count.
+- **Energy:** Plot column 2 (predicted total energy) against column 1 (reference) in `run_sysA.e.out`. Compare offsets from the equality line within each system. Use `run_sysA.e_peratom.out` to compare energies per atom.
 - **Force (non-spin models):** In `run_sysA.f.out`, plot each predicted component (columns 4–6) against its reference (columns 1–3). Exclude atoms with input type `-1` (padding).
+- **Per-atom values:** `run_sysA.e_peratom.out` and `run_sysA.v_peratom.out` divide each frame’s totals by its real atom count, excluding padding. Frames with no real atoms have `NaN` rows and do not contribute to per-atom errors.
 - **Multiple systems:** One invocation appends all systems to the same files. Use distinct suffix-free prefixes such as `run_sysA` and `run_sysB` for separate invocations. Both `run.A` and `run.B` write to `run.e.out`.
 
 ## Evaluate stress

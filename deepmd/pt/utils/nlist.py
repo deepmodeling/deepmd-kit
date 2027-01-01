@@ -2,12 +2,12 @@
 
 import torch
 
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     normalize_coord,
     to_face_distance,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 
@@ -309,15 +309,14 @@ def nlist_distinguish_types(
     """Group neighbors by type, preserving their relative order."""
     nf, nloc, nnei = nlist.shape
     ret_nlist = []
-    # nloc x nall
-    tmp_atype = torch.tile(atype.unsqueeze(1), [1, nloc, 1])
     mask = nlist == -1
+    # Gather directly from (nf, nall) without materializing (nf, nloc, nall).
     # nloc x s(nsel)
     tnlist = torch.gather(
-        tmp_atype,
-        2,
-        nlist.masked_fill(mask, 0),
-    )
+        atype,
+        1,
+        nlist.masked_fill(mask, 0).reshape(nf, nloc * nnei),
+    ).view(nf, nloc, nnei)
     tnlist = tnlist.masked_fill(mask, -1)
     # Ascend NPU has a faster floating-point TopK than stable integer sort.
     # Keys up to 2*nnei-1 must be exactly representable in float32.

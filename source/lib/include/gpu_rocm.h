@@ -19,6 +19,7 @@
 #define gpuMemcpyHostToDevice hipMemcpyHostToDevice
 #define gpuMemcpyDeviceToDevice hipMemcpyDeviceToDevice
 #define gpuMemset hipMemset
+#define gpuMemsetAsync hipMemsetAsync
 
 #define DPErrcheck(res)                  \
   {                                      \
@@ -65,6 +66,9 @@ inline void nborAssert(hipError_t code,
 }
 
 namespace deepmd {
+
+using GpuStream = hipStream_t;
+
 inline void DPGetDeviceCount(int& gpu_num) { hipGetDeviceCount(&gpu_num); }
 
 inline hipError_t DPSetDevice(int rank) { return hipSetDevice(rank); }

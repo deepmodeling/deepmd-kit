@@ -7,12 +7,12 @@ from unittest.mock import (
 import numpy as np
 import torch
 
-from deepmd.pt_expt.utils import (
-    env,
-)
-from deepmd.pt_expt.utils.exclude_mask import (
+from deepmd.pt_expt.neighbor.exclude_mask import (
     AtomExcludeMask,
     PairExcludeMask,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 from ...common.test_mixins import (
@@ -39,6 +39,7 @@ class TestAtomExcludeMask(unittest.TestCase):
             ]
         ).reshape([nf, -1])
         des = AtomExcludeMask(nt, exclude_types=exclude_types)
+        assert "type_mask" in des.state_dict()
         mask = des.build_type_exclude_mask(torch.as_tensor(atype, device=env.DEVICE))
         np.testing.assert_equal(mask.detach().cpu().numpy(), expected_mask)
         with patch.object(
@@ -48,10 +49,6 @@ class TestAtomExcludeMask(unittest.TestCase):
         ):
             numpy_mask = des.build_type_exclude_mask(atype)
         np.testing.assert_equal(numpy_mask, expected_mask)
-
-    def test_type_mask_is_buffer(self) -> None:
-        des = AtomExcludeMask(3, exclude_types=[0])
-        assert "type_mask" in des.state_dict()
 
 
 class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
@@ -71,6 +68,7 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
             ]
         ).reshape(self.nf, self.nloc, sum(self.sel))
         des = PairExcludeMask(self.nt, exclude_types=exclude_types)
+        assert "type_mask" in des.state_dict()
         mask = des.build_type_exclude_mask(
             torch.as_tensor(self.nlist, device=env.DEVICE),
             torch.as_tensor(self.atype_ext, device=env.DEVICE),
@@ -99,7 +97,3 @@ class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
         ):
             numpy_mask = des.build_edge_exclude_mask(edge_index, atype)
         np.testing.assert_equal(numpy_mask, np.array([0, 0, 1, 1], dtype=np.int32))
-
-    def test_type_mask_is_buffer(self) -> None:
-        des = PairExcludeMask(self.nt, exclude_types=[[0, 1]])
-        assert "type_mask" in des.state_dict()

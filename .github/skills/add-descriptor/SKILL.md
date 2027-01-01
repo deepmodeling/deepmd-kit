@@ -49,7 +49,7 @@ All dpmodel code **must** use `array_api_compat` for cross-backend compatibility
 
 **Edit** `deepmd/dpmodel/descriptor/__init__.py` — add import and `__all__` entry.
 
-**Edit** `deepmd/utils/argcheck.py` — register descriptor arguments:
+**Edit** `deepmd/config/arguments/descriptor/__init__.py` — register built-in descriptor arguments. External plugins use the same registry through `deepmd.utils.argcheck.descrpt_args_plugin`.
 
 ```python
 @descrpt_args_plugin.register("your_name", alias=["alias"], doc="Description")
@@ -109,7 +109,7 @@ The `@torch_module` decorator handles everything automatically:
 
 - Auto-generates `forward()` delegating to `call()` (and `forward_lower()` from `call_lower()`)
 - Auto-generates `__setattr__` that converts numpy arrays to torch buffers and dpmodel objects to pt_expt modules via a converter registry
-- Any unregistered `NativeOP` assigned as an attribute will raise `TypeError` — register it first
+- Serializable `NativeOP` components use automatic wrapping. Register a converter when conversion needs a specialized implementation.
 
 Simple descriptors (no custom sub-components) need only an empty body:
 
@@ -125,9 +125,9 @@ class DescrptYourName(DescrptYourNameDP):
     pass
 ```
 
-Standard dpmodel sub-components (`NetworkCollection`, `EmbeddingNet`, `PairExcludeMask`, `EnvMat`, `TypeEmbedNet`) are pre-registered in `deepmd/pt_expt/utils/` and converted automatically. No `__setattr__` override needed.
+Standard dpmodel sub-components (`NetworkCollection`, `EmbeddingNet`, `PairExcludeMask`, `EnvMat`, `TypeEmbedNet`) are registered on first use in `deepmd/pt_expt/common.py` and converted automatically. No `__setattr__` override needed.
 
-For **custom sub-components** (e.g., a new block class inheriting `NativeOP`), create a separate wrapper file and register bottom-up with `register_dpmodel_mapping`:
+Register specialized converters with `register_dpmodel_mapping`.
 
 ```python
 # deepmd/pt_expt/descriptor/your_block.py
@@ -287,7 +287,7 @@ print('Round-trip OK:', d.get_dim_out() == d2.get_dim_out())
 | ---- | ------ | -------------------------------------------------------------- |
 | 1    | Create | `deepmd/dpmodel/descriptor/<name>.py`                          |
 | 2    | Edit   | `deepmd/dpmodel/descriptor/__init__.py`                        |
-| 2    | Edit   | `deepmd/utils/argcheck.py`                                     |
+| 2    | Edit   | `deepmd/config/arguments/descriptor/__init__.py`               |
 | 3    | Create | `deepmd/jax/descriptor/<name>.py`                              |
 | 3    | Edit   | `deepmd/jax/descriptor/__init__.py`                            |
 | 4    | Create | `deepmd/pt_expt/descriptor/<name>.py`                          |

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Operator schema of the latent-charge long-range energy.
+// Operator schemas of the long-range interactions.
 //
-// The schema is declared here, unconditionally, while the CUDA kernel
-// registers itself only against a CUDA-enabled PyTorch (latent_charge_sum.cu),
+// Schemas are declared unconditionally. Implementations register only
+// against a CUDA-enabled PyTorch,
 // so that the Python front end can tell "library not loaded" from "this device
 // has no kernel".
 //
@@ -90,10 +90,29 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "float prefactor, int order, float spacing) -> "
       "(Tensor atom_energy, Tensor charge_gradient, Tensor force, "
       "Tensor atom_virial, Tensor virial)");
+
+  // External sources X_i = (q_i, p_i) are Cartesian float64 rows. A maps
+  // them to (phi, -E) at unit prefactor. The interaction uses the kernel,
+  // frame, mask and domain conventions above, without a charge constraint.
+  // The periodic mesh takes the largest length of each axis in the batch
+  // and omits the zero mode and all three Nyquist planes.
+  //
+  // Without a left source the energy is X^T A X / 2. With L it is L^T A X,
+  // assigning L_i . (A X)_i to row i. Both return A X. Force and virial
+  // differentiate the given energy at fixed Cartesian moments. Open frames
+  // share each pair virial equally between its endpoints. Periodic frames
+  // use the force moment and uniform remainder above. All outputs are
+  // float64, with the force index first in all nine virial components.
+  library.def(
+      "multipole_sum(Tensor coord, Tensor source, Tensor node_mask, "
+      "Tensor n_node_per_frame, Tensor? box, Tensor coefficient, "
+      "Tensor communicator, int kernel, int order, float spacing, "
+      "Tensor? left=None) -> (Tensor atom_energy, Tensor field, Tensor force, "
+      "Tensor atom_virial, Tensor virial)");
 }
 
-// The operator serves inference, whose caller differentiates nothing through
-// it; its outputs carry no gradient.
+// Inference operators expose their derivatives explicitly.
 TORCH_LIBRARY_IMPL(deepmd, Autograd, library) {
   library.impl("latent_charge_sum", torch::CppFunction::makeFallthrough());
+  library.impl("multipole_sum", torch::CppFunction::makeFallthrough());
 }

@@ -27,12 +27,23 @@ from contextlib import (
 from pathlib import (
     Path,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import numpy as np
 import pytest
+from lammps_test_utils import (
+    run_pressure,
+)
 from write_lmp_data import (
     write_lmp_data_spin,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
 
 HBAR_METAL = 6.5821191e-04
 _MODEL = (
@@ -316,11 +327,15 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
         ),
     ],
 )
-def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
-    from deepmd.infer import (
-        DeepPot,
-    )
-
+def test_host_parameter_sources(
+    tmp_path: Path,
+    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    options: str,
+    setup: list[str],
+    frame: list[float],
+    atomic: list[float],
+    steps: int,
+) -> None:
     model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_params.pt2")
     lmp = shutil.which("lmp")
     if not model.is_file() or not lmp:
@@ -363,7 +378,8 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
     center_x, energy = map(float, thermo.splitlines()[-1].split()[-2:])
     assert center_x == pytest.approx(16.5 + 0.1 * steps)
     forces = np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:]
-    ref = DeepPot(str(model)).eval(
+    ref = reference_eval(
+        model,
         np.array([[16.0 + 0.1 * steps, 6.0, 6.0, 17.0 + 0.1 * steps, 6.0, 6.0]]),
         np.diag([64.0, 13.0, 13.0]).reshape(1, 9),
         [0, 1],
@@ -427,6 +443,79 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
         )
 
 
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("pair_style", ["deepmd", "deepspin", "dpa4spin"])
+def test_membership_between_deviation_samples(
+    pair_style: str, adapter: tuple[type, Path], tmp_path: Path, ranks: int
+) -> None:
+    """A membership swap on an unsampled step invalidates every cached list."""
+    exe = shutil.which("lmp")
+    mpi = shutil.which("mpirun")
+    if not exe or (ranks > 1 and not mpi):
+        _unavailable("The membership test requires LAMMPS and an MPI launcher")
+    spin = pair_style != "deepmd"
+    model = adapter[1] if spin else _MODEL.with_name("deeppot_sea.pt2")
+    if not model.is_file():
+        _unavailable(f"Generate the model fixture first: {model}")
+    # The second rank owns neither an atom nor a ghost. Swapping equally
+    # many members keeps the model extent fixed but changes its edges.
+    commands = f"""units metal
+boundary f f f
+processors * 1 1
+atom_style {"spin" if spin else "atomic"}
+atom_modify map yes
+region cell block 0 64 0 16 0 16 units box
+create_box 2 cell
+create_atoms 1 single 8 8 8 units box
+create_atoms 1 single 9 8 8 units box
+create_atoms 2 single 10 8 8 units box
+create_atoms 1 single 17 8 8 units box
+mass * 55
+{"set atom * spin/atom 1.2 0 0 1" if spin else ""}
+pair_style {pair_style} "{model}" "{model}" out_freq 2 out_file deviation
+pair_coeff * * {"Ni" if spin else "O"} NULL
+neigh_modify every 10 delay 0 check no
+thermo_style custom step pe nbuild
+thermo_modify norm no format float %.17g
+thermo 1
+run 0
+set atom 3 type 1
+set atom 4 type 2
+run 2 pre no post no
+write_dump all custom cached id fx fy fz modify sort id format float %.17g
+run 0
+write_dump all custom rebuilt id fx fy fz modify sort id format float %.17g
+"""
+    launch = [mpi, "-n", str(ranks)] if ranks > 1 else []
+    run = subprocess.run(
+        [*launch, exe, "-log", "none"],
+        input=commands,
+        cwd=tmp_path,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=120,
+        env={
+            **os.environ,
+            "OMPI_ALLOW_RUN_AS_ROOT": "1",
+            "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+        },
+    )
+    assert run.returncode == 0, run.stdout
+    energies = re.findall(r"^\s*2\s+([-+0-9.eE]+)\s+0\s*$", run.stdout, re.MULTILINE)
+    assert len(energies) == 2, run.stdout
+    assert float(energies[0]) == pytest.approx(float(energies[1]), abs=1e-10, rel=0)
+    forces = np.loadtxt(tmp_path / "cached", skiprows=9)[:, 1:]
+    assert np.linalg.norm(forces[2]) > 0
+    np.testing.assert_array_equal(forces[3], 0)
+    np.testing.assert_allclose(
+        forces, np.loadtxt(tmp_path / "rebuilt", skiprows=9)[:, 1:], atol=1e-10, rtol=0
+    )
+    deviation = np.loadtxt(tmp_path / "deviation")
+    np.testing.assert_array_equal(deviation[:, 0], [0, 2, 2])
+    np.testing.assert_allclose(deviation[:, 1:], 0.0, atol=1e-12)
+
+
 def test_respa_refreshes_frame_compute(tmp_path):
     model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_params.pt2")
     lmp = shutil.which("lmp")
@@ -479,3 +568,34 @@ write_dump all custom static id fx fy fz modify sort id format float %.17g
         atol=1e-9,
         rtol=0,
     )
+
+
+@pytest.mark.parametrize("style", ["dpa4spin", "deepspin"])
+def test_host_spin_overlay_pressure(adapter, style):
+    lammps_cls, model = adapter
+    with lammps_cls(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
+        if not lmp.has_style("pair", style):
+            _unavailable(f"LAMMPS plugin did not register pair style {style}")
+
+        for command in (
+            "units metal",
+            "atom_style spin",
+            "atom_modify map yes",
+            "region box block 0 13 0 13 0 13",
+            "create_box 2 box",
+            "create_atoms 1 single 12.4 6 6",
+            "create_atoms 2 single 0.7 6.3 6.1",
+            "mass * 12",
+            "set atom * spin/atom 1.2 0 0 1",
+            f'pair_style {style} "{model}"',
+            "pair_coeff * * Ni O",
+        ):
+            lmp.command(command)
+        reference = run_pressure(lmp)
+        lmp.command(f'pair_style hybrid/overlay {style} "{model}" zero 4.0')
+        lmp.command(f"pair_coeff * * {style} Ni O")
+        lmp.command("pair_coeff * * zero")
+        overlay = run_pressure(lmp)
+
+    assert np.linalg.norm(reference) > 0
+    np.testing.assert_allclose(overlay, reference, rtol=1e-5, atol=1e-5)

@@ -68,13 +68,16 @@ tensorboard --logdir path/to/logs
 
 ## PyTorch Profiler With TensorBoard {{ pytorch_icon }}
 
-DeePMD-kit has a built-in support for [PyTorch Profiler](https://pytorch.org/tutorials/intermediate/tensorboard_profiler_tutorial.html#use-profiler-to-record-execution-events).
-The profiler requires extra packages for recording and visualization:
-`pip install tensorboard torch-tb-profiler`
-Set `"enable_profiler": true` in the training section of the input script, and launch a training task with 10 steps, since the default setting of the profiler scheduler is `wait=1, warmup=1, active=3, repeat=1`.
-The profiler will generate recording files in `tensorboard_log_dir`.
+Under `training`, set `"enable_profiler": true` to save PyTorch traces in `tensorboard_log_dir`.
+With PyTorch Exportable, set `"profiling": true` to save a Chrome trace to `profiling_file` (default `timeline.json`).
+You can enable both options. PyTorch Exportable records both formats without TensorBoard.
 
-To [visualize the profiling data](https://pytorch.org/tutorials/intermediate/tensorboard_profiler_tutorial.html#use-tensorboard-to-view-results-and-analyze-model-performance), launch TensorBoard (see above) and navigate to the "pytorch_profiler" tab.
+PyTorch Exportable waits one step, warms up for up to 15 steps, then records up to three steps.
+A 10-step run records steps 8–10. The schedule restarts when you resume training.
+If 24 steps remain, the profiler records steps 17–19 of the resumed run.
+
+To view PyTorch traces, install `tensorboard` and `torch-tb-profiler`, launch TensorBoard with the trace directory, and open the **PyTorch Profiler** tab.
+To record scalar metrics separately, install `tensorboard` and set `"tensorboard": true`.
 
 ## Examples
 
