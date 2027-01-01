@@ -350,7 +350,9 @@ class GraphModel(Module):
         with (
             torch.enable_grad() if local_grad else nullcontext(),
             MatmulPrecisionPolicy(
-                enable_tf32=False, device=graph.edge_vec.device
+                enable_tf32=False,
+                device=graph.edge_vec.device,
+                eval_precision="highest",
             ).projected("exact")
             if higher_order
             else nullcontext(),

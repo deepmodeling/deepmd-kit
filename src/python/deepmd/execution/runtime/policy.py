@@ -44,12 +44,8 @@ class ValidationPolicy(NamedTuple):
         """Resolve validation compilation and precision before constructing the model."""
         return cls(
             compiled_infer=enable_compile and params.get("compiled_infer", False),
-            matmul_precision=infer_matmul_precision(
-                default=params.get("tf32_infer", False)
-            ),
-            amp_infer=infer_amp_enabled(
-                os.environ.get("DP_AMP_INFER", "1" if params.get("amp_infer") else "0")
-            ),
+            matmul_precision="high" if params.get("tf32_infer") else "highest",
+            amp_infer=params.get("amp_infer", False),
         )
 
 
@@ -58,9 +54,9 @@ _validation: ContextVar[ValidationPolicy | None] = ContextVar(
 )
 
 
-def infer_matmul_precision(*, default: bool = False) -> str:
-    """Resolve FP32 matmul precision, giving ``DP_TF32_INFER`` precedence."""
-    value = os.environ.get("DP_TF32_INFER", "1" if default else "0").strip()
+def infer_matmul_precision() -> str:
+    """Resolve FP32 matmul precision for independent inference."""
+    value = os.environ.get("DP_TF32_INFER", "0").strip()
     if value not in _TF32_INFER_PRECISIONS:
         raise ValueError(f"DP_TF32_INFER must be one of 0/1/2, got {value!r}")
     return _TF32_INFER_PRECISIONS[value]

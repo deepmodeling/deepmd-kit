@@ -115,7 +115,7 @@ class TrainingObjective(ModelState):
         super().__init__(models if named else models[DEFAULT_TASK_KEY], model_params)
         self.tasks = tasks
         self.matmul_precision = matmul_precision or MatmulPrecisionPolicy(
-            enable_tf32=False, device=env.DEVICE
+            enable_tf32=False, device=env.DEVICE, eval_precision="highest"
         )
 
     def forward(

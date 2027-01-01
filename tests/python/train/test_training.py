@@ -491,8 +491,12 @@ def test_invalid_training_options(water: dict) -> None:
         Trainer(config)
 
 
-def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
+def test_ema_full_validation_selects_its_own_best(
+    water: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Live and averaged weights have independent rankings and validation logs."""
+    monkeypatch.setenv("DP_TF32_INFER", "invalid")
+    monkeypatch.setenv("DP_AMP_INFER", "invalid")
     water["training"].update(numb_steps=2, save_freq=100, enable_ema=True)
     water["loss"]["symm_virial"] = True
     water["validating"] = {

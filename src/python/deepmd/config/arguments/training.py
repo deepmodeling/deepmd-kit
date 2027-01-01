@@ -439,8 +439,7 @@ def training_args(multi_task: bool = False) -> Argument:
             optional=True,
             default=False,
             doc="Use TF32 for CUDA matrix multiplication in training forward passes. "
-            "Validation uses ``validating.tf32_infer`` unless overridden by "
-            "``DP_TF32_INFER``.",
+            "Validation uses ``validating.tf32_infer``.",
         ),
     ]
 

@@ -149,9 +149,9 @@ time when comparing short jobs.
 
 ### Validation and prediction
 
-The following precision settings override their `validating` options
-during training. Both default to `0`. Compare predictions at the precision
-required by your application before changing a production run.
+The following precision settings apply to independent inference and default
+to `0`. Training uses `validating.tf32_infer` and `validating.amp_infer` for
+sampled validation, full validation and checkpoint selection.
 
 :::{envvar} DP_TF32_INFER
 

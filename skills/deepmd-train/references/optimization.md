@@ -201,8 +201,8 @@ Automatic mixed precision (AMP) is off by default. To keep it off, omit
   down, then disables AMP and TF32. Restart uses the absolute step.
   Hessian supervision disables AMP and TF32 for the derivative calculation.
 - Set `validating.amp_infer` and `validating.tf32_infer` independently.
-  Explicit `DP_AMP_INFER` and `DP_TF32_INFER` environment settings take
-  precedence. Hold validation precision fixed when comparing runs.
+  Both default to false. Training validation ignores `DP_AMP_INFER` and
+  `DP_TF32_INFER`. Hold validation precision fixed when comparing runs.
 
 ## Diagnose a run
 

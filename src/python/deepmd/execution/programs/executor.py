@@ -225,7 +225,9 @@ class ModelExecutor:
             higher_order = resolved.needs_derivatives
         precision_context = (
             MatmulPrecisionPolicy(
-                enable_tf32=False, device=graph.edge_vec.device
+                enable_tf32=False,
+                device=graph.edge_vec.device,
+                eval_precision="highest",
             ).projected("exact")
             if higher_order
             else nullcontext()

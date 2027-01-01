@@ -104,11 +104,11 @@ def validating_args() -> Argument:
     )
     doc_tf32_infer = (
         "Use TF32 (``high`` matrix multiplication precision) for validation, "
-        "independently of ``training.enable_tf32``. Override with ``DP_TF32_INFER``."
+        "independently of ``training.enable_tf32``."
     )
     doc_amp_infer = (
         "Use BF16 automatic mixed precision for validation, independently of "
-        "``training.enable_amp``. Override with ``DP_AMP_INFER``."
+        "``training.enable_amp``."
     )
     args = [
         Argument(
@@ -211,8 +211,8 @@ def validating_args() -> Argument:
         sub_variants=[],
         optional=True,
         doc="Compilation and precision options apply to sampled and full "
-        "validation in this training run. Environment variables override the "
-        "precision settings. Full validation runs on its own schedule and "
+        "validation in this training run. The precision settings are independent "
+        "of the inference environment. Full validation runs on its own schedule and "
         "requires single-task energy or spin-energy training with "
         "``training.validation_data``.",
     )

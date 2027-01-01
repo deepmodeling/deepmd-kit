@@ -128,4 +128,4 @@ DPA4 applies AMP to interaction blocks. Spin-free DPA4C applies it to edge featu
 
 To use BF16 for the first 90% of the run, set `training.enable_amp` to `"bf16:0.9"`. The remaining steps disable both AMP and TF32, even if `training.enable_tf32` is enabled. The fraction applies to the total step count, including steps completed before restart.
 
-For a full-precision comparison, omit `training.enable_amp` or set it to `null`, and disable `training.enable_tf32`. Compare predictions on the same validation frames with the same `validating.amp_infer` and `validating.tf32_infer` settings. See [runtime variables](../env.md) for environment overrides.
+For a full-precision comparison, omit `training.enable_amp` or set it to `null`, and disable `training.enable_tf32`. Compare predictions on the same validation frames with the same `validating.amp_infer` and `validating.tf32_infer` settings. Both default to `false`. The [inference environment variables](../env.md) do not affect training validation.

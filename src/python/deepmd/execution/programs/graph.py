@@ -781,9 +781,9 @@ def finite_difference_hvp(
             raise ValueError(
                 "The training plan does not match the finite-difference objective."
             )
-    with MatmulPrecisionPolicy(enable_tf32=False, device=coord.device).projected(
-        "finite_difference"
-    ):
+    with MatmulPrecisionPolicy(
+        enable_tf32=False, device=coord.device, eval_precision="highest"
+    ).projected("finite_difference"):
         if training_plan is None:
             training_plan = bind_training(
                 model,
