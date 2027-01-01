@@ -3,6 +3,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.config.task_names import (
     DEFAULT_TASK_KEY,
 )
@@ -48,7 +54,12 @@ def test_intensive_property_requires_contributing_sites() -> None:
     types = torch.tensor([[0, 1], [1, 1]], device=DEVICE)
     coord = torch.zeros((2, 2, 3), device=DEVICE, dtype=torch.float64)
     coord[:, 1, 0] = 1
-    prediction = model(coord, types)["gap"]
+    evaluate = execution.bind(
+        model,
+        execution.Request(("gap",), parameter_gradients=("gap",)),
+        execution.Target(DEVICE),
+    )
+    prediction = evaluate(AtomicFrames(coord, types))["gap"]
     target = prediction.detach().clone()
     target[0] += 2
     target[1] = -0.001

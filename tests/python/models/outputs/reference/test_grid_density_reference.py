@@ -69,14 +69,14 @@ def _data() -> DeepmdData:
     return DeepmdData(str(ROOT / "data"), shuffle_test=False, sort_atoms=False)
 
 
-def _check(value: torch.Tensor, expected: float | list) -> None:
+def _check(value: torch.Tensor, expected: float | list | np.ndarray) -> None:
     import torch
 
     torch.testing.assert_close(value, value.new_tensor(expected), atol=1e-11, rtol=0)
 
 
 @pytest.fixture
-def sample() -> GridSample:
+def training_sample() -> GridSample:
     """Estimate the environment moments from both frames in file order."""
     import torch
 
@@ -93,6 +93,66 @@ def sample() -> GridSample:
     inputs["atype"] = torch.as_tensor(batch["type"], dtype=torch.long, device=device)
     model.compute_or_load_stat(lambda: [inputs])
     return model, inputs, torch.as_tensor(batch["density"], device=device)
+
+
+def _training_scales(inputs: dict[str, torch.Tensor]) -> np.ndarray:
+    """Compute angular RMS directly from the two orthorhombic cells."""
+    coord = inputs["coord"].cpu().numpy().reshape(2, 24, 3)
+    grid = inputs["grid"].cpu().numpy()
+    lengths = inputs["box"].cpu().numpy().reshape(2, 3, 3).diagonal(axis1=1, axis2=2)
+    centers = np.concatenate((coord, grid), axis=1)
+    types = np.pad(
+        inputs["atype"].cpu().numpy(), ((0, 0), (0, grid.shape[1])), constant_values=4
+    )
+    # Each species quota covers its population. Self pairs and pairs beyond
+    # the cutoff occupy zero-valued slots in the 24-atom sum.
+    delta = coord[:, None] - centers[:, :, None]
+    cell = lengths[:, None, None]
+    delta -= cell * np.rint(delta / cell)
+    distance = np.linalg.norm(delta, axis=-1)
+    settings = RECORD["model"]["descriptor"]
+    start = settings["rcut_smth"]
+    t = np.clip((distance - start) / (settings["rcut"] - start), 0.0, 1.0)
+    switch = 1 - t**3 * (10 - 15 * t + 6 * t**2)
+    norm = switch * distance / (distance + settings["env_protection"]) ** 2
+    scales = np.array(RECORD["statistics"]["dstd"])
+    for index in range(len(scales)):
+        scales[index, 1:] = np.sqrt(np.mean(norm[types == index] ** 2) / 3)
+    return scales
+
+
+def test_density_training_statistics(training_sample: GridSample) -> None:
+    """Train with fitted scales including empty atomic and query slots."""
+    import torch
+
+    model, inputs, labels = training_sample
+    mean, scale = model.get_descriptor().get_stat_mean_and_stddev()
+    _check(mean[:, 0], RECORD["statistics"]["davg"])
+    expected = scale.new_tensor(_training_scales(inputs))[:, None].expand_as(scale)
+    torch.testing.assert_close(scale, expected, atol=1e-11, rtol=0)
+    output = forward_graph(model, **inputs)
+    density = output["density"]
+    density.retain_grad()
+    loss = build_loss(RECORD["loss"], model, start_lr=1.0)
+    objective, _ = loss(1.0, inputs["atype"].shape[1], output, {"density": labels})
+    objective.backward()
+    residual = density.detach() - labels.reshape_as(density)
+    torch.testing.assert_close(objective, residual.square().mean(), atol=1e-11, rtol=0)
+    torch.testing.assert_close(
+        density.grad, 2 * residual / residual.numel(), atol=1e-11, rtol=0
+    )
+
+
+@pytest.fixture
+def sample(training_sample: GridSample) -> GridSample:
+    """Use the recorded centered scales for the v3 predictions and derivatives."""
+    model, _, _ = training_sample
+    descriptor = model.get_descriptor()
+    mean, scale = descriptor.get_stat_mean_and_stddev()
+    recorded = scale.new_tensor(RECORD["statistics"]["dstd"])
+    centered = recorded[:, None].expand_as(scale).clone()
+    descriptor.set_stat_mean_and_stddev(mean, centered)
+    return training_sample
 
 
 def test_density_objective(sample: GridSample) -> None:
@@ -155,13 +215,14 @@ def test_density_point_order(sample: GridSample) -> None:
 
 
 def test_grid_stat_cache(
-    sample: GridSample, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    training_sample: GridSample, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Restore missing query moments without replacing cached atom moments."""
     import h5py
     import torch
 
-    model, inputs, _ = sample
+    model, inputs, _ = training_sample
+    query_stats = (RECORD["statistics"]["davg"][-1], _training_scales(inputs)[-1])
     target = tmp_path / "statistics.h5"
     update = StatFileSpec(str(target))
     read = StatFileSpec(str(target), "read")
@@ -177,9 +238,9 @@ def test_grid_stat_cache(
 
     def check_stats(receiver: DPModel) -> None:
         stats = receiver.get_descriptor().get_stat_mean_and_stddev()
-        for key, value, atom in zip(("davg", "dstd"), stats, atom_stats, strict=True):
+        for query, value, atom in zip(query_stats, stats, atom_stats, strict=True):
             torch.testing.assert_close(value[:-1], atom)
-            _check(value[-1, 0], RECORD["statistics"][key][-1])
+            _check(value[-1, 0], query)
 
     with open_stat_file(read) as path:
         model.compute_or_load_stat(lambda: [inputs], path)
@@ -194,6 +255,11 @@ def test_grid_stat_cache(
         group = cache[" ".join(model.get_type_map())]
         block = next(item for item in group.values() if isinstance(item, h5py.Group))
         query = model.get_ntypes() - 1
+        # Both frames have identical atoms, so only counts distinguish resampling.
+        for species in range(query):
+            slots = (atoms["atype"] == species).sum().item() * model.get_nnei()
+            assert block[f"r_{species}"][0] == slots
+            assert block[f"a_{species}"][0] == 3 * slots
         count = inputs["grid"].numel() // 3 * model.get_nnei()
         assert block[f"r_{query}"][0] == count
         assert block[f"a_{query}"][0] == 3 * count

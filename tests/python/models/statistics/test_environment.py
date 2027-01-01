@@ -274,7 +274,7 @@ def test_duplicate_sample_doubles_counts() -> None:
     base.compute_input_stats([sample])
     link.compute_input_stats([sample])
     mean, std = base.get_stat_mean_and_stddev()
-    expected = mean.copy(), std.copy()
+    expected = mean.clone(), std.clone()
     counts = {key: stat.number for key, stat in base.stats.items()}
     merge_env_stat(base, link)
     assert counts

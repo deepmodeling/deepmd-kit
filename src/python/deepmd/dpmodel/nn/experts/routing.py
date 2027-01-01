@@ -37,6 +37,9 @@ import copy
 import dataclasses
 import logging
 import math
+from itertools import (
+    chain,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -81,6 +84,8 @@ from deepmd.dpmodel.nn.state.module import (
 )
 from deepmd.dpmodel.nn.state.parameters import (
     parameter,
+    parameter_device,
+    parameter_placement,
     restore_parameters,
     serialize_parameters,
 )
@@ -269,6 +274,33 @@ class ExpertScenario:
                 "Provide charge_spin as [charge, multiplicity] or set default_chg_spin."
             )
         return dataclasses.replace(self, charge_spin=default)
+
+
+class _ExpertMerge:
+    """Fold each component once for a single resolved scenario."""
+
+    def __init__(self, scenario: ExpertScenario) -> None:
+        self.scenario = scenario
+        self._merged: dict[torch.nn.Module, torch.nn.Module] = {}
+
+    def __call__(self, component: Any) -> Any:
+        if component in self._merged:
+            return self._merged[component]
+        state = next(chain(component.parameters(), component.buffers()), None)
+        device = state.device if state is not None else parameter_device()
+        with parameter_placement(device):
+            merge_children = getattr(component, "_merge_expert_children", None)
+            merged = (
+                merge_children(self)
+                if merge_children is not None
+                else component.merge_experts(self.scenario)
+            )
+        # Reconstructed modules default to training, including fixed leaves
+        # inside a trainable descriptor. Preserve each surviving module's mode.
+        for name, module in merged.named_modules():
+            module.training = component.get_submodule(name).training
+        self._merged[component] = merged
+        return merged
 
 
 def merged_elements(

@@ -24,12 +24,16 @@ from deepmd.dpmodel.composition.evaluation.participation import (
 )
 from deepmd.dpmodel.composition.evaluation.selection import (
     BaseModel,
+    LinearEnergyModel,
 )
 from deepmd.dpmodel.composition.terms.learned import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.definition.presets import (
     expand_model_preset,
+)
+from deepmd.dpmodel.descriptor.representation.hybrid import (
+    DescrptHybrid,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     build_batch_graph,
@@ -359,12 +363,13 @@ def mat_energy(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(computation, "xp_uniform", draw)
-        patch.setattr(model.atomic_model, "training", True, raising=False)
+        for module in model.modules():
+            patch.setattr(module, "training", True)
         for component in components(model):
             if component.moe is not None:
                 patch.setitem(component.moe, "mat_prob", 0.5)
         result = energy(model, coord, atype, box, **kwargs)
-    assert calls
+    assert calls == [len(coord)]
     return result
 
 
@@ -617,6 +622,34 @@ def test_native_spin_merge_keeps_the_moment_input() -> None:
     assert (energies[1] - energies[0]).abs().max() > 1e-8
 
 
+def test_merge_preserves_shared_components_across_terms() -> None:
+    """Repeated leaves share a merge, while equal independent leaves stay distinct."""
+    moe = {"n_experts": 2}
+    second = expert_model_config(moe)["descriptor"]
+    params = hybrid_expert_params(moe, moe, extra_descriptors=[second])
+    term = activate_experts(build(params), seed=11).atomic_model
+    leaf = term.descriptor.descrpt_list[0]
+    term.descriptor = DescrptHybrid(list=[leaf, leaf])
+    other = copy.deepcopy(term)
+    independent = other.descriptor.descrpt_list[0]
+    other.descriptor = DescrptHybrid(list=[leaf, independent])
+    other.fitting_net = term.fitting_net
+    model = (
+        LinearEnergyModel(models=[term, other], type_map=TYPE_MAP, weights="mean")
+        .to(DEVICE)
+        .eval()
+    )
+    batch = expert_inputs()
+    expected = forward_graph(model, *batch)
+    merge_experts(model, ExpertScenario(elements=ALL_ELEMENTS))
+    first, repeated = term.descriptor.descrpt_list
+    assert first is repeated is other.descriptor.descrpt_list[0]
+    assert first is not other.descriptor.descrpt_list[1]
+    assert term.fitting_net is other.fitting_net
+    assert not any(module.training for module in model.modules())
+    assert_same_output(forward_graph(model, *batch), expected)
+
+
 def test_hybrid_expert_slots() -> None:
     """Each leaf follows its own slot order through merging and fine-tuning."""
     batch = expert_inputs()
@@ -631,9 +664,20 @@ def test_hybrid_expert_slots() -> None:
         build(copy.deepcopy(two_params)).to(DEVICE).eval(), seed=11
     )
     banks = element_banks(two_model)
-    assert len(banks) == 2
-    assert banks[0].slots == [1, 0, 2]
-    assert banks[1].slots == [2, 0, 1]
+    assert len(banks) == 6
+    leaves = two_model.atomic_model.descriptor.descrpt_list
+    for index, slots in enumerate(([1, 0, 2], [2, 0, 1])):
+        leaf = leaves[index]
+        node, edge, experts = (bank for bank in banks if bank.leaf == index)
+        (node_table,) = node.parameters
+        (edge_table,) = edge.parameters
+        assert node_table is leaf.type_embedding.adam_type_embedding
+        assert edge_table is leaf.env_seed_embedding.env_type_embed.adam_type_embedding
+        assert node.slots == edge.slots == [1, 2, 3]
+        assert node.mat_prob == edge.mat_prob == 0.0
+        assert set(experts.parameters) == set(leaf.element_banks()[0])
+        assert experts.slots == slots
+        assert experts.mat_prob == leaf.moe["mat_prob"]
     with pytest.raises(ValueError, match="different element slot"):
         two_model.atomic_model.descriptor.element_banks()
 
@@ -645,6 +689,7 @@ def test_hybrid_expert_slots() -> None:
     merge_experts(
         merged_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS)
     )
+    assert not any(module.training for module in merged_two.modules())
     assert merged_two.get_default_chg_spin() == [1.0, 2.0]
     np.testing.assert_array_equal(
         merged_two.atomic_model.preset_out_bias["@charge_spin"],

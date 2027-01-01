@@ -19,6 +19,9 @@ from deepmd.train.sampling.delivery.batch import (
 from deepmd.train.session.loop import (
     Trainer,
 )
+from deepmd.train.session.objective import (
+    training_frames,
+)
 from deepmd.train.session.step import (
     TrainStepResult,
 )
@@ -85,7 +88,10 @@ def _ddp_event_worker(rank: int) -> dict[int, float]:
         batch = next_batch(is_train=is_train, task_key=task_key)
         if is_train:
             per_atom = next(offsets)
-            energy = trainer.tasks[task_key].model(**batch.inputs)["energy"].detach()
+            task = trainer.tasks[task_key]
+            frames = training_frames(task.model, **batch.inputs)
+            assert task.training_evaluator is not None
+            energy = task.training_evaluator(frames)["energy"].detach()
             batch.labels["energy"] = (
                 energy + per_atom * rank * batch.inputs["atype"].shape[-1]
             )

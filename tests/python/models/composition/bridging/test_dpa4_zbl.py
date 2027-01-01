@@ -177,7 +177,7 @@ class TestZBLBridgingTorch:
 
         plain = copy.deepcopy(self.learned)
         plain.get_descriptor().contact_clamp = None
-        bare = [plain(*_dimer(r))["energy"].item() for r in frozen]
+        bare = [forward_graph(plain, *_dimer(r))["energy"].item() for r in frozen]
         assert max(abs(e - bare[0]) for e in bare) > 1e-4
         ramp = [0.5 * (freeze + edge), edge]
         followed = [self._learned_energy(*_dimer(r)) for r in ramp]

@@ -10,6 +10,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -263,7 +269,10 @@ def test_shared_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
                 descriptor = task.model.get_descriptor()
                 assert descriptor.get_sel() == [8]
                 assert descriptor.davg is base.davg and descriptor.dstd is base.dstd
-            prediction = target(
+            evaluate_model = execution.bind(
+                target, execution.Request(("energy", "force")), execution.Target(DEVICE)
+            )
+            frames = AtomicFrames(
                 torch.tensor(
                     [[[0.0, 0, 0], [0.6, 0, 0], [1.2, 0, 0]]],
                     dtype=torch.float64,
@@ -271,6 +280,7 @@ def test_shared_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
                 ),
                 torch.zeros((1, 3), dtype=torch.long, device=DEVICE),
             )
+            prediction = evaluate_model(frames)
             return [base.davg, base.dstd, prediction["energy"], prediction["force"]]
 
     reference = evaluate("abc", [8])

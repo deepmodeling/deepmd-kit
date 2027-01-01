@@ -56,6 +56,9 @@ from deepmd.dpmodel.neighbor.local.selection import (
     ranked_graph_view,
     supports_ranked_neighbors,
 )
+from deepmd.dpmodel.nn.experts.routing import (
+    _ExpertMerge,
+)
 from deepmd.dpmodel.nn.state.module import (
     buffer_list,
 )
@@ -393,7 +396,10 @@ class DescrptHybrid(BaseDescriptor):
         """Fold experts in each constituent descriptor for one scenario."""
         if scenario.charge_spin is None and self.router_reads_state():
             scenario = scenario.with_frame_state(self)
-        merged = [child.merge_experts(scenario) for child in self.descrpt_list]
+        return _ExpertMerge(scenario)(self)
+
+    def _merge_expert_children(self, merge: _ExpertMerge) -> Self:
+        merged = [merge(child) for child in self.descrpt_list]
         return type(self)(list=merged, slot_cutoff=self.slot_cutoff)
 
     def get_rcut(self) -> float:

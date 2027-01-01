@@ -17,8 +17,8 @@ from deepmd.dpmodel.assembly.expert_merge import (
 from deepmd.dpmodel.assembly.tasks import (
     TaskModels,
 )
-from deepmd.dpmodel.composition.evaluation.participation import (
-    element_banks,
+from deepmd.dpmodel.composition.evaluation.selection import (
+    BaseModel,
 )
 from deepmd.dpmodel.composition.terms.linear import (
     learned_atomic_models,
@@ -27,14 +27,23 @@ from deepmd.dpmodel.nn.experts.linear import (
     is_expert_parameter,
 )
 from deepmd.dpmodel.nn.experts.routing import (
+    ALL_ELEMENTS,
     ExpertScenario,
     frame_states,
 )
+from deepmd.dpmodel.nn.state.parameters import (
+    parameter_placement,
+)
 from deepmd.execution.geometry.frames import (
+    GraphCall,
+    evaluate_batch,
     forward_graph,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.train.gradients.participation import (
+    ElementRows,
 )
 from tests.cases.model_inputs.dpa4 import (
     EXPERTS,
@@ -44,6 +53,9 @@ from tests.cases.model_inputs.dpa4 import (
     expert_model_params,
     expert_parameters,
     expert_tasks,
+)
+from tests.cases.model_inputs.parameters import (
+    resample_zero_parameters,
 )
 from tests.python.models.outputs.reference.model_predictions import (
     assert_predictions,
@@ -100,6 +112,38 @@ def test_expert_parameters_energy_and_forces() -> None:
     assert_same_output(forward_graph(restored, *batch), out)
 
 
+def _assert_oxygen_experts(
+    model: BaseModel,
+    rows: ElementRows,
+    descriptor: dict | None,
+    fitting: dict | None,
+    table_rows: tuple[int, ...],
+) -> None:
+    """Check participation and gradient support independently in the seeded models."""
+    atomic = model.atomic_model
+    leaf = atomic.descriptor
+    expected = {
+        leaf.type_embedding.adam_type_embedding: table_rows,
+        leaf.env_seed_embedding.env_type_embed.adam_type_embedding: table_rows,
+    }
+    for component, config in ((leaf, descriptor), (atomic.fitting_net, fitting)):
+        if config is None:
+            continue
+        elements = config.get("element", ["H", "C", "O"])
+        experts = [
+            parameter
+            for name, parameter in component.named_parameters()
+            if name.endswith((".element_weight", ".element_bias", ".adamw_element"))
+        ]
+        assert experts
+        expected.update(dict.fromkeys(experts, (elements.index("O"),)))
+    assert rows.selected == expected
+    for parameter, active in expected.items():
+        peaks = parameter.grad.flatten(1).abs().amax(dim=1)
+        assert torch.isfinite(peaks).all()
+        assert tuple(peaks.nonzero().flatten().tolist()) == active
+
+
 @pytest.mark.parametrize(
     ("descriptor", "fitting", "vacuum_ref"),
     [
@@ -118,30 +162,49 @@ def test_absent_elements_train_no_row(
     params = expert_model_params(descriptor, fitting)
     params["fitting_net"]["vacuum_ref"] = vacuum_ref
     model = activate_experts(build(params).to(DEVICE)).train()
+    # Nonzero residual projections expose gradients of the edge embedding.
+    resample_zero_parameters(model, seed=91, scale=0.01)
     # Neither H nor C occurs, and one atom of every frame is padding.
     atype = torch.full_like(types, 2)
     atype[:, -1] = -1
-    out = forward_graph(model, coord, atype, box)
+    rows = ElementRows(torch.nn.ModuleDict({"task": model}), types.device)
+    graphs = []
+    out = evaluate_batch(
+        GraphCall.from_model(model), coord, atype, box=box, geometries=graphs
+    )
     (out["energy"].sum() + out["force"].square().sum()).backward()
-    oxygen_rows = [
-        config.get("element", ["H", "C", "O"]).index("O")
-        for config in (descriptor, fitting)
-        if config is not None
-    ]
-    for bank_group, oxygen in zip(element_banks(model), oxygen_rows, strict=True):
-        peaks = (
-            torch.stack(
-                [
-                    bank.grad.reshape(bank.shape[0], -1).abs().amax(dim=1)
-                    for bank in bank_group.parameters
-                ]
-            )
-            .amax(dim=0)
-            .cpu()
+    positions = {"energy": True, "force": atype >= 0}
+    rows.mark(None, "task", atype, None, positions, None, graphs)
+    _assert_oxygen_experts(model, rows, descriptor, fitting, (2,))
+
+
+def test_shared_tables_keep_elements_dropped_by_mat() -> None:
+    """Both tasks use the embeddings, but only bulk uses element increments."""
+    coord, types, box = expert_inputs()
+    tasks, _ = expert_tasks()
+    models = torch.nn.ModuleDict(tasks).train()
+    for model in models.values():
+        activate_experts(model)
+    resample_zero_parameters(models, seed=91, scale=0.01)
+    rows = ElementRows(models, types.device)
+    flags = types.new_zeros(rows.count, dtype=torch.uint8)
+    for key, element, draw in (("gas", 0, 0.0), ("bulk", 2, 0.99)):
+        atype = torch.full_like(types, element)
+        atype[:, -1] = -1
+        draws = (coord.new_full((len(types),), draw),)
+        graphs = []
+        out = evaluate_batch(
+            GraphCall.from_model(models[key]),
+            coord,
+            atype,
+            box=box,
+            geometries=graphs,
+            mat_draws=draws,
         )
-        assert torch.isfinite(peaks).all()
-        expected = torch.arange(len(peaks), device="cpu") == oxygen
-        torch.testing.assert_close(peaks > 0, expected)
+        out["energy"].sum().backward()
+        rows.mark(flags, key, atype, None, {"energy": True}, draws, graphs)
+    rows.select(flags)
+    _assert_oxygen_experts(models["bulk"], rows, EXPERTS, EXPERTS, (0, 2))
 
 
 def test_merge_aware_training_acts_in_training_only(
@@ -227,6 +290,28 @@ def test_branches_share_networks_and_keep_their_task() -> None:
     )
     assert gas.descriptor.contact_clamp is not None
     assert gas.descriptor.contact_clamp is not bulk.descriptor.contact_clamp
+
+
+def test_merge_preserves_branch_modes_and_placement() -> None:
+    models, _ = expert_tasks()
+    gas, bulk = models["gas"].train(), models["bulk"].eval()
+    gas.get_descriptor().eval()
+    gas.get_descriptor().blocks[0].train()
+    modes = {name: module.training for name, module in gas.named_modules()}
+    state = gas.state_dict()
+    other = dict(bulk.named_parameters())
+    # Ambient construction on meta exposes accidental placement even on CPU.
+    with parameter_placement(torch.device("meta")):
+        merge_experts(gas, ExpertScenario(elements=ALL_ELEMENTS))
+    for name, module in gas.named_modules():
+        assert module.training == modes[name]
+    for name, value in gas.state_dict().items():
+        if isinstance(value, torch.Tensor):
+            assert value.device == state[name].device
+            assert value.dtype == state[name].dtype
+    assert not any(module.training for module in bulk.modules())
+    for name, value in bulk.named_parameters():
+        assert value is other[name]
 
 
 def test_frame_states_compile_once_for_several_frames() -> None:

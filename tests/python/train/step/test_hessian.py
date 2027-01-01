@@ -411,7 +411,8 @@ def test_compiled_mixed_hessian_step(
         trainer.close()
 
 
-def test_curvature_follows_coordinate_precision() -> None:
+@pytest.mark.parametrize("use_default", [False, True])
+def test_curvature_follows_coordinate_precision(use_default: bool) -> None:
     """Mixed-precision directions must not change the precision of a prediction."""
     from deepmd import (
         execution,
@@ -441,17 +442,24 @@ def test_curvature_follows_coordinate_precision() -> None:
     probes[0, 0] = direction
     probes = probes.unsqueeze(-1)
 
-    result = forward_graph(model, coord, atype, compute_hessian=True)
-    exact = forward_graph(model, coord, atype, probes=probes)
+    target = execution.Target(
+        coord.device, geometry_dtype=None if use_default else dtype
+    )
+    geometry_dtype = env.GLOBAL_PT_FLOAT_PRECISION if use_default else dtype
+    positions = coord.to(geometry_dtype)
+    result = forward_graph(model, positions, atype, compute_hessian=True)
+    exact = forward_graph(model, positions, atype, probes=probes)
     evaluator = execution.bind(
         model,
         execution.Request(("hvp",), hvp_method="finite_difference", step=1e-3),
-        execution.Target(coord.device),
+        target,
         graph_method="dense",
     )
     finite = predict(evaluator, AtomicFrames(coord, atype), probe=probes)
-    assert result["hessian"].dtype == result["force"].dtype == dtype
-    expected = (result["hessian"] @ probes.to(dtype).flatten(1, 2)).reshape_as(probes)
+    assert result["hessian"].dtype == result["force"].dtype == geometry_dtype
+    expected = (result["hessian"] @ probes.to(geometry_dtype).flatten(1, 2)).reshape_as(
+        probes
+    )
     assert torch.count_nonzero(expected)
     torch.testing.assert_close(exact["hvp"], expected, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(finite["hvp"], expected, rtol=1e-2, atol=1e-2)

@@ -201,7 +201,7 @@ def _check_pooled_statistics(
     """Use weighted observations directly, independently of the moment merger."""
     offset, scale = block.get_stat_mean_and_stddev()
     expected_mean = np.zeros(offset.shape)
-    expected_std = np.zeros(scale.shape)
+    expected_scale = np.zeros(scale.shape)
     assert block.stats.keys() == samples[0].keys()
     for key, stat in block.stats.items():
         values = np.concatenate([sample[key] for sample in samples])
@@ -213,16 +213,19 @@ def _check_pooled_statistics(
             atol=1e-10,
         )
         mean = np.average(values, weights=weights)
-        std = np.sqrt(np.average((values - mean) ** 2, weights=weights))
         channel, index = key.split("_")
         if channel == "r":
             if not block.set_davg_zero:
                 expected_mean[int(index), :, 0] = mean
-            expected_std[int(index), :, 0] = std
+            expected_scale[int(index), :, 0] = np.sqrt(
+                np.average((values - mean) ** 2, weights=weights)
+            )
         else:
-            expected_std[int(index), :, 1:] = std
+            expected_scale[int(index), :, 1:] = np.sqrt(
+                np.average(values**2, weights=weights)
+            )
     np.testing.assert_allclose(offset.cpu().numpy(), expected_mean, rtol=1e-10)
-    np.testing.assert_allclose(scale.cpu().numpy(), expected_std, rtol=1e-10)
+    np.testing.assert_allclose(scale.cpu().numpy(), expected_scale, rtol=1e-10)
 
 
 @pytest.mark.parametrize(

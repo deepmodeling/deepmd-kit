@@ -159,21 +159,48 @@ def test_full_neighbors_match_dense_search() -> None:
 
 
 def test_full_neighbor_cutoff() -> None:
-    """ASE includes the preceding distance and excludes the cutoff."""
-    types = np.array([[0, 1, 1], [0, 1, 1]])
-    box = np.tile(16 * np.eye(3, dtype=np.float32), (2, 1, 1))
-    # Atom 2 is either at +6 or at -6 through a periodic image of x=10.
-    for dtype, cell, x, sign in ((np.float64, None, 6, 1), (np.float32, box, 10, -1)):
-        coords = np.zeros((2, 9), dtype=dtype)
+    """ASE uses a strict radius and the full graph includes the cutoff."""
+    from ase.neighborlist import (
+        primitive_neighbor_list,
+    )
+
+    pair_index = np.array([[2, 0], [0, 2]])
+    types = np.tile([0, 1, 1], (3, 1))
+    # At x=7 in a cell of length 13, one FP32 step in x is one step in
+    # image distance at 6. At x=10 the coordinate spacing doubles.
+    for dtype, length in ((np.float64, None), (np.float32, 13), (np.float32, 16)):
+        periodic = length is not None
+        box = np.eye(3, dtype=dtype) * (length or 16)
+        cell = np.tile(box, (3, 1, 1)) if periodic else None
+        x = dtype(length - 6 if periodic else 6)
+        sign = -1 if periodic else 1
+        coords = np.zeros((3, 9), dtype=dtype)
         coords[:, 3] = 1
-        coords[0, 6] = np.nextafter(dtype(x), dtype(x - sign))
-        coords[1, 6] = x
+        coords[:, 6] = [
+            np.nextafter(x, dtype(x - sign)),
+            x,
+            np.nextafter(x, dtype(x + sign)),
+        ]
+        vectors = np.zeros((4, 3), dtype=dtype)
+        dx = coords[0, 6] - box[0, 0] if periodic else coords[0, 6]
+        vectors[:, 0] = [dx, -dx, sign * 6, -sign * 6]
+
+        for frame, positions in enumerate(coords):
+            dst, src, disp = primitive_neighbor_list(
+                "ijD", [periodic] * 3, box, positions.reshape(3, 3), 6.0
+            )
+            pair = np.abs(src - dst) == 2
+            count = 2 if frame == 0 else 0
+            np.testing.assert_array_equal([src[pair], dst[pair]], pair_index[:, :count])
+            np.testing.assert_array_equal(disp[pair], vectors[:count])
+
         graph = build_neighbor_graph_ase(coords, types, cell, rcut=6.0)
         src, dst = graph.edge_index
         endpoints = graph.edge_mask & (np.abs(src - dst) == 2)
-        np.testing.assert_array_equal(graph.edge_index[:, endpoints], [[2, 0], [0, 2]])
-        vector = coords[0, 6] if cell is None else coords[0, 6] - cell[0, 0, 0]
-        np.testing.assert_array_equal(graph.edge_vec[endpoints, 0], [vector, -vector])
+        np.testing.assert_array_equal(
+            graph.edge_index[:, endpoints], [[2, 0, 5, 3], [0, 2, 3, 5]]
+        )
+        np.testing.assert_array_equal(graph.edge_vec[endpoints], vectors)
 
 
 def test_ase_reuses_complete_neighborhoods() -> None:

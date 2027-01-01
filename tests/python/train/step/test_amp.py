@@ -125,32 +125,65 @@ def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     assert current == 0
 
 
-def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "backend", ["cpu", pytest.param("cuda", marks=(_CUDA, pytest.mark.cuda_ci))]
+)
+def test_precision_scope(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     """Training precision follows the schedule and leaves evaluation independent."""
+    from torch.utils._python_dispatch import (
+        TorchDispatchMode,
+    )
+
     device = torch.device("cuda")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 0))
+    if backend == "cpu":
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 0))
+    elif torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("BF16 requires compute capability 8.0")
     monkeypatch.setenv("DP_AMP_INFER", "1")
-    model = build(water_model()).cpu().eval()
+    model = build(water_model()).to(backend).eval()
     descriptor = model.get_descriptor()
     frames = AtomicFrames(
-        torch.tensor([[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], dtype=torch.float64),
-        torch.tensor([[0, 1]]),
+        torch.tensor(
+            [[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+            dtype=env.GLOBAL_PT_FLOAT_PRECISION,
+            device=backend,
+        ),
+        torch.tensor([[0, 1]], device=backend),
         pbc=False,
     )
+    target = execution.Target(frames.positions.device)
+    observed = []
+    edge_features = type(descriptor).build_edge_features
+
+    class MatrixProducts(TorchDispatchMode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dtypes: set[torch.dtype] = set()
+
+        def __torch_dispatch__(
+            self, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None
+        ) -> Any:
+            result = func(*args, **(kwargs or {}))
+            if func is torch.ops.aten.mm.default:
+                self.dtypes.add(result.dtype)
+            return result
+
+    # The session owns a separate module tree. Observe the edge calculation
+    # on both trees without changing the graph implementation chosen at bind.
+    def record(*args: Any, **kwargs: Any) -> Any:
+        dtype = kwargs["dtype"]
+        observed.append(dtype)
+        with MatrixProducts() as products:
+            result = edge_features(*args, **kwargs)
+        expected = dtype if backend == "cuda" and dtype is not None else torch.float32
+        assert products.dtypes == {expected}
+        return result
+
+    monkeypatch.setattr(type(descriptor), "build_edge_features", record)
     request = execution.Request(outputs=("atom_energy",))
     with validation_policy(ValidationPolicy(False, "highest", False)):
-        validation = execution.bind(
-            model, request, execution.Target(torch.device("cpu"))
-        )
-    observed = []
-
-    def record(module: torch.nn.Module, args: tuple) -> None:
-        observed.append(module.autocast_dtype(module.training))
-
-    with (
-        infer.open_session(model, device="cpu") as session,
-        descriptor.register_forward_pre_hook(record),
-    ):
+        validation = execution.bind(model, request, target)
+    with infer.open_session(model, device=backend) as session:
         monkeypatch.setenv("DP_AMP_INFER", "invalid")
         predict = session.prepare(outputs=request.outputs)
         validation(frames)
@@ -160,29 +193,45 @@ def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
             predict(frames)
         assert observed == [None, torch.bfloat16, None, None]
 
-    assert descriptor.autocast_dtype(True) is None
+    monkeypatch.delenv("DP_AMP_INFER")
+    training = execution.bind(
+        model.train(),
+        execution.Request(outputs=request.outputs, parameter_gradients=request.outputs),
+        target,
+    )
+
+    def training_precision() -> torch.dtype | None:
+        observed.clear()
+        energy = training(frames)["atom_energy"].sum()
+        weight = descriptor.radial_embedding.layers[0].w
+        (gradient,) = torch.autograd.grad(energy, weight)
+        assert gradient.isfinite().all() and gradient.any()
+        (dtype,) = observed
+        return dtype
+
+    assert training_precision() is None
     with TrainingAmpPolicy("bf16", device).applied():
-        assert descriptor.autocast_dtype(True) is torch.bfloat16
+        assert training_precision() is torch.bfloat16
     policy = TrainingAmpPolicy("fp16:0.5", device)
     policy.bind_steps(2)
     with policy.applied():
-        assert descriptor.autocast_dtype(True) is torch.float16
+        assert training_precision() is torch.float16
         with TrainingAmpPolicy(None, device).applied():
-            assert descriptor.autocast_dtype(True) is None
-        assert descriptor.autocast_dtype(True) is torch.float16
+            assert training_precision() is None
+        assert training_precision() is torch.float16
         with hvp_scope("exact"):
-            assert descriptor.autocast_dtype(True) is None
+            assert training_precision() is None
     policy.set_step(1)
     with policy.applied():
-        assert descriptor.autocast_dtype(True) is None
-    assert descriptor.autocast_dtype(True) is None
+        assert training_precision() is None
+    assert training_precision() is None
     with pytest.warns(UserWarning, match="requires CUDA") as warnings:
         cpu = TrainingAmpPolicy("bf16", torch.device("cpu"))
         cpu.bind_steps(2)
         for step in range(2):
             cpu.set_step(step)
             with cpu.applied():
-                assert descriptor.autocast_dtype(True) is None
+                assert training_precision() is None
     assert len(warnings) == 1
 
 

@@ -24,6 +24,9 @@ from deepmd.dpmodel.composition.terms.linear import (
 from deepmd.dpmodel.descriptor.representation.hybrid import (
     DescrptHybrid,
 )
+from deepmd.dpmodel.nn.experts.routing import (
+    _ExpertMerge,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.composition.terms.learned import (
@@ -115,12 +118,9 @@ def merge_experts(model: Any, scenario: ExpertScenario) -> None:
         raise ValueError(
             "No descriptor router uses charge or spin multiplicity. Omit the charge/spin state."
         )
+    merge = _ExpertMerge(scenario)
     merged = [
-        (
-            term.descriptor.merge_experts(scenario),
-            term.fitting_net.merge_experts(scenario),
-        )
-        for term in atomic_models
+        (merge(term.descriptor), merge(term.fitting_net)) for term in atomic_models
     ]
     if scenario.elements and not any(
         component.has_experts() for pair in merged for component in pair

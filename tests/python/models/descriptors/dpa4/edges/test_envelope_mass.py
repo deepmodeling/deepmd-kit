@@ -224,9 +224,9 @@ def test_statistics_file_records_measurement(tmp_path: Path) -> None:
     )
     np.testing.assert_array_equal(recorded, first)
     assert recorded_count == count
-    (entry,) = path.glob("dpa4_envelope_mass_*")
+    (entry,) = tmp_path.glob("dpa4_envelope_mass_*")
     for invalid in ([3, 0.125], [3, np.nan, 1], [0.5, 1, 1], [3, 0, 1]):
-        entry.save_numpy(np.asarray(invalid))
+        (path / entry.name).save_numpy(np.asarray(invalid))
         with pytest.raises(ValueError, match="Invalid envelope statistics"):
             load_or_measure_envelope_mass(
                 unreachable, DirectoryCache(str(tmp_path), "r"), **options

@@ -5,6 +5,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
 from deepmd.atomistic.quantities import (
     FORCE,
     ModelOutputs,
@@ -54,7 +60,12 @@ def test_force_projection_with_excluded_energy_site() -> None:
     types = torch.tensor([[0, 1]], device=DEVICE)
     coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=DEVICE)
     coord[0, 1, 0] = 1
-    force = model(coord, types)["force"]
+    evaluate = execution.bind(
+        model,
+        execution.Request(("force",), parameter_gradients=("force",)),
+        execution.Target(DEVICE),
+    )
+    force = evaluate(AtomicFrames(coord, types))["force"]
     target = force.detach().clone()
     target[0, :, 0] += force.new_tensor([2.0, -2.0])
     residual = target - force

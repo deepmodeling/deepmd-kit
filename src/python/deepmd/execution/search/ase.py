@@ -166,8 +166,10 @@ def build_neighbor_graph_ase(
 ) -> NeighborGraph:
     """Build a full neighbor graph using the ASE cell list.
 
-    ASE enumerates distances strictly below the cutoff. Reconstruct
-    displacements from the same endpoints to retain cell and position derivatives.
+    ASE accepts distances strictly below its search radius. An expanded
+    radius lets DeePMD retain distances up to and including the model cutoff.
+    Reconstruct displacements from the same endpoints to retain cell and
+    position derivatives.
 
     Rectangular inputs have coordinates with shape (nf, nloc, 3) or
     (nf, 3 * nloc) and types with shape (nf, nloc). Packed inputs have

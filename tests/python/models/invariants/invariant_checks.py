@@ -16,6 +16,9 @@ import torch
 from deepmd.dpmodel.fitting.projection.site_outputs import (
     check_deriv,
 )
+from deepmd.execution.geometry.frames import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -50,7 +53,8 @@ def predict(
         else value
         for name, value in inputs.items()
     }
-    return {name: to_numpy_array(value) for name, value in module(**tensors).items()}
+    output = forward_graph(module, **tensors)
+    return {name: to_numpy_array(value) for name, value in output.items()}
 
 
 class ModelChecks:

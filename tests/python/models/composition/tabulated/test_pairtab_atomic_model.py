@@ -112,7 +112,7 @@ def test_rounded_last_interval(
 ) -> None:
     """The last representable interior distance still uses the final polynomial."""
     # The example's exact zero endpoint maps to 5998.999999999999 grid steps.
-    example = EXAMPLES / "training" / "zbl" / "H2O_tab_potential.txt"
+    example = EXAMPLES / "training" / "water" / "H2O_tab_potential.txt"
     PairTabAtomicModel(str(example), rcut=6.0, sel=1, type_map=["O", "H"])
     assert "does not decay to zero at rcut" not in caplog.text
 

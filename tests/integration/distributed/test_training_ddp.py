@@ -296,7 +296,7 @@ def _worker_partial_update(rank: int, data: str) -> None:
         assert trainer.clock.updates_applied == 2
         torch.testing.assert_close(param, previous, atol=0, rtol=0)
 
-        def reject(types: np.ndarray) -> None:
+        def reject(types: np.ndarray, n_node: np.ndarray | None) -> None:
             raise ValueError("invalid frame on rank 1")
 
         if rank:

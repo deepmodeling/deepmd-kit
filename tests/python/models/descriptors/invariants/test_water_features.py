@@ -69,13 +69,46 @@ from tests.python.models.outputs.reference.model_predictions import (
 )
 
 
+def _water_statistics(descriptor: DescrptSeA) -> None:
+    """Check fitted RMS scales and recover the centered scales of the water record."""
+    coord, atype, box = water_inputs()
+    descriptor.compute_input_stats(
+        [
+            {
+                "r0": None,
+                "coord": to_torch_tensor(coord),
+                "atype": to_torch_tensor(atype),
+                "box": to_torch_tensor(box.reshape(1, 3, 3)),
+                "natoms": atype.shape[1],
+            }
+        ]
+    )
+    # Each center has five neighbors within the unswitched region. The diagonal
+    # and the padding supply the fourteen vacant slots in the 19-slot record.
+    delta = coord[0, None, :] - coord[0, :, None]
+    lengths = box.reshape(3, 3).diagonal()
+    delta -= lengths * np.rint(delta / lengths)
+    distance = np.linalg.norm(delta, axis=-1, keepdims=True)
+    assert distance.max() < 5.8
+    vectors = delta / (distance + 1e-8) ** 2
+    slots = np.pad(vectors, ((0, 0), (0, 13), (0, 0)))
+    mean, scale = descriptor.get_stat_mean_and_stddev()
+    np.testing.assert_array_equal(mean[:, :, 1:].cpu(), 0)
+    centered = scale.clone()
+    for index in range(2):
+        values = slots[atype[0] == index]
+        rms = np.sqrt(np.mean(values**2))
+        np.testing.assert_allclose(scale[index, :, 1:].cpu(), rms, rtol=1e-10)
+        centered[index, :, 1:] = float(values.std())
+    descriptor.set_stat_mean_and_stddev(mean, centered)
+
+
 def _check_features(
     case: str,
     descriptor: torch.nn.Module,
     *,
     mixed: bool = True,
     sort_types: bool = False,
-    fit_stats: bool = False,
     charge_spin: list[int] | None = None,
     atol: float = 1e-10,
     rtol: float = 1e-10,
@@ -87,18 +120,6 @@ def _check_features(
     if sort_types:
         order = atype[0].argsort(stable=True)
         coord, atype = coord[:, order], atype[:, order]
-    if fit_stats:
-        descriptor.compute_input_stats(
-            [
-                {
-                    "r0": None,
-                    "coord": coord,
-                    "atype": atype,
-                    "box": box,
-                    "natoms": atype.shape[1],
-                }
-            ]
-        )
     if descriptor.requires_full_neighbors():
         graph = build_neighbor_graph(coord, atype, box, descriptor.get_rcut())
     else:
@@ -184,12 +205,14 @@ def test_smooth_features(case: str, kind: str, settings: dict) -> None:
     }
     normalized = Argument("arg", dict, sub_fields=arguments()).normalize_value(data)
     tol = 1e-4 if data["precision"] == "float32" else 1e-10
+    model = descriptor(**normalized)
+    if case == "se-a-statistics":
+        _water_statistics(model)
     _check_features(
         case,
-        descriptor(**normalized),
+        model,
         mixed=False,
         sort_types=kind == "t",
-        fit_stats=case == "se-a-statistics",
         atol=tol,
         rtol=tol,
     )

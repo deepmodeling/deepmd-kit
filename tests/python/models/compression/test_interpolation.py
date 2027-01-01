@@ -23,6 +23,7 @@ from deepmd.dpmodel.compression.tabulate import (
 )
 from deepmd.dpmodel.definition.precision import (
     PRECISION_DICT,
+    numpy_dtype,
 )
 from deepmd.dpmodel.descriptor.se.se_r import (
     DescrptSeR,
@@ -62,7 +63,7 @@ def test_half_precision_spline_endpoint(
     descriptor.dstd[...] = scale
     descriptor.enable_compression(radius, 5, stride, 10 * stride)
     tables, info = descriptor.compress_data, descriptor.compress_info
-    points = info[0][1:3, None].astype(PRECISION_DICT[precision])
+    points = to_numpy_array(info[0][1:3, None]).astype(PRECISION_DICT[precision])
     expected = _evaluate_embedding(descriptor.embeddings[0], points.astype(np.float64))
     result = tabulate_points(tables, info, points)
     np.testing.assert_array_equal(result, expected.astype(points.dtype))
@@ -202,7 +203,7 @@ class TestInterpolationBoundaries(unittest.TestCase):
                 for coeff, bounds in zip(tables, info, strict=True):
                     if coeff.size:
                         np.testing.assert_array_equal(bounds[:3], [-25, 25, 125])
-                points = np.array([[0.0], [1.0], [25.0]], dtype=std.dtype)
+                points = np.array([[0.0], [1.0], [25.0]], dtype=numpy_dtype(std))
                 actual = tabulate_points(tables, info, points, angular=True)
                 np.testing.assert_allclose(
                     actual, _evaluate_embedding(network, points), atol=1e-6
@@ -283,10 +284,10 @@ class TestInterpolationBoundaries(unittest.TestCase):
             )
             descriptor.enable_compression(1.0, extrapolate, step, 10 * step)
             tables, info = descriptor.compress_data, descriptor.compress_info
-            lo, hi = info[0][:2]
+            lo, hi = to_numpy_array(info[0][:2])
             points = np.array(
                 [[0.0], [0.5], [0.995], [1.0], [np.nextafter(hi, lo)], [hi]],
-                dtype=info[0].dtype,
+                dtype=numpy_dtype(info[0]),
             )
             np.testing.assert_allclose(
                 tabulate_points(tables, info, points),
