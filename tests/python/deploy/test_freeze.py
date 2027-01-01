@@ -81,7 +81,7 @@ def test_session_requests(artifact: Artifact) -> None:
         infer.open_session(artifact.path, device="cpu") as session,
     ):
         assert session.reference_columns["atom_energy"] == "atom_ener"
-        for name in ("atom_energy", "force"):
+        for name in ("atom_energy", "force", "atom_virial"):
             expected = source.predict(frames, outputs=(name,))
             actual = session.predict(frames, outputs=(name,), batch_size=2)
             assert tuple(actual) == (name,)
@@ -91,5 +91,5 @@ def test_session_requests(artifact: Artifact) -> None:
             np.testing.assert_array_equal(actual.valid(name), expected.valid(name))
         with pytest.raises(ValueError, match="descriptor"):
             session.prepare(features=("descriptor",))
-        with pytest.raises(ValueError, match="atom_virial"):
-            session.prepare(outputs=("atom_virial",))
+        with pytest.raises(ValueError, match="hessian"):
+            session.prepare(outputs=("hessian",))
