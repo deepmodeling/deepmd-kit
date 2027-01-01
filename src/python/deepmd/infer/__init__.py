@@ -19,6 +19,9 @@ if TYPE_CHECKING:
         DeepProperty,
         DeepTensor,
     )
+    from .embed import (
+        write_embeddings,
+    )
     from .prediction import (
         Session,
         open_session,
@@ -42,6 +45,7 @@ __all__ = [
     "evaluate_dataset",
     "iter_predictions",
     "open_session",
+    "write_embeddings",
 ]
 
 
@@ -51,6 +55,8 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name in {"Session", "open_session"}:
         module = "prediction"
+    elif name == "write_embeddings":
+        module = "embed"
     elif name in {"DatasetSplit", "evaluate_dataset", "iter_predictions"}:
         module = "test"
     else:

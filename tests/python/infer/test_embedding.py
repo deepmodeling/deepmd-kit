@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Embedding extraction of the PyTorch implementation (``DeepPot.eval_embedding``).
-
-The embeddings are the per-atom descriptor, the per-atom activation after the
-last fitting hidden layer (atomic feature) and its masked atom-sum over every
-frame (structural feature), evaluated by one forward on the neighbor graph.
-"""
+"""Learned representations, their contribution domains and grouped HDF5 output."""
 
 import copy
 import os
@@ -20,6 +15,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd import (
+    infer,
+)
 from deepmd.cli.main import (
     main,
 )
@@ -29,25 +27,21 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.records import (
-    deserialize_export_model,
-    serialize_model,
-)
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
 )
-from deepmd.export.serialization import (
-    export_model_record,
-    serialize_from_file,
-)
-from deepmd.infer import (
-    DeepEval,
-    DeepPot,
-)
-from deepmd.infer.session.torch import (
-    InferenceSession,
+from deepmd.structures import (
+    AtomicFrames,
 )
 
+from ...cases.data.columns import (
+    write_system,
+)
+from ...cases.data.lmdb import (
+    training_array,
+    water_frame,
+    write_lmdb,
+)
 from ...cases.paths import (
     REFERENCE,
 )
@@ -56,9 +50,6 @@ from ...cases.training.checkpoints import (
 )
 from ...cases.training.config import (
     normalize_model,
-)
-from .metadata import (
-    canonical_evaluator,
 )
 
 # A small fp64 DPA4 conditioned on the frame charge state, with a frame and an
@@ -144,11 +135,11 @@ _APARAM = np.linspace(-0.5, 0.6, _ATYPES.size).reshape(*_ATYPES.shape, 1)
 _CHARGE_SPIN = np.array([[1.0, 2.0], [-1.0, 2.0]])
 
 
+_FEATURES = ("descriptor", "atomic_feature", "structural_feature")
 _DPA4_CONDITIONS = {
     "fparam": _FPARAM,
     "aparam": _APARAM,
     "charge_spin": _CHARGE_SPIN,
-    "mixed_type": True,
 }
 
 
@@ -181,55 +172,65 @@ def _assert_embeddings_close(
 
 
 @pytest.fixture(scope="module")
-def dpa4_models(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    """One DPA4 model saved as a PyTorch checkpoint and a frozen ``.pte``."""
-    tmp_path = tmp_path_factory.mktemp("dpa4_embedding")
-    model_params = normalize_model(_DPA4_CONFIG)
-    model = get_model(copy.deepcopy(model_params)).to(torch.float64)
+def dpa4_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A source checkpoint with both frame and atomic conditions."""
+    path = tmp_path_factory.mktemp("dpa4_embedding") / "dpa4.pt"
+    params = normalize_model(_DPA4_CONFIG)
+    model = get_model(copy.deepcopy(params)).to(torch.float64)
     _perturb(model, seed=3)
-    model.eval()
-    checkpoint_path = str(tmp_path / "dpa4.pt")
-    _save_pt_checkpoint(model, copy.deepcopy(model_params), checkpoint_path)
-    data = {"model": model.serialize()}
-    pte_path = str(tmp_path / "dpa4.pte")
-    export_model_record(pte_path, copy.deepcopy(data))
-    with DeepPot(checkpoint_path) as checkpoint:
-        reference = checkpoint.eval_embedding(
-            _COORDS, _CELLS, _ATYPES, dtype="fp64", **_DPA4_CONDITIONS
+    _save_pt_checkpoint(model.eval(), params, path)
+    return path
+
+
+def test_dpa4_embedding_exclusions_and_padding(dpa4_checkpoint: Path) -> None:
+    """Single frames and batches agree with explicit all-pairs graph evaluation."""
+    frames = AtomicFrames(
+        _COORDS,
+        _ATYPES,
+        pbc=True,
+        cell=_CELLS.reshape(-1, 3, 3),
+        conditions=_DPA4_CONDITIONS,
+    )
+    with infer.open_session(dpa4_checkpoint) as session:
+        actual = session.predict(frames, features=_FEATURES)
+        for key in _FEATURES:
+            single = session.predict(frames, features=(key,), batch_size=1)
+            np.testing.assert_allclose(single[key], actual[key], rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(actual.valid("atomic_feature"), _ATYPES >= 0)
+    np.testing.assert_array_equal(
+        actual.contributions("structural_feature"), _ATYPES == 0
+    )
+    atomic = actual["atomic_feature"]
+    assert np.abs(atomic[0, _ATYPES[0] == 1]).max() > 1e-3
+    np.testing.assert_allclose(
+        actual["structural_feature"], atomic[:, :2].sum(axis=1), rtol=1e-12
+    )
+    assert not actual["descriptor"][1, -1].any() and not atomic[1, -1].any()
+
+    model = get_model(normalize_model(_DPA4_CONFIG)).to(torch.float64)
+    _perturb(model, seed=3)
+    types = torch.from_numpy(_ATYPES)
+    graph = build_neighbor_graph(
+        torch.from_numpy(_COORDS),
+        types,
+        torch.from_numpy(_CELLS),
+        model.get_rcut(),
+        canonicalize=True,
+    )
+    with torch.no_grad():
+        expected = model.eval().atomic_model.forward_common_embedding_graph(
+            graph,
+            types.reshape(-1),
+            fparam=torch.from_numpy(_FPARAM),
+            aparam=torch.from_numpy(_APARAM.reshape(-1, 1)),
+            charge_spin=torch.from_numpy(_CHARGE_SPIN),
         )
-    for value in reference:
-        value.setflags(write=False)
-    return {
-        "torch": checkpoint_path,
-        "pte": pte_path,
-        "data": data,
-        "reference": reference,
-    }
-
-
-def test_dpa4_embedding_exclusions_padding_and_dtype(dpa4_models: dict) -> None:
-    """Graph embeddings respect exclusions, virtual-atom padding, and default dtype."""
-    with DeepPot(dpa4_models["torch"]) as checkpoint:
-        descriptor, atomic_feature, structural_feature = dpa4_models["reference"]
-        for evaluate, expected in (
-            (checkpoint.eval_descriptor, descriptor),
-            (checkpoint.eval_fitting_last_layer, atomic_feature),
-        ):
-            actual = evaluate(
-                _COORDS, _CELLS, _ATYPES, dtype="fp64", **_DPA4_CONDITIONS
-            )
-            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
-        assert np.abs(atomic_feature[0, _ATYPES[0] == 1]).max() > 1e-3
+    for key in _FEATURES:
         np.testing.assert_allclose(
-            structural_feature, atomic_feature[:, :2].sum(axis=1), rtol=1e-12
-        )
-        assert not descriptor[1, -1].any() and not atomic_feature[1, -1].any()
-        # The default output precision is float32.
-        assert all(
-            out.dtype == np.float32
-            for out in checkpoint.eval_embedding(
-                _COORDS, _CELLS, _ATYPES, **_DPA4_CONDITIONS
-            )
+            actual[key],
+            expected[key].numpy().reshape(actual[key].shape),
+            rtol=1e-10,
+            atol=1e-12,
         )
 
 
@@ -245,7 +246,6 @@ def test_compressed_empty_frames(
 ) -> None:
     """Compressed zero-node frames retain feature widths across batch boundaries."""
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "1")
     config = copy.deepcopy(_DPA4C_CONFIG)
     config["descriptor"].update(channels=8, precision="float32")
     config["fitting_net"].update(
@@ -255,108 +255,65 @@ def test_compressed_empty_frames(
     descriptor_model = model.get_descriptor()
     descriptor_model.enable_compression(1.4, table_stride_1=0.01)
     nframes = 2
+    conditions = {"fparam": _FPARAM}
+    if dim_aparam:
+        conditions["aparam"] = np.empty((nframes, 0, dim_aparam))
+    frames = AtomicFrames(
+        np.empty((nframes, 0, 3)),
+        np.empty(0, dtype=np.int32),
+        pbc=periodic,
+        cell=_CELLS.reshape(-1, 3, 3) if periodic else None,
+        conditions=conditions,
+    )
     with (
-        DeepPot(model, auto_batch_size=split) as dp,
+        infer.open_session(model) as session,
         mock.patch.object(
             torch.ops.deepmd,
             "dpa4c_graph_compress",
             wraps=torch.ops.deepmd.dpa4c_graph_compress,
         ) as kernel,
     ):
-        descriptor, atomic_feature, structural_feature = dp.eval_embedding(
-            np.empty((nframes, 0, 3)),
-            _CELLS if periodic else None,
-            np.empty(0, dtype=np.int32),
-            fparam=_FPARAM,
-            aparam=np.empty((nframes, 0, dim_aparam)) if dim_aparam else None,
-            dtype="fp64",
+        result = session.predict(
+            frames, features=_FEATURES, batch_size=1 if split else nframes
         )
     assert kernel.call_count == (nframes if split else 1)
-    assert descriptor.shape == (nframes, 0, descriptor_model.get_dim_out())
+    assert result["descriptor"].shape == (nframes, 0, descriptor_model.get_dim_out())
     dim_hidden = config["fitting_net"]["neuron"][-1]
-    assert atomic_feature.shape == (nframes, 0, dim_hidden)
-    assert structural_feature.shape == (nframes, dim_hidden)
-    assert all(
-        output.dtype == np.float64
-        for output in (descriptor, atomic_feature, structural_feature)
-    )
-    np.testing.assert_array_equal(structural_feature, 0.0)
-
-
-def test_dpa4_frozen_and_direct_graph_embeddings(
-    dpa4_models: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A frozen model and the direct graph reproduce the checkpoint embeddings.
-
-    The frozen model evaluates one frame per batch, so its frame and atomic
-    parameters are split along with the frames.
-    """
-    expected = dpa4_models["reference"]
-    monkeypatch.setenv("DP_INFER_BATCH_SIZE", str(_ATYPES.shape[1]))
-    with (
-        DeepPot(dpa4_models["pte"]) as evaluator,
-        mock.patch.object(
-            evaluator.session,
-            "embedding_graph",
-            wraps=evaluator.session.embedding_graph,
-        ) as evaluate,
-    ):
-        frozen = evaluator.eval_embedding(
-            _COORDS, _CELLS, _ATYPES, dtype="fp64", **_DPA4_CONDITIONS
-        )
-    assert evaluate.call_count == 2
-    _assert_embeddings_close(frozen, expected, rtol=1e-12, atol=1e-12)
-
-    model = deserialize_export_model(dpa4_models["data"]).cpu().eval()
-    types = torch.from_numpy(_ATYPES)
-    graph = build_neighbor_graph(
-        torch.from_numpy(_COORDS),
-        types,
-        torch.from_numpy(_CELLS),
-        model.get_rcut(),
-        canonicalize=True,
-    )
-    with torch.no_grad():
-        ret = model.atomic_model.forward_common_embedding_graph(
-            graph,
-            types.reshape(-1),
-            fparam=torch.from_numpy(_FPARAM),
-            aparam=torch.from_numpy(_APARAM).reshape(-1, 1),
-            charge_spin=torch.from_numpy(_CHARGE_SPIN),
-        )
-    nframes, natoms = _ATYPES.shape
-    direct = (
-        ret["descriptor"].reshape(nframes, natoms, -1),
-        ret["atomic_feature"].reshape(nframes, natoms, -1),
-        ret["structural_feature"],
-    )
-    _assert_embeddings_close(direct, expected, rtol=1e-10, atol=1e-12)
+    assert result["atomic_feature"].shape == (nframes, 0, dim_hidden)
+    assert result["structural_feature"].shape == (nframes, dim_hidden)
+    assert all(result[key].dtype == np.float64 for key in _FEATURES)
+    np.testing.assert_array_equal(result["structural_feature"], 0.0)
 
 
 @pytest.mark.usefixtures("isolated_logging")
-def test_feature_files_preserve_inputs(dpa4_models: dict, tmp_path: Path) -> None:
-    """Protect NPY files and the manifest even through output aliases."""
-    system = tmp_path / "water"
-    system.mkdir()
-    source = system / "type.raw"
-    source.write_text("0 1\n")
+def test_feature_files_preserve_inputs(dpa4_checkpoint: Path, tmp_path: Path) -> None:
+    """Feature files cannot replace the input manifest or any source column."""
+    path = tmp_path / "sample"
+    write_system(
+        path,
+        _ATYPES[0],
+        [{"coord": _COORDS[:1].reshape(1, -1), "box": _CELLS[:1]}],
+    )
     manifest = tmp_path / "systems.txt"
-    manifest.write_text(f"{system}\n")
-    options = ["-m", dpa4_models["torch"], "-f", str(manifest)]
-    alias = tmp_path / "embedding.h5"
-    alias.hardlink_to(manifest)
-    for target in (source, alias):
+    manifest.write_text(f"{path}\n")
+    with pytest.raises(ValueError, match=r"\.pt"):
+        main(["embed", "-m", "model.pt2", "-f", str(manifest)])
+    options = ["-m", str(dpa4_checkpoint), "-f", str(manifest)]
+    for source in (manifest, path / "set.000" / "coord.npy"):
+        original = source.read_bytes()
+        target = tmp_path / f"{source.name}.hdf5"
+        target.hardlink_to(source)
         with pytest.raises(ValueError, match="conflicts with input"):
             main(["embed", *options, "-o", str(target)])
-    assert source.read_text() == "0 1\n"
-    assert manifest.read_text() == f"{system}\n"
+        assert target.samefile(source)
+        assert source.read_bytes() == original
 
 
 @pytest.mark.usefixtures("isolated_logging")
 def test_dpa4_command_reads_the_conditions_of_the_system(
-    dpa4_models: dict, tmp_path: Path
+    dpa4_checkpoint: Path, tmp_path: Path
 ) -> None:
-    """Embedding and descriptor commands use each system's own conditions.
+    """Embedding extraction uses each system's own conditions.
 
     Two mixed-type systems pad their second frame with a virtual atom. One
     stores the frame and atomic parameters and the charge state of every
@@ -387,39 +344,37 @@ def test_dpa4_command_reads_the_conditions_of_the_system(
         for key, value in arrays.items():
             np.save(set_dir / f"{key}.npy", value)
     output = tmp_path / "embedding.hdf5"
-    path = dpa4_models["torch"]
+    path = str(dpa4_checkpoint)
     options = ["-m", path, "--dtype", "fp64"]
     with mock.patch.object(torch, "load", wraps=torch.load) as load:
         main(["embed", *options, "-s", str(systems), "-o", str(output)])
     load.assert_called_once()
-    datafile = tmp_path / "systems.txt"
-    datafile.write_text("".join(f"{systems / name / 'sample'}\n" for name in stored))
-    main(["eval-desc", *options, "-f", str(datafile), "-o", str(tmp_path / "desc")])
-
     written = {}
-    with DeepPot(path) as dp, h5py.File(output, "r") as stream:
+    with infer.open_session(path) as session, h5py.File(output, "r") as stream:
         assert set(stream) == {"sample", "sample_1"}
+        assert stream.attrs["dtype"] == "fp64"
+        assert tuple(stream.attrs["type_map"]) == ("O", "H")
         for group in stream.values():
             name = Path(group.attrs["system"]).parent.name
             np.testing.assert_array_equal(group["atom_types"][:], _ATYPES)
-            written[name] = tuple(
-                group[key][:]
-                for key in ("descriptor", "atomic_feature", "structural_feature")
+            written[name] = tuple(group[key][:] for key in _FEATURES)
+            assert group.attrs["layout"] == "dense"
+            assert group.attrs["nframes"] == nframes
+            np.testing.assert_array_equal(group["frame"][:], [0, 1])
+            np.testing.assert_array_equal(
+                group["structural_feature_contributors"][:], _ATYPES == 0
             )
-            expected = dp.eval_embedding(
+            frames = AtomicFrames(
                 _COORDS,
-                _CELLS,
                 _ATYPES,
-                aparam=_APARAM,
-                mixed_type=True,
-                dtype="fp64",
-                **stored[name],
+                pbc=True,
+                cell=_CELLS.reshape(-1, 3, 3),
+                conditions={"aparam": _APARAM, **stored[name]},
             )
-            _assert_embeddings_close(written[name], expected, rtol=1e-12, atol=1e-12)
-            filename = "sample.npy" if name == "conditioned" else "sample_1.npy"
-            np.testing.assert_allclose(
-                np.load(tmp_path / "desc" / filename),
-                expected[0],
+            expected = session.predict(frames, features=_FEATURES)
+            _assert_embeddings_close(
+                written[name],
+                tuple(expected[key] for key in _FEATURES),
                 rtol=1e-12,
                 atol=1e-12,
             )
@@ -478,6 +433,103 @@ _DPA2_DESCRIPTOR = {
 }
 
 
+@pytest.mark.usefixtures("isolated_logging")
+def test_lmdb_feature_groups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve original frame keys, vacancies and exclusions across windows."""
+    params = normalize_model(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": _SE_A_DESCRIPTOR,
+            "atom_exclude_types": [1],
+            "fitting_net": {"neuron": [8], "precision": "float64", "seed": 1},
+        }
+    )
+    model = get_model(copy.deepcopy(params)).eval()
+    checkpoint = tmp_path / "model.pt"
+    params["model_branch_alias"] = ["H2O"]
+    _save_pt_checkpoint({"water": model}, {"model_dict": {"water": params}}, checkpoint)
+
+    # The database numbers H before O. Its second system interrupts the first.
+    types = [np.array([1, 1, 1]), np.array([0, 1]), np.array([1, -1, 0, 1])]
+    records = []
+    for i, row in enumerate(types):
+        record = water_frame(len(row), seed=i)
+        records.append(
+            {
+                "atom_types": training_array(row),
+                "coords": record["coords"],
+                "cells": record["cells"],
+                "frame_mask": int(i != 1),
+            }
+        )
+    meta = {"nframes": 3, "frame_idx_fmt": "012d", "type_map": ["H", "O"]}
+    systems = {"frame_system_ids": [7, 3, 7]}
+    indexed = write_lmdb(
+        tmp_path / "indexed.lmdb",
+        {**meta, **systems, "frame_nlocs": [3, 2, 4]},
+        records,
+    )
+    unindexed = write_lmdb(tmp_path / "unindexed.lmdb", {**meta, **systems}, records)
+    unknown = write_lmdb(tmp_path / "unknown.lmdb", meta, records)
+    manifest = tmp_path / "sources.txt"
+    sources = (indexed, unindexed, unknown, indexed)
+    manifest.write_text("\n".join(sources))
+    output = tmp_path / "features.h5"
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "12")
+    main(
+        [
+            "embed",
+            "-m",
+            str(checkpoint),
+            "--task",
+            "h2o",
+            "-f",
+            str(manifest),
+            "-o",
+            str(output),
+            "--dtype",
+            "native",
+        ]
+    )
+    with h5py.File(output) as stream:
+        assert stream.attrs["task"] == "water"
+        assert tuple(stream.attrs["sources"]) == sources
+        assert stream.attrs["dtype"] == "native"
+        groups = {
+            (g.attrs["source_index"], g.attrs["system_id"]): g for g in stream.values()
+        }
+        assert len(groups) == len(stream) == 7
+        np.testing.assert_array_equal(groups[2, -1]["frame"][:], [0, 1, 2])
+        np.testing.assert_array_equal(groups[2, -1]["slot_offsets"][:], [0, 3, 5, 9])
+        for source in (0, 1, 3):
+            group = groups[source, 7]
+            assert group.attrs["layout"] == "packed"
+            np.testing.assert_array_equal(group["frame"][:], [0, 2])
+            np.testing.assert_array_equal(group["slot_offsets"][:], [0, 3, 7])
+            np.testing.assert_array_equal(groups[source, 3]["frame"][:], [1])
+            np.testing.assert_array_equal(groups[source, 3]["slot_offsets"][:], [0, 2])
+            mapped = np.array([0, 0, 0, 0, -1, 1, 0])
+            np.testing.assert_array_equal(group["atom_types"][:], mapped)
+            np.testing.assert_array_equal(group["atomic_feature_valid"][:], mapped >= 0)
+            np.testing.assert_array_equal(
+                group["structural_feature_contributors"][:], mapped == 0
+            )
+            atomic = group["atomic_feature"][:]
+            assert atomic.dtype == np.float64
+            assert np.any(atomic[5] != 0)
+            np.testing.assert_allclose(
+                group["structural_feature"][:],
+                [atomic[:3].sum(axis=0), atomic[3] + atomic[6]],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            for key in _FEATURES:
+                rows = [0, 2] if key == "structural_feature" else [0, 1, 2, 5, 6, 7, 8]
+                np.testing.assert_allclose(
+                    group[key][:], groups[2, -1][key][rows], rtol=1e-12, atol=1e-12
+                )
+
+
 def test_linear_embedding_provider(tmp_path: Path) -> None:
     """Only a learned term supplies features, even when a table comes first."""
     table = tmp_path / "pair.txt"
@@ -485,28 +537,22 @@ def test_linear_embedding_provider(tmp_path: Path) -> None:
     pair = {"type": "pairtab", "tab_file": str(table), "rcut": 3.0, "sel": 8}
     params = {"type": "linear_ener", "type_map": ["O"], "models": [pair]}
     model = get_model(params).eval()
-    record = serialize_model(model, None)
-    assert record["supports_embedding"] is False
-    # A portable declaration cannot supply features missing from the model.
-    record["supports_embedding"] = True
-    path = str(tmp_path / "pair.pte")
-    export_model_record(path, record, with_comm=False)
-    assert serialize_from_file(path)["supports_embedding"] is False
-    args = (_COORDS[:1], None, np.zeros_like(_ATYPES[0]))
-    with pytest.raises(NotImplementedError, match="eval_embedding"):
-        InferenceSession(record).eval_embedding(*args)
+    frames = AtomicFrames(_COORDS[:1], np.zeros_like(_ATYPES[0]))
+    with infer.open_session(model) as session:
+        assert not session.feature_specs
+        with pytest.raises(ValueError, match="descriptor"):
+            session.prepare(features=_FEATURES)
 
     learned = {
         "descriptor": _DPA1_DESCRIPTOR,
         "fitting_net": {"neuron": [8], "seed": 1},
     }
     model = get_model({**params, "models": [pair, learned]}).eval()
-    evaluator = DeepEval(model)
-    assert evaluator.session.eager_record()["supports_embedding"] is True
-    descriptor, hidden, total = evaluator.eval_embedding(*args, dtype="native")
-    np.testing.assert_allclose(evaluator.eval_descriptor(*args), descriptor)
-    np.testing.assert_allclose(evaluator.eval_fitting_last_layer(*args), hidden)
-    np.testing.assert_allclose(total, hidden.sum(axis=1))
+    with infer.open_session(model) as session:
+        result = session.predict(frames, features=_FEATURES)
+    np.testing.assert_allclose(
+        result["structural_feature"], result["atomic_feature"].sum(axis=1)
+    )
 
 
 def test_unimol_embedding_depends_on_fitting() -> None:
@@ -525,33 +571,36 @@ def test_unimol_embedding_depends_on_fitting() -> None:
         "fitting_net": {"type": "unimol_pretrain", "attention_heads": 2, "seed": 1},
     }
     model = get_model(params).eval()
-    record = serialize_model(model, None)
-    assert record["supports_embedding"] is False
-    evaluator = InferenceSession(record)
-    args = (_COORDS[:1], None, _ATYPES[0])
-    assert evaluator.eval_embedding(*args, output="descriptor").shape == (1, 6, 8)
-    with pytest.raises(NotImplementedError, match="eval_embedding"):
-        evaluator.eval_embedding(*args)
+    frames = AtomicFrames(_COORDS[:1], _ATYPES[0])
+    with infer.open_session(model) as session:
+        result = session.predict(frames, features=("descriptor",))
+        assert result["descriptor"].shape == (1, 6, 8)
+        with pytest.raises(ValueError, match="atomic_feature"):
+            session.prepare(features=_FEATURES)
 
     params["fitting_net"] = {"neuron": [], "seed": 1}
     model = get_model(params).eval()
-    evaluator = InferenceSession(model)
-    descriptor, hidden, _ = evaluator.eval_embedding(*args, dtype="native")
-    np.testing.assert_allclose(hidden, descriptor)
+    with infer.open_session(model) as session:
+        result = session.predict(frames, features=_FEATURES)
+    np.testing.assert_allclose(result["atomic_feature"], result["descriptor"])
 
 
-def test_spin_embedding_record() -> None:
+def test_spin_embedding_rejected(tmp_path: Path) -> None:
     """A spin-conditioned model cannot extract embeddings from geometry alone."""
     spin = {"scheme": "native", "use_spin": [True, False, False]}
     model = get_model({**_DPA4C_CONFIG, "spin": spin}).eval()
-    assert serialize_model(model, None)["supports_embedding"] is False
+    with (
+        infer.open_session(model) as session,
+        pytest.raises(ValueError, match="nonmagnetic"),
+    ):
+        infer.write_embeddings(session, tmp_path, tmp_path / "features.h5")
 
 
 @pytest.mark.parametrize(
     "descriptor", [_DPA1_DESCRIPTOR, _DPA2_DESCRIPTOR], ids=["dpa1", "dpa2"]
 )
-def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
-    """Selecting a finite neighborhood preserves the source model's features."""
+def test_bounded_embedding(descriptor: dict) -> None:
+    """A finite neighborhood changes the descriptor under slot pressure."""
     params = normalize_model(
         {
             "type_map": ["O", "H"],
@@ -560,41 +609,18 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
         }
     )
     model = get_model(copy.deepcopy(params)).eval()
-    record = serialize_model(model, params)
-    record["bounded_neighbors"] = True
     # Periodic images in the smaller cell exceed the selection limits.
-    args = (_COORDS[:1] / 2, _CELLS[:1] / 2, _ATYPES[0])
-    original = InferenceSession(record)
-    expected = original.eval_embedding(*args, dtype="native")
-    full = DeepEval(model).eval_descriptor(*args)
-    assert not np.allclose(expected[0], full)
-    snapshot = original.eager_record()
-    assert snapshot["supports_embedding"] is True
-    assert snapshot["lower_input_kind"] == "graph"
-    assert snapshot["bounded_neighbors"]
-    path = str(tmp_path / "bounded.pte")
-    export_model_record(path, snapshot, with_comm=False)
-    assert serialize_from_file(path)["supports_embedding"] is True
-    for source in (snapshot, path):
-        restored = InferenceSession(source)
-        assert restored.metadata["lower_input_kind"] == "graph"
-        assert restored.metadata["bounded_neighbors"]
-        _assert_embeddings_close(
-            restored.eval_embedding(*args, dtype="native"), expected
-        )
-
+    frames = AtomicFrames(
+        _COORDS[:1] / 2, _ATYPES[0], pbc=True, cell=_CELLS[0].reshape(3, 3) / 2
+    )
+    with infer.open_session(model) as session:
+        full = session.predict(frames, features=("descriptor",))
     model.get_descriptor().select_ranked_neighbors()
-    disabled = DeepEval(serialize_model(model, params))
-    _assert_embeddings_close(disabled.eval_embedding(*args, dtype="native"), expected)
-    np.testing.assert_allclose(disabled.eval_descriptor(*args), expected[0])
-
-    snapshot["supports_embedding"] = False
-    for source in (snapshot, deserialize_export_model(snapshot).eval()):
-        restricted = DeepEval(source)
-        assert restricted.session.eager_record()["supports_embedding"] is False
-        np.testing.assert_allclose(restricted.eval_descriptor(*args), expected[0])
-        with pytest.raises(NotImplementedError, match="neighbor-graph"):
-            restricted.eval_embedding(*args)
+    with infer.open_session(model) as session:
+        bounded = session.predict(frames, features=_FEATURES)
+        isolated = session.predict(frames, features=("descriptor",))
+    assert not np.allclose(bounded["descriptor"], full["descriptor"])
+    np.testing.assert_allclose(bounded["descriptor"], isolated["descriptor"])
 
 
 @pytest.mark.parametrize(
@@ -638,9 +664,10 @@ def test_graph_descriptors_and_tensor_fittings(
     _perturb(model, seed=3)
     path = str(tmp_path / "model.pt")
     _save_pt_checkpoint(model.eval(), copy.deepcopy(model_params), path)
-    actual = DeepEval(path).eval_embedding(
-        _COORDS, _CELLS, _ATYPES, mixed_type=True, dtype="fp64"
-    )
+    frames = AtomicFrames(_COORDS, _ATYPES, pbc=True, cell=_CELLS.reshape(-1, 3, 3))
+    with infer.open_session(path, device="cpu") as session:
+        result = session.predict(frames, features=_FEATURES)
+    actual = tuple(result[key] for key in _FEATURES)
     assert all(value.dtype == np.float64 for value in actual)
     real = _ATYPES >= 0
     np.testing.assert_array_equal(actual[0][~real], 0.0)
@@ -676,7 +703,9 @@ class TestDPA4CEmbedding:
         jitter = np.random.default_rng(1).uniform(-0.3, 0.3, (8, 3))
         self.coord = ((grid.reshape(8, 3) + 0.5) * 3.0 + jitter).reshape(1, 8, 3)
         self.atype = np.array([0, 2, 1, 1, 0, 2, 1, 0], dtype=np.int32)
-        self.cell = _CELLS[:1]
+        self.frames = AtomicFrames(
+            self.coord, self.atype, pbc=True, cell=_CELLS[0].reshape(3, 3)
+        )
 
     def test_atomic_feature_reproduces_the_atomic_energy(self) -> None:
         """The output layer maps the atomic feature to the atomic energy.
@@ -687,28 +716,28 @@ class TestDPA4CEmbedding:
         made available, since an embedding forward keeps the reference
         network wherever that operator would serve the energy.
         """
-        dp = DeepPot(self.plain_path)
-        _, _, _, atom_energy, _ = dp.eval(
-            self.coord, self.cell, self.atype, atomic=True
-        )
-        with (
-            mock.patch.dict(os.environ, DP_CUDA_INFER="1"),
-            mock.patch(
-                "deepmd.execution.heads.ener_fitting.fused_fitting_available",
-                return_value=True,
-            ),
-            mock.patch(
-                "deepmd.execution.heads.ener_fitting.fitting_layout",
-                side_effect=AssertionError("Embedding must skip fused fitting"),
-            ),
-        ):
-            _, atomic_feature, structural_feature = dp.eval_embedding(
-                self.coord, self.cell, self.atype, dtype="fp64"
-            )
+        with infer.open_session(self.plain_path) as session:
+            atom_energy = session.predict(self.frames, outputs=("atom_energy",))[
+                "atom_energy"
+            ]
+            with (
+                mock.patch.dict(os.environ, DP_CUDA_INFER="1"),
+                mock.patch(
+                    "deepmd.execution.heads.ener_fitting.fused_fitting_available",
+                    return_value=True,
+                ),
+                mock.patch(
+                    "deepmd.execution.heads.ener_fitting.fitting_layout",
+                    side_effect=AssertionError("Embedding must skip fused fitting"),
+                ),
+            ):
+                result = session.predict(self.frames, features=_FEATURES)
+        atomic_feature = result["atomic_feature"]
+        structural_feature = result["structural_feature"]
         output_layer = self.plain.atomic_model.fitting_net.nets[()].layers[-1]
         weight = output_layer.w.detach().cpu().numpy()
         bias = output_layer.b.detach().cpu().numpy()
-        residual = atom_energy[0, :, 0] - (atomic_feature[0] @ weight + bias)[:, 0]
+        residual = atom_energy[0] - (atomic_feature[0] @ weight + bias)[:, 0]
         for itype in np.unique(self.atype):
             same = residual[self.atype == itype]
             np.testing.assert_allclose(same, same[0], rtol=0.0, atol=1e-10)
@@ -731,59 +760,24 @@ class TestDPA4CEmbedding:
         )
         path = str(tmp_path / "bridged.pt")
         _save_pt_checkpoint(model, params, path)
-        args = self.coord, self.cell, self.atype
-        with DeepPot(self.plain_path) as direct, DeepPot(path) as composite:
-            plain = direct.eval_embedding(*args, dtype="fp64")
-            bridged = composite.eval_embedding(*args, dtype="fp64")
-        np.testing.assert_allclose(bridged[0], plain[0], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(bridged[1], plain[1], rtol=1e-12, atol=1e-12)
+        with (
+            infer.open_session(self.plain_path) as direct,
+            infer.open_session(path) as composite,
+        ):
+            plain = direct.predict(self.frames, features=_FEATURES)
+            bridged = composite.predict(self.frames, features=_FEATURES)
+        for name in ("descriptor", "atomic_feature"):
+            np.testing.assert_allclose(
+                bridged[name], plain[name], rtol=1e-12, atol=1e-12
+            )
         counted = self.atype != 2
-        np.testing.assert_allclose(
-            bridged[2], plain[1][:, counted].sum(axis=1), rtol=1e-12, atol=1e-12
+        np.testing.assert_array_equal(
+            bridged.contributions("structural_feature")[0], counted
         )
-        assert np.abs(plain[1][0, ~counted]).max() > 1e-3
-
-
-def test_multiblock_canonical_metadata_keeps_the_embedding_graph_generic(
-    tmp_path: "os.PathLike[str]",
-) -> None:
-    """The archive's energy ABI does not change the embedding graph layout."""
-    config = copy.deepcopy(_DPA4C_CONFIG)
-    config["descriptor"].update(n_blocks=2, precision="float32")
-    config["fitting_net"]["precision"] = "float32"
-    model_params = normalize_model(config)
-    model = get_model(copy.deepcopy(model_params)).eval()
-    _perturb(model, seed=5)
-    from deepmd.execution.contract import (
-        CanonicalRoute,
-        CanonicalStatus,
-    )
-    from deepmd.execution.kernels.dpa4c import (
-        canonical,
-    )
-
-    path = os.path.join(tmp_path, "model.pt")
-    _save_pt_checkpoint(model, copy.deepcopy(model_params), path)
-    route = CanonicalRoute(
-        status=CanonicalStatus.SELECTED,
-        engine=canonical,
-        requires_source_csr=False,
-        requires_reciprocal=True,
-    )
-    args = _COORDS[:1], _CELLS[:1], _ATYPES[0]
-    with (
-        DeepPot(path, device="cpu", neighbor_graph_method="dense") as direct,
-        canonical_evaluator(model, model_params, route, method="dense") as frozen,
-    ):
-        assert frozen.session.graph.inputs.canonical
-        assert frozen.metadata["has_message_passing"]
-        for evaluator in (direct, frozen):
-            features = evaluator.session.feature_model("eval_embedding")
-            features.get_descriptor().enable_compression(0.5)
-        expected = direct.eval_embedding(*args)
-        search = frozen.session.graph.inputs.search
-        with mock.patch.object(search, "full_graph", wraps=search.full_graph) as build:
-            actual = frozen.eval_embedding(*args)
-        assert build.call_args.kwargs["canonical"] is False
-        frozen.session.graph.runner.assert_not_called()
-    _assert_embeddings_close(actual, expected, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            bridged["structural_feature"],
+            plain["atomic_feature"][:, counted].sum(axis=1),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert np.abs(plain["atomic_feature"][0, ~counted]).max() > 1e-3

@@ -185,27 +185,18 @@ def _deviation(args: argparse.Namespace) -> None:
         )
 
 
-def _features(args: argparse.Namespace) -> None:
-    from deepmd.evaluation.features import (
-        write_descriptors,
+def _embed(args: argparse.Namespace) -> None:
+    from deepmd.infer import (
         write_embeddings,
     )
-    from deepmd.infer import (
-        DeepEval,
-    )
 
-    systems = _systems(args.system, args.datafile)
-    write = write_descriptors if args.command == "eval-desc" else write_embeddings
-    with (
-        deferred_logging(args, [args.datafile]),
-        DeepEval(args.model, head=args.head) as model,
-    ):
-        write(
-            model,
-            systems=systems,
-            output=args.output,
+    with deferred_logging(args, [args.datafile]):
+        write_embeddings(
+            args.model,
+            args.datafile or args.system,
+            args.output,
+            task=args.task,
             dtype=args.dtype,
-            datafile=args.datafile,
         )
 
 
@@ -293,49 +284,33 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         help="Compare the symmetric parts of virial and stress tensors.",
     )
 
-    for name, summary, model, output, dtype in (
-        (
-            "eval-desc",
-            "Save per-atom descriptors in one NumPy file per system.",
-            "frozen_model",
-            "desc",
-            "native",
-        ),
-        (
-            "embed",
-            "Save descriptors, atomic features, frame sums and atom types to HDF5.",
-            "model.ckpt.pt",
-            "embedding.hdf5",
-            "fp32",
-        ),
-    ):
-        features = command(
-            commands,
-            name,
-            _features,
-            summary,
-            example=f"dp {name} -m model.ckpt-2.pt -s datasets/water/tiny -o {output}",
-        )
-        features.add_argument(
-            "-m",
-            "--model",
-            default=model,
-            help="Checkpoint (.pt) or archive (.pte or .pt2) with model weights. "
-            "Defaults to %(default)s.",
-        )
-        data_options(features)
-        target = "Directory for .npy files" if name == "eval-desc" else "HDF5 file"
-        features.add_argument(
-            "-o", "--output", default=output, help=f"{target}. Defaults to %(default)s."
-        )
-        features.add_argument(
-            "--dtype",
-            choices=("fp32", "fp64", "native"),
-            default=dtype,
-            help="Output precision. Native preserves model precision. "
-            "Defaults to %(default)s.",
-        )
-        task_option(features)
+    embed = command(
+        commands,
+        "embed",
+        _embed,
+        "Save descriptors, atomic features, frame sums and atom types to HDF5.",
+        example="dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5",
+    )
+    embed.add_argument(
+        "-m",
+        "--model",
+        default="model.ckpt.pt",
+        help="Source checkpoint (.pt) or prefix. Defaults to %(default)s.",
+    )
+    data_options(embed)
+    embed.add_argument(
+        "-o",
+        "--output",
+        default="embedding.hdf5",
+        help="HDF5 file. Defaults to %(default)s.",
+    )
+    embed.add_argument(
+        "--dtype",
+        choices=("fp32", "fp64", "native"),
+        default="fp32",
+        help="Output precision. Native preserves model precision. Defaults to %(default)s.",
+    )
+    task_option(embed, dest="task")
 
     devi = command(
         commands,

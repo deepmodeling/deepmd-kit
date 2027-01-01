@@ -115,8 +115,7 @@ def test_task_aliases() -> None:
         "freeze": ([], "head"),
         "test": ([], "head"),
         "show": (["model.pt"], "head"),
-        "eval-desc": ([], "head"),
-        "embed": ([], "head"),
+        "embed": ([], "task"),
         "change-bias": (["model"], "model_branch"),
         "moe-merge": (["model"], "head"),
     }
