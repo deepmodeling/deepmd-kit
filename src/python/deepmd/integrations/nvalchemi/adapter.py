@@ -29,9 +29,6 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.serialization import (
-    load_dp_model,
-)
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
@@ -51,15 +48,11 @@ from deepmd.execution.runtime.target import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.infer.session.torch import (
-    InferenceSession,
-)
 from deepmd.integrations.single_domain import (
     SingleDomainArchive,
     open_single_model,
 )
 from deepmd.pretrained import (
-    is_portable_model,
     resolve_model_path,
 )
 
@@ -71,6 +64,9 @@ from .matrix_graph import (
 if TYPE_CHECKING:
     from deepmd.infer.graph.program import (
         GraphRequest,
+    )
+    from deepmd.infer.session.torch import (
+        InferenceSession,
     )
 
 log = logging.getLogger(__name__)
@@ -217,34 +213,26 @@ class GraphAdapter:
                 "Expected a model filename, DeepPot or a DeePMD model, "
                 f"got {type(model).__name__}."
             )
-        source_path = None
         if isinstance(model, (str, PathLike)):
             model = resolve_model_path(model)
-        source: Path | BaseModel | dict = (
-            Path(model) if isinstance(model, str) else model
-        )
-        if isinstance(model, str) and is_portable_model(model):
-            source_path = Path(model)
-            source = load_dp_model(model)
-        elif isinstance(model, str) and model.endswith((".pte", ".pt2")):
+        source = Path(model) if isinstance(model, str) else model
+        if isinstance(source, Path) and source.suffix in (".pte", ".pt2"):
             # Exported programs can move between CPU and CUDA. Compiled
             # packages can only move between CUDA indices. Keep one private
             # inode when a second target exists, including for symlink inputs.
             movable = (
                 _can_change_device_type()
-                if model.endswith(".pte")
+                if source.suffix == ".pte"
                 else is_nvidia(backend_device(device)) and torch.cuda.device_count() > 1
             )
             if movable:
                 directory = TemporaryDirectory(prefix=".dp-nvalchemi-")
                 self._archive = SingleDomainArchive(directory)
                 startup.push(self._cleanup_on_failure)
-                private = Path(directory.name) / Path(model).name
-                copyfile(model, private)
+                private = Path(directory.name) / source.name
+                copyfile(source, private)
                 source = private
-        generated = self._open(
-            source, device, startup, head=head, freeze=freeze, source_path=source_path
-        )
+        generated = self._open(source, device, startup, head=head, freeze=freeze)
         if generated is not None:
             self._archive = generated
 
@@ -276,7 +264,6 @@ class GraphAdapter:
         *,
         head: str | Literal[0] | None = None,
         freeze: bool,
-        source_path: Path | None = None,
     ) -> SingleDomainArchive | None:
         potential, archive = startup.enter_context(
             open_single_model(
@@ -287,7 +274,6 @@ class GraphAdapter:
                 interface="nvalchemi",
                 hint="DeePMDModelWrapper(..., freeze=True)",
                 logger=log,
-                source_path=source_path,
                 report_citations=self._evaluator is None,
                 retain_record=_can_change_device_type(),
             )
@@ -297,11 +283,6 @@ class GraphAdapter:
 
     def _bind(self, potential: DeepPot, device: torch.device | None) -> None:
         model = potential.session
-        if not isinstance(model, InferenceSession):
-            raise ValueError(
-                "nvalchemi requires a PyTorch predictor. Pass the portable "
-                "model path to load its weights on the requested device."
-            )
         if device is not None and device != model.device:
             raise ValueError(
                 f"The potential targets {model.device}, requested {device}."

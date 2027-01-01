@@ -45,8 +45,8 @@ wheel tests use Homebrew's `libomp`.
 
 An error such as `Could not find schema for deepmd::frame_scalar_sum`
 means the process has no registration for an operator the model calls.
-A build with `DP_ENABLE_PYTORCH=0` can read portable records but lacks
-those operators. Use a wheel with the required native extensions or
+A Python-only build omits native operators. Use a wheel with the
+required native extensions or
 [build them from source](../install/install-from-source.md#install-the-python-interface).
 Restart the process and test the same model on one frame.
 

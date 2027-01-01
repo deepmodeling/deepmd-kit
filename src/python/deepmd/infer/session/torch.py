@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import math
 from copy import (
     deepcopy,
 )
@@ -30,6 +31,9 @@ from deepmd.dpmodel.charge_state import (
 )
 from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
+)
+from deepmd.dpmodel.output_def import (
+    OutputVariableCategory,
 )
 from deepmd.execution.bindings.records import (
     charge_state_owner,
@@ -385,11 +389,44 @@ class InferenceSession(ModelEvaluator):
                 ngrid=grid.shape[1] if grid is not None else 0,
             )
 
-    @staticmethod
-    def _output_array(value: torch.Tensor | np.ndarray) -> np.ndarray:
-        if isinstance(value, torch.Tensor):
-            return value.numpy(force=True)
-        return value
+    def _collect_outputs(
+        self,
+        result: dict,
+        keys: tuple[str, ...],
+        nframes: int,
+        natoms: int,
+        *,
+        ngrid: int = 0,
+    ) -> dict[str, np.ndarray]:
+        """Restore public axes once, before concatenating independent batches."""
+        outputs = {}
+        for key in keys:
+            value = result.get(key)
+            field = self.graph_outputs[key]
+            if value is None:
+                raise RuntimeError(
+                    f"The model did not return the requested output {key!r}."
+                )
+            shape = field.inference_shape(nframes, natoms, ngrid)
+            if self.output_kind == "polar" and len(field.shape) == 2:
+                shape[-2:] = [field.size]
+            if isinstance(value, torch.Tensor):
+                value = value.numpy(force=True)
+            array = value.reshape(shape)
+            if (
+                field.category
+                in (
+                    OutputVariableCategory.DERV_R,
+                    OutputVariableCategory.DERV_C,
+                )
+                and len(field.shape) > 1
+            ):
+                # Tensor derivatives expose components before the atom axis.
+                array = np.moveaxis(array, 1, -2).reshape(
+                    nframes, math.prod(field.shape[:-1]), natoms, field.shape[-1]
+                )
+            outputs[key] = array
+        return outputs
 
     def get_model_def_script(self) -> dict:
         """Return an independent copy of the saved model definition."""

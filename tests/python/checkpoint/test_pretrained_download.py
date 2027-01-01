@@ -123,6 +123,11 @@ def test_local_model_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.chdir(tmp_path)
     source = Path("water.pt")
     source.touch()
+    for suffix in (".dp", ".yaml", ".yml"):
+        other = source.with_suffix(suffix)
+        other.touch()
+        with pytest.raises(ValueError, match="Unsupported model file"):
+            resolve_model_path(other)
     entry = {"filename": "other.pt", "sha256": "", "urls": []}
     with patch.dict(MODEL_REGISTRY, {"water": entry, source.name: entry}, clear=True):
         for name in ("water", Path("water"), source.name, source):

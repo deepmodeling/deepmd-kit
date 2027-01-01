@@ -61,7 +61,7 @@ def add_command(commands: argparse._SubParsersAction) -> None:
         "Inspect model definitions, tasks, parameter counts and deployment settings.",
         example="dp show model.ckpt-2.pt type-map size",
     )
-    parser.add_argument("INPUT", help="Checkpoint, frozen archive or portable model.")
+    parser.add_argument("INPUT", help="Checkpoint, deployment archive or local prefix.")
     parser.add_argument(
         "ATTRIBUTES",
         metavar="ATTRIBUTE",

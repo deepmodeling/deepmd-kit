@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import math
 from abc import (
     ABC,
     abstractmethod,
@@ -30,9 +29,6 @@ from deepmd.dpmodel.conditions import (
 )
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
-)
-from deepmd.dpmodel.precision import (
-    GLOBAL_NP_FLOAT_PRECISION,
 )
 from deepmd.files import (
     InputFile,
@@ -318,7 +314,7 @@ class ModelEvaluator(ModelInfo, ABC):
             "Use a checkpoint or exported program with the required outputs."
         )
 
-    def _validate_request(self, keys: tuple[str, ...], *, explicit: bool) -> None:
+    def _validate_request(self, keys: tuple[str, ...]) -> None:
         """Validate the expanded outputs of one request against capabilities."""
         if not self._available_outputs.issuperset(keys):
             missing = tuple(
@@ -330,7 +326,7 @@ class ModelEvaluator(ModelInfo, ABC):
         """Check the requested names against the selected head and loaded program."""
         names = (outputs,) if isinstance(outputs, str) else tuple(outputs)
         self._check_schema_names(names)
-        self._validate_request(names, explicit=True)
+        self._validate_request(names)
 
     def _request_keys(
         self,
@@ -369,7 +365,7 @@ class ModelEvaluator(ModelInfo, ABC):
                 keys = (*keys, "hessian")
             if keys in self._standard_requests:
                 return keys
-        self._validate_request(keys, explicit=output is not None)
+        self._validate_request(keys)
         return keys
 
     def _check_hessian(self) -> None:
@@ -379,53 +375,6 @@ class ModelEvaluator(ModelInfo, ABC):
                 "Use a differentiable energy checkpoint or a model "
                 "with a Hessian output."
             )
-
-    @staticmethod
-    def _output_array(value: Any) -> np.ndarray:
-        """Materialize one requested prediction as a host array."""
-        return np.asarray(value)
-
-    def _collect_outputs(
-        self,
-        result: dict,
-        keys: tuple[str, ...],
-        nframes: int,
-        natoms: int,
-        *,
-        ngrid: int = 0,
-    ) -> dict[str, np.ndarray]:
-        """Restore public axes once, before concatenating independent batches."""
-        outputs = {}
-        for key in keys:
-            value = result.get(key)
-            field = self.graph_outputs[key]
-            if value is None and key in self._available_outputs:
-                raise RuntimeError(
-                    f"The model did not return the requested output {key!r}."
-                )
-            shape = field.inference_shape(nframes, natoms, ngrid)
-            if self.output_kind == "polar" and len(field.shape) == 2:
-                shape[-2:] = [field.size]
-            # Implicit NumPy derivative outputs retain their documented placeholders.
-            array = (
-                np.full(shape, np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                if value is None
-                else self._output_array(value).reshape(shape)
-            )
-            if (
-                field.category
-                in (
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C,
-                )
-                and len(field.shape) > 1
-            ):
-                # Tensor derivatives expose components before the atom axis.
-                array = np.moveaxis(array, 1, -2).reshape(
-                    nframes, math.prod(field.shape[:-1]), natoms, field.shape[-1]
-                )
-            outputs[key] = array
-        return outputs
 
     def _bind_charge_default(self, state: list[float] | None) -> None:
         """Snapshot the explicit input independently of mutable descriptor defaults."""

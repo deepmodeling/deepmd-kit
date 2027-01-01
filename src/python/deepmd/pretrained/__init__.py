@@ -9,9 +9,7 @@ from pathlib import (
     Path,
 )
 
-_PORTABLE = (".dp", ".yaml", ".yml")
-TORCH_MODEL_SUFFIXES = (".pt", ".pt2", ".pte")
-MODEL_SUFFIXES = (*_PORTABLE, *TORCH_MODEL_SUFFIXES)
+MODEL_SUFFIXES = (".pt", ".pt2", ".pte")
 
 
 def resolve_model_path(
@@ -39,15 +37,3 @@ def resolve_model_path(
             f"Ambiguous model prefix {name!r}. Specify a filename from {matches}."
         )
     return matches[0]
-
-
-def is_portable_model(filename: str) -> bool:
-    """Validate the suffix and identify files readable directly with NumPy."""
-    if filename.endswith(_PORTABLE):
-        return True
-    if filename.endswith(TORCH_MODEL_SUFFIXES):
-        return False
-    raise ValueError(
-        f"Unsupported model file {filename!r}. "
-        "Expected a .dp, .yaml, .yml, .pt, .pt2 or .pte file."
-    )

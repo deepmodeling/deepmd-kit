@@ -207,9 +207,8 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
     Parameters
     ----------
     model
-        Pass a DeePMD PyTorch model, a PyTorch-backed DeepPot, a registered
-        name or a model path. Portable files use PyTorch for packed inputs.
-        A PyTorch-backed DeepPot shares its current device, head and
+        Pass a DeePMD PyTorch model, a ``DeepPot`` or a model path.
+        A ``DeepPot`` shares its current device, head and
         weights. Its owner manages its lifetime. Use it serially with this
         wrapper, and close it after the wrapper.
     device
@@ -220,7 +219,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         Select a task by name or alias, or use 0 for the first branch.
     freeze
         Export an eligible model for repeated single-domain inference.
-        For checkpoints and portable model files, ``freeze=True`` writes
+        For checkpoints, ``freeze=True`` writes
         ``<stem>-nvalchemi_single.pt2`` next to the source and replaces any
         previous independent copy. A symbolic link supplies the output
         directory and stem. The wrapper keeps a private copy until it is closed.
@@ -371,7 +370,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
 
     @classmethod
     def from_checkpoint(cls, model_file: str | os.PathLike[str], **kwargs: Any) -> Self:
-        """Load a .pt2, .pte, .pt or .dp potential."""
+        """Load a .pt checkpoint or deployment program."""
         return cls(model_file, **kwargs)
 
     @property

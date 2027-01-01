@@ -52,9 +52,6 @@ from deepmd.loggers import (
     is_node_main_process,
     log_destinations,
 )
-from deepmd.pretrained import (
-    MODEL_SUFFIXES,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -604,7 +601,7 @@ def write_validation_log(path: Path, text: str, *, append: bool) -> None:
 
 def check_checkpoint_output(source: str, output: str) -> None:
     """Reserve a separate training checkpoint for an edited set of weights."""
-    if output.endswith(MODEL_SUFFIXES) and not output.endswith(".pt"):
+    if not output.endswith(".pt"):
         raise ValueError(
             f"Expected a .pt checkpoint output, got {output!r}. "
             "Run dp freeze to create a deployment model."

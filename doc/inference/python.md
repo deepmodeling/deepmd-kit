@@ -66,7 +66,7 @@ Pass the following keyword arguments to `eval` or `predict` as needed. The model
 
 Use `(P,)` to share frame parameters. For atomic parameters, use `(N, A)` to share a set of rows across frames or `(A,)` to share one vector across all atoms and frames. Keep the component axis even for a single value, for example `(B, N, 1)`.
 
-Each `charge_spin` row holds `[charge, multiplicity]` for one frame. Use integer charges from −100 to 99 and integer multiplicities from 0 to 99. Physical multiplicities start at 1. For an explicit PyTorch input, supply one pair per frame, even when the states match. A flat `(2*B,)` array also works in frame order. The NumPy reference accepts one shared pair as well.
+Each `charge_spin` row holds `[charge, multiplicity]` for one frame. Use integer charges from −100 to 99 and integer multiplicities from 0 to 99. Physical multiplicities start at 1. For explicit conditioning, supply one pair per frame, even when the states match. A flat `(2*B,)` array also works in frame order.
 
 For a [linear combination](../model/interactions/linear.md#check-compatibility), omit a parameter only if the terms that use it share a default. For [compressed DPA4C](../model/representations/dpa4c.md#model-compression) with fixed tables, omit `charge_spin`. If the package can rebuild its tables, group frames by state and pass one state per call.
 
@@ -91,44 +91,6 @@ Use `DeepPopulation` for [atomic electron populations](../model/outputs/populati
 ## Request a named output
 
 Use `model.predict(coord, cell, atype, output="energy")` to return a dictionary containing just `energy` with shape `(B, 1)`. This skips force and virial differentiation on a training checkpoint. An exported program retains the computation selected at freeze time. For an ordinary energy model the default outputs are `energy`, `force` and `virial`. Inspect `model.available_outputs` and pass `output` to request additional fields.
-
-(portable-weights)=
-
-## Portable weights
-
-A portable `.dp`, `.yaml` or `.yml` file stores the model definition and weights without training state. Converting a `.pt` training checkpoint to a portable file requires PyTorch:
-
-```python
-from deepmd.dpmodel.serialization import save_dp_model
-from deepmd.export.serialization import serialize_from_file
-
-save_dp_model("model.dp", serialize_from_file("model.ckpt-2.pt"))
-```
-
-Once saved, `DeepPot` evaluates the portable file with the [NumPy reference](../install/install-from-source.md#numpy-reference) without importing PyTorch. Run this block in the same session or in a standalone NumPy environment:
-
-```python
-from pathlib import Path
-
-import numpy as np
-
-from deepmd.infer import DeepPot
-
-system = Path("datasets/water/tiny")
-coord = np.load(system / "set.000/coord.npy")[:1].reshape(1, -1, 3)
-cell = np.load(system / "set.000/box.npy")[:1]
-atype = np.loadtxt(system / "type.raw", dtype=int)
-
-with DeepPot("model.dp") as model:
-    assert model.get_type_map() == ["O", "H"]
-    numpy_energy = model.predict(coord, cell, atype, output="energy")["energy"]
-print(numpy_energy[0, 0])
-```
-
-To use YAML instead of `.dp`, change the filename to `model.yaml` or `model.yml` in both steps. For a live NumPy model, use `serialize_model` from `deepmd.dpmodel.serialization` to record its neighbor selection with its weights.
-Pass the resulting record to `save_dp_model`. Saving only the inner weights from `model.serialize()` omits the selection and can restore legacy neighbor limits.
-
-With portable weights, `eval` fills the unavailable force and virial arrays with `NaN`, and explicit derivative requests raise an error. Request only `energy` with `predict` as above for a NumPy calculation. Use a checkpoint or exported program for derivatives.
 
 ## Choosing a neighbor search
 

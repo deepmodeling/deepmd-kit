@@ -36,7 +36,6 @@ from deepmd.options import (
     resolve_checkpoint_head,
 )
 from deepmd.pretrained import (
-    is_portable_model,
     resolve_model_path,
 )
 
@@ -188,7 +187,7 @@ def inspect_model(
     Parameters
     ----------
     input_file : str or Path
-        Checkpoint, portable model, deployment archive or model prefix.
+        Checkpoint, deployment archive or model prefix.
     attributes : sequence of str
         Fields to report, using the names accepted by ``dp show``. An empty
         sequence returns each selected task's stored definition.
@@ -205,9 +204,7 @@ def inspect_model(
     if unknown:
         raise ValueError(f"Unknown model attributes: {sorted(unknown)}.")
     source = resolve_model_path(input_file)
-    if "deployment" in requested and (
-        source.endswith(".pt") or is_portable_model(source)
-    ):
+    if "deployment" in requested and source.endswith(".pt"):
         raise ValueError(
             "The 'deployment' attribute requires a .pt2 or .pte deployment archive."
         )
@@ -215,7 +212,7 @@ def inspect_model(
         tasks, branches = _checkpoint_tasks(source, requested, head)
     else:
         branches = None
-        tasks = {"Default": _single_task(source, requested, head)}
+        tasks = {"Default": _archive_fields(source, requested, head)}
 
     if "model-branch" in requested:
         if branches is None:
@@ -288,8 +285,10 @@ def _checkpoint_tasks(
     return tasks, branches
 
 
-def _single_task(source: str, requested: set[str], head: str | None) -> dict[str, Any]:
-    """Read a portable record or an archive without loading a compiled program."""
+def _archive_fields(
+    source: str, requested: set[str], head: str | None
+) -> dict[str, Any]:
+    """Read an archive without loading a compiled program."""
     resolve_checkpoint_head(None, head)
 
     def metadata_only(params: dict[str, Any]) -> bool:
@@ -299,39 +298,6 @@ def _single_task(source: str, requested: set[str], head: str | None) -> dict[str
             "observed-type" not in requested
             or params.get("info", {}).get("observed_type") is not None
         )
-
-    if is_portable_model(source):
-        from deepmd.dpmodel.serialization import (
-            deserialize_model,
-            load_dp_model,
-        )
-
-        if "size" in requested:
-            raise NotImplementedError(
-                "Parameter counts require a .pt checkpoint or a .pte or .pt2 "
-                "archive containing model weights."
-            )
-
-        def needs_mapping(params: dict[str, Any]) -> bool:
-            return "type-map" in requested or (
-                not requested and "type_map" not in params
-            )
-
-        def declaration_only(record: dict[str, Any]) -> bool:
-            params = record.get("model_def_script") or {}
-            return metadata_only(params) and (
-                not needs_mapping(params) or record["model"].get("type_map") is not None
-            )
-
-        record = load_dp_model(source, metadata_only=declaration_only)
-        params = dict(record.get("model_def_script") or {})
-        restore = cache(partial(deserialize_model, record))
-        if needs_mapping(params):
-            mapping = record["model"].get("type_map")
-            params["type_map"] = (
-                mapping if mapping is not None else restore().get_type_map()
-            )
-        return _fields(params, requested, restore, lambda: record)
 
     from deepmd.execution.programs.archive import (
         read_archive,

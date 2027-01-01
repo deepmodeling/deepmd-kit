@@ -236,10 +236,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "-m",
         "--model",
         default="frozen_model",
-        help="Checkpoint (.pt), frozen archive (.pte or .pt2), portable model "
-        "(.dp, .yaml or .yml) or unambiguous model prefix. Defaults to %(default)s. "
-        "Portable models use NumPy. Testing force labels or periodic virial "
-        "labels requires a PyTorch model with the corresponding outputs.",
+        help="Checkpoint (.pt), frozen archive (.pte or .pt2) or unambiguous "
+        "model prefix. Defaults to %(default)s. The model must provide "
+        "the outputs corresponding to the selected labels.",
     )
     data = data_options(test)
     data.add_argument(

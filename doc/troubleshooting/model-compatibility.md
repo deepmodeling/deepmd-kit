@@ -2,12 +2,11 @@
 
 Keep the training input, the original checkpoint and its element order together.
 
-| File   | What you can do with it                                                                                                     |
-| ------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `.pt`  | Evaluate, fine-tune or freeze a training checkpoint. A complete training state also allows restart.                         |
-| `.dp`  | Read a portable model definition and weights with the [NumPy reference](../install/install-from-source.md#numpy-reference). |
-| `.pte` | Evaluate an exported PyTorch program in Python.                                                                             |
-| `.pt2` | Evaluate a compiled model on a compatible device in Python, the native SDK or a simulator.                                  |
+| File   | What you can do with it                                                                             |
+| ------ | --------------------------------------------------------------------------------------------------- |
+| `.pt`  | Evaluate, fine-tune or freeze a training checkpoint. A complete training state also allows restart. |
+| `.pte` | Evaluate an exported PyTorch program in Python.                                                     |
+| `.pt2` | Evaluate a compiled model on a compatible device in Python, the native SDK or a simulator.          |
 
 ## Open a training checkpoint
 
@@ -69,14 +68,6 @@ New bounded hybrids treat that slot as vacant for the shorter-range
 component and save this rule with the weights. When the checkpoint omits
 this rule, DeePMD-kit uses the earlier convention. Check predictions
 against the original run before reusing those weights.
-
-For a portable `.dp` or YAML model, keep the saved neighborhood settings
-with the weights. If the file does not specify a neighborhood, models
-that support a neighbor limit use the stored capacities. Models that
-require all eligible neighbors, such as DPA4 and DPA4C, retain them all.
-The same selection applies when loading the record as a dictionary.
-Portable DPA4 and DPA4C records with an active legacy bridging window
-require retraining. Removing the window changes the learned potential.
 
 ## Check an exported model
 

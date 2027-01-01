@@ -1,31 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import datetime
 import json
 from collections.abc import (
     Callable,
-)
-from itertools import (
-    count,
-)
-from pathlib import (
-    Path,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-import h5py
-import ml_dtypes
 import numpy as np
-import yaml
-
-from deepmd import (
-    __version__,
-)
-from deepmd.files import (
-    staged_file_path,
-)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.model.base_model import (
@@ -180,7 +163,6 @@ def read_saved_min_nbor_dist(model: Any | None, model_dict: dict) -> float | Non
 def serialize_model(model: "BaseModel", model_def_script: dict | None = None) -> dict:
     """Record a live model's weights, neighborhood and minimum neighbor distance.
 
-    Pass the returned record to :func:`save_dp_model` or :func:`deserialize_model`.
     The inner weights alone omit the choice between a full neighborhood and
     selection limits. Unmarked records retain the legacy neighborhood.
     """
@@ -270,105 +252,3 @@ def record_to_array(value: Any) -> Any:
         return value
     array = np.asarray(value["value"], dtype=np.dtype(value["dtype"]))
     return array.reshape(value.get("shape", array.shape))
-
-
-def _read_variable(dataset: h5py.Dataset) -> np.ndarray:
-    """Restore annotated storage types that HDF5 cannot represent natively."""
-    value = dataset[()]
-    if value.dtype.type is np.uint16 and dataset.attrs.get("dtype") == "bfloat16":
-        return value.astype(np.uint16, copy=False).view(ml_dtypes.bfloat16)
-    return value
-
-
-def save_dp_model(filename: str, model_dict: dict) -> None:
-    """Save an inference model in the native HDF5 or YAML format.
-
-    Parameters
-    ----------
-    filename : str
-        The filename to save to.
-    model_dict : dict
-        The model dict to save. The caller retains ownership, and this function does
-        not modify it. Optimizer and EMA state belong to training checkpoints,
-        so inference files omit the ``training`` record.
-    """
-    model_dict = {key: value for key, value in model_dict.items() if key != "training"}
-    filename_extension = Path(filename).suffix
-    extra_dict = {
-        "software": "deepmd-kit",
-        "version": __version__,
-        # use UTC+0 time
-        "time": str(datetime.datetime.now(tz=datetime.UTC)),
-    }
-    if filename_extension == ".dp":
-        index = count()
-        with staged_file_path(filename) as staged, h5py.File(staged, "w") as f:
-
-            def save_variable(value: Any) -> str:
-                name = f"variable_{next(index):04d}"
-                if getattr(value, "dtype", None) == ml_dtypes.bfloat16:
-                    # Store the exact bits with a type tag. HDF5 otherwise
-                    # reads this array as untyped two-byte records.
-                    dataset = f.create_dataset(name, data=value.view(np.uint16))
-                    dataset.attrs["dtype"] = "bfloat16"
-                    return dataset.name
-                return f.create_dataset(name, data=value).name
-
-            model_dict = traverse_model_dict(model_dict, save_variable)
-            save_dict = {
-                **extra_dict,
-                **model_dict,
-            }
-            f.attrs["json"] = json.dumps(save_dict, separators=(",", ":"))
-    elif filename_extension in {".yaml", ".yml"}:
-        model_dict = model_to_array_records(model_dict)
-        with staged_file_path(filename) as staged, open(staged, "w") as f:
-            yaml.safe_dump(
-                {
-                    **extra_dict,
-                    **model_dict,
-                },
-                f,
-            )
-    else:
-        raise ValueError(f"Unknown filename extension: {filename_extension}")
-
-
-def load_dp_model(
-    filename: str, *, metadata_only: Callable[[dict], bool] | None = None
-) -> dict:
-    """Load a DP model from a file in the native format.
-
-    Parameters
-    ----------
-    filename : str
-        The filename to load from.
-    metadata_only : callable, optional
-        Called with the HDF5 declaration before reading any arrays. If true,
-        the record retains dataset paths in place of variable values. YAML
-        records always include their inline weights.
-
-    Returns
-    -------
-    dict
-        The loaded model dict, including meta information.
-    """
-    filename_extension = Path(filename).suffix
-    if filename_extension == ".dp":
-        with h5py.File(filename, "r") as f:
-            model_dict = json.loads(f.attrs["json"])
-            if metadata_only is None or not metadata_only(model_dict):
-                model_dict = traverse_model_dict(
-                    model_dict, lambda x: _read_variable(f[x])
-                )
-    elif filename_extension in {".yaml", ".yml"}:
-        with open(filename) as f:
-            model_dict = yaml.safe_load(f)
-            model_dict = traverse_model_dict(model_dict, record_to_array)
-    else:
-        raise ValueError(f"Unknown filename extension: {filename_extension}")
-    # Portable edge records describe a complete cutoff graph, independent
-    # of the target runtime's representation of its displacement tensors.
-    if model_dict.get("lower_input_kind") == "edge_vec":
-        model_dict["lower_input_kind"] = "graph"
-    return model_dict

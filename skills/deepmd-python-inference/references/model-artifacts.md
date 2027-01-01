@@ -17,12 +17,11 @@ returns the requested attribute `type-map`. Use this ordered list for
 integer IDs. With no dataset `type_map.raw`, confirm the original index
 convention in `type.raw` for fixed types or `real_atom_types.npy` for mixed types.
 
-| Input                                   | When to use it                                                                                                           |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `.pt` training checkpoint               | Direct predictions, features, fine-tuning or freezing. Restart requires a complete training state.                       |
-| `.pte` exported program                 | Predictions using the task and outputs selected at export.                                                               |
-| `.pt2` compiled archive                 | Repeated predictions on the target device with a compatible runtime. Retain the checkpoint to freeze for another target. |
-| `.dp`, `.yaml` or `.yml` portable model | NumPy reference computation. Derivatives unavailable from the reference can contain NaNs.                                |
+| Input                     | When to use it                                                                                                           |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `.pt` training checkpoint | Direct predictions, features, fine-tuning or freezing. Restart requires a complete training state.                       |
+| `.pte` exported program   | Predictions using the task and outputs selected at export.                                                               |
+| `.pt2` compiled archive   | Repeated predictions on the target device with a compatible runtime. Retain the checkpoint to freeze for another target. |
 
 A model preset defines an architecture. Predict with trained weights.
 For a pretrained model, obtain the file with its reference method, units
@@ -159,41 +158,6 @@ Compare total virials across models because atomic partitions can differ.
 For magnetic forces, Hessians and their units, read
 `dp skills read deepmd-interactions`.
 
-## Check portable weights
-
-Choose an unused destination. Converting a single-task `.pt` checkpoint
-to a portable `.dp` record uses PyTorch (`serialize_from_file` extracts
-the model definition and weights, and `save_dp_model` writes them without
-optimizer or exponential moving average (EMA) state):
-
-```python
-from deepmd.dpmodel.serialization import save_dp_model
-from deepmd.export.serialization import serialize_from_file
-
-save_dp_model("water.dp", serialize_from_file("model.ckpt-2.pt"))
-```
-
-Once saved, `DeepPot` evaluates `water.dp` with the NumPy reference
-without importing PyTorch. Run this block in the same session from
-“Predict the first water frame” in `dp skills read deepmd-python-inference`,
-or in a standalone NumPy environment after loading `coords`, `cells`,
-`types` and `order`:
-
-```python
-from deepmd.infer import DeepPot
-
-with DeepPot("water.dp") as model:
-    assert model.get_type_map() == order
-    print(model.available_outputs)
-    value = model.predict(coords[:1], cells[:1], types, output="energy")
-print(value["energy"].item())
-```
-
-Expect about −29888.07 eV. Check `model.available_outputs` before
-requesting derivatives. The NumPy reference rejects explicit derivative
-requests and can return NaN placeholders in the default tuple. Use a
-checkpoint or exported program for derivatives.
-
 ## Control memory and device placement
 
 Reuse an open model across frames and release it with `with` or `close()`.
@@ -216,13 +180,9 @@ dataset evaluation.
 
 ## Choose a neighbor search
 
-For a portable NumPy file, keep its saved neighborhood choice. If the
-record lacks that choice, models supporting neighbor limits apply their
-saved capacities. DPA4 and DPA4C always use full neighborhoods.
 For a supported bounded model file, `neighbor_list` accepts an ASE
 `ase.neighborlist.NewPrimitiveNeighborList`. Dedicate a separate instance
-to each model because evaluation updates it in place. Live NumPy models
-and grids build their own lists.
+to each model because evaluation updates it in place. Grid models build their own lists.
 
 For `.pt`, `.pte` and `.pt2`, keep the default `"auto"` unless you need a
 specific search. Check

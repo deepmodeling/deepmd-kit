@@ -24,21 +24,13 @@ the device and precision settings in
 
 - From an uncompressed export, use `model.pt2` from
   `dp skills read deepmd-freeze` or a matching `.pte`.
-  The file must contain the portable weights. Rebuild it with explicit
+  The file must contain the model weights. Rebuild it with explicit
   table spacing. Without an output suffix, `dp compress` keeps the
   input archive format. Specify `.pt2` for LAMMPS.
 
   ```sh
   dp compress -i model.pt2 -o compressed.pt2 --step 0.01
   ```
-
-### Portable model
-
-For your own model supporting NumPy tabulation, such as SE-A, run
-`dp compress -i model.dp -o compressed.dp` beside the input file.
-Portable input and output use `.dp`, `.yaml` or `.yml`. The default
-output suffix for portable input is `.dp`. Generate DPA4C and SE-T
-tables from a checkpoint or deployment archive.
 
 ## Check the descriptor
 

@@ -139,6 +139,11 @@ def restore_live_model(
             script = deepcopy(source.get("model_def_script") or {})
             model, support = restore_feature_model(source)
             return LiveWeights(model.eval(), target, script, deepcopy(script), support)
+        if not isinstance(source, torch.nn.Module):
+            raise TypeError(
+                "Expected a model path, PyTorch module or model record, "
+                f"got {type(source).__name__}."
+            )
         raw = source.get_model_def_script()
         script = json.loads(raw) if raw else {}
         # A caller can resume training or move its original module
@@ -188,7 +193,7 @@ def load_model(
     head: CheckpointHead,
     device: str | torch.device | None,
 ) -> ModelBinding:
-    """Load a checkpoint, a caller's model, a portable record or a frozen program."""
+    """Load a checkpoint, a caller's model, a weight record or a frozen program."""
     if isinstance(source, str) and source.endswith((".pt2", ".pte")):
         resolve_checkpoint_head(None, head)
         return _load_archive(source, None if device is None else resolve_device(device))

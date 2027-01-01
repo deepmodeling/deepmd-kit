@@ -159,17 +159,9 @@ For Python development, use `python -m pip install -e .` and rebuild
 after native changes. When changing compilers or libraries, select a
 fresh build directory, for example with `-Cbuild-dir=build/local-cpu`.
 
-## Read a portable model with NumPy
+## Install without a C++ compiler
 
-For NumPy evaluation of portable `.dp` records, the standard package
-suffices. Without a C++ compiler, `DP_ENABLE_PYTORCH=0 python -m pip install .`
-omits native PyTorch operators while retaining Python runtime dependencies.
-A deployment package calling those operators needs a build that provides
-them. To check the reference reader, use a portable file named `model.dp`.
-
-```bash
-python -c 'from deepmd.dpmodel.serialization import load_dp_model; print(load_dp_model("model.dp").keys())'
-```
-
-This checks access to the model record. Use `dp skills read deepmd-python-inference`
-for predictions.
+Use `DP_ENABLE_PYTORCH=0 python -m pip install .` for the Python package
+with PyTorch and no compiled extensions.
+A deployment package calling native operators needs a build that supplies
+them.

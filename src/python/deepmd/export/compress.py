@@ -14,11 +14,6 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.dpmodel.serialization import (
-    deserialize_model,
-    load_dp_model,
-    save_dp_model,
-)
 from deepmd.export import (
     resolve_export_path,
     with_default_suffix,
@@ -30,27 +25,15 @@ from deepmd.loggers import (
     log_destinations,
 )
 from deepmd.pretrained import (
-    is_portable_model,
     resolve_model_path,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
-    from deepmd.dpmodel.neighbor.neighbor_stat import (
-        NeighborStat,
-    )
     from deepmd.execution.bindings.models import (
         BaseModel,
     )
 
 log = logging.getLogger(__name__)
-
-
-def _check_tabulation(output: str, training_script: str | None, stride: float) -> None:
-    if not math.isfinite(stride) or stride <= 0:
-        raise ValueError(f"Expected a finite positive table stride, got {stride!r}.")
-    if training_script is not None:
-        check_output_paths([output], [training_script])
 
 
 def compress_file(
@@ -63,57 +46,8 @@ def compress_file(
     training_script: str | None = None,
     recompute_min_nbor_dist: bool = False,
 ) -> list[str]:
-    """Compress one portable model or deployment archive and return citation keys.
-
-    Portable files use the NumPy model without importing PyTorch. Each file
-    family preserves its neighborhood and defaults to its own output format
-    when the destination has no suffix.
-    """
-    source = resolve_model_path(
-        input_file, suffixes=(".dp", ".yaml", ".yml", ".pt2", ".pte")
-    )
-    portable = is_portable_model(source)
-    output = with_default_suffix(output, ".dp" if portable else Path(source).suffix)
-    check_output_paths([output, *log_destinations()], [source])
-    if portable:
-        _check_tabulation(output, training_script, stride)
-        if not is_portable_model(output):
-            raise ValueError(
-                "Choose .dp, .yaml or .yml for a compressed portable model."
-            )
-        if recompute_min_nbor_dist:
-            raise ValueError(
-                "--recompute-min-nbor-dist requires a .pte or .pt2 archive."
-            )
-        from deepmd.dpmodel.model.base_model import (
-            model_uses_bounded_neighbors,
-        )
-        from deepmd.dpmodel.neighbor.neighbor_stat import (
-            NeighborStat,
-        )
-
-        record = load_dp_model(source)
-        model = deserialize_model(record)
-        model.min_nbor_dist = _resolve_min_nbor_dist(
-            model, NeighborStat, training_script, output
-        )
-        _tabulate(model, extrapolate, stride, check_frequency)
-        # Portable evaluation consumes the tables on either neighborhood.
-        record.pop("auxiliary_tables", None)
-        record["lower_input_kind"] = "graph"
-        record["bounded_neighbors"] = model_uses_bounded_neighbors(model)
-        record["model"] = model.serialize()
-        if model.min_nbor_dist is not None:
-            record["min_nbor_dist"] = model.min_nbor_dist
-        save_dp_model(output, record)
-        log.info("Compressed model saved to %s", output)
-        return []
-
-    if not source.endswith((".pte", ".pt2")):
-        raise ValueError(
-            f"dp compress requires .pte or .pt2 files, got {source!r}. "
-            "To compress a training checkpoint, use dp freeze --compress -c MODEL.pt."
-        )
+    """Compress a deployment archive, keeping its format for a bare prefix."""
+    source = resolve_model_path(input_file, suffixes=(".pt2", ".pte"))
     from deepmd.execution.bindings.records import (
         deserialize_export_model,
     )
@@ -121,6 +55,8 @@ def compress_file(
         read_archive,
     )
 
+    output = with_default_suffix(output, Path(source).suffix)
+    check_output_paths([output, *log_destinations()], [source])
     archive = read_archive(source)
     # A compiled program can exchange features itself. Its destination
     # layout may need a companion program for the same operation.
@@ -210,9 +146,6 @@ def compress_model(
     from deepmd.execution.contract import (
         model_supports_embedding,
     )
-    from deepmd.execution.neighbor.statistics import (
-        NeighborStat,
-    )
     from deepmd.execution.runtime import (
         torch,
     )
@@ -226,14 +159,16 @@ def compress_model(
     # === Step 1. Resolve the domain required by the compression tables. ===
     output = resolve_export_path(output)
     layout, force_bounded = resolve_lower_request(lower_kind)
-    _check_tabulation(output, training_script, stride)
+    if not math.isfinite(stride) or stride <= 0:
+        raise ValueError(f"Expected a finite positive table stride, got {stride!r}.")
+    if training_script is not None:
+        check_output_paths([output], [training_script])
     source_features = model_supports_embedding(model)
     if force_bounded:
         model.restore_neighborhood(bounded=True)
     model.atomic_model.check_compression_features()
     model.min_nbor_dist = _resolve_min_nbor_dist(
         model,
-        NeighborStat,
         training_script,
         output,
         saved=min_nbor_dist,
@@ -248,7 +183,9 @@ def compress_model(
     with torch.no_grad():
         model.fold_vacuum_reference()
 
-    _tabulate(model, extrapolate, stride, check_frequency)
+    # The extrapolation region uses ten times the training-domain spacing.
+    log.info("Tabulating model functions for compression.")
+    model.enable_compression(extrapolate, stride, stride * 10, check_frequency)
     compressed = serialize_model(model, model_def_script, unfolded_bias=biases)
 
     # A conversion-only record restores the network for both deployment
@@ -259,7 +196,7 @@ def compress_model(
         compressed["auxiliary_tables"] = True
         log.info(
             "The deployment program evaluates the embedding network. "
-            "Its portable record also stores the compression tables."
+            "Its model record also stores the compression tables."
         )
     # Both the stored descriptor and the evaluation network must support
     # the source's feature interface.
@@ -278,17 +215,8 @@ def compress_model(
     return keys
 
 
-def _tabulate(
-    model: BaseModelDP, extrapolate: int, stride: float, check_frequency: int
-) -> None:
-    """Use ten times the training-domain spacing in the extrapolation region."""
-    log.info("Tabulating model functions for compression.")
-    model.enable_compression(extrapolate, stride, stride * 10, check_frequency)
-
-
 def _resolve_min_nbor_dist(
-    model: BaseModelDP,
-    statistics: type[NeighborStat],
+    model: BaseModel,
     training_script: str | None,
     output: str,
     *,
@@ -322,12 +250,10 @@ def _resolve_min_nbor_dist(
             "dp freeze without --compress."
         )
     log.info("Measuring the minimum neighbor distance from training data.")
-    return _measure_min_nbor_dist(training_script, statistics, output)
+    return _measure_min_nbor_dist(training_script, output)
 
 
-def _measure_min_nbor_dist(
-    training_script: str, statistics: type[NeighborStat], output: str
-) -> float:
+def _measure_min_nbor_dist(training_script: str, output: str) -> float:
     from deepmd.config.presets import (
         expand_model_preset,
     )
@@ -336,6 +262,9 @@ def _measure_min_nbor_dist(
     )
     from deepmd.data.sources import (
         DataSelection,
+    )
+    from deepmd.execution.neighbor.statistics import (
+        NeighborStat,
     )
     from deepmd.options import (
         read_json,
@@ -353,4 +282,4 @@ def _measure_min_nbor_dist(
     outputs = [output, *log_destinations()]
     check_output_paths(outputs, system_files(selection.systems, outputs=outputs))
     data = selection.neighbor_data(model.get("type_map"))
-    return float(statistics.minimum_distance(data))
+    return float(NeighborStat.minimum_distance(data))

@@ -107,9 +107,8 @@ class DP(Calculator):
     """Evaluate a DeePMD-kit potential on an ASE structure.
 
     The calculator accepts fully periodic or non-periodic structures.
-    Stress is available only for fully periodic structures. Use a PyTorch
-    checkpoint or program for forces and stress. Portable files use the
-    NumPy reference. Call ``calc.reset()`` after editing live model weights.
+    Stress is available only for fully periodic structures.
+    Call ``calc.reset()`` after editing live model weights.
 
     Supply ``charge_spin`` and ``fparam`` in ``atoms.info``. Use
     ``atoms.set_array("aparam", values)`` for atomic parameters that follow

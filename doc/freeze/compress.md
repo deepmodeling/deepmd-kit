@@ -6,7 +6,6 @@ Compression tabulates eligible embedding networks so that an inference program c
 
 | Model and destination                                                                                                    | Effect of compression                                                                                                                               |
 | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A portable model such as SE-A that supports tabulation in NumPy                                                          | NumPy evaluates the tabulated embeddings                                                                                                            |
 | A bounded-neighborhood export (`.pte` or `.pt2`) or a [DPA-2](../model/representations/dpa2.md#model-compression) export | The archive stores tables for conversion. Its inference program evaluates the original embedding networks                                           |
 | A full-neighborhood [DPA-1](../model/representations/dpa1.md#model-compression) export                                   | The program uses the tables with zero attention layers. With attention, it evaluates the original networks and stores the type table for conversion |
 | A [DPA4C](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed) export                            | The archive includes radial tables. The inference program uses them when the model and target support table lookup                                  |
@@ -20,7 +19,7 @@ Compression preserves the selected neighborhood. [DPA4 and DPA4.5](../model/repr
 
 ## Tabulate an existing model
 
-Without an output suffix, `dp compress` keeps the input archive format (`.pt2` or `.pte`) and writes `.dp` for a portable model. Specify `.pt2` to build a compiled package from a `.pte` archive.
+Without an output suffix, `dp compress` keeps the input archive format (`.pt2` or `.pte`). Specify `.pt2` to build a compiled package from a `.pte` archive.
 
 From the `water` directory of the {ref}`water example <water-example>`, use the uncompressed package from the DPA4C Nano run. The command writes a separate compiled package for the current device.
 
@@ -30,8 +29,6 @@ dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
 Compare the [test errors](../test/test.md) with those from the original archive. Check both against the {ref}`first-frame CPU errors <water-rmse>`. Before deployment, compare energy, force and virial components directly on representative configurations, including short interatomic distances.
-
-For portable files, use `.dp`, `.yaml` or `.yml` for both input and output. This requires a descriptor that supports tabulation in NumPy. For DPA4C, SE-T and SE-T with type embeddings, generate tables from a checkpoint or frozen archive.
 
 ## Set the table range and spacing
 

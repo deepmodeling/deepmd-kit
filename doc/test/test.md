@@ -13,8 +13,6 @@ dp test -m model.pt2 -s datasets/water/tiny -n 1 -d frozen
 
 Check for one frame in each report and compare the results with the {ref}`CPU reference errors <water-rmse>`. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components, including the virial, run the checkpoint prediction and [export check](../inference/python.md#check-the-export) from `water/` in order in the same Python session.
 
-Portable NumPy models can evaluate energy labels and write energy details. Use a checkpoint or an exported program for datasets with force or virial labels.
-
 ## Select systems, frames and tasks
 
 Use one data source per command. Supply the [input fields](../inference/python.md#supply-model-conditions) required by the model.

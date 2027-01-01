@@ -104,22 +104,22 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         commands,
         "compress",
         _compress,
-        "Tabulate supported functions in a frozen or portable model.",
+        "Tabulate supported functions in a frozen model.",
         example="dp compress -i model.pt2 -o compressed.pt2",
     )
     compress.add_argument(
         "-i",
         "--input",
         default="frozen_model",
-        help="Frozen archive (.pte or .pt2) or portable model (.dp, .yaml or .yml). "
+        help="Frozen archive (.pte or .pt2). "
         "For a checkpoint, run 'dp freeze --compress'. Defaults to %(default)s.",
     )
     compress.add_argument(
         "-o",
         "--output",
         default="frozen_model_compressed",
-        help="Without a suffix, keep the input archive format (.pt2 or .pte) "
-        "or write .dp for a portable model. The prefix defaults to %(default)s.",
+        help="Without a suffix, keep the input archive format (.pt2 or .pte). "
+        "The prefix defaults to %(default)s.",
     )
     compress.add_argument(
         "-s",

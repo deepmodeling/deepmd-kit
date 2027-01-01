@@ -14,9 +14,6 @@ python -m pip install 'deepmd-kit[nvalchemi]' ase
 ```
 
 Use an energy model with a [full neighborhood](../freeze/freeze.md#choose-the-neighborhood).
-For a model that can use either neighborhood, the portable file must
-specify the full neighborhood. Without that declaration the saved neighbor
-limits apply.
 For potentials with bounded neighborhoods, use [ASE](ase.md) or
 [LAMMPS](lammps-command.md).
 
@@ -117,11 +114,11 @@ To reuse a PyTorch-backed `DeepPot` instance, pass it directly to
 `DeePMDModelWrapper`. The wrapper keeps its device, weights and selected
 head. Use the two objects serially and close the wrapper first.
 
-The wrapper also accepts a training checkpoint, portable `.dp` weights,
-a `.pte` program or an in-memory model. Use `head` for a
+The wrapper also accepts a training checkpoint, a `.pt2` package
+or an in-memory PyTorch model. Use `head` for a
 multi-task checkpoint. Eligible DPA4C models use compression automatically.
 
-With `freeze=True`, an eligible checkpoint or portable model file produces
+With `freeze=True`, an eligible checkpoint produces
 `<stem>-nvalchemi_single.pt2` beside the input path. For example,
 `job/multi.pt` produces `job/multi-nvalchemi_single.pt2` even if the input
 is a symbolic link to a checkpoint elsewhere. A repeat export replaces

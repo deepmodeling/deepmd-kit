@@ -3,13 +3,13 @@
 Run the following commands in a POSIX shell at the root of a DeePMD-kit
 checkout. Choose the build for the program that will open the model.
 
-| Goal                                               | Build                                                | Result                                                   |
-| -------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------- |
-| Train, fine-tune or export                         | [Python with PyTorch](#install-the-python-interface) | Python package, `dp` and native operators                |
-| Read portable weights without compiling extensions | [NumPy reference](#numpy-reference)                  | Python package without compiled extensions               |
-| Embed inference in a native application            | [C and C++ SDK](#install-deepmd-kits-c-interface)    | Headers, shared libraries, model runtime and i-PI client |
-| Run Python and an SDK client together on Linux     | [Joint SDK](#use-python-and-the-sdk-in-one-process)  | Python and the SDK sharing one set of operators          |
-| Add a simulator to an existing installation        | [External C library](install-from-c-library.md)      | Clients linked to the installed SDK                      |
+| Goal                                           | Build                                                | Result                                                   |
+| ---------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------- |
+| Train, fine-tune or export                     | [Python with PyTorch](#install-the-python-interface) | Python package, `dp` and native operators                |
+| Run models without native extensions           | [Python-only build](#python-only-build)              | Python package without compiled extensions               |
+| Embed inference in a native application        | [C and C++ SDK](#install-deepmd-kits-c-interface)    | Headers, shared libraries, model runtime and i-PI client |
+| Run Python and an SDK client together on Linux | [Joint SDK](#use-python-and-the-sdk-in-one-process)  | Python and the SDK sharing one set of operators          |
+| Add a simulator to an existing installation    | [External C library](install-from-c-library.md)      | Clients linked to the installed SDK                      |
 
 ## Install the Python interface
 
@@ -98,28 +98,16 @@ python -c 'import torch; print(torch.version.hip)'
 DP_VARIANT=rocm python -m pip install .
 ```
 
-### NumPy reference
+### Python-only build
 
-The standard installation can read `.dp` files using NumPy. To build
-DeePMD-kit on a machine without a C++ compiler, disable the native
-extensions. This setting leaves the Python runtime dependencies,
-including PyTorch, in place. For an exported model that calls DeePMD-kit
-operators, use an installation that provides those operators.
+To install the Python package with PyTorch without a C++ compiler, run
 
 ```bash
 DP_ENABLE_PYTORCH=0 python -m pip install .
-python -I -c 'import deepmd.dpmodel; print(deepmd.dpmodel.__file__)'
 ```
 
-To inspect a portable record, run the following in a directory containing
-`model.dp`.
-
-```python
-from deepmd.dpmodel.serialization import load_dp_model
-
-record = load_dp_model("model.dp")
-print(record.keys())
-```
+Deployment programs that call DeePMD-kit operators require a build that
+provides those operators.
 
 Use the [model format guide](../troubleshooting/model-compatibility.md)
 to choose a file for prediction or training.

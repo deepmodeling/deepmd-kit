@@ -95,7 +95,6 @@ def open_single_model(
     interface: str,
     hint: str,
     logger: logging.Logger,
-    source_path: Path | None = None,
     report_citations: bool = True,
     retain_record: bool = False,
     **session_kwargs: Any,
@@ -141,9 +140,9 @@ def open_single_model(
             InferenceSession,
         )
 
-        if checkpoint:
-            source_path = source
-            source = str(source)
+        source_path = source if isinstance(source, Path) else None
+        if source_path is not None:
+            source = str(source_path)
         restored = restore_live_model(source, head, device)
         model, target = restored.model, restored.device
         compress = (

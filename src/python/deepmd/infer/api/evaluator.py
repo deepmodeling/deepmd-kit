@@ -58,10 +58,8 @@ class DeepEval(ModelInfo):
     Parameters
     ----------
     model_file : str, path-like, model or dict
-        A portable file (``.dp``, ``.yaml`` or ``.yml``) or a live NumPy model runs
-        the reference calculation. A checkpoint (``.pt``), frozen program
-        (``.pt2`` or ``.pte``), live module or serialized model record uses
-        PyTorch. A string can name a registered model. A path object
+        A training checkpoint (``.pt``), frozen program (``.pt2`` or ``.pte``),
+        live PyTorch module or in-memory model record. A path object
         identifies a local file or prefix.
     head : str or 0, optional
         Select a checkpoint task by name or alias. Omit ``head`` to select
@@ -76,7 +74,7 @@ class DeepEval(ModelInfo):
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
         Pass a dedicated ASE neighbor-list instance for a bounded local term.
         Evaluation updates its cached neighbors and may adjust its cutoffs and
-        pair options. Complete molecules without local terms, live NumPy models
+        pair options. Complete molecules without local terms
         and grid models do not accept external lists.
     nlist_backend : str, default: "auto"
         For bounded PyTorch searches, choose ``"auto"``, ``"native"``, ``"vesin"``
@@ -248,8 +246,7 @@ class DeepEval(ModelInfo):
             Magnetic models require spin vectors in μB with shape (nframes, natoms, 3).
         charge_spin : np.ndarray, optional
             For explicit conditioning, pass one (charge, multiplicity) pair
-            per frame with shape (nframes, 2). NumPy models also accept
-            one shared pair. A package with a table rebuild program accepts
+            per frame with shape (nframes, 2). A package with a table rebuild program accepts
             a single state shared by all frames. Omit ``charge_spin`` for
             fixed tables.
         grid : np.ndarray, optional
@@ -266,7 +263,6 @@ class DeepEval(ModelInfo):
             evaluator's tuple interface. For an energy model these include
             ``energy`` in eV, ``force`` in eV/angstrom and ``virial`` in eV.
             A spin model also returns ``force_mag`` and ``mask_mag``.
-            The NumPy reference returns NaNs for implicit derivative fields.
             Explicit requests for unavailable derivatives raise
             ``NotImplementedError``.
         """

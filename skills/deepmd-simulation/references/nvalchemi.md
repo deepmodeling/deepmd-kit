@@ -189,12 +189,11 @@ and magnetic moments. Use a single domain for long-range models.
 
 ## Supply the model and conditions
 
-The wrapper accepts a checkpoint, a `.dp` model path, a `.pte` program,
-a `.pt2` package or a live model. Select a checkpoint task with `head`.
+The wrapper accepts a checkpoint, a `.pt2` package or a live model. Select a checkpoint task with `head`.
 A PyTorch-backed `DeepPot` can be reused directly. Keep its device and
 head, use it serially with the wrapper, then close the wrapper first.
 
-With `freeze=True` an eligible file-based checkpoint or `.dp` model writes
+With `freeze=True` an eligible checkpoint writes
 `<stem>-nvalchemi_single.pt2` beside the input path, even when the source
 is a symbolic link. A repeat export replaces the file, even for a
 different head. Keep the input, output and active logs distinct,

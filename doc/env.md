@@ -247,8 +247,8 @@ LAMMPS pair styles, use [LAMMPS plugin discovery](install/install-lammps.md#load
 
 Select the minimum severity of PyTorch C++ messages. Choose `INFO`,
 `WARNING`, `ERROR` or `FATAL`. The PyTorch execution layer defaults to
-`ERROR` when imported. Importing `deepmd` or running a NumPy prediction
-alone leaves this setting unchanged. Set this before importing PyTorch to
+`ERROR` when imported. Importing `deepmd` alone leaves this setting
+unchanged. Set this before importing PyTorch to
 include lower-severity messages. Python warnings and exceptions are
 independent.
 :::

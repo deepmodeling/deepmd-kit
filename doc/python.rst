@@ -7,9 +7,7 @@ from its recorded output type. Use :class:`~deepmd.infer.DeepPot` directly
 for an energy model. Check the element order with
 :meth:`~deepmd.infer.DeepEval.get_type_map` before passing type indices.
 Use :meth:`~deepmd.infer.DeepEval.predict` for named outputs or
-:meth:`~deepmd.infer.DeepPot.eval` for an ordered tuple. With
-:ref:`portable NumPy weights <portable-weights>`,
-unavailable forces and virials in the tuple are ``NaN``.
+:meth:`~deepmd.infer.DeepPot.eval` for an ordered tuple.
 
 Predictions and features
 ------------------------
@@ -80,18 +78,9 @@ Models and checkpoints
 
 For a multi-task checkpoint, pass the task name or alias as ``head``
 when opening a model. A :doc:`frozen model <freeze/freeze>` contains
-one selected task. The NumPy interface reads the model definition and
-weights from a portable ``.dp`` file.
+one selected task.
 
 .. autofunction:: deepmd.export.checkpoint.export_checkpoint
-
-.. autofunction:: deepmd.dpmodel.serialization.load_dp_model
-
-.. autofunction:: deepmd.dpmodel.serialization.serialize_model
-
-.. autofunction:: deepmd.export.serialization.serialize_from_file
-
-.. autofunction:: deepmd.dpmodel.serialization.save_dp_model
 
 Simulation and data tools
 -------------------------
