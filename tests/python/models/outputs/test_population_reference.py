@@ -16,9 +16,6 @@ import pytest
 from deepmd.data.array.reader import (
     DeepmdData,
 )
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.evaluation.compare import (
     evaluate_dataset,
 )
@@ -168,7 +165,7 @@ def test_zero_labels_in_unequal_frames() -> None:
     )
 
 
-@pytest.mark.parametrize("extension", ["dp", "pte", "pt2"])
+@pytest.mark.parametrize("extension", ["pt", "pte", "pt2"])
 def test_population_inference(model: DPModel, tmp_path: Path, extension: str) -> None:
     """Compare population predictions and detail files in atom order."""
     from deepmd.execution.bindings.records import (
@@ -178,11 +175,16 @@ def test_population_inference(model: DPModel, tmp_path: Path, extension: str) ->
         export_model_record,
     )
 
-    record = serialize_model(model.eval(), RECORD["model"])
     expected = RECORD["expected"]
-    save = save_dp_model if extension == "dp" else export_model_record
     path = str(tmp_path / f"model.{extension}")
-    save(path, record)
+    if extension == "pt":
+        from ....cases.training.checkpoints import (
+            _save_pt_checkpoint,
+        )
+
+        _save_pt_checkpoint(model, RECORD["model"], path)
+    else:
+        export_model_record(path, serialize_model(model.eval(), RECORD["model"]))
     with DeepEval(path, auto_batch_size=False) as dp:
         assert isinstance(dp, DeepPopulation)
         data = _data(model)

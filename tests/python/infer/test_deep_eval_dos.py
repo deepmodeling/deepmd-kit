@@ -11,9 +11,6 @@ from pathlib import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.execution.bindings.models import (
     DPModel,
 )
@@ -56,10 +53,6 @@ class TestDeepEvalDOS(unittest.TestCase):
         cls.dps = {}
         cls._tmpdir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls._tmpdir.cleanup)
-        portable = os.path.join(cls._tmpdir.name, "dos.dp")
-        save_dp_model(portable, {"model": cls.model.serialize()})
-        cls.dps[".dp"] = DeepEval(portable)
-        cls.addClassCleanup(cls.dps[".dp"].close)
         for suffix in (".pte", ".pt2"):
             full = os.path.join(cls._tmpdir.name, "full" + suffix)
             meta_only = os.path.join(cls._tmpdir.name, "meta_only" + suffix)
@@ -88,7 +81,7 @@ class TestDeepEvalDOS(unittest.TestCase):
                         NotImplementedError, "original model weights"
                     ):
                         dp.serialize()
-                elif suffix != ".dp":
+                else:
                     np.testing.assert_equal(dp.serialize(), self.model.serialize())
                 self.assertIsInstance(dp, DeepDOS)
                 self.assertEqual(dp.get_numb_dos(), self.numb_dos)

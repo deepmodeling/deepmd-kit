@@ -14,15 +14,8 @@ import pytest
 from deepmd.cli.main import (
     main,
 )
-from deepmd.config.factory import (
-    get_model,
-)
 from deepmd.data.array.reader import (
     DeepmdData,
-)
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-    serialize_model,
 )
 from deepmd.evaluation.compare import (
     evaluate_dataset,
@@ -32,6 +25,9 @@ from deepmd.evaluation.dataset import (
 )
 from deepmd.evaluation.energy import (
     EnergyTester,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
 )
 from deepmd.infer import (
     DeepEval,
@@ -48,6 +44,9 @@ from deepmd.metrics.validation import (
 from ...cases.data.lmdb import (
     _array,
     write_lmdb,
+)
+from ...cases.training.checkpoints import (
+    _save_pt_checkpoint,
 )
 from .predictions import (
     predict_columns,
@@ -72,12 +71,12 @@ def _save_readout(
         },
         "fitting_net": {"neuron": [4], "seed": 12, **fitting},
     }
-    save_dp_model(str(path), serialize_model(get_model(params)))
+    _save_pt_checkpoint(get_model(params), params, path)
 
 
 def test_property_with_tensor_name(tmp_path: Path) -> None:
     """A two-component property named dipole keeps its labels and frame sum."""
-    path = tmp_path / "property.dp"
+    path = tmp_path / "property.pt"
     _save_readout(path, {"type": "property", "property_name": "dipole", "task_dim": 2})
     folder = tmp_path / "set.000"
     folder.mkdir()
@@ -132,7 +131,7 @@ def test_atomic_contributions(
     tmp_path: Path, fitting: dict, name: str, metric: str
 ) -> None:
     """Frame labels retain their values and excluded centers contribute no errors."""
-    path = tmp_path / "model.dp"
+    path = tmp_path / "model.pt"
     _save_readout(path, fitting)
     coord = np.array([[0.0, 0, 0], [1.0, 0, 0]])
     types = np.array([0, 1])
@@ -190,7 +189,7 @@ def test_tensor_without_contributing_types(
     tmp_path: Path, kind: str, label: str, width: int
 ) -> None:
     """An empty atomic selection leaves a measured zero frame tensor valid."""
-    path = tmp_path / f"{kind}.dp"
+    path = tmp_path / f"{kind}.pt"
     _save_readout(path, {"type": kind}, excluded=(0, 1))
     folder = tmp_path / "set.000"
     folder.mkdir()
@@ -213,7 +212,7 @@ def test_mixed_dipole_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A batched tensor test follows each frame's selected atoms in input order."""
-    path = tmp_path / "dipole.dp"
+    path = tmp_path / "dipole.pt"
     _save_readout(path, {"type": "dipole", "numb_aparam": 1})
     dp = DeepEval(str(path), auto_batch_size=False)
     types = np.array([[1, 1, -1], [0, 0, 1], [0, 1, 0], [1, 0, -1]])

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Observed elements from PyTorch training through checkpoint and portable models."""
+"""Observed elements from PyTorch training through checkpoints and restored weights."""
 
 import json
 from copy import (
@@ -23,9 +23,6 @@ def test_observed_types(
 ) -> None:
     """Declared elements override model metadata but never bias validation."""
     torch = pytest.importorskip("torch")
-    from deepmd.dpmodel.serialization import (
-        save_dp_model,
-    )
     from deepmd.execution.bindings.factory import (
         get_model,
     )
@@ -95,8 +92,8 @@ def test_observed_types(
     with pytest.raises(ValueError, match=r"preset_out_bias.*elements .*Au"):
         cached.atomic_model.compute_or_load_out_stat([{"atype": np.array([[0, 2]])}])
 
-    save_dp_model("model.dp", serialize_from_file("model.ckpt.pt"))
-    with DeepPot("model.ckpt.pt") as pt, DeepPot("model.dp") as dp:
+    record = serialize_from_file("model.ckpt.pt")
+    with DeepPot("model.ckpt.pt") as pt, DeepPot(record) as dp:
         for model in (pt, dp):
             assert model.get_type_map() == ["O", "H", "Au"]
             definition = model.get_model_def_script()

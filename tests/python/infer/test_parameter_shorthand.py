@@ -12,16 +12,21 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
-from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.serialization import (
-    save_dp_model,
     serialize_model,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
 )
 from deepmd.infer import (
     DeepEval,
 )
 from deepmd.infer.frames import (
     standardize_fparam_aparam,
+)
+
+from ...cases.training.checkpoints import (
+    _save_pt_checkpoint,
 )
 
 _COORDS = np.array(
@@ -61,10 +66,6 @@ def _backend(
     dim_fparam: int = 2,
     dim_aparam: int = 1,
 ) -> DeepEval:
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-
     return DeepEval(
         get_model(_config(descriptor, dim_aparam=dim_aparam, dim_fparam=dim_fparam)),
         auto_batch_size=auto_batch_size,
@@ -72,26 +73,15 @@ def _backend(
     )
 
 
-@pytest.mark.parametrize("suffix", [".dp", ".pt"])
 def test_batch_views_and_parameter_order(
-    tmp_path: Path, suffix: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Slice shared views by frame and preserve both conditioning axes."""
     monkeypatch.delenv("DP_INFER_BATCH_SIZE", raising=False)
     params = _config("se_e2_a", dim_aparam=2)
-    path = str(tmp_path / f"model{suffix}")
-    if suffix == ".dp":
-        save_dp_model(path, serialize_model(get_reference_model(params)))
-    else:
-        from deepmd.execution.bindings.factory import (
-            get_model,
-        )
 
-        from ...cases.training.checkpoints import (
-            _save_pt_checkpoint,
-        )
-
-        _save_pt_checkpoint(get_model(params), params, path)
+    path = str(tmp_path / "model.pt")
+    _save_pt_checkpoint(get_model(params), params, path)
     atoms = len(_TYPES)
     inputs = _COORDS, np.tile(np.eye(3) * 10, (2, 1, 1)), _TYPES
     site = np.arange(atoms * 2, dtype=float).reshape(atoms, 2) / 10
@@ -161,46 +151,34 @@ def test_batch_views_and_parameter_order(
 
 
 def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
-    """Element indices belong to the loaded weights, independent of the script."""
+    """Element indices belong to the loaded weights, including after a checkpoint reload."""
     from deepmd.inspection import (
         inspect_model,
     )
 
     config = _config("dpa1", 0, 0)
-    path = str(tmp_path / "reordered.dp")
-    with DeepEval(get_reference_model(config)) as dp:
+    path = tmp_path / "reordered.pt"
+    with DeepEval(get_model(config)) as dp:
         original = dp.eval(_COORDS, None, _TYPES)[0]
         model = dp.get_model()
         model.change_type_map(["O", "Ni"])
-        with pytest.raises(ValueError, match="type map changed"):
-            dp.predict(_COORDS, None, _TYPES)
-        save_dp_model(path, serialize_model(model, config))
-    with DeepEval(path) as dp:
-        with patch("deepmd.dpmodel.serialization._read_variable") as read:
-            task = inspect_model(path, ["type-map"])["tasks"]["Default"]
-            assert task["type-map"] == dp.get_type_map() == ["O", "Ni"]
-            assert inspect_model(path)["tasks"]["Default"]["type_map"] == ["Ni", "O"]
-            read.assert_not_called()
-        observed = inspect_model(path, ["observed-type"])["tasks"]["Default"]
-        assert observed["observed-type"] == dp.get_observed_types()["observed_type"]
-        np.testing.assert_allclose(dp.eval(_COORDS, None, 1 - _TYPES)[0], original)
-
-    with _backend("dpa1", dim_aparam=0, dim_fparam=0) as dp:
-        dp.get_model().change_type_map(["O", "Ni"])
         for evaluate in (dp.predict, dp.eval_descriptor):
             with pytest.raises(ValueError, match="type map changed"):
                 evaluate(_COORDS, None, _TYPES)
         with pytest.raises(ValueError, match="type map changed"):
             dp.eval_typeebd()
+        _save_pt_checkpoint(model, {**config, "type_map": model.get_type_map()}, path)
+    with DeepEval(path) as dp:
+        task = inspect_model(path, ["type-map"])["tasks"]["Default"]
+        assert task["type-map"] == dp.get_type_map() == ["O", "Ni"]
+        observed = inspect_model(path, ["observed-type"])["tasks"]["Default"]
+        assert observed["observed-type"] == dp.get_observed_types()["observed_type"]
+        np.testing.assert_allclose(dp.eval(_COORDS, None, 1 - _TYPES)[0], original)
 
 
 @pytest.mark.parametrize("descriptor", ["se_e2_a", "dpa1"])
 def test_live_pair_exclusions_require_a_new_search(descriptor: str) -> None:
     """A search cannot restore discarded edges after exclusions change."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-
     config = _config(descriptor, 0, 0)
     config["pair_exclude_types"] = [(0, 1)]
     args = _COORDS, None, _TYPES
@@ -218,10 +196,6 @@ def test_live_pair_exclusions_require_a_new_search(descriptor: str) -> None:
 def test_live_charge_default_follows_descriptor() -> None:
     """Shared defaults follow in-place edits and explicit states remain independent."""
     import torch
-
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
 
     from ...cases.models.dpa3 import (
         deployment_config,
@@ -259,7 +233,7 @@ def test_integral_positions_preserve_fractional_inputs() -> None:
     """Integral positions leave cell vectors and conditioning values unrounded."""
     coords = _COORDS[:1].astype(np.int32)
     cells = np.eye(3) * 3.75
-    with DeepEval(get_reference_model(_config("se_e2_a"))) as evaluator:
+    with _backend("se_e2_a") as evaluator:
         params = {
             "output": ("energy", "atom_energy"),
             "fparam": _FPARAM,
@@ -276,10 +250,6 @@ def test_integral_positions_preserve_fractional_inputs() -> None:
 
 def test_live_frame_default_follows_loaded_weights() -> None:
     """Loading weights updates an open session without changing explicit inputs."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-
     config = _config("se_e2_a", dim_aparam=0)
     config["fitting_net"]["default_fparam"] = _FPARAM.tolist()
     args = _COORDS, None, _TYPES
@@ -302,10 +272,6 @@ def test_live_frame_default_follows_loaded_weights() -> None:
 
 def test_public_metadata_and_script_snapshots_are_isolated() -> None:
     """Mutating public metadata, script or observed types leaves the session intact."""
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-
     config = _config("se_e2_a", dim_aparam=0)
     config["fitting_net"]["default_fparam"] = _FPARAM.tolist()
     model = get_model(config)
@@ -333,10 +299,6 @@ def test_public_metadata_and_script_snapshots_are_isolated() -> None:
         actual = evaluator.predict(*args)
         for name, value in baseline.items():
             np.testing.assert_allclose(actual[name], value, rtol=0, atol=0)
-
-    with DeepEval(get_reference_model(config)) as reference:
-        reference.metadata["type_map"].reverse()
-        assert reference.get_type_map() == ["Ni", "O"]
 
 
 def test_eval_parameter_shorthand() -> None:
@@ -537,24 +499,17 @@ def test_host_staging_zero_copy_and_empty_parameters() -> None:
     np.testing.assert_array_equal(be_t.numpy(), be)
 
     nframes, natoms, _ = _COORDS.shape
-    with (
-        _backend("se_e2_a", dim_fparam=0, dim_aparam=0) as sea,
-        DeepEval(
-            get_reference_model(_config("se_e2_a", dim_aparam=0, dim_fparam=0)),
-            auto_batch_size=False,
-        ) as ref,
-    ):
-        for evaluator in (sea, ref):
-            with pytest.raises(ValueError, match="does not accept frame parameters"):
-                evaluator.predict(_COORDS, None, _TYPES, fparam=[], output="energy")
-            with pytest.raises(ValueError, match="does not accept atomic parameters"):
-                evaluator.predict(
-                    _COORDS,
-                    None,
-                    _TYPES,
-                    aparam=np.empty((nframes, natoms, 0)),
-                    output="energy",
-                )
+    with _backend("se_e2_a", dim_fparam=0, dim_aparam=0) as evaluator:
+        with pytest.raises(ValueError, match="does not accept frame parameters"):
+            evaluator.predict(_COORDS, None, _TYPES, fparam=[], output="energy")
+        with pytest.raises(ValueError, match="does not accept atomic parameters"):
+            evaluator.predict(
+                _COORDS,
+                None,
+                _TYPES,
+                aparam=np.empty((nframes, natoms, 0)),
+                output="energy",
+            )
 
     fp_zero, ap_zero = standardize_fparam_aparam(
         np.array([0.5], dtype=np.float32),

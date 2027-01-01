@@ -11,10 +11,6 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
-from deepmd.dpmodel.serialization import (
-    load_dp_model,
-    save_dp_model,
-)
 from deepmd.execution.bindings.atomic_model import (
     PairTabAtomicModel,
 )
@@ -99,10 +95,8 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
     restored = PairTabAtomicModel.deserialize(model.serialize()).to(DEVICE)
     torch.testing.assert_close(pair_energy(restored), 2 * expected, atol=2e-10, rtol=0)
 
-    # A single-precision coefficient buffer must remain portable through HDF5.
-    path = str(tmp_path / "pair.dp")
+    # Changing precision must preserve all coefficients through reconstruction.
     restored.float()
-    save_dp_model(path, {"model": restored.serialize()})
-    portable = PairTabAtomicModel.deserialize(load_dp_model(path)["model"]).to(DEVICE)
-    torch.testing.assert_close(portable.tab_data, restored.tab_data, rtol=0, atol=0)
-    torch.testing.assert_close(portable.tab_info, restored.tab_info, rtol=0, atol=0)
+    encoded = PairTabAtomicModel.deserialize(restored.serialize()).to(DEVICE)
+    torch.testing.assert_close(encoded.tab_data, restored.tab_data, rtol=0, atol=0)
+    torch.testing.assert_close(encoded.tab_info, restored.tab_info, rtol=0, atol=0)

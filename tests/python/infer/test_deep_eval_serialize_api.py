@@ -1,24 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Public evaluation of live and serialized NumPy models."""
-
-from pathlib import (
-    Path,
-)
+"""Output selection for an independently registered model."""
 
 import numpy as np
 import pytest
 
-from deepmd.config.factory import (
+from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.dpmodel.model.base_model import (
+from deepmd.execution.bindings.models import (
     BaseModel,
-)
-from deepmd.dpmodel.model.dp_model import (
     DPModel,
-)
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
 )
 from deepmd.infer import (
     DeepEval,
@@ -33,14 +24,11 @@ from ..support.stat_file import (
 )
 
 
-def test_registered_model_output_type(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_registered_model_output_type(monkeypatch: pytest.MonkeyPatch) -> None:
     """A registered model can recover its physical output from the fitted fields."""
     model = get_model(energy_model_params())
     sample = energy_stat_sample()[0]
     args = (sample["coord"], None, sample["atype"])
-    path = tmp_path / "custom.dp"
     with DeepEval(model) as live:
         assert isinstance(live, DeepPot)
         assert live.get_model_def_script() == {}
@@ -50,12 +38,12 @@ def test_registered_model_output_type(
             fparam=sample["fparam"],
             aparam=sample["aparam"],
         )[0]
-        save_dp_model(str(path), {"model": {**live.serialize(), "type": "custom"}})
+        record = {"model": {**live.serialize(), "type": "custom"}}
 
     # The generic model derives the physical quantity from its fitting outputs.
     monkeypatch.setattr(BaseModel, "_plugins", BaseModel._plugins.copy())
     BaseModel.register("custom")(DPModel)
-    with DeepEval(path) as evaluator:
+    with DeepEval(record) as evaluator:
         assert isinstance(evaluator, DeepPot)
         energy, _, _, atomic, _ = evaluator.eval(
             *args,

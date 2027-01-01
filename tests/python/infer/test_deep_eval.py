@@ -279,12 +279,6 @@ def test_output_capabilities_and_atomic_shorthand(
     sea: EnergyArchive, tmp_path: Path
 ) -> None:
     """Validate expanded request fields against actual session capabilities."""
-    from deepmd.dpmodel.serialization import (
-        deserialize_model,
-        load_dp_model,
-        save_dp_model,
-    )
-
     coords, cells, types = _five_atoms()
     ref = sea.model(
         torch.as_tensor(coords, device=DEVICE).requires_grad_(),
@@ -334,53 +328,6 @@ def test_output_capabilities_and_atomic_shorthand(
             atol=1e-10,
         )
         _assert_energy_outputs(dp.eval(coords, cells, types), ref, atomic=False)
-
-    portable_path = tmp_path / "portable.dp"
-    save_dp_model(str(portable_path), {"model": sea.model.serialize()})
-    for source in (portable_path, deserialize_model(load_dp_model(str(portable_path)))):
-        with DeepPot(source) as dp:
-            assert dp.available_outputs == frozenset({"atom_energy", "energy", "mask"})
-            dp.require_outputs(("energy", "atom_energy"))
-            with mock.patch.object(
-                dp.session, "_eval_model", wraps=dp.session._eval_model
-            ) as evaluate:
-                for call in (
-                    lambda: dp.require_outputs(("energy", "force", "virial")),
-                    lambda: dp.predict(coords, cells, types, output="force"),
-                    lambda: dp.predict(coords, cells, types, output="virial"),
-                    lambda: dp.predict(coords, cells, types, output="atom_virial"),
-                    lambda: dp.predict(
-                        coords, cells, types, output=("energy", "force")
-                    ),
-                ):
-                    with pytest.raises(NotImplementedError, match="NumPy reference"):
-                        call()
-                evaluate.assert_not_called()
-
-            named = dp.predict(coords, cells, types, output=("energy", "atom_energy"))
-            for key in ("energy", "atom_energy"):
-                np.testing.assert_allclose(
-                    named[key],
-                    ref[key].detach().cpu().numpy(),
-                    rtol=1e-10,
-                    atol=1e-10,
-                )
-            # Legacy shorthand retains documented NaN placeholders for derivatives.
-            energy, force, virial, atom_energy, atom_virial = dp.eval(
-                coords, cells, types, atomic=True
-            )
-            np.testing.assert_allclose(
-                energy, ref["energy"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-            )
-            np.testing.assert_allclose(
-                atom_energy,
-                ref["atom_energy"].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-            )
-            assert np.isnan(force).all()
-            assert np.isnan(virial).all()
-            assert np.isnan(atom_virial).all()
 
     with DeepPot(sea.model) as live:
         assert {

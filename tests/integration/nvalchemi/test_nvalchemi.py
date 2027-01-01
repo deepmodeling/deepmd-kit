@@ -53,9 +53,6 @@ from nvalchemi.neighbors import (
     compute_neighbors,
 )
 
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -239,14 +236,19 @@ def _check_device_round_trip(
 
 
 def test_live_models(tmp_path: Path) -> None:
-    """Portable and exported weights preserve the live model's derivatives."""
+    """Checkpoint and exported weights preserve the live model's derivatives."""
     config = copy.deepcopy(SMALL_DPA1_CONFIG)
     config["pair_exclude_types"] = [[1, 1]]
     model = get_model(copy.deepcopy(config)).eval()
     data = serialize_model(model, config)
     data["min_nbor_dist"] = 0.695
-    portable = tmp_path / "graph.dp"
-    save_dp_model(str(portable), data)
+    from ...cases.training.checkpoints import (
+        _save_pt_checkpoint,
+    )
+
+    checkpoint = tmp_path / "graph.pt"
+    model.min_nbor_dist = data["min_nbor_dist"]
+    _save_pt_checkpoint(model, config, checkpoint)
     pte = tmp_path / "model.pte"
     export_model_record(str(pte), data, lower_kind="graph", with_comm=False)
     with torch.inference_mode():
@@ -268,7 +270,7 @@ def test_live_models(tmp_path: Path) -> None:
             torch.testing.assert_close(live(batch)["stress"], expected["stress"])
         _check_device_round_trip(live, expected)
 
-    for source in (portable, pte):
+    for source in (checkpoint, pte):
         with torch.inference_mode():
             wrapper = DeePMDModelWrapper(source, device="cpu", compute_stress=True)
         with wrapper:
@@ -845,17 +847,9 @@ def test_unsupported_model_sources(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="Identity"):
         DeePMDModelWrapper(torch.nn.Identity())
     live = get_model(copy.deepcopy(SMALL_DPA1_CONFIG))
-    portable = tmp_path / "bounded.dp"
-    save_dp_model(
-        str(portable),
-        {
-            "model": live.serialize(),
-            "lower_input_kind": "graph",
-            "bounded_neighbors": True,
-        },
-    )
+    live.restore_neighborhood(True)
     with pytest.raises(NotImplementedError, match="full neighborhood"):
-        DeePMDModelWrapper(portable, freeze=True)
+        DeePMDModelWrapper(live, freeze=True)
 
 
 def test_stress_and_periodic_cell() -> None:

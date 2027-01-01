@@ -2,32 +2,26 @@
 from copy import (
     deepcopy,
 )
-from pathlib import (
-    Path,
-)
 from unittest.mock import (
     Mock,
 )
 
-import h5py
 import ml_dtypes
 import numpy as np
 import pytest
-from yaml.representer import (
-    RepresenterError,
-)
 
 from deepmd.dpmodel.serialization import (
     bounded_neighbors,
-    load_dp_model,
     read_saved_min_nbor_dist,
     record_to_array,
-    save_dp_model,
+)
+from deepmd.execution.programs.archive import (
+    archive_extra_files,
+    decode_model_record,
 )
 
 
-@pytest.mark.parametrize("suffix", [".yaml", ".dp", ".yml"])
-def test_portable_weights(tmp_path: Path, suffix: str) -> None:
+def test_archived_weights() -> None:
     """Save nested model arrays without training state or input mutation.
 
     Empty rows lose trailing dimensions in a plain nested list. The record
@@ -50,12 +44,9 @@ def test_portable_weights(tmp_path: Path, suffix: str) -> None:
         "training": {"optimizer": {"momentum": np.ones_like(weights)}},
     }
     expected = deepcopy(data)
-    path = tmp_path / f"model{suffix}"
-    save_dp_model(str(path), data)
-    restored = load_dp_model(str(path))
-
+    files, _ = archive_extra_files(data, {})
+    restored = decode_model_record(files["model.json"])
     assert "training" not in restored
-    assert "software" in restored and "version" in restored
     np.testing.assert_equal(data, expected)
     assert data["model"]["layers"][0]["@variables"]["weights"] is weights
     assert restored["model"]["metadata"] == expected["model"]["metadata"]
@@ -66,36 +57,6 @@ def test_portable_weights(tmp_path: Path, suffix: str) -> None:
         assert variables[name].dtype == array.dtype, name
         np.testing.assert_array_equal(variables[name], array)
 
-    original = path.read_bytes()
-    with pytest.raises((TypeError, RepresenterError)):
-        save_dp_model(str(path), {"model": {"invalid": object()}})
-    assert path.read_bytes() == original
-
-
-def test_save_dp_model_accepts_hdf5_dataset_without_mutation(tmp_path: Path) -> None:
-    """Native saving must preserve non-copyable HDF5 variable objects."""
-    values = np.arange(6, dtype=np.float64).reshape(2, 3)
-    with h5py.File(tmp_path / "variables.h5", "w") as variable_file:
-        weights = variable_file.create_dataset("weights", data=values)
-        variables = {"weights": weights}
-        layer = {"@variables": variables}
-        layers = [layer]
-        model_dict = {"model": {"layers": layers}}
-
-        output = tmp_path / "model.dp"
-        save_dp_model(str(output), model_dict)
-
-        assert model_dict["model"]["layers"] is layers
-        assert layers[0] is layer
-        assert layer["@variables"] is variables
-        assert variables["weights"] is weights
-        np.testing.assert_equal(weights[()], values)
-
-    loaded_model = load_dp_model(str(output))
-    np.testing.assert_equal(
-        loaded_model["model"]["layers"][0]["@variables"]["weights"], values
-    )
-
 
 @pytest.mark.parametrize(
     ("stored_lower_kind", "bounded"),
@@ -103,24 +64,17 @@ def test_save_dp_model_accepts_hdf5_dataset_without_mutation(tmp_path: Path) -> 
         (None, None),
         ("auto", None),
         ("graph", False),
-        ("edge_vec", False),
         ("nlist", True),
     ],
 )
-def test_portable_neighborhood(
-    tmp_path: Path, stored_lower_kind: str | None, bounded: bool | None
+def test_record_neighborhood(
+    stored_lower_kind: str | None, bounded: bool | None
 ) -> None:
     """Unbound records preserve defaults and edge records use full graphs."""
     data: dict = {"model": {}}
     if stored_lower_kind is not None:
         data["lower_input_kind"] = stored_lower_kind
-    model_file = tmp_path / "model.dp"
-    save_dp_model(str(model_file), data)
-
-    record = load_dp_model(str(model_file))
-    assert bounded_neighbors(record) is bounded
-    if stored_lower_kind == "edge_vec":
-        assert record["lower_input_kind"] == "graph"
+    assert bounded_neighbors(data) is bounded
 
 
 def test_read_saved_min_nbor_dist() -> None:

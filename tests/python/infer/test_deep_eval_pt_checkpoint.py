@@ -21,9 +21,6 @@ from deepmd.config.presets import (
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -38,9 +35,6 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.export.checkpoint import (
     export_checkpoint,
-)
-from deepmd.export.serialization import (
-    serialize_from_file,
 )
 from deepmd.infer import (
     DeepEval,
@@ -105,13 +99,6 @@ def test_pt_expt_hybrid_predictions(tmp_path: Path) -> None:
     force[:, 0, 0] = -force[:, 1, 0]
     virial = np.zeros((len(distances), 9))
     virial[:, 0] = np.asarray(distances) * force[:, 1, 0]
-    portable = tmp_path / "hybrid.dp"
-    save_dp_model(str(portable), serialize_from_file(str(checkpoint)))
-    with DeepPot(portable, auto_batch_size=False) as potential:
-        reference = potential.predict(coordinates, None, [0, 1], output="energy")
-        np.testing.assert_allclose(
-            reference["energy"], energy[:, None], rtol=1e-11, atol=1e-11
-        )
     for path in (checkpoint, compiled):
         with DeepPot(path, auto_batch_size=False, nlist_backend="native") as potential:
             actual = potential.eval(coordinates, None, [0, 1])

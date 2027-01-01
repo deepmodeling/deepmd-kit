@@ -16,10 +16,6 @@ import torch
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
-from deepmd.dpmodel.serialization import (
-    load_dp_model,
-    save_dp_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -49,7 +45,7 @@ from ...cases.models.dpa4 import (
 )
 
 
-def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
+def test_checkpoint_export(tmp_path: Path) -> None:
     """Preserve the model definition, neighbor statistic and physical outputs."""
     from deepmd.execution.bindings.state import (
         ModelState,
@@ -66,15 +62,14 @@ def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
     model.min_nbor_dist = 0.625
     model.atomic_model.out_bias.fill_(1.75)
     source = tmp_path / "source.pt"
-    portable = tmp_path / "model.dp"
     target = tmp_path / "target.pte"
     wrapper = ModelState(model, model_params=params)
     torch.save({"model": wrapper.state_dict()}, source)
 
     with mock.patch("torch.load", wraps=torch.load) as read:
-        save_dp_model(str(portable), serialize_from_file(str(source)))
+        weights = serialize_from_file(str(source))
     read.assert_called_once_with(str(source), map_location="cpu", weights_only=True)
-    export_model_record(str(target), load_dp_model(str(portable)))
+    export_model_record(str(target), weights)
     record = serialize_from_file(str(target))
     assert record["model_def_script"] == params
     assert record["min_nbor_dist"] == 0.625
@@ -110,10 +105,8 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     descriptor_variables["davg"] = np.full_like(descriptor_variables["davg"], 0.01)
     # An excluded nearest neighbor leaves the surviving pair in a later slot.
     descriptor_variables["davg"][:, 0, :] *= 2
-    source_model = tmp_path / "model.dp"
     converted_model = tmp_path / "model.pt2"
-    save_dp_model(str(source_model), data)
-    export_model_record(str(converted_model), load_dp_model(str(source_model)))
+    export_model_record(str(converted_model), data)
     meta = read_archive(str(converted_model)).metadata
     assert meta["lower_input_kind"] == "graph"
     assert meta["bounded_neighbors"] is True
@@ -135,7 +128,7 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
         dtype=np.float64,
     )[order]
     atype = np.array([0, 1, 0, 1], dtype=np.int32)[order]
-    reference = EnergyModel.deserialize(load_dp_model(str(source_model))["model"])
+    reference = EnergyModel.deserialize(data["model"])
     expected_energy = atomic_energy_reference(reference, coord, atype, None)[
         "energy_redu"
     ]
@@ -167,8 +160,8 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     )
 
 
-def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
-    """An FP32 DPA4 checkpoint retains all neighbors through a portable record."""
+def test_dpa4_export_preserves_graph(tmp_path: Path) -> None:
+    """An FP32 DPA4 checkpoint retains all neighbors through export."""
     from deepmd.infer import (
         DeepPot,
     )
@@ -181,16 +174,12 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
     config["descriptor"].update(precision="float32", sel=1)
     config["fitting_net"]["precision"] = "float32"
     source_model = _write_checkpoint(tmp_path / "model.pt", config)
-    intermediate_model = tmp_path / "model.dp"
     converted_model = tmp_path / "model.pte"
 
     source_data = serialize_from_file(str(source_model))
     assert source_data["lower_input_kind"] == "graph"
 
-    save_dp_model(str(intermediate_model), source_data)
-    assert load_dp_model(str(intermediate_model))["lower_input_kind"] == "graph"
-
-    export_model_record(str(converted_model), load_dp_model(str(intermediate_model)))
+    export_model_record(str(converted_model), source_data)
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
     assert converted_data["bounded_neighbors"] is False
@@ -214,7 +203,7 @@ def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("descriptor", ["dpa1", "dpa4"])
 def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
-    """An unmarked portable model uses its limits unless it needs every neighbor."""
+    """An unmarked model uses its limits unless it needs every neighbor."""
     from deepmd.infer import (
         DeepProperty,
     )
@@ -238,11 +227,8 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
         model.atomic_model.descriptor = message_sensitive_descriptor(
             model.get_descriptor()
         )
-    source_model = tmp_path / "property.dp"
     converted_model = tmp_path / "property.pte"
-    save_dp_model(str(source_model), {"model": model.serialize()})
-
-    source = load_dp_model(str(source_model))
+    source = {"model": model.serialize()}
     export_model_record(str(converted_model), source)
     record = serialize_from_file(str(converted_model))
     bounded = descriptor == "dpa1"
@@ -257,7 +243,7 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     isolated = model(torch.from_numpy(coord * 20), torch.from_numpy(atype))
     for name in ("property", "atom_property"):
         assert not torch.allclose(expected[name], isolated[name])
-    for item in (str(source_model), source, str(converted_model)):
+    for item in (source, str(converted_model)):
         with DeepProperty(item) as evaluator:
             actual = evaluator.eval(coord, None, atype[0], atomic=True)
         for result, key in zip(actual, ("property", "atom_property"), strict=True):
@@ -283,10 +269,8 @@ def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
     snapshot = resolve_export("native_spin.pt2", data, "auto")
     assert snapshot.lower_kind == "graph"
     assert snapshot.model.get_sel() == [1]
-    source_model = tmp_path / "native_spin.dp"
     converted_model = tmp_path / "native_spin.pte"
-    save_dp_model(str(source_model), data)
-    export_model_record(str(converted_model), load_dp_model(str(source_model)))
+    export_model_record(str(converted_model), data)
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
     assert converted_data["bounded_neighbors"] is False

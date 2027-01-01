@@ -17,9 +17,6 @@ import pytest
 from deepmd.cli.main import (
     main,
 )
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -151,7 +148,9 @@ def test_scan_protects_coordinates(
     monkeypatch.chdir(pair_script.parent)
     config = copy.deepcopy(SMALL_DPA1_CONFIG)
     config["descriptor"]["tebd_input_mode"] = "strip"
-    save_dp_model("model.dp", {"model": get_model(config).serialize()})
+    serialization.export_model_record(
+        "model.pte", serialize_model(get_model(config), config)
+    )
     coordinates = Path(system) / "set.000/coord.npy"
     original = coordinates.read_bytes()
     with pytest.raises(ValueError, match="conflicts with input"):
@@ -159,7 +158,7 @@ def test_scan_protects_coordinates(
             [
                 "compress",
                 "-i",
-                "model.dp",
+                "model.pte",
                 "-t",
                 str(pair_script),
                 "-l",

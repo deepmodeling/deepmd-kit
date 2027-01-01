@@ -2,9 +2,6 @@
 """Analytical bridging, energy calibration and portable model records."""
 
 import copy
-from pathlib import (
-    Path,
-)
 
 import numpy as np
 import pytest
@@ -57,10 +54,9 @@ def test_single_precision_bridge() -> None:
     assert restored.potential.pair_table.dtype == np.float32
 
 
-def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
-    """Check the analytical energy against all open-boundary pairs and reload .dp."""
+def test_bridged_energies_and_model_records() -> None:
+    """Check the analytical energy against all open-boundary pairs and restored weights."""
     from deepmd.dpmodel.serialization import (
-        save_dp_model,
         serialize_model,
     )
     from deepmd.infer import (
@@ -127,9 +123,7 @@ def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
         model(coord, atype, box=box)["energy"], periodic["energy"]
     )
 
-    path = str(tmp_path / "bridged.dp")
-    save_dp_model(path, serialize_model(model))
-    with DeepPot(path) as potential:
+    with DeepPot(serialize_model(model)) as potential:
         total, _, _, atomic_energy, _ = potential.eval(
             coord, box, atype[0], atomic=True
         )

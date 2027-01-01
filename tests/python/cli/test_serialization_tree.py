@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Inspect a portable model without loading the training backend."""
+"""Serialization tree structure and deployment declarations."""
 
 import json
 import textwrap
@@ -14,13 +14,12 @@ import pytest
 from deepmd.cli.main import (
     main,
 )
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
+from deepmd.inspection import (
+    Node,
 )
 
 
-@pytest.mark.usefixtures("isolated_logging")
-def test_serialization_tree(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_serialization_tree() -> None:
     layer = {
         "activation_function": "tanh",
         "resnet": True,
@@ -31,11 +30,7 @@ def test_serialization_tree(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         some_class some_type (size=18)
         └──layers -> ListNode (size=18)
            └──0, 1 -> Node (size=9)""")
-    path = str(tmp_path / "model.dp")
-    save_dp_model(path, {"model": model})
-    main(["show", path, "serialization-tree", "--json"])
-    report = json.loads(capsys.readouterr().out)
-    assert report["tasks"]["Default"]["serialization-tree"] == expected
+    assert str(Node.deserialize(model)) == expected
 
 
 @pytest.mark.usefixtures("isolated_logging")

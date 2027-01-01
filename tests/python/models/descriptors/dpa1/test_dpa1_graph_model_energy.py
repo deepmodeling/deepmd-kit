@@ -5,10 +5,6 @@ For attention-free models the two routes agree when all neighbors fit in
 the selection. A binding selection distinguishes their inference semantics.
 """
 
-from pathlib import (
-    Path,
-)
-
 import numpy as np
 import pytest
 
@@ -25,7 +21,6 @@ from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.serialization import (
-    save_dp_model,
     serialize_model,
 )
 from deepmd.infer import (
@@ -105,7 +100,7 @@ def test_virtual_atom_masked() -> None:
     np.testing.assert_array_equal(graph["mask"], [[1, 1, 0, 1, 1, 1]])
 
 
-def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
+def test_binding_sel_preserves_neighbor_selection() -> None:
     """The saved input kind and bounded_neighbors flag determine whether sel limits the neighborhood."""
     rng = np.random.default_rng(1)
     nloc = 14
@@ -135,12 +130,11 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
         ("bounded", {**portable, "bounded_neighbors": True}, bounded),
         ("full", portable, full),
     ):
-        path = str(tmp_path / f"{name}.dp")
-        save_dp_model(path, record)
-        energy, _, _, atomic_energy, _ = DeepPot(path).eval(
-            coord, box, atype[0], atomic=True
-        )
-        np.testing.assert_allclose(energy, expected["energy_redu"])
+        with DeepPot(record) as potential:
+            energy, _, _, atomic_energy, _ = potential.eval(
+                coord, box, atype[0], atomic=True
+            )
+        np.testing.assert_allclose(energy, expected["energy_redu"], err_msg=name)
         np.testing.assert_allclose(atomic_energy, expected["energy"])
 
 

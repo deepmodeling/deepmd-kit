@@ -1,17 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
-import tempfile
 import unittest
-from pathlib import (
-    Path,
-)
 
 import numpy as np
-import pytest
 
-from deepmd.cli.main import (
-    main,
-)
 from deepmd.config.factory import (
     get_model,
 )
@@ -32,11 +24,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.serialization import (
     deserialize_model,
-    load_dp_model,
-    save_dp_model,
-)
-from deepmd.export.compress import (
-    compress_file,
 )
 
 
@@ -170,8 +157,8 @@ class TestDPModelCompression(unittest.TestCase):
                     graph_value, expected[0], rtol=0.0, atol=1e-10
                 )
 
-    @pytest.mark.usefixtures("isolated_logging")
-    def test_dpmodel_compress_entrypoint(self) -> None:
+    def test_radial_model_compression(self) -> None:
+        """The saved radial statistic determines the domain of the tables."""
         model_data = {
             "type": "standard",
             "type_map": ["O", "H"],
@@ -198,37 +185,24 @@ class TestDPModelCompression(unittest.TestCase):
         model = get_model(model_data)
         expected_output = model.call(self.coord, self.atype)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            input_file = Path(tmpdir) / "model.dp"
-            output_file = Path(tmpdir) / "model-compressed.dp"
-            save_dp_model(
-                str(input_file),
-                {
-                    "model": model.serialize(),
-                    "model_def_script": model_data,
-                    "@variables": {"min_nbor_dist": np.array(1.0)},
-                },
+        source = deserialize_model(
+            {
+                "model": model.serialize(),
+                "model_def_script": model_data,
+                "@variables": {"min_nbor_dist": np.array(1.0)},
+            }
+        )
+        source.enable_compression()
+        descriptor = source.serialize()["descriptor"]
+        self.assertEqual(descriptor["@version"], 3)
+        self.assertIn("compress", descriptor)
+        self.assertEqual(source.get_min_nbor_dist(), 1.0)
+        actual_output = source.call(self.coord, self.atype)
+        self.assertEqual(actual_output.keys(), expected_output.keys())
+        for key, expected_value in expected_output.items():
+            np.testing.assert_allclose(
+                actual_output[key], expected_value, rtol=0.0, atol=1e-10
             )
-
-            prefix = str(input_file.with_suffix(""))
-            main(["compress", "-i", prefix, "-o", str(output_file.with_suffix(""))])
-            input_file.with_suffix(".pt2").touch()
-            with self.assertRaisesRegex(ValueError, "Ambiguous model prefix"):
-                main(["compress", "-i", prefix, "-o", str(output_file)])
-
-            compressed = load_dp_model(str(output_file))
-            descriptor = compressed["model"]["descriptor"]
-            self.assertEqual(descriptor["@version"], 3)
-            self.assertIn("compress", descriptor)
-            self.assertEqual(compressed["min_nbor_dist"], 1.0)
-
-            reloaded_model = deserialize_model(compressed)
-            actual_output = reloaded_model.call(self.coord, self.atype)
-            self.assertEqual(actual_output.keys(), expected_output.keys())
-            for key, expected_value in expected_output.items():
-                np.testing.assert_allclose(
-                    actual_output[key], expected_value, rtol=0.0, atol=1e-10
-                )
 
     def _attention_model(self, attn_layer: int) -> BaseModel:
         return get_model(
@@ -275,14 +249,9 @@ class TestDPModelCompression(unittest.TestCase):
         model.enable_compression()
         direct = model.call(self.coord, self.atype)
         np.testing.assert_array_equal(direct["energy"], full["energy_redu"])
-        with tempfile.TemporaryDirectory() as folder:
-            source = str(Path(folder) / "model.dp")
-            target = str(Path(folder) / "compressed.dp")
-            save_dp_model(source, record)
-            compress_file(source, target)
-            record = load_dp_model(target)
-            self.assertIn("compress", record["model"]["descriptor"])
-            restored = deserialize_model(record)
+        record["model"] = model.serialize()
+        self.assertIn("compress", record["model"]["descriptor"])
+        restored = deserialize_model(record)
         observed = restored.call(self.coord, self.atype)
         np.testing.assert_array_equal(observed["energy"], full["energy_redu"])
         # Changing the stored gates must affect full-neighborhood predictions.

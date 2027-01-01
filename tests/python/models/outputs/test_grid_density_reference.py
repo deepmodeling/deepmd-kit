@@ -16,9 +16,6 @@ import pytest
 from deepmd.data.array.reader import (
     DeepmdData,
 )
-from deepmd.dpmodel.serialization import (
-    save_dp_model,
-)
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
@@ -212,13 +209,13 @@ def test_excluded_grid(sample: GridSample, tmp_path: Path) -> None:
         assert not list(tmp_path.glob("detail.density.out.*"))
 
 
-@pytest.mark.parametrize("extension", ["dp", "pte", "pt2"])
+@pytest.mark.parametrize("extension", ["pt", "pte", "pt2"])
 def test_density_inference(
     sample: GridSample,
     tmp_path: Path,
     extension: str,
 ) -> None:
-    """Read portable and frozen weights and vary only the query geometry."""
+    """Read checkpoint and frozen weights and vary only the query geometry."""
     from deepmd.execution.bindings.records import (
         serialize_model,
     )
@@ -227,7 +224,6 @@ def test_density_inference(
     )
 
     model, inputs, labels = sample
-    record = serialize_model(model.eval(), RECORD["model"])
     coord, box, grid, atype = (
         inputs[k].cpu().numpy() for k in ("coord", "box", "grid", "atype")
     )
@@ -240,9 +236,15 @@ def test_density_inference(
     def check(value: np.ndarray, expected: list | np.ndarray) -> None:
         np.testing.assert_allclose(value, expected, atol=1e-11, rtol=0)
 
-    save = save_dp_model if extension == "dp" else export_model_record
     path = str(tmp_path / f"model.{extension}")
-    save(path, record)
+    if extension == "pt":
+        from ....cases.training.checkpoints import (
+            _save_pt_checkpoint,
+        )
+
+        _save_pt_checkpoint(model, RECORD["model"], path)
+    else:
+        export_model_record(path, serialize_model(model.eval(), RECORD["model"]))
     with DeepEval(path) as dp:
         assert isinstance(dp, DeepDensity)
         args = (coord, box, atype[0])
