@@ -80,7 +80,9 @@ class BorderPlan:
             communicator=torch.zeros(1, dtype=torch.int64, device="cpu"),
         )
 
-    def exchange(self, rows: torch.Tensor) -> torch.Tensor:
+    def exchange(
+        self, rows: torch.Tensor, *, accumulation_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         """Refresh halo features from their owners.
 
         The backward pass accumulates each halo gradient on its owner
@@ -91,6 +93,8 @@ class BorderPlan:
         rows
             Node feature with shape ``(N, W)``, float32 or float64, on the
             device of the send list.
+        accumulation_dtype
+            Optional precision for the local gather and its transpose.
 
         Returns
         -------
@@ -100,7 +104,10 @@ class BorderPlan:
         """
         ensure_border_exchange_registered()
         return torch.ops.deepmd.border_exchange(
-            rows, self.send_nodes, self.swaps, self.communicator
+            rows.to(dtype=accumulation_dtype),
+            self.send_nodes,
+            self.swaps,
+            self.communicator,
         )
 
 
@@ -195,9 +202,12 @@ class HostExchange:
     def owner_index(self) -> torch.Tensor:
         return self.tensors["owner_index"]
 
-    def exchange(self, rows: torch.Tensor, /) -> torch.Tensor:
+    def exchange(
+        self, rows: torch.Tensor, /, *, accumulation_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         """Refresh physical rows and preserve the isolated reference rows."""
         owners = self.owner_index
+        rows = rows.to(dtype=accumulation_dtype)
         mapped = rows.index_select(0, owners)
         if rows.shape[0] == owners.shape[0]:
             return mapped

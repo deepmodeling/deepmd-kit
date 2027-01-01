@@ -23,9 +23,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
 )
-from zipfile import (
-    BadZipFile,
-)
 
 import numpy as np
 from dpdata.periodic_table import (
@@ -38,6 +35,9 @@ from deepmd.files.identity import (
 )
 from deepmd.files.publication import (
     staged_directory,
+)
+from dpa_adapt.data.errors import (
+    require_dependency,
 )
 from dpa_adapt.data.labels import (
     METADATA,
@@ -88,9 +88,10 @@ def _table_rows(dataset: str | Path) -> Generator[Sequence[Any]]:
     """Read the original header and rows in order without renaming columns."""
     path = Path(dataset)
     if path.suffix.lower() in {".xlsx", ".xls"}:
-        from openpyxl import (
-            load_workbook,
-        )
+        with require_dependency("openpyxl", f"read workbook {path}"):
+            from openpyxl import (
+                load_workbook,
+            )
 
         with (
             path.open("rb") as stream,
@@ -104,14 +105,12 @@ def _table_rows(dataset: str | Path) -> Generator[Sequence[Any]]:
 
 def is_molecular_table(path: str | Path, smiles_col: str = "SMILES") -> bool:
     """Detect SMILES from the header without reading data rows."""
-    suffix = Path(path).suffix.lower()
-    if suffix not in {".csv", ".xlsx", ".xls"}:
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix not in {".csv", ".xlsx", ".xls"} or not path.is_file():
         return False
-    try:
-        with closing(_table_rows(path)) as rows:
-            columns = list(map(str, next(rows, ())))
-    except (ImportError, OSError, ValueError, csv.Error, BadZipFile):
-        return False
+    with closing(_table_rows(path)) as rows:
+        columns = list(map(str, next(rows, ())))
     if suffix == ".csv" and any(
         not col.strip() or not col.strip().isprintable() for col in columns
     ):

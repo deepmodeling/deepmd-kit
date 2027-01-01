@@ -9,6 +9,9 @@ from pathlib import (
 from unittest.mock import (
     patch,
 )
+from zipfile import (
+    BadZipFile,
+)
 
 import numpy as np
 import pytest
@@ -45,11 +48,26 @@ def test_invalid_csv_headers(tmp_path: Path, header: bytes) -> None:
     assert not is_molecular_table(table)
 
 
-def test_xlsx_without_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fmt", [None, "smiles"])
+def test_xlsx_without_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str | None
+) -> None:
     table = tmp_path / "data.xlsx"
     table.touch()
     monkeypatch.setitem(sys.modules, "openpyxl", None)
-    assert not is_molecular_table(table)
+    output = tmp_path / "out"
+    with pytest.raises(ModuleNotFoundError, match=r"deepmd-kit\[xlsx\]") as error:
+        convert(table, str(output), fmt=fmt)
+    assert error.value.name == "openpyxl"
+    assert not output.exists()
+
+
+def test_corrupt_workbook(tmp_path: Path) -> None:
+    pytest.importorskip("openpyxl")
+    table = tmp_path / "data.xlsx"
+    table.write_bytes(b"invalid workbook")
+    with pytest.raises(BadZipFile):
+        convert(table, str(tmp_path / "out"))
 
 
 def _write_xlsx(path: Path, rows: list[list]) -> None:

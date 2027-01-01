@@ -1595,6 +1595,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
         edge_cache = self._edge_geometry(
             graph,
+            exchange_sources=comm_dict is not None and self.has_message_passing(),
             type_ebed=type_ebed,
             edge_index=edge_index,
             edge_vec=edge_vec,
@@ -1728,13 +1729,19 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         graph: NeighborGraph,
         *,
         edge_vec: Array,
+        exchange_sources: bool,
         functions: DPA4Functions = ARRAY_FUNCTIONS,
         **kwargs: Any,
     ) -> EdgeCache:
         """Construct edge geometry with dense rotations for local-frame messages."""
         if functions.geometry is not None:
             return functions.geometry(
-                self, graph, edge_vec=edge_vec, functions=functions, **kwargs
+                self,
+                graph,
+                edge_vec=edge_vec,
+                functions=functions,
+                exchange_sources=exchange_sources,
+                **kwargs,
             )
         return _edge_cache_from_arrays(
             edge_vec=edge_vec,

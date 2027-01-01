@@ -27,6 +27,9 @@ from deepmd.files.identity import (
 from deepmd.files.publication import (
     staged_file_path,
 )
+from dpa_adapt.data.errors import (
+    require_dependency,
+)
 from dpa_adapt.data.labels import (
     column_units,
     validate_fparam_dim,
@@ -68,9 +71,10 @@ from dpa_adapt.regression.rows import (
 
 def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipeline:
     """Scale pooled features and fit one estimator per output or a joint MLP."""
-    from sklearn.pipeline import (
-        make_pipeline,
-    )
+    with require_dependency("sklearn", "build a fixed-feature regressor"):
+        from sklearn.pipeline import (
+            make_pipeline,
+        )
     from sklearn.preprocessing import (
         StandardScaler,
     )
@@ -231,7 +235,8 @@ class FittedRegressor:
         import torch
 
         validate_predictor_path(path)
-        bundle = torch.load(path, map_location="cpu", weights_only=False)
+        with require_dependency("sklearn", f"load regressor {path}"):
+            bundle = torch.load(path, map_location="cpu", weights_only=False)
         if not isinstance(bundle, dict) or bundle.get("format_version") != 2:
             raise ValueError("Expected a version 2 dpa_adapt predictor bundle.")
         targets = target_names(bundle["targets"]) if bundle["targets"] else ()

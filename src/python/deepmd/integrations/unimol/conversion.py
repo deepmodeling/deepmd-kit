@@ -64,9 +64,17 @@ def _conformers(
     for index, coord in enumerate(record["coordinates"]):
         yield index, np.asarray(coord, dtype=np.float32)
     if add_2d_conformer:
-        from rdkit import (
-            Chem,
-        )
+        try:
+            from rdkit import (
+                Chem,
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name != "rdkit":
+                raise
+            raise ModuleNotFoundError(
+                "Install 'deepmd-kit[rdkit]' to append a 2D Uni-Mol conformer.",
+                name=exc.name,
+            ) from exc
         from rdkit.Chem import (
             AllChem,
         )

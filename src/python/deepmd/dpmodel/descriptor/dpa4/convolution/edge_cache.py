@@ -109,6 +109,12 @@ class EdgeCache:
     destination_message
         Destination features with shape (N, D, C_wide) for a two-source
         convolution.
+    source_message
+        Exchanged source features with shape (N, D, C_wide). The local
+        node features remain available for destination products.
+    attention
+        Local scalar view, local query and exchanged key. The exchanged
+        tensors keep their accumulation precision until the edge gather.
     accumulation_dtype
         Precision of the input displacements, promoted to at least the
         geometry compute precision. Standalone caches without a displacement
@@ -132,9 +138,20 @@ class EdgeCache:
     edge_quat: Any = None
     edge_mask: Any = None
     destination_message: Any = None
+    source_message: Any = None
+    attention: tuple[Any, Any, Any] | None = None
     wigner_runs: dict[int, Any] | None = field(default_factory=dict)
     accumulation_dtype: Any = None
     cutoff_geometry: tuple[Any, Any] | None = None
+
+    def source_rows(self, local: Any) -> Any:
+        """Gather source values before converting back to message precision."""
+        values = local if self.source_message is None else self.source_message
+        return node_rows(values, self.src, self.accumulation_dtype, local.dtype)
+
+    def attention_scalars(self, local: Any) -> Any:
+        """Return the common view used by attention and the output gate."""
+        return local[:, 0, :] if self.attention is None else self.attention[0]
 
 
 def sum_to_nodes(values: Any, indices: Any, count: int, dtype: Any) -> Any:
@@ -146,7 +163,7 @@ def sum_to_nodes(values: Any, indices: Any, count: int, dtype: Any) -> Any:
     return xp.astype(sums, values.dtype, copy=False)
 
 
-def node_rows(values: Any, indices: Any, dtype: Any) -> Any:
+def node_rows(values: Any, indices: Any, dtype: Any, output_dtype: Any = None) -> Any:
     """Gather edges with the same accumulation precision in the adjoint.
 
     A node can supply several edges. Casting before the gather makes the
@@ -155,7 +172,8 @@ def node_rows(values: Any, indices: Any, dtype: Any) -> Any:
     xp = array_api_compat.array_namespace(values)
     dtype = values.dtype if dtype is None else dtype
     rows = xp_take_rows(xp.astype(values, dtype, copy=False), indices)
-    return xp.astype(rows, values.dtype, copy=False)
+    output_dtype = values.dtype if output_dtype is None else output_dtype
+    return xp.astype(rows, output_dtype, copy=False)
 
 
 def clamped_edge_geometry(

@@ -70,6 +70,28 @@ class _Exchange(torch.autograd.Function):
         return _Exchange.apply(gradient, ctx.transpose, ctx.transfer), None, None
 
 
+def _exchange_features(
+    rows: torch.Tensor,
+    transfer: Callable[[torch.Tensor], torch.Tensor],
+    transpose: Callable[[torch.Tensor], torch.Tensor],
+    accumulation_dtype: torch.dtype | None,
+) -> torch.Tensor:
+    """Read physical rows once and round only the completed owner's adjoint."""
+    dtype = rows.dtype
+    if accumulation_dtype is None or accumulation_dtype == dtype:
+        return _Exchange.apply(rows, transfer, transpose)
+
+    # The transpose includes the local contribution. Casting the remote
+    # partial sum alone would round it before adding the local rows.
+    def read(values: torch.Tensor) -> torch.Tensor:
+        return transfer(values).to(accumulation_dtype)
+
+    def add(partials: torch.Tensor) -> torch.Tensor:
+        return transpose(partials).to(dtype)
+
+    return _Exchange.apply(rows, read, add)
+
+
 def read_rows(owned: torch.Tensor, route: Route) -> torch.Tensor:
     """Project features with shape (O, D) to the R requested rows.
 
@@ -189,12 +211,27 @@ class FeatureExchange:
             sums.append(total)
         return torch.cat(sums)
 
-    def exchange(self, rows: torch.Tensor, /) -> torch.Tensor:
+    def read_physical(self, rows: torch.Tensor) -> torch.Tensor:
+        """Keep owned rows and fill the remaining physical rows in host order."""
         owners = rows[: self.owned]
-        copies = read_rows(owners, self.route)
+        copies = self.route.read_rows(owners)
         if copies.shape != (self.total - self.owned, rows.shape[1]):
             raise ValueError("Expected one feature row per atomic copy")
         return torch.cat((owners, copies, rows[self.total :]))
+
+    def add_physical(self, rows: torch.Tensor) -> torch.Tensor:
+        """Add local and remote contributions and clear the copy rows."""
+        copies = rows[self.owned : self.total]
+        received = self.route.add_to_owners(copies.contiguous())
+        owners = rows[: self.owned] + received
+        return torch.cat((owners, torch.zeros_like(copies), rows[self.total :]))
+
+    def exchange(
+        self, rows: torch.Tensor, /, *, accumulation_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        return _exchange_features(
+            rows, self.read_physical, self.add_physical, accumulation_dtype
+        )
 
 
 def exchange_rules(outputs: tuple[str, ...]) -> dict[str, str]:

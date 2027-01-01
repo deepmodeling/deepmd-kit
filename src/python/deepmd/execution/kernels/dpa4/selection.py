@@ -580,6 +580,7 @@ class Geometry:
         *,
         edge_vec: torch.Tensor,
         functions: DPA4Functions,
+        exchange_sources: bool = False,
         **kwargs: Any,
     ) -> EdgeCache:
         """Share packed rotations only when all consumers accept them."""
@@ -594,6 +595,17 @@ class Geometry:
                 if fused and self.wigner is not None
                 else partial(descriptor.wigner_calc, functions=functions)
             )
+        elif descriptor._need_full_wigner and exchange_sources:
+            # Packed value kernels reduce source adjoints in feature precision.
+            # Wide displacements and autocast can require an explicit gather,
+            # which contracts the resulting edge values with dense rotations.
+            autocast = functions.autocast_dtype
+            if (
+                edge_vec.dtype == torch.float64
+                or torch.is_autocast_enabled("cuda")
+                or (autocast is not None and autocast(descriptor.training) is not None)
+            ):
+                wigner = partial(descriptor.wigner_calc, functions=functions)
         cache = _edge_cache_from_arrays(
             edge_vec=edge_vec,
             wigner_calc=wigner,

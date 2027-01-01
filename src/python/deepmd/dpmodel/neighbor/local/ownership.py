@@ -8,6 +8,7 @@ from dataclasses import (
     dataclass,
 )
 from typing import (
+    Any,
     Protocol,
 )
 
@@ -21,8 +22,12 @@ from deepmd.atomistic.quantities import (
 class RowExchange(Protocol):
     """Refresh halo features with an adjoint that accumulates on their owners."""
 
-    def exchange(self, rows: Array, /) -> Array:
-        """Exchange a contiguous matrix of owned and halo features."""
+    def exchange(self, rows: Array, /, *, accumulation_dtype: Any = None) -> Array:
+        """Refresh contiguous rows, returning the precision of the owner sum.
+
+        Transport reads the original feature dtype. An optional wider result
+        keeps the transpose in that precision until all copies have returned.
+        """
         ...
 
 
@@ -53,14 +58,16 @@ class SiteExchange:
     physical: RowExchange
     pairs: Array
 
-    def exchange(self, rows: Array, /) -> Array:
+    def exchange(self, rows: Array, /, *, accumulation_dtype: Any = None) -> Array:
         """Exchange both sites together, leaving isolated reference rows local."""
         xp = array_api_compat.array_namespace(rows)
         # Keep an explicit atom axis even when a domain has no rows.
         paired = rows[self.pairs]
         shape = (self.pairs.shape[0], 2 * rows.shape[1])
-        received = self.physical.exchange(xp.reshape(paired, shape))
-        result = xp.astype(rows, rows.dtype, copy=True)
+        received = self.physical.exchange(
+            xp.reshape(paired, shape), accumulation_dtype=accumulation_dtype
+        )
+        result = xp.astype(rows, received.dtype, copy=True)
         result[self.pairs] = xp.reshape(received, paired.shape)
         return result
 

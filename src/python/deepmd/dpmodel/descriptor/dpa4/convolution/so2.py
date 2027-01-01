@@ -860,6 +860,38 @@ class SO2Convolution(Module):
         if self.adamw_attn_z_bias_raw is not None:
             self.adamw_attn_z_bias_raw[...] = inverse_softplus(float(mass))
 
+    def needs_refreshed_input(self) -> bool:
+        """Whether the convolution must observe the refreshed node rows.
+
+        Module hooks may mix rows or replace the observed convolution input
+        or its adjoint. They require the full refreshed input in call order.
+        """
+        layers = (self,)
+        if self.n_atten_head:
+            layers = (
+                self,
+                self.attn_qk_norm,
+                self.attn_q_proj,
+                self.attn_k_proj,
+                self.attn_output_gate_norm,
+            )
+        return any(
+            layer._forward_hooks
+            or layer._forward_pre_hooks
+            or layer._backward_hooks
+            or layer._backward_pre_hooks
+            for layer in layers
+        )
+
+    def source_key(self, scalars: Array) -> Array:
+        """Supply the model key to peers independently of local hooks.
+
+        Hooks act on the receiving convolution. Calling the two row equations
+        directly leaves their module hooks for that invocation only.
+        """
+        normalized = self.attn_qk_norm.call(self._attention_focus(scalars))
+        return self.attn_k_proj.call(normalized)
+
     def project_endpoints(
         self, features: Array, edge_cache: EdgeCache
     ) -> tuple[Array, EdgeCache]:
@@ -1025,7 +1057,7 @@ class SO2Convolution(Module):
             result = conv.attention(self, x, edge_cache, radial_feat, functions)
             if result is not None:
                 return result
-        x_l0_node = x[:, 0, :]
+        x_l0_node = edge_cache.attention_scalars(x)
         xp = array_api_compat.array_namespace(x)
         dst = edge_cache.dst
         n_node = x.shape[0]
@@ -1141,13 +1173,16 @@ class SO2Convolution(Module):
         n_edge = src.shape[0]
 
         # === Step 1. Query-key logits on the edges ===
-        q_node, k_node = self.attention_qk(x_l0_node)  # (N, Fa, Ca) each
+        if edge_cache.attention is None:
+            q_node, k_node = self.attention_qk(x_l0_node)
+        else:
+            _, q_node, k_node = edge_cache.attention
         q_edge = xp.reshape(
             node_rows(q_node, dst, edge_cache.accumulation_dtype),
             (n_edge, self.attn_n_focus, self.n_atten_head, self.head_dim),
         )  # (E, Fa, H, Ch), Ca = H * Ch
         k_edge = xp.reshape(
-            node_rows(k_node, src, edge_cache.accumulation_dtype),
+            node_rows(k_node, src, edge_cache.accumulation_dtype, q_node.dtype),
             (n_edge, self.attn_n_focus, self.n_atten_head, self.head_dim),
         )  # (E, Fa, H, Ch)
         attn_logits = xp.sum(q_edge * k_edge, axis=-1) * (
@@ -1317,7 +1352,7 @@ class SO2Convolution(Module):
         """Build a Cartesian product or per-degree radial scaling in the global basis."""
         xp = array_api_compat.array_namespace(x)
         n_edge = edge_cache.src.shape[0]
-        x_src = node_rows(x, edge_cache.src, edge_cache.accumulation_dtype)
+        x_src = edge_cache.source_rows(x)
         rad_feat = radial_feat
         if self.radial_hidden_proj is not None:
             rad_feat = self.radial_hidden_proj(radial_feat)
@@ -1516,7 +1551,7 @@ class SO2Convolution(Module):
             axis=1,
         )
         dtype = edge_cache.accumulation_dtype
-        x_src = node_rows(x, edge_cache.src, dtype)  # (E, D, C_wide)
+        x_src = edge_cache.source_rows(x)  # (E, D, C_wide)
         destination = destination_operand(self, edge_cache)
         if destination is not None:
             x_src = x_src + node_rows(destination, edge_cache.dst, dtype)

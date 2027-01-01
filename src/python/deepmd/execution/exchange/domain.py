@@ -24,6 +24,7 @@ from deepmd.execution.exchange.rows import (
     FeatureExchange,
     SingleDomain,
     _Exchange,
+    _exchange_features,
 )
 
 if TYPE_CHECKING:
@@ -43,15 +44,11 @@ _library = torch.library.Library("deepmd_domain", "FRAGMENT")
 
 
 def _read(rows: torch.Tensor) -> torch.Tensor:
-    return _active.get().exchange(rows)
+    return _active.get().read_physical(rows)
 
 
 def _add(rows: torch.Tensor) -> torch.Tensor:
-    current = _active.get()
-    owned = current.owned
-    copies = rows[owned:]
-    received = current.route.add_to_owners(copies.contiguous())
-    return torch.cat((rows[:owned] + received, torch.zeros_like(copies)))
+    return _active.get().add_physical(rows)
 
 
 def _frame_sum(rows: torch.Tensor) -> torch.Tensor:
@@ -155,10 +152,13 @@ class DomainProgram:
         padded = torch.nn.functional.pad(sources, (0, 0, 0, 2))
         return interaction(owned, padded, True)
 
-    def exchange(self, rows: torch.Tensor) -> torch.Tensor:
-        physical = _Exchange.apply(
+    def exchange(
+        self, rows: torch.Tensor, *, accumulation_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        physical = _exchange_features(
             rows[: self.total],
             torch.ops.deepmd_domain.read_rows.default,
             torch.ops.deepmd_domain.add_to_owners.default,
+            accumulation_dtype,
         )
-        return torch.cat((physical, rows[self.total :]))
+        return torch.cat((physical, rows[self.total :].to(physical.dtype)))

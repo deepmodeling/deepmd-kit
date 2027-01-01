@@ -303,6 +303,25 @@ def test_compact_readout_requires_mesh(target: execution.Target) -> None:
     assert execution.bind(model, _RESPONSE, target).kernel.charge is not None
 
 
+@pytest.mark.parametrize("dual_block", [False, True])
+def test_cpu_domain_descriptor(
+    monkeypatch: pytest.MonkeyPatch, dual_block: bool
+) -> None:
+    """Only a single local block can share the candidate descriptor across domains."""
+    config = _fused_config("les", periodic=False, dual_block=dual_block)
+    model = build(config).cpu().eval()
+    model.atomic_model.enable_compression(0.5)
+    request = execution.Request(("energy", "force", "virial"))
+    cpu = torch.device("cpu")
+    domain = execution.Target(cpu, "domain")
+    monkeypatch.setattr(frames, "operator_available", lambda name, **kwargs: True)
+    bound = execution.bind(model, request, domain)
+    candidates = execution.bind(model, request, execution.Target(cpu, "candidates"))
+    assert bound.kernel is None and bound.remote_sources
+    assert bound.operators == candidates.operators
+    assert ("dpa4c_graph_compress_backward" in bound.operators) is not dual_block
+
+
 def test_canonical_operator_requirements(
     target: execution.Target, monkeypatch: pytest.MonkeyPatch
 ) -> None:

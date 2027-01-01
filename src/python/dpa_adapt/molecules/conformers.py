@@ -21,6 +21,10 @@ from dpdata.periodic_table import (
     ELEMENTS,
 )
 
+from dpa_adapt.data.errors import (
+    require_dependency,
+)
+
 
 def read_mol_coords(path: str | Path) -> tuple[list[str], np.ndarray]:
     """Read elements and coordinates in angstrom from a V2000 MOL file."""
@@ -93,14 +97,10 @@ def _read_xyz_coords(path: str | Path) -> tuple[list[str], np.ndarray]:
 
 def _read_rdkit_coords(path: str | Path) -> tuple[list[str], np.ndarray]:
     structure_path = Path(path)
-    try:
+    with require_dependency("rdkit", f"read structure {structure_path}"):
         from rdkit import (
             Chem,
         )
-    except ImportError as exc:
-        raise ImportError(
-            "RDKit is required to read .sdf and .pdb files from mol_dir."
-        ) from exc
 
     suffix = structure_path.suffix.lower()
     if suffix == ".sdf":
@@ -154,15 +154,14 @@ class Conformer:
 
 def _molecule(smiles: str) -> tuple[Any, str] | None:
     """Parse a molecule once for both grouping and coordinate generation."""
-    try:
+    with require_dependency(
+        "rdkit",
+        "group or generate conformers by SMILES. "
+        "For existing MOL or XYZ files, supply group IDs without a SMILES column",
+    ):
         from rdkit import (
             Chem,
         )
-    except ImportError as exc:
-        raise ImportError(
-            "Install the rdkit extra to group or generate conformers by SMILES. "
-            "For existing MOL or XYZ files, supply group IDs without a SMILES column."
-        ) from exc
     mol = Chem.MolFromSmiles(smiles)
     if mol is None or not mol.GetNumAtoms():
         return None

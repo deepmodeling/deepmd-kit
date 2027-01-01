@@ -262,9 +262,11 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
     desc = learned.descriptor
     device = evaluate.target.device
     cuda = device.type == "cuda"
+    target_layout = evaluate.target.layout
+    cpu_domain = device.type == "cpu" and target_layout == "domain"
     magnetic = type(model) is NativeSpinEnergyModel
     if (
-        evaluate.target.layout not in ("padded", "candidates")
+        (target_layout not in ("padded", "candidates") and not cpu_domain)
         or type(model) not in (EnergyModel, LinearEnergyModel, NativeSpinEnergyModel)
         or type(atomic) not in (DPAtomicModel, LinearEnergyAtomicModel)
         or type(learned) is not DPAtomicModel
@@ -293,12 +295,15 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         operator_available(name, device=device) for name in _DESCRIPTOR
     ):
         bound = _bind_descriptor(evaluate)
+    # A single block reads copies as edge sources. The domain response owns
+    # remote charges, frame sums and the return of endpoint gradients.
+    if not cuda and target_layout != "padded":
+        return bound
     conditions = set(evaluate.frame_requirements.conditions)
     if evaluate.computation.fixed_charge_spin is not None:
         conditions.discard("charge_spin")
     if (
-        (evaluate.target.layout != "padded" and not cuda)
-        or request.features
+        request.features
         or not set(request.outputs)
         <= {"energy", "atom_energy", "force", "virial", "atom_virial", "force_mag"}
         or (atomic.has_long_range() and not cuda)

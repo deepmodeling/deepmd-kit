@@ -35,6 +35,7 @@ from dpa_adapt.cli.arguments import (
 )
 from dpa_adapt.data.errors import (
     DPADataError,
+    OptionalDependencyError,
 )
 from dpa_adapt.descriptors.extraction import (
     resolve_pretrained,
@@ -512,7 +513,7 @@ def main(args: Sequence[str] | None = None) -> None:
             status = _COMMANDS[getattr(options, "data_command", options.command)](
                 options
             )
-    except DPADataError as exc:
+    except (DPADataError, OptionalDependencyError) as exc:
         _LOG.error("%s", exc)
         sys.exit(1)
     sys.exit(status)

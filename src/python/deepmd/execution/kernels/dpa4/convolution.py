@@ -152,6 +152,16 @@ def mix_compact(
     return None
 
 
+def _kernel_source(local: torch.Tensor, edge_cache: EdgeCache) -> torch.Tensor | None:
+    """Fused gathers require a source and its adjoint in the same precision."""
+    source = edge_cache.source_message
+    if source is None:
+        return local
+    if source.dtype != local.dtype:
+        return None
+    return source.contiguous()
+
+
 @dataclass(frozen=True)
 class Convolution:
     """Selected message, rotation and attention operations for a single layout."""
@@ -237,7 +247,10 @@ class Convolution:
             layer, edge_cache.src
         ):
             return
-        if self.uses_cuda_convolution(layer):
+        if self.uses_cuda_convolution(layer) and (
+            edge_cache.source_message is None
+            or edge_cache.source_message.dtype == torch.float32
+        ):
             provider = self.cuda_conv_fn.runs
         elif edge_cache.D_full is None:
             provider = self.wigner_provider(layer)
@@ -254,8 +267,11 @@ class Convolution:
         radial_feat: torch.Tensor,
     ) -> torch.Tensor:
         """Fuse the complete edge convolution and output gate."""
-        scalars = x[:, 0, :]
-        query, key = layer.attention_qk(scalars)
+        if edge_cache.attention is None:
+            scalars = x[:, 0, :]
+            query, key = layer.attention_qk(scalars)
+        else:
+            scalars, query, key = edge_cache.attention
         gate = layer.attention_head_gate(scalars)
         out = self.cuda_conv_fn(x, edge_cache, radial_feat, query, key, gate)
         return out.to(dtype=get_xp_precision(torch, layer.precision))
@@ -270,7 +286,7 @@ class Convolution:
         functions: DPA4Functions,
     ) -> torch.Tensor:
         """Rotate and reduce local messages in destination CSR order."""
-        scalars = x[:, 0, :]
+        scalars = edge_cache.attention_scalars(x)
         local, radial = layer._local_message(
             x, edge_cache, radial_feat, functions=functions
         )
@@ -314,8 +330,13 @@ class Convolution:
         functions: DPA4Functions,
     ) -> torch.Tensor | None:
         if self._block_kernels_active(layer, x):
-            if self.uses_cuda_convolution(layer):
-                return self._forward_attention_cuda(layer, x, edge_cache, radial_feat)
+            if (
+                self.uses_cuda_convolution(layer)
+                and (source := _kernel_source(x, edge_cache)) is not None
+            ):
+                return self._forward_attention_cuda(
+                    layer, source, edge_cache, radial_feat
+                )
             aggregate = (
                 self.flash_atten_train_fn if layer.training else self.flash_atten_fn
             )
@@ -333,19 +354,19 @@ class Convolution:
         radial_feat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Select a value path with the derivatives required by the current mode."""
-        if self._block_kernels_active(layer, x):
-            if layer.training:
-                if self.cuda_value_train is not None:
-                    return self.cuda_value_train(x, edge_cache, radial_feat)
-            elif self.triton_value_path is not None:
-                return self.triton_value_path(
-                    x, edge_cache, radial_feat, self.inference_runs
-                )
-            elif self.cutile_value_path is not None:
-                return self.cutile_value_path(x, edge_cache, radial_feat)
-            elif self.cute_value_path is not None:
-                return self.cute_value_path(x, edge_cache, radial_feat)
-        return None
+        if not self._block_kernels_active(layer, x):
+            return None
+        if layer.training:
+            operation = self.cuda_value_train
+        else:
+            operation = (
+                self.triton_value_path or self.cutile_value_path or self.cute_value_path
+            )
+        if operation is None or (source := _kernel_source(x, edge_cache)) is None:
+            return None
+        if operation is self.triton_value_path:
+            return operation(source, edge_cache, radial_feat, self.inference_runs)
+        return operation(source, edge_cache, radial_feat)
 
     def rotate_mix(
         self,
@@ -355,7 +376,9 @@ class Convolution:
         radial_feat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         if self.triton_rotate_mix is not None and self.target.triton_active(layer, x):
-            u0, rad_feat = self.triton_rotate_mix(x, edge_cache, radial_feat)
+            if (source := _kernel_source(x, edge_cache)) is None:
+                return None
+            u0, rad_feat = self.triton_rotate_mix(source, edge_cache, radial_feat)
             x_local = u0.view(
                 layer.n_focus,
                 edge_cache.src.shape[0],
@@ -412,7 +435,9 @@ class Convolution:
                 else (layer.coeff_index_m, layer.ebed_dim_full)
             )
             D_full = edge_cache.D_full
-            x_local = self.rotate_to_local_fn(x, edge_cache.src, D_full, *rotation)
+            if (source := _kernel_source(x, edge_cache)) is None:
+                return None
+            x_local = self.rotate_to_local_fn(source, edge_cache.src, D_full, *rotation)
             destination = destination_operand(layer, edge_cache)
             if destination is not None:
                 # The rotation is linear in the gathered row, so the

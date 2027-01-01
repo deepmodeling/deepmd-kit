@@ -436,15 +436,53 @@ class SeZMInteractionBlock(Module):
         return x, history[len(unit_history) :]
 
     def _exchange_features(
-        self, x: torch.Tensor, comm_dict: RowExchange
-    ) -> torch.Tensor:
-        """Exchange each node's multipole coefficients as a single row.
-
-        All ranks use the same Cartesian frame. The adjoint accumulates
-        the ghost coefficients' gradients on their owners.
-        """
+        self,
+        x: torch.Tensor,
+        comm_dict: RowExchange,
+        *,
+        key: torch.Tensor | None = None,
+        accumulation_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Read values and optional keys as a single physical row."""
         rows = x.flatten(start_dim=1)
-        return comm_dict.exchange(rows.contiguous()).reshape(x.shape)
+        width = rows.shape[1]
+        if key is not None:
+            rows = torch.cat((rows, key.flatten(1)), dim=1)
+        if rows.dtype in (torch.float16, torch.bfloat16):
+            rows = rows.float()
+        halo = comm_dict.exchange(
+            rows.contiguous(), accumulation_dtype=accumulation_dtype
+        )
+        return (
+            halo[:, :width].reshape(x.shape),
+            None if key is None else halo[:, width:].reshape(key.shape),
+        )
+
+    def _exchange_endpoints(
+        self, source: torch.Tensor, edge_cache: EdgeCache, comm_dict: RowExchange
+    ) -> tuple[torch.Tensor, EdgeCache]:
+        conv = self.so2_conv
+        refresh = conv.needs_refreshed_input()
+        # As in the local convolution, the gate and Q/K share a scalar
+        # view made before the message gather. All key adjoints return
+        # to that row before differentiation through the Q/K norm.
+        key = None
+        if conv.n_atten_head:
+            scalar = source[:, :, 0, :][:, 0, :]
+            if refresh:
+                key = conv.source_key(scalar)
+            else:
+                query, key = conv.attention_qk(scalar)
+        values, keys = self._exchange_features(
+            source, comm_dict, key=key, accumulation_dtype=edge_cache.accumulation_dtype
+        )
+        if refresh:
+            return values.to(source.dtype).contiguous(), edge_cache
+        return source, dataclasses.replace(
+            edge_cache,
+            source_message=values[:, :, 0, :],
+            attention=None if keys is None else (scalar, query, keys),
+        )
 
     def _run_so2_unit(
         self,
@@ -460,7 +498,7 @@ class SeZMInteractionBlock(Module):
             pre = functions.apply(self.pre_so2_norm, pre)
         source, edge_cache = self.so2_conv.project_endpoints(pre, edge_cache)
         if comm_dict is not None:
-            source = self._exchange_features(source, comm_dict)
+            source, edge_cache = self._exchange_endpoints(source, edge_cache, comm_dict)
         return self._run_projected_so2(
             source, edge_cache, radial_feat, functions=functions
         )

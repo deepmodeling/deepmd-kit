@@ -6,11 +6,21 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
+    DescrptDPA4,
+)
+from deepmd.dpmodel.descriptor.dpa4.network.functions import (
+    DPA4Functions,
+)
 from deepmd.dpmodel.neighbor.local.dense import (
     extend_coord_with_ghosts,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.execution.exchange.rows import (
+    FeatureExchange,
+    SingleDomain,
 )
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
@@ -24,6 +34,9 @@ from deepmd.execution.search.dense import (
 )
 from tests.cases.model_inputs.dpa4 import (
     dpa4_model_config,
+)
+from tests.cases.model_inputs.parameters import (
+    resample_zero_parameters,
 )
 from tests.python.execution.graph_inputs.border_plans import (
     self_exchange,
@@ -48,7 +61,8 @@ def test_dpa4_exchange_self_communication() -> None:
     x = torch.arange(n * d * c, dtype=torch.float64).reshape(n, d, 1, c)
     x.requires_grad_(True)
     x_in = x.detach().clone()
-    out = block._exchange_features(x, comm)
+    out, key = block._exchange_features(x, comm)
+    assert key is None
     assert out.shape == (n, d, 1, c)
     torch.testing.assert_close(out[:nlocal], x_in[:nlocal])  # owned untouched
     for gi, owner in enumerate(owners):
@@ -58,6 +72,91 @@ def test_dpa4_exchange_self_communication() -> None:
     expected[:nlocal] = 1
     expected.index_add_(0, owners, torch.ones_like(x[nlocal:]))
     torch.testing.assert_close(gradient, expected)
+
+
+@pytest.mark.parametrize("heads", [0, 1])
+def test_source_adjoint_before_projection(heads: int) -> None:
+    """Splitting edge reads across copies must preserve the owner derivative."""
+    descriptor = (
+        DescrptDPA4(
+            ntypes=2,
+            channels=8,
+            n_radial=8,
+            lmax=2,
+            n_blocks=2,
+            rcut=4.0,
+            n_atten_head=heads,
+            precision="float32",
+            seed=7,
+        )
+        .cpu()
+        .eval()
+    )
+    resample_zero_parameters(descriptor, seed=4, scale=0.2)
+    types = torch.tensor([0, 1, 0, 1]).repeat(2)
+    xyz = (
+        torch.randn(
+            (4, 3), dtype=torch.float64, generator=torch.Generator().manual_seed(4)
+        )
+        * 0.5
+    )
+    dst, src = torch.where(~torch.eye(4, dtype=torch.bool))
+    vectors = (xyz[src] - xyz[dst]).requires_grad_()
+    packets = []
+    payloads = []
+
+    class Mirror(SingleDomain):
+        def read_rows(self, rows: torch.Tensor) -> torch.Tensor:
+            packets.append(("read", rows.dtype, rows.shape))
+            payloads.append(rows.detach().clone())
+            return rows.clone()
+
+        def add_to_owners(self, copies: torch.Tensor) -> torch.Tensor:
+            packets.append(("add", copies.dtype, copies.shape))
+            return copies.clone()
+
+    def evaluate(
+        indices: torch.Tensor, exchange: FeatureExchange | None, *, checkpoint: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        graph = NeighborGraph(
+            n_node=torch.tensor([8]),
+            n_local=torch.tensor([4]),
+            edge_index=torch.stack((indices, dst)),
+            edge_vec=vectors,
+            edge_mask=torch.ones_like(src, dtype=torch.bool),
+        )
+        output = descriptor.call_graph(
+            graph,
+            types,
+            comm_dict=exchange,
+            functions=DPA4Functions(checkpoint=checkpoint),
+        ).invariant[:4]
+        (gradient,) = torch.autograd.grad(output.square().sum(), vectors)
+        return output, gradient
+
+    exchange = FeatureExchange(Mirror(), 4, 8)
+    expected = evaluate(src, None, checkpoint=False)
+    assert expected[1].abs().max() > 0
+    actual = evaluate(src + 4 * (dst % 2), exchange, checkpoint=True)
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+    shape = (4, (9 + heads) * 8)
+    schedule = [("read", torch.float32, shape)] * 2 + [
+        ("add", torch.float64, shape)
+    ] * 2
+    assert packets == schedule
+
+    # An input hook changes this receiver's computation, never the source
+    # features supplied to a peer evaluating the unmodified model.
+    conv = descriptor.blocks[-1].so2_conv
+    with conv.register_forward_pre_hook(
+        lambda module, args: (args[0] * 0.5, *args[1:])
+    ):
+        reference = evaluate(src, None, checkpoint=False)
+        observed = evaluate(src, exchange, checkpoint=False)
+    assert not torch.equal(reference[0], expected[0])
+    torch.testing.assert_close(observed, reference, rtol=1e-12, atol=1e-12)
+    assert packets == schedule * 2
+    torch.testing.assert_close(payloads[3], payloads[1], rtol=0, atol=0)
 
 
 _BOX = np.eye(3).reshape(1, 3, 3) * 6.0
