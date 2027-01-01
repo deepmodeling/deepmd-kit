@@ -33,6 +33,9 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.conditions.charge_state import (
+        ChargeStateSource,
+    )
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
@@ -148,7 +151,7 @@ class Computation:
     bounded_neighbors: bool = False
     min_frame_size: int = 0
     max_frame_size: int | None = None
-    fixed_charge_spin: tuple[float, float] | None = None
+    charge_state_source: "ChargeStateSource | None" = None
     mat_terms: tuple[bool, ...] = ()
     neighborhood: Neighborhood | None = None
     virial_geometry: (
@@ -168,6 +171,12 @@ class Computation:
         Callable[["NeighborGraph", Array], list[tuple["NeighborGraph", str | None]]]
         | None
     ) = None
+
+    @property
+    def fixed_charge_spin(self) -> tuple[float, float] | None:
+        """Return the declared restriction, including for dynamic embeddings."""
+        source = self.charge_state_source
+        return None if source is None else source.fixed_charge_spin
 
     def draw_mat(self, like: Array, nframes: int) -> tuple[Array | None, ...] | None:
         """Sample one routing decision for the prediction and its parameter pullback."""

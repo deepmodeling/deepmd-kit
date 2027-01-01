@@ -68,6 +68,7 @@ from deepmd.dpmodel.descriptor.dpa4c.compression import (
     tables,
 )
 from deepmd.dpmodel.descriptor.dpa4c.compression.features import (
+    CompressedGrams,
     compressed_features,
 )
 from deepmd.dpmodel.descriptor.dpa4c.embedding.charge_state import (
@@ -2746,7 +2747,13 @@ class DescrptDPA4C(BaseDescriptor):
         Operator scalars and contact edges are reconstructed on load and
         omitted from the state dictionary.
         """
+        self._compression_layout = tables.CompressionLayout.from_profile(
+            tables.compression_profile(self)
+        )
         device = self.stddev.device
+        self._compression_grams = CompressedGrams(
+            self._compression_layout.profile, device
+        )
         for name in self._COMPRESSION_BUFFER_NAMES:
             dtype = self._COMPRESSION_BUFFER_DTYPES.get(name, torch.float32)
             value = artifacts[name]

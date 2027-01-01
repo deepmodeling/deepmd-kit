@@ -52,6 +52,7 @@ from deepmd.dpmodel.compression.tables import (
     quintic_coefficients,
 )
 from deepmd.dpmodel.descriptor.dpa4c.compression.blocks import (
+    BlockLayout,
     block_layout,
     build_block_artifacts,
 )
@@ -224,6 +225,34 @@ def coupling_layout(
         offset += count + end - start
     index = layout.degree_triples.index((2, 2, 2))
     return CouplingLayout(tuple(records), bispectrum_base + layout.probe_offsets[index])
+
+
+def compression_profile(descriptor: Any) -> DescriptorProfile:
+    """Resolve the widths shared by table construction, validation and evaluation."""
+    return descriptor_profile(
+        descriptor.channels,
+        descriptor.lmax,
+        descriptor.spin is not None,
+        descriptor.spin_mode,
+    )
+
+
+@dataclass(frozen=True)
+class CompressionLayout:
+    """Device-independent offsets of a compressed descriptor snapshot."""
+
+    profile: DescriptorProfile
+    coupling: CouplingLayout
+    attention: BlockLayout
+
+    @classmethod
+    def from_profile(cls, profile: DescriptorProfile) -> CompressionLayout:
+        """Resolve the static offsets without retaining any tensor storage."""
+        return cls(
+            profile,
+            coupling_layout(profile.lmax, profile.ranks, profile.bispectrum_base),
+            block_layout(profile),
+        )
 
 
 def _coupling_tables(
@@ -411,12 +440,7 @@ def validate_compression_layout(
     tensors: Mapping[str, torch.Tensor | np.ndarray],
 ) -> float:
     """Validate a complete snapshot and return the grid stride in Å."""
-    profile = descriptor_profile(
-        descriptor.channels,
-        descriptor.lmax,
-        descriptor.spin is not None,
-        descriptor.spin_mode,
-    )
+    profile = compression_profile(descriptor)
     metadata, entries, values = _coupling_tables(profile)
     for field, expected in (("coupling_meta", metadata), ("coupling_entry", entries)):
         actual = tensors[field]
@@ -724,12 +748,7 @@ def build_compression_artifacts(
     if reason is not None:
         raise ValueError(reason)
     device = descriptor.stddev.device
-    profile = descriptor_profile(
-        descriptor.channels,
-        descriptor.lmax,
-        descriptor.spin is not None,
-        descriptor.spin_mode,
-    )
+    profile = compression_profile(descriptor)
     knots = _radial_knots(descriptor, stride)
     table, info, basis_table, basis_matrix = _radial_tables(
         descriptor, profile, stride, knots

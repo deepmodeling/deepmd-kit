@@ -19,14 +19,7 @@ import numpy as np
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4c.compression.blocks import (
-    block_layout,
     further_block_moments,
-)
-from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
-    descriptor_profile,
-)
-from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
-    coupling_layout,
 )
 from deepmd.dpmodel.descriptor.dpa4c.moments.bispectrum import (
     contract_bispectrum,
@@ -56,6 +49,7 @@ if TYPE_CHECKING:
         DescriptorProfile,
     )
     from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+        CompressionLayout,
         CouplingRecord,
     )
     from deepmd.dpmodel.descriptor.dpa4c.moments.spin import (
@@ -96,6 +90,37 @@ def _table_lookup(
     )
 
 
+class CompressedGrams(torch.nn.Module):
+    """Fixed upper triangles shared by all blocks of a compressed snapshot."""
+
+    @torch.inference_mode(False)
+    def __init__(self, profile: DescriptorProfile, device: torch.device) -> None:
+        super().__init__()
+        widths = profile.degree_channels[1:]
+        if profile.spin is not None:
+            widths += (profile.spin.vector_width, profile.spin.quadrupole_width)
+        # The force pullback saves these buffers even for inference callers.
+        for width in dict.fromkeys(widths):
+            index, scale = half_gram_layout(width, np.float32)
+            self.register_buffer(
+                f"index_{width}",
+                torch.as_tensor(index, device=device),
+                persistent=False,
+            )
+            self.register_buffer(
+                f"scale_{width}",
+                torch.as_tensor(scale, device=device),
+                persistent=False,
+            )
+
+    def forward(self, block: torch.Tensor, xp: Any) -> torch.Tensor:
+        """Contract a moment block with its isometric upper triangle."""
+        width = block.shape[-1]
+        index = getattr(self, f"index_{width}")
+        scale = getattr(self, f"scale_{width}")
+        return half_gram(block, index, scale, xp)
+
+
 @dataclass(frozen=True)
 class CompressedInputs:
     """Graph endpoints, dense tables and physical parameters of one evaluation.
@@ -113,7 +138,8 @@ class CompressedInputs:
     atype: torch.Tensor
     tables: Any
     spin: torch.Tensor | None
-    profile: DescriptorProfile
+    layout: CompressionLayout
+    grams: CompressedGrams
     table_stride: float
     table_max: float
     rcut: float
@@ -139,8 +165,8 @@ class CompressedInputs:
         probes = slice(record.probe_begin, record.probe_begin + record.probe_count)
         selection = entries[probes]
         _, degree_2, degree_3 = record.degrees
-        rank_2 = self.profile.ranks[degree_2 - 1]
-        rank_3 = self.profile.ranks[degree_3 - 1]
+        rank_2 = self.layout.profile.ranks[degree_2 - 1]
+        rank_3 = self.layout.profile.ranks[degree_3 - 1]
         flat = ((selection & 0xFF) * rank_2 + ((selection >> 8) & 0xFF)) * rank_3 + (
             (selection >> 16) & 0xFF
         )
@@ -159,7 +185,7 @@ class CompressedInputs:
         node_count = self.atype.shape[0]
         channels = tables.compress_type_embedding.shape[1]
         type_count = tables.compress_type_embedding.shape[0]
-        profile = self.profile
+        profile = self.layout.profile
         xp = array_api_compat.array_namespace(compute)
         mixing = tables.compress_pair_mixing
         radial_modes = 0 if mixing.numel() == 0 else int(mixing.shape[2])
@@ -247,23 +273,10 @@ class CompressedInputs:
 
         # === Step 4. Prepare the common readout of every block ===
         center_type_embedding = tables.compress_type_embedding[self.atype]
-        layout = coupling_layout(profile.lmax, profile.ranks, profile.bispectrum_base)
+        layout = self.layout.coupling
         couplings = [
             (record, *self._unpack_coupling(record)) for record in layout.records
         ]
-        gram_widths = profile.degree_channels[1:]
-        if profile.spin is not None:
-            gram_widths += (profile.spin.vector_width, profile.spin.quadrupole_width)
-        grams = {
-            width: tuple(
-                torch.as_tensor(array, device=compute.device)
-                for array in half_gram_layout(width, np.float32)
-            )
-            for width in dict.fromkeys(gram_widths)
-        }
-
-        def gram(block: torch.Tensor) -> torch.Tensor:
-            return half_gram(block, *grams[block.shape[-1]], xp)
 
         # === Step 5. Reduce the native spin families ===
         # Spin moments remain fixed after the first block. Only the cross
@@ -293,7 +306,7 @@ class CompressedInputs:
             # The first quadrupole entry is the on-site self-term.
             # Homogeneity gives |B_2(s)|^2 = |s|^4, so it is a per-type
             # multiple of the squared on-site vector self-term.
-            spin_grams = [gram(vector), gram(tensor)[:, 1:]]
+            spin_grams = [self.grams(vector, xp), self.grams(tensor, xp)[:, 1:]]
             spin_scalars = [magnitude, coordination]
             if profile.spin.spin_mode == "orbit":
                 orbit_quadrupole = tensor.transpose(1, 2)
@@ -346,7 +359,7 @@ class CompressedInputs:
             descriptor = torch.cat(
                 [
                     moments[0][:, 0, :],
-                    *[gram(block) for block in aligned[1:]],
+                    *[self.grams(block, xp) for block in aligned[1:]],
                     *[parts[key] for key in sorted(parts)],
                     quartic,
                     *spin_blocks,
@@ -363,12 +376,11 @@ class CompressedInputs:
         # === Step 6. Run subsequent message-passing blocks ===
         moments = blocks
         if self.blocks_record is not None and self.blocks_record.numel() > 0:
-            attention = block_layout(profile)
             for record in self.blocks_record:
                 invariants = readout(moments)
                 moments = further_block_moments(
                     record,
-                    attention,
+                    self.layout.attention,
                     blocks,
                     moments,
                     invariants,
@@ -577,12 +589,8 @@ def compressed_features(
         atype,
         descriptor,
         None if spin is None else spin.to(torch.float32),
-        descriptor_profile(
-            descriptor.channels,
-            descriptor.lmax,
-            descriptor.spin is not None,
-            descriptor.spin_mode,
-        ),
+        descriptor._compression_layout,
+        descriptor._compression_grams,
         *descriptor._compression_scalars,
         blocks_record=descriptor.compress_blocks,
         exchange=exchange,

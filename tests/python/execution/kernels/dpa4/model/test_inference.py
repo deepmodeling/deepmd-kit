@@ -39,6 +39,12 @@ from deepmd.dpmodel.descriptor.dpa4.network.descriptor import (
 from deepmd.dpmodel.descriptor.dpa4.network.embedding import (
     GeometricInitialEmbedding,
 )
+from deepmd.dpmodel.descriptor.embedding.radial import (
+    RadialBasis,
+)
+from deepmd.dpmodel.neighbor.environment.cutoff import (
+    C3CutoffEnvelope,
+)
 from deepmd.execution.kernels.device.nv.dpa4.cuda import (
     edge_radial,
     grid_pair,
@@ -319,6 +325,38 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         (expected,) = torch.autograd.grad(reference.sum(), x)
         torch.testing.assert_close(value[:, 0], reference.float())
         torch.testing.assert_close(grad, expected, atol=5e-9, rtol=1e-5)
+
+    @pytest.mark.cuda_ci
+    @pytest.mark.parametrize("family", ["bessel", "gaussian"])
+    @pytest.mark.parametrize("exponent", [0, 7])
+    def test_radial_distance_precision(self, family: str, exponent: int) -> None:
+        """FP64 distances return FP32 features and an FP64 pullback."""
+        if not edge_radial.op_available():
+            pytest.skip("DPA4 CUDA radial operators are unavailable")
+        radius = torch.tensor(
+            [0.0, 1e-8, 0.03, 1.23456789, 3.7 - 2**-24, 3.7, 4.0, 1.0],
+            device=self.device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )[:, None]
+        keep = torch.ones_like(radius, dtype=torch.float32)
+        keep[-1] = 0
+        envelope = C3CutoffEnvelope(3.7)
+        basis = RadialBasis(
+            3.7, family, n_radial=8, precision="float32", exponent=exponent
+        ).to(self.device)
+        op = edge_radial.make_cuda_edge_radial(envelope, basis)
+        assert op is not None
+        expected = ((envelope(radius) * keep).float(), (basis(radius) * keep).float())
+        actual = op(radius, keep)
+        weights = (
+            keep,
+            torch.arange(1, 9, device=self.device).float().expand_as(actual[1]),
+        )
+        (grad,) = torch.autograd.grad(actual, radius, weights)
+        (reference,) = torch.autograd.grad(expected, radius, weights)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(grad, reference, atol=1e-12, rtol=1e-12)
 
     @pytest.mark.cuda_ci
     def test_serialized_radial_basis_reaches_fused_inference(

@@ -15,6 +15,12 @@ from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
     node_rows,
     restrict_edge_cache,
 )
+from deepmd.dpmodel.descriptor.embedding.radial import (
+    RadialBasis,
+)
+from deepmd.dpmodel.neighbor.environment.cutoff import (
+    C3CutoffEnvelope,
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -49,6 +55,61 @@ def test_displacement_precision_controls_radius_and_node_sums(
     edges = node_rows(nodes, cache.dst, cache.accumulation_dtype)
     (grad,) = torch.autograd.grad(edges, nodes, cache.edge_env[:, 0].square())
     torch.testing.assert_close(grad, cache.deg, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("family", ["bessel", "gaussian"])
+def test_block_radii_and_frequency_gradients(family: str) -> None:
+    """Select physical edges before regularizing and rounding radial features."""
+    envelope = C3CutoffEnvelope(4.0)
+    basis = RadialBasis(4.0, family, precision="float32").cpu()
+    # Both inner neighbors round to 3 in FP32. Regularization alone moves
+    # the second across the boundary even in FP64.
+    radius = torch.tensor(
+        [1.23456789, 3 - 2**-25, 3 - 2**-51, 3.0, 1.0],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    cache = _edge_cache_from_arrays(
+        type_ebed=torch.ones(6, 1, dtype=torch.float32),
+        edge_index=torch.tensor([[1, 2, 3, 4, 5], [0, 0, 0, 0, 0]]),
+        edge_vec=torch.nn.functional.pad(radius[:, None], (0, 2)),
+        edge_mask=torch.tensor([True, True, True, True, False]),
+        compute_dtype=torch.float32,
+        eps=1e-7,
+        deg_norm_floor=1.0,
+        variable_cutoffs=True,
+        read_distance=None,
+        edge_envelope=envelope,
+        radial_basis=basis,
+        random_gamma=False,
+        wigner_calc=None,
+    )
+    local = restrict_edge_cache(
+        cache, 3.0, deg_norm_floor=1.0, edge_envelope=envelope, radial_basis=basis
+    )
+    torch.testing.assert_close(local.src, torch.tensor([1, 2, 3, 0, 0]))
+    masked = replace(cache, edge_mask=cache.src != 2)
+    restricted = restrict_edge_cache(
+        apply_edge_mask(masked),
+        3.0,
+        deg_norm_floor=1.0,
+        edge_envelope=envelope,
+        radial_basis=basis,
+    )
+    torch.testing.assert_close(restricted.src, torch.tensor([1, 3, 0, 0]))
+
+    def mixed(value: torch.Tensor) -> torch.Tensor:
+        (slope,) = torch.autograd.grad(value.sum(), radius, create_graph=True)
+        return torch.autograd.grad(slope.sum(), basis.adam_freqs)[0]
+
+    for edges, cutoff, count in ((cache, 4.0, 4), (local, 3.0, 3)):
+        r = torch.sqrt(radius[:count, None].square() + 1e-14)
+        expected = (envelope(r, rcut=cutoff).float(), basis(r, rcut=cutoff).float())
+        actual = (edges.edge_env[:count], edges.edge_rbf[:count])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(mixed(actual[1]), mixed(expected[1]), rtol=0, atol=0)
+        assert not edges.edge_env[count:].any()
+        assert not edges.edge_rbf[count:].any()
 
 
 def test_fused_builders_replace_reference_and_initialize_step_cache() -> None:
@@ -152,6 +213,7 @@ def test_restrict_edge_cache_empty_graph_guards(
         edge_index=np.empty((2, 0), dtype=np.int64),
         edge_vec=np.empty((0, 3), dtype=np.float64),
         edge_mask=np.empty((0,), dtype=bool),
+        variable_cutoffs=True,
         compute_dtype=np.float64,
         eps=1.0e-12,
         deg_norm_floor=0.25,

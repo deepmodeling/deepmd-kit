@@ -446,7 +446,7 @@ class DPModelBase:
             cutoff=self.get_rcut() if local else None,
             bounded_neighbors=bounded,
             min_frame_size=atomic.min_frame_size(),
-            fixed_charge_spin=self.fixed_charge_spin,
+            charge_state_source=atomic,
             neighborhood=neighborhood,
             virial_geometry=self._virial_geometry,
             magnetic_mask=self.magnetic_mask if self.has_spin() else None,

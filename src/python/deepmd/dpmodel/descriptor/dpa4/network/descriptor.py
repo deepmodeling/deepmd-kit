@@ -1602,6 +1602,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             compute_dtype=compute_dtype,
             eps=self.eps,
             deg_norm_floor=self._density_floor(self.rcut),
+            variable_cutoffs=self._variable_cutoffs,
             read_distance=read_distance,
             edge_envelope=self.edge_envelope,
             radial_basis=self.radial_basis,

@@ -16,7 +16,11 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4c.compression.features import (
+    CompressedGrams,
     CompressedInputs,
+)
+from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
+    CompressionLayout,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
     SCALAR_COUNT,
@@ -81,6 +85,8 @@ class ReferenceInputs(CompressedInputs):
         """Extract the reference tables and scalars in native descriptor order."""
         tables = OperatorTables(*tail[:TABLE_COUNT])
         lmax, *geometry = tail[TABLE_COUNT:]
+        profile = tables.profile(lmax)
+
         return cls(
             edge_vec,
             edge_index,
@@ -88,7 +94,8 @@ class ReferenceInputs(CompressedInputs):
             atype,
             tables,
             tables.spin,
-            tables.profile(lmax),
+            CompressionLayout.from_profile(profile),
+            CompressedGrams(profile, edge_vec.device),
             *geometry,
             blocks_record,
             exchange,
@@ -100,7 +107,9 @@ class ReferenceInputs(CompressedInputs):
         The reference backward recomputes the descriptor from its inputs.
         """
         value = self.descriptor()
-        return value, value.new_zeros((value.shape[0], state_width(self.profile)))
+        return value, value.new_zeros(
+            (value.shape[0], state_width(self.layout.profile))
+        )
 
     @torch.inference_mode(False)
     def cotangents(
@@ -116,7 +125,7 @@ class ReferenceInputs(CompressedInputs):
         edges as independent leaves reproduces this split. The caller reduces
         the edge gradients onto their source nodes.
         """
-        has_spin = self.profile.has_spin
+        has_spin = self.layout.profile.has_spin
         value = pullback_operand(self.edge_vec).requires_grad_(True)
         tables = OperatorTables(*map(pullback_operand, self.tables))
         moment = tables.spin.requires_grad_(has_spin)

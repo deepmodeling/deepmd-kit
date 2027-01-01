@@ -75,11 +75,11 @@ def _forward_fake(
     gaussian_coeff: float,
     basis: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del keep, env_series, rbf_series, rcut, gaussian_coeff, basis
+    del env_series, rbf_series, rcut, gaussian_coeff, basis
     n_edge = edge_len.numel()
     return (
-        edge_len.new_empty((n_edge, 1)),
-        edge_len.new_empty((n_edge, freqs.numel())),
+        keep.new_empty((n_edge, 1)),
+        keep.new_empty((n_edge, freqs.numel())),
     )
 
 
@@ -149,7 +149,8 @@ def edge_radial(
     Parameters
     ----------
     edge_len : torch.Tensor
-        Pair distances with shape (E, 1) in Å.
+        FP32 or FP64 distances with shape (E, 1) in Å. Both the radial
+        evaluation and the distance gradient use this precision.
     keep : torch.Tensor
         Per-edge keep weight with shape (E, 1), zero on excluded pairs.
     freqs : torch.Tensor
@@ -170,7 +171,8 @@ def edge_radial(
     Returns
     -------
     tuple of torch.Tensor
-        The envelope with shape (E, 1) and the basis with shape (E, n_radial).
+        The envelope with shape (E, 1) and the basis with shape (E, n_radial),
+        both in the FP32 precision of the keep weights and frequencies.
     """
     return torch.ops.deepmd.dpa4_edge_radial(
         edge_len, keep, freqs, env_series, rbf_series, rcut, gaussian_coeff, basis

@@ -67,7 +67,11 @@ class EdgeCache:
     edge_vec
         Edge vectors with shape (E, 3) in Å.
     edge_len
-        Regularized read distances with shape (E, 1) in Å.
+        Regularized read distances with shape (E, 1) in Å for the network.
+    cutoff_geometry
+        For a graph with multiple radii, the physical squared distances
+        with shape (E,) in Å² and the regularized read distances with shape
+        (E, 1) in Å. Both precede conversion to the network precision.
     edge_rbf
         Radial basis with shape (E, n_radial), masked on invalid edges.
         It includes a basis envelope only when the radial exponent is nonzero.
@@ -130,6 +134,7 @@ class EdgeCache:
     destination_message: Any = None
     wigner_runs: dict[int, Any] | None = field(default_factory=dict)
     accumulation_dtype: Any = None
+    cutoff_geometry: tuple[Any, Any] | None = None
 
 
 def sum_to_nodes(values: Any, indices: Any, count: int, dtype: Any) -> Any:
@@ -178,7 +183,7 @@ def clamped_edge_geometry(
 
 
 def apply_edge_mask(cache: EdgeCache) -> EdgeCache:
-    """Fold an explicit standalone validity mask into ``edge_env`` once.
+    """Fold an explicit validity mask into the envelope and cutoff geometry.
 
     Graph caches already carry zero envelopes on invalid slots and leave
     ``edge_mask`` as ``None``, so this returns ``cache`` unchanged with no
@@ -196,7 +201,11 @@ def apply_edge_mask(cache: EdgeCache) -> EdgeCache:
     )
     active = mask if mask.dtype == xp.bool else mask > 0
     edge_env = xp.where(active, cache.edge_env, xp.zeros_like(cache.edge_env))
-    return replace(cache, edge_env=edge_env, edge_mask=None)
+    geometry = cache.cutoff_geometry
+    if geometry is not None:
+        squared, read_length = geometry
+        geometry = (xp.where(active[:, 0], squared, xp.inf), read_length)
+    return replace(cache, edge_env=edge_env, edge_mask=None, cutoff_geometry=geometry)
 
 
 def restrict_edge_cache(
@@ -237,12 +246,15 @@ def restrict_edge_cache(
         any contact clamp of the parent cache.
     """
     cache = apply_edge_mask(cache)
+    if cache.cutoff_geometry is None:
+        raise ValueError("Cutoff restriction requires a multi-radius graph cache.")
+    squared, read_length = cache.cutoff_geometry
     xp = array_api_compat.array_namespace(cache.edge_vec)
     device = cache.edge_vec.device
     n_nodes = cache.deg.shape[0]
     guards = xp_nonempty_count(n_nodes, 2)
     # === Step 1. Select active edges in their existing order ===
-    keep = (cache.edge_len[:, 0] < rcut) & (cache.edge_env[:, 0] != 0)
+    keep = squared < rcut**2
     indices = xp.nonzero(keep)[0]
     xp_hint_dynamic_size(indices)
     retained = xp.ones_like(indices, dtype=xp.bool)
@@ -259,7 +271,7 @@ def restrict_edge_cache(
     zeros = xp.zeros((weight.shape[0], 2), dtype=edge_vec.dtype, device=device)
     edge_vec = edge_vec + xp.concat((zeros, 1.0 - weight), axis=1)
     # A coincident pair has a zero direction but a nonzero clamped radius.
-    length = select(cache.edge_len) + (1.0 - weight)
+    length = select(read_length) + (1.0 - weight)
     edge_env = edge_envelope(length, rcut=rcut) * weight
     edge_rbf = radial_basis(length, rcut=rcut) * weight
     edge_quat = None
@@ -274,7 +286,7 @@ def restrict_edge_cache(
         edge_type_feat=select(cache.edge_type_feat),
         accumulation_dtype=cache.accumulation_dtype,
         edge_vec=edge_vec,
-        edge_len=length,
+        edge_len=xp.astype(length, edge_vec.dtype, copy=False),
         edge_rbf=edge_rbf,
         edge_env=edge_env,
         D_full=None if cache.D_full is None else select(cache.D_full),
@@ -301,6 +313,7 @@ def _edge_cache_from_arrays(
     need_quaternion: bool = False,
     gamma: Any = None,
     fused_radial: FusedRadialFn | None = None,
+    variable_cutoffs: bool = False,
 ) -> EdgeCache:
     """
     Build the global edge cache from a sparse edge list.
@@ -320,6 +333,8 @@ def _edge_cache_from_arrays(
         Edge mask with shape (E,). True means keep.
     compute_dtype
         Promoted compute dtype used for geometry and radial features.
+    variable_cutoffs
+        Retain the geometry needed to restrict the graph to smaller radii.
     eps
         Small positive epsilon for safe norm.
     deg_norm_floor
@@ -364,9 +379,11 @@ def _edge_cache_from_arrays(
     # === Step 1. Normalize mask ===
     edge_keep = xp.astype(edge_mask, xp.bool, copy=False)
 
-    # === Step 2. Preserve displacement precision through the radial norm ===
-    # Rounding the components first can move the radius by an additional
-    # unit in the last place before evaluating the radial basis.
+    # === Step 2. Preserve the input precision through the radial expansion ===
+    # Block membership depends on the physical displacement before contact
+    # regularization. A rounded envelope can vanish even inside the cutoff.
+    if variable_cutoffs:
+        squared = xp.where(edge_keep, xp.sum(edge_vec**2, axis=-1), xp.inf)
     accumulation_dtype = xp.result_type(edge_vec.dtype, compute_dtype)
     edge_vec = xp.astype(edge_vec, accumulation_dtype, copy=False)
     edge_keep_f = xp.astype(edge_keep, compute_dtype, copy=False)[:, None]
@@ -383,7 +400,6 @@ def _edge_cache_from_arrays(
     else:
         edge_vec, edge_len = clamped_edge_geometry(edge_vec, read_distance, eps)
     edge_vec = xp.astype(edge_vec, compute_dtype, copy=False)
-    edge_len = xp.astype(edge_len, compute_dtype, copy=False)
     if fused_radial is not None:
         edge_env, edge_rbf = fused_radial(edge_len, edge_keep_f)
     else:
@@ -391,6 +407,8 @@ def _edge_cache_from_arrays(
         edge_rbf = radial_basis(edge_len) * edge_keep_f  # (E, n_radial)
 
     # === Step 4. Edge quaternion -> Wigner-D blocks ===
+    cutoff_geometry = (squared, edge_len) if variable_cutoffs else None
+    edge_len = xp.astype(edge_len, compute_dtype, copy=False)
     D_full, Dt_full, edge_quat = _build_edge_wigner(
         edge_vec=edge_vec,
         edge_len=edge_len,
@@ -421,6 +439,7 @@ def _edge_cache_from_arrays(
         Dt_full=Dt_full,
         edge_quat=edge_quat,
         deg_norm_floor=deg_norm_floor,
+        cutoff_geometry=cutoff_geometry,
     )
 
 
@@ -511,6 +530,7 @@ def _finalize_edge_cache(
     Dt_full: Any,
     edge_quat: Any,
     deg_norm_floor: Any,
+    cutoff_geometry: tuple[Any, Any] | None = None,
 ) -> EdgeCache:
     """Complete the edge cache with smooth destination degrees.
 
@@ -520,7 +540,9 @@ def _finalize_edge_cache(
     """
     xp = array_api_compat.array_namespace(edge_vec, dst)
     # === Step 1. Build smooth destination degrees ===
-    env_flat = xp.astype(edge_env[..., 0], edge_vec.dtype, copy=False)
+    edge_env = xp.astype(edge_env, edge_vec.dtype, copy=False)
+    edge_rbf = xp.astype(edge_rbf, edge_vec.dtype, copy=False)
+    env_flat = edge_env[..., 0]
     deg = sum_to_nodes(env_flat * env_flat, dst, n_nodes, accumulation_dtype)
     inv_sqrt_deg = xp.reshape(
         1.0 / xp.sqrt(deg + deg_norm_floor), (n_nodes, 1, 1)
@@ -533,6 +555,7 @@ def _finalize_edge_cache(
         edge_type_feat=edge_type_feat,
         edge_vec=edge_vec,
         edge_len=edge_len,
+        cutoff_geometry=cutoff_geometry,
         edge_rbf=edge_rbf,
         edge_env=edge_env,
         deg=deg,
@@ -565,6 +588,7 @@ def edge_cache_to_dtype(cache: EdgeCache, dtype: Any) -> EdgeCache:
         # half-precision blocks do not truncate directions or underflow norms.
         edge_vec=cache.edge_vec,
         edge_len=cache.edge_len,
+        cutoff_geometry=cache.cutoff_geometry,
         edge_rbf=cache.edge_rbf,
         edge_env=cache.edge_env,
         deg=cache.deg,

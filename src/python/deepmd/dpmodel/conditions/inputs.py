@@ -41,6 +41,16 @@ def frame_default_values(default: Array | list[float] | None) -> list[float] | N
     return to_numpy_array(default).tolist()
 
 
+def _charge_pair(default: Array | list[float]) -> tuple[float, float]:
+    """Read one validated pair from a flat or single-row frame default."""
+    values = frame_default_values(default)
+    assert values is not None
+    if len(values) == 1:
+        values = values[0]
+    charge, multiplicity = values
+    return float(charge), float(multiplicity)
+
+
 def common_default(
     defaults: Iterable[Array | list[float] | None], *, continuous: bool = False
 ) -> Array | list[float] | None:
@@ -49,17 +59,22 @@ def common_default(
     Integer conditions must agree exactly. Continuous values can differ
     within floating-point tolerance. Keep the first consumer's layout.
     """
-    compare = np.allclose if continuous else np.array_equal
     values = iter(defaults)
     first = next(values, None)
     if first is None:
         return None
+    if not continuous:
+        pair = _charge_pair(first)
+        for value in values:
+            if value is None or _charge_pair(value) != pair:
+                return None
+        return first
     reference = np.asarray(frame_default_values(first), dtype=float).reshape(-1)
     for value in values:
         if value is None:
             return None
         row = np.asarray(frame_default_values(value), dtype=float).reshape(-1)
-        if row.shape != reference.shape or not compare(row, reference):
+        if row.shape != reference.shape or not np.allclose(row, reference):
             return None
     return first
 
@@ -69,10 +84,10 @@ def folded_charge_state(
 ) -> tuple[tuple[float, ...] | None, ...]:
     """Return the electronic state baked into a single compressed component."""
     if component.has_chg_spin_ebd() and component.get_dim_chg_spin() == 0:
-        default = frame_default_values(component.get_default_chg_spin())
+        default = component.get_default_chg_spin()
         if default is None:
             return (None,)
-        return (tuple(np.asarray(default, dtype=float).reshape(-1).tolist()),)
+        return (_charge_pair(default),)
     return ()
 
 

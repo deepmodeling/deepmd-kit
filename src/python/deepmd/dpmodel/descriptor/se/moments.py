@@ -21,6 +21,7 @@ from deepmd.dpmodel.neighbor.local.selection import (
 from deepmd.tensors.array_api import (
     Array,
     xp_add_at,
+    xp_has_static_size,
     xp_index_iota,
     xp_prefix_sum,
     xp_take_rows,
@@ -128,7 +129,7 @@ def project_edges(
     # small neighborhoods. Block contraction bounds the number of outer
     # products held at once when the edge axis is large or symbolic.
     terms = edges * env.shape[1] * ng
-    if isinstance(terms, int) and terms <= 1 << 20:
+    if xp_has_static_size(embedding, terms) and terms <= 1 << 20:
         centers = dst
         product = env[:, :, None] * embedding[:, None, :]
     else:
@@ -150,7 +151,7 @@ def _project_blocks(
     blocks = (edges + (block - 1) * count.shape[0]) // block
     # Each occupied block also needs an edge. Concrete lengths permit
     # this tighter bound for sparse species without guarding symbolic sizes.
-    if isinstance(edges, int) and isinstance(blocks, int):
+    if xp_has_static_size(embedding, edges) and xp_has_static_size(count, blocks):
         blocks = min(blocks, edges)
     padding = (-count) % block
     offsets = xp.cumulative_sum(padding) - padding

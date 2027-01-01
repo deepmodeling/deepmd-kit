@@ -27,6 +27,9 @@ from deepmd.dpmodel.composition.evaluation.computation import (
     Computation,
     DirectValues,
 )
+from deepmd.dpmodel.conditions.charge_state import (
+    bind_folded_charge_spin,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
@@ -165,6 +168,17 @@ def _prepare_frames(
     positions = torch.where(real, positions, 0.0)
     valid = valid & torch.isfinite(positions).all(dim=-1)
     conditions = frames.conditions
+    # A snapshot load can change the folded state after binding. Validate
+    # the original indices before capture and retain them for any dynamic
+    # consumer, even when deployment restricts the allowed values.
+    source = computation.charge_state_source
+    if source is not None and "charge_spin" in requested:
+        state = conditions.get("charge_spin")
+        rows = bind_folded_charge_spin(
+            source, frames.nframes, state.values if state is not None else None
+        )
+        if state is not None and rows is None:
+            conditions = {k: v for k, v in conditions.items() if k != "charge_spin"}
     if "grid" in requested and (query := conditions.get("grid")) is not None:
         # A flat grid is shared across frames only after point segmentation
         # has been resolved by the caller.

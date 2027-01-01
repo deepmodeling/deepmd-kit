@@ -7,6 +7,7 @@ from collections.abc import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Protocol,
 )
 
 import array_api_compat
@@ -45,6 +46,16 @@ CHARGE_TABLE_ROWS = CHARGE_RANGE[1] - CHARGE_RANGE[0]
 
 #: Multiplicities index the spin table directly.
 MULTIPLICITY_TABLE_ROWS = MULTIPLICITY_RANGE[1]
+
+
+class ChargeStateSource(Protocol):
+    """The current restriction and the electronic state of each folded reader."""
+
+    fixed_charge_spin: tuple[float, float] | None
+
+    def get_dim_chg_spin(self) -> int: ...
+
+    def folded_charge_states(self) -> tuple[tuple[float, ...] | None, ...]: ...
 
 
 def frame_table_indices(charge_spin: Array) -> tuple[Array, Array]:
@@ -112,14 +123,30 @@ def _unique_folded_charge_state(owner: Any) -> tuple[float, ...] | None:
             "Compressed components are folded to conflicting charge/spin states "
             "and cannot be evaluated together."
         )
+    fixed = getattr(owner, "fixed_charge_spin", None)
+    if folded and fixed is not None and folded[0] != fixed:
+        raise ValueError(
+            f"Tables folded to charge_spin {folded[0]} conflict with "
+            f"the fixed charge_spin {fixed}."
+        )
     return folded[0] if folded else None
+
+
+def bind_folded_charge_spin(
+    owner: "ChargeStateSource | BaseDescriptor", nframes: int, charge_spin: Array | None
+) -> Array | None:
+    """Verify the current tables and keep explicit rows for any dynamic reader."""
+    folded = _unique_folded_charge_state(owner)
+    if folded is not None and charge_spin is not None:
+        check_folded_charge_spin(charge_spin, nframes, folded)
+    return charge_spin if owner.get_dim_chg_spin() else None
 
 
 def bind_model_charge_spin(
     owner: "BaseAtomicModel | BaseDescriptor", nframes: int, charge_spin: Array | None
 ) -> Array | None:
     """Verify explicit conditions before dropping inputs absent from the program."""
-    if charge_spin is None:
+    if charge_spin is None and getattr(owner, "fixed_charge_spin", None) is None:
         return None
     width = owner.get_dim_chg_spin()
     if width:
@@ -127,9 +154,7 @@ def bind_model_charge_spin(
             charge_spin, nframes, width, fixed=getattr(owner, "fixed_charge_spin", None)
         )
     if owner.has_chg_spin_ebd():
-        folded = _unique_folded_charge_state(owner)
-        assert folded is not None
-        check_folded_charge_spin(charge_spin, nframes, folded)
+        return bind_folded_charge_spin(owner, nframes, charge_spin)
     return None
 
 
@@ -142,15 +167,12 @@ def resolve_composition_charge_spin(
     """Resolve one shared charge/spin condition across runtime and folded children."""
     if not owner.has_chg_spin_ebd():
         return charge_spin
-    folded = _unique_folded_charge_state(owner)
-    dim = owner.get_dim_chg_spin()
-    if charge_spin is not None and folded is not None:
-        check_folded_charge_spin(charge_spin, nf, folded)
-    if dim == 0:
+    charge_spin = bind_folded_charge_spin(owner, nf, charge_spin)
+    if not owner.get_dim_chg_spin():
         return None
     return canonicalize_charge_spin(
         charge_spin,
-        owner.get_default_chg_spin(),
+        owner.get_default_chg_spin() if charge_spin is None else None,
         nf=nf,
         ref=ref,
         cast=False,

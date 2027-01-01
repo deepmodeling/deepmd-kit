@@ -369,11 +369,31 @@ def test_open_pair_virial_with_periodic_model() -> None:
     torch.testing.assert_close(joint["atom_virial"].sum(1), joint["virial"])
 
 
-def _scaled_pair(variant: str) -> tuple[EnergyModel, EnergyModel]:
-    """Share one set of weights between the original and doubled equations."""
+def _pair_model() -> EnergyModel:
     from deepmd.dpmodel import (
         build,
     )
+
+    return build(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "se_a",
+                "rcut": 3.0,
+                "rcut_smth": 2.0,
+                "sel": [2, 2],
+                "neuron": [4, 8],
+                "axis_neuron": 2,
+                "seed": 17,
+                "precision": "float64",
+            },
+            "fitting_net": {"neuron": [4], "precision": "float64", "seed": 17},
+        }
+    ).cpu()
+
+
+def _scaled_model(base: EnergyModel, variant: str) -> EnergyModel:
+    """Share the original weights with the doubled equation."""
 
     def twice(values: DirectValues) -> DirectValues:
         for name in values.outputs:
@@ -402,32 +422,127 @@ def _scaled_pair(variant: str) -> tuple[EnergyModel, EnergyModel]:
             scaled = {**site, "energy": 2 * site["energy"]}
             super()._reduce_outputs(outputs, scaled, *args)
 
-    base = build(
-        {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "se_a",
-                "rcut": 3.0,
-                "rcut_smth": 2.0,
-                "sel": [2, 2],
-                "neuron": [4, 8],
-                "axis_neuron": 2,
-                "seed": 17,
-                "precision": "float64",
-            },
-            "fitting_net": {"neuron": [4], "precision": "float64", "seed": 17},
-        }
-    ).cpu()
     kind = {
         "compute": TwiceSelected,
         "forward": TwiceForward,
         "reduction": TwiceReduction,
         "hook": EnergyModel,
     }[variant]
-    model = kind(atomic_model_=base.atomic_model).cpu().train()
+    model = kind(atomic_model_=base.atomic_model).cpu().train(base.training)
     if variant == "hook":
         model.register_forward_hook(lambda module, args, values: twice(values))
-    return base, model
+    return model
+
+
+def test_compiled_compressed_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Capture the selected table equations and read the current snapshot."""
+    from torch._dynamo.testing import (
+        CompileCounterWithBackend,
+    )
+
+    from deepmd.dpmodel import (
+        build,
+    )
+    from deepmd.execution.kernels.matching.registration import (
+        torch_operators_only,
+    )
+    from tests.cases.model_inputs.dpa4c import (
+        _compressed_config,
+        activate_blocks,
+        activate_charge_projection,
+    )
+
+    config = _compressed_config()
+    config["descriptor"].update(
+        lmax=3, n_blocks=2, add_chg_spin_ebd=True, default_chg_spin=[0, 1]
+    )
+    source = build(config).cpu().eval()
+    activate_blocks(source.get_descriptor())
+    activate_charge_projection(source)
+    source.atomic_model.enable_compression(0.5)
+    restored = type(source).deserialize(source.serialize()).cpu().eval()
+    model = _scaled_model(restored, "compute")
+    frames = AtomicFrames(
+        torch.tensor([[[0, 0, 0], [1, 0, 0.2], [1.2, 1.3, 0.3]]], dtype=torch.float64),
+        torch.tensor([[0, 1, 0]]),
+    )
+    request = execution.Request(("atom_energy", "energy", "force", "virial"))
+    target = execution.Target(frames.positions.device)
+    counter = CompileCounterWithBackend("aot_eager")
+    monkeypatch.setattr(torch, "compile", partial(torch.compile, backend=counter))
+    evaluate = execution.bind(
+        model, request, target, graph_method="dense", compile=True
+    )
+    for state in ([0, 1], [2, 3]):
+        batch = replace(frames, conditions={"charge_spin": torch.tensor([state])})
+        prepared = None
+        if state == [2, 3]:
+            source.get_descriptor().apply_charge_state(state)
+            with torch.no_grad():
+                for weight in source.get_fitting_net().parameters():
+                    weight.mul_(1.05)
+                source.get_descriptor().compress_output_mean.add_(0.03)
+            model.load_state_dict(source.state_dict(), assign=True)
+            prepared = evaluate.prepare_graph(batch)
+        with torch_operators_only():
+            expected = execution.bind(source, request, target)(frames)
+        actual = evaluate(batch, prepared_batch=prepared)
+        for name in request.outputs:
+            torch.testing.assert_close(
+                actual[name], 2 * expected[name], rtol=1e-5, atol=8e-6
+            )
+        invalid = torch.tensor([state], dtype=torch.float64)
+        invalid[0, 1] += 1e-10
+        with pytest.raises(ValueError, match="folded"):
+            evaluate(replace(frames, conditions={"charge_spin": invalid}))
+    assert counter.frame_count > 0
+
+
+def test_folded_charge_keeps_dynamic_readers() -> None:
+    """The shared frame state overrides the dynamic term's different default."""
+    from deepmd.dpmodel import (
+        build,
+    )
+    from tests.cases.model_inputs.dpa4c import (
+        _compressed_config,
+    )
+
+    terms = [_compressed_config(), _compressed_config()]
+    for term, state in zip(terms, ([0, 1], [2, 3]), strict=True):
+        term["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=state)
+    model = (
+        build(
+            {
+                "type": "linear_ener",
+                "type_map": terms[0]["type_map"],
+                "models": terms,
+                "weights": "mean",
+            }
+        )
+        .cpu()
+        .eval()
+    )
+    first, second = model.atomic_model.models
+    with torch.no_grad():
+        second.descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.5)
+    positions, types = _batch()
+    frames = AtomicFrames(
+        positions.cpu(), types.cpu(), conditions={"charge_spin": torch.tensor([[0, 1]])}
+    )
+    request = execution.Request(("energy",))
+    target = execution.Target(frames.positions.device)
+    expected = execution.bind(model, request, target)(frames)["energy"]
+    first.enable_compression(0.5)
+    actual = execution.bind(model, request, target)(frames)
+    torch.testing.assert_close(actual["energy"], expected, rtol=1e-5, atol=8e-6)
+    compiled = execution.bind(
+        model, request, target, graph_method="dense", compile=True
+    )
+    with pytest.raises(ValueError, match="folded"):
+        compiled(replace(frames, conditions={"charge_spin": torch.tensor([[2, 3]])}))
+    second.enable_compression(0.5)
+    with pytest.raises(ValueError, match="conflicting charge/spin"):
+        execution.bind(model, request, target)(replace(frames, conditions={}))
 
 
 def test_shared_traces_preserve_requested_gradients() -> None:
@@ -436,7 +551,7 @@ def test_shared_traces_preserve_requested_gradients() -> None:
         share_task_graphs,
     )
 
-    model, _ = _scaled_pair("compute")
+    model = _pair_model()
     positions = torch.tensor([[[0, 0, 0], [1, 0, 0]]], dtype=torch.float64)
     frames = AtomicFrames(positions, torch.tensor([0, 1]))
     target = execution.Target(positions.device)
@@ -480,7 +595,8 @@ def test_selected_energy_and_prepared_graph(
         CompileCounterWithBackend,
     )
 
-    base, model = _scaled_pair(variant)
+    base = _pair_model()
+    model = _scaled_model(base, variant)
     positions = torch.zeros((1, 2, 3), dtype=torch.float64)
     positions[0, 1, 0] = 1.0
     frames = AtomicFrames(positions, torch.tensor([[0, 1]]))

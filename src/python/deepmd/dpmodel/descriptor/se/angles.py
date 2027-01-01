@@ -19,6 +19,7 @@ from deepmd.dpmodel.neighbor.local.selection import (
 )
 from deepmd.tensors.array_api import (
     Array,
+    xp_has_static_size,
     xp_index_iota,
     xp_take_rows,
 )
@@ -90,7 +91,7 @@ def has_angular_mean(mean: Array) -> bool:
     xp = array_api_compat.array_namespace(mean)
     (indices,) = xp.nonzero(xp.reshape(mean[..., 1:], (-1,)))
     size = indices.shape[0]
-    return not isinstance(size, int) or size != 0
+    return not xp_has_static_size(indices, size) or size != 0
 
 
 def angular_rows(

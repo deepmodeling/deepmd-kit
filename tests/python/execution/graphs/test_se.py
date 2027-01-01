@@ -7,6 +7,13 @@ import torch
 from deepmd.dpmodel.composition.evaluation.selection import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor.se.angles import (
+    angular_rows,
+    has_angular_mean,
+)
+from deepmd.dpmodel.descriptor.se.moments import (
+    project_edges,
+)
 from deepmd.dpmodel.descriptor.se.se_a import (
     DescrptSeA,
 )
@@ -119,6 +126,50 @@ def _reversed_center_blocks(
     # A supplied CSR can group the surviving edges without recording the
     # slot positions of masked neighbors in the original center blocks.
     return batch._replace(graph=attach_edge_csr(shuffled, atype.numel()))
+
+
+def test_compiled_species_moments() -> None:
+    """Compact occupied edges and vacant angular runs with data-dependent lengths."""
+
+    def moments(
+        mask: torch.Tensor,
+        env: torch.Tensor,
+        embedding: torch.Tensor,
+        mean: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dst, slot = mask.nonzero(as_tuple=True)
+        count = mask.sum(1)
+        occupied = env[dst, slot]
+        projected = project_edges(dst, count, occupied, embedding[dst, slot])
+        rows = angular_rows(
+            dst,
+            count,
+            occupied,
+            -mean if has_angular_mean(mean) else None,
+            torch.zeros_like(count),
+            slot=slot,
+        )
+        vector = rows.vector
+        if rows.multiplicity is not None:
+            vector = vector * rows.multiplicity[:, None]
+        return projected, vector.sum(0)
+
+    compiled = torch.compile(moments, backend="eager", fullgraph=True, dynamic=True)
+    env = torch.arange(80, dtype=torch.float64).reshape(2, 10, 4).requires_grad_()
+    embedding = torch.arange(160, dtype=env.dtype).reshape(2, 10, 8).requires_grad_()
+    for edges in (0, 13, 20):
+        mask = torch.arange(20).reshape(2, 10) < edges
+        mean = torch.full_like(env[:1], float(edges))
+        projected, angular = compiled(mask, env, embedding, mean)
+        expected = (env * mask[..., None]).mT @ embedding
+        torch.testing.assert_close(projected, expected)
+        vectors = torch.where(mask[..., None], env, -mean)[..., 1:]
+        torch.testing.assert_close(angular, vectors.sum((0, 1)))
+        grad = torch.autograd.grad(projected.sum(), env, create_graph=True)[0]
+        mixed = torch.autograd.grad(grad.sum(), embedding)[0]
+        torch.testing.assert_close(
+            mixed, mask[..., None] * torch.full_like(embedding, 4)
+        )
 
 
 def test_se_r_compiled_force_training() -> None:

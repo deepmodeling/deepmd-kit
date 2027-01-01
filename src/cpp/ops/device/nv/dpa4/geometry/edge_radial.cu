@@ -22,6 +22,7 @@
 // The backward contracts every cotangent back onto the distance analytically;
 // the basis frequencies are inference-time constants and take no gradient.
 
+#include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -68,65 +69,66 @@ enum BasisType : int { kBessel = 0, kGaussian = 1 };
 /// ``u`` saturates outside the cutoff, where both the value and the derivative
 /// are identically zero, which is what makes the potential energy surface C3
 /// continuous at ``rcut``.
-__device__ __forceinline__ void envelope_pair(float r,
-                                              float rcut,
-                                              float inv_rcut,
+template <typename T>
+__device__ __forceinline__ void envelope_pair(T r,
+                                              T rcut,
+                                              T inv_rcut,
                                               const float* series,
                                               int order,
-                                              float& value,
-                                              float& derivative) {
+                                              T& value,
+                                              T& derivative) {
   if (order == 0) {
-    value = 1.f;
-    derivative = 0.f;
+    value = 1;
+    derivative = 0;
     return;
   }
-  const float u = fminf(fmaxf((rcut - r) * inv_rcut, 0.f), 1.f);
-  const float x = 1.f - u;
-  float s = series[order - 1];
-  float ds = 0.f;
+  const T u = fmin(fmax((rcut - r) * inv_rcut, T(0)), T(1));
+  const T x = 1 - u;
+  T s = series[order - 1];
+  T ds = 0;
   for (int k = order - 2; k >= 0; --k) {
-    ds = fmaf(x, ds, s);
-    s = fmaf(x, s, series[k]);
+    ds = fma(x, ds, s);
+    s = fma(x, s, T(series[k]));
   }
-  const float u2 = u * u;
-  const float u3 = u2 * u;
+  const T u3 = u * u * u;
   value = u3 * u * s;
-  // du/dr = -1/rcut and dx/dr = +1/rcut inside the cutoff, giving
-  // d/dr [u^4 S] = u^3 (u S' - 4 S) / rcut. Outside, u is clamped and both the
-  // value and the derivative vanish with it, which is the C3 contact.
-  derivative = (u > 0.f) ? (u3 * fmaf(u, ds, -4.f * s)) * inv_rcut : 0.f;
+  // du/dr = -1/rcut and dx/dr = +1/rcut inside the cutoff.
+  derivative = (u3 * fma(u, ds, -4 * s)) * inv_rcut;
 }
 
-/// For small t = r f the terms in (f cos(t) - phi) / r cancel.
-/// Expand f sinc(t) and its derivative through t^6 and t^5, respectively.
-/// At |t| = 1/4 the first omitted terms are below float32 rounding error.
-template <bool Derivative>
-__device__ __forceinline__ float bessel(float r,
-                                        float inv_r,
-                                        float f,
-                                        float& derivative) {
-  const float t = r * f;
-  if (fabsf(t) < 0.25f) {
-    const float t2 = t * t;
+/// Near contact the direct derivative (f cos(t) - phi) / r loses precision.
+/// Use the same even series and transition points as RadialBasis.
+template <bool Derivative, typename T>
+__device__ __forceinline__ T bessel(T r, T inv_r, T f, T& derivative) {
+  const T t = r * f;
+  constexpr T threshold = sizeof(T) == sizeof(double) ? 0.03125 : 0.25;
+  if (fabs(t) < threshold) {
+    const T t2 = t * t;
     if constexpr (Derivative) {
-      derivative = f * f * t * (-1.f / 3.f + t2 * (1.f / 30.f - t2 / 840.f));
+      derivative =
+          f * f * t *
+          (-T(1) / 3 + t2 * (T(1) / 30 - t2 * (T(1) / 840 - t2 / 45360)));
     }
-    return f * (1.f - t2 * (1.f / 6.f - t2 * (1.f / 120.f - t2 / 5040.f)));
+    return f * (1 - t2 * (T(1) / 6 - t2 * (T(1) / 120 -
+                                           t2 * (T(1) / 5040 - t2 / 362880))));
   }
   if constexpr (Derivative) {
-    float sine, cosine;
-    sincosf(t, &sine, &cosine);
-    const float phi = sine * inv_r;
-    derivative = fmaf(f, cosine, -phi) * inv_r;
+    T sine, cosine;
+    sincos(t, &sine, &cosine);
+    const T phi = sine * inv_r;
+    derivative = fma(f, cosine, -phi) * inv_r;
     return phi;
   }
-  return sinf(t) * inv_r;
+  return sin(t) * inv_r;
 }
 
+// T follows the physical distance. Only completed features are rounded to
+// the network precision. Their cotangents return in the same network dtype.
+template <typename T>
 __global__ __launch_bounds__(kThreads) void edge_radial_fwd_kernel(
-    const float* __restrict__ edge_len,  // (E,)
-    const float* __restrict__ keep,      // (E,)
-    const float* __restrict__ freqs,     // (n_radial,)
+    const T* __restrict__ edge_len,   // (E,)
+    const float* __restrict__ keep,   // (E,)
+    const float* __restrict__ freqs,  // (n_radial,)
     const float* __restrict__ env_series,
     const float* __restrict__ rbf_series,
     float* __restrict__ env,  // (E,)
@@ -135,88 +137,89 @@ __global__ __launch_bounds__(kThreads) void edge_radial_fwd_kernel(
     int64_t n_radial,
     int env_order,
     int rbf_order,
-    float rcut,
-    float inv_rcut,
-    float gaussian_coeff,
+    T rcut,
+    T inv_rcut,
+    T gaussian_coeff,
     int basis) {
   const auto& series =
       stage_series(env_series, rbf_series, env_order, rbf_order);
 
   for (int64_t e = blockIdx.x * static_cast<int64_t>(kThreads) + threadIdx.x;
        e < n_edge; e += static_cast<int64_t>(kThreads) * gridDim.x) {
-    const float r = edge_len[e];
-    const float mask = keep[e];
-    float e1 = 0.f;
-    float d1 = 0.f;
+    const T r = edge_len[e];
+    const T mask = keep[e];
+    T e1 = 0;
+    T d1 = 0;
     envelope_pair(r, rcut, inv_rcut, series.env, env_order, e1, d1);
     env[e] = mask * e1;
 
-    float e2 = 0.f;
-    float d2 = 0.f;
+    T e2 = 0;
+    T d2 = 0;
     envelope_pair(r, rcut, inv_rcut, series.rbf, rbf_order, e2, d2);
-    const float scale = mask * e2;
+    const T scale = mask * e2;
     float* row = rbf + e * n_radial;
     if (basis == kBessel) {
       // The sinc limit at zero distance is phi(0) = f.
-      const float inv_r = r == 0.f ? 0.f : 1.f / r;
+      const T inv_r = r == 0 ? 0 : T(1) / r;
       for (int64_t n = 0; n < n_radial; ++n) {
-        float unused;
-        row[n] = scale * bessel<false>(r, inv_r, freqs[n], unused);
+        T unused;
+        row[n] = scale * bessel<false>(r, inv_r, T(freqs[n]), unused);
       }
     } else {
       for (int64_t n = 0; n < n_radial; ++n) {
-        const float dr = r - freqs[n];
-        row[n] = scale * expf(dr * dr * gaussian_coeff);
+        const T dr = r - freqs[n];
+        row[n] = scale * exp(dr * dr * gaussian_coeff);
       }
     }
   }
 }
 
+template <typename T>
 __global__ __launch_bounds__(kThreads) void edge_radial_bwd_kernel(
     const float* __restrict__ grad_env,  // (E,)
     const float* __restrict__ grad_rbf,  // (E, n_radial)
-    const float* __restrict__ edge_len,  // (E,)
+    const T* __restrict__ edge_len,      // (E,)
     const float* __restrict__ keep,      // (E,)
     const float* __restrict__ freqs,     // (n_radial,)
     const float* __restrict__ env_series,
     const float* __restrict__ rbf_series,
-    float* __restrict__ grad_len,  // (E,)
+    T* __restrict__ grad_len,  // (E,)
     int64_t n_edge,
     int64_t n_radial,
     int env_order,
     int rbf_order,
-    float rcut,
-    float inv_rcut,
-    float gaussian_coeff,
+    T rcut,
+    T inv_rcut,
+    T gaussian_coeff,
     int basis) {
   const auto& series =
       stage_series(env_series, rbf_series, env_order, rbf_order);
 
   for (int64_t e = blockIdx.x * static_cast<int64_t>(kThreads) + threadIdx.x;
        e < n_edge; e += static_cast<int64_t>(kThreads) * gridDim.x) {
-    const float r = edge_len[e];
-    const float mask = keep[e];
-    float e1 = 0.f;
-    float d1 = 0.f;
+    const T r = edge_len[e];
+    const T mask = keep[e];
+    T e1 = 0;
+    T d1 = 0;
     envelope_pair(r, rcut, inv_rcut, series.env, env_order, e1, d1);
-    float total = grad_env[e] * mask * d1;
+    T total = grad_env[e] * mask * d1;
 
-    float e2 = 0.f;
-    float d2 = 0.f;
+    T e2 = 0;
+    T d2 = 0;
     envelope_pair(r, rcut, inv_rcut, series.rbf, rbf_order, e2, d2);
     const float* row = grad_rbf + e * n_radial;
-    const float inv_r = r == 0.f ? 0.f : 1.f / r;
+    const T inv_r = r == 0 ? 0 : T(1) / r;
     for (int64_t n = 0; n < n_radial; ++n) {
-      float phi = 0.f;
-      float dphi = 0.f;
+      T phi = 0;
+      T dphi = 0;
       if (basis == kBessel) {
-        phi = bessel<true>(r, inv_r, freqs[n], dphi);
+        phi = bessel<true>(r, inv_r, T(freqs[n]), dphi);
       } else {
-        const float dr = r - freqs[n];
-        phi = expf(dr * dr * gaussian_coeff);
-        dphi = phi * 2.f * dr * gaussian_coeff;
+        const T dr = r - freqs[n];
+        phi = exp(dr * dr * gaussian_coeff);
+        dphi = phi * 2 * dr * gaussian_coeff;
       }
-      total = fmaf(row[n] * mask, fmaf(dphi, e2, phi * d2), total);
+      total = fma(row[n] * mask, fma(dphi, e2, phi * d2), total);
     }
     grad_len[e] = total;
   }
@@ -230,8 +233,9 @@ void check_inputs(const torch::Tensor& edge_len,
                   double rcut,
                   int64_t basis,
                   const char* what) {
-  TORCH_CHECK(edge_len.is_cuda() && edge_len.scalar_type() == torch::kFloat,
-              what, ": the distance must be cuda fp32");
+  TORCH_CHECK(edge_len.is_cuda() && (edge_len.scalar_type() == torch::kFloat ||
+                                     edge_len.scalar_type() == torch::kDouble),
+              what, ": the distance must be cuda fp32 or fp64");
   TORCH_CHECK(
       edge_len.dim() == 1 || (edge_len.dim() == 2 && edge_len.size(1) == 1),
       what, ": the distance must have shape (E,) or (E, 1)");
@@ -291,8 +295,8 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_edge_radial(
 
   const int64_t n_edge = edge_len.size(0);
   const int64_t n_radial = freqs.numel();
-  auto env = torch::empty({n_edge, 1}, edge_len.options());
-  auto rbf = torch::empty({n_edge, n_radial}, edge_len.options());
+  auto env = torch::empty({n_edge, 1}, keep.options());
+  auto rbf = torch::empty({n_edge, n_radial}, keep.options());
   if (n_edge == 0) {
     return {env, rbf};
   }
@@ -302,15 +306,16 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_edge_radial(
   env_series = env_series.contiguous();
   rbf_series = rbf_series.contiguous();
   const int rbf_order = static_cast<int>(rbf_series.size(0));
-  edge_radial_fwd_kernel<<<dim3(block_count(n_edge)), dim3(kThreads), 0,
-                           at::cuda::getCurrentCUDAStream()>>>(
-      edge_len.data_ptr<float>(), keep.data_ptr<float>(),
-      freqs.data_ptr<float>(), env_series.data_ptr<float>(),
-      rbf_order > 0 ? rbf_series.data_ptr<float>() : nullptr,
-      env.data_ptr<float>(), rbf.data_ptr<float>(), n_edge, n_radial,
-      static_cast<int>(env_series.size(0)), rbf_order, static_cast<float>(rcut),
-      static_cast<float>(1.0 / rcut), static_cast<float>(gaussian_coeff),
-      static_cast<int>(basis));
+  AT_DISPATCH_FLOATING_TYPES(edge_len.scalar_type(), "dpa4_edge_radial", [&] {
+    edge_radial_fwd_kernel<scalar_t><<<block_count(n_edge), kThreads, 0,
+                                       at::cuda::getCurrentCUDAStream()>>>(
+        edge_len.data_ptr<scalar_t>(), keep.data_ptr<float>(),
+        freqs.data_ptr<float>(), env_series.data_ptr<float>(),
+        rbf_order > 0 ? rbf_series.data_ptr<float>() : nullptr,
+        env.data_ptr<float>(), rbf.data_ptr<float>(), n_edge, n_radial,
+        static_cast<int>(env_series.size(0)), rbf_order, rcut, 1.0 / rcut,
+        gaussian_coeff, static_cast<int>(basis));
+  });
   dpa4::check_launch("dpa4_edge_radial");
   return {env, rbf};
 }
@@ -356,16 +361,18 @@ torch::Tensor dpa4_edge_radial_backward(torch::Tensor grad_env,
   env_series = env_series.contiguous();
   rbf_series = rbf_series.contiguous();
   const int rbf_order = static_cast<int>(rbf_series.size(0));
-  edge_radial_bwd_kernel<<<dim3(block_count(n_edge)), dim3(kThreads), 0,
-                           at::cuda::getCurrentCUDAStream()>>>(
-      grad_env.data_ptr<float>(), grad_rbf.data_ptr<float>(),
-      edge_len.data_ptr<float>(), keep.data_ptr<float>(),
-      freqs.data_ptr<float>(), env_series.data_ptr<float>(),
-      rbf_order > 0 ? rbf_series.data_ptr<float>() : nullptr,
-      grad_len.data_ptr<float>(), n_edge, n_radial,
-      static_cast<int>(env_series.size(0)), rbf_order, static_cast<float>(rcut),
-      static_cast<float>(1.0 / rcut), static_cast<float>(gaussian_coeff),
-      static_cast<int>(basis));
+  AT_DISPATCH_FLOATING_TYPES(
+      edge_len.scalar_type(), "dpa4_edge_radial_backward", [&] {
+        edge_radial_bwd_kernel<scalar_t><<<block_count(n_edge), kThreads, 0,
+                                           at::cuda::getCurrentCUDAStream()>>>(
+            grad_env.data_ptr<float>(), grad_rbf.data_ptr<float>(),
+            edge_len.data_ptr<scalar_t>(), keep.data_ptr<float>(),
+            freqs.data_ptr<float>(), env_series.data_ptr<float>(),
+            rbf_order > 0 ? rbf_series.data_ptr<float>() : nullptr,
+            grad_len.data_ptr<scalar_t>(), n_edge, n_radial,
+            static_cast<int>(env_series.size(0)), rbf_order, rcut, 1.0 / rcut,
+            gaussian_coeff, static_cast<int>(basis));
+      });
   dpa4::check_launch("dpa4_edge_radial_backward");
   return grad_len;
 }

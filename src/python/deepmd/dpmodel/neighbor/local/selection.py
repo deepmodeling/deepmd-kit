@@ -35,6 +35,7 @@ from deepmd.dpmodel.neighbor.local.images import (
     frame_image_bounds,
 )
 from deepmd.tensors.array_api import (
+    xp_has_static_size,
     xp_index_iota,
     xp_prefix_sum,
     xp_scatter_sum,
@@ -881,8 +882,8 @@ def vacant_rows(
     capacity = count.shape[0] * empty.shape[1]
     if (
         slot is not None
-        and isinstance(slot.shape[0], int)
-        and isinstance(capacity, int)
+        and xp_has_static_size(slot, slot.shape[0])
+        and xp_has_static_size(count, capacity)
         and slot.shape[0] == capacity
     ):
         return None
@@ -908,7 +909,7 @@ def vacant_rows(
     limit = xp_take_rows(begin, hi)
     size = xp.where(hi > lo, limit - first, xp.zeros_like(first))
     gap, run = expand_ranges(limit, size)
-    if isinstance(gap.shape[0], int) and gap.shape[0] == 0:
+    if xp_has_static_size(gap, gap.shape[0]) and gap.shape[0] == 0:
         return None
 
     # Only the interior boundaries separate slots. Inverting the two

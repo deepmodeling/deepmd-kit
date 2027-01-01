@@ -129,6 +129,24 @@ def xp_type_indices(atype: Array) -> Array:
     return xp.astype(atype, xp.int64)
 
 
+def xp_has_static_size(value: Array, size: int) -> bool:
+    """Check a size derived from an array shape without specializing it.
+
+    Dynamo treats symbolic integers as instances of ``int``, even for
+    data-dependent lengths that cannot be evaluated during tracing.
+    """
+    if array_api_compat.is_torch_array(value):
+        import torch
+
+        if torch.compiler.is_compiling():
+            from torch.fx.experimental.symbolic_shapes import (
+                has_static_value,
+            )
+
+            return has_static_value(size)
+    return isinstance(size, int)
+
+
 def xp_index_iota(value: Array) -> Array:
     """Return ``[0, ..., value.shape[0] - 1]`` without an avoidable scan.
 
@@ -138,7 +156,7 @@ def xp_index_iota(value: Array) -> Array:
     """
     xp = array_api_compat.array_namespace(value)
     length = value.shape[0]
-    if isinstance(length, int):
+    if xp_has_static_size(value, length):
         return xp.arange(
             length,
             dtype=xp.int64,
