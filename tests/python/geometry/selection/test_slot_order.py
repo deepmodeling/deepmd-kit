@@ -11,6 +11,9 @@ import torch
 from deepmd.atomistic.cell import (
     inter2phys,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    extend_coord_with_ghosts,
+)
 from deepmd.dpmodel.neighbor.local.selection import (
     build_multiple_neighbor_list,
     format_nlist,
@@ -19,7 +22,6 @@ from deepmd.dpmodel.neighbor.local.selection import (
 )
 from deepmd.execution.search.dense import (
     build_neighbor_list,
-    extend_coord_with_ghosts,
 )
 from deepmd.tensors.device import (
     default_device,

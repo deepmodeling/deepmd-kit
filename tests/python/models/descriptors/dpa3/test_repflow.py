@@ -14,11 +14,11 @@ from deepmd.dpmodel.descriptor.dpa3.descriptor import (
 from deepmd.dpmodel.neighbor.environment.matrix import (
     compute_exp_sw,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.stats.env_mat import (
     EnvMatStat,
-)
-from deepmd.execution.search.dense import (
-    build_bounded_graph,
 )
 from deepmd.tensors.device import (
     default_device,

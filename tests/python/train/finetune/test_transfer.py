@@ -39,6 +39,8 @@ from deepmd.tensors.device import (
     default_device,
 )
 from deepmd.train.prepare.finetune import (
+    finetune_definition,
+    prepare_finetune_layout,
     transfer_finetune_weights,
 )
 from deepmd.train.prepare.inheritance import (
@@ -74,6 +76,7 @@ from tests.cases.sources.npy import (
     write_system,
 )
 from tests.cases.training.multitask import (
+    _descriptor_dpa1,
     _make_multitask_config,
 )
 from tests.python.train.finetune.inputs import (
@@ -490,6 +493,61 @@ def test_shared_hybrid_children_use_the_retained_source() -> None:
         )
         torch.testing.assert_close(
             fresh[1].state_dict(), original[0].state_dict(), check_device=False
+        )
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("standalone", ["model_1", "model_2"])
+@pytest.mark.parametrize("inherit_script", [False, True])
+def test_shared_descriptor_across_hybrid_boundary(
+    standalone: str, inherit_script: bool, ranked: bool
+) -> None:
+    """A full descriptor can share a feature segment with a hybrid in either role."""
+    base = se_a_water_model()
+    first = {**_descriptor_dpa1, "attn_layer": 0} if ranked else base["descriptor"]
+    second = {**first, "seed": 17}
+    if inherit_script:
+        second["neuron"] = [4, 8]
+    saved = {
+        "other": {**base, "descriptor": {"type": "hybrid", "list": [first, first]}},
+        "model_2": {
+            **base,
+            "descriptor": second
+            if standalone == "model_2"
+            else {"type": "hybrid", "list": [first, second]},
+        },
+    }
+    source_models = {key: build(params) for key, params in saved.items()}
+    expected = source_models["model_2"].get_descriptor()
+    if standalone == "model_1":
+        expected = expected.descrpt_list[1]
+    if ranked:
+        expected.select_ranked_neighbors()
+    write("shared.pt", source_models)
+    source = TrainingSource.load(finetune_model="shared.pt")
+    config = _make_multitask_config(first)
+    tasks = config["model"]["model_dict"]
+    hybrid = "model_2" if standalone == "model_1" else "model_1"
+    tasks[hybrid]["descriptor"] = {"type": "hybrid", "list": [first, "my_descriptor"]}
+    resolved, bindings = resolve_training(
+        config, source, use_pretrain_script=inherit_script
+    )
+    if ranked:
+        params = resolved["model"]["model_dict"]["model_1"]
+        rule = bindings.finetune_links["model_1"]
+        fresh = build(finetune_definition(source, params, rule))
+        prepare_finetune_layout(source, fresh, rule)
+        segment = fresh.get_descriptor()
+        if hybrid == "model_1":
+            assert not segment.descrpt_list[0].graph_lower_disabled
+            segment = segment.descrpt_list[1]
+        assert segment.graph_lower_disabled
+    with closing(Trainer(resolved, bindings, compute_neighbor_stats=False)) as trainer:
+        full = trainer.tasks[standalone].model.get_descriptor()
+        child = trainer.tasks[hybrid].model.get_descriptor().descrpt_list[1]
+        assert next(full.parameters()) is next(child.parameters())
+        torch.testing.assert_close(
+            full.state_dict(), expected.state_dict(), check_device=False
         )
 
 

@@ -23,15 +23,11 @@ import numpy as np
 from deepmd.atomistic.cell import (
     normalize_coord,
 )
-from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
-)
-from deepmd.dpmodel.neighbor.local.selection import (
-    finalize_neighbor_graph,
-    rank_candidate_rows,
-)
 from deepmd.execution.geometry.candidates import (
     neighbor_graph_from_ijs,
+)
+from deepmd.execution.geometry.csr import (
+    finalize_neighbor_graph,
 )
 from deepmd.execution.search.dense import (
     candidate_radius,
@@ -289,78 +285,3 @@ def ase_candidates(
     if keep is not None:
         dst, src = keep[dst], keep[src]
     return dst, src, images, shifts, distance
-
-
-def ase_image_edges(
-    neighbor_list: NewPrimitiveNeighborList,
-    coords: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray | None,
-    radius: float,
-    *,
-    limit: int | None = None,
-    displacement: np.ndarray | None = None,
-) -> ImageEdges:
-    """Collect ASE image edges for a batch of frames.
-
-    Site expansion needs every candidate and its periodic image.
-    For ordinary bounded neighborhoods, ``limit`` selects
-    the nearest images before transfer to the model device.
-
-    Returns
-    -------
-    ImageEdges
-        Physical coordinates with shape (N, 3), flat center and owner IDs,
-        and source image coordinates with shape (E, 3). The same owner can
-        occur in multiple images. Periodic candidates for site expansion
-        also carry their integer shifts relative to the wrapped owners.
-    """
-    if displacement is not None:
-        # Both endpoints can move toward each other from outside the physical
-        # cutoff. Rank the sites only after adding their offsets.
-        radius += 2 * np.linalg.norm(displacement, axis=-1).max(initial=0.0)
-        limit = None
-    nf, nloc = atype.shape
-    coords = np.asarray(coords, dtype=np.float64).reshape(nf, nloc, 3)
-    if not nf:
-        empty = np.empty(0, dtype=np.int64)
-        return ImageEdges(coords.reshape(0, 3), empty, empty, coords.reshape(0, 3))
-    if box is not None:
-        # Image priority is relative to the wrapped owners. Wrap in the
-        # search precision to distinguish near ties before site expansion.
-        box = np.asarray(box, dtype=np.float64).reshape(nf, 3, 3)
-        coords = normalize_coord(coords, box)
-    frames = []
-    shifts = []
-    for frame in range(nf):
-        cell = None if box is None else box[frame].reshape(3, 3)
-        dst, src, images, offsets, distance = ase_candidates(
-            neighbor_list, coords[frame], atype[frame], cell, radius
-        )
-        if limit is None:
-            ids = np.flatnonzero(distance <= radius)
-            if cell is not None:
-                shifts.append(offsets.take(ids, axis=0))
-        else:
-            ids, _ = rank_candidate_rows(
-                distance,
-                np.bincount(dst, minlength=nloc),
-                limit,
-                radius,
-                owners=src,
-                shifts=offsets if cell is not None else None,
-            )
-        offset = frame * nloc
-        frames.append((dst[ids] + offset, src[ids] + offset, images.take(ids, axis=0)))
-
-    def combine(parts: tuple[np.ndarray, ...]) -> np.ndarray:
-        return parts[0] if nf == 1 else np.concatenate(parts)
-
-    dst, src, images = (combine(parts) for parts in zip(*frames, strict=True))
-    return ImageEdges(
-        coords.reshape(-1, 3),
-        dst,
-        src,
-        np.asarray(images, dtype=np.float64),
-        combine(tuple(shifts)) if shifts else None,
-    )

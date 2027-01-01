@@ -18,24 +18,27 @@ import array_api_compat
 
 from deepmd.atomistic.cell import (
     cell_indices,
+    inverse_cell,
 )
 from deepmd.dpmodel.definition.precision import (
     get_xp_precision,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
+    GraphLayout,
     NeighborGraph,
     NeighborSelection,
     apply_pair_exclusion,
     edge_displacements,
+    pad_and_guard_edges,
 )
-from deepmd.execution.geometry.csr import (
-    attach_edge_csr,
+from deepmd.dpmodel.neighbor.local.images import (
+    frame_image_bounds,
 )
 from deepmd.tensors.array_api import (
     xp_index_iota,
     xp_prefix_sum,
     xp_scatter_sum,
+    xp_stop_gradient,
     xp_take_along_axis,
     xp_take_first_n,
     xp_take_rows,
@@ -52,6 +55,9 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from deepmd.atomistic.neighbors import (
+        ImageEdges,
+    )
     from deepmd.dpmodel.neighbor.local.exclusions import (
         PairExclusions,
     )
@@ -136,6 +142,35 @@ def candidate_order(
     return order
 
 
+def _table_shifts(
+    positions: Array, owners: Array | None, index: Array, cell: Array, nloc: int
+) -> Array:
+    """Recover canonical shifts without flooring rounded translated positions."""
+    xp = array_api_compat.array_namespace(positions)
+    nf = positions.shape[0]
+    points = xp.astype(xp_stop_gradient(positions), xp.float64, copy=False)
+    cell = xp.astype(xp.reshape(cell, (nf, 3, 3)), xp.float64, copy=False)
+    inverse = inverse_cell(cell)
+    if owners is None:
+        wraps = cell_indices(points, cell, inverse=inverse)
+    else:
+        # A translated coordinate just inside a face can round onto that
+        # face. The difference from its owner is an integer lattice vector.
+        local = points[:, :nloc, :]
+        valid = (owners >= 0) & (owners < nloc)
+        owner = xp.where(valid, owners, 0)
+        lookup = xp.broadcast_to(owner[:, :, None], points.shape)
+        delta = points - xp_take_along_axis(local, lookup, axis=1)
+        delta = xp.where(xp.isfinite(delta), delta, xp.zeros_like(delta))
+        shift = xp.round(delta @ inverse)
+        wrapped = cell_indices(local, cell, inverse=inverse)
+        wraps = xp_take_along_axis(wrapped, lookup, axis=1) + shift
+    wraps = xp.astype(wraps, xp.int64)
+    lookup = xp.broadcast_to(index, (*index.shape[:2], 3))
+    selected = xp_take_along_axis(wraps, lookup, axis=1)
+    return xp.reshape(selected, (nf, nloc, -1, 3)) - wraps[:, :nloc, None, :]
+
+
 def format_nlist(
     extended_coord: Array,
     nlist: Array,
@@ -199,6 +234,11 @@ def format_nlist(
     vectors = xp.reshape(images, (nf, nloc, width, 3)) - centers[:, :, None, :]
     distance = xp.linalg.vector_norm(vectors, axis=-1)
     valid = valid & (distance <= rcut)
+    shifts = None
+    if box is not None and nloc and nf:
+        shifts = _table_shifts(positions, owners, index, box, nloc)
+        bounds = frame_image_bounds(box, rcut)
+        valid &= xp.all(xp.abs(shifts) <= bounds[:, None, None, :], axis=-1)
     selected = xp.where(valid, nlist, -1)
     if extra_nlist_sort or width > nnei:
         keys = xp.where(valid, distance, xp.inf)
@@ -207,17 +247,6 @@ def format_nlist(
             source = xp.reshape(
                 xp_take_along_axis(owners, index[..., 0], axis=1), nlist.shape
             )
-        shifts = None
-        if box is not None:
-            # The cell index of a translated image is w_j + s. Subtract
-            # the center's w_i without translating either endpoint again.
-            cell = xp.astype(xp.reshape(box, (nf, 3, 3)), xp.float64, copy=False)
-            cells = cell_indices(xp.astype(positions, xp.float64, copy=False), cell)
-            cells = xp.astype(cells, xp.int64)
-            image_cells = xp_take_along_axis(
-                cells, xp.broadcast_to(index, images.shape), axis=1
-            )
-            shifts = xp.reshape(image_cells, (*nlist.shape, 3)) - cells[:, :nloc, None]
         order = candidate_order(keys, source, shifts)
         selected = xp_take_along_axis(selected, order[..., : min(nnei, width)], axis=-1)
     return _pad_rows(selected, nnei)
@@ -893,51 +922,6 @@ def vacant_rows(
     return owner, extra, right - left, left % empty.shape[1]
 
 
-def finalize_neighbor_graph(
-    graph: NeighborGraph,
-    n_nodes: int,
-    *,
-    atype: Array,
-    pair_excl: PairExclusions | None,
-    compact: bool,
-    with_csr: bool,
-    canonicalize: bool = False,
-    destination_sorted: bool = False,
-    destination_row_ptr: Array | None = None,
-    presorted: bool = False,
-) -> NeighborGraph:
-    """Apply pair exclusions before attaching CSR views to a search result.
-
-    The input graph carries geometric edges and any guards, without CSR.
-    A destination-major search may supply the offsets of its active prefix.
-    Masking pairs invalidates those offsets and can leave holes in that prefix.
-    Stable compaction restores a contiguous prefix without changing its order.
-    A search can declare a grouped prefix with presorted while reserving
-    destination_sorted for an explicit ordering guarantee.
-    """
-    if pair_excl is not None:
-        xp = array_api_compat.array_namespace(graph.edge_mask)
-        types = xp.asarray(atype, device=graph.edge_mask.device)
-        filtered = apply_pair_exclusion(
-            graph, xp.reshape(types, (-1,)), pair_excl, compact=compact
-        )
-        if filtered is not graph:
-            presorted = presorted and compact
-            destination_sorted = destination_sorted and compact
-            destination_row_ptr = None
-        graph = filtered
-    if not (with_csr or canonicalize):
-        return graph
-    return attach_edge_csr(
-        graph,
-        n_nodes,
-        canonicalize=canonicalize,
-        destination_sorted=destination_sorted,
-        destination_row_ptr=destination_row_ptr,
-        presorted=presorted,
-    )
-
-
 def ranked_image_graph(
     edges: ImageEdges,
     atype: Array,
@@ -952,14 +936,12 @@ def ranked_image_graph(
     assigned_slots: bool = False,
     occupied: Array | None = None,
     distance: Array | None = None,
-    with_csr: bool = False,
 ) -> NeighborGraph:
     """Bind selected images at the precisions of the descriptor and its input.
 
     A mixed parent row allocates species quotas from surviving images.
     Final species blocks retain their columns through masking and pair
     exclusions. A hole always has a safe lookup index.
-    CSR views are attached after exclusions and any distance reordering.
     """
     xp = array_api_compat.array_namespace(atype)
     nf, nloc = atype.shape
@@ -1001,7 +983,6 @@ def ranked_image_graph(
         sort_neighbors=sort_neighbors,
         distance=distance,
         has_holes=occupied is not None,
-        with_csr=with_csr,
     )
 
 
@@ -1013,9 +994,8 @@ def finalize_ranked_graph(
     sort_neighbors: bool,
     distance: Array | None = None,
     has_holes: bool = False,
-    with_csr: bool = False,
 ) -> NeighborGraph:
-    """Apply pair exclusions to selected slots before optional ordering and CSR."""
+    """Apply pair exclusions to selected slots before optional ordering."""
     xp = array_api_compat.array_namespace(atype)
     nf, nloc = atype.shape
     filtered = apply_pair_exclusion(graph, xp.reshape(atype, (-1,)), pair_excl)
@@ -1035,16 +1015,105 @@ def finalize_ranked_graph(
             )
             keep = xp_take_rows(keep, order)
         filtered = ordered_edge_view(filtered, keep)
-    if not with_csr:
-        return filtered
-    # Center order preserves vacant ranks. An identity CSR permutation also
-    # requires every occupied edge to precede all masked slots.
-    active_prefix = compact or (
-        filtered is graph and distance is None and not has_holes
+    return filtered
+
+
+def _within_shell(cell: Array, shifts: Array, frame: Array, cutoff: float) -> Array:
+    xp = array_api_compat.array_namespace(cell)
+    bounds = frame_image_bounds(xp_stop_gradient(cell), cutoff)
+    return xp.all(xp.abs(shifts) <= xp.take(bounds, frame, axis=0), axis=-1)
+
+
+def full_image_mask(
+    delta: Array,
+    cell: Array | None,
+    shifts: Array | None,
+    frame: Array | None,
+    cutoff: float,
+) -> Array:
+    """Check physical distances and lattice shells after a wider candidate search."""
+    xp = array_api_compat.array_namespace(delta)
+    keep = xp.linalg.vector_norm(xp_stop_gradient(delta), axis=-1) <= cutoff
+    if cell is not None and shifts is not None:
+        assert frame is not None
+        keep = keep & _within_shell(cell, shifts, frame, cutoff)
+    return keep
+
+
+def full_image_graph(
+    cutoff: float,
+    types: Array,
+    cell: Array | None,
+    edges: ImageEdges,
+    eligible: Array | None = None,
+    layout: GraphLayout | None = None,
+) -> NeighborGraph:
+    """Check the inclusive physical cutoff without compacting the device rows."""
+    nf, width = types.shape
+    xp = array_api_compat.array_namespace(types)
+    delta = edges.images - xp_take_rows(edges.centers, edges.dst)
+    frame = edges.dst // width if cell is not None else None
+    keep = full_image_mask(delta, cell, edges.image_shifts, frame, cutoff)
+    if layout is None:
+        layout = GraphLayout()
+    if eligible is not None:
+        keep = keep & eligible
+    index = xp.stack((edges.src, edges.dst))
+    if layout.edge_capacity is not None:
+        # Capacity limits the physical graph, including no extra shell
+        # from the provider's search tolerance.
+        index, delta = index[:, keep], delta[keep]
+    index, vectors, mask = pad_and_guard_edges(
+        index,
+        delta,
+        layout.edge_capacity,
+        layout.edge_guards(nf * width),
     )
-    return attach_edge_csr(
-        filtered,
-        nf * nloc,
-        destination_sorted=filtered.destination_sorted,
-        presorted=filtered.destination_sorted and active_prefix,
+    if layout.edge_capacity is None:
+        mask = xp.concat((keep, mask[delta.shape[0] :]))
+    graph = NeighborGraph(
+        xp.full((nf,), width, dtype=xp.int64, device=types.device),
+        index,
+        vectors,
+        mask,
     )
+    return graph
+
+
+def rank_image_rows(
+    edges: ImageEdges,
+    cell: Array | None,
+    width: int,
+    cutoff: float,
+    limit: int,
+) -> tuple[Array, Array]:
+    """Rank counted candidates in blocks without constructing a global edge sort."""
+    xp = array_api_compat.array_namespace(edges.images)
+    rows = edges.rows
+    assert rows is not None
+    delta = edges.images - xp_take_rows(edges.centers, edges.dst)
+    distance = xp.linalg.vector_norm(xp_stop_gradient(delta), axis=-1)
+    owners = edges.src
+    if edges.stable_ids is not None:
+        owners = xp_take_rows(edges.stable_ids, owners)
+    shifts = edges.image_shifts
+    if cell is not None and shifts is not None:
+        within = _within_shell(cell, shifts, edges.dst // width, cutoff)
+        distance = xp.where(within, distance, xp.inf)
+    group = None
+    if not rows.destination_sorted:
+        group = xp.argsort(edges.dst, stable=True)
+        distance = xp_take_rows(distance, group)
+        owners = xp_take_rows(owners, group)
+        if shifts is not None:
+            shifts = xp_take_rows(shifts, group)
+    ids, slots = rank_candidate_rows(
+        distance,
+        rows.counts,
+        limit,
+        cutoff,
+        width=rows.width,
+        owners=owners,
+        shifts=shifts,
+    )
+    return (ids if group is None else xp_take_rows(group, ids)), slots

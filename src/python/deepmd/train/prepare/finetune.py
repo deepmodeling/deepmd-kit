@@ -15,20 +15,31 @@ import torch
 
 from deepmd.checkpoint.definition import (
     checkpoint_descriptor,
+    checkpoint_hybrid,
 )
 from deepmd.dpmodel.assembly.expert_merge import (
     branch_local_parameters,
+)
+from deepmd.dpmodel.assembly.sharing import (
+    SharedReference,
 )
 from deepmd.dpmodel.composition.terms.linear import (
     LinearEnergyAtomicModel,
     learned_atomic_models,
 )
 from deepmd.dpmodel.definition.records import (
+    component_records,
     expand_model_composition,
 )
 from deepmd.dpmodel.descriptor.representation.backbone import (
     EnvironmentDescriptor,
     SelectableDescriptor,
+)
+from deepmd.dpmodel.descriptor.representation.hybrid import (
+    DescrptHybrid,
+)
+from deepmd.dpmodel.options.model.spin import (
+    spin_selection,
 )
 from deepmd.tensors.device import (
     default_device,
@@ -61,6 +72,20 @@ class TaskTransfer:
     kernel_changed: bool
 
 
+def _descriptor_path(source: TrainingSource, ref: SharedReference) -> str:
+    """Locate a shared descriptor in the source task's module hierarchy."""
+    task = source.task_params[ref.task]
+    spin = spin_selection(task)
+    prefix = "backbone_model." if spin is not None and spin.mode is None else ""
+    for path, component, _ in component_records(task):
+        if component is task.get("descriptor"):
+            key = prefix + "atomic_model." + path
+            if ref.index is not None:
+                key += f"descrpt_list.{ref.index}."
+            return key
+    raise ValueError(f"Task {ref.task!r} has no standalone descriptor to share.")
+
+
 def finetune_definition(
     source: TrainingSource,
     params: dict[str, Any],
@@ -85,6 +110,17 @@ def finetune_definition(
     }
     paths = match_learned_paths(targets, children)
 
+    def segment(config: dict, index: int | None, types: list[str]) -> dict:
+        ref = rule.descriptor_source(index)
+        path = _descriptor_path(source, ref)
+        return checkpoint_descriptor(
+            config,
+            source.model_state,
+            f"model.{ref.task}.{path}",
+            (source.task_params[ref.task]["type_map"], types),
+            source=ref.recorded_value(source.task_params),
+        )
+
     def term(index: int, target: dict[str, Any]) -> dict[str, Any]:
         if "descriptor" not in target:
             return target
@@ -93,16 +129,21 @@ def finetune_definition(
         key = prefix
         if "models" in script or "use_srtab" in script:
             key += f"models.{index}."
-        descriptor = checkpoint_descriptor(
-            target["descriptor"],
-            source.model_state,
-            key + "descriptor.",
-            (
-                child.get("type_map", rule.source_types),
-                target.get("type_map", rule.type_map),
-            ),
-            source=child["descriptor"],
-        )
+        config = target["descriptor"]
+        types = target.get("type_map", rule.type_map)
+        if not rule.descriptor_sources:
+            descriptor = checkpoint_descriptor(
+                config,
+                source.model_state,
+                key + "descriptor.",
+                (child.get("type_map", rule.source_types), types),
+                source=child["descriptor"],
+            )
+        elif config["type"] == "hybrid":
+            parts = [segment(item, i, types) for i, item in enumerate(config["list"])]
+            descriptor = checkpoint_hybrid(config, parts, child["descriptor"])
+        else:
+            descriptor = segment(config, None, types)
         return {**target, "descriptor": descriptor}
 
     if "models" not in params:
@@ -127,6 +168,20 @@ def prepare_finetune_layout(
         if isinstance(layer, SelectableDescriptor)
     }
     if not policies:
+        return
+    if rule.descriptor_sources:
+        descriptor = target.get_descriptor()
+        components = (
+            enumerate(descriptor.descrpt_list)
+            if isinstance(descriptor, DescrptHybrid)
+            else [(None, descriptor)]
+        )
+        for index, component in components:
+            ref = rule.descriptor_source(index)
+            path = _descriptor_path(source, ref).removesuffix(".")
+            ranked = SelectableDescriptor.ranked_paths(source.model_state, ref.task)
+            if path in ranked:
+                component.select_ranked_neighbors()
         return
     # A single descriptor can move across a composition boundary. Its
     # policy flags are relative to that descriptor, including hybrid leaves.
@@ -174,9 +229,9 @@ def _prepare_transfer(
     rule: FinetuneRuleItem,
 ) -> tuple[torch.nn.Module, dict[int, frozenset[int]]]:
     """Materialize only the selected branch, independently for each type map."""
-    pretrained, script = source.restore_finetune_model(rule.source_task)
+    pretrained, _ = source.restore_finetune_model(rule.source_task)
     pretrained = pretrained.to(default_device())
-    rule.warn_config_mismatch(params, script)
+    rule.warn_config_mismatch(params, source.task_params)
     # Compositions project the parent statistics separately from each
     # learned term. A child may need rows outside the parent's type map.
     composed = any(
@@ -186,25 +241,35 @@ def _prepare_transfer(
     rows = {}
     if not rule.random_fitting and (rule.has_new_type or composed):
         rows = _retained_rows(pretrained, target)
+    root = rule.descriptor_source(None)
+    if root.index is not None:
+        parts = learned_parts(pretrained)
+        if len(parts) != 1:
+            raise ValueError(
+                f"Task {root.task!r} requires one learned component to select "
+                f"hybrid descriptor {root.index}, got {list(parts)}."
+            )
+        part = next(iter(parts.values()))
+        part.descriptor = part.descriptor.descrpt_list[root.index]
     if rule.indices is not None and not composed:
         pretrained.change_type_map(
             rule.type_map,
             model_with_new_type_stat=target if rule.has_new_type else None,
         )
-    if rule.descriptor_sources:
-        # The restored source is private to this transfer. Replace each
-        # assigned child only after projecting it into its own target order.
-        children = pretrained.get_descriptor().descrpt_list
-        targets = target.get_descriptor().descrpt_list
-        for index, ref in rule.descriptor_sources.items():
-            owner, _ = source.restore_finetune_model(ref.task)
-            component = owner.get_descriptor()
-            if ref.index is not None:
-                component = component.descrpt_list[ref.index]
-            component = component.to(default_device())
-            if owner.get_type_map() != rule.type_map:
-                component.change_type_map(rule.type_map, targets[index])
-            children[index] = component
+    # The restored source is private to this transfer. Replace assigned
+    # children only after projecting each into its own target order.
+    for dest, ref in rule.descriptor_sources.items():
+        if dest.index is None:
+            continue
+        owner, _ = source.restore_finetune_model(ref.task)
+        component = owner.get_descriptor()
+        if ref.index is not None:
+            component = component.descrpt_list[ref.index]
+        component = component.to(default_device())
+        if owner.get_type_map() != rule.type_map:
+            child = target.get_descriptor().descrpt_list[dest.index]
+            component.change_type_map(rule.type_map, child)
+        pretrained.get_descriptor().descrpt_list[dest.index] = component
     return pretrained, rows
 
 

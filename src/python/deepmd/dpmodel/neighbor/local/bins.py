@@ -72,6 +72,15 @@ def supports_cell_list(coord: Array, nloc: Any, *, periodic: bool) -> bool:
     return False
 
 
+def binned_pairs(
+    coord: Array, types: Array, nloc: int, rcut: float, *, periodic: bool
+) -> tuple[Array, Array, Array] | None:
+    """Enumerate nearby image pairs when the backend favors a cell list."""
+    if not supports_cell_list(coord, nloc, periodic=periodic):
+        return None
+    return cell_candidates(coord, types, nloc, rcut)
+
+
 def _cell_key(cell: Array, dims: Array) -> Array:
     """Flatten Cartesian cell indices with the first axis varying fastest."""
     return cell[..., 0] + dims[0] * (cell[..., 1] + dims[1] * cell[..., 2])

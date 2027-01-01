@@ -5,14 +5,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.atomistic.neighbors import (
+    ImageEdges,
+)
 from deepmd.dpmodel import (
     build,
 )
 from deepmd.dpmodel.composition.evaluation.selection import (
     SpinModel,
-)
-from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
 )
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     build_site_graph,
@@ -319,3 +319,39 @@ def test_virtual_sites_follow_the_owner_displacement() -> None:
     np.testing.assert_allclose(graph.selection.centers[4:], expected, atol=1e-12)
     with pytest.raises(NotImplementedError):
         model.change_type_map(["O", "Ni"])
+
+
+@pytest.mark.parametrize(("length", "cutoff", "extent"), [(1.0, 1.0, 1), (1.8, 5.4, 3)])
+def test_virtual_site_shells(length: float, cutoff: float, extent: int) -> None:
+    """A companion frame or an oversized provider cannot widen the parent shell."""
+    cell = np.tile(np.diag([length, 20.0, 20.0]), (2, 1, 1))
+    cell[1, 0, 0] = length / 2
+    points = np.zeros((2, 2, 3))
+    points[0, 0, 0] = np.nextafter(length, 0.0)
+    types = np.zeros((2, 2), dtype=np.int64)
+    shifts = np.zeros((2 * extent + 3, 3), dtype=np.int64)
+    shifts[:, 0] = np.arange(-extent - 1, extent + 2)
+    dst, src, image = np.indices((2, 2, len(shifts))).reshape(3, -1)
+    edges = ImageEdges(
+        points[0], dst, src, points[0, src] + shifts[image] @ cell[0], shifts[image]
+    )
+    # For either center the other owner contributes 2 * extent images.
+    # Each image carries both the real and the coincident virtual site.
+    for count, provider in ((1, None), (2, None), (1, edges)):
+        graph, _ = build_site_graph(
+            points[:count],
+            types[:count],
+            np.zeros_like(points[:count]),
+            1,
+            rcut=cutoff,
+            limit=64,
+            pair_excl=None,
+            coord_dtype=points.dtype,
+            edge_dtype=points.dtype,
+            box=cell[:count],
+            candidates=provider,
+        )
+        source, center = graph.edge_index
+        for row in range(4):
+            other = (center == row) & (source % 2 != row % 2)
+            assert other.sum() == 4 * extent

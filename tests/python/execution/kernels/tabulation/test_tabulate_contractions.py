@@ -31,14 +31,14 @@ from deepmd.dpmodel.descriptor.se.se_t import (
 from deepmd.dpmodel.descriptor.se.se_t_tebd import (
     DescrptSeTTebd,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.execution.kernels.matching.operations import (
     choose,
 )
 from deepmd.execution.kernels.matching.registration import (
     has_op,
-)
-from deepmd.execution.search.dense import (
-    build_bounded_graph,
 )
 from deepmd.tensors.device import (
     default_device,

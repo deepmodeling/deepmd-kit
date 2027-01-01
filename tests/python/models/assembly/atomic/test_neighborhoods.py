@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from copy import (
+    deepcopy,
+)
+
 import numpy as np
 import pytest
 import torch
@@ -11,6 +15,9 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 )
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
+)
+from deepmd.dpmodel.neighbor.local.dense import (
+    from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
@@ -26,7 +33,6 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
-    from_dense_quartet,
 )
 from deepmd.tensors.transfer import (
     to_torch_tensor,
@@ -110,6 +116,8 @@ def test_pair_exclusions() -> None:
     coord, atype, box = map(to_torch_tensor, (coord, atype, box))
     model = _energy_model()
     model.atomic_model.reinit_pair_exclude([(0, 1)])
+    ranked = deepcopy(model)
+    ranked.restore_neighborhood(True)
     exclusion = model.atomic_model.pair_excl
     assert exclusion is not None
     reference = _check_slots(model, coord, atype, box)["energy"]
@@ -120,7 +128,7 @@ def test_pair_exclusions() -> None:
     raw = FixedNeighbors(
         *(item.cpu().numpy() for item in (positions, types, slots, owners))
     )
-    external = forward_graph(model, coord, atype, box, neighbor_list=raw)
+    external = forward_graph(ranked, coord, atype, box, neighbor_list=raw)
     torch.testing.assert_close(external["energy"], reference, rtol=1e-12, atol=1e-12)
 
     def lower(mask: PairExclusions | None) -> torch.Tensor:
@@ -137,14 +145,15 @@ def test_pair_exclusions() -> None:
     filtered = FixedNeighbors(
         raw.positions, raw.types, selected.cpu().numpy(), raw.owners
     )
-    external = forward_graph(model, coord, atype, box, neighbor_list=filtered)
+    external = forward_graph(ranked, coord, atype, box, neighbor_list=filtered)
     torch.testing.assert_close(external["energy"], reference, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(lower(exclusion), reference, rtol=1e-12, atol=1e-12)
 
     model.atomic_model.reinit_pair_exclude([])
+    ranked.atomic_model.reinit_pair_exclude([])
     unfiltered = _check_slots(model, coord, atype, box)["energy"]
     assert not torch.allclose(reference, unfiltered, rtol=1e-9, atol=1e-9)
-    external = forward_graph(model, coord, atype, box, neighbor_list=raw)
+    external = forward_graph(ranked, coord, atype, box, neighbor_list=raw)
     torch.testing.assert_close(external["energy"], unfiltered, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(lower(None), unfiltered, rtol=1e-12, atol=1e-12)
 

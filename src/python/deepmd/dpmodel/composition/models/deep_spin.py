@@ -19,6 +19,9 @@ from deepmd.atomistic.cell import (
 from deepmd.atomistic.frames import (
     AtomicFrames,
 )
+from deepmd.atomistic.neighbors import (
+    ImageEdges,
+)
 from deepmd.dpmodel.composition.evaluation.atomic import (
     DPModelBase,
     _condition,
@@ -51,7 +54,6 @@ from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
     NeighborGraph,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (

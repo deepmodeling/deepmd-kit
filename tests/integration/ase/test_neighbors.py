@@ -9,16 +9,17 @@ from ase.neighborlist import (
     NewPrimitiveNeighborList,
 )
 
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
 from deepmd.execution.search.ase import (
     ase_candidates,
-    ase_image_edges,
     build_neighbor_graph_ase,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
 )
 
@@ -99,15 +100,15 @@ def test_virtual_atoms_and_exclusions(backend: str) -> None:
 
 def test_empty_graphs() -> None:
     """Empty frames preserve valid CSR pointers and packed node offsets."""
-    images = ase_image_edges(
+    dst, src, images, shifts, distance = ase_candidates(
         NewPrimitiveNeighborList(1.0),
-        np.empty((0, 4, 3)),
-        np.empty((0, 4), dtype=int),
+        np.empty((0, 3)),
+        np.empty(0, dtype=int),
         None,
         1.0,
     )
-    assert images.images.shape == images.centers.shape == (0, 3)
-    assert images.src.shape == images.dst.shape == (0,)
+    assert images.shape == shifts.shape == (0, 3)
+    assert src.shape == dst.shape == distance.shape == (0,)
     for packed in (False, True):
         shape = (0,) if packed else (2, 0)
         graph = build_neighbor_graph_ase(
@@ -260,7 +261,41 @@ def test_ase_reuses_complete_neighborhoods() -> None:
 
 def test_bounded_ase_distance_ties() -> None:
     """The last slot follows image and owner order across ASE list rebuilds."""
+    from deepmd.atomistic.cell import (
+        normalize_coord,
+    )
+    from deepmd.atomistic.neighbors import (
+        ImageEdges,
+    )
+    from deepmd.dpmodel.neighbor.local.neighborhood import (
+        BoundedGeometry,
+        select_images,
+    )
+
     search = NewPrimitiveNeighborList(1.0, skin=0.1)
+
+    def selected(
+        points: np.ndarray,
+        types: np.ndarray,
+        box: np.ndarray,
+        cutoff: float,
+        limit: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        centers = normalize_coord(points, box)[0]
+        dst, src, images, shifts, _ = ase_candidates(
+            search, centers, types[0], box[0], cutoff
+        )
+        graph = select_images(
+            ImageEdges(centers, dst, src, images, shifts),
+            types,
+            box,
+            cutoff,
+            None,
+            BoundedGeometry(cutoff, (limit,), True),
+            None,
+        )
+        return graph.edge_index[0], graph.edge_index[1], graph.edge_vec
+
     types = np.array([[0, 1, 0, 1, 0]])
     box = np.diag([9.0, 8.0, 7.0])[None]
     coords = np.array([[0, 0, 0], [0, 0.45, 0], [0, 0, 0.75], [1, 0, 0], [-1, 0, 0]])
@@ -275,27 +310,23 @@ def test_bounded_ase_distance_ties() -> None:
     ):
         positions = coords[None] + shift
         positions[0, 3, 0] += dx
-        edges = ase_image_edges(search, positions, types, box, 3.0, limit=3)
+        src, dst, vectors = selected(positions, types, box, 3.0, 3)
         expected = build_bounded_graph(
             positions, types, box, 3.0, 3, edge_dtype=positions.dtype
         )
-        np.testing.assert_array_equal(edges.src[edges.dst == 0], [1, 2, last])
-        np.testing.assert_array_equal([edges.src, edges.dst], expected.edge_index)
-        np.testing.assert_array_equal(
-            edges.images - edges.centers[edges.dst], expected.edge_vec
-        )
+        np.testing.assert_array_equal(src[dst == 0], [1, 2, last])
+        np.testing.assert_array_equal([src, dst], expected.edge_index)
+        np.testing.assert_array_equal(vectors, expected.edge_vec)
 
     # Each row has six equidistant self-images. The four single-axis
     # translations precede the two diagonals in integer shell order.
     a, b, c = np.array([[1, 1, 0], [1, 0, 1], [4, -4, -4]], dtype=float)
     positions = np.array([[0, 0, 0], c / 2])[None]
     box = np.stack((a, b, c))[None]
-    edges = ase_image_edges(search, positions, types[:, :2], box, np.sqrt(2), limit=5)
-    np.testing.assert_array_equal(edges.dst, np.repeat([0, 1], 5))
-    np.testing.assert_array_equal(edges.src, edges.dst)
-    np.testing.assert_array_equal(
-        edges.images - edges.centers[edges.dst], np.tile([-a, -b, b, a, b - a], (2, 1))
-    )
+    src, dst, vectors = selected(positions, types[:, :2], box, np.sqrt(2), 5)
+    np.testing.assert_array_equal(dst, np.repeat([0, 1], 5))
+    np.testing.assert_array_equal(src, dst)
+    np.testing.assert_array_equal(vectors, np.tile([-a, -b, b, a, b - a], (2, 1)))
 
 
 @pytest.mark.parametrize("packed", [False, True])

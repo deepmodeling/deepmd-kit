@@ -10,9 +10,11 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    graph_from_dense_quartet,
+)
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
-    graph_from_dense_quartet,
 )
 from deepmd.tensors import (
     segments,

@@ -36,7 +36,7 @@ from deepmd.dpmodel.descriptor.representation.hybrid import (
     DescrptHybrid,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
-    build_batch_graph,
+    local_graph,
 )
 from deepmd.dpmodel.nn.experts.routing import (
     ALL_ELEMENTS,
@@ -290,7 +290,7 @@ class TestExpertModel:
         merged = merged_copy(model, elements=() if variant == "task" else ALL_ELEMENTS)
         for actual in (isolated(model), isolated(model, mat_energy), isolated(merged)):
             torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
-        graph, types, _ = build_batch_graph(
+        graph, types, _ = local_graph(
             model.atomic_model,
             torch.from_numpy(coord),
             torch.from_numpy(atype),

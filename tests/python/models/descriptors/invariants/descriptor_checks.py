@@ -13,6 +13,10 @@ from torch.fx.experimental.proxy_tensor import (
 from deepmd.dpmodel.definition.precision import (
     get_xp_precision,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+    graph_from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     NeighborSelection,
@@ -24,10 +28,8 @@ from deepmd.execution.response.edges import (
     edge_force_virial,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
     build_neighbor_list,
-    graph_from_dense_quartet,
 )
 from deepmd.tensors.device import (
     default_device,

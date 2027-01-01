@@ -206,11 +206,17 @@ def check_model_overrides(requested: dict[str, Any], effective: dict[str, Any]) 
         normalize_choice(variant, values, path)
 
     model = _copy_input(requested)
-    for task in model.get("model_dict", {"": model}).values():
+    tasks = model.get("model_dict", {DEFAULT_TASK_KEY: model})
+    for task in tasks.values():
         resolve_task_options(task)
     schema = _training_model_args("model_dict" in model)
     data = {"model": model}
     schema.traverse(data, key_hook=explicit, variant_hook=component)
+    # Partial overrides acquire their component types during traversal.
+    inherited = effective.get("model_dict", {DEFAULT_TASK_KEY: effective})
+    for name, task in tasks.items():
+        spin = task.get("spin", inherited.get(name, {}).get("spin"))
+        resolve_spin_protection({"spin": spin, "descriptor": task.get("descriptor")})
     schema.normalize(
         data, inplace=True, do_alias=False, do_default=False, trim_pattern="_*"
     )
@@ -237,16 +243,21 @@ def normalize(
             resolve_preset_out_bias_tables,
         )
 
+        if recorded is not None:
+            from deepmd.train.prepare.inheritance import (
+                apply_checkpoint_defaults,
+            )
+
+            apply_checkpoint_defaults(model, recorded, restart=True)
         model = resolve_preset_out_bias_tables(
             model, recorded=recorded, files=bias_files, base=launch_dir
         )
         data["model"] = model
         tasks = model.get("model_dict", {"": model})
-        saved = (recorded or {}).get("model_dict", {"": recorded})
-        for key, task in tasks.items():
+        for task in tasks.values():
             resolve_task_options(task)
             normalize_spin_scheme(task)
-            resolve_spin_protection(task, saved.get(key))
+            resolve_spin_protection(task)
     if multi_task:
         training = data.get("training")
         data.setdefault("loss_dict", {key: {} for key in tasks})

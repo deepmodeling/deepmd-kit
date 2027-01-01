@@ -18,13 +18,13 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     compact_nodes,
 )
+from deepmd.execution.geometry.batch import (
+    build_ragged_neighbor_graph,
+)
 from deepmd.execution.runtime.target import (
     is_nvidia,
 )
 from deepmd.execution.search import nvalchemi_ragged as ragged_nv_graph
-from deepmd.execution.search.method import (
-    build_ragged_neighbor_graph,
-)
 from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,
 )

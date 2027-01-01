@@ -2,7 +2,6 @@
 """Batch geometry shared by eager and compiled model forwards."""
 
 from collections.abc import (
-    Callable,
     Mapping,
 )
 from dataclasses import (
@@ -26,15 +25,18 @@ from deepmd.atomistic.neighbors import (
 from deepmd.dpmodel.composition.evaluation.model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.definition.precision import (
-    get_xp_precision,
+from deepmd.dpmodel.conditions.inputs import (
+    matches_atom_layout,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
     OutputVariableDef,
 )
+from deepmd.dpmodel.neighbor.local.exclusions import (
+    PairExclusions,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
     NeighborGraph,
+    compact_nodes,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     BoundedGeometry,
@@ -42,6 +44,7 @@ from deepmd.dpmodel.neighbor.local.neighborhood import (
     check_external_neighbors,
     check_single_domain_ownership,
     restore_model_output,
+    select_ranked_graph,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     ordered_edge_view,
@@ -52,13 +55,16 @@ from deepmd.dpmodel.neighbor.local.sites import (
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_indices,
 )
-from deepmd.execution.search import method as graph_builder
-from deepmd.execution.search.dense import (
-    build_bounded_graph,
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
 )
-from deepmd.execution.search.method import build_ranked_graph as device_ranked_graph
+from deepmd.execution.search import method as graph_builder
+from deepmd.execution.search import nvalchemi_ragged as ragged
 from deepmd.tensors.array_api import (
     xp_type_indices,
+)
+from deepmd.tensors.segments import (
+    check_frame_counts,
 )
 
 if TYPE_CHECKING:
@@ -269,7 +275,7 @@ class BatchGraph(NamedTuple):
 
     def nodes(self, value: torch.Tensor) -> torch.Tensor:
         """Select physical rows from a field with a flat leading node axis."""
-        return graph_builder.select_nodes(value, self.node_index)
+        return select_nodes(value, self.node_index)
 
     def restore(
         self,
@@ -401,92 +407,203 @@ class SiteBatchGraph(BatchGraph):
         return self.graph.n_node // 2
 
 
-def build_bounded_batch(
-    spec: BoundedGeometry,
+def pad_frames(
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    n_node: torch.Tensor,
+    spin: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Place flat positions, types and optional spins on one rectangular layout.
+
+    Empty frames retain their rows. Padding has type -1 and zero vectors.
+    """
+    if n_node.ndim != 1 or n_node.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Expected a vector of integer frame counts in n_node.")
+    if atype.ndim != 1 or not matches_atom_layout(coord.shape, atype.shape, 3):
+        raise ValueError(
+            "Ragged inputs require one type and three coordinates per atom."
+        )
+    atype = xp_type_indices(atype)
+    counts = n_node.to(device=atype.device, dtype=torch.int64)
+    nf, natoms = counts.numel(), atype.numel()
+    width = smallest = total = 0
+    real = True
+    if nf:
+        # Read the bounds and validity with the width needed for allocation.
+        minimum, maximum = torch.aminmax(counts)
+        width, smallest, total, real = torch.stack(
+            (maximum, minimum, counts.sum(), (atype >= 0).all())
+        ).tolist()
+    check_frame_counts(
+        natoms, negative=smallest < 0, mismatch=width > natoms or total != natoms
+    )
+    if not real:
+        raise ValueError("Ragged batches accept real atoms only (atype >= 0).")
+    positions = coord.reshape(natoms, 3)
+    frame = torch.repeat_interleave(
+        torch.arange(nf, dtype=torch.int64, device=counts.device),
+        counts,
+        output_size=natoms,
+    )
+    offset = torch.cumsum(counts, 0) - counts
+    slot = torch.arange(natoms, dtype=torch.int64, device=counts.device) - offset[frame]
+    index = frame * width + slot
+
+    def pad_vectors(values: torch.Tensor) -> torch.Tensor:
+        padded = values.new_zeros((nf * width, 3))
+        padded[index] = values
+        return padded.reshape(nf, width, 3)
+
+    types = atype.new_full((nf * width,), -1)
+    types[index] = atype
+    return (
+        pad_vectors(positions),
+        types.reshape(nf, width),
+        None if spin is None else pad_vectors(spin.reshape(natoms, 3)),
+    )
+
+
+def select_nodes(value: torch.Tensor, index: torch.Tensor | None) -> torch.Tensor:
+    """Gather physical rows from a field in frame-major order."""
+    # Compaction preserves input order. Equal lengths imply the identity
+    # without reading the index values back from the device.
+    if index is None or index.numel() == value.shape[0]:
+        return value
+    return value.index_select(0, index)
+
+
+def compact_rectangular_graph(
+    graph: NeighborGraph, atype: torch.Tensor
+) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
+    """Map each physical node back to its original rectangular output slot."""
+    flat = atype.reshape(-1)
+    compact, index = compact_nodes(graph, flat >= 0)
+    return compact, select_nodes(flat, index), index
+
+
+def build_rectangular_neighbor_graph(
+    method: str,
     coord: torch.Tensor,
     atype: torch.Tensor,
     box: torch.Tensor | None,
+    rcut: float,
+    pair_excl: PairExclusions | None,
     *,
-    coord_dtype: torch.dtype | None = None,
-    edge_dtype: torch.dtype | None = None,
-    n_node: torch.Tensor | None = None,
-    grid: torch.Tensor | None = None,
-    method: str = "auto",
-    neighbor_list: NeighborList | ImageEdges | None = None,
-    prepare_local: Callable[
-        [], tuple[torch.Tensor, float, NeighborList | ImageEdges | None]
-    ]
-    | None = None,
     with_csr: bool = False,
-    identity_index: bool = True,
-) -> BatchGraph:
-    """Assemble molecules, query points and ranked local edges for PyTorch execution."""
-    target_coord_dtype = coord.dtype if coord_dtype is None else coord_dtype
-    if grid is not None:
-        coord = coord.to(target_coord_dtype)
-        box = box.to(target_coord_dtype) if box is not None else None
+) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
+    """Search physical atoms and retain the map back to the original frame slots.
 
-    def build_local(
-        positions: torch.Tensor,
-        types: torch.Tensor,
-        cell: torch.Tensor | None,
-        n_sources: int | None,
-    ) -> NeighborGraph:
-        radius = spec.rcut
-        provider = neighbor_list
-        if prepare_local is not None:
-            positions, radius, provider = prepare_local()
-        if provider is not None:
-            if n_sources is not None:
-                raise ValueError("External neighbor lists cannot supply query points.")
-            return device_ranked_graph(
-                positions,
-                types,
-                cell,
-                radius,
-                list(spec.sel),
-                pair_excl=spec.pair_excl,
-                edge_dtype=edge_dtype,
-                coord_dtype=target_coord_dtype,
-                sort_neighbors=spec.sort_neighbors,
-                mixed_types=spec.mixed_types,
-                neighbor_list=provider,
-                with_csr=with_csr,
-            )
-        return build_bounded_graph(
-            positions,
+    The single-frame NV search uses the compacted node count directly.
+    """
+    if method == "nv" and ragged.supports_flat_nv_search(coord, atype, box, rcut):
+        mask = atype >= 0
+        index = torch.nonzero(mask.reshape(-1)).flatten()
+        types = select_nodes(atype.reshape(-1), index)
+        counts = (
+            index.new_full((1,), index.numel()) if len(atype) == 1 else mask.sum(dim=1)
+        )
+        graph = ragged.try_build_flat_neighbor_graph_nv(
+            select_nodes(coord.reshape(atype.numel(), 3), index),
             types,
-            cell,
-            radius,
-            spec.limit,
-            edge_dtype=edge_dtype,
-            coord_dtype=target_coord_dtype,
-            pair_excl=spec.pair_excl,
-            preserve_holes=not spec.sort_neighbors,
-            method=method,
-            with_csr=with_csr,
-            n_sources=n_sources,
-        )
-
-    return BatchGraph(
-        *assemble_bounded_graph(
-            spec,
-            coord,
-            atype,
+            counts,
             box,
-            build_local,
-            n_node=n_node,
-            grid=grid,
-            molecule_coord=coord.to(target_coord_dtype)
-            if spec.complete_frames
-            else None,
-            pad_ragged=lambda c, a, n: graph_builder.pad_frames(c, a, n)[:2],
-            compact_ragged=lambda g, a: graph_builder.compact_rectangular_graph(g, a)[
-                :2
-            ],
-            identity_index=identity_index,
+            rcut,
+            pair_excl,
+            with_csr=with_csr,
         )
+        if graph is not None:
+            return graph, types, index
+
+    graph = graph_builder.build_neighbor_graph_for_method(
+        method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
     )
+    return compact_rectangular_graph(graph, atype)
+
+
+def build_ragged_neighbor_graph(
+    method: str,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    n_node: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    pair_excl: PairExclusions | None,
+    *,
+    with_csr: bool = False,
+) -> NeighborGraph:
+    """Build a carry-all graph over a batch whose node axis is already flat.
+
+    For ``method == "nv"`` on CUDA, the native ragged builder runs directly on
+    the flat coordinates without rectangular padding or compaction. Other
+    backends take a rectangular tensor, so the frames are widened to a common
+    width and the resulting graph is narrowed back onto the flat axis.
+
+    Parameters
+    ----------
+    method : str
+        The concrete builder, as resolved by :func:`resolve_neighbor_graph_method`.
+    coord : torch.Tensor
+        Local coordinates with shape ``(N, 3)``, frame-major over ``n_node``.
+    atype : torch.Tensor
+        Local real atom types with shape ``(N,)`` and nonnegative entries.
+    n_node : torch.Tensor
+        Nonnegative atom counts per frame with shape ``(nf,)`` summing to ``N``.
+    box : torch.Tensor or None
+        Simulation cell with shape ``(nf, 3, 3)``, or ``None`` for non-periodic.
+    rcut : float
+        Cutoff radius.
+    pair_excl : PairExclusions or None
+        Model-level pair exclusion, folded into the edge mask at build time.
+    with_csr : bool, default: False
+        Whether to attach destination/source CSR views.
+
+    Returns
+    -------
+    NeighborGraph
+        A graph whose node axis is the one described by ``n_node``.
+    """
+    if method == "nv":
+        graph = ragged.try_build_flat_neighbor_graph_nv(
+            coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
+        )
+        if graph is not None:
+            return graph
+    padded_coord, padded_atype, _ = pad_frames(coord, atype, n_node)
+    graph = graph_builder.build_neighbor_graph_for_method(
+        method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
+    )
+    return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
+
+
+def build_ranked_graph(
+    spec: BoundedGeometry,
+    positions: torch.Tensor,
+    types: torch.Tensor,
+    cell: torch.Tensor | None,
+    *,
+    method: str = "auto",
+    neighbor_list: NeighborList | None = None,
+    n_sources: int | None = None,
+    with_csr: bool = False,
+) -> NeighborGraph:
+    """Bind a source of ordered pairs, device images or external rows."""
+    graph = select_ranked_graph(
+        spec,
+        positions,
+        types,
+        cell,
+        allow_bins=graph_builder.allow_cell_bins(method),
+        neighbor_list=neighbor_list,
+        n_sources=n_sources,
+    )
+    if with_csr:
+        return attach_edge_csr(
+            graph,
+            types.numel(),
+            destination_sorted=graph.destination_sorted,
+            presorted=neighbor_list is None and spec.pair_excl is None,
+        )
+    return graph
 
 
 def build_batch_graph(
@@ -524,27 +641,24 @@ def build_batch_graph(
             raise ValueError(
                 "Grid queries require rectangular frames without spin or an external neighbor list."
             )
-    # An explicit provider supplies selected rows even when the model
-    # ordinarily evaluates every neighbor inside the cutoff.
+    bounded = model_uses_bounded_neighbors(model)
     if neighbor_list is not None:
         if method is not None:
             raise ValueError(
                 "neighbor_list cannot be combined with neighbor_graph_method."
             )
-        check_external_neighbors(atomic)
+        check_external_neighbors(atomic, bounded=bounded)
+        if model.site_offsets is not None:
+            raise ValueError(
+                "Virtual sites require complete physical image candidates."
+            )
     else:
         method = graph_builder.requested_graph_method(model, method)
     if method is None:
         method = "auto"
-    if neighbor_list is None and not model_uses_bounded_neighbors(model):
+    if not bounded:
         return _build_full_batch_graph(
-            model,
-            method,
-            coord,
-            atype,
-            box,
-            n_node,
-            with_csr=with_csr,
+            model, method, coord, atype, box, n_node, with_csr=with_csr
         )
     if model.has_grid() and grid is None:
         raise ValueError("The model requires grid coordinates for prediction.")
@@ -563,23 +677,36 @@ def build_batch_graph(
         return build_site_batch(
             model, coord, atype, spin, box, n_node, method=method, with_csr=with_csr
         )
-    edge_dtype = (
-        get_xp_precision(torch, spec.edge_precision)
-        if spec.edge_precision is not None
-        else None
-    )
-    return build_bounded_batch(
-        spec,
-        coord,
-        atype,
-        box,
-        coord_dtype=coord.dtype,
-        edge_dtype=edge_dtype,
-        n_node=n_node,
-        grid=grid,
-        method=method,
-        neighbor_list=neighbor_list,
-        with_csr=with_csr,
+
+    def build_local(
+        positions: torch.Tensor,
+        types: torch.Tensor,
+        cell: torch.Tensor | None,
+        n_sources: int | None,
+    ) -> NeighborGraph:
+        return build_ranked_graph(
+            spec,
+            positions,
+            types,
+            cell,
+            method=method,
+            neighbor_list=neighbor_list,
+            n_sources=n_sources,
+            with_csr=with_csr,
+        )
+
+    return BatchGraph(
+        *assemble_bounded_graph(
+            spec,
+            coord,
+            atype,
+            box,
+            build_local,
+            n_node=n_node,
+            grid=grid,
+            pad_ragged=lambda c, a, n: pad_frames(c, a, n)[:2],
+            compact_ragged=lambda g, a: compact_rectangular_graph(g, a)[:2],
+        )
     )
 
 
@@ -602,13 +729,13 @@ def _build_full_batch_graph(
         method = "dense"
     method = graph_builder.resolve_graph_builder(method, coord.device, nf=nf)
     if n_node is not None:
-        graph = graph_builder.build_ragged_neighbor_graph(
+        graph = build_ragged_neighbor_graph(
             method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
         )
         return BatchGraph(graph, atype, None)
 
     return BatchGraph(
-        *graph_builder.build_rectangular_neighbor_graph(
+        *build_rectangular_neighbor_graph(
             method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
         )
     )

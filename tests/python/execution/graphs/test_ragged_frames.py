@@ -206,7 +206,7 @@ class TestGraphRagged:
 
     def test_ragged_input_rejects_placeholders_and_invalid_counts(self) -> None:
         """Ragged entries require real atoms and nonnegative counts summing to N."""
-        from deepmd.execution.search.method import (
+        from deepmd.execution.geometry.batch import (
             build_ragged_neighbor_graph,
         )
 

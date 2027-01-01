@@ -896,7 +896,7 @@ class DescrptDPA4C(BaseDescriptor):
             Per-slot C³ envelope with shape
             ``(F, N_local, N_slot, 1)``.
         """
-        from deepmd.execution.search.dense import (
+        from deepmd.dpmodel.neighbor.local.dense import (
             graph_from_dense_quartet,
         )
 
@@ -2081,8 +2081,11 @@ class DescrptDPA4C(BaseDescriptor):
         accumulator: Any = None,
     ) -> np.ndarray:
         """Evaluate one calibration frame and return a ``(N, total_dim)`` NumPy array."""
-        from deepmd.execution.search.dense import (
-            build_neighbor_graph,
+        from deepmd.dpmodel.neighbor.local.dense import (
+            dense_graph,
+        )
+        from deepmd.dpmodel.neighbor.local.graph import (
+            apply_pair_exclusion,
         )
 
         xp = array_api_compat.array_namespace(type_table)
@@ -2111,8 +2114,10 @@ class DescrptDPA4C(BaseDescriptor):
                 xp, frame["charge_spin"], dtype=type_table.dtype, device=device
             )
         )
-        graph = build_neighbor_graph(
-            coord, atype, box, self.get_rcut(), pair_excl=frame["pair_excl"]
+        graph = apply_pair_exclusion(
+            dense_graph(coord, atype, box, self.get_rcut()),
+            xp.reshape(atype, (-1,)),
+            frame["pair_excl"],
         )
         if graph.edge_vec.dtype != geometry_dtype:
             graph = dataclasses.replace(

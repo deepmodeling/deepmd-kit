@@ -34,6 +34,7 @@ from deepmd.train.reporting.summary import (
     log_training_summary,
 )
 from deepmd.train.session.input import (
+    _copy_input,
     bind_tasks,
     check_model_overrides,
     normalize,
@@ -136,25 +137,25 @@ def resolve_training(
 
         config["model"], finetune_links = get_finetune_rules(
             source,
-            requested,
+            _copy_input(requested),
             source_task=source_task,
             change_model_params=use_pretrain_script,
             shared_links=shared_links,
             descriptor_tasks=descriptor_tasks,
             preserve_descriptor_task=preserve_descriptor_task,
         )
-    elif source is not None:
+    elif mode == "init":
         from deepmd.train.prepare.inheritance import (
             apply_checkpoint_defaults,
         )
 
-        defaults = recorded if restarting else source.model_defaults(requested)
-        config["model"] = deepcopy(requested)
-        apply_checkpoint_defaults(config["model"], defaults, restart=restarting)
-        if restarting and not shared_links:
-            shared_links = source.shared_links
+        config["model"] = apply_checkpoint_defaults(
+            _copy_input(requested), source.model_defaults(requested)
+        )
     else:
         config["model"] = requested
+        if restarting and not shared_links:
+            shared_links = source.shared_links
     if use_pretrain_script:
         check_model_overrides(requested, config["model"])
 

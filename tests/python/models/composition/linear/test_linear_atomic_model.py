@@ -35,11 +35,13 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
 )
 from deepmd.tensors.transfer import (
@@ -315,8 +317,10 @@ class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 provider = FixedNeighbors(
                     self.coord_ext, self.atype_ext, self.nlist, self.mapping
                 )
+                model = LinearEnergyModel(atomic_model_=atomic)
+                model.restore_neighborhood(True)
                 lower = forward_graph(
-                    LinearEnergyModel(atomic_model_=atomic),
+                    model,
                     inputs[0].reshape(self.nf, self.nall, 3)[:, : self.nloc],
                     inputs[1][:, : self.nloc],
                     neighbor_list=provider,

@@ -16,6 +16,9 @@ from deepmd.dpmodel.descriptor.se.se_a import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.neighbor.local.neighborhood import (
+    BoundedGeometry,
+)
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
@@ -180,8 +183,8 @@ def test_resolve_auto_graph_builder_rejects_invalid_nf(nf: object) -> None:
 
 def test_dpmodel_rejects_device_builders() -> None:
     """NumPy rejects graph builders that require Torch."""
-    from deepmd.dpmodel.neighbor.local.neighborhood import (
-        build_batch_graph as build_geometry,
+    from deepmd.execution.search.method import (
+        build_neighbor_graph_for_method,
     )
 
     model = _make_model()
@@ -190,13 +193,8 @@ def test_dpmodel_rejects_device_builders() -> None:
     box = (np.eye(3) * 6.0).reshape(1, 3, 3)
     for method in ("vesin", "nv"):
         with pytest.raises(ValueError, match=method):
-            build_geometry(
-                model.atomic_model,
-                coord,
-                atype,
-                box,
-                bounded_neighbors=False,
-                method=method,
+            build_neighbor_graph_for_method(
+                method, coord, atype, box, model.get_rcut(), None
             )
 
 
@@ -240,8 +238,8 @@ def test_neighbor_strategy_uses_frame_count(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_bounded_auto_without_optional_search() -> None:
     """The built-in fallback can bin periodic cells while native stays dense."""
-    from deepmd.execution.search import bins as search
-    from deepmd.execution.search import method as ranked
+    from deepmd.dpmodel.neighbor.local import bins as search
+    from deepmd.execution.geometry import batch as ranked
 
     axis = torch.arange(4, dtype=torch.float64)
     coord = torch.cartesian_prod(axis, axis, axis)[None]
@@ -251,16 +249,17 @@ def test_bounded_auto_without_optional_search() -> None:
 
     def build(method: str) -> NeighborGraph:
         return ranked.build_ranked_graph(
+            BoundedGeometry(
+                1.05,
+                (6,),
+                True,
+                edge_precision="float64",
+            ),
             coord,
             types,
             cell,
-            1.05,
-            [6],
-            pair_excl=None,
-            edge_dtype=coord.dtype,
-            coord_dtype=coord.dtype,
-            sort_neighbors=False,
             neighbor_list=DefaultNeighborList() if method == "auto" else None,
+            method="auto" if method == "auto" else "dense",
         )
 
     with patch.object(search, "cell_candidates", wraps=search.cell_candidates) as bins:

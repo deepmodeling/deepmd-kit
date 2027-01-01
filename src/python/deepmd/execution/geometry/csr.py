@@ -16,11 +16,17 @@ from typing import (
 import array_api_compat
 import torch
 
+from deepmd.dpmodel.neighbor.local.graph import (
+    apply_pair_exclusion,
+)
 from deepmd.tensors.segments import (
     masked_endpoint_csr,
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.local.exclusions import (
+        PairExclusions,
+    )
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
@@ -250,7 +256,7 @@ def canonicalize_neighbor_graph(
 
 
 def order_full_neighbors(graph: NeighborGraph, nodes: int) -> NeighborGraph:
-    """Fix the reduction order of a full graph before constructing its CSR views.
+    """Fix the reduction order of a full graph and keep endpoint views aligned.
 
     Parallel searches can emit a center's neighbors in any order. Repeated
     periodic images share their endpoints, so the relative position completes
@@ -267,4 +273,51 @@ def order_full_neighbors(graph: NeighborGraph, nodes: int) -> NeighborGraph:
     graph.edge_index = graph.edge_index.index_select(1, order)
     graph.edge_vec = graph.edge_vec.index_select(0, order)
     graph.edge_mask = graph.edge_mask.index_select(0, order)
+    if graph.destination_order is not None or graph.source_order is not None:
+        return attach_edge_csr(graph, nodes, destination_sorted=True)
     return graph
+
+
+def finalize_neighbor_graph(
+    graph: NeighborGraph,
+    n_nodes: int,
+    *,
+    atype: Array,
+    pair_excl: PairExclusions | None,
+    compact: bool,
+    with_csr: bool,
+    canonicalize: bool = False,
+    destination_sorted: bool = False,
+    destination_row_ptr: Array | None = None,
+    presorted: bool = False,
+) -> NeighborGraph:
+    """Apply pair exclusions before attaching CSR views to a search result.
+
+    The input graph carries geometric edges and any guards, without CSR.
+    A destination-major search may supply the offsets of its active prefix.
+    Masking pairs invalidates those offsets and can leave holes in that prefix.
+    Stable compaction restores a contiguous prefix without changing its order.
+    A search can declare a grouped prefix with presorted while reserving
+    destination_sorted for an explicit ordering guarantee.
+    """
+    if pair_excl is not None:
+        xp = array_api_compat.array_namespace(graph.edge_mask)
+        types = xp.asarray(atype, device=graph.edge_mask.device)
+        filtered = apply_pair_exclusion(
+            graph, xp.reshape(types, (-1,)), pair_excl, compact=compact
+        )
+        if filtered is not graph:
+            presorted = presorted and compact
+            destination_sorted = destination_sorted and compact
+            destination_row_ptr = None
+        graph = filtered
+    if not (with_csr or canonicalize):
+        return graph
+    return attach_edge_csr(
+        graph,
+        n_nodes,
+        canonicalize=canonicalize,
+        destination_sorted=destination_sorted,
+        destination_row_ptr=destination_row_ptr,
+        presorted=presorted,
+    )

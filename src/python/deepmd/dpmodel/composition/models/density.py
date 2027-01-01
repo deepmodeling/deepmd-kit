@@ -34,8 +34,8 @@ from deepmd.dpmodel.neighbor.local.graph import (
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     CandidateSearch,
-    build_batch_graph,
     grid_input_coordinates,
+    local_graph,
     restore_model_output,
 )
 from deepmd.dpmodel.neighbor.local.sites import (
@@ -88,7 +88,7 @@ class DensityModelBase:
             coord, atype = prepare_grid(
                 frames.positions, frames.atom_types, grid, query_type
             )
-            return build_batch_graph(
+            return local_graph(
                 atomic,
                 coord,
                 atype,

@@ -30,14 +30,14 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
-    finalize_neighbor_graph,
+    full_image_mask,
 )
 from deepmd.execution.geometry.candidates import (
-    full_image_mask,
     image_search_radius,
     search_tensors,
 )
 from deepmd.execution.geometry.csr import (
+    finalize_neighbor_graph,
     order_full_neighbors,
 )
 from deepmd.execution.runtime.target import (

@@ -13,7 +13,7 @@ from deepmd.dpmodel.composition.evaluation.selection import (
     NativeSpinEnergyModel,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
-    build_batch_graph,
+    local_graph,
 )
 from deepmd.execution.geometry.frames import (
     GraphInputs,
@@ -44,7 +44,7 @@ def test_spin_predictions_bias_and_reload() -> None:
     )
     doubled = forward_graph(model, coord, atype, spin=2.0 * spin, box=box)
     assert not torch.allclose(out["energy"], doubled["energy"])
-    graph, types, _ = build_batch_graph(
+    graph, types, _ = local_graph(
         model.atomic_model, coord, atype, box, bounded_neighbors=False
     )
     flat = GraphInputs(graph, types, spin.reshape(-1, 3)).evaluate(model, {})

@@ -5,12 +5,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     GraphLayout,
 )
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
-    build_bounded_graph,
     build_neighbor_graph,
 )
 from deepmd.tensors.device import (

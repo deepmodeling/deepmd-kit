@@ -80,7 +80,7 @@ def _edge_distances(
     from deepmd.atomistic.cell import (
         normalize_coord,
     )
-    from deepmd.execution.search.dense import (
+    from deepmd.dpmodel.neighbor.local.dense import (
         extend_coord_with_ghosts,
     )
 

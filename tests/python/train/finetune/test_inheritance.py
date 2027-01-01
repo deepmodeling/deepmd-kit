@@ -9,6 +9,9 @@ from typing import (
 
 import pytest
 
+from deepmd import (
+    train,
+)
 from deepmd.train.prepare import (
     inheritance,
 )
@@ -16,7 +19,14 @@ from deepmd.train.prepare.inheritance import (
     get_finetune_rules,
 )
 from deepmd.train.progress.checkpoint import (
+    TrainingMode,
     TrainingSource,
+)
+from deepmd.train.session.workflow import (
+    resolve_training,
+)
+from tests.cases.training.multitask import (
+    _make_multitask_config,
 )
 
 
@@ -122,16 +132,16 @@ def test_finetune_warnings_distinguish_runtime_options_and_exclusions(
 
     with caplog.at_level(logging.WARNING):
         normal, rules = _rules(pretrained, target, change_model_params=False)
-        rules["Default"].warn_config_mismatch(normal, pretrained)
+        rules["Default"].warn_config_mismatch(normal, {"Default": pretrained})
         assert "exclude_types: input=[], pretrained=[[1, 1]]" in caplog.text
         assert "seed:" not in caplog.text
         caplog.clear()
         normal["descriptor"]["exclude_types"] = [[1, 1]]
-        rules["Default"].warn_config_mismatch(normal, pretrained)
+        rules["Default"].warn_config_mismatch(normal, {"Default": pretrained})
         assert not caplog.text
 
         copied, rules = _rules(pretrained, target, change_model_params=True)
-        rules["Default"].warn_config_mismatch(copied, pretrained)
+        rules["Default"].warn_config_mismatch(copied, {"Default": pretrained})
 
     assert normal["descriptor"]["seed"] is None
     assert copied["descriptor"]["seed"] == 42
@@ -157,11 +167,11 @@ def test_finetune_hybrid_warning_distinguishes_runtime_and_cutoff(
     dest = {"type": "linear_ener", "models": [first, {"descriptor": target}]}
     rule = inheritance.FinetuneRuleItem(["O", "H"], ["O", "H"])
     with caplog.at_level(logging.WARNING):
-        rule.warn_config_mismatch(dest, source)
+        rule.warn_config_mismatch(dest, {"Default": source})
         assert not caplog.text
         pretrained["list"][0]["rcut"] = 7.0
         target["list"][0]["exclude_types"] = []
-        rule.warn_config_mismatch(dest, source)
+        rule.warn_config_mismatch(dest, {"Default": source})
 
     path = "models[1].descriptor.list[0]"
     assert f"{path}.exclude_types: input=[], pretrained=[[0, 1]]" in caplog.text
@@ -207,7 +217,7 @@ def test_finetune_updates_single_task_config_preserving_trainable(
     )
 
     rule = links["Default"]
-    rule.warn_config_mismatch(updated, pretrained)
+    rule.warn_config_mismatch(updated, {"Default": pretrained})
     assert "exclude_types" not in caplog.text
     assert updated["descriptor"]["sel"] == [8, 16]
     assert updated["descriptor"]["trainable"] is False
@@ -303,6 +313,91 @@ def test_finetune_inherits_unset_default_chg_spin(
     updated, _ = _rules(pretrained, target, change_model_params=change_model_params)
 
     assert updated["descriptor"]["default_chg_spin"] == expected
+
+
+@pytest.mark.parametrize("mode", ["init", "finetune", "restart"])
+def test_spin_offsets_follow_descriptor_positions(mode: TrainingMode) -> None:
+    """Repeated Python objects occupy independent positions in the input."""
+    child = {"type": "se_a", "sel": [4]}
+    model = _model_config(["Ni"])
+    model["spin"] = {"use_spin": [True], "virtual_scale": 0.3}
+    model["descriptor"] = {"type": "hybrid", "list": [child, child]}
+    config = {
+        "model": model,
+        "learning_rate": {"start_lr": 0.001},
+        "training": {"numb_steps": 1, "training_data": {"systems": ["train"]}},
+    }
+    saved = deepcopy(model)
+    saved["descriptor"]["list"] = [
+        {"type": "se_e2_a", "sel": [4], "env_protection": 0.0},
+        {"type": "se_e2_a", "sel": [4], "env_protection": 0.04},
+    ]
+    source = TrainingSource("", mode, saved, {})
+    options = {"init_model" if mode == "init" else mode: source}
+
+    def offsets(**kwargs: Any) -> list[float]:
+        current = train.resolve(config, **kwargs).config["model"]["descriptor"]
+        return [leaf["env_protection"] for leaf in current["list"]]
+
+    original = deepcopy(config)
+    assert offsets() == [1e-6, 1e-6]
+    assert offsets(**options) == [0.0, 0.04]
+    assert config == original
+    model["descriptor"]["env_protection"] = 0.01
+    model["descriptor"]["list"][1] = {**child, "env_protection": 0.0}
+    assert offsets(**options) == [0.01, 0.0]
+    if mode != "restart":
+        assert offsets(**options, use_pretrain_script=True) == [0.0, 0.04]
+        model["descriptor"] = {"env_protection": -1.0}
+        with pytest.raises(ValueError, match="env_protection"):
+            offsets(**options, use_pretrain_script=True)
+
+
+def test_spin_offsets_follow_shared_hybrid_sources(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A fresh readout uses the selected owner only for its shared segment."""
+    child = {"type": "se_e2_a", "sel": [4, 4]}
+    config = _make_multitask_config(child)
+    tasks = config["model"]["model_dict"]
+    for key, children in (
+        ("model_1", ["my_descriptor", child]),
+        ("model_2", [child, "my_descriptor", {**child, "type": "se_e2_r"}]),
+    ):
+        tasks[key]["spin"] = {"use_spin": [True, False], "virtual_scale": 0.3}
+        tasks[key]["descriptor"] = {"type": "hybrid", "list": children}
+    owner = _model_config(["O", "H"])
+    owner["spin"] = tasks["model_2"]["spin"]
+    owner["descriptor"] = {
+        "type": "hybrid",
+        "env_protection": 0.02,
+        "list": [child, {**child, "env_protection": 0.05}, child],
+    }
+    first = deepcopy(owner)
+    del first["spin"]
+    saved = {"model_dict": {"other": first, "model_2": owner}}
+    original = deepcopy(saved)
+    source = TrainingSource("", "finetune", saved, {})
+    resolved, bindings = resolve_training(config, source)
+    assert saved == original
+    rule = bindings.finetune_links["model_1"]
+    assert rule.random_fitting
+    assert rule.descriptor_source(0).index == 1
+    models = resolved["model"]["model_dict"]
+    for key, expected in (("model_1", [0.05, 1e-6]), ("model_2", [0.02, 0.05, 1e-6])):
+        leaves = models[key]["descriptor"]["list"]
+        assert [leaf["env_protection"] for leaf in leaves] == expected
+
+    caplog.clear()
+    rule.warn_config_mismatch(models["model_1"], source.task_params)
+    assert "descriptor.list[0].env_protection" not in caplog.text
+    models["model_1"]["descriptor"]["list"][0]["env_protection"] = 0.0
+    rule.warn_config_mismatch(models["model_1"], source.task_params)
+    assert any(
+        "branch 'model_2'" in message
+        and "descriptor.list[0].env_protection: input=0.0, pretrained=0.05" in message
+        for message in caplog.messages
+    )
 
 
 def test_hybrid_defaults_follow_their_learned_terms() -> None:

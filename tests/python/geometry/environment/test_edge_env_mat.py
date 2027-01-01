@@ -10,9 +10,15 @@ from deepmd.dpmodel.neighbor.environment.matrix import (
     edge_env_mat,
     slot_env_mat,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,
     vacant_rows,
+)
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
 )
 from deepmd.execution.kernels.graph.force_virial import (
     edge_force_virial as native_response,
@@ -22,9 +28,6 @@ from deepmd.execution.kernels.matching.registration import (
 )
 from deepmd.execution.response.edges import (
     edge_force_virial,
-)
-from deepmd.execution.search.dense import (
-    from_dense_quartet,
 )
 from deepmd.tensors.device import (
     default_device,
@@ -155,7 +158,8 @@ def test_environment_response(dtype: torch.dtype, components: int) -> None:
     slots = owners.new_full((1, 2, width), -1)
     slots[0, 0, 1] = 2
     slots[0, :, -1] = owners.new_tensor([1, 0])
-    graph = from_dense_quartet(positions, slots, owners, compact=False, with_csr=True)
+    graph = from_dense_quartet(positions, slots, owners, compact=False)
+    graph = attach_edge_csr(graph, slots.shape[0] * slots.shape[1])
     types = owners.new_tensor([1, 0])
     edges, columns, _ = mixed_slots(graph, 2, preserve_holes=True)
     assert columns.tolist() == [1, width - 1, width - 1]

@@ -202,6 +202,19 @@ def resolve_precisions(model: dict[str, Any], state: Mapping[str, Any]) -> None:
         options["precision"] = precision
 
 
+def checkpoint_hybrid(
+    config: dict, children: list[dict], source: dict[str, Any] | None
+) -> dict:
+    """Retain the saved cutoff policy only for the same hybrid slot layout."""
+    if (
+        source is not None
+        and "_slot_cutoff" in source
+        and DescrptHybrid.slot_layout(config) == DescrptHybrid.slot_layout(source)
+    ):
+        config = {**config, "slot_cutoff": source["_slot_cutoff"]}
+    return {**config, "list": children}
+
+
 def checkpoint_descriptor(
     config: dict,
     state: dict[str, Any],
@@ -222,13 +235,7 @@ def checkpoint_descriptor(
             )
             for index, child in enumerate(config["list"])
         ]
-        if (
-            source is not None
-            and "_slot_cutoff" in source
-            and DescrptHybrid.slot_layout(config) == DescrptHybrid.slot_layout(source)
-        ):
-            config = {**config, "slot_cutoff": source["_slot_cutoff"]}
-        return {**config, "list": children}
+        return checkpoint_hybrid(config, children, source)
     prior = state.get(key + "pair_film.periodic_prior")
     if prior is None:
         return config

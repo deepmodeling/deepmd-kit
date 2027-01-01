@@ -15,12 +15,12 @@ from deepmd.dpmodel.composition.terms.learned import (
 from deepmd.dpmodel.descriptor.representation.features import (
     GraphFeatures,
 )
-from deepmd.dpmodel.neighbor.local.graph import (
-    NeighborGraph,
-)
-from deepmd.execution.search.dense import (
+from deepmd.dpmodel.neighbor.local.dense import (
     build_bounded_graph,
     graph_from_dense_quartet,
+)
+from deepmd.dpmodel.neighbor.local.graph import (
+    NeighborGraph,
 )
 from deepmd.tensors.device import (
     default_device,

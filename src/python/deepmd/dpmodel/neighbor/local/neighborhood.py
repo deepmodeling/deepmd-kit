@@ -8,6 +8,7 @@ from collections.abc import (
 )
 from dataclasses import (
     dataclass,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -18,7 +19,10 @@ from typing import (
 import array_api_compat
 
 from deepmd.atomistic.neighbors import (
+    ImageEdges,
     NeighborList,
+    SelectedSlots,
+    SelectedTypeSlots,
 )
 from deepmd.dpmodel.definition.precision import (
     coordinate_dtype,
@@ -27,17 +31,29 @@ from deepmd.dpmodel.definition.precision import (
 from deepmd.dpmodel.fitting.projection.site_outputs import (
     OutputVariableDef,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    _mapped_images,
+    build_bounded_graph,
+    dense_graph,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+    apply_pair_exclusion,
     expand_node_values,
     frame_id_from_n_node,
     owned_node_indices,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
+    _within_shell,
+    format_nlist,
+    full_image_graph,
+    nearest_neighbors,
     needs_ranked_view,
+    rank_image_rows,
+    ranked_image_graph,
 )
 from deepmd.dpmodel.neighbor.local.sites import (
     bind_molecular_edges,
@@ -55,20 +71,12 @@ from deepmd.dpmodel.neighbor.topology.reciprocal import (
 from deepmd.dpmodel.neighbor.topology.requirements import (
     has_periodic_topology,
 )
-from deepmd.execution.geometry.candidates import (
-    build_external_graph,
-)
-from deepmd.execution.search.ase import (
-    build_neighbor_graph_ase,
-)
-from deepmd.execution.search.dense import (
-    build_bounded_graph,
-    build_neighbor_graph,
-)
 from deepmd.tensors.array_api import (
     Array,
     statically_compatible_shape,
     xp_check_all,
+    xp_stop_gradient,
+    xp_take_rows,
 )
 
 if TYPE_CHECKING:
@@ -77,9 +85,6 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.composition.terms.site import (
         BaseAtomicModel,
-    )
-    from deepmd.dpmodel.neighbor.local.graph import (
-        ImageEdges,
     )
     from deepmd.dpmodel.neighbor.local.ownership import (
         FrameExchange,
@@ -204,9 +209,11 @@ def topology_cell(
     return local_box
 
 
-def check_external_neighbors(atomic: "BaseAtomicModel") -> None:
+def check_external_neighbors(atomic: "BaseAtomicModel", *, bounded: bool) -> None:
     """Require a local term that can use externally selected neighbor rows."""
     atomic.check_bounded_neighbors()
+    if not bounded:
+        raise ValueError("neighbor_list cannot be combined with a full neighbor graph.")
     if not needs_ranked_view(atomic):
         raise ValueError(
             "This model uses complete molecules without local neighbors. "
@@ -273,17 +280,15 @@ def assemble_bounded_graph(
     n_node: Array | None = None,
     grid: Array | None = None,
     n_sources: int | None = None,
-    molecule_coord: Array | None = None,
     pad_ragged: Callable[[Array, Array, Array], tuple[Array, Array]] | None = None,
     compact_ragged: Callable[[NeighborGraph, Array], tuple[NeighborGraph, Array]]
     | None = None,
-    identity_index: bool = True,
 ) -> tuple[NeighborGraph, Array, Array | None]:
     """Assemble molecules, query points and ranked local edges in one order."""
     molecule = types = index = None
     if spec.complete_frames:
         molecule, types, index = pack_molecules(
-            coord if molecule_coord is None else molecule_coord,
+            coord,
             atype,
             box,
             n_node,
@@ -310,9 +315,6 @@ def assemble_bounded_graph(
         assert compact_ragged is not None
         graph, flat_types = compact_ragged(graph, atype)
         return graph, flat_types, None
-    if not identity_index and grid is None:
-        xp = array_api_compat.array_namespace(atype)
-        return graph, xp.reshape(atype, (-1,)), None
     return _rectangular_nodes(graph, atype)
 
 
@@ -328,83 +330,92 @@ def _rectangular_nodes(
     return graph, flat_types, node_index
 
 
-def build_ranked_graph(
-    atomic: "BaseAtomicModel",
-    coord: Array,
-    atype: Array,
-    box: Array | None,
-    *,
-    neighbor_list: NeighborList | None = None,
-    preserve_holes: bool | None = None,
-    n_sources: int | None = None,
-    method: str = "auto",
-    with_csr: bool = False,
-    external_search: Callable[..., NeighborGraph] = build_external_graph,
-) -> NeighborGraph:
-    """Select mixed rows before exclusions, type quotas and child cutoffs.
-
-    The model sets the endpoint precision and decides whether excluded
-    positions retain their rank. External providers can supply candidate
-    images directly on the execution device.
-    """
-    xp = array_api_compat.array_namespace(coord)
-    precision = atomic.ranked_edge_precision()
-    edge_dtype = get_xp_precision(xp, precision) if precision is not None else None
-    sort_neighbors = atomic.need_sorted_nlist_for_lower()
-    if neighbor_list is not None:
-        if n_sources is not None:
-            raise ValueError("External neighbor lists cannot supply query points.")
-        return external_search(
-            coord,
-            atype,
-            box,
-            atomic.get_rcut(),
-            atomic.get_sel(),
-            neighbor_list=neighbor_list,
-            pair_excl=atomic.pair_excl,
-            edge_dtype=edge_dtype,
-            coord_dtype=coord.dtype,
-            sort_neighbors=sort_neighbors,
-            mixed_types=atomic.mixed_types(),
-            with_csr=with_csr,
-        )
-    return build_bounded_graph(
-        coord,
-        atype,
-        box,
-        atomic.get_rcut(),
-        atomic.get_nsel(),
-        method=method,
-        with_csr=with_csr,
-        edge_dtype=edge_dtype,
-        pair_excl=atomic.pair_excl,
-        preserve_holes=not sort_neighbors if preserve_holes is None else preserve_holes,
-        n_sources=n_sources,
-    )
-
-
-class GraphSearch(Protocol):
-    """Select physical neighbors on the atom slots of whole frames."""
-
-    def __call__(
-        self,
-        atomic: "BaseAtomicModel",
-        positions: Array,
-        types: Array,
-        cell: Array | None,
-        bounded: bool,
-    ) -> NeighborGraph: ...
-
-
-class CandidateSearch(GraphSearch, Protocol):
-    """Provide candidate images for models that expand each atom into sites."""
+class CandidateSearch(Protocol):
+    """Supply frame-local image endpoints without choosing physical neighbors."""
 
     owned: int | None
     first_atom_type: Array | None
+    neighbor_slots: tuple[int, ...] | None
 
     def images(
         self, positions: Array, types: Array, cell: Array | None
-    ) -> "ImageEdges": ...
+    ) -> ImageEdges: ...
+
+
+def select_images(
+    edges: ImageEdges,
+    types: Array,
+    cell: Array | None,
+    cutoff: float,
+    pair_excl: PairExclusions | None,
+    spec: BoundedGeometry | None,
+    slots: tuple[int, ...] | None,
+) -> NeighborGraph:
+    """Apply the model cutoff and mixed limit before excluding selected pairs."""
+    xp = array_api_compat.array_namespace(types)
+    nf, width = types.shape
+    centers, images = edges.centers, edges.images
+    src, dst, shifts = edges.src, edges.dst, edges.image_shifts
+    if spec is None or slots is not None or edges.rows is None:
+        flat = xp.reshape(types, (-1,))
+        keep = (xp_take_rows(flat, dst) >= 0) & (xp_take_rows(flat, src) >= 0)
+        if shifts is not None:
+            keep &= (src != dst) | xp.any(shifts != 0, axis=-1)
+        if spec is None:
+            if slots is not None:
+                raise ValueError("Selected slots cannot supply a full neighbor graph.")
+            graph = full_image_graph(cutoff, types, cell, edges, keep)
+            return apply_pair_exclusion(graph, flat, pair_excl)
+        origin = xp_take_rows(centers, dst)
+        distance = xp.linalg.vector_norm(xp_stop_gradient(images - origin), axis=-1)
+        if cell is not None and shifts is not None:
+            keep &= _within_shell(cell, shifts, dst // width, cutoff)
+        keep &= distance <= cutoff
+    precision = spec.edge_precision
+    edge_dtype = get_xp_precision(xp, precision) if precision else None
+    if slots is not None:
+        return ranked_image_graph(
+            ImageEdges(centers, dst, src, xp.where(keep[:, None], images, origin)),
+            types,
+            cutoff,
+            list(slots),
+            pair_excl=pair_excl,
+            edge_dtype=edge_dtype,
+            occupied=keep,
+            assigned_slots=True,
+        )
+    if edges.rows is not None:
+        selected, _ = rank_image_rows(edges, cell, width, cutoff, spec.limit)
+    else:
+        selected = xp.nonzero(keep)[0]
+        owners = (
+            src if edges.stable_ids is None else xp_take_rows(edges.stable_ids, src)
+        )
+        order = nearest_neighbors(
+            xp_take_rows(dst, selected),
+            xp_take_rows(distance, selected),
+            nf * width,
+            spec.limit,
+            owners=xp_take_rows(owners, selected),
+            shifts=xp_take_rows(shifts, selected)
+            if cell is not None and shifts is not None
+            else None,
+        )
+        selected = xp_take_rows(selected, order)
+    return ranked_image_graph(
+        ImageEdges(
+            edges.centers,
+            xp_take_rows(edges.dst, selected),
+            xp_take_rows(edges.src, selected),
+            xp_take_rows(edges.images, selected),
+        ),
+        types,
+        cutoff,
+        list(spec.sel),
+        pair_excl=pair_excl,
+        edge_dtype=edge_dtype,
+        sort_neighbors=spec.sort_neighbors,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,16 +424,18 @@ class AtomicNeighborhood:
 
     atomic: "BaseAtomicModel"
     bounded: bool
+    allow_bins: bool = True
 
     def __call__(
-        self, frames: "AtomicFrames", *, candidates: GraphSearch | None = None
+        self, frames: "AtomicFrames", *, candidates: CandidateSearch | None = None
     ) -> tuple[NeighborGraph, Array, Array]:
-        return build_batch_graph(
+        return local_graph(
             self.atomic,
             frames.positions,
             frames.atom_types,
             frames.cell if frames.pbc else None,
             bounded_neighbors=self.bounded,
+            allow_bins=self.allow_bins,
             candidates=candidates,
         )
 
@@ -456,15 +469,15 @@ def selected_slots(neighborhood: object) -> tuple[int, ...] | None:
     return sel if len(sel) == atomic.get_ntypes() else None
 
 
-def build_batch_graph(
+def local_graph(
     atomic: "BaseAtomicModel",
     coord: Array,
     atype: Array,
     box: Array | None,
     *,
     bounded_neighbors: bool = True,
-    method: str | None = None,
-    candidates: GraphSearch | None = None,
+    allow_bins: bool = True,
+    candidates: CandidateSearch | None = None,
     neighbor_list: NeighborList | None = None,
     preserve_holes: bool | None = None,
     n_sources: int | None = None,
@@ -487,12 +500,10 @@ def build_batch_graph(
         Periodic cells or None for nonperiodic frames.
     bounded_neighbors
         Apply the model's selection limit unless it requires all neighbors.
-    method
-        Search algorithm. Full neighborhoods support "dense" (the default)
-        and "ase". Ranked searches use "auto" by default.
+    allow_bins
+        Permit spatial bins for the ordered image search.
     candidates
-        Construct the graph from candidate images of the supplied frames.
-        The final argument specifies whether mixed selection is bounded.
+        Physical image endpoints for atom-only rows.
     neighbor_list
         External source of bounded neighbor rows.
     preserve_holes
@@ -501,46 +512,55 @@ def build_batch_graph(
     n_sources
         Number of atom columns preceding any query points.
     """
-    if candidates is not None and (
-        method is not None or neighbor_list is not None or n_sources is not None
-    ):
+    if candidates is not None and (neighbor_list is not None or n_sources is not None):
         raise ValueError("Candidate images require a single atom-only search.")
+
+    def from_images(
+        positions: Array, types: Array, cell: Array | None, spec: BoundedGeometry | None
+    ) -> NeighborGraph:
+        assert candidates is not None
+        graph = select_images(
+            candidates.images(positions, types, cell),
+            types,
+            cell,
+            atomic.get_rcut(),
+            atomic.pair_excl,
+            spec,
+            candidates.neighbor_slots,
+        )
+        if candidates.first_atom_type is not None:
+            graph.selection = replace(
+                graph.selection, first_atom_type=candidates.first_atom_type
+            )
+        if candidates.owned is not None:
+            xp = array_api_compat.array_namespace(types)
+            # A partition is one physical frame. Its constant frame axis
+            # selects a single sum instead of a scatter to one shared address.
+            graph.n_node = xp.full(
+                (1,), types.shape[1], dtype=xp.int64, device=types.device
+            )
+            graph.n_local = xp.full(
+                (1,), candidates.owned, dtype=xp.int64, device=types.device
+            )
+        return graph
+
     if neighbor_list is not None:
-        if method is not None:
-            raise ValueError(
-                "neighbor_list cannot be combined with neighbor_graph_method."
-            )
-        check_external_neighbors(atomic)
+        check_external_neighbors(atomic, bounded=bounded_neighbors)
     if not bounded_neighbors or atomic.requires_full_neighbors():
-        if neighbor_list is not None:
-            raise ValueError(
-                "neighbor_list cannot be combined with a full neighbor graph."
-            )
         if not atomic.uses_full_neighbors():
             raise NotImplementedError(
                 "A full neighbor graph requires every component to support "
                 "a mixed-type neighborhood without selection limits."
             )
         if candidates is not None:
-            graph = candidates(atomic, coord, atype, box, False)
-        elif method in (None, "dense"):
-            graph = build_neighbor_graph(
-                coord,
-                atype,
-                box,
-                atomic.get_rcut(),
-                pair_excl=atomic.pair_excl,
-                n_sources=n_sources,
-            )
-        elif method == "ase":
-            if n_sources is not None:
-                raise ValueError("ASE neighbor searches cannot supply query points.")
-            graph = build_neighbor_graph_ase(
-                coord, atype, box, atomic.get_rcut(), pair_excl=atomic.pair_excl
-            )
+            graph = from_images(coord, atype, box, None)
         else:
-            raise ValueError(
-                f"Unknown neighbor_graph_method {method!r}. Expected 'dense' or 'ase'."
+            xp = array_api_compat.array_namespace(atype)
+            graph = dense_graph(
+                coord, atype, box, atomic.get_rcut(), n_sources=n_sources
+            )
+            graph = apply_pair_exclusion(
+                graph, xp.reshape(atype, (-1,)), atomic.pair_excl
             )
         return _rectangular_nodes(graph, atype)
 
@@ -554,16 +574,15 @@ def build_batch_graph(
         positions: Array, types: Array, cell: Array | None, sources: int | None
     ) -> NeighborGraph:
         if candidates is not None:
-            return candidates(atomic, positions, types, cell, True)
-        return build_ranked_graph(
-            atomic,
+            return from_images(positions, types, cell, spec)
+        return select_ranked_graph(
+            spec,
             positions,
             types,
             cell,
             neighbor_list=neighbor_list,
-            preserve_holes=preserve_holes,
+            allow_bins=allow_bins,
             n_sources=sources,
-            method="auto" if method is None else method,
         )
 
     graph, types, index = assemble_bounded_graph(
@@ -571,6 +590,148 @@ def build_batch_graph(
     )
     assert index is not None
     return graph, types, index
+
+
+def select_ranked_graph(
+    spec: BoundedGeometry,
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    *,
+    allow_bins: bool = True,
+    neighbor_list: NeighborList | None = None,
+    n_sources: int | None = None,
+) -> NeighborGraph:
+    """Select mixed rows from ordered images or an external extended table."""
+    xp = array_api_compat.array_namespace(coord)
+    precision = spec.edge_precision
+    edge_dtype = get_xp_precision(xp, precision) if precision else None
+    if neighbor_list is None:
+        return build_bounded_graph(
+            coord,
+            atype,
+            box,
+            spec.rcut,
+            spec.limit,
+            edge_dtype=edge_dtype,
+            pair_excl=spec.pair_excl,
+            preserve_holes=not spec.sort_neighbors,
+            n_sources=n_sources,
+            allow_bins=allow_bins,
+        )
+    if n_sources is not None:
+        raise ValueError("External neighbor lists cannot supply query points.")
+    rcut, sel = spec.rcut, list(spec.sel)
+    sort_neighbors, mixed_types = spec.sort_neighbors, spec.mixed_types
+    nf, nloc = atype.shape
+    result = neighbor_list.candidates(
+        xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel
+    )
+    if isinstance(result, ImageEdges):
+        return select_images(result, atype, box, rcut, spec.pair_excl, spec, None)
+    selected = isinstance(result, SelectedSlots)
+    species_slots = isinstance(result, SelectedTypeSlots)
+    if species_slots:
+        if mixed_types or sort_neighbors or result.slots.shape[-1] != sum(sel):
+            raise ValueError("Expected complete final species blocks")
+        _check_type_slots(result, atype, sel)
+    if selected:
+        sort_neighbors = False
+    edges, occupied = _candidate_images(*result, box, rcut, sum(sel), selected=selected)
+    return ranked_image_graph(
+        edges,
+        atype,
+        rcut,
+        sel,
+        pair_excl=spec.pair_excl,
+        edge_dtype=edge_dtype,
+        coord_dtype=coord.dtype,
+        sort_neighbors=sort_neighbors,
+        occupied=occupied,
+        mixed_types=mixed_types,
+        assigned_slots=species_slots,
+    )
+
+
+def _check_type_slots(result: SelectedTypeSlots, atype: Array, sel: list[int]) -> None:
+    """Check extended image indices against their declared species blocks."""
+    xp = array_api_compat.array_namespace(result.slots)
+    nf, nloc, width = result.slots.shape
+    rows = xp.reshape(result.slots, (nf, nloc * width))
+    xp_check_all(
+        (rows >= -1) & (rows < result.types.shape[1]),
+        "Selected source is outside the image table",
+    )
+    indices = xp.where(rows >= 0, rows, 0)
+    types = xp.take_along_axis(result.types, indices, axis=1)
+    owners = xp.take_along_axis(result.owners, indices, axis=1)
+    xp_check_all(
+        (rows < 0) | ((owners >= 0) & (owners < nloc)),
+        "Selected image requires a local owner",
+    )
+    local = xp.take_along_axis(atype, xp.where(rows < 0, 0, owners), axis=1)
+    types = xp.reshape(types, result.slots.shape)
+    xp_check_all(
+        (result.slots < 0)
+        | ((atype[:, :, None] >= 0) & (types == xp.reshape(local, types.shape))),
+        "Selected images must match their physical atom types",
+    )
+    start = 0
+    for species, size in enumerate(sel):
+        block = slice(start, start + size)
+        xp_check_all(
+            (result.slots[:, :, block] < 0) | (types[:, :, block] == species),
+            "Selected source type does not match its slot block",
+        )
+        start += size
+
+
+def _candidate_images(
+    positions: Array,
+    types: Array,
+    rows: Array,
+    owners: Array,
+    box: Array | None,
+    rcut: float,
+    limit: int,
+    *,
+    selected: bool,
+) -> tuple[ImageEdges, Array]:
+    """Rank candidates or retain the original columns of physical slots."""
+    xp = array_api_compat.array_namespace(positions)
+    nf, nloc, width = rows.shape
+    nall = owners.shape[1]
+    positions = xp.reshape(positions, (nf, nall, 3))
+    centers = xp.reshape(positions[:, :nloc, :], (-1, 3))
+    if selected and width > limit:
+        raise ValueError(f"Expected at most {limit} selected slots, got {width}.")
+    width = min(width, limit)
+    rows = format_nlist(
+        positions,
+        rows,
+        width,
+        rcut,
+        extra_nlist_sort=not selected,
+        real_atoms=(types >= 0) & (owners >= 0) & (owners < nloc),
+        owners=owners,
+        box=box,
+    )
+    rows = xp.reshape(rows, (nf * nloc, width))
+    valid = rows >= 0
+    if selected and width:
+        columns = xp.arange(width, dtype=xp.int64, device=rows.device)
+        stop = xp.max(xp.where(valid, columns + 1, 0), axis=1)
+        valid = columns < stop[:, None]
+    dst, slot = xp.nonzero(valid)
+    image = xp_take_rows(xp.reshape(rows, (-1,)), dst * width + slot)
+    # A hole carries its center's position at every precision. An unrelated
+    # atom can be a nonfinite placeholder even in a row with valid neighbors.
+    occupied = image >= 0
+    lookup, src, occupied = _mapped_images(
+        owners, nloc, dst, xp.where(occupied, image, dst % nloc), occupied
+    )
+    source = xp_take_rows(xp.reshape(positions, (-1, 3)), lookup)
+    return ImageEdges(centers, dst, src, source), occupied
 
 
 def prepare_graph_fields(

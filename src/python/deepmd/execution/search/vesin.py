@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.neighbor.local.graph import (
         GraphLayout,
-        ImageEdges,
         NeighborGraph,
     )
 
@@ -300,8 +299,8 @@ class VesinNeighborList(NeighborList):
         box: Any,
         rcut: float,
         sel: list[int],
-    ) -> tuple[Any, Any, Any, Any]:
-        """Return distance-ranked image rows before pair exclusions."""
+    ) -> ImageCandidates | tuple[Any, Any, Any, Any]:
+        """Keep device images or return host rows for a NumPy request."""
         is_numpy = not isinstance(coord, torch.Tensor)
         # Bind the input device during conversion. Otherwise a CUDA default
         # device triggers CUDA initialization even for NumPy inputs.
@@ -313,21 +312,10 @@ class VesinNeighborList(NeighborList):
 
         limit = sum(sel)
         candidates = self._candidates(coord_t, atype_t, box_t, rcut, limit)
-        result = candidates.extended(atype_t, rcut, limit)
-        return tuple(t.detach().numpy() for t in result) if is_numpy else result
-
-    def ranked_edges(
-        self,
-        coords: torch.Tensor,
-        atype: torch.Tensor,
-        box: torch.Tensor | None,
-        rcut: float,
-        limit: int,
-    ) -> ImageEdges:
-        """Select real Vesin images in canonical distance-shift-owner order."""
-        return self._candidates(coords, atype, box, rcut, limit).ranked_edges(
-            rcut, limit
-        )
+        if not is_numpy:
+            return candidates
+        rows = candidates.extended(atype_t, rcut, limit)
+        return tuple(t.detach().numpy() for t in rows)
 
     def _candidates(
         self,

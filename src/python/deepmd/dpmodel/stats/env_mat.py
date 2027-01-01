@@ -24,6 +24,9 @@ from deepmd.dpmodel.math.safe_gradient import (
 from deepmd.dpmodel.neighbor.environment.matrix import (
     raw_edge_env_mat,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
@@ -47,9 +50,6 @@ from deepmd.dpmodel.stats.moments import (
 from deepmd.dpmodel.stats.samples import (
     StatCache,
     StatSampler,
-)
-from deepmd.execution.search.dense import (
-    build_bounded_graph,
 )
 from deepmd.tensors.array_api import (
     Array,
@@ -279,7 +279,7 @@ def _build_sample_graph(
             pair_excl=pair_excl,
             coord_dtype=dtype,
             edge_dtype=dtype,
-            method="dense",
+            allow_bins=False,
         )
         # Replace fixed-spin strain vectors with site displacements so
         # shorter child cutoffs test actual site-to-site distances.
@@ -291,7 +291,7 @@ def _build_sample_graph(
         rcut,
         limit,
         edge_dtype=coord.dtype,
-        method="dense",
+        allow_bins=False,
         preserve_holes=preserve_holes,
         pair_excl=pair_excl,
         n_sources=system.get("n_sources"),

@@ -28,6 +28,9 @@ from deepmd.dpmodel.descriptor.se.se_t import (
 from deepmd.dpmodel.fitting.heads.energy import (
     EnergyFittingNet,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    graph_from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
@@ -39,7 +42,6 @@ from deepmd.execution.geometry.frames import (
 )
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
-    graph_from_dense_quartet,
 )
 from deepmd.tensors.device import (
     default_device,

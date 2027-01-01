@@ -23,14 +23,17 @@ from deepmd.dpmodel.neighbor.local.images import (
     frame_image_bounds,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
-    finalize_neighbor_graph,
+    full_image_graph,
 )
 from deepmd.execution.geometry.candidates import (
     ImageCandidates,
-    full_image_graph,
     image_edges,
     image_search_radius,
     search_tensors,
+)
+from deepmd.execution.geometry.csr import (
+    finalize_neighbor_graph,
+    order_full_neighbors,
 )
 from deepmd.execution.search.nvalchemi_availability import (
     input_device_context,
@@ -43,7 +46,6 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.neighbor.local.graph import (
         GraphLayout,
-        ImageEdges,
         NeighborGraph,
     )
 
@@ -473,7 +475,7 @@ def build_neighbor_graph_nv(
         rcut, atype_flat.reshape(nf, nloc), cell, edges, layout=layout
     )
     return finalize_neighbor_graph(
-        graph,
+        order_full_neighbors(graph, nf * nloc),
         nf * nloc,
         atype=atype_flat,
         pair_excl=pair_excl,
@@ -497,23 +499,9 @@ class NvNeighborList(NeighborList):
         box: torch.Tensor | None,
         rcut: float,
         sel: list[int],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return canonically ranked candidate rows with width ``sum(sel)``."""
-        limit = sum(sel)
-        return _nv_candidates(coord, atype, box, rcut, limit).extended(
-            atype, rcut, limit
-        )
-
-    def ranked_edges(
-        self,
-        coords: torch.Tensor,
-        atype: torch.Tensor,
-        box: torch.Tensor | None,
-        rcut: float,
-        limit: int,
-    ) -> ImageEdges:
-        """Select real Toolkit-Ops images in canonical distance-shift-owner order."""
-        return _nv_candidates(coords, atype, box, rcut, limit).ranked_edges(rcut, limit)
+    ) -> ImageCandidates:
+        """Reserve the mixed width and expand capacity on overflow."""
+        return _nv_candidates(coord, atype, box, rcut, sum(sel))
 
 
 def _nv_candidates(

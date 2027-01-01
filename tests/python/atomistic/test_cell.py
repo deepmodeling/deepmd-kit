@@ -11,11 +11,11 @@ from deepmd.atomistic.cell import (
     to_face_distance,
     validate_cells,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    image_shifts,
+)
 from deepmd.dpmodel.neighbor.local.images import (
     image_bounds,
-)
-from deepmd.execution.search.dense import (
-    image_shifts,
 )
 from deepmd.tensors.device import (
     default_device,

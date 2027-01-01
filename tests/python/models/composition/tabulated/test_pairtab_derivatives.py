@@ -14,7 +14,7 @@ from scipy.interpolate import (
 from deepmd.dpmodel.composition.terms.pairtab import (
     PairTabAtomicModel,
 )
-from deepmd.execution.search.dense import (
+from deepmd.dpmodel.neighbor.local.dense import (
     build_bounded_graph,
 )
 from deepmd.tensors.device import (

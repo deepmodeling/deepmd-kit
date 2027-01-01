@@ -22,14 +22,14 @@ from deepmd.atomistic.cell import (
     to_face_distance,
     valid_cells,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    extend_coord_with_ghosts,
+)
 from deepmd.dpmodel.neighbor.local.images import (
     image_reach,
 )
 from deepmd.execution.runtime.batching import (
     AutoBatchSize,
-)
-from deepmd.execution.search.dense import (
-    extend_coord_with_ghosts,
 )
 from deepmd.tensors.array_api import (
     NativeOP,

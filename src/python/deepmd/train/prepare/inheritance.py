@@ -51,9 +51,11 @@ from deepmd.dpmodel.definition.constraints import (
     fitting_type_of,
     resolve_spin_protection,
     resolve_task_options,
+    spin_protection_descriptors,
 )
 from deepmd.dpmodel.definition.names import (
     NEURON_ALIAS,
+    canonical_descriptor_type,
 )
 from deepmd.dpmodel.definition.records import (
     component_records,
@@ -116,20 +118,48 @@ def apply_checkpoint_defaults(
 ) -> dict[str, Any]:
     """Resolve omitted input settings before applying fresh training defaults.
 
-    Restart retains the recorded property statistics mode. Initialization
-    transfers weights and only needs the default for an unrecorded mode.
+    Initialization and restart retain DeepSpin offsets. Only restart also
+    inherits an explicitly recorded property statistics mode.
     """
     resolve_property_defaults(
         model_params, checkpoint_model_params, inherit_mode=restart
     )
-    if restart:
-        branches = model_params.get("model_dict", {DEFAULT_TASK_KEY: model_params})
-        saved = checkpoint_model_params.get(
-            "model_dict", {DEFAULT_TASK_KEY: checkpoint_model_params}
-        )
-        for key, branch in branches.items():
-            resolve_spin_protection(branch, saved.get(key))
+    branches = model_params.get("model_dict", {DEFAULT_TASK_KEY: model_params})
+    saved = checkpoint_model_params.get(
+        "model_dict", {DEFAULT_TASK_KEY: checkpoint_model_params}
+    )
+    for key, branch in branches.items():
+        _inherit_spin_protection(branch, saved, key)
     return model_params
+
+
+def _inherit_spin_protection(
+    target: Mapping[str, Any],
+    sources: Mapping[str, dict[str, Any]],
+    task: str,
+    segments: Mapping[SharedReference, SharedReference] | None = None,
+) -> None:
+    """Match offsets to the same descriptor positions as the transferred weights."""
+    leaves = dict(spin_protection_descriptors(target))
+    if not leaves:
+        return
+
+    def recorded(name: str) -> dict[tuple[int, ...], dict[str, Any]]:
+        # Resolving a hybrid moves its parent offset into the consuming leaves.
+        return dict(spin_protection_descriptors(deepcopy(sources.get(name, {}))))
+
+    saved = recorded(task)
+    for dest, ref in (segments or {}).items():
+        path = () if ref.index is None else (ref.index,)
+        position = () if dest.index is None else (dest.index,)
+        saved[position] = recorded(ref.task).get(path, {})
+    for path, leaf in leaves.items():
+        prior = saved.get(path, {})
+        if "env_protection" not in prior:
+            continue
+        kind = canonical_descriptor_type(leaf["type"])
+        if canonical_descriptor_type(prior["type"]) == kind:
+            leaf.setdefault("env_protection", prior["env_protection"])
 
 
 def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
@@ -319,12 +349,8 @@ def get_finetune_rules(
 
     # Each task owns its inherited defaults, even when input dictionaries
     # contain shared references to the same settings.
-    targets = {
-        key: deepcopy(task)
-        for key, task in model_config.get(
-            "model_dict", {DEFAULT_TASK_KEY: model_config}
-        ).items()
-    }
+    requested = model_config.get("model_dict", {DEFAULT_TASK_KEY: model_config})
+    targets = {key: deepcopy(task) for key, task in requested.items()}
     heads = _inherited_heads(
         source, targets, multitask=multitask, source_task=source_task
     )
@@ -360,19 +386,41 @@ def get_finetune_rules(
             change_model_params=change_model_params,
             preserve_descriptor_task=preserve_descriptor_task,
         )
-    if not multitask:
-        return targets[DEFAULT_TASK_KEY], rules
     for ref, owner in owners.items():
         if ref.field == "descriptor":
-            if ref.index is None:
+            if ref.index is None and owner.index is None:
                 continue
             # Only this segment follows the retained task. Unshared siblings
             # keep the task's own source, even if their dimensions coincide.
-            rules[ref.task].descriptor_sources[ref.index] = SharedReference(
-                descriptors[owner.task], owner.field, owner.index
-            )
+            origin = SharedReference(descriptors[owner.task], owner.field, owner.index)
+            component = origin.recorded_value(source.task_params)
+            target = ref.recorded_value(targets)
+            if not isinstance(component, dict) or not isinstance(target, dict):
+                raise ValueError(
+                    f"Cannot share {ref!r} from {origin!r}: missing descriptor."
+                )
+            if not change_model_params and canonical_descriptor_type(
+                component["type"]
+            ) != canonical_descriptor_type(target["type"]):
+                raise ValueError(
+                    f"Cannot share {ref!r} of type {target['type']!r} from "
+                    f"{origin!r} of type {component['type']!r}."
+                )
+            rules[ref.task].descriptor_sources[ref] = origin
         if change_model_params:
             ref.assign(targets, deepcopy(owner.recorded_value(targets)))
+    for key, rule in rules.items():
+        if change_model_params:
+            rule.warn_overrides(requested[key], targets[key])
+        else:
+            _inherit_spin_protection(
+                targets[key],
+                source.task_params,
+                rule.source_task,
+                rule.descriptor_sources,
+            )
+    if not multitask:
+        return targets[DEFAULT_TASK_KEY], rules
     shared = {k: deepcopy(v) for k, v in model_config.items() if k != "model_dict"}
     return {**shared, "model_dict": targets}, rules
 
@@ -453,13 +501,16 @@ def _descriptor_config_differences(
     *,
     ignored_keys: frozenset[str],
     indices: list[int] | None = None,
+    explicit_only: bool = False,
 ) -> list[tuple[str, Any, Any]]:
     """Return meaningful descriptor differences, ignoring implicit defaults."""
     if indices is None and input_descriptor == pretrained_descriptor:
         return []
     schema = Argument("descriptor", dict, sub_variants=[descrpt_variant_type_args()])
     try:
-        target = schema.normalize_value(input_descriptor, trim_pattern="_*")
+        target = schema.normalize_value(
+            input_descriptor, do_default=not explicit_only, trim_pattern="_*"
+        )
         source = schema.normalize_value(pretrained_descriptor, trim_pattern="_*")
     except ArgumentError:
         # A partial descriptor can be replaced by --use-pretrain-script.
@@ -501,19 +552,17 @@ def warn_descriptor_config_differences(
     source_task: str = DEFAULT_TASK_KEY,
 ) -> None:
     """Warn when ``--use-pretrain-script`` overwrites descriptor config."""
-    # A partial override has no defaults of its own. Only explicit fields
-    # can be overwritten by the inherited network.
-    if "type" not in input_descriptor:
-        pretrained_descriptor = {
-            key: pretrained_descriptor[key]
-            for key in input_descriptor
-            if key in pretrained_descriptor
-        }
-    differences = _descriptor_config_differences(
-        input_descriptor,
-        pretrained_descriptor,
-        ignored_keys=_IGNORED_DESCRIPTOR_KEYS | {"exclude_types"},
-    )
+    # Only a field supplied by the caller can be overwritten by a script.
+    differences = [
+        diff
+        for diff in _descriptor_config_differences(
+            input_descriptor,
+            pretrained_descriptor,
+            ignored_keys=_IGNORED_DESCRIPTOR_KEYS | {"exclude_types"},
+            explicit_only=True,
+        )
+        if diff[1] is not _MISSING
+    ]
     if not differences:
         return
     log.warning(
@@ -698,7 +747,9 @@ class FinetuneRuleItem:
     convert_to_native_spin: bool = False
     inherit_descriptor: bool = False
     preserve_descriptor_task: bool = False
-    descriptor_sources: dict[int, SharedReference] = field(default_factory=dict)
+    descriptor_sources: dict[SharedReference, SharedReference] = field(
+        default_factory=dict
+    )
     indices: list[int] | None = field(init=False, default=None)
     has_new_type: bool = field(init=False, default=False)
 
@@ -712,11 +763,72 @@ class FinetuneRuleItem:
         """A new expert task inherits the shared readout with fresh task-local state."""
         return self.random_fitting and not has_experts
 
-    def warn_config_mismatch(
-        self, target: Mapping[str, Any], pretrained: Mapping[str, Any]
+    def descriptor_source(self, index: int | None) -> SharedReference:
+        """Locate the source of a complete descriptor or one hybrid child."""
+        for dest, ref in self.descriptor_sources.items():
+            if dest.index == index:
+                return ref
+        return SharedReference(self.source_task, "descriptor", index)
+
+    def warn_overrides(
+        self, requested: dict[str, Any], resolved: dict[str, Any]
     ) -> None:
-        """Compare the resolved task with its selected pretrained branch."""
-        for path, dest, source in _matching_terms(target, pretrained):
+        """Compare explicit overrides after shared components have their owners."""
+        effective = _learned_models(resolved)
+        for path, term in _learned_models(requested).items():
+            supplied = term["descriptor"]
+            selected = effective[path]["descriptor"]
+            if "env_protection" in supplied and selected.get("type") == "hybrid":
+                children = supplied.get("list", [{} for _ in selected["list"]])
+                supplied = {"type": "hybrid", **supplied, "list": deepcopy(children)}
+                for child, saved in zip(
+                    supplied["list"], selected["list"], strict=False
+                ):
+                    child.setdefault("type", saved["type"])
+                resolve_spin_protection(
+                    {"spin": resolved.get("spin"), "descriptor": supplied}
+                )
+            if not self.descriptor_sources or "list" not in supplied:
+                if supplied:
+                    warn_descriptor_config_differences(
+                        supplied, selected, self.source_task
+                    )
+                continue
+            before, after = supplied["list"], selected["list"]
+            if len(before) != len(after):
+                log.warning(
+                    "The pretrained script changes the number of hybrid descriptors "
+                    "from %d to %d.",
+                    len(before),
+                    len(after),
+                )
+            for index, (child, saved) in enumerate(zip(before, after, strict=False)):
+                ref = self.descriptor_source(index)
+                warn_descriptor_config_differences(child, saved, ref.task)
+
+    def warn_config_mismatch(
+        self, target: Mapping[str, Any], sources: dict[str, dict[str, Any]]
+    ) -> None:
+        """Compare transferred descriptors with their actual source branches."""
+        if self.descriptor_sources:
+            descriptor = target["descriptor"]
+            children = (
+                enumerate(descriptor["list"])
+                if descriptor["type"] == "hybrid"
+                else [(None, descriptor)]
+            )
+            for index, child in children:
+                ref = self.descriptor_source(index)
+                warn_configuration_mismatch_during_finetune(
+                    child,
+                    ref.recorded_value(sources),
+                    ref.task,
+                    indices=self._descriptor_mapping(sources[ref.task], target),
+                    inherited=self.inherit_descriptor,
+                    path="descriptor" if index is None else f"descriptor.list[{index}]",
+                )
+            return
+        for path, dest, source in _matching_terms(target, sources[self.source_task]):
             warn_configuration_mismatch_during_finetune(
                 dest["descriptor"],
                 source["descriptor"],
@@ -941,10 +1053,6 @@ def _inherit_networks(
             indices,
             use_pretrain_script=True,
         )
-        if region == "descriptor" and overrides:
-            warn_descriptor_config_differences(
-                overrides, target[region], rule.source_task
-            )
     if not rule.random_fitting and "long_range" in source:
         # The long-range module accompanies the fitting and takes the
         # trainability settings of the target task.

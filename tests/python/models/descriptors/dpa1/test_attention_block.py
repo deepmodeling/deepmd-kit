@@ -8,9 +8,11 @@ import torch
 from deepmd.dpmodel.descriptor.dpa1.descriptor import (
     DescrptDPA1,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    from_dense_quartet,
+)
 from deepmd.execution.search.dense import (
     extend_input_and_build_neighbor_list,
-    from_dense_quartet,
 )
 from deepmd.tensors.device import (
     default_device,

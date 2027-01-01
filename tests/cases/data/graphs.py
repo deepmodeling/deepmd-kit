@@ -22,7 +22,7 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
-    build_batch_graph,
+    local_graph,
 )
 
 if TYPE_CHECKING:
@@ -74,9 +74,7 @@ class FixedNeighbors(NeighborList):
         nf, nloc, _ = self.slots.shape
         coord = asarray(self.positions.reshape(nf, self.types.shape[1], 3)[:, :nloc])
         atype = asarray(self.types[:, :nloc])
-        graph, types, _ = build_batch_graph(
-            module, coord, atype, None, neighbor_list=self
-        )
+        graph, types, _ = local_graph(module, coord, atype, None, neighbor_list=self)
         return graph, types
 
 

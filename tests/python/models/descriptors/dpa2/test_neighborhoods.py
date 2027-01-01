@@ -28,6 +28,9 @@ from deepmd.dpmodel.descriptor.dpa2.repformer import (
 from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
@@ -43,7 +46,6 @@ from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
 )

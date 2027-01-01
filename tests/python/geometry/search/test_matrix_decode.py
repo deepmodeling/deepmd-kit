@@ -5,9 +5,15 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.local.neighborhood import (
+    BoundedGeometry,
+)
 from deepmd.dpmodel.neighbor.local.selection import (
     nlist_distinguish_types,
     type_slots,
+)
+from deepmd.execution.geometry.batch import (
+    build_ranked_graph,
 )
 from deepmd.execution.kernels.matching.registration import (
     has_op,
@@ -15,9 +21,6 @@ from deepmd.execution.kernels.matching.registration import (
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
     build_neighbor_list,
-)
-from deepmd.execution.search.method import (
-    build_ranked_graph,
 )
 from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,
@@ -183,17 +186,16 @@ def test_nearest_per_type_is_independent_of_batch_capacity(
         torch.testing.assert_close(selected, native)
         widths.clear()
         graph = build_ranked_graph(
+            BoundedGeometry(
+                rcut,
+                tuple(sel),
+                False,
+                edge_precision="float64",
+            ),
             coord,
             atype,
             None,
-            rcut,
-            sel,
             neighbor_list=builder,
-            mixed_types=False,
-            sort_neighbors=False,
-            pair_excl=None,
-            edge_dtype=coord.dtype,
-            coord_dtype=coord.dtype,
         )
         assert widths == [3 if last_x == 1.5 else 2]
         for species, slots in enumerate(type_slots(graph, atype.flatten(), sel)):

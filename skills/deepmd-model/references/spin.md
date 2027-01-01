@@ -202,9 +202,18 @@ the virtual-site derivative.
 
 The model places a virtual site at `r + virtual_scale × S`. The scale
 in Å/μB may be a scalar, one value per type, or one per magnetic type
-in type-map order. Supply only physical atoms. Keep `env_protection`
-positive (default 1e-6 Å) so that a zero moment can place a virtual site
-on its parent without a division by zero.
+in type-map order. Supply only physical atoms. New DeepSpin models default
+to `env_protection` of 1e-6 Å. A positive offset avoids division by zero
+when a zero moment places a virtual site on its parent.
+
+When initializing or fine-tuning with your own descriptor settings, an
+omitted offset follows the matching DeepSpin descriptor in the source
+checkpoint. This includes zero in some v3 checkpoints. Set a positive
+offset explicitly if your data include coincident sites. Changing the
+offset can change the predictions. In a hybrid, a child value (including
+zero) takes precedence over the parent value, and both take precedence
+over the checkpoint.
+
 SE-A duplicates its per-type neighbor limits for virtual types.
 For mixed-type descriptors allow for the extra neighbors in `sel`.
 Choose capacities from representative structures and moment magnitudes,

@@ -22,6 +22,36 @@ if TYPE_CHECKING:
     )
 
 
+class ImageRows(NamedTuple):
+    """Counts of real image pairs by center, omitting any unsearched rows.
+
+    The source stream excludes padding and central self pairs. A known
+    width bounds every row, including after stable grouping by center.
+    """
+
+    counts: Array
+    destination_sorted: bool
+    width: int | None = None
+
+
+class ImageEdges(NamedTuple):
+    """Physical image pairs with flat center and owner indices.
+
+    Centers index the node axis with shape (N, 3). Each source retains its
+    image coordinate even when several images have the same owner.
+    """
+
+    centers: Array
+    dst: Array
+    src: Array
+    images: Array
+    image_shifts: Array | None = None
+    """Integer shifts of source images relative to their wrapped centers."""
+    stable_ids: Array | None = None
+    """Persistent physical atom IDs in flat slot order for resolving ties."""
+    rows: ImageRows | None = None
+
+
 class SelectedSlots(NamedTuple):
     """Physical slots supplied in model order, including any existing holes.
 
@@ -209,6 +239,16 @@ class _RowExclusions(Protocol):
         ...
 
 
+class ImageTable(Protocol):
+    """A provider can expose pairs directly or materialize an extended table."""
+
+    def images(self) -> ImageEdges: ...
+
+    def extended(
+        self, atype: Array, rcut: float, limit: int
+    ) -> tuple[Array, Array, Array, Array]: ...
+
+
 class NeighborList:
     """Strategy that builds the extended neighbor environment from local atoms.
 
@@ -216,6 +256,26 @@ class NeighborList:
     calls. Each build evaluates the current coordinates at the cutoff and
     mixed limit supplied by the model.
     """
+
+    def candidates(
+        self,
+        coord: Array,
+        atype: Array,
+        box: Array | None,
+        rcut: float,
+        sel: list[int],
+    ) -> ImageEdges | tuple[Array, Array, Array, Array]:
+        """Supply directed image pairs or an extended table for local selection.
+
+        Pair providers use the requested width only to reserve storage.
+        Table providers may mark explicitly assigned mixed or species slots
+        with SelectedSlots or SelectedTypeSlots, respectively.
+        """
+        # A custom build defines its own row order and vacancies.
+        if type(self).build is not NeighborList.build:
+            return self.build(coord, atype, box, rcut, sel)
+        result = self._build(coord, atype, box, rcut, sel)
+        return result if isinstance(result, tuple) else result.images()
 
     def build(
         self,
@@ -263,6 +323,8 @@ class NeighborList:
             Local owner of each extended atom with shape (nf, nall).
         """
         result = self._build(coord, atype, box, rcut, sel)
+        if not isinstance(result, tuple):
+            result = result.extended(atype, rcut, sum(sel))
         if pair_excl is None:
             return result
         positions, types, rows, owners = result
@@ -278,6 +340,6 @@ class NeighborList:
         box: Array | None,
         rcut: float,
         sel: list[int],
-    ) -> tuple[Array, Array, Array, Array]:
+    ) -> ImageTable | tuple[Array, Array, Array, Array]:
         """Select geometric candidates before model-level pair exclusions."""
         raise NotImplementedError

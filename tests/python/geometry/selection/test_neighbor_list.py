@@ -16,16 +16,17 @@ from deepmd.atomistic.neighbors import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     AtomicNeighborhood,
-)
-from deepmd.dpmodel.neighbor.local.neighborhood import (
-    build_batch_graph as reference_batch,
-)
-from deepmd.dpmodel.neighbor.local.neighborhood import (
+    BoundedGeometry,
+    local_graph,
+    select_ranked_graph,
     selected_slots,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
@@ -36,6 +37,7 @@ from deepmd.dpmodel.neighbor.local.selection import (
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
+    build_ranked_graph,
 )
 from deepmd.execution.geometry.candidates import (
     CandidateRows,
@@ -48,12 +50,8 @@ from deepmd.execution.response.edges import (
 )
 from deepmd.execution.search.dense import (
     DefaultNeighborList,
-    build_bounded_graph,
     build_neighbor_list,
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.search.method import (
-    build_ranked_graph,
 )
 from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,
@@ -293,7 +291,7 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
         )
         graphs = [batch.graph]
         if provider is None or isinstance(provider, DefaultNeighborList):
-            reference, _, _ = reference_batch(
+            reference, _, _ = local_graph(
                 reference_model, coord, types, None, neighbor_list=provider
             )
             graphs.append(reference)
@@ -310,16 +308,16 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
             (None, [0, 1, 2]),
         ):
             graph = build_ranked_graph(
+                BoundedGeometry(
+                    1.1,
+                    (6,),
+                    True,
+                    pair_excl=excl,
+                    edge_precision="float64",
+                ),
                 torch.as_tensor(coord, device=default_device()),
                 torch.as_tensor(types, device=default_device()),
                 None,
-                1.1,
-                [6],
-                pair_excl=excl,
-                edge_dtype=torch.float64,
-                coord_dtype=torch.float64,
-                sort_neighbors=False,
-                mixed_types=True,
                 neighbor_list=provider,
             )
             slots = mixed_slots(graph, 5)
@@ -350,17 +348,17 @@ def test_selected_image_slots(
         owners,
     )
     graph = build_ranked_graph(
+        BoundedGeometry(
+            1.0,
+            (2,) if mixed_types else (1, 1),
+            mixed_types,
+            sort_neighbors=sort_neighbors,
+            edge_precision="float32",
+        ),
         points,
         types,
         cell,
-        1.0,
-        [2] if mixed_types else [1, 1],
-        mixed_types=mixed_types,
         neighbor_list=provider,
-        sort_neighbors=sort_neighbors,
-        edge_dtype=torch.float32,
-        coord_dtype=points.dtype,
-        pair_excl=None,
         with_csr=with_csr,
     )
     if mixed_types:
@@ -445,7 +443,7 @@ def test_final_species_slots(name: str, sel: list[int]) -> None:
         neighbor_slots=layout,
     )
     for inputs in ({"neighbor_list": external}, {"candidates": physical}):
-        graph, flat, _ = reference_batch(atomic, coord, types, None, **inputs)
+        graph, flat, _ = local_graph(atomic, coord, types, None, **inputs)
         actual = descriptor.call_graph(graph, flat).invariant
         torch.testing.assert_close(actual, expected)
         (pullback,) = torch.autograd.grad(actual.sum(), coord)
@@ -470,7 +468,7 @@ def test_selected_hybrid_parent() -> None:
         None,
         neighbor_slots=layout,
     )
-    graph, flat, _ = reference_batch(atomic, coord, types, None, candidates=rows)
+    graph, flat, _ = local_graph(atomic, coord, types, None, candidates=rows)
     assert mixed_slots(graph, 3).slot.tolist() == [0, 2]
     child = ranked_graph_view(graph, 3, precision=None, prefix=False)
     blocks = tuple(type_slots(child, flat, [1, 1, 1]))
@@ -533,19 +531,40 @@ def test_external_candidate_selection(
         selected=selected,
     )
     graph = build_ranked_graph(
+        BoundedGeometry(
+            3.5,
+            tuple(sel),
+            False,
+            edge_precision="float64",
+        ),
         points,
         types,
         None,
-        3.5,
-        sel,
-        pair_excl=None,
-        mixed_types=False,
         neighbor_list=provider,
-        sort_neighbors=False,
-        edge_dtype=points.dtype,
-        coord_dtype=points.dtype,
     )
     assert graph.edge_index[0, graph.edge_mask].tolist() == expected
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_extended_images_at_a_rounded_face(dtype: type) -> None:
+    """Rounded translations of a wrapped owner retain their integer shell."""
+    coord = np.zeros((1, 2, 3), dtype=dtype)
+    coord[0, 0, 0] = np.nextafter(dtype(1), dtype(0))
+    types = np.zeros((1, 2), dtype=np.int64)
+    box = np.diag([1, 4, 4])[None].astype(dtype)
+    shifts = [0, -1, 1, -2, 2]
+    positions = np.concatenate([coord + n * box[:, :1] for n in shifts], axis=1)
+    owners = np.tile(np.arange(2), (1, len(shifts)))
+    rows = np.tile(np.arange(10), (1, 2, 1))
+    provider = FixedNeighbors(
+        positions, np.zeros_like(owners), rows, owners, selected=False
+    )
+    spec = BoundedGeometry(1.0, (10,), True)
+    full = select_ranked_graph(spec, coord, types, box)
+    assert full.edge_index.shape == (2, 8)
+    external = select_ranked_graph(spec, coord, types, box, neighbor_list=provider)
+    np.testing.assert_array_equal(external.edge_index, full.edge_index)
+    np.testing.assert_array_equal(external.edge_vec, full.edge_vec)
 
 
 def test_external_ties_before_pair_exclusions() -> None:
@@ -565,16 +584,17 @@ def test_external_ties_before_pair_exclusions() -> None:
     coord = torch.as_tensor(positions[:, :3], device=default_device())
     cell = torch.diag(coord.new_tensor([2, 8, 8])).repeat(2, 1, 1)
     graph = build_ranked_graph(
+        BoundedGeometry(
+            1.5,
+            (1,),
+            True,
+            pair_excl=PairExclusions(2, [(0, 1)]),
+            edge_precision="float32",
+        ),
         coord,
         torch.as_tensor(types[:, :3], device=coord.device),
         cell,
-        1.5,
-        [1],
-        pair_excl=PairExclusions(2, [(0, 1)]),
-        edge_dtype=torch.float32,
-        coord_dtype=coord.dtype,
         neighbor_list=provider,
-        sort_neighbors=False,
     )
     assert graph.edge_index.tolist() == [[1, 4], [0, 3]]
     assert graph.edge_vec.tolist() == [[1, 0, 0]] * 2
@@ -643,6 +663,15 @@ def test_builder_empty_system(periodic: bool) -> None:
     assert mp.shape == (1, 0)
 
 
+def test_provider_cannot_change_full_neighborhood() -> None:
+    """A model supporting both policies must honor its selected full cutoff."""
+    model = build(model_config("dpa1_smooth")).to(default_device()).eval()
+    args = tuple(torch.as_tensor(a, device=default_device()) for a in _system())
+    assert build_batch_graph(model, "dense", *args, None).graph.selection is None
+    with pytest.raises(ValueError, match="full neighbor graph"):
+        forward_graph(model, *args, neighbor_list=DefaultNeighborList())
+
+
 _PERIODIC_MODELS = [pytest.param((name, True, False), id=name) for name in DESCRIPTORS]
 
 
@@ -666,7 +695,9 @@ def predictions(request: pytest.FixtureRequest) -> tuple:
             **kwargs,
         )
 
-    return name, evaluate, evaluate(neighbor_list=DefaultNeighborList())
+    default = evaluate()
+    model.restore_neighborhood(True)
+    return name, evaluate, evaluate(neighbor_list=DefaultNeighborList()), default
 
 
 @pytest.mark.parametrize(
@@ -675,8 +706,7 @@ def predictions(request: pytest.FixtureRequest) -> tuple:
     indirect=True,
 )
 def test_default_dispatch(predictions: tuple) -> None:
-    name, evaluate, bounded = predictions
-    default = evaluate()
+    name, _, bounded, default = predictions
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(
             default[key], bounded[key], rtol=1e-10, atol=1e-12, msg=f"{name} {key}"
@@ -696,7 +726,7 @@ def test_default_dispatch(predictions: tuple) -> None:
 )
 @requires_device_vesin
 def test_vesin_predictions(predictions: tuple) -> None:
-    name, evaluate, bounded = predictions
+    name, evaluate, bounded, _ = predictions
     vesin = evaluate(neighbor_list=VesinNeighborList())
     for key in ("energy", "atom_energy", "force", "virial", "atom_virial"):
         torch.testing.assert_close(
@@ -788,7 +818,7 @@ def test_canonical_tie_break_by_shift_shell_and_owner(
     if backend == "native":
         # Exercise cell bins on the same small geometries as the dense reference.
         monkeypatch.setattr(
-            "deepmd.execution.search.bins.supports_cell_list",
+            "deepmd.dpmodel.neighbor.local.bins.supports_cell_list",
             lambda *args, **kwargs: True,
         )
         provider = DefaultNeighborList()
@@ -851,15 +881,15 @@ def test_canonical_tie_break_by_shift_shell_and_owner(
         at = torch.as_tensor(types, dtype=torch.int64)
         bt = torch.as_tensor(cell, dtype=torch.float64)
         args = xt, at, bt, rcut, sel
-        options = {
-            "pair_excl": None,
-            "edge_dtype": torch.float64,
-            "coord_dtype": torch.float64,
-            "sort_neighbors": sort_neighbors,
-            "mixed_types": mixed,
-        }
-        ref = build_ranked_graph(*args, neighbor_list=None, **options)
-        got = build_ranked_graph(*args, neighbor_list=provider, **options)
+        spec = BoundedGeometry(
+            rcut,
+            tuple(sel),
+            mixed,
+            sort_neighbors=sort_neighbors,
+            edge_precision="float64",
+        )
+        ref = build_ranked_graph(spec, xt, at, bt, method="dense")
+        got = build_ranked_graph(spec, xt, at, bt, neighbor_list=provider)
         torch.testing.assert_close(got.edge_index, ref.edge_index)
         torch.testing.assert_close(got.edge_vec, ref.edge_vec, rtol=0, atol=1e-14)
         if sel == [1, 1] and types.shape[1] == 2:

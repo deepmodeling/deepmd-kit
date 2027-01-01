@@ -7,6 +7,11 @@ import unittest
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+    from_dense_quartet,
+    graph_from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
@@ -32,11 +37,8 @@ from deepmd.execution.search.ase import (
     build_neighbor_graph_ase,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
-    from_dense_quartet,
-    graph_from_dense_quartet,
 )
 from tests.support.execution.edges import (
     edge_multiset,
@@ -284,8 +286,9 @@ class TestNeighborGraphBuilder(unittest.TestCase):
 
     def test_ranked_geometry_follows_nodes_and_edges(self) -> None:
         graph = build_bounded_graph(
-            self.coord, self.atype, None, 4.0, 2, edge_dtype=np.float32, with_csr=True
+            self.coord, self.atype, None, 4.0, 2, edge_dtype=np.float32
         )
+        graph = attach_edge_csr(graph, 4, destination_sorted=True, presorted=True)
         extended = append_isolated_frames(graph, 4, 1)
         self.assertEqual(extended.selection.centers.shape, (5, 3))
         masked = ranked_graph_view(
@@ -360,8 +363,8 @@ class TestFromDenseQuartet(unittest.TestCase):
             nlist,
             mapping,
             GraphLayout(edge_capacity=nlist.size),
-            with_csr=True,
         )
+        ng = attach_edge_csr(ng, 4, destination_sorted=True)
         mixed = mixed_slots(ng, 4, preserve_holes=True)
         (species,) = type_slots(ng, np.zeros(4, dtype=np.int64), [2])
         for slots in (mixed, species):
@@ -443,7 +446,7 @@ def test_ase_image_edges() -> None:
     neighborlist = pytest.importorskip("ase.neighborlist")
 
     from deepmd.execution.search.ase import (
-        ase_image_edges,
+        ase_candidates,
     )
 
     coords = np.array([[[0.0, 0, 0], [1.0, 0, 0]], [[0.5, 0, 0], [2.0, 0, 0]]])
@@ -451,33 +454,37 @@ def test_ase_image_edges() -> None:
     rcut = 4.0
     cell = np.diag([3.0, 8.0, 8.0])
     neighbors = neighborlist.NewPrimitiveNeighborList(cutoffs=rcut, bothways=True)
-    edges = ase_image_edges(neighbors, coords, types, np.stack([cell, cell]), rcut)
-    assert edges.image_shifts is not None
-    actual = sorted(
-        zip(
-            edges.dst.tolist(),
-            edges.src.tolist(),
-            edges.images.tolist(),
-            edges.image_shifts.tolist(),
-            strict=True,
-        )
-    )
+    actual = []
     expected = []
     for frame, points in enumerate(coords):
+        dst, src, images, shifts, distance = ase_candidates(
+            neighbors, points, types[frame], cell, rcut
+        )
+        indices = np.flatnonzero(distance <= rcut)
+        actual.extend(
+            (
+                2 * frame + dst[k],
+                2 * frame + src[k],
+                images[k].tolist(),
+                shifts[k].tolist(),
+            )
+            for k in indices
+        )
         for i, j, shift in itertools.product(range(2), range(2), (0, -1, 1)):
             image = points[j] + shift * cell[0]
             if 0 < np.linalg.norm(image - points[i]) <= rcut:
                 expected.append(
                     (2 * frame + i, 2 * frame + j, image.tolist(), [shift, 0, 0])
                 )
-    np.testing.assert_array_equal(edges.centers, coords.reshape(-1, 3))
-    assert actual == sorted(expected)
+    assert sorted(actual) == sorted(expected)
 
     # A periodic translation before subtraction keeps only one directed
     # endpoint at the inclusive cutoff in float64.
     points = np.array([[[0.002, 0.0, 0.0], [2.002, 0.0, 0.0]]])
     cutoffs = np.full(2, 0.5, dtype=np.float32)
     nl = neighborlist.NewPrimitiveNeighborList(cutoffs, skin=0.0)
-    edges = ase_image_edges(nl, points, types[:1], np.eye(3)[None] * 3, 1.0, limit=1)
-    np.testing.assert_array_equal(edges.dst, [1])
-    np.testing.assert_array_equal(edges.src, [0])
+    dst, src, _, _, distance = ase_candidates(
+        nl, points[0], types[0], np.eye(3) * 3, 1.0
+    )
+    np.testing.assert_array_equal(dst[distance <= 1.0], [1])
+    np.testing.assert_array_equal(src[distance <= 1.0], [0])

@@ -20,6 +20,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    extend_coord_with_ghosts,
+)
 from deepmd.dpmodel.options.model.composition import (
     model_args,
 )
@@ -29,9 +32,6 @@ from deepmd.execution.geometry.frames import (
 )
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
-)
-from deepmd.execution.search.dense import (
-    extend_coord_with_ghosts,
 )
 from deepmd.tensors.transfer import (
     to_torch_tensor,

@@ -30,8 +30,10 @@ from deepmd.dpmodel.descriptor.se.se_r import (
 from deepmd.dpmodel.descriptor.se.se_t import (
     DescrptSeT,
 )
-from deepmd.execution.search.dense import (
+from deepmd.dpmodel.neighbor.local.dense import (
     build_bounded_graph,
+)
+from deepmd.execution.search.dense import (
     build_neighbor_list,
 )
 from deepmd.tensors.device import (
@@ -430,7 +432,9 @@ def test_hybrid_only_configures_environment_matrix_children() -> None:
         "env_protection": 0.03,
         "list": [environment, dpa4, hybrid],
     }
-    first, second = env_protection_descriptors(descriptor)
+    (first_path, first), (second_path, second) = env_protection_descriptors(descriptor)
+    assert first_path == (0,)
+    assert second_path == (2, 0)
     assert first is environment and second is nested_environment
     assert environment["env_protection"] == 0.02
     assert nested_environment["env_protection"] == 0.04

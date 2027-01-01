@@ -17,7 +17,6 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
-    NamedTuple,
 )
 
 import array_api_compat
@@ -37,23 +36,6 @@ if TYPE_CHECKING:
     from deepmd.tensors.array_api import (
         Array,
     )
-
-
-class ImageEdges(NamedTuple):
-    """Physical image pairs with flat center and owner indices.
-
-    Centers index the node axis with shape (N, 3). Each source retains its
-    image coordinate even when several images have the same owner.
-    """
-
-    centers: Array
-    dst: Array
-    src: Array
-    images: Array
-    image_shifts: Array | None = None
-    """Integer shifts of source images relative to their wrapped centers."""
-    stable_ids: Array | None = None
-    """Persistent physical atom IDs in flat slot order for resolving ties."""
 
 
 def edge_displacements(

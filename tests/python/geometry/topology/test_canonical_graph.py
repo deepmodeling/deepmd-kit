@@ -17,6 +17,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     append_isolated_frames,
 )
+from deepmd.execution.geometry.batch import (
+    build_ragged_neighbor_graph,
+)
 from deepmd.execution.geometry.compact import (
     INT32_MAX,
     CanonicalGraph,
@@ -39,9 +42,6 @@ from deepmd.execution.search import nvalchemi_ragged as ragged_nv_graph
 from deepmd.execution.search import vesin as vesin_builder
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
-)
-from deepmd.execution.search.method import (
-    build_ragged_neighbor_graph,
 )
 from deepmd.execution.search.nvalchemi_availability import (
     is_nv_available,

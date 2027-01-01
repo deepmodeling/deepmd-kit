@@ -6,6 +6,9 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    extend_coord_with_ghosts,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
@@ -18,7 +21,6 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
     build_neighbor_list,
-    extend_coord_with_ghosts,
 )
 from tests.cases.model_inputs.dpa4 import (
     dpa4_model_config,

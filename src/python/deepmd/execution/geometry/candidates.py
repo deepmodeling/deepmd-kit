@@ -14,8 +14,6 @@ from functools import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
-    NamedTuple,
 )
 
 import array_api_compat
@@ -28,49 +26,40 @@ from deepmd.atomistic.cell import (
     validate_cells,
 )
 from deepmd.atomistic.neighbors import (
-    NeighborList,
-    SelectedSlots,
-    SelectedTypeSlots,
+    ImageEdges,
+    ImageRows,
     stable_id_rows,
     validate_selected_rows,
 )
-from deepmd.dpmodel.definition.precision import (
-    get_xp_precision,
-)
-from deepmd.dpmodel.neighbor.local.graph import (
-    GraphLayout,
-    ImageEdges,
-    NeighborGraph,
-    apply_pair_exclusion,
-    pad_and_guard_edges,
-)
-from deepmd.dpmodel.neighbor.local.images import (
-    frame_image_bounds,
-    image_bounds,
-)
-from deepmd.dpmodel.neighbor.local.selection import (
-    finalize_neighbor_graph,
-    format_nlist,
-    nearest_neighbors,
-    rank_candidate_rows,
-    ranked_image_graph,
-)
-from deepmd.execution.geometry.csr import (
-    attach_edge_csr,
-    order_full_neighbors,
-)
-from deepmd.execution.search.dense import (
-    _mapped_images,
-    candidate_radius,
+from deepmd.dpmodel.neighbor.local.dense import (
     extend_coordinates,
     image_candidates,
     image_shifts,
 )
+from deepmd.dpmodel.neighbor.local.graph import (
+    GraphLayout,
+    NeighborGraph,
+    pad_and_guard_edges,
+)
+from deepmd.dpmodel.neighbor.local.images import (
+    image_bounds,
+)
+from deepmd.dpmodel.neighbor.local.selection import (
+    full_image_graph,
+    full_image_mask,
+    rank_image_rows,
+)
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
+    finalize_neighbor_graph,
+    order_full_neighbors,
+)
+from deepmd.execution.search.dense import (
+    candidate_radius,
+)
 from deepmd.tensors.array_api import (
     xp_asarray_nodetach,
     xp_check_all,
-    xp_stop_gradient,
-    xp_take_rows,
 )
 
 if TYPE_CHECKING:
@@ -79,21 +68,14 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from ase.neighborlist import (
-        NewPrimitiveNeighborList,
-    )
-
     from deepmd.atomistic.frames import (
         AtomicFrames,
-    )
-    from deepmd.dpmodel.composition.terms.site import (
-        BaseAtomicModel,
     )
     from deepmd.dpmodel.neighbor.local.exclusions import (
         PairExclusions,
     )
     from deepmd.dpmodel.neighbor.local.neighborhood import (
-        GraphSearch,
+        CandidateSearch,
     )
     from deepmd.dpmodel.neighbor.local.ownership import (
         FrameExchange,
@@ -295,7 +277,8 @@ def image_positions(
     return source + image_translations(shifts, cell)
 
 
-class ImageCandidates(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class ImageCandidates:
     """Periodic neighbor candidates on a rectangular frame-major atom axis."""
 
     coord: torch.Tensor
@@ -307,45 +290,15 @@ class ImageCandidates(NamedTuple):
     destination_sorted: bool
     width: int | None = None
 
-    @torch.no_grad()
-    def _rank(
-        self, images: torch.Tensor, rcut: float, limit: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return candidate IDs and slots after ranking by distance, shift and owner."""
-        centers = self.coord.reshape(-1, 3).index_select(0, self.dst)
-        distance = torch.linalg.vector_norm(images - centers, dim=-1)
-        owners, shifts = self.src, self.shifts
-        if self.cell is not None and shifts is not None:
-            frame = self.dst // self.coord.shape[1]
-            within = _within_shell(self.cell, shifts, frame, rcut)
-            distance = torch.where(within, distance, torch.inf)
-        group = None
-        if not self.destination_sorted:
-            group = torch.argsort(self.dst, stable=True)
-            distance = distance[group]
-            owners = owners[group]
-            if shifts is not None:
-                shifts = shifts[group]
-        ids, slots = rank_candidate_rows(
-            distance,
-            self.counts,
-            limit,
-            rcut,
-            width=self.width,
-            owners=owners,
-            shifts=shifts,
-        )
-        return (ids if group is None else group[ids]), slots
-
-    def ranked_edges(self, rcut: float, limit: int) -> ImageEdges:
-        """Keep selected image coordinates differentiable on the original node axis."""
-        images = image_positions(self.coord, self.cell, self.src, self.shifts)
-        ids, _ = self._rank(images, rcut, limit)
+    def images(self) -> ImageEdges:
+        """Attach source coordinates without discarding the row layout."""
         return ImageEdges(
             self.coord.reshape(-1, 3),
-            self.dst.index_select(0, ids),
-            self.src.index_select(0, ids),
-            images.index_select(0, ids),
+            self.dst,
+            self.src,
+            image_positions(self.coord, self.cell, self.src, self.shifts),
+            self.shifts,
+            rows=ImageRows(self.counts, self.destination_sorted, self.width),
         )
 
     def extended(
@@ -361,8 +314,7 @@ class ImageCandidates(NamedTuple):
             return coord, atype, rows, mapping
 
         with torch.no_grad():
-            images = image_positions(self.coord, self.cell, self.src, self.shifts)
-            ids, slots = self._rank(images, rcut, limit)
+            ids, slots = rank_image_rows(self.images(), self.cell, nloc, rcut, limit)
         dst = self.dst.index_select(0, ids)
         src = self.src.index_select(0, ids)
         columns = src % nloc
@@ -488,67 +440,6 @@ def image_edges(
     return ImageEdges(centers, dst, src, images, shifts, ids)
 
 
-def _within_shell(cell: Array, shifts: Array, frame: Array, cutoff: float) -> Array:
-    xp = array_api_compat.array_namespace(cell)
-    bounds = frame_image_bounds(xp_stop_gradient(cell), cutoff)
-    return xp.all(xp.abs(shifts) <= xp.take(bounds, frame, axis=0), axis=-1)
-
-
-def full_image_mask(
-    delta: Array,
-    cell: Array | None,
-    shifts: Array | None,
-    frame: Array | None,
-    cutoff: float,
-) -> Array:
-    """Check physical distances and lattice shells after a wider candidate search."""
-    xp = array_api_compat.array_namespace(delta)
-    keep = xp.linalg.vector_norm(xp_stop_gradient(delta), axis=-1) <= cutoff
-    if cell is not None and shifts is not None:
-        assert frame is not None
-        keep = keep & _within_shell(cell, shifts, frame, cutoff)
-    return keep
-
-
-def full_image_graph(
-    cutoff: float,
-    types: torch.Tensor,
-    cell: torch.Tensor | None,
-    edges: ImageEdges,
-    eligible: torch.Tensor | None = None,
-    layout: GraphLayout | None = None,
-) -> NeighborGraph:
-    """Check the inclusive physical cutoff without compacting the device rows."""
-    nf, width = types.shape
-    delta = edges.images - edges.centers.index_select(0, edges.dst)
-    frame = edges.dst // width if cell is not None else None
-    keep = full_image_mask(delta, cell, edges.image_shifts, frame, cutoff)
-    if layout is None:
-        layout = GraphLayout()
-    if eligible is not None:
-        keep = keep & eligible
-    index = torch.stack((edges.src, edges.dst))
-    if layout.edge_capacity is not None:
-        # Capacity limits the physical graph, including no extra shell
-        # from the provider's search tolerance.
-        index, delta = index[:, keep], delta[keep]
-    index, vectors, mask = pad_and_guard_edges(
-        index,
-        delta,
-        layout.edge_capacity,
-        layout.edge_guards(nf * width),
-    )
-    if layout.edge_capacity is None:
-        mask = torch.cat((keep, mask[delta.shape[0] :]))
-    graph = NeighborGraph(
-        types.new_full((nf,), width, dtype=torch.int64),
-        index,
-        vectors,
-        mask,
-    )
-    return order_full_neighbors(graph, nf * width)
-
-
 @dataclass(frozen=True, slots=True)
 class CandidateRows:
     """Directed image rows with optional fixed physical slot assignments."""
@@ -627,89 +518,20 @@ class CandidateRows:
             ids = stable_id_rows(ids, nf, width)
         return image_edges(centers, cell, dst, src, shifts, ids)
 
-    def __call__(
-        self,
-        atomic: BaseAtomicModel,
-        positions: torch.Tensor,
-        types: torch.Tensor,
-        cell: torch.Tensor | None,
-        bounded: bool,
-    ) -> NeighborGraph:
-        graph = self._select(atomic, positions, types, cell, bounded)
-        if self.first_atom_type is not None:
-            graph.selection = replace(
-                graph.selection, first_atom_type=self.first_atom_type
-            )
-        if self.owned is not None:
-            # A domain contains exactly one physical frame. Keep that
-            # extent static for the reduction of its energy share.
-            graph.n_node = self.offsets.new_full((1,), types.shape[1])
-            graph.n_local = self.offsets.new_full((1,), self.owned)
-        return graph
 
-    def _select(
-        self,
-        atomic: BaseAtomicModel,
-        positions: torch.Tensor,
-        types: torch.Tensor,
-        cell: torch.Tensor | None,
-        bounded: bool,
-    ) -> NeighborGraph:
-        nf, width = types.shape
-        edges = self.images(positions, types, cell)
-        centers, images = edges.centers, edges.images
-        src, dst, shifts = edges.src, edges.dst, edges.image_shifts
-        flat = types.flatten()
-        keep = (flat[dst] >= 0) & (flat[src] >= 0)
-        keep = keep & ((src != dst) | shifts.ne(0).any(dim=-1))
-        if not bounded:
-            graph = full_image_graph(atomic.get_rcut(), types, cell, edges, keep)
-            return apply_pair_exclusion(graph, flat, atomic.pair_excl)
-        delta = images - centers[dst]
-        distance = torch.linalg.vector_norm(delta.detach(), dim=-1)
-        cutoff = atomic.get_rcut()
-        if cell is not None:
-            keep = keep & _within_shell(cell, shifts, dst // width, cutoff)
-        precision = atomic.ranked_edge_precision()
-        edge_dtype = get_xp_precision(torch, precision) if precision else None
-        if self.neighbor_slots is not None:
-            occupied = keep & (distance <= cutoff)
-            images = torch.where(occupied[:, None], images, centers[dst])
-            return ranked_image_graph(
-                ImageEdges(centers, dst, src, images),
-                types,
-                cutoff,
-                list(self.neighbor_slots),
-                pair_excl=atomic.pair_excl,
-                edge_dtype=edge_dtype,
-                occupied=occupied,
-                assigned_slots=True,
-            )
-        selected = torch.nonzero(keep & (distance <= cutoff)).flatten()
-        owners = src if edges.stable_ids is None else edges.stable_ids[src]
-        order = nearest_neighbors(
-            dst[selected],
-            distance[selected],
-            nf * width,
-            atomic.get_nsel(),
-            owners=owners[selected],
-            shifts=shifts[selected] if cell is not None else None,
-        )
-        selected = selected[order]
-        return ranked_image_graph(
-            ImageEdges(centers, dst[selected], src[selected], images[selected]),
-            types,
-            cutoff,
-            atomic.get_sel(),
-            pair_excl=atomic.pair_excl,
-            edge_dtype=edge_dtype,
-            sort_neighbors=atomic.need_sorted_nlist_for_lower(),
-        )
-
-
-def _bind_candidates(evaluate: Evaluator, candidates: GraphSearch) -> Evaluator:
+def _bind_candidates(evaluate: Evaluator, candidates: CandidateSearch) -> Evaluator:
     computation = evaluate.computation
-    neighborhood = partial(computation.neighborhood, candidates=candidates)
+    local = computation.neighborhood
+    assert local is not None
+
+    def neighborhood(
+        frames: AtomicFrames,
+    ) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
+        graph, types, index = local(frames, candidates=candidates)
+        if not computation.bounded_neighbors:
+            graph = order_full_neighbors(graph, types.numel())
+        return graph, types, index
+
     return replace(
         evaluate,
         computation=replace(computation, neighborhood=neighborhood),
@@ -717,21 +539,32 @@ def _bind_candidates(evaluate: Evaluator, candidates: GraphSearch) -> Evaluator:
     )
 
 
-def search_image_graph(
+@dataclass(frozen=True, slots=True)
+class FrameSearch:
+    """A complete image search bound to one physical cutoff and backend."""
+
+    cutoff: float
+    method: str
+    vesin: VesinNeighborSearch
+    owned = first_atom_type = neighbor_slots = None
+
+    def images(
+        self, positions: torch.Tensor, types: torch.Tensor, cell: torch.Tensor | None
+    ) -> ImageEdges:
+        return search_images(
+            positions, types, cell, self.cutoff, self.method, self.vesin
+        )
+
+
+def search_images(
     positions: torch.Tensor,
     types: torch.Tensor,
     cell: torch.Tensor | None,
     cutoff: float,
     method: str,
-    *,
-    search: VesinNeighborSearch | None = None,
-    layout: GraphLayout | None = None,
-    pair_excl: PairExclusions | None = None,
-    compact: bool = False,
-    with_csr: bool = False,
-    canonicalize: bool = False,
-) -> NeighborGraph:
-    """Select provider images on wrapped endpoints at the physical precision."""
+    search: VesinNeighborSearch | None,
+) -> ImageEdges:
+    """Return all source images from a device or host search."""
     from deepmd.execution.search.cell_list import (
         cell_search_ijs,
     )
@@ -754,12 +587,21 @@ def search_image_graph(
     points, box = search_tensors(positions, cell)
     if method == "nv":
         dst, src, shifts = rectangular_image_pairs(points, types, box, radius)
-    elif method == "cell":
+    elif method in ("cell", "ase"):
 
         def compute(
             frame: int, points: torch.Tensor, box: torch.Tensor | None
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return cell_search_ijs(points, box, radius)
+            if method == "cell":
+                return cell_search_ijs(points, box, radius)
+            from deepmd.execution.search.ase import (
+                ase_search_ijs,
+            )
+
+            i, j, shifts = ase_search_ijs(
+                points.numpy(), None if box is None else box.numpy(), radius
+            )
+            return torch.as_tensor(i), torch.as_tensor(j), torch.as_tensor(shifts)
 
         dst, src, shifts = frame_pairs(
             points.cpu(), None if box is None else box.cpu(), types.cpu() >= 0, compute
@@ -772,8 +614,32 @@ def search_image_graph(
         )
     else:
         raise ValueError(f"Unknown image search {method!r}")
-    edges = image_edges(positions, cell, dst, src, shifts)
+    return image_edges(positions, cell, dst, src, shifts)
+
+
+def search_image_graph(
+    positions: torch.Tensor,
+    types: torch.Tensor,
+    cell: torch.Tensor | None,
+    cutoff: float,
+    method: str,
+    *,
+    search: VesinNeighborSearch | None = None,
+    layout: GraphLayout | None = None,
+    pair_excl: PairExclusions | None = None,
+    compact: bool = False,
+    with_csr: bool = False,
+    canonicalize: bool = False,
+) -> NeighborGraph:
+    """Select provider images on wrapped endpoints at the physical precision."""
+    types = torch.as_tensor(types, device=positions.device)
+    if types.ndim == 1:
+        types = types[None]
+    if cell is not None:
+        cell = cell.reshape(types.shape[0], 3, 3)
+    edges = search_images(positions, types, cell, cutoff, method, search)
     graph = full_image_graph(cutoff, types, cell, edges, layout=layout)
+    graph = order_full_neighbors(graph, types.numel())
     return finalize_neighbor_graph(
         graph,
         types.numel(),
@@ -783,71 +649,6 @@ def search_image_graph(
         with_csr=with_csr,
         canonicalize=canonicalize or (with_csr and compact),
     )
-
-
-def bind_search(evaluate: Evaluator, *, method: str | None = None) -> Evaluator:
-    """Bind differentiable searches for full neighborhoods of physical atoms.
-
-    Ranked neighborhoods use the model's adaptive image search. Complete
-    molecules and displaced sites own their respective site construction.
-    """
-    from deepmd.dpmodel.neighbor.local.neighborhood import (
-        AtomicNeighborhood,
-        build_ranked_graph,
-    )
-
-    local = evaluate.computation.neighborhood
-    if method is None and (not isinstance(local, AtomicNeighborhood) or local.bounded):
-        return evaluate
-
-    from deepmd.execution.search.method import (
-        build_neighbor_graph_for_method,
-        resolve_graph_builder,
-    )
-    from deepmd.execution.search.vesin import (
-        VesinNeighborSearch,
-    )
-
-    device = evaluate.target.device
-    search = VesinNeighborSearch(sorted=device.type != "cuda")
-    methods: dict[bool, str] = {}
-
-    requested = "auto" if method is None else method
-
-    def search_graph(
-        atomic: BaseAtomicModel,
-        positions: torch.Tensor,
-        types: torch.Tensor,
-        cell: torch.Tensor | None,
-        bounded: bool,
-    ) -> NeighborGraph:
-        if bounded:
-            return build_ranked_graph(atomic, positions, types, cell, method=requested)
-        nf = types.shape[0]
-        single = nf == 1
-        if types.numel() and single not in methods:
-            methods[single] = resolve_graph_builder(requested, device, nf=nf)
-        method = methods[single] if types.numel() else "dense"
-        if method == "nv":
-            return search_image_graph(
-                positions,
-                types,
-                cell,
-                atomic.get_rcut(),
-                method,
-                pair_excl=atomic.pair_excl,
-            )
-        return build_neighbor_graph_for_method(
-            method,
-            positions,
-            types,
-            cell,
-            atomic.get_rcut(),
-            atomic.pair_excl,
-            search=search,
-        )
-
-    return _bind_candidates(evaluate, search_graph)
 
 
 def with_candidates(
@@ -970,159 +771,3 @@ def build_candidates(
         wraps = cell_indices(positions.double(), cell.double()).long()
         shifts = axes[image // width] - wraps[batch, src] + wraps[batch, dst % width]
     return offsets, batch * width + src, shifts
-
-
-def build_external_graph(
-    coord: Array,
-    atype: Array,
-    box: Array | None,
-    rcut: float,
-    sel: list[int],
-    *,
-    neighbor_list: NeighborList | NewPrimitiveNeighborList | ImageEdges,
-    pair_excl: PairExclusions | None,
-    edge_dtype: Any,
-    coord_dtype: Any,
-    sort_neighbors: bool,
-    mixed_types: bool = True,
-    with_csr: bool = False,
-) -> NeighborGraph:
-    """Build a bounded graph from image pairs or an external candidate list.
-
-    ASE searches NumPy arrays on the host. Other backends supply its
-    preselected image pairs as ImageEdges. An extended-coordinate provider
-    supplies either candidates before pair exclusions or SelectedSlots
-    with the final physical order and vacancies.
-    """
-    xp = array_api_compat.array_namespace(coord, atype)
-    distance = occupied = None
-    species_slots = False
-    if not isinstance(neighbor_list, (NeighborList, ImageEdges)):
-        if not array_api_compat.is_numpy_array(coord):
-            raise TypeError("ASE requires NumPy inputs or precomputed ImageEdges.")
-        from deepmd.execution.search.ase import (
-            ase_image_edges,
-        )
-
-        neighbor_list = ase_image_edges(
-            neighbor_list, coord, atype, box, rcut, limit=sum(sel)
-        )
-    if isinstance(neighbor_list, ImageEdges):
-        edges = neighbor_list
-        # Rounding in the model's distance calculation can change ties and
-        # cutoff membership after the original search selected the images.
-        distance = xp.linalg.vector_norm(
-            edges.images - xp_take_rows(edges.centers, edges.dst), axis=-1
-        )
-    else:
-        nf, nloc = atype.shape
-        result = neighbor_list.build(
-            xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel
-        )
-        selected = isinstance(result, SelectedSlots)
-        species_slots = isinstance(result, SelectedTypeSlots)
-        if species_slots:
-            if mixed_types or sort_neighbors or result.slots.shape[-1] != sum(sel):
-                raise ValueError("Expected complete final species blocks")
-            _check_type_slots(result, atype, sel)
-        if selected:
-            sort_neighbors = False
-        edges, occupied = _candidate_images(
-            *result, box, rcut, sum(sel), selected=selected
-        )
-    return ranked_image_graph(
-        edges,
-        atype,
-        rcut,
-        sel,
-        pair_excl=pair_excl,
-        edge_dtype=edge_dtype,
-        coord_dtype=coord_dtype,
-        sort_neighbors=sort_neighbors,
-        occupied=occupied,
-        distance=distance,
-        mixed_types=mixed_types,
-        assigned_slots=species_slots,
-        with_csr=with_csr,
-    )
-
-
-def _check_type_slots(result: SelectedTypeSlots, atype: Array, sel: list[int]) -> None:
-    """Check extended image indices against their declared species blocks."""
-    xp = array_api_compat.array_namespace(result.slots)
-    nf, nloc, width = result.slots.shape
-    rows = xp.reshape(result.slots, (nf, nloc * width))
-    xp_check_all(
-        (rows >= -1) & (rows < result.types.shape[1]),
-        "Selected source is outside the image table",
-    )
-    indices = xp.where(rows >= 0, rows, 0)
-    types = xp.take_along_axis(result.types, indices, axis=1)
-    owners = xp.take_along_axis(result.owners, indices, axis=1)
-    xp_check_all(
-        (rows < 0) | ((owners >= 0) & (owners < nloc)),
-        "Selected image requires a local owner",
-    )
-    local = xp.take_along_axis(atype, xp.where(rows < 0, 0, owners), axis=1)
-    types = xp.reshape(types, result.slots.shape)
-    xp_check_all(
-        (result.slots < 0)
-        | ((atype[:, :, None] >= 0) & (types == xp.reshape(local, types.shape))),
-        "Selected images must match their physical atom types",
-    )
-    start = 0
-    for species, size in enumerate(sel):
-        block = slice(start, start + size)
-        xp_check_all(
-            (result.slots[:, :, block] < 0) | (types[:, :, block] == species),
-            "Selected source type does not match its slot block",
-        )
-        start += size
-
-
-def _candidate_images(
-    positions: Array,
-    types: Array,
-    rows: Array,
-    owners: Array,
-    box: Array | None,
-    rcut: float,
-    limit: int,
-    *,
-    selected: bool,
-) -> tuple[ImageEdges, Array]:
-    """Rank candidates or retain the original columns of physical slots."""
-    xp = array_api_compat.array_namespace(positions)
-    nf, nloc, width = rows.shape
-    nall = owners.shape[1]
-    positions = xp.reshape(positions, (nf, nall, 3))
-    centers = xp.reshape(positions[:, :nloc, :], (-1, 3))
-    if selected and width > limit:
-        raise ValueError(f"Expected at most {limit} selected slots, got {width}.")
-    width = min(width, limit)
-    rows = format_nlist(
-        positions,
-        rows,
-        width,
-        rcut,
-        extra_nlist_sort=not selected,
-        real_atoms=(types >= 0) & (owners >= 0) & (owners < nloc),
-        owners=owners,
-        box=box,
-    )
-    rows = xp.reshape(rows, (nf * nloc, width))
-    valid = rows >= 0
-    if selected and width:
-        columns = xp.arange(width, dtype=xp.int64, device=rows.device)
-        stop = xp.max(xp.where(valid, columns + 1, 0), axis=1)
-        valid = columns < stop[:, None]
-    dst, slot = xp.nonzero(valid)
-    image = xp_take_rows(xp.reshape(rows, (-1,)), dst * width + slot)
-    # A hole carries its center's position at every precision. An unrelated
-    # atom can be a nonfinite placeholder even in a row with valid neighbors.
-    occupied = image >= 0
-    lookup, src, occupied = _mapped_images(
-        owners, nloc, dst, xp.where(occupied, image, dst % nloc), occupied
-    )
-    source = xp_take_rows(xp.reshape(positions, (-1, 3)), lookup)
-    return ImageEdges(centers, dst, src, source), occupied

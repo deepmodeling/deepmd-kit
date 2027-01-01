@@ -50,6 +50,9 @@ if TYPE_CHECKING:
         DirectValues,
         Model,
     )
+    from deepmd.dpmodel.neighbor.local.graph import (
+        NeighborGraph,
+    )
     from deepmd.dpmodel.neighbor.local.ownership import (
         FrameExchange,
     )
@@ -758,10 +761,6 @@ def bind(
         ):
             # Query points and paired sites own their search. A physical
             # atom graph cannot represent their additional endpoints.
-            from deepmd.execution.geometry.candidates import (
-                bind_search,
-            )
-
             method = "auto" if compile and graph_method is None else graph_method
             evaluator = bind_search(
                 replace(evaluator, graph_method=method), method=method
@@ -773,6 +772,70 @@ def bind(
 
         return compile_callable(evaluator)
     return evaluator
+
+
+def bind_search(evaluate: Evaluator, *, method: str | None = None) -> Evaluator:
+    """Bind a candidate provider without changing the selected local calculation."""
+    from deepmd.dpmodel.neighbor.local.neighborhood import (
+        AtomicNeighborhood,
+    )
+    from deepmd.execution.geometry.candidates import (
+        FrameSearch,
+    )
+    from deepmd.execution.geometry.csr import (
+        order_full_neighbors,
+    )
+    from deepmd.execution.search.method import (
+        allow_cell_bins,
+        resolve_graph_builder,
+    )
+    from deepmd.execution.search.vesin import (
+        VesinNeighborSearch,
+    )
+
+    computation = evaluate.computation
+    local = computation.neighborhood
+    if local is None:
+        return evaluate
+    if computation.bounded_neighbors:
+        if method in (None, "auto") or not isinstance(local, AtomicNeighborhood):
+            return evaluate
+        local = replace(local, allow_bins=allow_cell_bins(method))
+        return replace(evaluate, computation=replace(computation, neighborhood=local))
+    if method is None and not isinstance(local, AtomicNeighborhood):
+        return evaluate
+
+    device = evaluate.target.device
+    search = VesinNeighborSearch(sorted=device.type != "cuda")
+    providers: dict[bool, FrameSearch | None] = {}
+    requested = "auto" if method is None else method
+
+    def neighborhood(
+        frames: AtomicFrames,
+    ) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
+        if not frames.atom_types.numel():
+            return local(frames)
+        nf = frames.atom_types.shape[0]
+        single = nf == 1
+        if single not in providers:
+            resolved = resolve_graph_builder(requested, device, nf=nf)
+            assert computation.cutoff is not None
+            providers[single] = (
+                None
+                if resolved == "dense"
+                else FrameSearch(computation.cutoff, resolved, search)
+            )
+        provider = providers[single]
+        if provider is None:
+            return local(frames)
+        graph, types, index = local(frames, candidates=provider)
+        return order_full_neighbors(graph, types.numel()), types, index
+
+    return replace(
+        evaluate,
+        computation=replace(computation, neighborhood=neighborhood),
+        kernel=None,
+    )
 
 
 def build_entry(

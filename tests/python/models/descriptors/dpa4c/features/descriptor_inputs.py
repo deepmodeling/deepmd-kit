@@ -11,12 +11,14 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    graph_from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.execution.search.dense import (
     extend_input_and_build_neighbor_list,
-    graph_from_dense_quartet,
 )
 from deepmd.tensors.device import (
     default_device,

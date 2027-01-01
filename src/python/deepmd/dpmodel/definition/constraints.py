@@ -7,9 +7,6 @@ from collections.abc import (
     Iterator,
     Mapping,
 )
-from copy import (
-    deepcopy,
-)
 from numbers import (
     Real,
 )
@@ -183,9 +180,11 @@ def descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
 
 def env_protection_descriptors(
-    descriptor: dict[str, Any], inherited_protection: float | None = None
-) -> Iterator[dict[str, Any]]:
-    """Yield leaf configurations that use environment-matrix protection.
+    descriptor: dict[str, Any],
+    inherited_protection: float | None = None,
+    path: tuple[int, ...] = (),
+) -> Iterator[tuple[tuple[int, ...], dict[str, Any]]]:
+    """Yield each environment-matrix leaf with its original hybrid position.
 
     DPA4-family descriptors regularize their geometry with ``eps`` instead of
     an environment matrix. Hybrid-level protection is moved to the children
@@ -196,22 +195,18 @@ def env_protection_descriptors(
     if kind == "hybrid":
         _check_floor(descriptor, "env_protection")
         protection = descriptor.pop("env_protection", inherited_protection)
-        for child in descriptor["list"]:
-            yield from env_protection_descriptors(child, protection)
+        for index, child in enumerate(descriptor.get("list", ())):
+            yield from env_protection_descriptors(child, protection, (*path, index))
     elif kind not in DPA4_DESCRIPTOR_TYPES:
         if inherited_protection is not None:
             descriptor.setdefault("env_protection", inherited_protection)
-        yield descriptor
+        yield path, descriptor
 
 
-def resolve_spin_protection(
-    model: Mapping[str, Any], recorded: Mapping[str, Any] | None = None
-) -> None:
-    """Resolve the distance offset before generic descriptor defaults are applied.
-
-    A zero moment places a magnetic site on its parent. Restart preserves
-    each leaf's recorded offset, including an explicit zero.
-    """
+def spin_protection_descriptors(
+    model: Mapping[str, Any],
+) -> Iterator[tuple[tuple[int, ...], dict[str, Any]]]:
+    """Distribute explicit DeepSpin offsets before applying descriptor defaults."""
     spin = model.get("spin")
     descriptor = model.get("descriptor")
     if (
@@ -221,15 +216,14 @@ def resolve_spin_protection(
         or "type" not in descriptor
     ):
         return
-    archived = recorded.get("descriptor") if recorded else None
-    saved = (
-        env_protection_descriptors(deepcopy(archived))
-        if isinstance(archived, dict) and "type" in archived
-        else iter(())
-    )
-    for leaf in env_protection_descriptors(descriptor):
-        prior = next(saved, {})
-        leaf.setdefault("env_protection", prior.get("env_protection", 1e-6))
+    yield from env_protection_descriptors(descriptor)
+
+
+def resolve_spin_protection(model: Mapping[str, Any]) -> None:
+    """Protect a zero moment whose virtual site coincides with its parent."""
+    for _, leaf in spin_protection_descriptors(model):
+        _check_floor(leaf, "env_protection")
+        leaf.setdefault("env_protection", 1e-6)
 
 
 def protect_grid_centers(descriptor: dict[str, Any]) -> None:
@@ -238,7 +232,7 @@ def protect_grid_centers(descriptor: dict[str, Any]) -> None:
     All blocks in a hybrid share one protection distance. A positive value
     on one block also supplies the default for its siblings.
     """
-    blocks = list(env_protection_descriptors(descriptor))
+    blocks = [block for _, block in env_protection_descriptors(descriptor)]
     explicit = {
         block["env_protection"] for block in blocks if block.get("env_protection")
     }

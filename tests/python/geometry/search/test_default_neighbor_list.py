@@ -12,17 +12,19 @@ import pytest
 import torch
 
 import deepmd.execution.search.dense as default_nlist
+from deepmd.dpmodel.neighbor.local import bins as search
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+    extend_coord_with_ghosts,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     format_nlist,
 )
-from deepmd.execution.search import bins as search
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_list,
-    extend_coord_with_ghosts,
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
@@ -94,9 +96,8 @@ def test_cell_list_matches_dense(
         coord, atype, nloc, rcut, [32], distinguish_types=False
     )
     positions = _arrays(coord, backend)
-    actual = default_nlist._build_neighbor_list_cell(
-        positions, _arrays(atype, backend), nloc, rcut, 32
-    )
+    pairs = search.cell_candidates(positions, _arrays(atype, backend), nloc, rcut)
+    actual = default_nlist._binned_rows(pairs, atype.shape[0], nloc, 32)
     assert array_api_compat.device(actual) == array_api_compat.device(positions)
     np.testing.assert_array_equal(to_numpy_array(actual), reference)
 

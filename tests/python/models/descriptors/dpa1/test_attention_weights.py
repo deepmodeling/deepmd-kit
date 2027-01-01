@@ -16,13 +16,15 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 from deepmd.dpmodel.descriptor.dpa1.embedding import (
     GatedAttentionLayer,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,
 )
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
-    from_dense_quartet,
 )
 from deepmd.tensors.device import (
     default_device,

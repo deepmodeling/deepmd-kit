@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.search.dense import (
+from deepmd.dpmodel.neighbor.local.dense import (
     graph_from_dense_quartet,
 )
 from deepmd.tensors.device import (

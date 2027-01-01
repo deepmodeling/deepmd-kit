@@ -25,6 +25,9 @@ from deepmd.dpmodel.descriptor.se.se_r import (
 from deepmd.dpmodel.descriptor.se.se_t_tebd import (
     DescrptSeTTebd,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
@@ -32,7 +35,6 @@ from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_list,
 )
 from deepmd.tensors.device import (

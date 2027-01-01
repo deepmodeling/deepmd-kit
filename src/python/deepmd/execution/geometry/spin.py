@@ -19,6 +19,9 @@ from deepmd.atomistic.frames import (
     AtomicFrames,
     FrameRequirements,
 )
+from deepmd.atomistic.neighbors import (
+    ImageEdges,
+)
 from deepmd.atomistic.quantities import (
     QuantitySpec,
 )
@@ -29,7 +32,6 @@ from deepmd.dpmodel.definition.precision import (
     get_xp_precision,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
     NeighborGraph,
     compact_nodes,
 )
@@ -48,12 +50,16 @@ from deepmd.execution.compile.fx import (
 )
 from deepmd.execution.geometry.batch import (
     SiteBatchGraph,
+    pad_frames,
+)
+from deepmd.execution.geometry.csr import (
+    attach_edge_csr,
 )
 from deepmd.execution.response.edges import (
     bind_edge_geometry,
 )
 from deepmd.execution.search.method import (
-    pad_frames,
+    allow_cell_bins,
 )
 from deepmd.tensors.array_api import (
     Array,
@@ -271,9 +277,15 @@ def build_site_batch(
         if precision is not None
         else None,
         box=box,
-        method=method,
-        with_csr=with_csr,
+        allow_bins=allow_cell_bins(method),
     )
+    if with_csr:
+        graph = attach_edge_csr(
+            graph,
+            types.numel(),
+            destination_sorted=True,
+            presorted=atomic.pair_excl is None,
+        )
     if box is not None and atomic.uses_multihop_geometry():
         wrap_site_centers(graph, box)
     if n_node is not None:

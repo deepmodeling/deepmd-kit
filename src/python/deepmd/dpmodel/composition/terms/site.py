@@ -65,7 +65,7 @@ from deepmd.dpmodel.neighbor.local.graph import (
     node_validity_mask,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
-    build_batch_graph,
+    local_graph,
     mask_graph_spin,
     prepare_graph_fields,
     restore_model_output,
@@ -1388,7 +1388,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
                 "NeighborGraph with the full neighborhood."
             )
         nframes, nloc = atype.shape
-        graph, types, index = build_batch_graph(
+        graph, types, index = local_graph(
             self,
             coord,
             atype,

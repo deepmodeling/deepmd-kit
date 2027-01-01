@@ -112,6 +112,9 @@ from deepmd.dpmodel.neighbor.environment.cutoff import (
 from deepmd.dpmodel.neighbor.environment.matrix import (
     EnvMat,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    graph_from_dense_quartet,
+)
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
@@ -165,9 +168,6 @@ from deepmd.dpmodel.stats.envelope import (
     load_or_measure_envelope_mass,
     merge_envelope_mass,
     store_envelope_mass,
-)
-from deepmd.execution.search.dense import (
-    graph_from_dense_quartet,
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,

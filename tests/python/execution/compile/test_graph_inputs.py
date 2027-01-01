@@ -11,6 +11,9 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
@@ -34,7 +37,6 @@ from deepmd.execution.geometry.layout import (
     CanonicalInputs,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
 )
 from deepmd.tensors.device import (

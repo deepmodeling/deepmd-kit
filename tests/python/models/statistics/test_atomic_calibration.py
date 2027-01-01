@@ -30,7 +30,7 @@ from deepmd.dpmodel.fitting.projection.site_outputs import (
     OutputVariableDef,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
-    build_batch_graph,
+    local_graph,
 )
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
@@ -126,7 +126,7 @@ def _labels(atomic: bool = False, only_a: bool = False) -> dict:
 
 
 def _predict(model: DPAtomicModel) -> dict[str, np.ndarray]:
-    graph, types, _ = build_batch_graph(
+    graph, types, _ = local_graph(
         model, to_torch_tensor(COORD), to_torch_tensor(TYPES), None
     )
     return {key: to_numpy_array(value) for key, value in model(graph, types).items()}
@@ -370,7 +370,7 @@ def test_bias_prediction_preserves_atomic_parameter_rows() -> None:
         to_torch_tensor(aparam),
         strict=True,
     ):
-        graph, flat_types, _ = build_batch_graph(
+        graph, flat_types, _ = local_graph(
             model, coord[None], types[None], None, bounded_neighbors=False
         )
         graph_energies.append(model(graph, flat_types, aparam=values)["energy"])

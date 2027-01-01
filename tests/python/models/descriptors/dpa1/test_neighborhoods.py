@@ -11,8 +11,10 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 from deepmd.dpmodel.neighbor.environment.matrix import (
     compute_smooth_weight,
 )
-from deepmd.execution.search.dense import (
+from deepmd.dpmodel.neighbor.local.dense import (
     build_bounded_graph,
+)
+from deepmd.execution.search.dense import (
     build_neighbor_graph,
     extend_input_and_build_neighbor_list,
 )

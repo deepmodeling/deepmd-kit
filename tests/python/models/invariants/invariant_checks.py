@@ -167,7 +167,11 @@ class ModelChecks:
             mixed_types=self.module.mixed_types(),
             box=inputs["box"],
         )
-        options = {} if "spin" in inputs else {"neighbor_list": DefaultNeighborList()}
+        options = {}
+        if "spin" not in inputs:
+            self.module.restore_neighborhood(True)
+            self.restored.restore_neighborhood(True)
+            options["neighbor_list"] = DefaultNeighborList()
         atol = self.aprec_dict.get("test_forward", 0.0)
         evaluate = partial(predict, self.module, default_device())
         expected = evaluate(**inputs, **options)

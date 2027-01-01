@@ -22,31 +22,37 @@ from deepmd.atomistic.cell import (
     inverse_cell,
     normalize_coord,
 )
-from deepmd.dpmodel.neighbor.local.graph import (
-    ImageEdges,
-    NeighborGraph,
-    NeighborSelection,
-    edge_displacements,
-    node_ownership_mask,
-)
-from deepmd.dpmodel.neighbor.local.images import (
-    image_reach,
-)
-from deepmd.dpmodel.neighbor.local.selection import (
-    finalize_neighbor_graph,
-    nearest_neighbors,
-)
-from deepmd.execution.search.dense import (
+from deepmd.dpmodel.neighbor.local.dense import (
     image_candidates,
     image_shifts,
 )
+from deepmd.dpmodel.neighbor.local.graph import (
+    NeighborGraph,
+    NeighborSelection,
+    apply_pair_exclusion,
+    edge_displacements,
+    frame_id_from_n_node,
+    node_ownership_mask,
+)
+from deepmd.dpmodel.neighbor.local.images import (
+    batch_image_bounds,
+    frame_image_bounds,
+    image_mask,
+)
+from deepmd.dpmodel.neighbor.local.selection import (
+    nearest_neighbors,
+)
 from deepmd.tensors.array_api import (
+    xp_maximum_at,
     xp_stop_gradient,
     xp_take_rows,
     xp_type_indices,
 )
 
 if TYPE_CHECKING:
+    from deepmd.atomistic.neighbors import (
+        ImageEdges,
+    )
     from deepmd.dpmodel.neighbor.local.exclusions import (
         PairExclusions,
     )
@@ -175,29 +181,29 @@ def _site_variation(
     return motion - xp_stop_gradient(motion)
 
 
-def _periodic_images(
-    coord: Array,
+def _site_bounds(
+    cells: Array,
     offset: Array,
-    box: Array,
     rcut: float,
-) -> tuple[Array, Array]:
-    """Wrap the owners and enumerate lattice translations in shell order."""
-    xp = array_api_compat.array_namespace(coord)
-    device = coord.device
-    cells = xp.astype(xp.reshape(box, (-1, 3, 3)), coord.dtype, copy=False)
-    inverse = inverse_cell(cells)
-    coord = normalize_coord(coord, cells, inverse=inverse)
-
-    # The real sites have zero offset. Include the full range of fractional
-    # offsets of both real and virtual sites in the lattice search bounds.
-    fractional = xp.astype(offset, coord.dtype, copy=False) @ inverse
-    zero = xp.zeros((), dtype=coord.dtype, device=device)
-    span = xp.maximum(xp.max(fractional, axis=1), zero) - xp.minimum(
-        xp.min(fractional, axis=1), zero
-    )
-    extent = rcut * xp.linalg.vector_norm(inverse, axis=1) + span
-    shifts = image_shifts(image_reach(extent))
-    return coord, image_translations(shifts, cells[:, None, :, :])
+    frame: Array | None,
+) -> Array:
+    """Bound parent shifts by the fractional span of real and virtual sites."""
+    xp = array_api_compat.array_namespace(offset)
+    # The zero displacements of the real sites participate in both extrema.
+    inverse = inverse_cell(xp.astype(cells, xp.float64, copy=False))
+    offset = xp.astype(offset, xp.float64, copy=False)
+    zero = xp.zeros_like(inverse[:, 0, :])
+    if frame is None:
+        fractional = offset @ inverse
+        span = xp.maximum(xp.max(fractional, axis=1), zero) - xp.minimum(
+            xp.min(fractional, axis=1), zero
+        )
+    else:
+        fractional = (offset[:, None, :] @ xp_take_rows(inverse, frame))[:, 0, :]
+        span = xp_maximum_at(zero, frame, fractional) + xp_maximum_at(
+            xp.zeros_like(zero), frame, -fractional
+        )
+    return frame_image_bounds(cells, rcut, fractional_span=span)
 
 
 def _site_neighbors(
@@ -206,10 +212,11 @@ def _site_neighbors(
     sites: Array,
     types: Array,
     translations: Array | None,
+    within: Array | None,
     index: SiteIndex,
     rcut: float,
     limit: int,
-    method: str,
+    allow_bins: bool,
 ) -> _SitePairs:
     """Screen displaced sites in image-major order and fold only after selection."""
     xp = array_api_compat.array_namespace(coord)
@@ -229,17 +236,20 @@ def _site_neighbors(
         origins = coord[:, None, :, :] + translations[:, :, None, :]
         partners = origins + offset[:, None, :, :]
         sites = xp.reshape(xp.stack((origins, partners), axis=-2), (nf, -1, 3))
-        types = xp.tile(types, (1, translations.shape[1]))
+        assert within is not None
+        types = xp.reshape(
+            xp.where(within[:, :, None], types[:, None, :], -1), (nf, -1)
+        )
     # Only the selected endpoints participate in differentiation.
-    search = sites.detach() if array_api_compat.is_torch_array(sites) else sites
+    points = xp_stop_gradient(sites)
     dst, image, distance = image_candidates(
-        search,
+        points,
         types,
-        search[:, :width, :],
+        points[:, :width, :],
         types[:, :width],
         rcut,
         periodic=translations is not None,
-        method=method,
+        allow_bins=allow_bins,
     )
     dst = xp_take_rows(rows, dst)
     ids = nearest_neighbors(dst, distance, nf * width, limit)
@@ -273,6 +283,7 @@ def _candidate_neighbors(
     n_node: Array,
     box: Array | None,
     mapping: Array | None,
+    bounds: Array | None,
     rcut: float,
     limit: int,
 ) -> _SitePairs:
@@ -288,6 +299,17 @@ def _candidate_neighbors(
     valid = owned[dst] & (atype[src] >= 0)
     if candidates.image_shifts is not None:
         valid &= (src != dst) | xp.any(candidates.image_shifts != 0, axis=-1)
+    shifts = candidates.image_shifts
+    if box is not None and bounds is not None:
+        frame = xp.searchsorted(xp.cumulative_sum(n_node), dst, side="right")
+        if shifts is None:
+            cells = xp.astype(xp.reshape(box, (-1, 3, 3)), xp.float64, copy=False)
+            endpoints = xp.stack((images, coord[dst]), axis=1)
+            lattice = cell_indices(
+                xp.astype(endpoints, xp.float64, copy=False), xp_take_rows(cells, frame)
+            )
+            shifts = xp.astype(lattice[:, 0] - lattice[:, 1], xp.int64)
+        valid &= xp.all(xp.abs(shifts) <= xp_take_rows(bounds, frame), axis=-1)
     keep = xp.nonzero(valid)[0]
     src, dst, images = src[keep], dst[keep], images[keep]
     center = xp.nonzero(owned)[0]
@@ -310,20 +332,8 @@ def _candidate_neighbors(
         torch._constrain_as_size(
             inside.shape[0], min=0, max=torch.iinfo(torch.int64).max // 3
         )
-    # A translated halo row already includes the source image. Both sites
-    # of an owner share that image even when the offset crosses a cell face.
-    shifts = candidates.image_shifts
     if shifts is not None:
         shifts = shifts[keep]
-    elif box is not None:
-        cells = xp.astype(xp.reshape(box, (-1, 3, 3)), xp.float64, copy=False)
-        if n_node.shape[0] != 1:
-            frame = xp.searchsorted(xp.cumulative_sum(n_node), dst, side="right")
-            cells = xp_take_rows(cells, frame)
-        endpoints = xp.stack((images, coord[dst]), axis=1)
-        lattice = cell_indices(xp.astype(endpoints, xp.float64, copy=False), cells)
-        shifts = xp.astype(lattice[:, 0] - lattice[:, 1], xp.int64)
-    if shifts is not None:
         # Without image shifts the local-then-ghost ordering itself
         # distinguishes the primary cell from images of an earlier owner.
         if mapping is not None:
@@ -380,8 +390,7 @@ def build_site_graph(
     candidates: ImageEdges | None = None,
     mapping: Array | None = None,
     box: Array | None = None,
-    method: str = "auto",
-    with_csr: bool = False,
+    allow_bins: bool = True,
 ) -> tuple[NeighborGraph, Array]:
     """Expand physical atoms into paired sites before truncation and exclusions.
 
@@ -396,6 +405,7 @@ def build_site_graph(
     Returns the site graph and site types in local-then-ghost order.
     """
     xp = array_api_compat.array_namespace(coord)
+    rectangular = n_node is None
     if n_node is None:
         nf, nloc = atype.shape
         n_node = xp.full((nf,), nloc, dtype=xp.int64, device=atype.device)
@@ -416,15 +426,22 @@ def build_site_graph(
     atype = xp_type_indices(atype)
     n = atype.shape[0]
     nf = n_node.shape[0]
-    translations = None
-    if candidates is None and box is not None and n:
-        wrapped, translations = _periodic_images(
-            xp.reshape(coord, (nf, nloc, 3)),
-            xp.reshape(offset, (nf, nloc, 3)),
-            box,
-            rcut,
-        )
-        coord = xp.reshape(wrapped, (n, 3))
+    translations = within = bounds = None
+    if box is not None and n:
+        cells = xp.astype(xp.reshape(box, (-1, 3, 3)), coord.dtype, copy=False)
+        shifts = xp.where((atype >= 0)[:, None], offset, xp.zeros_like(offset))
+        frame = None
+        if rectangular:
+            shifts = xp.reshape(shifts, (nf, nloc, 3))
+        else:
+            frame = frame_id_from_n_node(n_node, n_total=n)
+        bounds = _site_bounds(cells, shifts, rcut, frame)
+        if candidates is None:
+            wrapped = normalize_coord(xp.reshape(coord, (nf, nloc, 3)), cells)
+            coord = xp.reshape(wrapped, (n, 3))
+            images = image_shifts(batch_image_bounds(bounds))
+            within = image_mask(images, bounds)
+            translations = image_translations(images, cells[:, None, :, :])
     index = site_indices(n_node, n_local, n)
     displaced = coord + offset
     sites = index.pack(xp.astype(coord, displaced.dtype, copy=False), displaced)
@@ -436,10 +453,11 @@ def build_site_graph(
             xp.reshape(sites, (nf, 2 * nloc, 3)),
             xp.reshape(types, (nf, 2 * nloc)),
             translations,
+            within,
             index,
             rcut,
             limit,
-            method,
+            allow_bins,
         )
     else:
         owned = atype >= 0
@@ -455,6 +473,7 @@ def build_site_graph(
             n_node,
             box,
             mapping,
+            bounds,
             rcut,
             limit,
         )
@@ -502,16 +521,7 @@ def build_site_graph(
     )
     # Exclusions keep their rank. Each descriptor assigns slots from the
     # masked, distance-ordered selection without admitting farther sites.
-    graph = finalize_neighbor_graph(
-        graph,
-        types.shape[0],
-        atype=types,
-        pair_excl=pair_excl,
-        compact=False,
-        with_csr=with_csr,
-        destination_sorted=True,
-        presorted=True,
-    )
+    graph = apply_pair_exclusion(graph, types, pair_excl)
     return graph, types
 
 

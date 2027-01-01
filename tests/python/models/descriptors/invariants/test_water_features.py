@@ -42,6 +42,9 @@ from deepmd.dpmodel.descriptor.se.se_t import (
 from deepmd.dpmodel.descriptor.se.se_t_tebd import (
     DescrptSeTTebd,
 )
+from deepmd.dpmodel.neighbor.local.dense import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.options.descriptor import (
     se,
 )
@@ -52,7 +55,6 @@ from deepmd.dpmodel.options.descriptor.dpa4 import (
     descrpt_se_zm_args,
 )
 from deepmd.execution.search.dense import (
-    build_bounded_graph,
     build_neighbor_graph,
 )
 from deepmd.tensors.transfer import (

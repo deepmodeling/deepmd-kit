@@ -137,6 +137,7 @@ def test_binding_sel_preserves_neighbor_selection() -> None:
     torch.testing.assert_close(
         forward_graph(model, coord, atype)["energy"], full["energy"]
     )
+    model.get_descriptor().select_ranked_neighbors()
     supplied = forward_graph(
         model, coord, atype, box, neighbor_list=DefaultNeighborList()
     )
@@ -144,7 +145,6 @@ def test_binding_sel_preserves_neighbor_selection() -> None:
         supplied["atom_energy"], bounded["energy"], rtol=1e-12, atol=1e-12
     )
 
-    model.get_descriptor().select_ranked_neighbors()
     restored = EnergyModel.deserialize(model.serialize())
     ranked = forward_graph(restored, coord, atype)
     torch.testing.assert_close(

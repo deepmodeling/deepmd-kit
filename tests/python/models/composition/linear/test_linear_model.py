@@ -198,6 +198,8 @@ class TestLinearEnerWeights(unittest.TestCase):
         def evaluate(
             model: torch.nn.Module, builder: DefaultNeighborList | None
         ) -> dict[str, torch.Tensor]:
+            if builder is not None:
+                model.restore_neighborhood(True)
             return forward_graph(
                 model,
                 coord.clone().requires_grad_(),
