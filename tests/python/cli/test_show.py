@@ -166,3 +166,24 @@ def test_show_local_prefix(
         assert fields["observed-type"] == []
         assert fields["descriptor"]["type"] == "se_e2_a"
         assert fields["fitting-net"]["type"] == "ener"
+
+
+def test_single_model_keeps_recorded_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A projected task retains its name and supports structural inspection."""
+    params = model_params()
+    params["task"] = "water"
+    path = str(tmp_path / "task.pt")
+    model = build(copy.deepcopy(params))
+    _save_pt_checkpoint(model, params, path)
+    main(["show", path, "--json"])
+    assert list(json.loads(capsys.readouterr().out)["tasks"]) == ["water"]
+
+    def reject_serialization(self: torch.nn.Module) -> None:
+        pytest.fail("Structural inspection serialized the model's weights.")
+
+    monkeypatch.setattr(type(model), "serialize", reject_serialization)
+    main(["show", path, "serialization-tree", "--task", "Default", "--json"])
+    tree = json.loads(capsys.readouterr().out)["tasks"]["water"]["serialization-tree"]
+    assert "descriptor" in tree and "Parameter" in tree

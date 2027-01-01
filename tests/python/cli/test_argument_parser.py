@@ -9,7 +9,7 @@ from pathlib import (
 import pytest
 
 from deepmd.cli.arguments import (
-    get_ll,
+    parse_log_level,
 )
 from deepmd.cli.main import (
     main,
@@ -58,7 +58,8 @@ def test_freeze_options() -> None:
 
 def test_log_levels() -> None:
     for number, name in enumerate(("ERROR", "WARNING", "INFO", "DEBUG")):
-        assert get_ll(str(number)) == get_ll(name) == getattr(logging, name)
+        assert parse_log_level(str(number)) == parse_log_level(name)
+        assert parse_log_level(name) == getattr(logging, name)
     args = parse_args(["train", "input.json", "--log-level", "1"])
     assert args.log_level == logging.WARNING
     with pytest.raises(SystemExit):
@@ -119,15 +120,36 @@ def test_model_deviation_inputs() -> None:
 
 def test_task_aliases() -> None:
     commands = {
-        "train": (["input.json"], "source_task"),
-        "freeze": ([], "task"),
-        "test": ([], "task"),
-        "show": (["model.pt"], "head"),
-        "embed": ([], "task"),
-        "change-bias": (["model"], "model_branch"),
-        "moe-merge": (["model"], "head"),
+        "train": ["input.json"],
+        "freeze": [],
+        "test": [],
+        "show": ["model.pt"],
+        "embed": [],
+        "change-bias": ["model"],
+        "moe-merge": ["model"],
     }
-    for command, (argv, attribute) in commands.items():
+    for command, argv in commands.items():
         for option in ("--task", "--head", "--model-branch"):
             args = parse_args([command, *argv, option, "water"])
-            assert getattr(args, attribute) == "water", (command, option)
+            assert args.task == "water", (command, option)
+
+
+def test_task_selection_is_unambiguous(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(["freeze", "--help"])
+    help_text = capsys.readouterr().out
+    assert "--task" in help_text
+    assert "--head" not in help_text and "--model-branch" not in help_text
+    args = parse_args(["test", "--head", "A", "--task", "A"])
+    assert args.task == "A"
+    with pytest.raises(SystemExit):
+        parse_args(["test", "--model-branch", "A", "--task", "B"])
+    error = capsys.readouterr().err
+    assert "--model-branch A" in error and "--task B" in error
+
+
+@pytest.mark.parametrize("command", ["test", "embed"])
+def test_explicit_manifest_is_a_file(command: str, tmp_path: Path) -> None:
+    for invalid in ("", str(tmp_path)):
+        with pytest.raises(FileNotFoundError, match="system list"):
+            main([command, "-f", invalid])

@@ -31,7 +31,11 @@ class _LogFile(logging.StreamHandler):
     def __init__(self, path: Path, *, append: bool) -> None:
         # Resolve the directory before collapsing ".." across symbolic links.
         self.path = path.parent.resolve() / path.name
-        self.mode = "a" if append else "w"
+        self.append = append
+        try:
+            self.original = self.path.stat()
+        except FileNotFoundError:
+            self.original = None
         self.pending = tempfile.SpooledTemporaryFile(
             max_size=1 << 20, mode="w+", encoding="utf-8", newline=""
         )
@@ -47,7 +51,18 @@ class _LogFile(logging.StreamHandler):
         if self.stream is not self.pending:
             return
         self.path.parent.mkdir(exist_ok=True, parents=True)
-        self.setStream(self.path.open(self.mode, encoding="utf-8"))
+        # A log activated after the calculation can have a different occupant
+        # than the one checked against the inputs. Never truncate on open.
+        if self.original is None:
+            stream = self.path.open("x", encoding="utf-8")
+        else:
+            stream = self.path.open("a", encoding="utf-8")
+            if not os.path.samestat(self.original, os.fstat(stream.fileno())):
+                stream.close()
+                raise ValueError(f"Log destination changed after checks: {self.path}")
+        self.setStream(stream)
+        if not self.append:
+            stream.truncate(0)
         self.pending.seek(0)
         shutil.copyfileobj(self.pending, self.stream)
         self.flush()

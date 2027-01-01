@@ -50,14 +50,14 @@ if TYPE_CHECKING:
     from deepmd.data.batch import (
         SampleBatch,
     )
+    from deepmd.infer.analysis.predictions import (
+        PredictionBatch,
+    )
     from deepmd.infer.details import (
         Details,
     )
     from deepmd.infer.session import (
         Session,
-    )
-    from deepmd.infer.test import (
-        PredictionBatch,
     )
     from deepmd.quantities import (
         QuantitySpec,
@@ -82,6 +82,11 @@ class SourceEvaluation:
     occurrence: int
     source: str
     frames: int
+    forward_calls: int
+    outputs: tuple[str, ...]
+    compared: tuple[str, ...]
+    reference_columns: dict[str, str]
+    detail_files: tuple[str, ...]
     metrics: dict[str, EvaluationMetric]
 
 
@@ -145,6 +150,10 @@ def test_outputs(
             if (session.output_specs[k].row_axis is not None) == atomic
         )
     elif kind in ("property", "dos"):
+        if atomic and not any(
+            session.output_specs[k].row_axis is not None for k in columns
+        ):
+            raise ValueError(f"--atomic requires an atomic {kind} output.")
         names = tuple(
             k for k in columns if atomic or session.output_specs[k].row_axis is None
         )
@@ -244,9 +253,12 @@ class Report:
         self.source = WeightedMetrics()
         self.pooled = WeightedMetrics()
         self.frames = 0
+        self.forward_calls = 0
+        self.outputs: set[str] = set()
+        self.compared: set[str] = set()
         self.labels = {}
         self.kind = session.output_kind
-        self.spin = "force_mag" in session.reference_columns
+        self.spin = "spin" in session.input_specs
         self.fields = {
             name: _measure(self.kind, name, session.output_specs[name], self.spin)
             for name in session.reference_columns
@@ -291,6 +303,7 @@ class Report:
             )
             if not stat.weight:
                 continue
+            self.compared.add(name)
             key = suffix + channel
             totals = stat.totals(f"mae{key}", f"rmse{key}")
             if rms_only:
@@ -313,7 +326,8 @@ class Report:
         """Account for one successful prediction interval and its actual domains."""
         frames = batch.frames
         assert frames is not None
-        self.frames += len(part.selection)
+        self.forward_calls += part.forward_calls
+        self.outputs.update(part.result)
         offsets = frames.slot_offsets
         counts = _counts(frames.atom_types >= 0, offsets)
         for name in part.result:
@@ -427,12 +441,29 @@ class Report:
             log.info("No comparable observations.")
         return metrics
 
-    def finish_source(self, index: int, path: Path) -> None:
+    def finish_source(self, index: int, path: Path, details: Details | None) -> None:
         log.info("Evaluated %d frames in %s (source %d).", self.frames, path, index)
         self.sources.append(
-            SourceEvaluation(index, str(path), self.frames, self._results(self.source))
+            SourceEvaluation(
+                occurrence=index,
+                source=str(path),
+                frames=self.frames,
+                forward_calls=self.forward_calls,
+                outputs=tuple(k for k in self.fields if k in self.outputs),
+                compared=tuple(k for k in self.fields if k in self.compared),
+                reference_columns={
+                    k: self.session.reference_columns[k]
+                    for k in self.fields
+                    if k in self.outputs
+                },
+                detail_files=details.filenames if details else (),
+                metrics=self._results(self.source),
+            )
         )
         self.frames = 0
+        self.forward_calls = 0
+        self.outputs.clear()
+        self.compared.clear()
         self.source = WeightedMetrics()
 
     def result(self) -> DatasetEvaluation:

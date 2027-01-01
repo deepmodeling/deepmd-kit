@@ -563,7 +563,7 @@ def test_merge_selects_the_task_of_the_head(tmp_path: Path, hybrid: bool) -> Non
     assert abs(energies["gas"] - energies["bulk"]) > 1e-4
     single = tmp_path / "gas.pt"
     with pytest.raises(ValueError, match="single-task"):
-        moe_merge(str(single), str(tmp_path / "again.pt"), ["all"], head="gas")
+        moe_merge(str(single), str(tmp_path / "again.pt"), ["all"], task="gas")
 
 
 def test_bias_change_selects_the_branch(tmp_path: Path) -> None:
@@ -574,7 +574,7 @@ def test_bias_change_selects_the_branch(tmp_path: Path) -> None:
     change_bias(
         str(checkpoint),
         bias_value=[0.1, 0.2, 0.3],
-        model_branch="gas",
+        task="gas",
         output=str(output),
     )
     before, after = (
@@ -660,7 +660,7 @@ def test_merge_refusals(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Use '--elements all' alone"):
         moe_merge(str(checkpoint), output, ["all", "H"])
     with pytest.raises(ValueError, match="single-task checkpoint"):
-        moe_merge(str(checkpoint), output, head="water")
+        moe_merge(str(checkpoint), output, task="water")
     with pytest.raises(ValueError, match="no weights of their own"):
         moe_merge(str(checkpoint), output, ["Xx"])
     # Without a router nothing reads the charge and spin multiplicity.

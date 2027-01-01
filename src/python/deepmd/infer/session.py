@@ -39,9 +39,6 @@ from weakref import (
 from deepmd import (
     execution,
 )
-from deepmd.batch_size import (
-    OutOfMemoryError,
-)
 from deepmd.cache import (
     BoundedCache,
 )
@@ -60,8 +57,9 @@ from deepmd.execution.geometry.verlet import (
 from deepmd.execution.runtime import (
     torch,
 )
-from deepmd.execution.runtime.batch_size import (
+from deepmd.execution.runtime.batching import (
     AutoBatchSize,
+    OutOfMemoryError,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
@@ -106,6 +104,9 @@ if TYPE_CHECKING:
         checkpoint,
     )
     from deepmd.deploy.loader import Evaluator as Deployment
+    from deepmd.deploy.package import (
+        Entry,
+    )
     from deepmd.dpmodel.descriptor.features import (
         TypeEmbedding,
     )
@@ -153,6 +154,7 @@ class Prepared:
     _evaluate: Evaluator | Deployment | None
     _reuse_neighbors: bool
     _batch_size: AutoBatchSize | None = None
+    forward_calls: int = field(default=0, init=False)
 
     @property
     def frame_requirements(self) -> FrameRequirements:
@@ -173,8 +175,10 @@ class Prepared:
 
     def __call__(self, frames: AtomicFrames, **inputs: Any) -> Result:
         """Evaluate device tensors without transferring or splitting the frames."""
+        return self._run(frames, None, **inputs)
+
+    def _check_geometry(self, frames: AtomicFrames) -> None:
         session = self._session
-        session._require_open()
         for name in ("positions", "cell"):
             value = getattr(frames, name)
             if value is None:
@@ -188,34 +192,35 @@ class Prepared:
                     f"Expected {name} with {session.precision} on {session.device}, "
                     f"got {value.dtype} on {value.device}"
                 )
-        return self._run(frames, None, **inputs)
 
     def _run(
         self, frames: AtomicFrames, host: AtomicFrames | None, **inputs: Any
     ) -> Result:
         session = self._session
         session._require_open()
-        if host is None and frames.conditions:
-            requirements = self.frame_requirements
-            session._check_conditions(frames, requirements)
-            frames.check_condition_rows(requirements.conditions)
+        if host is None:
+            self._check_geometry(frames)
+            if frames.conditions:
+                requirements = self._evaluate.frame_requirements
+                session._check_conditions(frames, requirements)
+                frames.check_condition_rows(requirements.conditions)
         with (
             kernel_target(session.device),
             session._matmul.applied(training=False),
         ):
-            if not self._reuse_neighbors:
-                return self._evaluate(frames, **inputs)
-            offsets = (
-                None if session.deployed else self._evaluate.computation.site_offsets
-            )
-            rows = session._neighbors.candidates(frames, host, offsets)
-            return self._evaluate(
-                frames,
-                offsets=rows[0],
-                source=rows[1],
-                image_shifts=rows[2],
-                **inputs,
-            )
+            if self._reuse_neighbors:
+                if inputs.keys() & {"offsets", "source", "image_shifts"}:
+                    raise ValueError("Candidate reuse supplies its own neighbor rows")
+                offsets = (
+                    None
+                    if session.deployed
+                    else self._evaluate.computation.site_offsets
+                )
+                rows = session._neighbors.candidates(frames, host, offsets)
+                inputs.update(offsets=rows[0], source=rows[1], image_shifts=rows[2])
+            result = self._evaluate(frames, **inputs)
+            self.forward_calls += 1
+            return result
 
 
 def _point_blocks(
@@ -510,10 +515,51 @@ class Session:
                 evaluate = deploy.load(self._source, request=request, target=target)
             else:
                 with evaluation_amp(self._amp):
-                    evaluate = execution.bind(self._source, request, target)
+                    evaluate = execution.bind(
+                        self._source,
+                        request,
+                        replace(target, geometry_dtype=self.precision),
+                    )
             self._bindings[key] = Prepared(self, evaluate, reuse)
             self._prepared.add(self._bindings[key])
         return self._bindings[key]
+
+    def _frame_entries(self) -> tuple[Entry, ...]:
+        """Return deployment declarations usable by whole-frame predictions."""
+        if not self.deployed:
+            return ()
+        layout = "padded" if self._neighbors is None else "candidates"
+        return tuple(
+            entry
+            for entry in self._source.info.entries
+            if entry.layout == layout and entry.device == self.device.type
+        )
+
+    def _analysis_requests(
+        self, outputs: tuple[str, ...], periodic: bool
+    ) -> Iterator[tuple[str, ...]]:
+        """Cover the requested outputs with compatible whole-frame entries."""
+        if not self.deployed:
+            yield outputs
+            return
+        entries = [
+            entry.output_specs
+            for entry in self._frame_entries()
+            if (entry.boundary == "periodic") == periodic
+        ]
+        remaining = outputs
+        while remaining:
+            groups = (
+                tuple(name for name in remaining if name in specs) for specs in entries
+            )
+            group = max(groups, key=len, default=())
+            if not group:
+                raise ValueError(
+                    f"No whole-frame entry for {remaining} with "
+                    f"periodic={periodic} on {self.device}"
+                )
+            yield group
+            remaining = tuple(name for name in remaining if name not in group)
 
     def _check_conditions(
         self, frames: AtomicFrames, requirements: FrameRequirements
@@ -594,6 +640,10 @@ class Session:
             evaluate._batch_size = AutoBatchSize(device=self.device, silent=True)
         start = 0
         for end, width, periodic in groups(frames):
+            if outputs and any(
+                self.output_specs[name].axes.count("atom") == 2 for name in outputs
+            ):
+                width = max(width, (3 * width) ** 2)
             if independent:
                 offsets = frames.point_offsets
                 points = (
@@ -761,13 +811,17 @@ def _open_model(
     device: str | torch.device | None,
     neighbor_skin: float,
 ) -> Session:
-    from deepmd import (
-        checkpoint,
-    )
-
     owner = None
     file = getattr(source, "source_file", None)
-    if isinstance(source, checkpoint.Checkpoint):
+    if not isinstance(source, torch.nn.Module):
+        from deepmd import (
+            checkpoint,
+        )
+
+        if not isinstance(source, checkpoint.Checkpoint):
+            raise TypeError(
+                f"Expected a model or deployment, got {type(source).__name__}"
+            )
         name = source.tasks.resolve(task)
         selection = (
             TaskSelection(name, task)
@@ -782,7 +836,7 @@ def _open_model(
             torch.random.fork_rng(devices=[]),
         ):
             model = source.restore(name).eval().to(target)
-    elif isinstance(source, torch.nn.Module):
+    else:
         selected = getattr(source, "definition", {}).get("task")
         if task is not None and task != selected:
             raise ValueError(f"The supplied model has task {selected!r}, got {task!r}")
@@ -796,10 +850,15 @@ def _open_model(
             model = deepcopy(source).to(target).eval()
         else:
             owner = source
-            state = chain(source.parameters(), source.buffers())
-            model = deepcopy(source, {id(t): t for t in state}).eval()
-    else:
-        raise TypeError(f"Expected a model or deployment, got {type(source).__name__}")
+            # Charge defaults are mutable model state stored as lists alongside
+            # tensor buffers. A borrower observes in-place edits to either.
+            defaults = (
+                values
+                for module in source.modules()
+                if (values := getattr(module, "default_chg_spin", None)) is not None
+            )
+            state = chain(source.parameters(), source.buffers(), defaults)
+            model = deepcopy(source, {id(value): value for value in state}).eval()
 
     if neighbor_skin and not hasattr(model, "get_rcut"):
         raise ValueError("Neighbor reuse requires a model with a local cutoff")

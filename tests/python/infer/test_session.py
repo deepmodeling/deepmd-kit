@@ -15,13 +15,13 @@ import torch
 from deepmd import (
     infer,
 )
-from deepmd.batch_size import (
-    OutOfMemoryError,
-)
 from deepmd.dpmodel.computation import (
     Computation,
     DirectValues,
     Response,
+)
+from deepmd.execution.runtime.batching import (
+    OutOfMemoryError,
 )
 from deepmd.quantities import (
     ObservedValues,

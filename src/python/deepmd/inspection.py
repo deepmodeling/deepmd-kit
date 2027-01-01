@@ -38,19 +38,6 @@ _DEFINITION_FIELDS = {
 }
 
 
-def _variable_size(value: Any) -> int:
-    """Count serialized array entries without copying or rewriting the record."""
-    import numpy as np
-
-    if isinstance(value, np.ndarray):
-        return value.size
-    if isinstance(value, dict):
-        return sum(map(_variable_size, value.values()))
-    if isinstance(value, list):
-        return sum(map(_variable_size, value))
-    return 0
-
-
 def _format_size(size: int) -> str:
     for threshold, suffix in ((10**9, "B"), (10**6, "M"), (10**3, "K")):
         if size >= threshold:
@@ -67,31 +54,29 @@ class Node:
     children: dict[str, Node]
 
     @classmethod
-    def deserialize(cls, data: dict | list) -> Node:
-        """Read the display tree without retaining weights or scalar options."""
-        if isinstance(data, list):
-            children = {
-                str(index): cls.deserialize(item)
-                for index, item in enumerate(data)
-                if isinstance(item, (dict, list))
-            }
-            return cls("ListNode", sum(c.size for c in children.values()), children)
-        if not isinstance(data, dict):
-            raise ValueError("Expected a model record or list of records.")
-        name = data.get("@class")
-        if name is None:
-            name = "Node"
-        elif data.get("type") is not None:
-            name = f"{name} {data['type']}"
-        children = {}
-        for key, item in data.items():
-            if key == "@variables" or not isinstance(item, (dict, list)):
-                continue
-            child = cls.deserialize(item)
-            if not isinstance(item, list) or child.children:
-                children[key] = child
-        size = _variable_size(data.get("@variables"))
-        return cls(name, size + sum(c.size for c in children.values()), children)
+    def from_module(cls, module: torch.nn.Module) -> Node:
+        """Describe registered tensor slots without copying the tensor contents.
+
+        Each occurrence contributes to its containing subtree, even if another
+        component shares the weight. The parameter report counts unique objects.
+        """
+        children = {
+            key: cls.from_module(child)
+            for key, child in module._modules.items()
+            if child is not None
+        }
+        for kind, entries in (
+            ("Parameter", module.named_parameters),
+            ("Buffer", module.named_buffers),
+        ):
+            for key, tensor in entries(recurse=False, remove_duplicate=False):
+                label = f"{kind} {tensor.dtype} {tuple(tensor.shape)}"
+                children[key] = cls(label, tensor.numel(), {})
+        return cls(
+            type(module).__name__,
+            sum(child.size for child in children.values()),
+            children,
+        )
 
     def __str__(self) -> str:
         lines = [f"{self.name} (size={_format_size(self.size)})"]
@@ -103,7 +88,7 @@ class Node:
             remaining -= len(keys)
             label = (
                 f"[{keys[0]}...{keys[-1]}]"
-                if self.name == "ListNode" and len(keys) > 2
+                if self.name in {"ModuleList", "Sequential"} and len(keys) > 2
                 else ", ".join(keys)
             )
             branch, indent = ("├──", "│  ") if remaining else ("└──", "   ")
@@ -154,7 +139,8 @@ def checkpoint_report(
     source = checkpoint.read(path)
     script = source.definition
     branches = script.get("model_dict")
-    definitions = branches if branches is not None else {DEFAULT_TASK_KEY: script}
+    single_name = script.get("task") or DEFAULT_TASK_KEY
+    definitions = branches if branches is not None else {single_name: script}
     if task is not None:
         name = source.tasks.resolve(task)
         if name is not None:
@@ -178,7 +164,7 @@ def checkpoint_report(
         )
 
         with kernel_target(torch.device("cpu")), validation_policy(None):
-            models = source.restore_tasks(definitions)
+            models = source.restore_tasks(definitions if branches is not None else None)
         if "size" in requested:
             # Earlier multi-task checkpoints can lack the sharing topology.
             # Tensor values and storage addresses do not establish identity.
@@ -204,12 +190,12 @@ def checkpoint_report(
             }
         if "observed-type" in requested:
             fields["observed-type"] = observed_types(params)["observed_type"]
-        if "size" in requested:
-            fields["size"] = count_parameters(models[name])
-        if "serialization-tree" in requested:
-            fields["serialization-tree"] = str(
-                Node.deserialize(models[name].serialize())
-            )
+        if models:
+            model = models[name if branches is not None else DEFAULT_TASK_KEY]
+            if "size" in requested:
+                fields["size"] = count_parameters(model)
+            if "serialization-tree" in requested:
+                fields["serialization-tree"] = str(Node.from_module(model))
         tasks[name] = fields
     return report
 

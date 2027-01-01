@@ -56,27 +56,45 @@ def add_log_arguments(
     )
 
 
-def get_ll(log_level: str) -> int:
+def parse_log_level(log_level: str) -> int:
     """Convert a verbosity number or logging name to a logging level."""
     if log_level.isdigit():
         return (4 - int(log_level)) * 10
     return getattr(logging, log_level)
 
 
+class _SelectTask(argparse.Action):
+    """Keep one request word and diagnose incompatible option spellings."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str,
+        option_string: str,
+    ) -> None:
+        if namespace.task is not None and namespace.task != values:
+            parser.error(
+                f"Conflicting task selections {namespace.task_option} {namespace.task} "
+                f"and {option_string} {values}."
+            )
+        namespace.task = values
+        namespace.task_option = option_string
+
+
 def task_option(
     parser: argparse.ArgumentParser,
     *,
-    dest: str = "head",
-    help: str = "Select a multi-task checkpoint branch by name or alias.",
+    help: str = "Select a checkpoint task by name or alias.",
 ) -> None:
-    """Select the prediction head of a multi-task checkpoint."""
+    """Normalize the accepted task selectors to the same argument."""
+    parser.add_argument("--task", action=_SelectTask, metavar="NAME", help=help)
     parser.add_argument(
-        "--task",
         "--head",
         "--model-branch",
-        dest=dest,
-        metavar="NAME",
-        help=help,
+        action=_SelectTask,
+        dest="task",
+        help=argparse.SUPPRESS,
     )
 
 
@@ -92,13 +110,14 @@ def system_option(
     )
 
 
-def data_options(
-    parser: argparse.ArgumentParser,
-    *,
-    datafile_help: str = "Read one system path per line without a recursive search.",
-) -> argparse._MutuallyExclusiveGroup:
+def data_options(parser: argparse.ArgumentParser) -> argparse._MutuallyExclusiveGroup:
     """Select a system directory or a list of systems."""
     data = parser.add_mutually_exclusive_group()
     system_option(data)
-    data.add_argument("-f", "--datafile", help=datafile_help)
+    data.add_argument(
+        "-f",
+        "--datafile",
+        help="Read one path per line relative to the launch directory. "
+        "Search each path recursively, preserving order and repetitions.",
+    )
     return data

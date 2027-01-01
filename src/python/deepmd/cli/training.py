@@ -28,7 +28,7 @@ def _train(args: argparse.Namespace) -> None:
             init_model=args.init_model,
             restart=args.restart,
             finetune=args.finetune,
-            source_task=args.source_task,
+            source_task=args.task,
             use_pretrain_script=args.use_pretrain_script,
             skip_neighbor_stat=args.skip_neighbor_stat,
             output=args.output,
@@ -48,7 +48,7 @@ def _change_bias(args: argparse.Namespace) -> None:
             datafile=args.datafile,
             system=args.system,
             numb_batch=args.numb_batch,
-            model_branch=args.model_branch,
+            task=args.task,
             output=args.output,
         )
 
@@ -64,7 +64,7 @@ def _merge(args: argparse.Namespace) -> None:
             args.output,
             elements=args.elements,
             charge_spin=args.charge_spin,
-            head=args.head,
+            task=args.task,
         )
 
 
@@ -132,7 +132,6 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     task_option(
         train,
-        dest="source_task",
         help=(
             "With --finetune and a single target, choose a source name or alias. "
             "This overrides model.finetune_head. For model_dict targets, "
@@ -148,10 +147,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         example="dp change-bias model.ckpt-2.pt -s datasets/water/tiny -o adjusted.pt",
     )
     bias.add_argument("INPUT", help="Training checkpoint (.pt).")
-    data_options(
-        bias,
-        datafile_help="Search each listed path recursively, one path per line.",
-    ).add_argument(
+    data_options(bias).add_argument(
         "-b",
         "--bias-value",
         type=float,
@@ -181,7 +177,6 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     task_option(
         bias,
-        dest="model_branch",
         help="Task name or alias, required for a multi-task checkpoint.",
     )
 

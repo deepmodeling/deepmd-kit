@@ -20,7 +20,7 @@ from deepmd.device import (
 from deepmd.execution.runtime import (
     threads,
 )
-from deepmd.execution.runtime.batch_size import (
+from deepmd.execution.runtime.batching import (
     AutoBatchSize,
 )
 from deepmd.execution.runtime.device import (
@@ -252,3 +252,19 @@ def test_batch_backoff_stops_at_the_callers_exception(
             batches.execute(unrelated, 7, 2)
     assert caught.value is failure
     assert batches.current_batch_size == 4
+
+
+def test_batch_cleanup_error_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cleanup failure must propagate even during an allocation failure."""
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "8")
+    batches = AutoBatchSize(device=torch.device("cpu"))
+
+    def evaluate(frames: int, start: int) -> tuple[int, int]:
+        try:
+            raise torch.OutOfMemoryError
+        finally:
+            raise RuntimeError("release failed")
+
+    with pytest.raises(RuntimeError, match="release failed"):
+        batches.execute(evaluate, 0, 2)
+    assert batches.current_batch_size == 8

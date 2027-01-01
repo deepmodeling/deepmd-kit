@@ -141,6 +141,7 @@ class AtomicModelBinding:
         preset_out_bias: dict | None = None,
         *,
         atomic_forward: Callable[..., dict[str, Array]] | None = None,
+        batch_forward: Callable[[Callable], Callable] | None = None,
     ) -> None:
         """Change the output bias according to the input data and the pretrained model.
 
@@ -159,6 +160,8 @@ class AtomicModelBinding:
         atomic_forward
             Prediction on the label axis when an enclosing model transforms
             the physical inputs before calling this backbone.
+        batch_forward
+            Optional execution policy for bounded residual predictions.
         """
         if atomic_forward is None:
             atomic_forward = partial(
@@ -174,6 +177,7 @@ class AtomicModelBinding:
                 merged,
                 bias_adjust_mode=bias_adjust_mode,
                 preset_out_bias=preset_out_bias,
+                batch_forward=batch_forward,
                 atomic_forward=atomic_forward,
             )
         finally:

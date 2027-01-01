@@ -65,7 +65,6 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     task_option(
         freeze,
-        dest="task",
         help="Task name or alias, required for multi-task checkpoints.",
     )
     freeze.add_argument(

@@ -9,6 +9,10 @@ from contextlib import (
     AbstractContextManager,
     ExitStack,
 )
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from functools import (
     lru_cache,
     partial,
@@ -18,7 +22,6 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
-    Protocol,
 )
 
 import numpy as np
@@ -62,14 +65,6 @@ if TYPE_CHECKING:
     from deepmd.structures import (
         FrameRequirements,
     )
-
-
-class BatchReader(Protocol):
-    """Read a frame selection with all bound columns or a named subset."""
-
-    def __call__(
-        self, selection: FrameSelection, *, columns: Sequence[str] | None = None
-    ) -> SampleBatch: ...
 
 
 def open_dataset(
@@ -200,7 +195,6 @@ class Dataset(AbstractContextManager):
         columns. Resolving aliases before subsetting preserves literal names.
         """
         from deepmd.data.columns import (
-            assemble,
             column_names,
         )
 
@@ -223,53 +217,91 @@ class Dataset(AbstractContextManager):
                     f"non-floating fields {sorted(invalid)}"
                 )
 
-        def read(
-            selection: FrameSelection, *, columns: Sequence[str] | None = None
-        ) -> SampleBatch:
-            """Read all bound columns or a subset with the same storage names."""
-            if columns is None:
-                requested, specs, names = references, declared, bound
+        return BatchReader(
+            self, target, frames, references, declared, bound, selected_types or {}
+        )
+
+
+@dataclass(frozen=True)
+class BatchReader:
+    """A column binding shared by selected reads and bounded source scans."""
+
+    dataset: Dataset
+    target: tuple[str, ...] | None
+    frames: FrameRequirements | None
+    references: Mapping[str, QuantitySpec]
+    specs: Mapping[str, QuantitySpec]
+    names: Mapping[str, tuple[str, ...]]
+    selected_types: Mapping[str, Sequence[int]]
+
+    def subset(self, columns: Sequence[str]) -> BatchReader:
+        """Retain bound aliases and all frame conditions when selecting references."""
+        from deepmd.data.columns import (
+            column_names,
+        )
+
+        references = {key: self.references[key] for key in columns}
+        conditions = self.frames.conditions if self.frames is not None else {}
+        specs = {**conditions, **references}
+        keys = column_names(specs, self.frames is not None)
+        return replace(
+            self,
+            references=references,
+            specs=specs,
+            names={key: self.names[key] for key in keys},
+        )
+
+    def __call__(
+        self, selection: FrameSelection, *, columns: Sequence[str] | None = None
+    ) -> SampleBatch:
+        """Read all selected rows, optionally restricting the bound references."""
+        reader = self if columns is None else self.subset(columns)
+        return reader.assemble(selection)
+
+    def assemble(
+        self,
+        selection: FrameSelection,
+        records: dict[int, dict[str, np.ndarray | float | int]] | None = None,
+    ) -> SampleBatch:
+        """Assemble rows, reusing records decoded while sizing a single LMDB window."""
+        from deepmd.data.columns import (
+            assemble,
+        )
+
+        if not len(selection):
+            raise ValueError("A batch must contain at least one frame")
+        groups = []
+        result_map = self.target
+        for source, rows, indices in self.dataset._groups(selection):
+            if "atype" in self.names and self.target is None:
+                if groups and result_map != source.type_map:
+                    raise ValueError("Mixed element tables require a target type_map")
+                result_map = source.type_map
+                if result_map is None and (
+                    source.mixed
+                    if isinstance(source, NpySource)
+                    else source.ntypes is None
+                ):
+                    raise ValueError(f"Missing type_map for {source.path}")
+            if isinstance(source, NpySource):
+                blocks = source.read_sets(
+                    indices, self.names, self.dataset._load, self.target
+                )
             else:
-                requested = {key: references[key] for key in columns}
-                specs = conditions | requested
-                names = {
-                    key: bound[key] for key in column_names(specs, frames is not None)
-                }
-
-            if not len(selection):
-                raise ValueError("A batch must contain at least one frame")
-            groups = []
-            result_map = target
-            for source, rows, indices in self._groups(selection):
-                if "atype" in names and target is None:
-                    if groups and result_map != source.type_map:
-                        raise ValueError(
-                            "Mixed element tables require a target type_map"
-                        )
-                    result_map = source.type_map
-                    if result_map is None and (
-                        source.mixed
-                        if isinstance(source, NpySource)
-                        else source.ntypes is None
-                    ):
-                        raise ValueError(f"Missing type_map for {source.path}")
-                if isinstance(source, NpySource):
-                    blocks = source.read_sets(indices, names, self._load, target)
-                else:
-                    blocks = _read_records(source, indices, names, target, specs)
-                for positions, data in blocks:
-                    groups.append((rows[positions], data, source))
-            return assemble(
-                selection,
-                groups,
-                result_map,
-                frames,
-                requested,
-                specs,
-                selected_types or {},
-            )
-
-        return read
+                blocks = _read_records(
+                    source, indices, self.names, self.target, self.specs, records
+                )
+            for positions, data in blocks:
+                groups.append((rows[positions], data, source))
+        return assemble(
+            selection,
+            groups,
+            result_map,
+            self.frames,
+            self.references,
+            self.specs,
+            self.selected_types,
+        )
 
 
 def _read_records(
@@ -278,10 +310,12 @@ def _read_records(
     names: dict[str, tuple[str, ...]],
     type_map: tuple[str, ...] | None,
     specs: Mapping[str, QuantitySpec],
+    records: dict[int, dict[str, np.ndarray | float | int]] | None,
 ) -> Iterator[tuple[slice | list[int], dict[str, np.ndarray]]]:
     """Decode each key once, gathering compatible columns in request order."""
-    keys = dict.fromkeys(indices)
-    records = dict(zip(keys, source.read_records(keys, names), strict=True))
+    if records is None:
+        keys = dict.fromkeys(indices)
+        records = dict(zip(keys, source.read_records(keys, names), strict=True))
     if "hessian" in specs and specs["hessian"].axes.count("atom") == 2:
         # A matrix can be the entire read window. Preserve the individual
         # views instead of allocating a second, stacked set of matrices.

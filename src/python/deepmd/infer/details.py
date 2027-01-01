@@ -106,6 +106,13 @@ class Details:
     source: Path
     _written: set[str] = field(default_factory=set)
 
+    @property
+    def filenames(self) -> tuple[str, ...]:
+        """Names of files containing records for this occurrence."""
+        return tuple(
+            f"{self.prefix.name}.{suffix}.out" for suffix in sorted(self._written)
+        )
+
     def _append(
         self,
         measure: Measure,

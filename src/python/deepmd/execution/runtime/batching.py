@@ -4,22 +4,37 @@
 import logging
 import math
 import os
-import sys
 from collections.abc import (
     Callable,
 )
+from functools import (
+    wraps,
+)
 from typing import (
     Any,
-    Self,
 )
 
 import array_api_compat
+import numpy as np
+import torch
 
 from deepmd.cache import (
     BoundedCache,
 )
+from deepmd.execution.runtime import (
+    env,
+)
 
 log = logging.getLogger(__name__)
+
+
+_CUDA_ALLOCATION_ERRORS = (
+    "CUDA out of memory",
+    "CUDA driver error: out of memory",
+    "CUDA error: out of memory",
+    "CUBLAS_STATUS_ALLOC_FAILED",
+    "CUSOLVER_STATUS_ALLOC_FAILED",
+)
 
 
 class OutOfMemoryError(Exception):
@@ -49,6 +64,8 @@ class AutoBatchSize:
         Growth and backoff factor, greater than one.
     silent : bool, default: False
         Suppress batch size messages.
+    device : torch.device, optional
+        Evaluation device. Defaults to the runtime device.
 
     Attributes
     ----------
@@ -66,11 +83,13 @@ class AutoBatchSize:
         factor: float = 2.0,
         *,
         silent: bool = False,
+        device: torch.device | None = None,
     ) -> None:
         if initial_batch_size <= 0 or not math.isfinite(factor) or factor <= 1:
             raise ValueError(
                 "Batch size must be positive and growth factor finite and > 1"
             )
+        self._device = device if device is not None else env.DEVICE
         self.silent = silent
         self.factor = factor
         limit = int(os.environ.get("DP_INFER_BATCH_SIZE", 0))
@@ -81,7 +100,6 @@ class AutoBatchSize:
         self._successful_batches = 0
         self._reprobe_interval = 2
         self._backing_off = False
-        self._workspace_fraction = 0.0
         if limit <= 0 and not self._auto_growth and not silent:
             log.warning(
                 "You can use the environment variable DP_INFER_BATCH_SIZE to "
@@ -119,14 +137,6 @@ class AutoBatchSize:
 
     def _target_frames(self, natoms: int) -> int:
         return max(self.current_batch_size // max(natoms, 1), 1)
-
-    def needs_workspace_estimate(self, nframes: int, natoms: int) -> bool:
-        """Only a full batch with automatic growth can use a workspace hint."""
-        return self._auto_growth and nframes >= self._target_frames(natoms)
-
-    def observe_workspace(self, fraction: float) -> None:
-        """Record the largest fraction of the device budget used by this batch."""
-        self._workspace_fraction = max(self._workspace_fraction, fraction)
 
     def execute(
         self,
@@ -167,14 +177,10 @@ class AutoBatchSize:
         units_per_frame = max(natoms, 1)
         target = self._target_frames(natoms)
         frames = min(target, max_nframes) if max_nframes is not None else target
-        self._workspace_fraction = 0.0
-        # Python implicitly chains callback failures to the exception being
-        # handled by the caller, even when it is unrelated to this batch.
-        caller_error = sys.exc_info()[1]
         try:
             n_batch, result = callable(frames, start_index)
         except (RuntimeError, OutOfMemoryError) as error:
-            if not self.is_oom_error(error, caller_error):
+            if not self.is_oom_error(error):
                 raise
             self._backoff(frames, units_per_frame)
             if frames == 1:
@@ -201,11 +207,6 @@ class AutoBatchSize:
         """Reserve the last frame interval below a failed size for a probe."""
         current = max(self.current_batch_size, units)
         proposed = max(int(current * self.factor), (current // units + 1) * units)
-        # The next allocation can coexist with this batch's cached block.
-        # Round to whole frames before projecting its workspace requirement.
-        growth = (proposed // units) / (current // units)
-        if (1 + growth) * self._workspace_fraction > 1:
-            return
         if proposed + units >= self.minimal_not_working_batch_size:
             self._successful_batches += 1
             if self._successful_batches < self._reprobe_interval:
@@ -306,27 +307,64 @@ class AutoBatchSize:
             return concatenate(tuple(results))
         return output[0] if isinstance(output, tuple) and len(output) == 1 else output
 
-    @classmethod
-    def from_option(cls, option: bool | int | Self, **kwargs: Any) -> Self | None:
-        """Bind a batch budget to an evaluator or reuse an explicit controller."""
-        if isinstance(option, bool):
-            return cls(**kwargs) if option else None
-        if isinstance(option, int):
-            return cls(option, **kwargs)
-        if isinstance(option, cls):
-            return option
-        raise TypeError("auto_batch_size should be bool, int, or AutoBatchSize")
-
     def is_gpu_available(self) -> bool:
-        """Host execution uses a bounded frame budget."""
-        return False
+        """Whether this evaluator can grow batches on a CUDA device."""
+        return self._device.type == "cuda"
 
-    def is_oom_error(
-        self, error: Exception, caller_error: BaseException | None = None
-    ) -> bool:
-        """Check for a recoverable allocation failure inside the batch call.
+    def is_oom_error(self, error: Exception) -> bool:
+        """Recover only allocation failures explicitly attributed to the batch.
 
-        Device implementations may follow chained errors up to the caller's
-        exception. Host allocations have no recoverable exhaustion signal.
+        Implicit exception contexts can come from either a caller or a
+        cleanup failure. Retrying in either case can hide the primary error.
         """
+        seen: set[int] = set()
+        cause: BaseException | None = error
+        while isinstance(cause, RuntimeError) and id(cause) not in seen:
+            if isinstance(cause, torch.OutOfMemoryError) or any(
+                marker in str(cause) for marker in _CUDA_ALLOCATION_ERRORS
+            ):
+                if self.is_gpu_available():
+                    torch.cuda.empty_cache()
+                return True
+            seen.add(id(cause))
+            cause = cause.__cause__
         return False
+
+
+def batch_stat_forward(forward: Callable, device: torch.device) -> Callable:
+    """Predict output statistics in bounded, gradient-free inference batches.
+
+    The controller uses ``DP_INFER_BATCH_SIZE`` as an initial atom budget
+    and always evaluates at least one frame. It retries recoverable
+    allocation failures with smaller batches and preserves frame order
+    so that predictions remain aligned with labels.
+
+    Parameters
+    ----------
+    forward
+        A forward of the atomic model, taking per-frame ``coord`` and
+        ``atype`` with shape (nframes, ...) and arrays of batch-leading shape
+        after them, and returning a dict of batch-leading arrays.
+    device
+        Device holding the model's output statistics.
+
+    Returns
+    -------
+    Callable
+        The same call, evaluated batch by batch.
+    """
+    batch_size = AutoBatchSize(device=device)
+
+    @wraps(forward)
+    @torch.no_grad()
+    def batched(
+        coord: np.ndarray,
+        atype: np.ndarray,
+        box: np.ndarray | None,
+        **kwargs: np.ndarray | None,
+    ) -> dict[str, np.ndarray]:
+        return batch_size.execute_all(
+            forward, atype.shape[0], atype.shape[1], coord, atype, box, **kwargs
+        )
+
+    return batched

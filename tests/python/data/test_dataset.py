@@ -457,6 +457,70 @@ def test_invalid_geometry_reports_original_frame(tmp_path: Path) -> None:
             dataset.reader(frames=FrameRequirements())(FrameSelection(0, [1, 2]))
 
 
+@pytest.mark.parametrize("storage", ["npy", "lmdb"])
+def test_window_budget_follows_supplied_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, storage: str
+) -> None:
+    """Charge only observed matrices, keep point axes and reuse the first overflow."""
+    from unittest import (
+        mock,
+    )
+
+    from deepmd.data.lmdb.source import (
+        LmdbIndex,
+    )
+    from deepmd.infer.batching import (
+        windows,
+    )
+
+    types = np.array([0, 0])
+    coord = np.zeros((2, 3))
+    grids = [np.ones((points, 3)) for points in (3, 2, 4, 1, 1)]
+    if storage == "npy":
+        sets = [{"coord": coord[None], "grid": grid[None]} for grid in grids]
+        sets[2]["hessian"] = np.eye(6)[None]
+        path = write_system(tmp_path, types, sets, type_map=["H"])
+        (tmp_path / "nopbc").touch()
+    else:
+        records = [
+            {
+                "coords": training_array(coord),
+                "atom_types": training_array(types),
+                "grid": training_array(grid),
+            }
+            for grid in grids
+        ]
+        records[2]["hessian"] = training_array(np.eye(6))
+        path = write_lmdb(
+            tmp_path / "windows.lmdb",
+            {"type_map": ["H"], "nframes": 5, "frame_idx_fmt": "03d"},
+            records,
+        )
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "6")
+    with open_dataset(path) as dataset:
+        read = dataset.reader(
+            frames=FrameRequirements(
+                conditions={"grid": QuantitySpec(("point", "xyz"))}, layout="packed"
+            ),
+            columns={"hessian": QuantitySpec(("atom", "xyz", "atom", "xyz"))},
+        )
+        with mock.patch.object(
+            LmdbIndex, "read_frame", autospec=True, side_effect=LmdbIndex.read_frame
+        ) as reads:
+            stream = windows(dataset.index, read, hessian_column="hessian")
+            first = next(stream)
+            assert reads.call_count == (3 if storage == "lmdb" else 0)
+            assert list(first.selection.frame_indices) == [0, 1]
+            center, tail = stream
+            assert list(center.selection.frame_indices) == [2]
+            assert list(tail.selection.frame_indices) == [3, 4]
+            assert reads.call_count == (5 if storage == "lmdb" else 0)
+        fixed = windows(dataset.index, read.subset([]), fixed_frames=2)
+        assert [list(b.selection.frame_indices) for b in fixed] == [[0, 1], [2, 3], [4]]
+        requested = windows(dataset.index, read.subset([]), hessian=True)
+        assert [len(b.selection) for b in requested] == [1] * 5
+
+
 @pytest.mark.parametrize("domain", ["atom", "point", "real_atom"])
 def test_packed_row_count(domain: str) -> None:
     offsets = {

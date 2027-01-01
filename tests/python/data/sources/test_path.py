@@ -131,3 +131,20 @@ class TestSystemDiscovery(unittest.TestCase):
             for path in (str(container), f"{container}#/nested/second.lmdb"):
                 with self.assertRaisesRegex(ValueError, "NPY or LMDB"):
                     process_systems(path)
+
+
+def test_hdf5_views_share_only_their_owner(tmp_path: Path) -> None:
+    """Closing one cache scope must not invalidate another read of the file."""
+    cache = tmp_path / "cache.h5"
+    with h5py.File(cache, "w") as file:
+        file.create_dataset("group/value", data=[7])
+    first = DPPath(cache)
+    second = DPPath(cache)
+    assert isinstance(first, DPH5Path) and isinstance(second, DPH5Path)
+    child = second / "group" / "value"
+    try:
+        assert child.root is second.root
+        first.root.close()
+        np.testing.assert_array_equal(child.load_numpy(), [7])
+    finally:
+        second.root.close()

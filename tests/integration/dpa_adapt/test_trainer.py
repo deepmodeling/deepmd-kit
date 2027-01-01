@@ -262,7 +262,7 @@ def test_trainer_evaluate_streams_without_concatenation(
     from deepmd.data.dataset import (
         Dataset,
     )
-    from deepmd.infer.test import (
+    from deepmd.infer.analysis.predictions import (
         PredictionBatch,
     )
 

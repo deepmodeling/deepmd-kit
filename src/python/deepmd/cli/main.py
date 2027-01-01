@@ -2,6 +2,7 @@
 """Command-line interface for DeePMD-kit."""
 
 import argparse
+import os
 
 from deepmd import (
     __version__,
@@ -16,7 +17,7 @@ from deepmd.cli import (
     training,
 )
 from deepmd.cli.arguments import (
-    get_ll,
+    parse_log_level,
 )
 
 
@@ -55,12 +56,41 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     if options.command is None:
         parser.print_help()
     elif hasattr(options, "log_level"):
-        options.log_level = get_ll(options.log_level)
+        options.log_level = parse_log_level(options.log_level)
     return options
+
+
+def _configure_runtime() -> None:
+    """Set defaults before PyTorch initializes its logging and CUDA allocator."""
+    os.environ.setdefault("TORCH_CPP_LOG_LEVEL", "ERROR")
+    # Expandable segments conflict with Open MPI over UCX. Both allocator
+    # environment variables can express a caller's explicit allocation policy.
+    if os.environ.keys().isdisjoint(
+        {
+            "PYTORCH_ALLOC_CONF",
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "OMPI_COMM_WORLD_RANK",
+            "PMIX_RANK",
+            "PMI_RANK",
+            "MV2_COMM_WORLD_RANK",
+        }
+    ):
+        os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 
 def main(args: list[str] | None = None) -> None:
     """Execute the selected command."""
     options = parse_args(args)
+    if options.command in {
+        "train",
+        "freeze",
+        "change-bias",
+        "moe-merge",
+        "test",
+        "embed",
+        "model-devi",
+        "neighbor-stat",
+    }:
+        _configure_runtime()
     if options.command is not None:
         options.handler(options)

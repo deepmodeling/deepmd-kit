@@ -18,19 +18,10 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
-    Literal,
     Self,
-)
-from weakref import (
-    WeakValueDictionary,
 )
 
 import numpy as np
-
-from deepmd.files import (
-    FileIdentity,
-    file_identity,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -38,9 +29,6 @@ if TYPE_CHECKING:
     )
 
     import h5py
-    from numpy.typing import (
-        DTypeLike,
-    )
 
 
 class DPPath(ABC):
@@ -68,16 +56,6 @@ class DPPath(ABC):
     @abstractmethod
     def load_numpy(self) -> np.ndarray:
         """Read an array."""
-
-    @abstractmethod
-    def load_txt(
-        self, dtype: DTypeLike = None, *, ndmin: Literal[0, 1, 2] = 0
-    ) -> np.ndarray:
-        """Read a text field with at least zero, one or two dimensions.
-
-        By default text is parsed as floating point and HDF5 retains the
-        stored dtype. An explicit dtype converts either source.
-        """
 
     @abstractmethod
     def save_numpy(self, arr: np.ndarray) -> None:
@@ -139,18 +117,10 @@ class DPOSPath(DPPath):
     def load_numpy(self) -> np.ndarray:
         return np.load(self.path)
 
-    def load_txt(
-        self, dtype: DTypeLike = None, *, ndmin: Literal[0, 1, 2] = 0
-    ) -> np.ndarray:
-        return np.loadtxt(self.path, dtype=dtype, ndmin=ndmin)
-
     def save_numpy(self, arr: np.ndarray) -> None:
         self._check_writable()
         with self.path.open("wb") as stream:
             np.save(stream, arr)
-
-    def glob(self, pattern: str) -> list[DPPath]:
-        return [type(self)(p, mode=self.mode) for p in self.path.glob(pattern)]
 
     def is_file(self) -> bool:
         return self.path.is_file()
@@ -200,27 +170,16 @@ def _check_dataset_path(file: h5py.File, name: str) -> None:
             parent = parent[part]
 
 
-# Several systems may share one HDF5 file. Its readers own the handle,
-# so releasing the last live path also releases the file descriptor.
-_readers: WeakValueDictionary[FileIdentity, h5py.File] = WeakValueDictionary()
-
-
 class DPH5Path(DPPath):
     """Data stored in HDF5, with groups as directories and datasets as files."""
 
     def __init__(self, path: str | Path, mode: str = "r") -> None:
+        import h5py
+
         self.mode = mode
         self.root_path, _, name = str(path).partition("#")
         self._name = name or "/"
-        identity = file_identity(self.root_path) if mode == "r" else None
-        handle = _readers.get(identity) if identity is not None else None
-        if handle is None or not handle.id.valid:
-            import h5py
-
-            handle = h5py.File(self.root_path, mode)
-            if identity is not None:
-                _readers[identity] = handle
-        self._handle = handle
+        self._handle = h5py.File(self.root_path, mode)
 
     @property
     def root(self) -> h5py.File:
@@ -240,20 +199,8 @@ class DPH5Path(DPPath):
         child._name = name
         return child
 
-    def dataset(self) -> h5py.Dataset:
-        """Borrow the dataset for slicing while this path owns its handle."""
-        return self.root[self._name]
-
     def load_numpy(self) -> np.ndarray:
-        return self.dataset()[...]
-
-    def load_txt(
-        self, dtype: DTypeLike = None, *, ndmin: Literal[0, 1, 2] = 0
-    ) -> np.ndarray:
-        if ndmin not in (0, 1, 2):
-            raise ValueError(f"Expected ndmin of 0, 1 or 2, got {ndmin}.")
-        values = np.asarray(self.load_numpy(), dtype=dtype)
-        return np.array(values, ndmin=ndmin, copy=False)
+        return self.root[self._name][...]
 
     def save_numpy(self, arr: np.ndarray) -> None:
         parent, _, name = self._name.rpartition("/")

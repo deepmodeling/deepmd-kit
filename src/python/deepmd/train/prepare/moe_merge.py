@@ -22,7 +22,7 @@ def moe_merge(
     output: str,
     elements: list[str] | None = None,
     charge_spin: list[float] | None = None,
-    head: str | None = None,
+    task: str | None = None,
 ) -> None:
     """
     Save a single-task model with experts merged for one scenario.
@@ -38,9 +38,9 @@ def moe_merge(
         keep every available increment. None or an empty list keeps none.
     charge_spin
         Frame charge and spin multiplicity; None takes the model default.
-    head
-        Branch name or alias of a multi-task checkpoint. The branch name
-        identifies the task of the merged model.
+    task
+        Task name or alias of a multi-task checkpoint. The merged model
+        retains the resolved task name.
 
     Raises
     ------
@@ -68,8 +68,8 @@ def moe_merge(
     source = resolve_model_path(input_file, suffixes=(".pt",))
     check_checkpoint_output(source, output)
     saved = checkpoint.read(source)
-    name = saved.tasks.resolve(head, require_explicit=True)
-    if name is None and head is not None:
+    name = saved.tasks.resolve(task, require_explicit=True)
+    if name is None and task is not None:
         raise ValueError(
             f"--task selects a branch of a multi-task checkpoint. "
             f"'{input_file}' is a single-task checkpoint."

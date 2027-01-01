@@ -27,6 +27,15 @@ if TYPE_CHECKING:
     import argparse
 
 
+def _sources(args: argparse.Namespace) -> Path | list[str]:
+    if args.datafile is None:
+        return [args.system]
+    manifest = Path(args.datafile)
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Expected a system list at {manifest}.")
+    return manifest
+
+
 def _test(args: argparse.Namespace) -> None:
     from deepmd.infer import (
         DatasetSplit,
@@ -37,12 +46,8 @@ def _test(args: argparse.Namespace) -> None:
         sources = DatasetSplit(args.train_json, "training")
     elif args.valid_json is not None:
         sources = DatasetSplit(args.valid_json, "validation")
-    elif args.datafile is not None:
-        sources = Path(args.datafile)
-        if not sources.is_file():
-            raise FileNotFoundError(f"Expected a system list at {sources}.")
     else:
-        sources = [args.system]
+        sources = _sources(args)
     with command_logging(
         args.log_level, args.log_path, args.train_json, args.valid_json, args.datafile
     ):
@@ -83,7 +88,7 @@ def _embed(args: argparse.Namespace) -> None:
     with command_logging(args.log_level, args.log_path, args.datafile):
         write_embeddings(
             args.model,
-            args.datafile or args.system,
+            _sources(args),
             args.output,
             task=args.task,
             dtype=args.dtype,
@@ -135,7 +140,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         help="Read validation system paths from a JSON input, relative to "
         "the launch directory. Training filters and copy counts do not apply.",
     )
-    task_option(test, dest="task")
+    task_option(test)
     test.add_argument(
         "--data-task",
         metavar="NAME",
@@ -186,7 +191,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         default="fp32",
         help="Output precision. Native preserves model precision. Defaults to %(default)s.",
     )
-    task_option(embed, dest="task")
+    task_option(embed)
 
     devi = command(
         commands,

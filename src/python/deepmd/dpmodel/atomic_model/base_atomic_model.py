@@ -1218,6 +1218,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         preset_out_bias: dict | None = None,
         *,
         atomic_forward: Callable[..., dict[str, Array]] | None = None,
+        batch_forward: Callable[[Callable], Callable] | None = None,
     ) -> None:
         """Fit output biases from labels or residuals, retaining assigned presets.
 
@@ -1253,6 +1254,8 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         atomic_forward
             The enclosing model's predictor on the label axis. A standalone
             atomic model uses its own neighborhood by default.
+        batch_forward
+            Optional execution policy for bounded residual predictions.
         """
         from deepmd.dpmodel.stats.bias import (
             collect_observed_types,
@@ -1327,6 +1330,8 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
             if change
             else None
         )
+        if forward is not None and batch_forward is not None:
+            forward = batch_forward(forward)
         if change and self.has_chg_spin_ebd():
             sampled = require_calibration_charge_spin(self, sampled)
         out_bias, out_std = compute_output_stats(
@@ -1461,11 +1466,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
             )
             return {key: to_numpy_array(value) for key, value in result.items()}
 
-        from deepmd.execution.runtime.batch_size import (
-            batch_stat_forward,
-        )
-
-        return batch_stat_forward(model_forward, self.out_bias.device)
+        return model_forward
 
     def serialize(self) -> dict:
         return {

@@ -153,3 +153,19 @@ def test_multi_task_parameter_counts_explain_shared_parameters(
         "Model Params [a]: 1.000 M   (Trainable: 1.000 M)",
         "Model Params [b]: 0.500 M   (Trainable: 0.500 M)",
     ]
+
+
+def test_deferred_log_rejects_replaced_destination(tmp_path: Path) -> None:
+    """A delayed open must not truncate a different file after preflight."""
+    source = tmp_path / "input.json"
+    source.write_text("{}")
+    log = tmp_path / "train.log"
+    log.write_text("previous")
+    with (
+        pytest.raises(ValueError, match="changed"),
+        command_logging(logging.INFO, log, source),
+    ):
+        logging.getLogger("deepmd").info("Startup")
+        log.unlink()
+        log.hardlink_to(source)
+    assert source.read_text() == "{}"

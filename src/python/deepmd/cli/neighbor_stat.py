@@ -2,9 +2,6 @@
 """Report the same neighborhood statistics used to set training limits."""
 
 import logging
-from importlib.util import (
-    find_spec,
-)
 
 import numpy as np
 
@@ -51,19 +48,15 @@ def neighbor_stat(
     np.ndarray
         Maximum neighbor counts with shape (ntypes,) or (1,) for mixed types.
     """
-    if find_spec("torch") is None:
-        from deepmd.dpmodel.neighbor.neighbor_stat import (
-            NeighborStat,
-        )
-    else:
-        from deepmd.execution.neighbor.statistics import (
-            NeighborStat,
-        )
+    from deepmd.execution.neighbor.statistics import (
+        NeighborStat,
+    )
 
     selection = DataSelection({"systems": system, "batch_size": 1})
     if logs := log_destinations():
         check_output_paths(logs, system_files(selection.systems, outputs=logs))
     data = selection.neighbor_data(type_map, training=False)
+    log.info("Surveying %d data sources without training filters.", len(data.sources))
     if type_map is None:
         log.info("Type map: %s", data.get_type_map())
     return NeighborStat.measure(data, type_map, rcut, mixed_type)

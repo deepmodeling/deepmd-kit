@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Evaluate selected sources in their original frame and atom order."""
+"""Evaluate the original frames of each source against available observations."""
 
 from __future__ import (
     annotations,
@@ -11,10 +11,6 @@ from contextlib import (
 )
 from dataclasses import (
     dataclass,
-    replace,
-)
-from functools import (
-    partial,
 )
 from itertools import (
     groupby,
@@ -32,8 +28,8 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.batch import (
-    SampleBatch,
+from deepmd.config.sources import (
+    source_groups,
 )
 from deepmd.data.dataset import (
     Dataset,
@@ -46,11 +42,12 @@ from deepmd.files import (
     InputFile,
     check_output_paths,
 )
-from deepmd.infer.batching import (
-    windows,
+from deepmd.infer.analysis.predictions import (
+    interval_batch,
+    predict_batch,
+    prediction_batches,
 )
 from deepmd.infer.comparison import (
-    DatasetEvaluation,
     Report,
     test_outputs,
 )
@@ -67,14 +64,6 @@ from deepmd.infer.session import (
 from deepmd.loggers import (
     log_destinations,
 )
-from deepmd.metrics.errors import (
-    comparable,
-)
-from deepmd.quantities import (
-    VIRIAL,
-    ObservedValues,
-    QuantitySpec,
-)
 from deepmd.structures import (
     FrameRequirements,
 )
@@ -82,20 +71,20 @@ from deepmd.structures import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
-        Mapping,
         Sequence,
     )
 
     import torch
 
     from deepmd.data.batch import (
-        FrameSelection,
+        SampleBatch,
+    )
+    from deepmd.infer.comparison import (
+        DatasetEvaluation,
     )
     from deepmd.quantities import (
-        ModelOutputs,
+        ObservedValues,
     )
-
-__all__ = ["DatasetSplit", "evaluate_dataset", "iter_predictions"]
 
 log = logging.getLogger(__name__)
 
@@ -154,86 +143,13 @@ class DatasetSplit:
         if params is None:
             name = f" for task {selected!r}" if selected is not None else ""
             raise ValueError(f"No {key} configuration{name} in {self.path}.")
-        groups = params if isinstance(params, list) else [params]
         systems = []
-        for index, group in enumerate(groups):
-            if not isinstance(group, dict) or "systems" not in group:
-                raise ValueError(f"Missing {key}[{index}].systems in {self.path}.")
+        for index, group in enumerate(source_groups(params)):
             paths = process_systems(group["systems"], group.get("rglob_patterns"))
             if not paths:
                 raise ValueError(f"No systems in {key}[{index}] of {self.path}.")
             systems.extend(paths)
         return systems, selected
-
-
-@dataclass(frozen=True, slots=True)
-class PredictionBatch:
-    """Predictions and optional observations aligned in original frame order."""
-
-    selection: FrameSelection
-    result: ModelOutputs
-    references: Mapping[str, ObservedValues | None]
-    eligible_frames: bool | np.ndarray
-    periodic: bool
-
-    def eligible(self, name: str) -> bool | np.ndarray:
-        """Virial comparisons require a periodic cell."""
-        if not self.periodic and name == "virial" and self.result.specs[name] == VIRIAL:
-            return False
-        return self.eligible_frames
-
-    def comparable(self, name: str) -> np.ndarray:
-        """Select observed positions on eligible frames where the output is valid."""
-        return comparable(
-            self.result, name, self.references.get(name), self.eligible(name)
-        )
-
-
-def _batches(
-    session: Session,
-    dataset: Dataset,
-    requirements: FrameRequirements,
-    outputs: Sequence[str],
-    *,
-    references: bool,
-    weighted_force: bool = False,
-) -> Iterator[SampleBatch]:
-    """Resolve aliases against the full declaration before selecting columns."""
-    columns = {}
-    selected = []
-    compact = {}
-    if references:
-        for name, column in session.reference_columns.items():
-            spec = session.output_specs[name]
-            columns[column] = spec
-            if name in outputs:
-                selected.append(column)
-                if (
-                    spec.row_axis == 0
-                    and spec.axes[0] == "atom"
-                    and session.output_kind in ("dipole", "polar")
-                ):
-                    compact[column] = session.selected_types or None
-        if weighted_force:
-            columns["atom_pref"] = QuantitySpec(("atom",))
-            selected.append("atom_pref")
-    # Retain source slots and point counts when widths change in a window.
-    if (
-        any("point" in field.axes for field in requirements.conditions.values())
-        or any("point" in session.output_specs[name].axes for name in outputs)
-        or any(np.ndim(source.slot_counts) for source in dataset.index)
-    ):
-        requirements = replace(requirements, layout="packed")
-    read = dataset.reader(
-        type_map=session.type_map,
-        frames=requirements,
-        columns=columns,
-        selected_types=compact,
-    )
-    if len(selected) != len(columns):
-        read = partial(read, columns=selected)
-    matrix = any(session.output_specs[name].axes.count("atom") == 2 for name in outputs)
-    yield from windows(dataset.index, read, hessian=matrix)
 
 
 def _observed_frames(
@@ -269,6 +185,17 @@ def _requests(
     assert batch.frames is not None
     required = []
     masks = []
+    if session.deployed:
+        periodic = batch.frames.cell is not None
+        available_outputs = {
+            name
+            for entry in session._frame_entries()
+            if (entry.boundary == "periodic") == periodic
+            for name in entry.output_specs
+        }
+        if not available_outputs.intersection(outputs):
+            frame = batch.selection.frame_indices[0]
+            raise ValueError(f"No whole-frame prediction for {source}, frame {frame}.")
     for name in outputs:
         column = session.reference_columns[name]
         spec = session.output_specs[name]
@@ -318,164 +245,21 @@ def _requests(
         )
         # A frame without observations still requires a physical prediction.
         if not request:
-            request = ("energy",) if "energy" in outputs else (outputs[0],)
+            ordinary = [
+                name
+                for name in outputs
+                if name != "hessian"
+                and (not session.deployed or name in available_outputs)
+            ]
+            if not ordinary:
+                frame = batch.selection.frame_indices[start]
+                raise ValueError(
+                    f"No ordinary prediction for {source}, frame {frame} "
+                    "without a Hessian observation."
+                )
+            request = (ordinary[0],)
         yield slice(start, int(stop)), request
         start = int(stop)
-
-
-def _source_slice(
-    values: ObservedValues | None,
-    rows: slice,
-    offsets: np.ndarray | None,
-    row_axis: int | None = None,
-) -> ObservedValues | None:
-    if values is None:
-        return None
-    region = rows if offsets is None else slice(offsets[rows.start], offsets[rows.stop])
-    return ObservedValues(
-        values.values[(slice(None),) * row_axis + (region,)]
-        if offsets is not None and row_axis
-        else values.values[region],
-        frame_present=None
-        if values.frame_present is None
-        else values.frame_present[rows],
-        row_present=None if values.row_present is None else values.row_present[region],
-    )
-
-
-def _check_values(
-    values: np.ndarray | tuple[np.ndarray | None, ...],
-    valid: np.ndarray,
-    part: PredictionBatch,
-    name: str,
-    source: Path,
-    role: str,
-) -> None:
-    """Locate a nonfinite value only on the applicable physical rows."""
-    offsets = part.result.row_offsets(name)
-    if isinstance(values, tuple):
-        for i, block in enumerate(values):
-            if valid[i] and block is not None and not np.isfinite(block).all():
-                break
-        else:
-            return
-    else:
-        finite = np.isfinite(values)
-        if finite.all():
-            return
-        row = part.result.specs[name].row_axis
-        if row:
-            finite = np.moveaxis(finite, row + valid.ndim - 1, valid.ndim - 1)
-        present = np.all(finite.reshape((*valid.shape, -1)), axis=-1)
-        bad = np.flatnonzero((valid & ~present).reshape(valid.shape[0], -1).any(axis=1))
-        if not len(bad):
-            return
-        i = int(bad[0])
-        if offsets is not None:
-            i = int(np.searchsorted(offsets, i, side="right") - 1)
-    frame = part.selection.frame_indices[i]
-    raise ValueError(f"Non-finite {role} for {name} in {source}, frame {frame}.")
-
-
-def _interval(
-    session: Session, batch: SampleBatch, outputs: Sequence[str], rows: slice
-) -> SampleBatch:
-    """Slice geometry and observed columns along the same physical frame interval."""
-    if rows.start == 0 and rows.stop == len(batch.selection):
-        return batch
-    frames = batch.frames
-    assert frames is not None
-    columns = {}
-    offsets = {"atom": frames.slot_offsets, "point": frames.point_offsets}
-    for name in outputs:
-        key = session.reference_columns[name]
-        spec = session.output_specs[name]
-        axis = spec.axes[spec.row_axis] if spec.row_axis is not None else None
-        columns[key] = _source_slice(
-            batch.columns[key], rows, offsets.get(axis), spec.row_axis
-        )
-    if "atom_pref" in batch.columns:
-        columns["atom_pref"] = _source_slice(
-            batch.columns["atom_pref"], rows, frames.slot_offsets
-        )
-    eligible = batch.eligible_frames
-    return SampleBatch(
-        batch.selection.take(rows),
-        frames.take(rows, conditions=session.input_specs),
-        columns,
-        eligible if isinstance(eligible, bool) else eligible[rows],
-    )
-
-
-def _predict(
-    session: Session,
-    batch: SampleBatch,
-    outputs: Sequence[str],
-    source: Path,
-    *,
-    references: bool,
-) -> PredictionBatch:
-    """Predict one interval and match observations by their declared source names."""
-    assert batch.frames is not None
-    result = session.predict(batch.frames, outputs=outputs)
-    observations = (
-        {
-            name: batch.columns.get(session.reference_columns.get(name))
-            for name in result
-        }
-        if references
-        else {}
-    )
-    part = PredictionBatch(
-        batch.selection,
-        result,
-        observations,
-        batch.eligible_frames,
-        periodic=batch.frames.cell is not None,
-    )
-    for name, values in result.items():
-        _check_values(values, result.valid(name), part, name, source, "prediction")
-        reference = observations.get(name)
-        if reference is not None:
-            _check_values(
-                reference.values, part.comparable(name), part, name, source, "reference"
-            )
-    return part
-
-
-def iter_predictions(
-    session: Session,
-    dataset: Dataset,
-    *,
-    outputs: Sequence[str],
-    references: bool = False,
-) -> Iterator[PredictionBatch]:
-    """Predict a sequence of named quantities over the original source frames.
-
-    Parameters
-    ----------
-    session : Session
-        Open session supplying the selected task and element order.
-    dataset : Dataset
-        Open dataset in source order. Both resources remain caller-owned.
-    outputs : sequence of str
-        Physical quantities requested jointly for every frame.
-    references : bool, default: False
-        Read matching observations in the same pass. Entirely missing labels
-        have value ``None`` in the returned reference mapping.
-
-    Yields
-    ------
-    PredictionBatch
-        Frame selection, named NumPy predictions and optional references.
-        The arrays remain valid after advancing the iterator.
-    """
-    evaluate = session.prepare(outputs=outputs)
-    for batch in _batches(
-        session, dataset, evaluate.frame_requirements, outputs, references=references
-    ):
-        path = dataset.paths[batch.selection.source_index]
-        yield _predict(session, batch, outputs, path, references=references)
 
 
 def evaluate_dataset(
@@ -574,15 +358,16 @@ def evaluate_dataset(
         weighted = (
             session.output_kind == "ener"
             and "force" in outputs
-            and "force_mag" not in outputs
+            and "spin" not in session.input_specs
         )
-        batches = _batches(
+        batches = prediction_batches(
             session,
             dataset,
             FrameRequirements(session.input_specs),
             outputs,
             references=True,
             weighted_force=weighted,
+            by_observation=True,
         )
         for index, group in groupby(
             batches, key=lambda batch: batch.selection.source_index
@@ -590,7 +375,7 @@ def evaluate_dataset(
             path = dataset.paths[index]
             details = Details(prefix, index, path) if prefix else None
             _evaluate_source(session, group, outputs, path, atomic, details, report)
-            report.finish_source(index, path)
+            report.finish_source(index, path, details)
         return report.result()
 
 
@@ -613,6 +398,11 @@ def _evaluate_source(
             details=details is not None,
             source=path,
         ):
-            interval = _interval(session, batch, request, rows)
-            part = _predict(session, interval, request, path, references=True)
-            report.record(part, interval, details)
+            interval = interval_batch(session, batch, request, rows)
+            periodic = interval.frames.cell is not None
+            for outputs_group in session._analysis_requests(request, periodic):
+                part = predict_batch(
+                    session, interval, outputs_group, path, references=True
+                )
+                report.record(part, interval, details)
+            report.frames += len(interval.selection)

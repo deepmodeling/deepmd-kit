@@ -85,9 +85,9 @@ def _display(args: argparse.Namespace) -> None:
         if source.endswith(".pt"):
             if not requested and not args.json:
                 requested.update(_SUMMARY)
-            report = checkpoint_report(source, requested, args.head)
+            report = checkpoint_report(source, requested, args.task)
         else:
-            report = deployment_report(source, requested, args.head)
+            report = deployment_report(source, requested, args.task)
     result = (
         json.dumps(report, allow_nan=False) if args.json else "\n".join(_lines(report))
     )

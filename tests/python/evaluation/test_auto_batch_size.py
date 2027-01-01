@@ -11,7 +11,7 @@ from unittest.mock import (
 import array_api_strict as xp
 import pytest
 
-from deepmd.batch_size import (
+from deepmd.execution.runtime.batching import (
     AutoBatchSize,
     OutOfMemoryError,
 )
@@ -21,9 +21,7 @@ class CustomizedAutoBatchSizeGPU(AutoBatchSize):
     def is_gpu_available(self) -> bool:
         return True
 
-    def is_oom_error(
-        self, error: Exception, caller_error: BaseException | None = None
-    ) -> bool:
+    def is_oom_error(self, error: Exception) -> bool:
         return isinstance(error, OutOfMemoryError)
 
 
@@ -43,18 +41,6 @@ class TestAutoBatchSize(unittest.TestCase):
                 self.assertEqual(result.shape, (expected, 2))
             else:
                 self.assertIsNone(result)
-
-    def test_workspace_observations_apply_to_one_batch(self) -> None:
-        auto = CustomizedAutoBatchSizeGPU(8)
-
-        def evaluate(frames: int, start: int) -> tuple[int, None]:
-            if start == 0:
-                auto.observe_workspace(0.4)
-                auto.observe_workspace(0.1)
-            return frames, None
-
-        for start, expected in ((0, 8), (8, 8), (16, 16)):
-            self.assertEqual(auto.execute(evaluate, start, 1), (expected, None))
 
     def test_cpu_and_explicit_limits(self) -> None:
         with patch.dict(os.environ, {"DP_INFER_BATCH_SIZE": "256"}):

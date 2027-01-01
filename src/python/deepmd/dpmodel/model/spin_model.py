@@ -533,6 +533,8 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         merged: Callable[[], list[dict]] | list[dict],
         bias_adjust_mode: str = "change-by-statistic",
         preset_out_bias: dict | None = None,
+        *,
+        batch_forward: Callable[[Callable], Callable] | None = None,
     ) -> None:
         """Fit energy offsets in physical type order.
 
@@ -550,6 +552,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             self.atomic_model.prepare_stat_sampler(sampler),
             bias_adjust_mode=bias_adjust_mode,
             preset_out_bias=preset_out_bias,
+            batch_forward=batch_forward,
             atomic_forward=self._predict_for_bias,
         )
 

@@ -12,8 +12,8 @@ from pathlib import (
     Path,
 )
 
-import numpy as np
 import pytest
+import torch
 
 from deepmd.cli.main import (
     main,
@@ -31,17 +31,14 @@ from deepmd.inspection import (
 
 
 def test_serialization_tree() -> None:
-    layer = {
-        "activation_function": "tanh",
-        "resnet": True,
-        "@variables": {"w": np.full((3, 2), 3.0), "b": np.full((3,), 4.0)},
-    }
-    model = {"@class": "some_class", "type": "some_type", "layers": [layer, layer]}
+    layer = torch.nn.Linear(2, 3, dtype=torch.float64)
+    model = torch.nn.Sequential(layer, layer)
     expected = textwrap.dedent("""\
-        some_class some_type (size=18)
-        └──layers -> ListNode (size=18)
-           └──0, 1 -> Node (size=9)""")
-    assert str(Node.deserialize(model)) == expected
+        Sequential (size=18)
+        └──0, 1 -> Linear (size=9)
+           ├──weight -> Parameter torch.float64 (3, 2) (size=6)
+           └──bias -> Parameter torch.float64 (3,) (size=3)""")
+    assert str(Node.from_module(model)) == expected
 
 
 @pytest.mark.usefixtures("isolated_logging")

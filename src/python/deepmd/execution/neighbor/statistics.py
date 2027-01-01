@@ -12,7 +12,7 @@ from deepmd.dpmodel.neighbor.update_sel import UpdateSel as UpdateSelDP
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.batch_size import (
+from deepmd.execution.runtime.batching import (
     AutoBatchSize,
 )
 

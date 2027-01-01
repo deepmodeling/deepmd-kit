@@ -12,6 +12,9 @@ from contextlib import (
 from copy import (
     copy,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -36,6 +39,9 @@ from deepmd.data.sources import (
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
+)
+from deepmd.execution.runtime.batching import (
+    batch_stat_forward,
 )
 from deepmd.files import (
     check_output_paths,
@@ -98,6 +104,7 @@ def change_model_out_bias(
     model.change_out_bias(
         sample_func,
         bias_adjust_mode=bias_adjust_mode,
+        batch_forward=partial(batch_stat_forward, device=model.get_out_bias().device),
         **preset_kwargs,
     )
 
@@ -172,7 +179,7 @@ def change_bias(
     datafile: str | None = None,
     system: str = ".",
     numb_batch: int = 0,
-    model_branch: str | None = None,
+    task: str | None = None,
     output: str | None = None,
 ) -> None:
     """Save a standalone model with the selected task's calibrated output bias.
@@ -194,8 +201,8 @@ def change_bias(
         NPY or LMDB directory or their common parent when *datafile* is None.
     numb_batch : int
         Frame limit per NPY system or LMDB statistics group (0 = all).
-    model_branch : str or None
-        Branch name or alias for multi-task models.
+    task : str or None
+        Task name or alias for multi-task models.
     output : str or None
         Output file path.
     """
@@ -224,14 +231,12 @@ def change_bias(
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'change' or 'set'.")
 
     source = checkpoint.read(input_file)
-    branch = source.tasks.resolve(model_branch, require_explicit=True)
-    if branch is not None:
-        log.info("Adjusting the output bias for task %s.", branch)
-    model_to_change = source.restore(branch)
+    name = source.tasks.resolve(task, require_explicit=True)
+    if name is not None:
+        log.info("Adjusting the output bias for task %s.", name)
+    model_to_change = source.restore(name)
     type_map = model_to_change.get_type_map()
-    wrapper = TaskModels(
-        model_to_change if branch is None else {branch: model_to_change}
-    )
+    wrapper = TaskModels(model_to_change if name is None else {name: model_to_change})
 
     # Keep the checkpoint's precision and storage aliases. Only the selected
     # task's modified buffers receive new storage.

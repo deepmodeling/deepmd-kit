@@ -52,7 +52,7 @@ from deepmd.dpmodel.charge_state import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.batch_size import (
+from deepmd.execution.runtime.batching import (
     AutoBatchSize,
 )
 from deepmd.execution.runtime.env import (

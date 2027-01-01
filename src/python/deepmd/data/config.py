@@ -9,10 +9,15 @@ from collections.abc import (
 from dataclasses import (
     dataclass,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
+
+import numpy as np
 
 from deepmd.config.sources import (
     DataConfig,
@@ -27,9 +32,6 @@ from deepmd.data.sampling import (
     group_probabilities,
     process_sys_probs,
     sampling_blocks,
-)
-from deepmd.files.paths import (
-    DPPath,
 )
 from deepmd.numeric import (
     is_finite_number,
@@ -233,7 +235,7 @@ def array_source(
         natoms = (
             dataset.index[index].slot_counts
             if dataset is not None
-            else (DPPath(path) / "type.raw").load_txt(ndmin=1).size
+            else np.loadtxt(Path(path) / "type.raw", ndmin=1).size
         )
         if natoms <= rule.size:
             retained.append(path)

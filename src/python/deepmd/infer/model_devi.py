@@ -195,6 +195,26 @@ def _write_rows(
         print(int(frame) * frequency, *(f"{v:.12e}" for v in values), file=report)
 
 
+def _write_defaults(
+    report: TextIO,
+    batch: SampleBatch,
+    differences: Mapping[str, tuple[tuple[float, ...] | None, ...]],
+) -> None:
+    """Identify only original frames where the members supplied different values."""
+    for name, values in differences.items():
+        observed = batch.frames.conditions.get(name)
+        indices = np.asarray(batch.selection.frame_indices)
+        if observed is not None:
+            if observed.frame_present is None:
+                continue
+            indices = indices[~observed.frame_present]
+        if not len(indices):
+            continue
+        runs = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
+        ranges = ",".join(f"{run[0]}:{run[-1] + 1}" for run in runs)
+        print(f"# defaults {name}={values!r} frames={ranges}", file=report)
+
+
 def _check_header(path: Path, header: str) -> None:
     if not path.exists() or not path.stat().st_size:
         return
@@ -253,6 +273,12 @@ def write_model_deviation(
             for model in models
         ]
         requirements = _requirements(sessions)
+        defaults = [session.default_values for session in sessions]
+        differences = {}
+        for name in requirements.conditions:
+            values = tuple(member.get(name) for member in defaults)
+            if len(set(values)) > 1:
+                differences[name] = values
         dataset = stack.enter_context(open_dataset(systems))
         reader = dataset.reader(
             type_map=sessions[0].type_map
@@ -298,7 +324,15 @@ def write_model_deviation(
                     f"# source={source} path={str(dataset.paths[source])!r}",
                     file=report,
                 )
+                for i, session in enumerate(sessions, 1):
+                    model = session.source_file
+                    print(
+                        f"# member={i} task={session.task!r} "
+                        f"path={str(model.path) if model else None!r}",
+                        file=report,
+                    )
                 previous = source
+            _write_defaults(report, batch, differences)
             _write_rows(report, batch, result, frequency)
             if real_error and not comparable[source]:
                 comparable[source] = any(result.valid(key).any() for key in result)

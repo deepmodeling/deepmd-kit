@@ -647,6 +647,52 @@ def test_failed_dataset_close_preserves_details(
     assert list(tmp_path.glob("detail.*")) == [existing]
 
 
+def test_evaluation_partitions_disjoint_entries(pair: str, tmp_path: Path) -> None:
+    """A joint request still requires one entry, independent testing does not."""
+    from deepmd.deploy import (
+        package,
+    )
+
+    energy = package.TensorSpec("energy", "float64", (), "eV", reference="energy")
+    force = package.TensorSpec(
+        "force", "float64", ("atom", "xyz"), "eV/Å", reference="force"
+    )
+    entries = tuple(
+        package.Entry(
+            entry_id=slot.name,
+            device="cpu",
+            boundary="open",
+            layout="padded",
+            frame_count=0,
+            atom_count=0,
+            inputs=package.frame_inputs("float64", periodic=False),
+            outputs=(slot,),
+            program=f"data/deepmd/programs/{slot.name}.pt2",
+            size=1,
+            torch_version="2.13.0",
+        )
+        for slot in (energy, force)
+    )
+    info = package.Manifest("pair", None, ("O", "H"), 3.0, entries, output_kind="ener")
+    path = tmp_path / "pair.pt2"
+    package.write(path, info, (b"E", b"F"))
+    np.save(Path(pair) / "set.000" / "force.npy", np.zeros((1, 6)))
+    with (
+        package.open_package(path) as pinned,
+        open_session(pinned, device="cpu") as session,
+    ):
+        cpu = torch.device("cpu")
+        pinned.bindings["energy", cpu] = lambda pos, types: {"energy": pos[:, 1, 0]}
+        pinned.bindings["force", cpu] = lambda pos, types: {"force": 2 * pos}
+        with pytest.raises(ValueError, match="joint"):
+            session.prepare(outputs=("energy", "force"))
+        report = evaluate_dataset(session, pair)
+        assert report.metrics["mae_e"].value == 1
+        assert report.metrics["mae_f"].value == pytest.approx(2 / 6)
+        assert report.sources[0].frames == 1
+        assert report.sources[0].forward_calls == 2
+
+
 def test_staged_reader_close_rolls_back_append(tmp_path: Path) -> None:
     from collections.abc import (
         Iterator,
@@ -684,3 +730,37 @@ def test_staged_reader_close_rolls_back_append(tmp_path: Path) -> None:
     ):
         stream.write(b"appended")
     assert destination.read_bytes() == b"previous"
+
+
+def test_deviation_records_missing_conditions_but_not_explicit_zero(
+    tmp_path: Path,
+) -> None:
+    from ...cases.models.energy import (
+        energy_model_params,
+    )
+
+    models = []
+    for default in (0.25, -0.5):
+        params = energy_model_params()
+        params["fitting_net"].update(numb_aparam=0, default_fparam=[default])
+        models.append(build(params))
+    positions = np.array([[0.0, 0, 0, 1, 0, 0]])
+    data = write_system(
+        tmp_path,
+        np.array([0, 1]),
+        [{"coord": positions}, {"coord": positions, "fparam": np.zeros((1, 1))}],
+        type_map=["O", "H"],
+    )
+    (tmp_path / "nopbc").touch()
+    output = tmp_path / "deviation"
+    with (
+        open_session(models[0], device="cpu") as first,
+        open_session(models[1], device="cpu") as second,
+    ):
+        write_model_deviation([first, second], [data], output)
+    text = output.read_text()
+    assert text.count("# member=") == 2
+    assert "# defaults fparam=((0.25,), (-0.5,)) frames=0:1" in text
+    values = np.loadtxt(output)
+    assert values[0, -1] > 0
+    assert values[1, -1] == 0

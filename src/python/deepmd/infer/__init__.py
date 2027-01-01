@@ -14,6 +14,13 @@ if TYPE_CHECKING:
         prediction_precision,
     )
 
+    from .analysis.evaluation import (
+        DatasetSplit,
+        evaluate_dataset,
+    )
+    from .analysis.predictions import (
+        iter_predictions,
+    )
     from .embed import (
         write_embeddings,
     )
@@ -24,11 +31,6 @@ if TYPE_CHECKING:
     from .session import (
         Session,
         open_session,
-    )
-    from .test import (
-        DatasetSplit,
-        evaluate_dataset,
-        iter_predictions,
     )
 
 __all__ = [
@@ -56,8 +58,10 @@ def __getattr__(name: str) -> Any:
         module = ".embed"
     elif name in {"model_deviation", "write_model_deviation"}:
         module = ".model_devi"
+    elif name == "iter_predictions":
+        module = ".analysis.predictions"
     else:
-        module = ".test"
+        module = ".analysis.evaluation"
     value = getattr(import_module(module, __name__), name)
     globals()[name] = value
     return value
