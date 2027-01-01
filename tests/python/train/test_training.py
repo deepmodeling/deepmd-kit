@@ -1073,6 +1073,20 @@ def test_inactive_term_has_no_update(water: dict, excluded: bool) -> None:
             torch.testing.assert_close(p, initial, rtol=0, atol=0)
 
 
+def test_no_active_term_to_train(water: dict) -> None:
+    """An identically zero sum cannot learn even when both networks are unfrozen."""
+    water["model"] = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "models": [dpa4_model_config(), dpa4_model_config()],
+        "weights": [0.0, 0.0],
+        "preset_out_bias": {"energy": [0.0, 0.0]},
+    }
+    with pytest.raises(ValueError, match="No trainable parameter"):
+        run(water)
+    assert not list(Path().glob("*.pt"))
+
+
 def test_nonfinite_mae_rejected_before_update(water: dict) -> None:
     """An invalid observed label can leave the absolute-error gradient finite."""
     _create_small_system("water", nframes=2)

@@ -108,7 +108,7 @@ class EnergyReadouts:
         for parameter, indices in sources.items():
             if len(indices) < 2 * self._ntypes:
                 groups.setdefault(tuple(sorted(indices)), []).append(parameter)
-        self.inactive = groups.pop((), ())
+        self.inactive = set(groups.pop((), ()))
         self._groups = groups
         self.count = 2 * (self._ntypes + 1) if groups else 0
         self.value_only = {
@@ -260,6 +260,19 @@ class ElementRows:
         if self.count:
             self.count += 1
         self.selected = dict.fromkeys(references, ())
+
+    def can_update(
+        self, key: str, model: torch.nn.Module, outputs: frozenset[str] | None
+    ) -> bool:
+        """Check static reachability independently of the next batch's observations."""
+        readout = self._readouts[key]
+        disabled = readout.inactive
+        if outputs is not None and outputs.isdisjoint({"energy", "atom_energy"}):
+            disabled = readout.value_only
+        return any(
+            p.requires_grad and p.numel() and p not in disabled
+            for p in model.parameters()
+        )
 
     def geometries(self, key: str) -> list[BatchGraph] | None:
         """Collect execution neighborhoods only for routed message passing."""

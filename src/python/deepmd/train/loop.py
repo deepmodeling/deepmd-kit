@@ -738,6 +738,14 @@ class Trainer:
         self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
         self.nonfinite_grad_guard = NonFiniteGradGuard()
         self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
+        trainable_tasks = tuple(
+            key
+            for key, task in self.tasks.items()
+            if task.probability > 0
+            and self._element_rows.can_update(
+                key, task.model, task.loss.required_outputs
+            )
+        )
         plan = OptimizerPlan(
             self.wrapper,
             self._config["optimizer"],
@@ -778,6 +786,7 @@ class Trainer:
                         for key, task in self.tasks.items()
                     },
                     "element_rows": self._element_rows.layout,
+                    "trainable_tasks": trainable_tasks,
                     "optimizer": plan.config,
                     "roles": plan.roles,
                     "shard_optimizer": self.shard_optimizer,
@@ -797,6 +806,12 @@ class Trainer:
             )
             if self.shard_optimizer:
                 log.info("ZeRO stage 1 partitions optimizer state across ranks.")
+
+        if not trainable_tasks:
+            raise ValueError(
+                "No trainable parameter contributes to the requested outputs of any "
+                "task with positive sampling probability."
+            )
 
         # LambdaLR multiplies each group's initial rate by the scheduled
         # factor. A warmup can start at zero, so the base must stay nonzero.
