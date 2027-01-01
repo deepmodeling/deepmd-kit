@@ -337,8 +337,9 @@ class DPModelBase:
             for term in learned
         )
         topologies = atomic.required_topologies()
+        reciprocal = has_periodic_topology(topologies)
         periodic = not atomic.requires_complete_frames() and (
-            not topologies or has_periodic_topology(topologies)
+            not topologies or reciprocal
         )
         neighborhood = self._select_neighborhood()
         bounded = model_uses_bounded_neighbors(self)
@@ -364,7 +365,9 @@ class DPModelBase:
                 precisions[f"Fitting {index}"] = precision
         return Computation(
             AtomicEvaluation(self, direct_outputs, features, atomic, neighborhood),
-            FrameRequirements(conditions),
+            FrameRequirements(
+                conditions, precision={"cell": "float64"} if reciprocal else {}
+            ),
             deterministic=not training
             or not any(
                 getattr(module, "active_dropout_options", ())

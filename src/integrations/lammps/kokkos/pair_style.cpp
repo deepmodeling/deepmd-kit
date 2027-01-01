@@ -307,14 +307,14 @@ deepmd::Result PairDeepMDKokkos::submit_member(
   const int64_t m = candidates(model.entry->edge_count
                                    ? model.radius * dist_unit_cvt_factor
                                    : std::numeric_limits<double>::infinity());
-  const int dtype = model.entry->inputs[0].dtype;
   const int64_t xyz[] = {n, 3}, grid[] = {3, 3}, edge_shape[] = {m, 3},
                 lines = mapping.owned + 1;
   FrameInputs inputs;
-  inputs.positions = real_view(positions, positions32, device, dtype, 2, xyz);
+  inputs.positions = real_view(positions, positions32, device,
+                               model.input("positions")->dtype, 2, xyz);
   inputs.types = view(types, device, DP_INT64, 1, &n);
-  if (!domain->nonperiodic) {
-    inputs.cell = real_view(cell, cell32, device, dtype, 2, grid);
+  if (const auto* box_spec = model.input("cell")) {
+    inputs.cell = real_view(cell, cell32, device, box_spec->dtype, 2, grid);
   }
   const DP_Neighbors neighbors{view(offsets, device, DP_INT64, 1, &lines),
                                view(sources, device, DP_INT64, 1, edge_shape),

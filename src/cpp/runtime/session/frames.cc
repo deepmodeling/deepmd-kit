@@ -231,7 +231,7 @@ void check_reciprocal_grids(const double* cells,
 at::Tensor read_cells(Arrays& arrays,
                       const DP_View& input,
                       int64_t frames,
-                      at::ScalarType precision,
+                      const DP_EntryInfo& entry,
                       const FrameLimits& limits,
                       bool plan_on_host,
                       bool native_mesh) {
@@ -240,9 +240,10 @@ at::Tensor read_cells(Arrays& arrays,
   if (cell.dim() == 2) {
     cell = cell.unsqueeze(0);
   }
+  const auto precision = scalar_type(entry.inputs[2].dtype);
   require(cell.scalar_type() == precision &&
               cell.sizes() == at::IntArrayRef{frames, 3, 3},
-          "Expected one cell per frame in the entry precision.");
+          "Expected one cell per frame in the declared cell precision.");
   if (!host && !limits.reciprocal() && !plan_on_host) {
     return cell;
   }
@@ -259,6 +260,7 @@ at::Tensor read_cells(Arrays& arrays,
   // conversion to integer indices or allocation of device workspaces.
   const auto lattice = cell.to(at::kCPU, at::kDouble).contiguous();
   const auto* data = lattice.const_data_ptr<double>();
+  const bool mixed = entry.inputs[0].dtype != entry.inputs[2].dtype;
   const double epsilon = precision == at::kDouble
                              ? std::numeric_limits<double>::epsilon()
                              : std::numeric_limits<float>::epsilon();
@@ -274,6 +276,21 @@ at::Tensor read_cells(Arrays& arrays,
           "Invalid periodic cell at frame " + std::to_string(frame) +
               (limits.reciprocal() ? ": expected relative volume above 1e-6."
                                    : ": expected finite independent vectors."));
+    }
+    if (mixed) {
+      // Rounding to coordinate precision can invalidate the local inverse
+      // even when the reciprocal cell is well conditioned.
+      double local[9];
+      for (int i = 0; i < 9; ++i) {
+        local[i] = static_cast<float>(box[i]);
+      }
+      if (!graph::representable_inverse<float>(local) ||
+          !graph::valid_lattice(local, false, nullptr,
+                                std::numeric_limits<float>::epsilon())) {
+        throw Failure(
+            DP_INVALID_ARGUMENT,
+            "Invalid float32 local cell at frame " + std::to_string(frame));
+      }
     }
   }
   check_reciprocal_grids(data, limits, frames, native_mesh);
@@ -644,7 +661,7 @@ Inputs::Inputs(Arrays& arrays,
   }
   if (frames.cell) {
     arguments.push_back(
-        read_cells(arrays, *frames.cell, batch.frames, precision, limits,
+        read_cells(arrays, *frames.cell, batch.frames, entry, limits,
                    bool(session.runner.prepare_cell),
                    arrays.device.is_cuda() && bool(session.runner.installed)));
   }

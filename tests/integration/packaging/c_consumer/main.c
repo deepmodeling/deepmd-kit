@@ -141,7 +141,7 @@ static int evaluate(DP_Program* program,
 }
 
 int main(int argc, char** argv) {
-  CHECK(argc == 2 || argc >= 4);
+  CHECK(argc == 2 || argc >= 5);
   DP_Session* session;
   char message[512] = {0};
   DP_Error error = {message, sizeof message, 0, 0};
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
   const uint64_t required = diagnostic.required;
   RUN(dp_initialize(DP_ABI_VERSION, DP_BUILD_ID, &error));
   double reference[5][16];
-  for (int archive = 1; archive <= (argc > 2 ? 2 : 1); ++archive) {
+  for (int archive = 1; archive <= (argc > 2 ? 3 : 1); ++archive) {
     RUN(dp_open(DP_ABI_VERSION, argv[archive], &program, &error));
     CHECK(diagnostic.required == required && short_message[0]);
     RUN(dp_describe(program, &info, &error));
@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
       RUN(dp_close(program, &error));
     }
   }
-  for (int i = 3; i < argc; ++i) {
+  for (int i = 4; i < argc; ++i) {
     if (dp_open(DP_ABI_VERSION, argv[i], &program, &error) !=
         DP_INVALID_PROGRAM) {
       fprintf(stderr, "Expected rejection while opening %s\n", argv[i]);

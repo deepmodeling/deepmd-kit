@@ -99,7 +99,9 @@ def sample_frames(
     types = torch.arange(8, device=target, dtype=torch.int64).reshape(2, 4) % type_count
     cell = None
     if periodic:
-        cell = torch.eye(3, device=target, dtype=positions.dtype).repeat(2, 1, 1)
+        precision = evaluate.frame_requirements.precision.get("cell")
+        cell_dtype = getattr(torch, precision) if precision else dtype
+        cell = torch.eye(3, device=target, dtype=cell_dtype).repeat(2, 1, 1)
         side = 2 * cutoff if cutoff is not None else 4.0
         cell *= side
         positions[1, 2, 0] = side / scale - 0.4

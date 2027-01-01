@@ -34,6 +34,7 @@ from tests.cases.compositions.long_range import (
     _compressible_config,
     _config,
     _fused_config,
+    _mesh_boundary_model,
     _perturbed_model,
 )
 from tests.cases.data.periodic import (
@@ -44,12 +45,52 @@ from tests.cases.model_inputs.dpa1 import (
 )
 from tests.python.deploy.entries.frames import (
     ENERGY,
+    declare_local_geometry,
     freeze_frames,
 )
 from tests.support.deployment.artifacts.responses import (
     assert_energy_response,
     energy_value,
 )
+
+
+@pytest.mark.cpu_ci
+def test_frozen_mesh_with_single_precision_positions(tmp_path: Path) -> None:
+    """Two cells indistinguishable in float32 select different FFT meshes."""
+    model = _mesh_boundary_model()
+    request = execution.Request(("energy", "force", "virial"))
+    target = execution.Target(torch.device("cpu"), geometry_dtype=torch.float32)
+    positions = torch.tensor([[1, 1, 1], [3, 1, 1]], dtype=torch.float32).repeat(
+        2, 1, 1
+    )
+    types = torch.tensor([[0, 1], [0, 1]])
+    cells = torch.diag_embed(
+        torch.tensor([[9, 8, 8], [9 + 2**-25, 8, 8]], dtype=torch.float64)
+    )
+    frames = AtomicFrames(positions, types, cell=cells, pbc=True)
+    rounded = AtomicFrames(positions, types, cell=cells.float(), pbc=True)
+    source = execution.bind(model, request, target)
+    expected = source(frames)
+    assert not torch.allclose(*expected["energy"].unbind())
+    torch.testing.assert_close(
+        source(rounded)["energy"], expected["energy"][:1].expand(2)
+    )
+    artifact = deploy.freeze(model, tmp_path / "mesh.pt2", entries=((request, target),))
+    with deploy.load(artifact.path, request=request, target=target) as frozen:
+        assert frozen.frame_requirements.precision == {
+            "positions": "float32",
+            "cell": "float64",
+        }
+        with pytest.raises(ValueError, match="cell requires float64"):
+            frozen(rounded)
+        actual = frozen(frames)
+        for key in request.outputs:
+            torch.testing.assert_close(actual[key], expected[key], rtol=1e-5, atol=1e-6)
+
+    local = declare_local_geometry(artifact.path)
+    with deploy.load(local, request=request, target=target) as frozen:
+        with pytest.raises(ValueError, match=r"Call signature|input signature"):
+            frozen(rounded)
 
 
 @pytest.mark.cpu_ci

@@ -241,13 +241,18 @@ class BatchViews:
         return rows if self.slots is None else rows.index_select(0, self.slots)
 
     def inputs(
-        self, precision: torch.dtype, *, periodic: bool, owned: int | None = None
+        self,
+        dtypes: tuple[torch.dtype, torch.dtype | None],
+        *,
+        owned: int | None = None,
     ) -> tuple[AtomicFrames, dict[str, torch.Tensor]]:
         """Construct a padded frame axis and directed CSR rows for all centers.
 
         Halo sources remain available when only the first owned rows
         supply centers. Invalid columns contribute neither sources nor shifts.
         """
+        precision, cell_dtype = dtypes
+        periodic = cell_dtype is not None
         types = self._pad(self.types, -1).reshape(self.frames, -1)
         conditions = self.conditions
         for name in ("spin", "aparam"):
@@ -257,7 +262,7 @@ class BatchViews:
         frames = AtomicFrames(
             positions=self._pad(self.positions).reshape(*types.shape, 3).to(precision),
             atom_types=types,
-            cell=self.cell.to(precision) if periodic else None,
+            cell=self.cell.to(cell_dtype) if periodic else None,
             pbc=periodic,
             conditions=conditions,
         )

@@ -49,9 +49,6 @@ from deepmd.dpmodel.neighbor.local.selection import (
 from deepmd.dpmodel.neighbor.local.sites import (
     bind_molecular_edges,
 )
-from deepmd.dpmodel.neighbor.topology.requirements import (
-    has_periodic_topology,
-)
 from deepmd.execution.search import method as graph_builder
 from deepmd.execution.search.dense import (
     build_bounded_graph,
@@ -450,9 +447,7 @@ def build_batch_graph(
         n_node = n_node.long()
     atomic = model.atomic_model
     if box is not None:
-        validate_cells(
-            box, reciprocal=has_periodic_topology(atomic.required_topologies())
-        )
+        validate_cells(box)
     if grid is not None:
         if not model.has_grid():
             raise ValueError("The model does not accept grid queries.")

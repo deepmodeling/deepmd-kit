@@ -61,6 +61,7 @@ Tensors frames(const Tensors& inputs,
           ? at::zeros({types.size(0), types.size(1), 3, 3}, positions.options())
           : at::Tensor{};
   const auto empty = at::empty({0}, at::kFloat);
+  const auto cells = periodic ? inputs[2].to(positions.scalar_type()) : empty;
   for (int64_t i = 0; i < types.size(0); ++i) {
     const auto rows = at::nonzero(valid[i]).flatten();
     const auto n = rows.numel();
@@ -70,7 +71,7 @@ Tensors frames(const Tensors& inputs,
     const auto local = types[i].index_select(0, rows);
     auto [index, delta, mask, offsets, order, source_offsets] =
         deepmd::neighbor_graph(positions[i].index_select(0, rows),
-                               periodic ? inputs[2][i] : empty, periodic,
+                               periodic ? cells[i] : empty, periodic,
                                geometry[2], at::kFloat);
     deepmd_dpa4c::Payload model{
         index,       mask,        empty,       offsets,     local,

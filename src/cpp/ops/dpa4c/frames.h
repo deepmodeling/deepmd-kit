@@ -4,7 +4,7 @@
 #include <ATen/core/Tensor.h>
 
 #include <algorithm>
-#include <functional>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -35,9 +35,12 @@ inline int64_t fitting_depth(const std::vector<at::Tensor>& state) {
   return state[17].numel() - 3;
 }
 
-// An empty function means that all launches depend only on input extents.
-// PME additionally requires the mesh dimensions of each physical cell.
-std::function<bool(const at::Tensor&)> prepare_cell(
-    const std::vector<at::Tensor>& state);
+// The installed charge projection has a single scalar output channel.
+struct ChargeMesh {
+  double spacing;
+  int64_t order;
+};
+
+std::optional<ChargeMesh> charge_mesh(const std::vector<at::Tensor>& state);
 
 }  // namespace deepmd_dpa4c

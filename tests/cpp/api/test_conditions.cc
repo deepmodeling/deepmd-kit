@@ -157,6 +157,12 @@ void periodic_sum(const std::string& stem) {
     auto call = water(boundary);
     call.neighbors = &neighbors;
     if (boundary == DP_PERIODIC) {
+      const float rounded[] = {13, 0, 0, 0.6f, 12.5f, 0, -0.4f, 0.8f, 13.5f};
+      DP_View narrow{rounded, lattice.layout};
+      narrow.layout.dtype = DP_FLOAT32;
+      narrow.layout.accessible_bytes = sizeof rounded;
+      call.frames.cell = &narrow;
+      reject(DP_INVALID_ARGUMENT, [&] { session.evaluate(call); });
       // Invertible, but too ill-conditioned for the reciprocal sum.
       const double flat[] = {13, 0, 0, 0, 13, 0, 13, 0, 1e-6};
       const DP_View thin{flat, lattice.layout};

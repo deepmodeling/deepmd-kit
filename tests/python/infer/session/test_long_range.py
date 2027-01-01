@@ -24,6 +24,7 @@ from deepmd.dpmodel import (
 from tests.cases.compositions.long_range import (
     _batch,
     _config,
+    _mesh_boundary_model,
 )
 from tests.cases.data.periodic import (
     _periodic_case,
@@ -108,3 +109,33 @@ def test_periodic_kernel_update_matches_reopened_frames(
         separate = session.predict(frames, outputs=OUTPUTS, batch_size=1)
     assert not np.allclose(original["energy"], separate["energy"])
     _compare(updated, separate)
+
+
+@pytest.mark.parametrize("skin", [0.0, 0.3])
+def test_low_precision_mesh_across_cell_change(
+    monkeypatch: pytest.MonkeyPatch, skin: float
+) -> None:
+    """One local geometry spans two physical meshes, even with shared candidates."""
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    model = _mesh_boundary_model()
+    positions = np.array([[1.0, 1, 1], [3.0, 1, 1]])
+    types = np.array([0, 1])
+    cell = np.diag([9.0, 8, 8])
+    frames = AtomicFrames(positions, types, pbc=True, cell=cell)
+    outputs = ("energy",)
+    with infer.open_session(model, device="cpu", neighbor_skin=skin) as session:
+        evaluate = session.prepare(outputs=outputs)
+        assert evaluate.geometry_dtypes(True) == (torch.float32, torch.float64)
+        small = session.predict(frames, outputs=outputs)["energy"].item()
+        # A length just above twice the spacing requires four points instead of two.
+        cell[0, 0] += 2**-25
+        large = session.predict(frames, outputs=outputs)["energy"].item()
+        assert abs(large - small) > 1e-6
+        for dtype, expected in ((torch.float32, small), (torch.float64, large)):
+            direct = AtomicFrames(
+                torch.tensor(positions, dtype=torch.float32),
+                torch.tensor(types),
+                pbc=True,
+                cell=torch.tensor(cell, dtype=dtype),
+            )
+            assert evaluate(direct)["energy"].item() == pytest.approx(expected)

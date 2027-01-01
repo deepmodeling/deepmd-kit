@@ -143,16 +143,16 @@ deepmd::Result HostFrame::evaluate(Model& model,
   const int64_t xyz[] = {n, 3}, box[] = {3, 3},
                 edges[] = {static_cast<int64_t>(sources.size()), 3};
   const int64_t row_count = owned + 1;
-  const auto dtype = model.entry->inputs[0].dtype;
   FrameInputs inputs;
-  inputs.positions = real_view(positions, positions32, dtype, 2, xyz);
+  inputs.positions = real_view(positions, positions32,
+                               model.input("positions")->dtype, 2, xyz);
   std::array<float, 9> cell32;
-  if (!domain->nonperiodic) {
-    if (dtype == DP_FLOAT32) {
+  if (const auto* box_spec = model.input("cell")) {
+    if (box_spec->dtype == DP_FLOAT32) {
       std::copy(cell.begin(), cell.end(), cell32.begin());
-      inputs.cell = array_view(cell32.data(), dtype, 2, box);
+      inputs.cell = array_view(cell32.data(), DP_FLOAT32, 2, box);
     } else {
-      inputs.cell = array_view(cell.data(), dtype, 2, box);
+      inputs.cell = array_view(cell.data(), DP_FLOAT64, 2, box);
     }
   }
   types.resize(rows.size());

@@ -20,6 +20,9 @@ from typing import (
 import array_api_compat
 import torch
 
+from deepmd.atomistic.cell import (
+    validate_cells,
+)
 from deepmd.dpmodel.composition.evaluation.model import (
     model_output_kind,
     model_uses_bounded_neighbors,
@@ -45,6 +48,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     grid_input_coordinates,
     topology_cell,
+)
+from deepmd.dpmodel.neighbor.topology.requirements import (
+    has_periodic_topology,
 )
 from deepmd.execution.binding.outputs import (
     evaluate_graph_outputs,
@@ -629,6 +635,11 @@ def forward_graph(
         raise ValueError("Grid density requires grid coordinates for each frame.")
     if grid is not None and neighbor_list is not None:
         raise ValueError("Grid queries do not accept an external neighbor_list.")
+    if box is not None and has_periodic_topology(
+        model.atomic_model.required_topologies()
+    ):
+        box = box.double()
+        validate_cells(box, reciprocal=True)
     call = GraphCall.from_model(
         model,
         request=request,

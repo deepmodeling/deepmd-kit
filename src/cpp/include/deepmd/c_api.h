@@ -135,7 +135,9 @@ typedef struct {
  * Equal-width frames require positions (F,S,3) in angstroms and atom_types
  * (S,) or (F,S) of type DP_INT32 or DP_INT64 in type_map order. Type -1
  * denotes padding in a complete frame. Its positions and atomic conditions
- * are ignored. Occupied positions must be finite.
+ * are ignored. Occupied positions must be finite. Positions and cell use
+ * their respective input dtypes in the selected entry. A reciprocal sum
+ * requires a DP_FLOAT64 cell even for DP_FLOAT32 positions.
  *
  * pbc has shape (F,3) with all flags matching the entry. Periodic entries
  * require cell (F,3,3), with lattice vectors as rows in angstroms. Use NULL

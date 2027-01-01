@@ -22,6 +22,7 @@ struct EntrySource {
 
 struct MeshLimits {
   double spacing;
+  int64_t order;
   int64_t channels;
 };
 

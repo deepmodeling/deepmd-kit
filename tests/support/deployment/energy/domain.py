@@ -2,7 +2,6 @@
 """Build a periodic harmonic pair program for MPI and simulator clients."""
 
 import argparse
-import json
 from pathlib import (
     Path,
 )
@@ -22,6 +21,9 @@ from torch.export import (
 from deepmd.deploy import manifest as declaration
 from deepmd.deploy import (
     package,
+)
+from deepmd.execution.compile.aoti import (
+    input_metadata,
 )
 from deepmd.execution.exchange.domain import (
     DomainProgram,
@@ -96,9 +98,10 @@ def _compile(device: str, inputs: tuple[declaration.TensorSpec, ...]) -> bytes:
         torch.tensor([2, 0, 3]),
         torch.zeros((3, 3), dtype=torch.int64),
     )
+    arguments = tuple(value.to(device) for value in example)
     graph = export(
         _HarmonicPairs(),
-        tuple(value.to(device) for value in example),
+        arguments,
         dynamic_shapes=(
             {1: slots},
             {1: slots},
@@ -116,9 +119,7 @@ def _compile(device: str, inputs: tuple[declaration.TensorSpec, ...]) -> bytes:
             graph,
             package_path=str(path),
             inductor_configs={
-                "aot_inductor.metadata": {
-                    "DEEPMD_INPUT_NAMES": json.dumps(names, separators=(",", ":"))
-                }
+                "aot_inductor.metadata": input_metadata(names, arguments)
             },
         )
         return path.read_bytes()

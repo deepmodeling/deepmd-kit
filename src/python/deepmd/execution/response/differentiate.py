@@ -33,6 +33,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.dpmodel.neighbor.topology.requirements import (
     has_periodic_topology,
 )
+from deepmd.execution.geometry.candidates import (
+    local_frames,
+)
 from deepmd.execution.response.curvature import (
     assemble_hessian,
     force_vjp,
@@ -78,7 +81,7 @@ def _prepare_frames(
     computation: Computation,
     *,
     geometry_dtype: torch.dtype | None = None,
-    packed: bool = False,
+    batch_graph: bool = False,
 ) -> AtomicFrames:
     """Expose one explicit frame axis and discard inactive coordinates before AD."""
     positions = frames.positions
@@ -88,17 +91,18 @@ def _prepare_frames(
         raise TypeError(f"Expected floating-point positions, got {positions.dtype}")
     if types.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"Expected integer atom types, got {types.dtype}")
+    reciprocal = has_periodic_topology(computation.topologies)
     if cell is not None:
         if cell.is_complex() or cell.dtype == torch.bool:
             raise TypeError(f"Expected a real cell, got {cell.dtype}")
-        if not cell.is_floating_point():
+        if reciprocal or not cell.is_floating_point():
             cell = cell.double()
     if computation.neighborhood is not None:
         assert geometry_dtype is not None
         positions = positions.to(geometry_dtype)
-        if cell is not None and not has_periodic_topology(computation.topologies):
+        if cell is not None and not reciprocal:
             cell = cell.to(positions.dtype)
-        if frames.slot_offsets is not None and not packed:
+        if frames.slot_offsets is not None and not batch_graph:
             raise ValueError("The selected neighborhood requires padded frames")
         if not isinstance(frames.pbc, bool):
             raise ValueError("Group fully periodic and open frames separately")
@@ -185,9 +189,6 @@ def _prepare_frames(
             is_fake,
         )
 
-        reciprocal = has_periodic_topology(computation.topologies)
-        if cell.dtype != positions.dtype and computation.neighborhood is not None:
-            validate_cells(cell.to(positions.dtype))
         if cell.is_cuda and not is_fake(cell):
             # Keep a single device reduction for the entire input, even on
             # a partition with zero atoms. Only ambiguous cells reach the host.
@@ -199,6 +200,13 @@ def _prepare_frames(
                 valid = None
         else:
             validate_cells(cell, reciprocal=reciprocal)
+        # The batch graph validates the local lattice at construction.
+        if (
+            not batch_graph
+            and computation.neighborhood is not None
+            and cell.dtype != positions.dtype
+        ):
+            validate_cells(cell.to(positions.dtype))
     if valid is not None:
         xp_check_all(
             valid,
@@ -213,13 +221,6 @@ def _prepare_frames(
     )
 
 
-def _local_frames(frames: AtomicFrames) -> AtomicFrames:
-    """Use the bound geometry precision for images and retain the physical cell."""
-    if frames.pbc and frames.cell.dtype != frames.positions.dtype:
-        return replace(frames, cell=frames.cell.to(frames.positions.dtype))
-    return frames
-
-
 def _neighborhood(
     computation: Computation,
     frames: AtomicFrames,
@@ -232,7 +233,7 @@ def _neighborhood(
     if computation.neighborhood is None:
         return ()
     if prepared is None:
-        graph, nodes, index = computation.neighborhood(_local_frames(frames))
+        graph, nodes, index = computation.neighborhood(local_frames(frames))
     else:
         graph, nodes, index = prepared
     if geometries is not None:
@@ -550,7 +551,10 @@ def evaluate(
                 f"Expected hvp_probe in {frames.positions.dtype}, got {probe.dtype}"
             )
         frames = _prepare_frames(
-            frames, computation, geometry_dtype=geometry_dtype, packed=plan is not None
+            frames,
+            computation,
+            geometry_dtype=geometry_dtype,
+            batch_graph=plan is not None,
         )
         positions = frames.positions
         rows = offsets = directions = displaced = None
@@ -620,7 +624,7 @@ def evaluate(
             )
 
             with torch.no_grad():
-                local = _local_frames(frames)
+                local = local_frames(frames)
                 prepared_batch = BatchGraph(*computation.neighborhood(local))
         program = frame_program or frame_response
         # A compiled source remains part of the tensor program's return.

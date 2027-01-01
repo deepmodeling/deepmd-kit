@@ -27,6 +27,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from tests.cases.compositions.long_range import (
+    _mesh_boundary_model,
+)
 from tests.cases.model_inputs.dpa4c import (
     _config,
 )
@@ -34,6 +37,37 @@ from tests.cases.reference.pt_expt.trained_dimer import (
     SOURCE,
     load_dimer,
 )
+
+
+def test_reciprocal_cell_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the original cell determines whether relative volume exceeds 1e-6."""
+    monkeypatch.setattr(env, "GLOBAL_PT_FLOAT_PRECISION", torch.float32)
+    model = _mesh_boundary_model()
+    evaluate = execution.bind(
+        model,
+        execution.Request(("energy",)),
+        execution.Target(torch.device("cpu")),
+        graph_method="dense",
+    )
+    assert evaluate.frame_requirements.precision["cell"] == "float64"
+    for sample in (sample_frames, verification_frames):
+        example = sample(evaluate, periodic=True)
+        assert example.positions.dtype == torch.float32
+        assert example.cell.dtype == torch.float64
+        assert sample(evaluate, periodic=False).cell is None
+
+    # The large face heights keep the local image count small. The two
+    # lattices round to the same invertible float32 cell below the threshold.
+    cell = torch.tensor(
+        [[1e7, 0, 0], [1e7, 10 + 2**-25, 0], [0, 0, 10]], dtype=torch.float64
+    )
+    positions = torch.tensor([[[1, 1, 1], [3, 1, 1]]], dtype=torch.float32)
+    types = torch.tensor([[0, 1]])
+    evaluate.prepare_graph(AtomicFrames(positions, types, pbc=True, cell=cell))
+    with pytest.raises(ValueError, match="nearly singular"):
+        evaluate.prepare_graph(
+            AtomicFrames(positions, types, pbc=True, cell=cell.float())
+        )
 
 
 def test_periodic_candidates() -> None:

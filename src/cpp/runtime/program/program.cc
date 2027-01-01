@@ -122,12 +122,13 @@ void read_method(const Json& method, FrameLimits& limits) {
              (target == source || target == "pme"),
          "Invalid periodic method.");
   if (target == "pme") {
-    verify(positive(method.at("spacing")) && extent(method.at("order")) >= 2,
+    const auto order = extent(method.at("order"));
+    verify(positive(method.at("spacing")) && order >= 2,
            "Invalid PME spacing or interpolation order.");
     verify(method.contains("channels") && extent(method.at("channels")) > 0,
            "Expected a positive PME channel count.");
-    limits.meshes.push_back(
-        {method.at("spacing").get<double>(), extent(method.at("channels"))});
+    limits.meshes.push_back({method.at("spacing").get<double>(), order,
+                             extent(method.at("channels"))});
     return;
   }
   verify(positive(method.at("k_max")), "Invalid wave-number cutoff.");
@@ -151,7 +152,7 @@ void read_method(const Json& method, FrameLimits& limits) {
 
 // The generated positional signature is fixed by the frame layout. Reject
 // swapped names or malformed axes before binding a shape-specialized runner.
-void check_inputs(const DP_EntryInfo& entry, bool magnetic) {
+void check_inputs(const DP_EntryInfo& entry, bool magnetic, bool reciprocal) {
   const auto dtype = entry.inputs[0].dtype;
   verify(dtype == DP_FLOAT32 || dtype == DP_FLOAT64,
          "Expected floating-point positions.");
@@ -168,7 +169,7 @@ void check_inputs(const DP_EntryInfo& entry, bool magnetic) {
   expect("positions", dtype, "Å", {"atom", "xyz"});
   expect("atom_types", DP_INT64, "1", {"atom"});
   if (entry.boundary == DP_PERIODIC) {
-    expect("cell", dtype, "Å", {"xyz", "xyz"});
+    expect("cell", reciprocal ? DP_FLOAT64 : dtype, "Å", {"xyz", "xyz"});
   }
   bool ranked = false;
   if (entry.layout != DP_PADDED) {
@@ -595,7 +596,7 @@ struct Archive {
     entry.slot_min = entry.slot_count ? entry.slot_count : (domain ? 0 : 1);
     entry.inputs = definitions(field.at("inputs"), true).data();
     entry.input_count = field.at("inputs").size();
-    check_inputs(entry, magnetic);
+    check_inputs(entry, magnetic, range.reciprocal());
     if (field.contains("operator")) {
       const auto arguments = 2u + (entry.boundary == DP_PERIODIC) +
                              3u * (entry.layout == DP_CANDIDATES);

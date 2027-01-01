@@ -304,11 +304,7 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
                 vectors=False,
                 charge_input=False,
             )
-            if (
-                isinstance(readout, str)
-                or evaluate.target.layout != "padded"
-                or (field.periodic and field.k_grid_mode != "pme")
-            ):
+            if isinstance(readout, str):
                 return bound
             charge = fitting_layout(field.charge_net, gated=False)
             if not isinstance(charge, FittingLayout):

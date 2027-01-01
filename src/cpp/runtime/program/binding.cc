@@ -8,6 +8,7 @@
 #ifdef DEEPMD_TORCH_HAS_CUDA
 #include <ATen/cuda/CUDAContext.h>
 
+#include "device/nv/long_range/mesh/replay.h"
 #include "dpa4c/frames.h"
 #endif
 
@@ -58,18 +59,32 @@ std::vector<std::string> output_names(const DP_EntryInfo& entry) {
   return expected;
 }
 
+const char* input_dtype(int32_t dtype) {
+  switch (dtype) {
+    case DP_FLOAT32:
+      return "float32";
+    case DP_FLOAT64:
+      return "float64";
+    case DP_INT64:
+      return "int64";
+    default:
+      throw Failure(DP_INVALID_PROGRAM, "Unknown AOTInductor input dtype.");
+  }
+}
+
 void check_signature(Loader& runner, const DP_EntryInfo& entry) {
-  std::vector<std::string> names;
+  auto arguments = Json::array();
   for (size_t i = 0; i < entry.input_count; ++i) {
-    if (!entry.inputs[i].fixed_values) {
-      names.emplace_back(entry.inputs[i].name);
+    const auto& slot = entry.inputs[i];
+    if (!slot.fixed_values) {
+      arguments.push_back(Json::array({slot.name, input_dtype(slot.dtype)}));
     }
   }
   const auto metadata = runner.get_metadata();
-  const auto signature = metadata.find("DEEPMD_INPUT_NAMES");
+  const auto signature = metadata.find("DEEPMD_INPUT_SIGNATURE");
   verify(signature != metadata.end() &&
-             Json::parse(signature->second, nullptr, false) == names,
-         "AOTInductor input names disagree with the entry.");
+             Json::parse(signature->second, nullptr, false) == arguments,
+         "AOTInductor input signature disagrees with the entry.");
   const auto spec = runner.get_call_spec();
   const auto inputs = Json::parse(spec.at(0)).at(1).at("children_spec");
   const auto outputs = Json::parse(spec.at(1)).at(1);
@@ -77,7 +92,7 @@ void check_signature(Loader& runner, const DP_EntryInfo& entry) {
   const auto leaf = [](const Json& item) {
     return item.at("type").is_null() && item.at("children_spec").empty();
   };
-  verify(inputs.size() == 2 && args.size() == names.size() &&
+  verify(inputs.size() == 2 && args.size() == arguments.size() &&
              std::all_of(args.begin(), args.end(), leaf) &&
              inputs.at(1).at("children_spec").empty(),
          "AOTInductor input count disagrees with the entry.");
@@ -88,6 +103,33 @@ void check_signature(Loader& runner, const DP_EntryInfo& entry) {
              std::all_of(values.begin(), values.end(), leaf),
          "AOTInductor outputs disagree with the entry.");
 }
+
+#ifdef DEEPMD_TORCH_HAS_CUDA
+void bind_cuda_frames(Runner& runner,
+                      const DP_EntryInfo& entry,
+                      const FrameLimits& limits,
+                      const Tensors& state) {
+  // Whole-frame search can require a host decision before allocation.
+  runner.replayable = entry.layout == DP_CANDIDATES;
+  if (entry.boundary == DP_OPEN) {
+    return;
+  }
+  const auto mesh = deepmd_dpa4c::charge_mesh(state);
+  if (!mesh) {
+    verify(!limits.reciprocal(), "DPA4C frames require local geometry.");
+    return;
+  }
+  verify(limits.waves.empty() && limits.meshes.size() == 1 &&
+             limits.meshes[0].spacing == mesh->spacing &&
+             limits.meshes[0].order == mesh->order &&
+             limits.meshes[0].channels == 1,
+         "DPA4C periodic method disagrees with the entry.");
+  if (runner.replayable) {
+    runner.prepare_cell =
+        long_range::pme::charge_meshes(mesh->spacing, mesh->order);
+  }
+}
+#endif
 
 }  // namespace
 
@@ -140,16 +182,17 @@ Runner bind(const DP_Program& program,
                   .typed<Tensors(const Tensors&, const Tensors&,
                                  const std::vector<std::string>&)>();
     auto state = program.constants(entry, device_index);
-#ifdef DEEPMD_TORCH_HAS_CUDA
-    // Candidate kernels resolve live lengths on device. Whole-frame search
-    // can require a host decision before allocating edge arrays.
-    if (entry.layout == DP_CANDIDATES && source.operation == "dpa4c_frames") {
-      runner.replayable = true;
-      if (entry.boundary == DP_PERIODIC) {
-        runner.prepare_cell = deepmd_dpa4c::prepare_cell(state);
+    if (source.operation == "dpa4c_frames") {
+      if (entry.device_kind == DP_CPU) {
+        verify(!limits.reciprocal(),
+               "CPU DPA4C frames require local geometry.");
       }
-    }
+#ifdef DEEPMD_TORCH_HAS_CUDA
+      if (entry.device_kind == DP_CUDA) {
+        bind_cuda_frames(runner, entry, limits, state);
+      }
 #endif
+    }
     runner.installed = [op, key, state = std::move(state),
                         names = output_names(entry)](const Tensors& arguments) {
       return op.redispatch(c10::DispatchKeySet(key), arguments, state, names);

@@ -38,30 +38,37 @@ def _invalid_programs(program: Path, directory: Path) -> list[Path]:
                 archive.writestr(name, json.dumps(declaration))
         return path
 
-    def secondary(declaration: dict) -> dict:
+    def padded(declaration: dict, boundary: str) -> dict:
         return next(
             entry
             for entry in declaration["entries"]
             if entry["device"] == "cpu"
             and entry["layout"] == "padded"
-            and entry["boundary"] == "open"
+            and entry["boundary"] == boundary
         )
 
     # Swapping whole output definitions keeps the declaration consistent
     # while disagreeing with the order returned by the actual runner.
     mismatch = deepcopy(original)
-    outputs = secondary(mismatch)["outputs"]
+    outputs = padded(mismatch, "open")["outputs"]
     outputs[0], outputs[1] = outputs[1], outputs[0]
+    wrong_dtype = deepcopy(original)
+    padded(wrong_dtype, "open")["inputs"][0]["dtype"] = "float32"
     incomplete = deepcopy(original)
-    del secondary(incomplete)["inputs"][0]["axes"]
+    del padded(incomplete, "open")["inputs"][0]["axes"]
+    # Only reciprocal programs can pair float32 positions with a float64 cell.
+    mixed = deepcopy(original)
+    padded(mixed, "periodic")["inputs"][0]["dtype"] = "float32"
     unbounded = deepcopy(original)
     unbounded["entries"][0]["inputs"].append(
         {"name": "charge_spin", "dtype": "int64", "axes": [2], "unit": "1"}
     )
     return [
         write("wrong-output-order", mismatch),
+        write("wrong-input-dtype", wrong_dtype),
         write("no-manifest", None),
         write("no-axes", incomplete),
+        write("mixed-local-geometry", mixed),
         write("no-index-ranges", unbounded),
         write("no-spin-input", dict(original, spin_scheme="native")),
         write(

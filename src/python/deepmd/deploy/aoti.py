@@ -64,8 +64,8 @@ def load_program(
     inputs, outputs = map(treespec_loads, loader.get_call_spec())
     result = outputs.unflatten(range(outputs.num_leaves))
     if (
-        json.loads(metadata.get("DEEPMD_INPUT_NAMES", "null"))
-        != [slot.name for slot in entry.arguments]
+        json.loads(metadata.get("DEEPMD_INPUT_SIGNATURE", "null"))
+        != [[slot.name, slot.dtype] for slot in entry.arguments]
         or inputs.unflatten(range(inputs.num_leaves))
         != (tuple(range(len(entry.arguments))), {})
         or not isinstance(result, dict)

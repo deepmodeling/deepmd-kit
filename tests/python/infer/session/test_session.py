@@ -463,10 +463,12 @@ def test_prediction_precision_is_bound_when_opened(
         assert infer.prediction_precision("cpu").dtype == torch.float64
         assert session.device == settings.device
         names = ("descriptor",)
-        assert session.prepare(outputs=names).geometry_dtype(False) == torch.float32
+        prepared = session.prepare(outputs=names)
+        assert prepared.geometry_dtypes(False) == (torch.float32, None)
+        assert prepared.geometry_dtypes(True) == (torch.float32, torch.float32)
         single = execution.Target(session.device, geometry_dtype=torch.float32)
         bound = session.prepare(outputs=names, target=single)
-        assert bound.geometry_dtype(False) == settings.dtype
+        assert bound.geometry_dtypes(False) == (settings.dtype, None)
         double = execution.Target(session.device, geometry_dtype=torch.float64)
         with pytest.raises(ValueError, match=r"float32.*float64"):
             session.prepare(outputs=names, target=double)
@@ -484,6 +486,8 @@ def test_deployment_geometry_per_request_and_boundary(
 
     def entry(name: str, periodic: bool, dtype: str) -> manifest.Entry:
         outputs = (manifest.TensorSpec("energy", dtype, (), "eV"),)
+        if name == "mixed":
+            outputs = (manifest.TensorSpec("virial", "float64", ("xyz", "xyz"), "eV"),)
         if name == "double":
             outputs += (manifest.TensorSpec("force", dtype, ("atom", "xyz"), "eV/Å"),)
         return manifest.Entry(
@@ -494,7 +498,9 @@ def test_deployment_geometry_per_request_and_boundary(
             frame_count=0,
             slot_count=0,
             edge_count=0 if reuse else None,
-            inputs=manifest.frame_inputs(dtype, periodic=periodic, candidates=reuse),
+            inputs=manifest.frame_inputs(
+                dtype, periodic=periodic, cell_dtype="float64", candidates=reuse
+            ),
             outputs=outputs,
             program=f"data/deepmd/programs/{name}.pt2",
             size=1,
@@ -505,10 +511,12 @@ def test_deployment_geometry_per_request_and_boundary(
         entry("periodic", True, "float64"),
         entry("single", False, "float32"),
         entry("double", False, "float64"),
+        entry("mixed", True, "float32"),
     )
     path = tmp_path / "mixed.pt2"
-    info = manifest.Manifest("mixed", None, ("H",), 2.0, entries)
-    package.write(path, info, (b"P", b"S", b"D"))
+    method = {"source": "ragged", "method": "ragged", "k_max": 1.0}
+    info = manifest.Manifest("mixed", None, ("H",), 2.0, entries, periodic=(method,))
+    package.write(path, info, (b"P", b"S", b"D", b"M"))
     cpu = torch.device("cpu")
     names = ("energy",)
     with (
@@ -525,15 +533,15 @@ def test_deployment_geometry_per_request_and_boundary(
         assert session.precision is None
         default = session.prepare(outputs=names)
         assert default.frame_requirements.precision["positions"] == "float64"
-        assert default.geometry_dtype(False) == torch.float32
-        assert default.geometry_dtype(True) == torch.float64
+        assert default.geometry_dtypes(False) == (torch.float32, None)
+        assert default.geometry_dtypes(True) == (torch.float64, torch.float64)
         double = execution.Target(cpu, geometry_dtype=torch.float64)
         explicit = session.prepare(outputs=names, target=double)
         assert session.prepare(outputs=names) is default
-        assert explicit.geometry_dtype(False) == torch.float64
+        assert explicit.geometry_dtypes(False) == (torch.float64, None)
         single = execution.Target(cpu, geometry_dtype=torch.float32)
         with pytest.raises(ValueError, match="boundary"):
-            session.prepare(outputs=names, target=single).geometry_dtype(True)
+            session.prepare(outputs=names, target=single).geometry_dtypes(True)
         joint = ("energy", "force")
         with pytest.raises(ValueError, match="float32"):
             session.prepare(outputs=joint, target=single)
@@ -553,3 +561,17 @@ def test_deployment_geometry_per_request_and_boundary(
         )
         result = session.predict(frames, outputs=names)
         np.testing.assert_array_equal(result["energy"], [1, value])
+
+        pinned.bindings["mixed", cpu] = lambda pos, types, cell, *args: {"virial": cell}
+        mixed = session.prepare(outputs=("virial",))
+        assert mixed.geometry_dtypes(True) == (torch.float32, torch.float64)
+        cell = np.diag([9 + 2**-25, 8, 8])
+        host = AtomicFrames(x.numpy(), [0], cell=cell, pbc=True)
+        predicted = session.predict(host, outputs=("virial",))
+        np.testing.assert_array_equal(predicted["virial"][0], cell)
+        for dtype in (torch.float32, torch.float64):
+            box = torch.tensor(cell, dtype=dtype)
+            tensors = AtomicFrames(x.float(), direct.atom_types, cell=box, pbc=True)
+            torch.testing.assert_close(
+                mixed(tensors)["virial"][0], box.double(), atol=0, rtol=0
+            )

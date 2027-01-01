@@ -83,6 +83,8 @@ def test_delayed_read_after_replacement(tmp_path: Path) -> None:
         ("target", "single|one device"),
         ("output", "Inconsistent definitions"),
         ("geometry", "frame signature"),
+        ("narrow_mesh_cell", "frame signature"),
+        ("wide_local_cell", "frame signature"),
         ("pme", "Invalid PME"),
         ("channels", "Invalid PME"),
         ("fixed", "int64 address"),
@@ -100,6 +102,22 @@ def test_reject_malformed_declaration(tmp_path: Path, change: str, error: str) -
         second = replace(second, outputs=(replace(second.outputs[0], axes=("atom",)),))
     if change == "geometry":
         second = replace(second, inputs=second.inputs[::-1])
+    if change in ("narrow_mesh_cell", "wide_local_cell"):
+        inputs = declaration.frame_inputs(
+            "float32",
+            periodic=True,
+            cell_dtype="float32" if change == "narrow_mesh_cell" else "float64",
+        )
+        second = replace(second, boundary="periodic", inputs=inputs)
+        if change == "narrow_mesh_cell":
+            method = {
+                "source": "pme",
+                "method": "pme",
+                "spacing": 1.0,
+                "order": 4,
+                "channels": 1,
+            }
+            manifest = replace(manifest, periodic=(method,))
     if change in ("pme", "channels"):
         method = {"source": "fixed", "method": "pme", "spacing": 1.0, "order": 4}
         if change == "pme":

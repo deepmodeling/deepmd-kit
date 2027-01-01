@@ -62,6 +62,9 @@ from deepmd.integrations.nvalchemi import (
     DeePMDModelWrapper,
 )
 from tests.cases.compositions.long_range import _config as long_range_config
+from tests.cases.compositions.long_range import (
+    _mesh_boundary_model,
+)
 from tests.cases.model_inputs.dpa1 import (
     SMALL_DPA1_CONFIG,
 )
@@ -149,6 +152,25 @@ def _compare(model: DeePMDModelWrapper, batch: Batch, reference: infer.Session) 
             pred["forces"][lo:hi].cpu(), expected["force"][0], atol=3e-5
         )
         np.testing.assert_allclose(pred["stress"][i].cpu(), stress, atol=1e-7)
+
+
+@pytest.mark.native_ci
+def test_matrix_preserves_mesh_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two frames with identical FP32 geometry use different reciprocal meshes."""
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    with DeePMDModelWrapper(_mesh_boundary_model(), device="cpu") as model:
+        samples = []
+        for length in (9.0, 9.0 + 2**-25):
+            atoms = Atoms(
+                "OH", positions=[[1, 1, 1], [3, 1, 1]], cell=[length, 8, 8], pbc=True
+            )
+            samples.append(
+                AtomicData.from_atoms(atoms, device=model.device, dtype=torch.float64)
+            )
+        batch = Batch.from_data_list(samples)
+        compute_neighbors(batch, config=model.model_config.neighbor_config)
+        energy = model(batch)["energy"]
+        assert abs(energy[1] - energy[0]).item() > 1e-6
 
 
 @pytest.mark.native_ci

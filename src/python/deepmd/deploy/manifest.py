@@ -72,7 +72,12 @@ class TensorSpec:
 
 
 def frame_inputs(
-    dtype: str, *, periodic: bool, candidates: bool = False, stable_ids: bool = False
+    dtype: str,
+    *,
+    periodic: bool,
+    cell_dtype: str | None = None,
+    candidates: bool = False,
+    stable_ids: bool = False,
 ) -> tuple[TensorSpec, ...]:
     """Define whole-frame argument order for both generation and validation."""
     inputs = [
@@ -80,7 +85,7 @@ def frame_inputs(
         TensorSpec("atom_types", "int64", ("atom",), "1"),
     ]
     if periodic:
-        inputs.append(TensorSpec("cell", dtype, ("xyz", "xyz"), "Å"))
+        inputs.append(TensorSpec("cell", cell_dtype or dtype, ("xyz", "xyz"), "Å"))
     if candidates:
         inputs.extend(
             TensorSpec(name, "int64", spec.axes, spec.unit)
@@ -395,7 +400,7 @@ def _constant(item: dict, members: dict[str, int]) -> Constant:
     return Constant(member, dtype, tuple(shape), item["device"])
 
 
-def _entry(record: dict, members: dict[str, int]) -> Entry:
+def _entry(record: dict, members: dict[str, int], *, reciprocal: bool) -> Entry:
     _check_fields(record, Entry)
     for key in ("inputs", "outputs"):
         record[key] = _slots(record[key])
@@ -482,6 +487,7 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
     signature = frame_inputs(
         dtype,
         periodic=entry.boundary == "periodic",
+        cell_dtype="float64" if reciprocal else dtype,
         candidates=entry.layout in ("candidates", "domain"),
         stable_ids=any(slot.name == "stable_ids" for slot in entry.inputs),
     )
@@ -601,7 +607,16 @@ def decode(data: bytes, members: dict[str, int]) -> Manifest:
         raise ValueError("Invalid task, type map, cutoff or deployment identity")
     if not isinstance(record["entries"], list) or not record["entries"]:
         raise ValueError("Expected at least one deployment entry")
-    entries = tuple(_entry(entry, members) for entry in record["entries"])
+    periodic = record.get("periodic", [])
+    if not isinstance(periodic, list) or not all(
+        isinstance(item, dict) for item in periodic
+    ):
+        raise ValueError("Invalid periodic methods")
+    for method in periodic:
+        _check_method(method)
+    entries = tuple(
+        _entry(entry, members, reciprocal=bool(periodic)) for entry in record["entries"]
+    )
     if len({entry.entry_id for entry in entries}) != len(entries):
         raise ValueError("Duplicate deployment entry id")
     if len({entry.device for entry in entries}) != 1:
@@ -663,13 +678,6 @@ def decode(data: bytes, members: dict[str, int]) -> Manifest:
             raise ValueError(
                 "Compressed charge state does not match the program inputs"
             )
-    periodic = record.get("periodic", [])
-    if not isinstance(periodic, list) or not all(
-        isinstance(item, dict) for item in periodic
-    ):
-        raise ValueError("Invalid periodic methods")
-    for method in periodic:
-        _check_method(method)
     spin = record.get("spin_scheme")
     scale = record.get("virtual_scale")
     if (

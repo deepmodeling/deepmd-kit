@@ -104,6 +104,18 @@ def _set_constant_charges(atomic: torch.nn.Module, charges: np.ndarray) -> None:
         bias.copy_(bias.new_tensor(charges))
 
 
+def _mesh_boundary_model() -> torch.nn.Module:
+    """Isolate the PME energy jump as one lattice length exceeds 9 Å."""
+    config = _config()
+    config["type_map"] = ["O", "H"]
+    config["long_range"].update(
+        periodic=True, k_grid_mode="pme", pme_spacing=4.5, pme_order=2
+    )
+    model = build(config).cpu().eval()
+    _set_constant_charges(model.atomic_model, np.array([[1.0], [-1.0]]))
+    return model
+
+
 def _vacuum_model() -> torch.nn.Module:
     config = _config("les", constraint={"source": "charge_spin"})
     config["type_map"] = ["O", "H"]

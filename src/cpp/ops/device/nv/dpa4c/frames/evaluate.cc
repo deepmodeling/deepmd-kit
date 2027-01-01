@@ -7,7 +7,6 @@
 #include <string_view>
 
 #include "device/nv/graph/neighbors/frame_graph.h"
-#include "device/nv/long_range/mesh/replay.h"
 #include "device/nv/registration/operators.h"
 #include "dpa4c/frames.h"
 #include "energy_force.h"
@@ -194,13 +193,16 @@ Tensors frames(const Tensors& inputs,
   const double cutoff = state[16].const_data_ptr<double>()[2];
   const bool atomic = tally == Tally::Atomic;
   const auto cell = count == 3 || count == 6 ? inputs[2] : at::Tensor{};
-  const bool host_cell = cell.defined() && cell.is_cpu();
+  const bool convert_cell =
+      cell.defined() &&
+      (cell.is_cpu() || cell.scalar_type() != positions.scalar_type());
   Tensors geometry;
-  if (magnetic || host_cell) {
+  if (magnetic || convert_cell) {
     geometry.assign(inputs.begin(), inputs.begin() + count);
-    if (host_cell) {
-      // Short-range image displacements and the mesh read the same cell.
-      geometry[2] = cell.to(positions.device(), at::kDouble, true);
+    if (convert_cell) {
+      // Only local image selection uses the coordinate precision. The mesh
+      // reads the original cell, including during CUDA graph replay.
+      geometry[2] = cell.to(positions.device(), positions.scalar_type(), true);
     }
   }
   const auto& frames = geometry.empty() ? inputs : geometry;
@@ -213,14 +215,13 @@ Tensors frames(const Tensors& inputs,
 
 }  // namespace
 
-std::function<bool(const at::Tensor&)> prepare_cell(const Tensors& state) {
+std::optional<ChargeMesh> charge_mesh(const Tensors& state) {
   const auto field = charge_field(state);
   if (field == state.end() || !field[0].const_data_ptr<int64_t>()[0]) {
     return {};
   }
-  return deepmd::long_range::pme::charge_meshes(
-      field[1].const_data_ptr<double>()[1],
-      field[0].const_data_ptr<int64_t>()[3]);
+  return ChargeMesh{field[1].const_data_ptr<double>()[1],
+                    field[0].const_data_ptr<int64_t>()[3]};
 }
 
 void register_cuda_frames(torch::Library& cuda) {

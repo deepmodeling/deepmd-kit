@@ -351,7 +351,7 @@ def evaluate(
     if program is None:
         return {}
     frames, candidates = batch.inputs(
-        program.geometry_dtype(periodic), periodic=periodic, owned=ctx.n_owned
+        program.geometry_dtypes(periodic), owned=ctx.n_owned
     )
     result = program(frames, partition=partition, **candidates)
     # Finish the host conversion on every rank before DomainParallel can

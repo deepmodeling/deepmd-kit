@@ -36,10 +36,16 @@ from weakref import (
     WeakSet,
 )
 
+import numpy as np
+
 from deepmd import (
     execution,
 )
+from deepmd.atomistic.cell import (
+    validate_cells,
+)
 from deepmd.atomistic.quantities import (
+    Array,
     ModelOutputs,
     Prediction,
     QuantitySpec,
@@ -183,19 +189,43 @@ class Prepared:
         """Evaluate device tensors without transferring or splitting the frames."""
         return self._run(frames, None, **inputs)
 
-    def geometry_dtype(self, periodic: bool) -> torch.dtype:
-        """Return the coordinate and cell dtype for this request and boundary."""
+    def geometry_dtypes(self, periodic: bool) -> tuple[torch.dtype, torch.dtype | None]:
+        """Return the position and physical cell dtypes, omitting open cells."""
         session = self._session
         session._require_open()
         if session.deployed:
-            return getattr(torch, self._evaluate.entry(periodic).inputs[0].dtype)
-        assert session.precision is not None
-        return session.precision
+            slots = self._evaluate.entry(periodic).inputs
+            positions = getattr(torch, slots[0].dtype)
+            cell = getattr(torch, slots[2].dtype) if periodic else None
+            return positions, cell
+        positions = session.precision
+        assert positions is not None
+        if not isinstance(periodic, bool):
+            raise ValueError("Group fully periodic and open frames separately")
+        if not periodic:
+            return positions, None
+        precision = self._evaluate.frame_requirements.precision.get("cell")
+        return positions, positions if precision is None else getattr(torch, precision)
 
-    def _check_geometry(self, frames: AtomicFrames) -> None:
+    def _validate_search_cell(self, cell: Array) -> None:
+        """Reject ill-conditioned reciprocal cells before enumerating images."""
+        if self._session.deployed:
+            reciprocal = bool(self._session._source.info.periodic)
+        else:
+            from deepmd.dpmodel.neighbor.topology.requirements import (
+                has_periodic_topology,
+            )
+
+            reciprocal = has_periodic_topology(self._evaluate.computation.topologies)
+        if reciprocal:
+            if isinstance(cell, np.ndarray):
+                cell = cell.astype(np.float64, copy=False)
+            validate_cells(cell, reciprocal=True)
+
+    def _check_geometry(self, frames: AtomicFrames) -> AtomicFrames:
         session = self._session
-        dtype = self.geometry_dtype(frames.pbc)
-        for name in ("positions", "cell"):
+        positions, cell = self.geometry_dtypes(frames.pbc)
+        for name, dtype in (("positions", positions), ("cell", cell or positions)):
             value = getattr(frames, name)
             if value is None:
                 continue
@@ -203,18 +233,29 @@ class Prepared:
                 raise TypeError(
                     f"Expected a tensor for {name}. Use predict for arrays."
                 )
-            if value.device != session.device or value.dtype != dtype:
-                raise ValueError(
-                    f"Expected {name} with {dtype} on {session.device}, "
-                    f"got {value.dtype} on {value.device}"
-                )
+            if value.device == session.device and value.dtype == dtype:
+                continue
+            # A caller may supply its original FP32 cell with FP32 positions.
+            # Promote only the physical cell when the binding requires FP64.
+            if (
+                name == "cell"
+                and value.device == session.device
+                and value.dtype == positions == torch.float32
+                and dtype == torch.float64
+            ):
+                return replace(frames, cell=value.double())
+            raise ValueError(
+                f"Expected {name} with {dtype} on {session.device}, "
+                f"got {value.dtype} on {value.device}"
+            )
+        return frames
 
     def _run(
         self, frames: AtomicFrames, host: AtomicFrames | None, **inputs: Any
     ) -> Result:
         session = self._session
         if host is None:
-            self._check_geometry(frames)
+            frames = self._check_geometry(frames)
             if frames.conditions:
                 requirements = self._evaluate.frame_requirements
                 session._check_conditions(frames, requirements)
@@ -233,6 +274,9 @@ class Prepared:
                     if session.deployed
                     else self._evaluate.computation.site_offsets
                 )
+                if frames.pbc:
+                    cell = frames.cell if host is None else host.cell
+                    self._validate_search_cell(cell)
                 rows = session._neighbors.candidates(frames, host, offsets)
                 inputs.update(offsets=rows[0], source=rows[1], image_shifts=rows[2])
             result = self._evaluate(frames, **inputs)
@@ -247,12 +291,11 @@ def _point_blocks(
     conditions = dict(frames.conditions)
     grid = conditions.pop("grid").values.reshape(frames.nframes, -1, 3)
     session = evaluate._session
-    dtype = evaluate.geometry_dtype(periodic)
+    dtypes = evaluate.geometry_dtypes(periodic)
     atoms = device_frames(
         replace(frames, conditions=conditions, point_offsets=None),
-        periodic,
         session.device,
-        dtype,
+        dtypes,
         evaluate.frame_requirements.conditions,
     )
 
@@ -260,7 +303,7 @@ def _point_blocks(
         points = host_tensor(
             grid[:, start : start + size],
             device=session.device,
-            dtype=dtype,
+            dtype=dtypes[0],
         )
         inputs = replace(atoms, conditions={**atoms.conditions, "grid": points})
         return size, evaluate(inputs)
@@ -306,7 +349,7 @@ class Session:
     or changing the model definition, device or element order.
 
     For deployments with multiple coordinate dtypes, ``precision`` is None.
-    Use ``Prepared.geometry_dtype(periodic)`` for a bound request.
+    Use ``Prepared.geometry_dtypes(periodic)`` for the position and cell dtypes.
     """
 
     selection: TaskSelection | None
@@ -588,9 +631,9 @@ class Session:
                 )
             requests.append(group)
             remaining = tuple(name for name in remaining if name not in group)
-        if self.precision is None and len(requests) > 1:
+        if len(requests) > 1:
             dtypes = {
-                self.prepare(outputs=group).geometry_dtype(periodic)
+                self.prepare(outputs=group).geometry_dtypes(periodic)
                 for group in requests
             }
             if len(dtypes) > 1:
@@ -671,7 +714,7 @@ class Session:
                     adaptive=batch_size == "auto" and count == 1,
                 )
             inputs = device_frames(
-                selected, periodic, self.device, dtype, requirements.conditions
+                selected, self.device, dtypes, requirements.conditions
             )
             return count, evaluate._run(inputs, selected)
 
@@ -679,7 +722,7 @@ class Session:
             evaluate._batch_size = AutoBatchSize(device=self.device, silent=True)
         start = 0
         for end, width, periodic in groups(frames):
-            dtype = evaluate.geometry_dtype(periodic)
+            dtypes = evaluate.geometry_dtypes(periodic)
             if outputs and any(
                 self.output_specs[name].axes.count("atom") == 2 for name in outputs
             ):

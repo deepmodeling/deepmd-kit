@@ -522,6 +522,17 @@ def _dependencies(graph: torch.fx.GraphModule, evaluate: Evaluator) -> tuple[str
     return tuple(operators)
 
 
+def input_metadata(
+    names: tuple[str, ...], inputs: tuple[torch.Tensor, ...]
+) -> dict[str, str]:
+    """Record the ordered tensor arguments supplied to export."""
+    signature = [
+        (name, str(value.dtype).removeprefix("torch."))
+        for name, value in zip(names, inputs, strict=True)
+    ]
+    return {"DEEPMD_INPUT_SIGNATURE": json.dumps(signature, separators=(",", ":"))}
+
+
 def compile_program(
     calculate: Callable[..., dict[str, torch.Tensor]],
     inputs: tuple[torch.Tensor, ...],
@@ -568,9 +579,7 @@ def compile_program(
         )
     operators = _dependencies(exported.graph_module, evaluate)
     options = configure_inductor(aoti=True)
-    options["aot_inductor.metadata"] = {
-        "DEEPMD_INPUT_NAMES": json.dumps(input_names, separators=(",", ":"))
-    }
+    options["aot_inductor.metadata"] = input_metadata(input_names, inputs)
     # The uniform frame width is a symbolic fill value. Inductor's cumsum
     # rewrite assumes the fill is a literal when forming the frame offsets.
     options["pattern_matcher"] = False

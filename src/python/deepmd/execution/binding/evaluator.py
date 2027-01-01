@@ -148,8 +148,10 @@ class Evaluator:
             PreparedGraph,
             build_batch_graph,
         )
+        from deepmd.execution.geometry.candidates import (
+            local_frames,
+        )
         from deepmd.execution.response.differentiate import (
-            _local_frames,
             _prepare_frames,
         )
 
@@ -161,9 +163,9 @@ class Evaluator:
                 frames,
                 self.computation,
                 geometry_dtype=self.target.geometry_dtype,
-                packed=self.plan is not None,
+                batch_graph=self.plan is not None,
             )
-            frames = _local_frames(frames)
+            frames = local_frames(frames)
             if self.plan is None:
                 batch = BatchGraph(*self.computation.neighborhood(frames))
                 return PreparedGraph.capture(self, original, batch)

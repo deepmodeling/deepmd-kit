@@ -277,6 +277,9 @@ def _entry(
         inputs=frame_inputs(
             str(frames.positions.dtype).removeprefix("torch."),
             periodic=frames.pbc,
+            cell_dtype=str(frames.cell.dtype).removeprefix("torch.")
+            if frames.pbc
+            else None,
             candidates=bool(program.neighbors),
             stable_ids=len(program.neighbors) == 4,
         )

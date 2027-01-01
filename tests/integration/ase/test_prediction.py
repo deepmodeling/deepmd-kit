@@ -22,6 +22,9 @@ from deepmd.atomistic.frames import (
 from deepmd.integrations.ase import (
     DP,
 )
+from tests.cases.compositions.long_range import (
+    _mesh_boundary_model,
+)
 from tests.cases.data.paths import (
     REFERENCE,
 )
@@ -84,3 +87,20 @@ def test_explicit_neighbor_list() -> None:
             atoms.calc = calc
             np.testing.assert_allclose(atoms.get_forces(), expected, atol=1e-10)
         assert neighbors.nupdates == 2
+
+
+def test_ase_candidates_preserve_mesh_cell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ASE can reuse its local list while the physical PME mesh changes."""
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    atoms = Atoms("OH", positions=[[1, 1, 1], [3, 1, 1]], cell=[9, 8, 8], pbc=True)
+    neighbors = NewPrimitiveNeighborList(1.5)
+    with infer.open_session(_mesh_boundary_model(), device="cpu") as session:
+        atoms.calc = DP(session, neighbor_list=neighbors)
+        small = atoms.get_potential_energy()
+        atoms.cell[0, 0] += 2**-25
+        large = atoms.get_potential_energy()
+        assert abs(large - small) > 1e-6
+        atoms.cell[1] = [8e7, 8, 0]
+        with pytest.raises(ValueError, match="nearly singular"):
+            atoms.get_potential_energy()
+        assert neighbors.nupdates == 1

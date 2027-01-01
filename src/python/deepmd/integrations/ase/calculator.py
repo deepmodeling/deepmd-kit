@@ -405,8 +405,10 @@ class DP(Calculator):
             evaluate.frame_requirements,
             session.default_values.get,
         )
-        dtype = evaluate.geometry_dtype(frames.pbc)
-        precision = np.float64 if dtype == torch.float64 else np.float32
+        dtypes = evaluate.geometry_dtypes(frames.pbc)
+        if frames.pbc:
+            evaluate._validate_search_cell(frames.cell)
+        precision = np.float64 if dtypes[0] == torch.float64 else np.float32
         centers, sources, _, shifts, _ = ase_candidates(
             self.neighbor_list,
             frames.positions.astype(precision, copy=False),
@@ -419,9 +421,8 @@ class DP(Calculator):
         result = evaluate(
             device_frames(
                 frames,
-                frames.pbc,
                 session.device,
-                dtype,
+                dtypes,
                 evaluate.frame_requirements.conditions,
             ),
             offsets=host_tensor(offsets, device=session.device, dtype=torch.int64),

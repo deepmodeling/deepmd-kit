@@ -49,6 +49,7 @@ from tests.cases.model_inputs.dpa4c import (
 )
 from tests.python.deploy.entries.frames import (
     ENERGY,
+    declare_local_geometry,
 )
 
 
@@ -253,7 +254,10 @@ def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.cuda_default_ci
-def test_charged_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_charged_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
     """A fixed-state projection follows both the cell and its discrete PME grid."""
     device = torch.device("cuda:0")
     if not torch.cuda.is_available() or not has_op(
@@ -269,7 +273,7 @@ def test_charged_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     model = _perturbed_model(config).to(device)
     model.atomic_model.long_range.use_mesh_evaluation()
     request = execution.Request(ENERGY)
-    target = execution.Target(device, "candidates")
+    target = execution.Target(device, "candidates", geometry_dtype=dtype)
     artifact = deploy.freeze(
         model,
         tmp_path / "charge.pt2",
@@ -279,15 +283,20 @@ def test_charged_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     )
     assert all(entry.operator == "dpa4c_frames" for entry in artifact.info.entries)
     evaluate = deploy.load(artifact.path, request=request, target=target)
+    assert evaluate.entry(True).inputs[2].dtype == "float64"
     with torch_operators_only():
-        reference = execution.bind(model, request, execution.Target(device))
+        reference = execution.bind(
+            model, request, execution.Target(device, geometry_dtype=dtype)
+        )
     positions = torch.tensor(
         [[[0.1, 0.3, 0.5], [1.3, 0.2, 0.3], [8.9, 2.0, 0.1], [8.6, 0.3, 0.2]]],
-        dtype=torch.float64,
+        dtype=dtype,
         device=device,
     )
     types = torch.tensor([[0, 1, 0, 1]], device=device)
-    base = positions.new_tensor([[[9.6, 0, 0], [0.8, 11, 0], [-0.5, 0.6, 13]]])
+    base = positions.new_tensor(
+        [[[9.6, 0, 0], [0.8, 11, 0], [-0.5, 0.6, 13]]], dtype=torch.float64
+    )
     state = types.new_tensor([[1, 2]])
 
     start, nearby, across = 1.01, 1.015, 1.0
@@ -351,6 +360,13 @@ def test_charged_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
                 torch.testing.assert_close(value, snapshot[name], rtol=0, atol=0)
             if scale == nearby and torch.cuda.get_allocator_backend() == "native":
                 assert cluster and active_pools() - original - cluster
+
+    local = declare_local_geometry(artifact.path)
+    frames = AtomicFrames(positions, types, cell=base.to(dtype), pbc=True)
+    offsets, source, shifts = build_candidates(frames, model.get_rcut())
+    with deploy.load(local, request=request, target=target) as frozen:
+        with pytest.raises(ValueError, match="DPA4C periodic method"):
+            frozen(frames, offsets=offsets, source=source, image_shifts=shifts)
 
 
 @pytest.mark.parametrize(

@@ -307,14 +307,16 @@ def _vacant_inputs(entry: Entry, args: list[torch.Tensor], nf: int) -> None:
             args[i] = arg.new_full((nf, 1, *arg.shape[2:]), fill)
 
 
-def _check_cells(info: Manifest, cells: torch.Tensor) -> None:
+def _check_cells(
+    info: Manifest, cells: torch.Tensor, geometry_dtype: torch.dtype
+) -> None:
     """Validate the cell before image enumeration and report fixed-grid truncation."""
     from deepmd.atomistic.cell import (
         validate_cells,
     )
 
-    validate_cells(cells, reciprocal=bool(info.periodic))
     if not info.periodic:
+        validate_cells(cells)
         return
     from deepmd.dpmodel.neighbor.topology.reciprocal import (
         check_fixed_grid,
@@ -325,6 +327,9 @@ def _check_cells(info: Manifest, cells: torch.Tensor) -> None:
     # Validate dynamic extents before the compiled program narrows them
     # to int64 and allocates mode indices or FFT buffers.
     box = cells.detach().cpu()
+    validate_cells(box, reciprocal=True)
+    if box.dtype != geometry_dtype:
+        validate_cells(box.to(geometry_dtype))
     for method in info.periodic:
         if method["method"] == "pme":
             mesh_dims_of_cells(
@@ -476,7 +481,7 @@ class Evaluator:
         if frames.pbc and (
             not entry.requires_native or (positions.is_cuda and not info.periodic)
         ):
-            _check_cells(info, args[2])
+            _check_cells(info, args[2], positions.dtype)
         scope = nullcontext()
         if partition is not None:
             from deepmd.execution.exchange.domain import (

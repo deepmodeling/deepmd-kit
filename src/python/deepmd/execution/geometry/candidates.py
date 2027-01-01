@@ -844,6 +844,13 @@ def with_candidates(
     return _bind_candidates(evaluate, rows)
 
 
+def local_frames(frames: AtomicFrames) -> AtomicFrames:
+    """Use the bound geometry precision for images and retain the physical cell."""
+    if frames.pbc and frames.cell.dtype != frames.positions.dtype:
+        return replace(frames, cell=frames.cell.to(frames.positions.dtype))
+    return frames
+
+
 @torch.no_grad()
 def build_candidates(
     frames: AtomicFrames, cutoff: float
@@ -860,8 +867,9 @@ def build_candidates(
     types = frames.atom_types.expand(nf, width)
     cell = None
     if frames.pbc:
-        validate_cells(frames.cell)
-        cell = frames.cell.expand(nf, 3, 3)
+        cell = local_frames(frames).cell
+        validate_cells(cell)
+        cell = cell.expand(nf, 3, 3)
     extended, expanded, owners, centers = extend_coordinates(
         positions, types, cell, cutoff
     )

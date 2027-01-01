@@ -707,8 +707,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         for group, periodic in batch.groups(
             partial_pbc=self.session.supports_partial_pbc
         ):
-            dtype = evaluate.geometry_dtype(periodic)
-            frames, inputs = group.inputs(dtype, periodic=periodic)
+            frames, inputs = group.inputs(evaluate.geometry_dtypes(periodic))
             result = evaluate(frames, **inputs)
             values, checks = self.host_outputs(group, result)
             if checks:
@@ -790,8 +789,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             )
             parts = []
             for group, periodic in batch.groups(partial_pbc=True):
-                dtype = evaluate.geometry_dtype(periodic)
-                frames, inputs = group.inputs(dtype, periodic=periodic)
+                frames, inputs = group.inputs(evaluate.geometry_dtypes(periodic))
                 result = evaluate(frames, **inputs)
                 mask = group.live(result.valid("descriptor"))
                 parts.append(

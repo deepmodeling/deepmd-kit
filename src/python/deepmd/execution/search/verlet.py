@@ -123,7 +123,9 @@ class Verlet:
             )
             positions = np.asarray(host.positions, dtype=dtype)
             types = host.atom_types
-            cell = np.asarray(host.cell, dtype=dtype) if frames.pbc else None
+            cell = host.cell if frames.pbc else None
+        if cell is not None:
+            cell = np.asarray(cell, dtype=positions.dtype)
         positions = positions.reshape(frames.nframes, -1, 3)
         shell = self._shell
         if shell is not None and shell.covers(

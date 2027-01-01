@@ -161,13 +161,13 @@ def groups(frames: AtomicFrames) -> Iterator[tuple[int, int, bool]]:
 
 def device_frames(
     frames: AtomicFrames,
-    periodic: bool,
     device: torch.device,
-    precision: torch.dtype,
+    dtypes: tuple[torch.dtype, torch.dtype | None],
     specs: Mapping[str, QuantitySpec],
 ) -> AtomicFrames:
     """Transfer one rectangular group while preserving shared types and cells."""
     nf = frames.nframes
+    precision, cell_dtype = dtypes
 
     def tensor(values: np.ndarray) -> torch.Tensor:
         return host_tensor(values, device=device, dtype=precision)
@@ -197,8 +197,12 @@ def device_frames(
         positions=positions,
         atom_types=types,
         type_map=frames.type_map,
-        pbc=periodic,
-        cell=tensor(frames.cell) if periodic else None,
+        pbc=cell_dtype is not None,
+        cell=(
+            host_tensor(frames.cell, device=device, dtype=cell_dtype)
+            if cell_dtype is not None
+            else None
+        ),
         conditions=conditions,
     )
 
