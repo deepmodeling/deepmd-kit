@@ -22,7 +22,6 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 )
 from deepmd.dpmodel.neighbor.region import (
     cell_indices,
-    inverse_cell,
 )
 from deepmd.dpmodel.neighbor.spin import (
     SiteIndex,
@@ -59,7 +58,7 @@ def wrap_site_centers(graph: NeighborGraph, box: torch.Tensor) -> None:
     centers = selection.centers
     cells = box.reshape(-1, 3, 3).to(centers)
     virtual = centers.reshape(cells.shape[0], 2, -1, 3)[:, 1]
-    image = cell_indices(virtual, inverse_cell(cells))
+    image = cell_indices(virtual, cells)
     delta = torch.cat((torch.zeros_like(virtual), image @ cells), dim=1).reshape(-1, 3)
     sources = selection.sources
     if sources is not None:
@@ -158,7 +157,7 @@ def build_site_graph(
 
     Coordinates and spins have shape (F, N, 3). Both sites share the
     translation of their physical owner. An external search supplies the
-    physical images with their lattice ranks.
+    physical images with their integer lattice shifts.
     """
     offset = SpinModelBase.virtual_displacement(spin.detach(), atype, virtual_scale)
     graph, types = rank_site_graph(

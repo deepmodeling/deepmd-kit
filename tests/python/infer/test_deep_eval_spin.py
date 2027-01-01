@@ -103,8 +103,8 @@ def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
         len(coord), 1, 1
     )
     # The image of atom 2 in shell 1 precedes atom 0 in shell 2 at
-    # distance 2.5. When site 2 is virtual, the partner of center 1
-    # determines whether the real image of atom 0 also qualifies.
+    # distance 2.5. The virtual site of atom 2 retains the same image
+    # priority for both directions of the center's spin.
     coord[3:6] = coord.new_tensor([[31.5, 31, 0], [1, 1, 0], [30.5, 1, 0]])
     spin[3:6, :, 2] = 0.5
     coord[4:6, 2, 2] = 0.5
@@ -123,7 +123,7 @@ def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
     types = torch.zeros(coord.shape[:2], dtype=torch.long, device=env.DEVICE)
     graph = model.build_site_graph(coord, types, spin, box, None).graph
     src, dst = graph.edge_index
-    for frame, last in enumerate([5, 5, 3, 2, 0, 5]):
+    for frame, last in enumerate([5, 5, 3, 2, 5, 5]):
         base = 6 * frame
         assert src[dst == base + 1].tolist() == [base + 4, base + last]
     torch.testing.assert_close(

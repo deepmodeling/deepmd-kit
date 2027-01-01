@@ -249,7 +249,7 @@ def test_selected_image_slots(
     )
     if mixed_types:
         slots = mixed_slots(graph, 3, preserve_holes=True)
-        assert slots.slot.tolist() == [0 if sort_neighbors else 1]
+        assert slots.slot.tolist() == [1]
     else:
         slots = next(type_slots(graph, types.flatten(), [1, 1]))
         assert slots.slot.tolist() == [0]
@@ -273,18 +273,18 @@ def test_selected_image_slots(
 
 
 @pytest.mark.parametrize(
-    ("row", "sel", "sort_neighbors", "expected"),
+    ("row", "sel", "selected", "expected"),
     [
         ([5, 1], [1, 0], False, [1]),
-        ([2, 1], [1, 0], False, [1]),
+        ([0, 2, 1], [1, 0], False, [1]),
         ([1, 2, 3], [1, 1], False, [1]),
         ([4, 1], [1, 1], False, [1]),
-        ([2, 1], [1, 1], False, [2]),
-        ([2, 1], [1, 1], True, [1]),
+        ([2, 1], [1, 1], True, [2]),
+        ([2, 1], [1, 1], False, [1]),
     ],
 )
 def test_external_candidate_selection(
-    row: list[int], sel: list[int], sort_neighbors: bool, expected: list[int]
+    row: list[int], sel: list[int], selected: bool, expected: list[int]
 ) -> None:
     """The cutoff and the mixed limit precede the per-species quotas."""
     points = torch.zeros((1, 6, 3), dtype=torch.float64)
@@ -295,7 +295,11 @@ def test_external_candidate_selection(
     rows[0, 0] = row
     rows[0, 5, 0] = 0
     provider = FixedNeighbors(
-        points.numpy(), types.numpy(), rows, np.arange(types.shape[1])[None]
+        points.numpy(),
+        types.numpy(),
+        rows,
+        np.arange(types.shape[1])[None],
+        selected=selected,
     )
     graph = build_ranked_graph(
         points,
@@ -306,11 +310,44 @@ def test_external_candidate_selection(
         pair_excl=None,
         mixed_types=False,
         neighbor_list=provider,
-        sort_neighbors=sort_neighbors,
+        sort_neighbors=False,
         edge_dtype=points.dtype,
         coord_dtype=points.dtype,
     )
     assert graph.edge_index[0, graph.edge_mask].tolist() == expected
+
+
+def test_external_ties_before_pair_exclusions() -> None:
+    """An equal-distance image wins by cell, then owner, before exclusions."""
+    # Every center is one cell from its counterpart in the other frame.
+    # At center 0, row 1 is shifted by -1. Rows 2 and 3 have shift zero.
+    # Row 3 wins because it represents owner 1, before owner 2.
+    positions = np.zeros((2, 4, 3))
+    positions[:, :, 0] = [[0, -1, 0, 1], [2, 1, 2, 3]]
+    positions[:, 2, 1] = 1
+    types = np.array([[0, 1, 0, 1]] * 2)
+    rows = np.full((2, 3, 3), -1)
+    rows[:, 0] = [[1, 2, 3], [2, 3, 1]]
+    provider = FixedNeighbors(
+        positions, types, rows, np.array([[0, 1, 2, 1]] * 2), selected=False
+    )
+    coord = torch.as_tensor(positions[:, :3], device=env.DEVICE)
+    cell = torch.diag(coord.new_tensor([2, 8, 8])).repeat(2, 1, 1)
+    graph = build_ranked_graph(
+        coord,
+        torch.as_tensor(types[:, :3], device=coord.device),
+        cell,
+        1.5,
+        [1],
+        pair_excl=PairExclusions(2, [(0, 1)]),
+        edge_dtype=torch.float32,
+        coord_dtype=coord.dtype,
+        neighbor_list=provider,
+        sort_neighbors=False,
+    )
+    assert graph.edge_index.tolist() == [[1, 4], [0, 3]]
+    assert graph.edge_vec.tolist() == [[1, 0, 0]] * 2
+    assert not graph.edge_mask.any()
 
 
 requires_vesin = pytest.mark.skipif(

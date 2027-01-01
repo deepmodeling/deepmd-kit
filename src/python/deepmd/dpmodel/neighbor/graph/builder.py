@@ -24,6 +24,7 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
+    SelectedSlots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     dense_pair_geometry,
@@ -566,8 +567,8 @@ class ImageEdges(NamedTuple):
     dst: Array
     src: Array
     images: Array
-    image_rank: Array | None = None
-    """Rank of each physical image for site expansion, with zero for local atoms."""
+    image_shifts: Array | None = None
+    """Integer shifts of source images relative to their wrapped centers."""
 
 
 def ranked_image_graph(
@@ -594,7 +595,7 @@ def ranked_image_graph(
     """
     xp = array_api_compat.array_namespace(atype)
     nf, nloc = atype.shape
-    centers, dst, src, source, _ = edges
+    centers, dst, src, source = edges.centers, edges.dst, edges.src, edges.images
     if coord_dtype is None:
         coord_dtype = centers.dtype
     sources = xp.astype(source, coord_dtype, copy=False) if edge_dtype is None else None
@@ -700,8 +701,9 @@ def build_external_graph(
     """Build a bounded graph from image pairs or an external candidate list.
 
     ASE searches NumPy arrays on the host. Other backends supply its
-    preselected image pairs as ImageEdges. Extended-coordinate providers
-    supply candidate rows and apply model exclusions during their search.
+    preselected image pairs as ImageEdges. An extended-coordinate provider
+    supplies either candidates before pair exclusions or SelectedSlots
+    with the final physical order and vacancies.
     """
     xp = array_api_compat.array_namespace(coord, atype)
     distance = occupied = None
@@ -724,13 +726,14 @@ def build_external_graph(
         )
     else:
         nf, nloc = atype.shape
-        positions, types, rows, owners = neighbor_list.build(
-            xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel, pair_excl=pair_excl
+        result = neighbor_list.build(
+            xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel
         )
-        pair_excl = None
-        sort_neighbors = sort_neighbors or rows.shape[-1] > sum(sel)
+        selected = isinstance(result, SelectedSlots)
+        if selected:
+            sort_neighbors = False
         edges, occupied = _candidate_images(
-            positions, types, rows, owners, rcut, sum(sel), sort_neighbors
+            *result, box, rcut, sum(sel), selected=selected
         )
     return ranked_image_graph(
         edges,
@@ -753,33 +756,34 @@ def _candidate_images(
     types: Array,
     rows: Array,
     owners: Array,
+    box: Array | None,
     rcut: float,
     limit: int,
-    sort_neighbors: bool,
+    *,
+    selected: bool,
 ) -> tuple[ImageEdges, Array]:
-    """Apply the cutoff and mixed cap before species quotas.
-
-    A short, ordered row retains its interior holes. Oversized rows require
-    a distance sort. The image index supplies the physical position and
-    its mapped owner identifies the source node.
-    """
+    """Rank candidates or retain the original columns of physical slots."""
     xp = array_api_compat.array_namespace(positions)
     nf, nloc, width = rows.shape
     nall = owners.shape[1]
     positions = xp.reshape(positions, (nf, nall, 3))
     centers = xp.reshape(positions[:, :nloc, :], (-1, 3))
+    if selected and width > limit:
+        raise ValueError(f"Expected at most {limit} selected slots, got {width}.")
     width = min(width, limit)
     rows = format_nlist(
         positions,
         rows,
         width,
         rcut,
-        extra_nlist_sort=sort_neighbors,
+        extra_nlist_sort=not selected,
         real_atoms=(types >= 0) & (owners >= 0) & (owners < nloc),
+        owners=owners,
+        box=box,
     )
     rows = xp.reshape(rows, (nf * nloc, width))
     valid = rows >= 0
-    if not sort_neighbors and width:
+    if selected and width:
         columns = xp.arange(width, dtype=xp.int64, device=array_api_compat.device(rows))
         stop = xp.max(xp.where(valid, columns + 1, 0), axis=1)
         valid = columns < stop[:, None]

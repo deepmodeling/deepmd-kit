@@ -33,9 +33,9 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     nearest_neighbors,
-    neighbor_order,
 )
 from deepmd.dpmodel.neighbor.region import (
+    cell_indices,
     image_shifts,
     inverse_cell,
     normalize_coord,
@@ -167,51 +167,6 @@ def _periodic_images(
     return coord, xp.astype(shifts, cells.dtype) @ cells
 
 
-def _select_sites(
-    dst: Array,
-    distance: Array,
-    n_sites: int,
-    limit: int,
-    *,
-    image: Array,
-    width: int,
-) -> Array:
-    """Select periodic neighbors from candidates in image, site and atom order.
-
-    Both central sites nominate physical images. The final ranking admits
-    both sites of each nominated image. Only equal-distance groups can
-    change order, since every first choice is still eligible.
-    """
-    if not dst.shape[0]:
-        return dst
-    xp = array_api_compat.array_namespace(distance)
-    order, rank = neighbor_order(dst, distance, n_sites)
-    chosen = xp.nonzero(rank < limit)[0]
-    lengths = xp_take_rows(distance, order)
-    tied = (rank[1:] != 0) & (lengths[1:] == lengths[:-1])
-    if str(array_api_compat.device(distance)) == "cpu" and not xp.any(tied):
-        return xp_take_rows(order, chosen)
-
-    # The four site pairs for one physical image share a key. The flat
-    # center ID distinguishes frames without a dense atom-pair matrix.
-    atoms = width // 2
-    center = dst // width * atoms + dst % atoms
-    neighbor = image // width * atoms + image % atoms
-    pair = neighbor * (n_sites // 2) + center
-    selected = xp.sort(xp_take_rows(pair, xp_take_rows(order, chosen)))
-    pos = xp.searchsorted(selected, pair)
-    selected = xp.concat((selected, xp.full_like(pair[:1], -1)))
-    eligible = xp_take_rows(selected, pos) == pair
-
-    # Local sites stay first, followed by real and then virtual ghosts.
-    # Keep the lattice order within each block and all other ranks intact.
-    group = xp.cumulative_sum(xp.astype(~tied, xp.int64), axis=0, include_initial=True)
-    priority = xp.astype((image >= width) & (image % width >= atoms), xp.int64)
-    priority = xp.where(eligible, priority, 2)
-    permutation = xp.argsort(3 * group + xp_take_rows(priority, order), stable=True)
-    return xp_take_rows(order, xp_take_rows(permutation, chosen))
-
-
 def _site_neighbors(
     coord: Array,
     offset: Array,
@@ -226,10 +181,20 @@ def _site_neighbors(
     xp = array_api_compat.array_namespace(coord)
     nf, width = types.shape
     nloc = width // 2
-    if translations is not None:
+    # Search in (image, owner, real or virtual) order. The model stores
+    # all real sites before the virtual ones, so keep a map from search
+    # indices to the corresponding rows of each frame.
+    rows = xp.arange(nf * width, dtype=xp.int64, device=array_api_compat.device(coord))
+    rows = xp.reshape(xp.matrix_transpose(xp.reshape(rows, (nf, 2, nloc))), (-1,))
+    types = xp.reshape(xp_take_rows(xp.reshape(types, (-1,)), rows), (nf, width))
+    if translations is None:
+        sites = xp.reshape(
+            xp_take_rows(xp.reshape(sites, (-1, 3)), rows), (nf, width, 3)
+        )
+    else:
         origins = coord[:, None, :, :] + translations[:, :, None, :]
         partners = origins + offset[:, None, :, :]
-        sites = xp.reshape(xp.concat((origins, partners), axis=2), (nf, -1, 3))
+        sites = xp.reshape(xp.stack((origins, partners), axis=-2), (nf, -1, 3))
         types = xp.tile(types, (1, translations.shape[1]))
     # Only the selected endpoints participate in differentiation.
     search = sites.detach() if array_api_compat.is_torch_array(sites) else sites
@@ -242,15 +207,13 @@ def _site_neighbors(
         periodic=translations is not None,
         method=method,
     )
-    if translations is None:
-        ids = nearest_neighbors(dst, distance, nf * width, limit)
-    else:
-        ids = _select_sites(dst, distance, nf * width, limit, image=image, width=width)
+    dst = xp_take_rows(rows, dst)
+    ids = nearest_neighbors(dst, distance, nf * width, limit)
     dst, image = xp_take_rows(dst, ids), xp_take_rows(image, ids)
     frame = dst // width
-    src = frame * width + image % width
-    # The real site in the same image is the origin for fixed-spin strain.
-    physical = image // width * width + image % nloc
+    src = xp_take_rows(rows, frame * width + image % width)
+    # Fixed-spin strain acts on the real site of each adjacent pair.
+    physical = image - image % 2
     start = frame * sites.shape[1]
     flat = xp.reshape(sites, (-1, 3))
     return _SitePairs(
@@ -267,14 +230,17 @@ def _candidate_neighbors(
     offset: Array,
     sites: Array,
     index: SiteIndex,
-    nframes: int,
     owned: Array,
+    n_node: Array,
+    box: Array | None,
+    mapping: Array | None,
     rcut: float,
     limit: int,
 ) -> _SitePairs:
     """Expand every supplied physical image before selecting site pairs."""
     xp = array_api_compat.array_namespace(atype)
-    coord, dst, src, images, ranks = candidates
+    coord, dst, src = candidates.centers, candidates.dst, candidates.src
+    images = candidates.images
     n = atype.shape[0]
     real, virtual = index.real, index.virtual
     # Each center sees both sites of every physical neighbor, and its own
@@ -292,29 +258,40 @@ def _candidate_neighbors(
     distance = xp.linalg.vector_norm(source - sites[dst_site], axis=-1)
 
     inside = xp.nonzero(distance <= rcut)[0]
-    if ranks is None or not n:
-        order = inside[xp.argsort(src_site[inside], stable=True)]
-        ids = order[nearest_neighbors(dst_site[order], distance[order], 2 * n, limit)]
-    else:
-        width = 2 * (n // nframes)
+    # A translated halo row already includes the source image. Both sites
+    # of an owner share that image even when the offset crosses a cell face.
+    shifts = candidates.image_shifts
+    if shifts is not None:
+        shifts = shifts[keep]
+    elif box is not None:
+        cells = xp.astype(xp.reshape(box, (-1, 3, 3)), xp.float64, copy=False)
+        if n_node.shape[0] != 1:
+            frame = xp.searchsorted(xp.cumulative_sum(n_node), dst, side="right")
+            cells = xp_take_rows(cells, frame)
+        endpoints = xp.stack((images, coord[dst]), axis=1)
+        lattice = cell_indices(xp.astype(endpoints, xp.float64, copy=False), cells)
+        shifts = xp.astype(lattice[:, 0] - lattice[:, 1], xp.int64)
+    parent = index.owner[src_site]
+    if shifts is not None:
+        if mapping is not None:
+            parent = mapping[parent]
         local = xp.zeros(
-            (2 * center.shape[0],),
-            dtype=center.dtype,
+            (2 * center.shape[0], 3),
+            dtype=shifts.dtype,
             device=array_api_compat.device(center),
         )
-        cells = xp.concat((xp.tile(ranks[keep], (4,)), local))
-        image = cells * width + src_site % width
-        order = inside[xp.argsort(image[inside], stable=True)]
-        ids = order[
-            _select_sites(
-                dst_site[order],
-                distance[order],
-                2 * n,
-                limit,
-                image=image[order],
-                width=width,
-            )
-        ]
+        shifts = xp.concat((xp.tile(shifts, (4, 1)), local))[inside]
+    priority = 2 * parent + xp.astype(index.is_virtual[src_site], xp.int64)
+    ids = inside[
+        nearest_neighbors(
+            dst_site[inside],
+            distance[inside],
+            2 * n,
+            limit,
+            owners=priority[inside],
+            shifts=shifts,
+        )
+    ]
     origins = xp.concat((images, images, images, images, coord[center], coord[center]))
     return _SitePairs(src_site[ids], dst_site[ids], origins[ids], source[ids])
 
@@ -368,6 +345,8 @@ def build_site_graph(
         n_node = xp.astype(n_node, xp.int64, copy=False)
     if n_local is not None:
         n_local = xp.astype(n_local, xp.int64, copy=False)
+    if mapping is not None:
+        mapping = xp.astype(mapping, xp.int64, copy=False)
     atype = xp_type_indices(atype)
     n = atype.shape[0]
     nf = n_node.shape[0]
@@ -400,7 +379,17 @@ def build_site_graph(
         if n_local is not None:
             owned = owned & node_ownership_mask(n_node, n_local, n)
         src, dst, origins, sources = _candidate_neighbors(
-            candidates, atype, offset, sites, index, nf, owned, rcut, limit
+            candidates,
+            atype,
+            offset,
+            sites,
+            index,
+            owned,
+            n_node,
+            box,
+            mapping,
+            rcut,
+            limit,
         )
     # Only the physical origins translate under strain. The displacement
     # between unshifted partners vanishes exactly, including at large spin.

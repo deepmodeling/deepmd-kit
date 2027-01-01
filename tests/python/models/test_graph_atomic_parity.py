@@ -104,8 +104,8 @@ def test_pair_exclusions() -> None:
         coord, atype, model.get_rcut(), model.get_sel(), mixed_types=True, box=box
     )
     raw = FixedNeighbors(positions, types, slots, owners)
-    with pytest.raises(AssertionError, match="excluded"):
-        model(coord, atype, box, neighbor_list=raw)
+    external = model(coord, atype, box, neighbor_list=raw)
+    np.testing.assert_allclose(external["energy"], reference, rtol=1e-12, atol=1e-12)
 
     def lower(mask: PairExclusions | None) -> np.ndarray:
         graph = build_neighbor_graph(

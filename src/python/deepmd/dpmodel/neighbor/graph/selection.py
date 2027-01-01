@@ -21,6 +21,9 @@ from deepmd.dpmodel.array_api import (
     xp_take_along_axis,
     xp_take_rows,
 )
+from deepmd.dpmodel.neighbor.nlist import (
+    candidate_order,
+)
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
@@ -66,24 +69,43 @@ def candidate_radius(rcut: float, *, eps: float, extent: float = 0.0) -> float:
     return float(rcut + 8 * eps * (rcut + extent))
 
 
-def neighbor_order(dst: Array, distance: Array, n_nodes: int) -> tuple[Array, Array]:
-    """Return stable center-distance order and the rank within each sorted row."""
+def neighbor_order(
+    dst: Array,
+    distance: Array,
+    n_nodes: int,
+    *,
+    owners: Array | None = None,
+    shifts: Array | None = None,
+) -> tuple[Array, Array]:
+    """Return candidate indices and their ranks in center-distance order.
+
+    A dense image search already supplies candidates in canonical image
+    and owner order. Unordered searches provide the same keys explicitly.
+    """
     xp = array_api_compat.array_namespace(distance)
-    by_distance = xp.argsort(distance, stable=True)
+    by_distance = (
+        xp.argsort(distance, stable=True)
+        if owners is None
+        else candidate_order(distance, owners, shifts)
+    )
     centers = xp_take_rows(dst, by_distance)
     order, rows = masked_endpoint_csr(centers, None, n_nodes)
     rank = xp_index_iota(order) - xp_take_rows(rows, xp_take_rows(centers, order))
     return xp_take_rows(by_distance, order), rank
 
 
-def nearest_neighbors(dst: Array, distance: Array, n_nodes: int, limit: int) -> Array:
-    """Return center-grouped edge IDs in order of increasing distance.
-
-    Ties retain candidate order, including distinct images of the same atom.
-    Pair exclusions apply to this selection without replacing excluded edges.
-    """
+def nearest_neighbors(
+    dst: Array,
+    distance: Array,
+    n_nodes: int,
+    limit: int,
+    *,
+    owners: Array | None = None,
+    shifts: Array | None = None,
+) -> Array:
+    """Select nearest images before pair exclusions, without replacement."""
     xp = array_api_compat.array_namespace(distance)
-    order, rank = neighbor_order(dst, distance, n_nodes)
+    order, rank = neighbor_order(dst, distance, n_nodes, owners=owners, shifts=shifts)
     return xp_take_rows(order, xp.nonzero(rank < limit)[0])
 
 
@@ -109,8 +131,7 @@ def _tie_break_order(
             (group[-1] < (1 << 18)) & (xp.min(owner) >= 0) & (xp.max(owner) < (1 << 44))
         ):
             return xp.argsort((group << 44) | owner, stable=True)
-        order = xp.argsort(owner, stable=True)
-        return xp_take_rows(order, xp.argsort(xp_take_rows(group, order), stable=True))
+        return candidate_order(group, owner)
     cell = xp.astype(xp_take_rows(shifts, edges), xp.int64, copy=False)
     shell = cell[:, 0] * cell[:, 0] + cell[:, 1] * cell[:, 1] + cell[:, 2] * cell[:, 2]
     if bool(
@@ -131,11 +152,7 @@ def _tie_break_order(
             | owner
         )
         return xp.argsort(key, stable=True)
-    keys = (owner, cell[:, 2], cell[:, 1], cell[:, 0], shell, group)
-    order = xp.argsort(keys[0], stable=True)
-    for key in keys[1:]:
-        order = xp_take_rows(order, xp.argsort(xp_take_rows(key, order), stable=True))
-    return order
+    return candidate_order(group, owner, cell)
 
 
 def rank_candidate_rows(

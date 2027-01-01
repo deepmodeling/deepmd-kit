@@ -14,6 +14,7 @@ from deepmd.dpmodel.array_api import (
 )
 
 from .region import (
+    cell_indices,
     image_bounds,
     image_shifts,
     image_translations,
@@ -260,6 +261,32 @@ def _image_positions(coord: Array) -> Array:
     return xp.reshape(coord, (coord.shape[0], coord.shape[1] // 3, 3))
 
 
+def candidate_order(
+    primary: Array, owners: Array, shifts: Array | None = None
+) -> Array:
+    """Sort the last axis by the primary key, image shell, shift and owner.
+
+    All axes of the keys match except for the trailing Cartesian axis of
+    the integer image shifts. A primary key can be the distance itself or
+    the group number of an already identified run of equal distances.
+    Stable passes from least to most significant compare the full keys
+    without modifying the distance or limiting the width of an atom ID.
+    """
+    xp = array_api_compat.array_namespace(primary)
+    order = xp.argsort(owners, axis=-1, stable=True)
+    if shifts is None:
+        keys = (primary,)
+    else:
+        shifts = xp.astype(shifts, xp.int64, copy=False)
+        x, y, z = shifts[..., 0], shifts[..., 1], shifts[..., 2]
+        keys = (z, y, x, x * x + y * y + z * z, primary)
+    for key in keys:
+        values = xp_take_along_axis(key, order, axis=-1)
+        rank = xp.argsort(values, axis=-1, stable=True)
+        order = xp_take_along_axis(order, rank, axis=-1)
+    return order
+
+
 def format_nlist(
     extended_coord: Array,
     nlist: Array,
@@ -268,6 +295,8 @@ def format_nlist(
     extra_nlist_sort: bool = False,
     *,
     real_atoms: Array | None = None,
+    owners: Array | None = None,
+    box: Array | None = None,
 ) -> Array:
     """Filter image candidates by distance and fit them to the mixed quota.
 
@@ -291,6 +320,12 @@ def format_nlist(
     real_atoms
         Valid sites with shape (nf, nall). A virtual center or image
         is absent before sorting and cannot consume the mixed quota.
+    owners
+        Stable source indices with shape (nf, nall). By default the image
+        table itself is in canonical order.
+    box
+        Periodic cells with shape (nf, 3, 3) or (nf, 9). The source positions
+        already include their lattice translations.
 
     Returns
     -------
@@ -301,7 +336,10 @@ def format_nlist(
     nf, nloc, width = nlist.shape
     positions = _image_positions(extended_coord)
     centers = positions[:, :nloc, :]
-    valid = (nlist >= 0) & (nlist < positions.shape[1])
+    center = xp.arange(nloc, dtype=nlist.dtype, device=array_api_compat.device(nlist))
+    valid = (
+        (nlist >= 0) & (nlist < positions.shape[1]) & (nlist != center[None, :, None])
+    )
     index = xp.reshape(xp.where(valid, nlist, 0), (nf, nloc * width, 1))
     if real_atoms is not None:
         real_image = xp_take_along_axis(real_atoms, index[:, :, 0], axis=1)
@@ -315,8 +353,24 @@ def format_nlist(
     selected = xp.where(valid, nlist, -1)
     if extra_nlist_sort or width > nnei:
         keys = xp.where(valid, distance, xp.inf)
-        order = xp.argsort(keys, axis=-1, stable=True)[..., : min(nnei, width)]
-        selected = xp_take_along_axis(selected, order, axis=-1)
+        source = nlist
+        if owners is not None:
+            source = xp.reshape(
+                xp_take_along_axis(owners, index[..., 0], axis=1), nlist.shape
+            )
+        shifts = None
+        if box is not None:
+            # The cell index of a translated image is w_j + s. Subtract
+            # the center's w_i without translating either endpoint again.
+            cell = xp.astype(xp.reshape(box, (nf, 3, 3)), xp.float64, copy=False)
+            cells = cell_indices(xp.astype(positions, xp.float64, copy=False), cell)
+            cells = xp.astype(cells, xp.int64)
+            image_cells = xp_take_along_axis(
+                cells, xp.broadcast_to(index, images.shape), axis=1
+            )
+            shifts = xp.reshape(image_cells, (*nlist.shape, 3)) - cells[:, :nloc, None]
+        order = candidate_order(keys, source, shifts)
+        selected = xp_take_along_axis(selected, order[..., : min(nnei, width)], axis=-1)
     return _pad_rows(selected, nnei)
 
 

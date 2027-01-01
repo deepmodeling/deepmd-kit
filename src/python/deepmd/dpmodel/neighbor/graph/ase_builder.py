@@ -24,7 +24,6 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.neighbor.region import (
-    image_order,
     normalize_coord,
 )
 
@@ -200,22 +199,6 @@ def build_neighbor_graph_ase(
     )
 
 
-def image_ranks(offsets: np.ndarray) -> np.ndarray:
-    """Rank represented cells in shell order, reserving zero for local sites."""
-    # Linear indices preserve lexicographic order within each shell. The
-    # cell bounds define the strides without allocating the lattice grid.
-    lower = np.array([axis.min(initial=0) for axis in offsets.T])
-    upper = np.array([axis.max(initial=0) for axis in offsets.T])
-    shape = upper - lower + 1
-    indices = np.ravel_multi_index((offsets - lower).T, shape)
-    cells = np.unique(indices)
-    shifts = np.stack(np.unravel_index(cells, shape), axis=1) + lower
-    order = image_order(shifts)
-    rank = np.empty_like(order)
-    rank[order] = np.cumsum(np.any(shifts[order] != 0, axis=1))
-    return rank[np.searchsorted(cells, indices)]
-
-
 def ase_candidates(
     nl: NewPrimitiveNeighborList,
     positions: np.ndarray,
@@ -311,8 +294,8 @@ def ase_image_edges(
 ) -> ImageEdges:
     """Collect ASE image edges for a batch of frames.
 
-    Site expansion needs every candidate and the relative order of its
-    periodic cell. For ordinary bounded neighborhoods, ``limit`` selects
+    Site expansion needs every candidate and its periodic image.
+    For ordinary bounded neighborhoods, ``limit`` selects
     the nearest images before transfer to the model device.
 
     Returns
@@ -321,7 +304,7 @@ def ase_image_edges(
         Physical coordinates with shape (N, 3), flat center and owner IDs,
         and source image coordinates with shape (E, 3). The same owner can
         occur in multiple images. Periodic candidates for site expansion
-        also carry their translation ranks.
+        also carry their integer shifts relative to the wrapped owners.
     """
     if displacement is not None:
         # Both endpoints can move toward each other from outside the physical
@@ -339,7 +322,7 @@ def ase_image_edges(
         box = np.asarray(box, dtype=np.float64).reshape(nf, 3, 3)
         coords = normalize_coord(coords, box)
     frames = []
-    ranks = []
+    shifts = []
     for frame in range(nf):
         cell = None if box is None else box[frame].reshape(3, 3)
         dst, src, images, offsets, distance = ase_candidates(
@@ -348,7 +331,7 @@ def ase_image_edges(
         if limit is None:
             ids = np.flatnonzero(distance <= radius)
             if cell is not None:
-                ranks.append(image_ranks(offsets.take(ids, axis=0)))
+                shifts.append(offsets.take(ids, axis=0))
         else:
             ids, _ = rank_candidate_rows(
                 distance,
@@ -370,5 +353,5 @@ def ase_image_edges(
         dst,
         src,
         np.asarray(images, dtype=np.float64),
-        combine(tuple(ranks)) if ranks else None,
+        combine(tuple(shifts)) if shifts else None,
     )

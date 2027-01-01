@@ -28,6 +28,7 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
+    SelectedSlots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -42,6 +43,7 @@ class FixedNeighbors(NeighborList):
     types: np.ndarray
     slots: np.ndarray
     owners: np.ndarray
+    selected: bool = True
 
     def build(
         self,
@@ -54,12 +56,13 @@ class FixedNeighbors(NeighborList):
     ) -> tuple[Array, Array, Array, Array]:
         xp = array_api_compat.array_namespace(coord)
         device = array_api_compat.device(coord)
-        return (
+        rows = (
             xp.asarray(self.positions, dtype=coord.dtype, device=device),
             xp.asarray(self.types, device=device),
             xp.asarray(np.ascontiguousarray(self.slots), device=device),
             xp.asarray(self.owners, device=device),
         )
+        return SelectedSlots(*rows) if self.selected else rows
 
     def graph(self, module: Any, asarray: Callable) -> tuple[NeighborGraph, Array]:
         """Convert selected image coordinates to a graph indexed by local owners."""

@@ -4,6 +4,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
+    xp_stop_gradient,
     xp_take_rows,
 )
 
@@ -79,14 +80,17 @@ def image_order(shifts: Array) -> Array:
     return xp.argsort(xp.sum(shifts * shifts, axis=-1), stable=True)
 
 
-def cell_indices(coord: Array, inverse: Array) -> Array:
+def cell_indices(coord: Array, cell: Array, *, inverse: Array | None = None) -> Array:
     """Return integer cell offsets of Cartesian points in the input precision.
 
-    The positions have shape (..., N, 3). The inverse lattice has shape
-    (..., 3, 3). Rounding only the integer translation preserves
-    the input precision of the Cartesian coordinates.
+    The positions have shape (..., N, 3) and row-vector cells have shape
+    (..., 3, 3). The offset is locally constant. Only the subsequent
+    translation depends continuously on the cell.
     """
-    xp = array_api_compat.array_namespace(coord, inverse)
+    xp = array_api_compat.array_namespace(coord, cell)
+    coord = xp_stop_gradient(coord)
+    cell = xp_stop_gradient(cell)
+    inverse = inverse_cell(cell) if inverse is None else xp_stop_gradient(inverse)
     # A masked atom may have a nonfinite placeholder coordinate. Its
     # discrete offset must be finite for zero cell gradients to stay zero.
     # The Cartesian input retains any nonfinite value on a real atom.
@@ -94,15 +98,19 @@ def cell_indices(coord: Array, inverse: Array) -> Array:
         coord = xp.nan_to_num(coord, nan=0.0, posinf=0.0, neginf=0.0)
     else:
         coord = xp.where(xp.isfinite(coord), coord, xp.zeros_like(coord))
-    fractional = coord @ inverse
-    nearest = xp.round(fractional)
-    # Only the products contributing to this face set its tolerance.
-    # Cap it for points translated many cells from the origin.
-    eps = xp.finfo(fractional.dtype).eps
-    scale = xp.abs(coord) @ xp.abs(inverse)
+    # For face k, subtract the nearest integer multiple of lattice vector
+    # k before projecting onto its reciprocal normal. The rounding bound
+    # then covers cancellation between skew components without snapping a
+    # representable point just inside an orthogonal face onto the face.
+    nearest = xp.round(coord @ inverse)
+    residual = coord[..., None, :] - nearest[..., None] * cell[..., None, :, :]
+    terms = residual * xp.matrix_transpose(inverse)[..., None, :, :]
+    distance = xp.sum(terms, axis=-1)
+    scale = xp.sum(xp.abs(terms), axis=-1)
+    eps = xp.finfo(distance.dtype).eps
     error = xp.clip(8 * eps * scale, max=eps**0.5)
-    return xp.where(
-        xp.abs(fractional - nearest) <= error, nearest, xp.floor(fractional)
+    return nearest + xp.where(
+        xp.abs(distance) <= error, xp.zeros_like(distance), xp.floor(distance)
     )
 
 
@@ -138,9 +146,7 @@ def normalize_coord(
     if cell.dtype != xp.float64:
         cell = xp.astype(cell, xp.float64)
         inverse = None
-    if inverse is None:
-        inverse = inverse_cell(cell)
-    wrapped = value - cell_indices(value, inverse) @ cell
+    wrapped = value - cell_indices(value, cell, inverse=inverse) @ cell
     return xp.astype(wrapped, coord.dtype, copy=False)
 
 

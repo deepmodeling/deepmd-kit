@@ -46,6 +46,13 @@ def test_parallel_shift_preserves_skew_face() -> None:
             )
 
 
+def test_point_just_inside_a_cell_face() -> None:
+    """The last representable interior coordinate remains in the primary cell."""
+    cell = np.diag([2.0, 8.0, 8.0])
+    point = np.array([[np.nextafter(2.0, 0.0), 0.0, 0.0]])
+    np.testing.assert_array_equal(normalize_coord(point, cell), point)
+
+
 def test_image_derivative_ignores_unread_positions() -> None:
     torch = pytest.importorskip("torch")
     coord = torch.tensor([[4.0, 0.0, 0.0], [torch.nan, 0.0, 0.0]])

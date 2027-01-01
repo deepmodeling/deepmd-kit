@@ -443,28 +443,26 @@ def test_ase_image_edges() -> None:
     rcut = 4.0
     cell = np.diag([3.0, 8.0, 8.0])
     neighbors = neighborlist.NewPrimitiveNeighborList(cutoffs=rcut, bothways=True)
-    centers, dst, src, images, ranks = ase_image_edges(
-        neighbors, coords, types, np.stack([cell, cell]), rcut
-    )
-    assert ranks is not None
+    edges = ase_image_edges(neighbors, coords, types, np.stack([cell, cell]), rcut)
+    assert edges.image_shifts is not None
     actual = sorted(
         zip(
-            dst.tolist(),
-            src.tolist(),
-            images.tolist(),
-            ranks.tolist(),
+            edges.dst.tolist(),
+            edges.src.tolist(),
+            edges.images.tolist(),
+            edges.image_shifts.tolist(),
             strict=True,
         )
     )
     expected = []
     for frame, points in enumerate(coords):
-        # The local cell precedes the two translations in the first shell.
-        translations = enumerate((0, -1, 1))
-        for i, j, (rank, shift) in itertools.product(range(2), range(2), translations):
+        for i, j, shift in itertools.product(range(2), range(2), (0, -1, 1)):
             image = points[j] + shift * cell[0]
             if 0 < np.linalg.norm(image - points[i]) <= rcut:
-                expected.append((2 * frame + i, 2 * frame + j, image.tolist(), rank))
-    np.testing.assert_array_equal(centers, coords.reshape(-1, 3))
+                expected.append(
+                    (2 * frame + i, 2 * frame + j, image.tolist(), [shift, 0, 0])
+                )
+    np.testing.assert_array_equal(edges.centers, coords.reshape(-1, 3))
     assert actual == sorted(expected)
 
     # A periodic translation before subtraction keeps only one directed
