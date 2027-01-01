@@ -38,7 +38,7 @@ from deepmd.execution.neighbor.canonical_graph import (
 )
 from deepmd.execution.neighbor.edge_list import (
     build_neighbor_graph_from_frames,
-    search_frames,
+    frame_pairs,
 )
 from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
@@ -147,20 +147,7 @@ def vesin_pairs(
             points, cell, rcut, frame=frame, return_vectors=return_vectors
         )
 
-    parts = []
-    for frame, dst, src, values in search_frames(coord, box, node_mask, compute):
-        if frame:
-            offset = frame * coord.shape[1]
-            dst, src = dst + offset, src + offset
-        parts.append((dst, src, values))
-    if not parts:
-        empty = coord.new_empty(0, dtype=torch.int64)
-        geometry = coord.new_empty((0, 3)) if return_vectors else empty.reshape(0, 3)
-        return empty, empty, geometry
-    if len(parts) == 1:
-        return parts[0]
-    dst, src, values = zip(*parts, strict=True)
-    return torch.cat(dst), torch.cat(src), torch.cat(values)
+    return frame_pairs(coord, box, node_mask, compute, return_vectors=return_vectors)
 
 
 def build_canonical_graph_vesin(

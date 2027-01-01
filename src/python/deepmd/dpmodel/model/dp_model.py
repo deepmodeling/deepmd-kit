@@ -24,7 +24,7 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
-    CandidateSearch,
+    AtomicNeighborhood,
     build_batch_graph,
     check_single_domain_ownership,
     grid_input_coordinates,
@@ -304,22 +304,7 @@ class DPModelBase:
         )
 
     def _select_neighborhood(self) -> Neighborhood:
-        atomic = self.atomic_model
-        bounded = model_uses_bounded_neighbors(self)
-
-        def neighborhood(
-            frames: AtomicFrames, *, candidates: CandidateSearch | None = None
-        ) -> tuple[NeighborGraph, Array, Array]:
-            return build_batch_graph(
-                atomic,
-                frames.positions,
-                frames.atom_types,
-                frames.cell if frames.pbc else None,
-                bounded_neighbors=bounded,
-                candidates=candidates,
-            )
-
-        return neighborhood
+        return AtomicNeighborhood(self.atomic_model, model_uses_bounded_neighbors(self))
 
     def _virial_geometry(
         self, frames: AtomicFrames, graph: NeighborGraph, index: Array

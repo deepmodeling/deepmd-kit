@@ -27,7 +27,7 @@ from deepmd.dpmodel.neighbor.region import (
 )
 from deepmd.execution.neighbor.edge_list import (
     ImageCandidates,
-    bounded_search_radius,
+    image_search_radius,
 )
 from deepmd.execution.neighbor.vesin.graph import (
     vesin_pairs,
@@ -109,7 +109,7 @@ class VesinNeighborList(NeighborList):
             empty = atype.new_empty(0, dtype=torch.int64)
             return ImageCandidates(coords, box, empty, empty, None, empty, True, 0)
 
-        radius = bounded_search_radius(rcut, coords.dtype, box)
+        radius = image_search_radius(rcut, coords.dtype, box)
         dst, src, shifts = vesin_pairs(
             coords, box, radius, self._search, atype >= 0, return_vectors=False
         )

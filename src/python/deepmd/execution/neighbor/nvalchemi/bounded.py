@@ -21,8 +21,6 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import torch
-
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
 )
@@ -31,14 +29,15 @@ from deepmd.dpmodel.neighbor.region import (
 )
 from deepmd.execution.neighbor.edge_list import (
     ImageCandidates,
-    bounded_search_radius,
+    image_search_radius,
 )
 from deepmd.execution.neighbor.nvalchemi.search import (
-    neighbor_matrix_edges,
-    nv_search_matrix,
+    matrix_candidates,
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from deepmd.dpmodel.neighbor.graph.builder import (
         ImageEdges,
     )
@@ -92,30 +91,8 @@ def _nv_candidates(
     """
     nf, nloc = atype.shape[:2]
     coords = coords.reshape(nf, nloc, 3)
-    node_index = None
-    empty = not limit or not atype.numel()
-    if not empty and bool((atype < 0).any()):
-        node_index = torch.nonzero(atype.reshape(-1) >= 0, as_tuple=False).flatten()
-        empty = not node_index.numel()
-    if empty:
-        indices = atype.new_empty(0, dtype=torch.int64)
-        cell = None if box is None else box.reshape(nf, 3, 3).to(coords)
-        if cell is not None and nf and nloc:
-            coords = normalize_coord(coords, cell)
-        return ImageCandidates(coords, cell, indices, indices, None, indices, True, 0)
-
-    radius = bounded_search_radius(rcut, coords.dtype, box)
-    centers, cell, matrix, counts, shifts = nv_search_matrix(
-        coords, box, radius, start_capacity=limit, node_index=node_index
-    )
-    dst, src, shift = neighbor_matrix_edges(matrix, counts, shifts, node_index)
-    return ImageCandidates(
-        centers,
-        cell,
-        dst,
-        src,
-        shift if cell is not None else None,
-        counts.to(torch.int64, copy=False),
-        destination_sorted=True,
-        width=matrix.shape[1],
-    )
+    cell = None if box is None else box.reshape(nf, 3, 3).to(coords)
+    if cell is not None and nf and nloc:
+        coords = normalize_coord(coords, cell)
+    radius = image_search_radius(rcut, coords.dtype, cell)
+    return matrix_candidates(coords, atype, cell, radius, limit)

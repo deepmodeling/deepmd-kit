@@ -168,7 +168,11 @@ def _resolve(model: Model, request: Request, target: torch.device) -> Evaluator:
 
 def bind(model: Model, request: Request, target: torch.device) -> Evaluator:
     """Select direct values, features and derivatives without copying live state."""
-    return _resolve(model, request, target)
+    from deepmd.execution.geometry.candidates import (
+        bind_search,
+    )
+
+    return bind_search(_resolve(model, request, target))
 
 
 def build_entry(

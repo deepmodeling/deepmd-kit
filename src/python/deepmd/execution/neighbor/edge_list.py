@@ -63,14 +63,21 @@ def order_full_neighbors(graph: NeighborGraph, nodes: int) -> NeighborGraph:
     return graph
 
 
-def bounded_search_radius(
+def image_search_radius(
     rcut: float, dtype: torch.dtype, box: torch.Tensor | None
 ) -> float:
-    """Bound the magnitude of wrapped positions by the cell vectors."""
+    """Cover rounding at the scale of the wrapped Cartesian endpoints.
+
+    Strict providers take a host scalar. A periodic device batch transfers
+    only the maximum cell extent used for the candidate tolerance.
+    """
     extent = 0.0
     if box is not None and box.numel():
         extent = float(box.detach().reshape(-1, 3, 3).abs().sum(1).amax())
-    return candidate_radius(rcut, eps=torch.finfo(dtype).eps, extent=extent)
+    eps = torch.finfo(dtype).eps
+    if box is not None:
+        eps = max(eps, torch.finfo(box.dtype).eps)
+    return candidate_radius(rcut, eps=eps, extent=extent)
 
 
 def _unique_images(
@@ -101,6 +108,22 @@ def _unique_images(
     return keys[:, 0], keys[:, 1:], inverse
 
 
+def image_positions(
+    coord: torch.Tensor,
+    cell: torch.Tensor | None,
+    src: torch.Tensor,
+    shifts: torch.Tensor | None,
+) -> torch.Tensor:
+    """Form each differentiable source image before subtracting its center."""
+    source = coord.reshape(-1, 3).index_select(0, src)
+    if cell is None or shifts is None:
+        return source
+    # A symbolic batch must also accept a single frame at replay.
+    if not isinstance(cell.shape[0], int) or cell.shape[0] != 1:
+        cell = cell.index_select(0, src // coord.shape[1])
+    return source + image_translations(shifts, cell)
+
+
 class ImageCandidates(NamedTuple):
     """Periodic neighbor candidates on a rectangular frame-major atom axis."""
 
@@ -112,16 +135,6 @@ class ImageCandidates(NamedTuple):
     counts: torch.Tensor
     destination_sorted: bool
     width: int | None = None
-
-    def _images(self, src: torch.Tensor, shifts: torch.Tensor | None) -> torch.Tensor:
-        source = self.coord.reshape(-1, 3).index_select(0, src)
-        if shifts is None:
-            return source
-        assert self.cell is not None
-        cells = self.cell
-        if len(cells) != 1:
-            cells = cells.index_select(0, src // self.coord.shape[1])
-        return source + image_translations(shifts, cells)
 
     @torch.no_grad()
     def _rank(
@@ -151,7 +164,7 @@ class ImageCandidates(NamedTuple):
 
     def ranked_edges(self, rcut: float, limit: int) -> ImageEdges:
         """Keep selected image coordinates differentiable on the original node axis."""
-        images = self._images(self.src, self.shifts)
+        images = image_positions(self.coord, self.cell, self.src, self.shifts)
         ids, _ = self._rank(images, rcut, limit)
         return ImageEdges(
             self.coord.reshape(-1, 3),
@@ -173,7 +186,8 @@ class ImageCandidates(NamedTuple):
             return coord, atype, rows, mapping
 
         with torch.no_grad():
-            ids, slots = self._rank(self._images(self.src, self.shifts), rcut, limit)
+            images = image_positions(self.coord, self.cell, self.src, self.shifts)
+            ids, slots = self._rank(images, rcut, limit)
         dst = self.dst.index_select(0, ids)
         src = self.src.index_select(0, ids)
         columns = src % nloc
@@ -184,7 +198,7 @@ class ImageCandidates(NamedTuple):
                 image_src, image_shifts, inverse = _unique_images(
                     src[shifted], shifts[shifted], nf * nloc
                 )
-                images = self._images(image_src, image_shifts)
+                images = image_positions(self.coord, self.cell, image_src, image_shifts)
                 coord, atype, mapping, ghosts = self._extend(
                     atype, mapping, image_src, images
                 )
@@ -254,6 +268,34 @@ def search_frames(
             center = nodes.index_select(0, center)
             source = nodes.index_select(0, source)
         yield frame, center, source, geometry
+
+
+def frame_pairs(
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    node_mask: torch.Tensor | None,
+    compute: Callable[
+        [int, torch.Tensor, torch.Tensor | None],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ],
+    *,
+    return_vectors: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lift per-frame image shifts or displacements onto the flat node axis."""
+    parts = []
+    for frame, dst, src, values in search_frames(coord, box, node_mask, compute):
+        if frame:
+            offset = frame * coord.shape[1]
+            dst, src = dst + offset, src + offset
+        parts.append((dst, src, values))
+    if not parts:
+        empty = coord.new_empty(0, dtype=torch.int64)
+        geometry = coord.new_empty((0, 3)) if return_vectors else empty.reshape(0, 3)
+        return empty, empty, geometry
+    if len(parts) == 1:
+        return parts[0]
+    dst, src, values = zip(*parts, strict=True)
+    return torch.cat(dst), torch.cat(src), torch.cat(values)
 
 
 def build_neighbor_graph_from_frames(

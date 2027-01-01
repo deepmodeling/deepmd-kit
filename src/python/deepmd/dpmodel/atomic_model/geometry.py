@@ -65,6 +65,9 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
+    from deepmd.structures import (
+        AtomicFrames,
+    )
 
     from .base_atomic_model import (
         BaseAtomicModel,
@@ -367,8 +370,8 @@ def build_ranked_graph(
     )
 
 
-class CandidateSearch(Protocol):
-    """Select a physical graph or provide its images before site expansion."""
+class GraphSearch(Protocol):
+    """Select physical neighbors on the atom slots of whole frames."""
 
     def __call__(
         self,
@@ -379,9 +382,33 @@ class CandidateSearch(Protocol):
         bounded: bool,
     ) -> NeighborGraph: ...
 
+
+class CandidateSearch(GraphSearch, Protocol):
+    """Provide candidate images for models that expand each atom into sites."""
+
     def images(
         self, positions: Array, types: Array, cell: Array | None
     ) -> "ImageEdges": ...
+
+
+@dataclass(frozen=True, slots=True)
+class AtomicNeighborhood:
+    """Select local rows from the physical atoms of a rectangular frame."""
+
+    atomic: "BaseAtomicModel"
+    bounded: bool
+
+    def __call__(
+        self, frames: "AtomicFrames", *, candidates: GraphSearch | None = None
+    ) -> tuple[NeighborGraph, Array, Array]:
+        return build_batch_graph(
+            self.atomic,
+            frames.positions,
+            frames.atom_types,
+            frames.cell if frames.pbc else None,
+            bounded_neighbors=self.bounded,
+            candidates=candidates,
+        )
 
 
 def build_batch_graph(
@@ -392,7 +419,7 @@ def build_batch_graph(
     *,
     bounded_neighbors: bool = True,
     method: str | None = None,
-    candidates: CandidateSearch | None = None,
+    candidates: GraphSearch | None = None,
     neighbor_list: NeighborList | None = None,
     preserve_holes: bool | None = None,
     n_sources: int | None = None,

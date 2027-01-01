@@ -15,6 +15,9 @@ import torch
 from deepmd.dpmodel.neighbor.region import (
     normalize_coord,
 )
+from deepmd.execution.neighbor.edge_list import (
+    ImageCandidates,
+)
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     input_device_context,
     require_nv_available,
@@ -200,14 +203,30 @@ def nv_search_matrix(
     num_neighbors : (total_atoms,) valid neighbor count per center.
     shifts : (total_atoms, capacity, 3) int periodic image shifts.
     """
-    require_nv_available(coord.device)
     device = coord.device
-    nf, nloc = coord.shape[:2]
+    nf = coord.shape[0]
     cell = None
     if box is not None:
         cell = box.reshape(nf, 3, 3).to(device=device, dtype=coord.dtype)
         coord = normalize_coord(coord, cell)
 
+    matrix, counts, shifts = _wrapped_matrix(
+        coord, cell, rcut, start_capacity, node_index
+    )
+    return coord, cell, matrix, counts, shifts
+
+
+def _wrapped_matrix(
+    coord: torch.Tensor,
+    cell: torch.Tensor | None,
+    rcut: float,
+    start_capacity: int | None,
+    node_index: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Search wrapped rows without changing the supplied coordinate representatives."""
+    require_nv_available(coord.device)
+    device = coord.device
+    nf, nloc = coord.shape[:2]
     positions = coord.reshape(nf * nloc, 3).detach()
     if node_index is None:
         batch_idx = torch.arange(
@@ -235,7 +254,7 @@ def nv_search_matrix(
         # A nonperiodic search has no image storage. Only active slots are
         # materialized when gathering the edge list.
         shifts = matrix.new_zeros((), dtype=torch.int32).expand(*matrix.shape, 3)
-    return coord, cell, matrix, counts, shifts
+    return matrix, counts, shifts
 
 
 def neighbor_matrix_edges(
@@ -260,3 +279,34 @@ def neighbor_matrix_edges(
         dst = node_index.index_select(0, dst)
         src = node_index.index_select(0, src)
     return dst, src, shift
+
+
+def matrix_candidates(
+    centers: torch.Tensor,
+    types: torch.Tensor,
+    cell: torch.Tensor | None,
+    radius: float,
+    limit: int | None = None,
+) -> ImageCandidates:
+    """Search real rows of wrapped frames and recover original slot indices."""
+    node_index = None
+    empty = limit == 0 or not types.numel()
+    if not empty and bool((types < 0).any()):
+        node_index = torch.nonzero(types.reshape(-1) >= 0).flatten()
+        empty = not node_index.numel()
+    if empty:
+        indices = types.new_empty(0, dtype=torch.int64)
+        return ImageCandidates(centers, cell, indices, indices, None, indices, True, 0)
+
+    matrix, counts, shifts = _wrapped_matrix(centers, cell, radius, limit, node_index)
+    dst, src, shift = neighbor_matrix_edges(matrix, counts, shifts, node_index)
+    return ImageCandidates(
+        centers,
+        cell,
+        dst,
+        src,
+        shift if cell is not None else None,
+        counts.to(torch.int64, copy=False),
+        destination_sorted=True,
+        width=matrix.shape[1],
+    )

@@ -46,6 +46,7 @@ from deepmd.execution.neighbor.nvalchemi.search import (
     NV_CELL_LIST_THRESHOLD,
     NV_NONPERIODIC_CELL_LIST_THRESHOLD,
     batch_neighbor_matrix,
+    matrix_candidates,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -60,6 +61,7 @@ __all__ = [
     "build_canonical_graph_nv",
     "build_single_frame_graph_nv",
     "has_ragged_kernels",
+    "rectangular_image_pairs",
     "search_verlet_pairs",
     "supports_flat_nv_search",
     "try_build_flat_neighbor_graph_nv",
@@ -365,14 +367,40 @@ def search_verlet_pairs(
     )
     if result is None:
         return None
+    dst, src, images = _image_pairs(result)
+    return dst, src, images, result.rows
+
+
+def rectangular_image_pairs(
+    centers: torch.Tensor,
+    types: torch.Tensor,
+    cell: torch.Tensor | None,
+    radius: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Return candidate images on the original padded axis of wrapped frames."""
+    nf, width = types.shape
+    count = types.new_full((nf,), width, dtype=torch.int64)
+    result = _search_pairs(centers.reshape(-1, 3), types, count, cell, radius, True)
+    if result is not None:
+        return _image_pairs(result)
+    # The native count detects padding. Search occupied rows only and
+    # restore the original slots when the native flat layout cannot apply.
+    rows = matrix_candidates(centers, types, cell, radius)
+    return rows.dst, rows.src, rows.shifts
+
+
+def _image_pairs(
+    result: _SearchResult,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Undo any internal wrapping relative to the supplied positions."""
     src, dst = result.edge_index[:, : result.count]
-    if cell is None:
+    if result.winding is None:
         images = src.new_zeros((result.count, 3))
     else:
         assert result.winding is not None and result.shift is not None
         winding = result.winding.long()
         images = result.shift.long() + winding[dst] - winding[src]
-    return dst, src, images, result.rows
+    return dst, src, images
 
 
 def build_canonical_graph_nv(
