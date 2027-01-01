@@ -283,6 +283,9 @@ def _environment(resource: str, hashes: dict[str, str]) -> dict:
         if available < devices:
             raise ValueError(f"{resource} needs {devices} GPUs, found {available}")
         hardware = torch.cuda.get_device_name()
+    # Enumeration includes shadowed installations. Resolve each distribution
+    # by name with the same search order used for the installation report.
+    names = {canonicalize_name(dist.name) for dist in metadata.distributions()}
     return {
         "platform": sys.platform,
         "machine": platform.machine(),
@@ -292,9 +295,7 @@ def _environment(resource: str, hashes: dict[str, str]) -> dict:
         "threads": os.environ.get("OMP_NUM_THREADS"),
         "dependency_hashes": hashes,
         "dependencies": {
-            dist.name: dist.version
-            for dist in metadata.distributions()
-            if dist.name != "deepmd-kit"
+            name: metadata.version(name) for name in sorted(names - {"deepmd-kit"})
         },
     }
 

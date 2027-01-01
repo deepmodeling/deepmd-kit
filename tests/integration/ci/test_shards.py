@@ -84,6 +84,23 @@ def suite(
     return pytester.path, plan, artifact
 
 
+def test_dependency_search_order(
+    tmp_path: Path, suite: tuple[Path, dict, dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report identifies the active installation when a package is shadowed."""
+    for version in ("2.0", "1.0"):
+        prefix = tmp_path / version
+        info = prefix / f"ci_probe-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Name: ci-probe\nVersion: {version}\n")
+        monkeypatch.syspath_prepend(prefix)
+
+    output = tmp_path / "evidence"
+    assert run_suite(*suite, "science", output) == 0
+    report = json.loads((output / "report-1.json").read_bytes())
+    assert report["environment"]["dependencies"]["ci-probe"] == "1.0"
+
+
 def test_shard_evidence(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
     """Verify both independent selections and all successful phase reports."""
     root, plan, artifact = suite
