@@ -4,6 +4,7 @@
 import math
 from collections.abc import (
     Callable,
+    ItemsView,
     Sequence,
 )
 from copy import (
@@ -121,11 +122,19 @@ _SOURCE_SHAPES = {
 }
 
 
+def _frame_columns(record: dict[str, Any]) -> ItemsView[str, Any]:
+    """Separate a freshly unpacked frame's metadata from its numeric columns."""
+    metadata = record.get("__metadata__")
+    if isinstance(metadata, dict) and not is_array(metadata):
+        del record["__metadata__"]
+    return record.items()
+
+
 def _remap_keys(frame: dict[str, Any]) -> dict[str, Any]:
     """Remap LMDB key names to the canonical in-memory DeePMD convention."""
     return {
         _KEY_REMAP.get(key) or canonical_data_key(key): value
-        for key, value in frame.items()
+        for key, value in _frame_columns(frame)
     }
 
 
@@ -453,7 +462,7 @@ def _decode_fields(
     """Unpack selected columns and map real atom indices into the model domain."""
     record = unpack_record(raw)
     frame = {}
-    for source, value in record.items():
+    for source, value in _frame_columns(record):
         if not isinstance(source, str):
             raise ValueError(
                 f"Invalid field name {source!r} in LMDB frame {original_key} of {config.dataset}"

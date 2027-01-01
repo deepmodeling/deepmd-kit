@@ -13,7 +13,9 @@ from pathlib import (
 )
 
 import lmdb
+import msgpack
 import numpy as np
+import pytest
 
 from deepmd.config.factory import (
     get_model,
@@ -90,8 +92,10 @@ class TestUniMolDataConversion(unittest.TestCase):
     def test_reader_streams_the_upstream_layout(self) -> None:
         records = list(read_unimol_lmdb(self.src))
         self.assertEqual(len(records), len(self.molecules))
-        self.assertEqual(records[0]["atoms"], self.molecules[0]["atoms"])
-        self.assertEqual(len(records[0]["coordinates"]), 3)
+        key, molecule = records[0]
+        self.assertEqual(key, b"0")
+        self.assertEqual(molecule["atoms"], self.molecules[0]["atoms"])
+        self.assertEqual(len(molecule["coordinates"]), 3)
 
     def test_conversion_round_trips_through_the_deepmd_reader(self) -> None:
         dst = os.path.join(self.tmp, "converted")
@@ -99,6 +103,7 @@ class TestUniMolDataConversion(unittest.TestCase):
         # One frame per conformer, and the two unusable records are skipped.
         self.assertEqual(counts["frames"], 5)
         self.assertEqual(counts["molecules"], 2)
+        self.assertEqual(counts["cropped"], 0)
         self.assertEqual(counts["skipped"], 2)
 
         with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
@@ -256,7 +261,7 @@ class TestUniMolDataConversion(unittest.TestCase):
 
         # A truncated conformer can have exactly the requested crop size.
         source = os.path.join(self.tmp, "truncated.lmdb")
-        atoms = ["C", "N", "O", "H"]
+        atoms = ["C", "O", "H", "H"]
         coords = np.arange(12).reshape(4, 3)
         _write_unimol_lmdb(
             source,
@@ -266,31 +271,76 @@ class TestUniMolDataConversion(unittest.TestCase):
                     "atoms": atoms,
                     "coordinates": [coords[:2], coords, coords + 100, ["invalid"]],
                 },
+                {"atoms": atoms[:2], "coordinates": [coords[:2]]},
             ],
         )
         with lmdb.open(source, subdir=False) as env, env.begin(write=True) as txn:
-            txn.put(b"2", b"")
+            txn.put(b"3", b"")
         counts = convert_unimol_lmdb(
             source,
             dst,
-            max_molecules=1,
+            max_molecules=2,
             max_conformers=3,
             max_atoms=2,
             map_size=1 << 24,
         )
-        self.assertEqual(counts, {"molecules": 1, "frames": 2, "skipped": 2})
+        self.assertEqual(
+            counts, {"molecules": 2, "frames": 3, "cropped": 1, "skipped": 2}
+        )
         with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
             frame = reader[0]
-            rows = [atoms.index(UNIMOL_ELEMENTS[i]) for i in frame["atype"]]
-            np.testing.assert_array_equal(reader.frame_system_ids, [0, 0])
-            expected = np.sort(
-                np.random.default_rng(0).choice(len(atoms), 2, replace=False)
+            self.assertNotIn("__metadata__", frame)
+            np.testing.assert_array_equal(reader.frame_system_ids, [0, 0, 1])
+            rows = (frame["coord"][:, 0] / 3).astype(int).tolist()
+            self.assertEqual(len(rows), 2)
+            self.assertLess(rows[0], rows[1])
+            self.assertEqual(
+                [UNIMOL_ELEMENTS[i] for i in frame["atype"]], [atoms[i] for i in rows]
             )
-            np.testing.assert_array_equal(rows, expected)
             np.testing.assert_array_equal(frame["coord"], coords[rows])
             second = reader[1]
             np.testing.assert_array_equal(second["atype"], frame["atype"])
             np.testing.assert_array_equal(second["coord"], coords[rows] + 100)
+            np.testing.assert_array_equal(reader[2]["coord"], coords[:2])
+        # The two-atom subset and the complete two-atom molecule have the
+        # same output width. Only the original record and row IDs distinguish them.
+        records = self._records(dst)
+        sources = [
+            msgpack.unpackb(records[f"{i:012d}".encode()])["__metadata__"][
+                "unimol_source"
+            ]
+            for i in range(3)
+        ]
+        self.assertEqual([s["key"] for s in sources], [b"1", b"1", b"2"])
+        self.assertEqual([s["conformer_index"] for s in sources], [1, 2, 0])
+        self.assertEqual([s["atom_count"] for s in sources], [4, 4, 2])
+        self.assertEqual([s["atom_indices"] for s in sources], [rows, rows, None])
+
+    def test_2d_conformer_preserves_hydrogen_order(self) -> None:
+        pytest.importorskip("rdkit")
+        source = os.path.join(self.tmp, "hydrogens.lmdb")
+        dst = os.path.join(self.tmp, "planar")
+        _write_unimol_lmdb(
+            source,
+            [
+                {"atoms": list("HOH"), "smi": "[H]O[H]", "coordinates": []},
+                {"atoms": list("COHHHH"), "smi": "CO[H]", "coordinates": []},
+            ],
+        )
+        counts = convert_unimol_lmdb(
+            source, dst, add_2d_conformer=True, map_size=1 << 24
+        )
+        self.assertEqual(counts["frames"], 2)
+        with closing(LmdbDataReader(dst, ["O", "H", "C"])) as reader:
+            np.testing.assert_array_equal(reader[0]["atype"], [1, 0, 1])
+            methanol = reader[1]
+            np.testing.assert_array_equal(methanol["atype"], [2, 0, 1, 1, 1, 1])
+            # RDKit appends all C-H sites before O-H when it expands CO.
+            coord = methanol["coord"]
+            distances = np.linalg.norm(coord[2:, None] - coord[None, :2], axis=2)
+            np.testing.assert_array_equal(distances.argmin(axis=1), [0, 0, 0, 1])
+        frame = msgpack.unpackb(self._records(dst)[b"000000000000"])
+        self.assertIsNone(frame["__metadata__"]["unimol_source"]["conformer_index"])
 
 
 if __name__ == "__main__":

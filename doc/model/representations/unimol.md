@@ -37,8 +37,8 @@ The two steps should produce `unimol/model.ckpt-2.pt` and finite values for
 
 Assess pretraining on held-out molecules. Compare validation losses
 over many batches because each pass draws new masks. The
-`unimol_pretrain` head does not support `dp test`,
-`dp eval-desc` or `dp embed`. For [testing](../../test/test.md) or
+`unimol_pretrain` head does not support `dp test` or `dp embed`.
+For [testing](../../test/test.md) or
 [feature extraction](../../inference/embedding.md), use a supported
 supervised model, such as Uni-Mol with a property head.
 
@@ -152,19 +152,33 @@ for split in ("train", "valid"):
     print(split, counts)
 ```
 
-Check the reported frame and skipped-record counts. Each retained
-conformer produces one frame. Set `training.training_data.systems` and
+Check `molecules`, `frames`, `cropped` and `skipped`. Each retained
+conformer produces one frame. A cropped molecule counts once even
+when several frames share its atom subset. The skipped count includes
+rejected molecules and individual conformers with the wrong shape.
+Set `training.training_data.systems` and
 `training.validation_data.systems` to the respective output directories.
 Check `model.type_map` against the converted elements and set `max_atoms`
 on both the descriptor and the distance head to cover the largest
 molecule in either split. The QM9 example covers only H, C, N and O and
 at most 24 atoms.
 
-Use `--add-2d-conformer` only when the atom order and hydrogen convention
-in every record match the molecule RDKit generates from its SMILES.
-The converter checks the element sequence. That check cannot distinguish
-two sites of the same element. If the order is uncertain, keep the
-original conformers. Only the two-dimensional conversion requires RDKit.
+To trace a frame back to its molecule, read
+`frame["__metadata__"]["unimol_source"]` in the unpacked MessagePack frame.
+Its binary `key` identifies a molecule within the original file. If you
+merge datasets, retain the input file order and output frame ranges,
+since different files can use the same key.
+`conformer_index` is the zero-based source index or `None` for
+a generated 2D conformer. `atom_count` gives the original size.
+`atom_indices` lists the retained zero-based rows in source order or is
+`None` for a complete molecule.
+
+Only `--add-2d-conformer` requires RDKit. Explicit hydrogens in SMILES
+can occur in source order, as in `[H]O[H]`. The converter also accepts
+heavy atoms alone or followed by all hydrogens in RDKit order. It checks
+the element sequence, which cannot distinguish two sites of the same
+element. If the order is uncertain, keep the original conformers.
+The optional 2D conformer comes last and counts toward `--max-conformers`.
 
 ## Use released weights
 

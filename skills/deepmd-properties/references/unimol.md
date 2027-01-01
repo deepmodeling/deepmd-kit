@@ -125,11 +125,16 @@ python -m deepmd.data.lmdb.unimol ligands/valid.lmdb validation.lmdb
 Use the output directories in `training_data.systems` and
 `validation_data.systems` under `training`. Expand the example's
 `type_map` and both `max_atoms` to cover the converted molecules.
-Check the reported molecule, frame and skipped-record counts.
-Each conformer becomes one frame.
+Check the reported molecule, frame, cropped-molecule and skipped-record
+counts. Each conformer becomes one frame. Inspect
+`frame["__metadata__"]["unimol_source"]` in the unpacked MessagePack frame.
+For cropped molecules, `atom_indices` records the same subset of original
+rows in each conformer. Use `key` to find the molecule in the original file.
 Unsupported elements and molecules with fewer than two atoms are
 skipped. Use `--add-2d-conformer` only if you want an additional RDKit
-conformer and have RDKit installed.
+conformer and have RDKit installed. Check the source atom order including
+explicit hydrogens. The 2D conformer comes last and counts toward
+`--max-conformers`.
 
 ## Fit an invariant property from scratch
 

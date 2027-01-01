@@ -23,9 +23,10 @@ import numpy as np
 __all__ = ["convert_unimol_lmdb", "read_unimol_lmdb"]
 
 log = logging.getLogger(__name__)
+_DEFAULT_MAX_ATOMS = 256
 
 
-def read_unimol_lmdb(path: str) -> Iterator[dict[str, Any]]:
+def read_unimol_lmdb(path: str) -> Iterator[tuple[bytes, dict[str, Any]]]:
     """Stream molecules out of a Uni-Mol LMDB file.
 
     .. warning::
@@ -38,9 +39,10 @@ def read_unimol_lmdb(path: str) -> Iterator[dict[str, Any]]:
 
     Yields
     ------
-    dict
-        Element symbols in ``atoms``, conformer arrays with shape (natoms, 3)
-        in ``coordinates`` and a SMILES string in ``smi``.
+    tuple
+        Original binary key and the record containing element symbols in
+        ``atoms``, conformer arrays with shape (natoms, 3) in ``coordinates``
+        and a SMILES string in ``smi``.
     """
     import lmdb
 
@@ -49,16 +51,18 @@ def read_unimol_lmdb(path: str) -> Iterator[dict[str, Any]]:
     )
     try:
         with env.begin() as txn:
-            cursor = txn.cursor()
-            for _, value in cursor:
-                yield pickle.loads(value)
+            for key, value in txn.cursor():
+                yield key, pickle.loads(value)
     finally:
         env.close()
 
 
-def _conformers(record: dict[str, Any], add_2d_conformer: bool) -> Iterator[np.ndarray]:
-    for coord in record["coordinates"]:
-        yield np.asarray(coord, dtype=np.float32)
+def _conformers(
+    record: dict[str, Any], add_2d_conformer: bool
+) -> Iterator[tuple[int | None, np.ndarray]]:
+    """Pair coordinates with their original index, or None for generated 2D."""
+    for index, coord in enumerate(record["coordinates"]):
+        yield index, np.asarray(coord, dtype=np.float32)
     if add_2d_conformer:
         from rdkit import (
             Chem,
@@ -67,19 +71,26 @@ def _conformers(record: dict[str, Any], add_2d_conformer: bool) -> Iterator[np.n
             AllChem,
         )
 
-        mol = Chem.MolFromSmiles(record["smi"])
+        # Preserve explicit H sites only for an exact SMILES sequence.
+        # Appending H to a partially hydrogenated prefix can place an O-H
+        # hydrogen before C-H sites even when all element symbols match.
+        params = Chem.SmilesParserParams()
+        params.removeHs = False
+        mol = Chem.MolFromSmiles(record["smi"], params)
         if mol is None:
             raise ValueError(f"Invalid SMILES for the 2D conformer: {record['smi']!r}")
         atoms = list(record["atoms"])
-        if len(atoms) > mol.GetNumAtoms():
-            mol = Chem.AddHs(mol)
         if [atom.GetSymbol() for atom in mol.GetAtoms()] != atoms:
-            raise ValueError(
-                f"SMILES atom order for {record['smi']!r} does not match the source "
-                "elements. Check the atom order and explicit hydrogen atoms."
-            )
+            mol = Chem.RemoveHs(mol)
+            if len(atoms) > mol.GetNumAtoms():
+                mol = Chem.AddHs(mol)
+            if [atom.GetSymbol() for atom in mol.GetAtoms()] != atoms:
+                raise ValueError(
+                    f"SMILES atom order for {record['smi']!r} does not match the source "
+                    "elements. Check the atom order and explicit hydrogen atoms."
+                )
         AllChem.Compute2DCoords(mol)
-        yield mol.GetConformer().GetPositions().astype(np.float32)
+        yield None, mol.GetConformer().GetPositions().astype(np.float32)
 
 
 def convert_unimol_lmdb(
@@ -89,7 +100,7 @@ def convert_unimol_lmdb(
     add_2d_conformer: bool = False,
     max_molecules: int | None = None,
     max_conformers: int | None = None,
-    max_atoms: int | None = 256,
+    max_atoms: int | None = _DEFAULT_MAX_ATOMS,
     map_size: int = 1024**4,
 ) -> dict[str, int]:
     """Write a DeePMD LMDB dataset from a trusted Uni-Mol file.
@@ -118,7 +129,8 @@ def convert_unimol_lmdb(
     Returns
     -------
     dict
-        Counts of accepted molecules and written frames. ``skipped`` combines
+        Counts of accepted molecules and written frames. ``cropped`` counts
+        accepted molecules reduced to an atom subset. ``skipped`` combines
         rejected molecules and conformers with mismatched coordinate counts.
     """
     from deepmd.data.fields import (
@@ -154,35 +166,58 @@ def convert_unimol_lmdb(
     fmt = "012d"
     frame_idx = 0
     molecules = 0
+    cropped = 0
     skipped = 0
     frame_system_ids: list[int] = []
     frame_nlocs: list[int] = []
 
     with staged_lmdb([src], dst, map_size) as env, env.begin(write=True) as txn:
-        for record in read_unimol_lmdb(src):
+        for key, record in read_unimol_lmdb(src):
             atoms = [str(a) for a in record["atoms"]]
             if len(atoms) < 2 or any(a not in index_of for a in atoms):
+                log.debug("Skipping molecule %r with unsupported atoms %s", key, atoms)
                 skipped += 1
                 continue
             selection: slice | np.ndarray = slice(None)
             if max_atoms is not None and len(atoms) > max_atoms:
                 rng = np.random.default_rng(molecules)
                 selection = np.sort(rng.choice(len(atoms), max_atoms, replace=False))
+            # Keep the source identity with each frame so that raw record
+            # copies preserve it and readers need no molecule index in RAM.
+            indices = selection.tolist() if isinstance(selection, np.ndarray) else None
+            source = {
+                "key": key,
+                "atom_count": len(atoms),
+                "atom_indices": indices,
+            }
             types = np.asarray([index_of[a] for a in atoms], dtype=np.int32)
             atom_types = types[selection]
             atom_numbs = np.bincount(atom_types, minlength=len(names)).tolist()
             encoded_types = encode_array(atom_types)
             pool = _conformers(record, add_2d_conformer)
             first_frame = frame_idx
-            for coords in islice(pool, max_conformers):
+            for index, coords in islice(pool, max_conformers):
                 # Validate before sampling. A truncated conformer can
                 # coincidentally have the size of the selected subset.
                 if coords.shape != (len(atoms), 3):
+                    log.debug(
+                        "Skipping molecule %r conformer %s with shape %s, expected (%d, 3)",
+                        key,
+                        index,
+                        coords.shape,
+                        len(atoms),
+                    )
                     skipped += 1
                     continue
                 if not np.isfinite(coords).all():
-                    raise ValueError(f"Non-finite conformer coordinates in {src!r}")
+                    raise ValueError(
+                        f"Non-finite conformer coordinates in {src!r}, "
+                        f"molecule {key!r}, conformer {index}"
+                    )
                 frame = {
+                    "__metadata__": {
+                        "unimol_source": {**source, "conformer_index": index}
+                    },
                     "atom_numbs": atom_numbs,
                     "atom_types": encoded_types,
                     "coords": encode_array(coords[selection]),
@@ -196,8 +231,12 @@ def convert_unimol_lmdb(
                 frame_idx += 1
             if frame_idx > first_frame:
                 molecules += 1
+                cropped += len(atom_types) < len(atoms)
                 if molecules == max_molecules:
                     break
+            elif not len(record["coordinates"]):
+                log.debug("Skipping molecule %r without conformers", key)
+                skipped += 1
         metadata = {
             "nframes": frame_idx,
             "frame_idx_fmt": fmt,
@@ -212,13 +251,22 @@ def convert_unimol_lmdb(
                 f"Conversion of {src} produced no usable frames. Check the molecule "
                 "and conformer limits, element map and coordinate counts."
             )
-    return {"molecules": molecules, "frames": frame_idx, "skipped": skipped}
+    return {
+        "molecules": molecules,
+        "frames": frame_idx,
+        "cropped": cropped,
+        "skipped": skipped,
+    }
 
 
 def main(args: list[str] | None = None) -> None:
     """Command line entry point."""
     parser = argparse.ArgumentParser(
-        description="Convert a trusted Uni-Mol file to a DeePMD LMDB dataset."
+        description=(
+            "Convert a trusted Uni-Mol file to a DeePMD LMDB dataset. "
+            f"Each molecule retains at most {_DEFAULT_MAX_ATOMS} atoms. Use max_atoms=None "
+            "in convert_unimol_lmdb to keep larger molecules intact."
+        )
     )
     parser.add_argument("src", help="Uni-Mol .lmdb file.")
     parser.add_argument(
@@ -233,7 +281,9 @@ def main(args: list[str] | None = None) -> None:
         "--max-molecules", type=int, help="Maximum number of accepted molecules."
     )
     parser.add_argument(
-        "--max-conformers", type=int, help="Maximum conformers per molecule."
+        "--max-conformers",
+        type=int,
+        help="Limit per molecule, applied after appending the optional 2D conformer.",
     )
     parsed = parser.parse_args(args)
     counts = convert_unimol_lmdb(
@@ -245,10 +295,13 @@ def main(args: list[str] | None = None) -> None:
     )
     logging.basicConfig(level=logging.INFO)
     log.info(
-        "Converted %d molecules into %d frames. Skipped %d molecules or "
+        "Converted %d molecules into %d frames. Cropped %d molecules to "
+        "%d atoms each. Skipped %d molecules or "
         "conformers in total.",
         counts["molecules"],
         counts["frames"],
+        counts["cropped"],
+        _DEFAULT_MAX_ATOMS,
         counts["skipped"],
     )
 
