@@ -102,7 +102,7 @@ def assert_compiled_training_matches_eager(
 
     def backward(trainer: Trainer) -> torch.Tensor:
         trainer.optimizer.zero_grad(set_to_none=True)
-        loss, metrics, mask = trainer.wrapper(
+        loss, metrics, mask, _ = trainer.wrapper(
             **inputs, cur_lr=lr, label=labels, task_key=task_key
         )
         assert mask is None

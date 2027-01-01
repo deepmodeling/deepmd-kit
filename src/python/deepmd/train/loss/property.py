@@ -33,6 +33,7 @@ from deepmd.train.loss.reduction import (
     observed_mean,
     safe_sqrt,
     smooth_l1_error,
+    supervised_sum,
     work_precision,
 )
 
@@ -165,6 +166,8 @@ class PropertyLoss(Loss):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         r"""Evaluate the configured property error.
 
@@ -186,6 +189,8 @@ class PropertyLoss(Loss):
             )
             if counts is not None:
                 frame_mask = (counts > 0) & frame_mask
+        if supervised_positions is not None:
+            supervised_positions[var_name] = frame_mask
         pred = mask_rows(pred, frame_mask)
         label = mask_rows(xp.reshape(label, pred.shape), frame_mask)
         # Subtract before dividing to preserve exact fits when prediction
@@ -224,7 +229,7 @@ class PropertyLoss(Loss):
         loss = error(self.loss_func, diff, objective=True)
         # Diagnostics are in the original units and always use means.
         metrics = {name: error(name, residual, objective=False) for name in self.metric}
-        return loss, metrics
+        return supervised_sum([(var_name, loss)], supervised_positions), metrics
 
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:

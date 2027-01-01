@@ -117,6 +117,8 @@ def label_frames(labels: Mapping[str, Any], *keys: str) -> Array | bool:
         mask = as_mask(mask)
     for key in keys:
         found = as_mask(labels.get("find_" + key, False))
+        if mask is False or found is False:
+            return False
         mask = found if mask is None else mask & found
     return True if mask is None else mask
 

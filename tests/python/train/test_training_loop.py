@@ -6,6 +6,9 @@ from __future__ import (
 )
 
 import math
+from contextlib import (
+    closing,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -36,6 +39,10 @@ from deepmd.train.tasks import (
     training_readers,
 )
 
+from ...cases.training.config import (
+    normalize_model,
+    se_a_water_model,
+)
 from ...cases.training.restart import (
     _config,
     _write_directory,
@@ -140,6 +147,53 @@ def test_display_checks_only_observed_metrics(
     ):
         trainer.run()
     assert trainer.train_step.call_count == 2
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+def test_missing_labels_and_zero_residual(
+    training_config: dict[str, Any],
+) -> None:
+    """Force supervision excludes a constant bias, a zero energy residual includes it."""
+    training_config["model"] = normalize_model(se_a_water_model())
+    training_config["training"].update(
+        enable_ema=True, ema_decay=0.5, disp_training=False
+    )
+    training_config["optimizer"].update(type="AdamW", weight_decay=0.5)
+    with closing(Trainer(training_config)) as trainer:
+        trainer.on_train_begin()
+        task = trainer.tasks["Default"]
+        batch = trainer.next_batch()
+        bias = task.model.get_fitting_net().nets[0][-1].b
+        name = next(name for name, p in task.model.named_parameters() if p is bias)
+        shadow = trainer.model_ema.shadow_params[name]
+        before = bias.detach().clone()
+        energy = torch.zeros(batch.frames, dtype=torch.bool, device=bias.device)
+        force = torch.zeros_like(energy)
+        labels = {**batch.labels, "find_energy": energy, "find_force": force}
+        with patch.object(
+            trainer, "next_batch", return_value=Batch(batch.inputs, labels)
+        ):
+            assert not trainer.train_step(task, 0).step_applied
+            assert not trainer.optimizer.state and trainer.scheduler.last_epoch == 0
+            force.fill_(True)
+            assert trainer.train_step(task, 1).step_applied
+            assert bias.grad is None and bias not in trainer.optimizer.state
+            torch.testing.assert_close(bias, before, atol=0, rtol=0)
+            torch.testing.assert_close(shadow, before, atol=0, rtol=0)
+
+            output = forward_graph(
+                task.model, **batch.inputs, request=frozenset(("energy", "force"))
+            )
+            labels["energy"] = output["energy"].detach()
+            energy.fill_(True)
+            force.fill_(False)
+            fitted = trainer.train_step(task, 2)
+            assert fitted.step_applied and trainer.scheduler.last_epoch == 2
+            torch.testing.assert_close(
+                bias.grad, torch.zeros_like(bias), atol=0, rtol=0
+            )
+            torch.testing.assert_close(bias, before * (1 - 0.5 * fitted.learning_rate))
+            torch.testing.assert_close(shadow, (before + bias) * 0.5)
 
 
 def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(

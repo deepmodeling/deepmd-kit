@@ -33,8 +33,10 @@ from deepmd.train.loss.reduction import (
     frame_atom_counts,
     label_atoms,
     mask_rows,
+    record_atoms,
     safe_vector_norm,
     smooth_l1_error,
+    supervised_sum,
 )
 
 
@@ -131,6 +133,8 @@ class PopulationLoss(ScheduledLoss):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Compute the weighted objective and unweighted diagnostics."""
         if natoms <= 0:
@@ -156,6 +160,9 @@ class PopulationLoss(ScheduledLoss):
         if counts is not None:
             frames = (counts > 0) & frames
         nodes = label_atoms(frames, model_dict.get("mask"), natoms, frame_id)
+        record_atoms(
+            supervised_positions, "population", nodes, natoms, packed=n_node is not None
+        )
         pred = mask_rows(pred, nodes)
         target = mask_rows(target, nodes)
         diff = pred - target
@@ -205,7 +212,7 @@ class PopulationLoss(ScheduledLoss):
             metrics["rmse"] = safe_vector_norm(xp.reshape(diff, (-1,))) / xp.sqrt(
                 components
             )
-        return loss, metrics
+        return supervised_sum([("population", loss)], supervised_positions), metrics
 
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:

@@ -59,7 +59,14 @@ def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
         else:
             model = {"atom_energy": atomic, "mask": mask}
         labels["atom_ener_coeff"] = coeff[mask] if flat else coeff
-        actual, metrics = loss(1e-3, 7 if flat else 3, model, labels)
+        supervised = {}
+        actual, metrics = loss(
+            1e-3, 7 if flat else 3, model, labels, supervised_positions=supervised
+        )
+        observed = mask & labels["find_energy"].bool()[:, None]
+        torch.testing.assert_close(
+            supervised["atom_energy"], observed[mask] if flat else observed
+        )
         torch.testing.assert_close(actual, expected, rtol=1e-13, atol=0)
         torch.testing.assert_close(metrics["rmse_e"], metric, rtol=1e-13, atol=0)
         (gradient,) = torch.autograd.grad(actual, atomic)
@@ -118,7 +125,11 @@ def test_indirect_force_objectives(terms: dict[str, float]) -> None:
         torch.autograd.grad(actual, force), torch.autograd.grad(expected, force)
     )
     labels["find_force"] = False
-    missing, metrics = loss(5e-4, 4, {"force": force}, labels)
+    supervised = {}
+    missing, metrics = loss(
+        5e-4, 4, {"force": force}, labels, supervised_positions=supervised
+    )
+    assert not supervised and not missing.requires_grad
     assert missing.item() == 0
     assert metrics[metric].isnan()
     if metric == "rmse_gf":

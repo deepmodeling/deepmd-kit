@@ -46,6 +46,7 @@ from deepmd.train.loss.reduction import (
     mask_rows,
     observed_mean,
     smooth_l1_error,
+    supervised_sum,
     work_precision,
 )
 from deepmd.train.loss.unimol_transform import (
@@ -240,16 +241,14 @@ class UniMolLoss(Loss):
             ("x_norm", "x_norm_loss", x_norm_loss),
             ("delta_pair_norm", "delta_pair_norm_loss", delta_pair_repr_norm_loss),
         )
-        self.required_outputs = frozenset(
-            {"mask", *(key for key, _, weight in terms if weight > 0)}
-        )
+        self._terms = [(key, name, weight) for key, name, weight in terms if weight > 0]
+        self.required_outputs = frozenset({"mask", *(key for key, _, _ in self._terms)})
         self._metrics = {
             name: Diagnostic(
                 "step",
                 convention=beta if key in ("coord_update", "pair_dist") else None,
             )
-            for key, name, weight in terms
-            if weight > 0
+            for key, name, _ in self._terms
         }
         if not self._metrics:
             raise ValueError(
@@ -263,6 +262,8 @@ class UniMolLoss(Loss):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Evaluate the enabled prediction and regularization terms.
 
@@ -299,14 +300,13 @@ class UniMolLoss(Loss):
             if mask is not None:
                 selected = selected & xp.astype(mask, xp.bool, copy=False)
             active = frames[:, None] if getattr(frames, "ndim", 0) else frames
-            rows = xp.nonzero(selected if active is True else selected & active)
+            observed = selected if active is True else selected & active
+            rows = xp.nonzero(observed)
+            if supervised_positions is not None:
+                for name in ("token_logits", "coord_update", "pair_dist"):
+                    if name in self.required_outputs:
+                        supervised_positions[name] = observed
         metrics = {}
-        loss = None
-
-        def add(term: Array, weight: float, name: str) -> None:
-            nonlocal loss
-            metrics[name] = term
-            loss = weight * term if loss is None else loss + weight * term
 
         if self.masked_token_loss > 0:
             logits = model_dict["token_logits"]
@@ -324,22 +324,14 @@ class UniMolLoss(Loss):
                         f"{rows[0].shape[0]} after), got {logits.shape[0]}."
                     )
                 logits = logits[xp.nonzero((selected & active)[atoms])]
-            add(
-                _masked_nll(logits, token_target[rows]),
-                self.masked_token_loss,
-                "token_loss",
-            )
+            metrics["token_loss"] = _masked_nll(logits, token_target[rows])
         if self.masked_coord_loss > 0:
             coord_pred = model_dict["coord_update"][rows]
             coord_label = label_dict["unimol_coord_target"][rows]
-            add(
-                _mean_smooth_l1(
-                    xp.reshape(coord_pred, (-1, 3)),
-                    xp.reshape(coord_label, (-1, 3)),
-                    self.beta,
-                ),
-                self.masked_coord_loss,
-                "coord_loss",
+            metrics["coord_loss"] = _mean_smooth_l1(
+                xp.reshape(coord_pred, (-1, 3)),
+                xp.reshape(coord_label, (-1, 3)),
+                self.beta,
             )
         if self.masked_dist_loss > 0:
             # Each selected atom contributes its entire unpadded row,
@@ -372,14 +364,10 @@ class UniMolLoss(Loss):
             )
             pairs = xp.nonzero(columns)
             dist_label = (work_precision(distances[pairs]) - DIST_MEAN) / DIST_STD
-            add(
-                _mean_smooth_l1(
-                    prediction[..., :ncol][rows][pairs],
-                    dist_label,
-                    self.beta,
-                ),
-                self.masked_dist_loss,
-                "dist_loss",
+            metrics["dist_loss"] = _mean_smooth_l1(
+                prediction[..., :ncol][rows][pairs],
+                dist_label,
+                self.beta,
             )
         weights = None
         if mask is not None and (
@@ -394,19 +382,22 @@ class UniMolLoss(Loss):
             counts = xp.sum(sites, axis=1, keepdims=True)
             nvalid = xp.sum(xp.astype(counts > 0, sites.dtype))
             weights = sites / xp.clip(counts * nvalid, 1.0, None)
+        if supervised_positions is not None:
+            for name in ("x_norm", "delta_pair_norm"):
+                if name in self.required_outputs:
+                    supervised_positions[name] = (
+                        frames if mask is None else counts[:, 0] > 0
+                    )
         if self.x_norm_loss > 0:
-            add(
-                _mean_penalty(model_dict["x_norm"], weights, frames),
-                self.x_norm_loss,
-                "x_norm_loss",
+            metrics["x_norm_loss"] = _mean_penalty(
+                model_dict["x_norm"], weights, frames
             )
         if self.delta_pair_repr_norm_loss > 0:
-            add(
-                _mean_penalty(model_dict["delta_pair_norm"], weights, frames),
-                self.delta_pair_repr_norm_loss,
-                "delta_pair_norm_loss",
+            metrics["delta_pair_norm_loss"] = _mean_penalty(
+                model_dict["delta_pair_norm"], weights, frames
             )
-        return loss, metrics
+        terms = [(key, weight * metrics[name]) for key, name, weight in self._terms]
+        return supervised_sum(terms, supervised_positions), metrics
 
     def frame_transform(
         self, type_map: list[str], stream: str = "default", *, validation: bool = False

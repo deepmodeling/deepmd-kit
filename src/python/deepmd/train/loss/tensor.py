@@ -40,6 +40,8 @@ from deepmd.train.loss.reduction import (
     label_atoms,
     mask_rows,
     observed_mean,
+    record_atoms,
+    supervised_sum,
     work_precision,
 )
 
@@ -121,6 +123,8 @@ class _TensorLoss(Loss):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Average local errors over sites and global errors over populated frames.
 
@@ -129,27 +133,37 @@ class _TensorLoss(Loss):
         """
         xp = array_api_compat.array_namespace(model_dict[self.terms[0].prediction])
         ratio = learning_rate / self.starter_learning_rate
-        loss = 0
+        terms = []
         metrics = {}
         for term in self.terms:
             frames = label_frames(label_dict, term.key)
             prediction = xp.reshape(model_dict[term.prediction], (-1, self.width))
             target = xp.reshape(label_dict[term.key], prediction.shape)
             diff = work_precision(prediction) - work_precision(target)
+            if term.atomic:
+                valid = label_atoms(frames, model_dict.get("mask"), natoms)
+                record_atoms(
+                    supervised_positions, term.prediction, valid, natoms, packed=False
+                )
+            else:
+                counts = frame_atom_counts(model_dict, diff.dtype)
+                valid = (
+                    frames
+                    if counts is None or frames is False
+                    else (counts > 0) & frames
+                )
+                if supervised_positions is not None and valid is not False:
+                    supervised_positions[term.prediction] = valid
+            diff = mask_rows(diff, valid)
             if term.cumulative:
                 diff = xp.cumulative_sum(diff, axis=-1)
             if term.atomic:
-                nodes = label_atoms(frames, model_dict.get("mask"), natoms)
-                diff = mask_rows(diff, nodes)
                 if self.weighted:
                     weights = xp.reshape(label_dict["atom_weight"], (-1, 1))
-                    diff = diff * mask_rows(weights, nodes)
-                mse = observed_mean(xp.square(diff), nodes)
+                    diff = diff * mask_rows(weights, valid)
+                mse = observed_mean(xp.square(diff), valid)
                 rmse = xp.sqrt(mse)
             else:
-                counts = frame_atom_counts(model_dict, diff.dtype)
-                valid = frames if counts is None else (counts > 0) & frames
-                diff = mask_rows(diff, valid)
                 squared = xp.square(diff)
                 mse = observed_mean(squared, valid)
                 if counts is None:
@@ -157,9 +171,12 @@ class _TensorLoss(Loss):
                 else:
                     scale = xp.clip(counts, 1.0, None)[:, None]
                     rmse = xp.sqrt(observed_mean(squared / xp.square(scale), valid))
-            loss += prefactor(term.start, term.limit, ratio) * mse
+            terms.append(
+                (term.prediction, prefactor(term.start, term.limit, ratio) * mse)
+            )
             metrics[term.metric] = self.display_if_exist(rmse, has_labels(frames))
 
+        loss = supervised_sum(terms, supervised_positions)
         metrics["rmse"] = xp.sqrt(loss)
         return loss, metrics
 

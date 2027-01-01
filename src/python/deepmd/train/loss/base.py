@@ -96,12 +96,20 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Compute the scalar objective and training diagnostics.
 
         For spin models, ``model_dict["spin"]`` carries the input condition.
         The predicted magnetic force and its site mask are ``force_mag`` and
         ``mask_mag``, respectively.
+
+        When requested, ``supervised_positions`` receives the union of the
+        observed positions using each prediction. Frame outputs follow the
+        frame axis and site outputs follow the input atom or point layout.
+        Scalar booleans represent homogeneous selections. Loss weights and
+        the numerical values of the residuals do not determine participation.
 
         Returns
         -------

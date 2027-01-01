@@ -23,6 +23,7 @@ from deepmd.train.loss.base import (
 from deepmd.train.loss.reduction import (
     mask_rows,
     observed_mean,
+    supervised_sum,
     work_precision,
 )
 
@@ -56,6 +57,8 @@ class GridDensityLoss(ScheduledLoss):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         """Return the weighted objective and unweighted density errors."""
         pred = model_dict["density"]
@@ -63,22 +66,29 @@ class GridDensityLoss(ScheduledLoss):
         pred = xp.reshape(pred, (pred.shape[0], -1))
         label = xp.reshape(label_dict["density"], pred.shape)
         frames = label_frames(label_dict)
-        residual = mask_rows(work_precision(pred) - work_precision(label), frames)
         mask = model_dict.get("mask")
+        residual = work_precision(pred) - work_precision(label)
         if mask is None:
             count = pred.shape[1]
+            points = frames
+            if getattr(frames, "ndim", 0):
+                points = xp.broadcast_to(frames[:, None], pred.shape)
+            residual = mask_rows(residual, frames)
         else:
             valid = xp.astype(xp.reshape(mask, pred.shape), xp.bool, copy=False)
-            residual = xp.where(valid, residual, 0.0)
-            count = xp.sum(xp.astype(valid, residual.dtype), axis=1)
-            frames = (count > 0) & frames
+            points = mask_rows(valid, frames, fill=False)
+            residual = xp.where(points, residual, 0.0)
+            count = xp.sum(xp.astype(points, residual.dtype), axis=1)
+            frames = count > 0
             count = xp.clip(count, 1.0, None)
+        if supervised_positions is not None:
+            supervised_positions["density"] = points
 
         mse = observed_mean(xp.sum(xp.square(residual), axis=1) / count, frames)
         mae_d = observed_mean(xp.sum(xp.abs(residual), axis=1) / count, frames)
         ratio = learning_rate / self.starter_learning_rate
         weight = prefactor(self.start_pref_d, self.limit_pref_d, ratio)
-        loss = weight * mse
+        loss = supervised_sum([("density", weight * mse)], supervised_positions)
         return loss, {"rmse": xp.sqrt(loss), "rmse_d": xp.sqrt(mse), "mae_d": mae_d}
 
     @property

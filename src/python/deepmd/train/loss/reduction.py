@@ -84,6 +84,8 @@ def label_atoms(
     batch each row carries the index of its source frame in ``frame_id``.
     Homogeneous labels require neither a gather nor an expanded frame mask.
     """
+    if frames is False:
+        return False
     nodes = frames
     if getattr(frames, "ndim", 0):
         xp = array_api_compat.array_namespace(frames)
@@ -103,6 +105,53 @@ def label_atoms(
     return active if nodes is True else active & nodes
 
 
+def record_atoms(
+    positions: dict[str, Array | bool] | None,
+    name: str,
+    nodes: Array | bool,
+    natoms: int,
+    *,
+    packed: bool,
+) -> None:
+    """Keep the union of supervised sites in the evaluation's original layout."""
+    if positions is None or nodes is False:
+        return
+    if not packed and getattr(nodes, "ndim", 0):
+        nodes = nodes.reshape(-1, natoms)
+    if name in positions:
+        nodes = positions[name] | nodes
+    positions[name] = nodes
+
+
+def supervised_sum(
+    terms: list[tuple[str, Array]],
+    positions: Mapping[str, Array | bool] | None,
+) -> Array:
+    """Sum weighted terms without connecting unobserved outputs to autograd.
+
+    A masked residual can have a materialized zero gradient even when none
+    of its rows participate. Only observed outputs should trigger momentum
+    and decay. Preserve the evaluation order and dtype of the scalar sum.
+    Mixed masks require one joint read of the per-output decisions.
+    """
+    if positions is None or not any(
+        getattr(value, "requires_grad", False) for _, value in terms
+    ):
+        return sum(value for _, value in terms)
+
+    active = {name for name, mask in positions.items() if mask is True}
+    masks = {
+        name: mask.any()
+        for name, mask in positions.items()
+        if not isinstance(mask, bool)
+    }
+    if masks:
+        xp = array_api_compat.array_namespace(*masks.values())
+        selected = xp.stack(list(masks.values())).tolist()
+        active.update(name for name, keep in zip(masks, selected, strict=True) if keep)
+    return sum(value if name in active else value.detach() for name, value in terms)
+
+
 def mask_rows(values: Array, mask: Array | bool | None, *, fill: float = 0.0) -> Array:
     """Fill unobserved rows before nonlinear operations and differentiation.
 
@@ -113,7 +162,8 @@ def mask_rows(values: Array, mask: Array | bool | None, *, fill: float = 0.0) ->
         return values
     xp = array_api_compat.array_namespace(values)
     if mask is False:
-        mask = xp.zeros((), dtype=xp.bool, device=array_api_compat.device(values))
+        # A wholly missing label cannot connect an unused output to the loss.
+        return xp.full_like(values, fill)
     if mask.ndim:
         mask = xp.reshape(mask, (-1,) + (1,) * (values.ndim - 1))
     return xp.where(mask, values, fill)

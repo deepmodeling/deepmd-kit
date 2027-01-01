@@ -59,7 +59,9 @@ from deepmd.train.loss.reduction import (
     mask_pairs,
     mask_rows,
     observed_mean,
+    record_atoms,
     safe_vector_norm,
+    supervised_sum,
     work_precision,
 )
 from deepmd.virial import (
@@ -74,6 +76,7 @@ def weighted_energy(
     *,
     frames: Array | bool = True,
     frame_id: Array | None = None,
+    supervised_positions: dict[str, Array | bool] | None = None,
 ) -> Array:
     """Sum signed atomic contributions over the included sites of each frame.
 
@@ -84,6 +87,9 @@ def weighted_energy(
     atomic = model["atom_energy"]
     xp = array_api_compat.array_namespace(atomic)
     nodes = label_atoms(frames, model.get("mask"), natoms, frame_id)
+    record_atoms(
+        supervised_positions, "atom_energy", nodes, natoms, packed=frame_id is not None
+    )
     # The weighted sum has the same energy precision as the model total.
     sites = xp.astype(xp.reshape(atomic, (-1,)), xp.float64, copy=False)
     coefficients = xp.reshape(coefficients, sites.shape)
@@ -360,6 +366,8 @@ class EnergyLoss(ScheduledLoss):
         model_dict: dict[str, Array],
         label_dict: dict[str, Array],
         mae: bool = False,
+        *,
+        supervised_positions: dict[str, Array | bool] | None = None,
     ) -> tuple[Array, dict[str, Array]]:
         r"""Calculate the weighted energy-model objective.
 
@@ -421,10 +429,17 @@ class EnergyLoss(ScheduledLoss):
                 inverse = 1.0 / xp.clip(counts, 1.0, None)
 
         ratio = learning_rate / self.starter_learning_rate
-        loss = 0
+        terms = []
         metrics = {}
+
+        def frame_selection(key: str) -> Array | bool:
+            frames = label_frames(label_dict, key)
+            if frames is False or nonempty is None:
+                return frames
+            return nonempty if frames is True else nonempty & frames
+
         if self.has_e:
-            frames = label_frames(label_dict, "energy")
+            frames = frame_selection("energy")
             if self.enable_atom_ener_coeff:
                 energy = weighted_energy(
                     model_dict,
@@ -432,10 +447,13 @@ class EnergyLoss(ScheduledLoss):
                     natoms,
                     frames=frames,
                     frame_id=frame_id,
+                    supervised_positions=supervised_positions,
                 )
             else:
                 energy = model_dict["energy"]
-            loss += prefactor(*self._e, ratio) * self._extensive_loss(
+                if supervised_positions is not None and frames is not False:
+                    supervised_positions["energy"] = frames
+            energy_loss = self._extensive_loss(
                 energy,
                 label_dict["energy"],
                 frames,
@@ -445,42 +463,76 @@ class EnergyLoss(ScheduledLoss):
                 metrics,
                 mae,
             )
-        if self.requires_force:
-            loss += self._force_loss(
-                ratio, natoms, model_dict, label_dict, frame_id, metrics, mae
+            terms.append(
+                (
+                    "atom_energy" if self.enable_atom_ener_coeff else "energy",
+                    prefactor(*self._e, ratio) * energy_loss,
+                )
             )
+        if self.requires_force:
+            force_loss = self._force_loss(
+                ratio,
+                natoms,
+                model_dict,
+                label_dict,
+                frame_id,
+                metrics,
+                mae,
+                supervised_positions,
+            )
+            terms.append(("force", force_loss))
         if self.has_fm:
             # Magnetic supervision is independent of atomic-energy exclusions.
             frames = label_frames(label_dict, "force_mag")
             nodes = label_atoms(frames, model_dict["mask_mag"], natoms, frame_id)
+            record_atoms(
+                supervised_positions,
+                "force_mag",
+                nodes,
+                natoms,
+                packed=n_node is not None,
+            )
             target = work_precision(label_dict["force_mag"])
             prediction = work_precision(model_dict["force_mag"])
             diff = xp.reshape(target, (-1, 3)) - xp.reshape(prediction, (-1, 3))
-            loss += prefactor(*self._fm, ratio) * self._atomic_loss(
+            magnetic_loss = self._atomic_loss(
                 mask_rows(diff, nodes), nodes, frames, "fm", metrics, mae
             )
+            terms.append(("force_mag", prefactor(*self._fm, ratio) * magnetic_loss))
         if self.has_v:
-            loss += prefactor(*self._v, ratio) * self._extensive_loss(
+            frames = frame_selection("virial")
+            if supervised_positions is not None and frames is not False:
+                supervised_positions["virial"] = frames
+            virial_loss = self._extensive_loss(
                 model_dict["virial"],
                 label_dict["virial"],
-                label_frames(label_dict, "virial"),
+                frames,
                 "v",
                 inverse,
                 nonempty,
                 metrics,
                 mae,
             )
+            terms.append(("virial", prefactor(*self._v, ratio) * virial_loss))
         if self.has_ae:
             frames = label_frames(label_dict, "atom_ener")
             nodes = label_atoms(frames, mask, natoms, frame_id)
+            record_atoms(
+                supervised_positions,
+                "atom_energy",
+                nodes,
+                natoms,
+                packed=n_node is not None,
+            )
             target = work_precision(label_dict["atom_ener"])
             prediction = work_precision(model_dict["atom_energy"])
             diff = xp.reshape(target, (-1, 1)) - xp.reshape(prediction, (-1, 1))
-            loss += prefactor(*self._ae, ratio) * self._atomic_loss(
+            atomic_loss = self._atomic_loss(
                 mask_rows(diff, nodes), nodes, frames, "ae", metrics
             )
+            terms.append(("atom_energy", prefactor(*self._ae, ratio) * atomic_loss))
         if self.has_h:
-            loss += prefactor(*self._h, ratio) * self._hessian_loss(
+            curvature_loss = self._hessian_loss(
                 model_dict,
                 label_dict,
                 natoms,
@@ -489,8 +541,16 @@ class EnergyLoss(ScheduledLoss):
                 frame_id,
                 metrics,
                 mae,
+                supervised_positions,
+            )
+            terms.append(
+                (
+                    "hvp" if self.hvp is not None else "hessian",
+                    prefactor(*self._h, ratio) * curvature_loss,
+                )
             )
 
+        loss = supervised_sum(terms, supervised_positions)
         metrics["rmse"] = xp.sqrt(loss)
         return loss, metrics
 
@@ -498,7 +558,7 @@ class EnergyLoss(ScheduledLoss):
         self,
         prediction: Array,
         target: Array,
-        frames: Array | bool,
+        valid: Array | bool,
         name: str,
         inverse: Array | float,
         nonempty: Array | None,
@@ -507,10 +567,7 @@ class EnergyLoss(ScheduledLoss):
     ) -> Array:
         """Average energy or virial errors over their own labeled frames."""
         xp = array_api_compat.array_namespace(prediction)
-        found = has_labels(frames)
-        valid = frames
-        if nonempty is not None:
-            valid = nonempty if frames is True else nonempty & frames
+        found = has_labels(valid)
         prediction = work_precision(prediction)
         target = work_precision(target)
         ncomp = 1 if name == "e" else 9
@@ -554,6 +611,7 @@ class EnergyLoss(ScheduledLoss):
         frame_id: Array | None,
         metrics: dict[str, Array],
         mae: bool,
+        supervised_positions: dict[str, Array | bool] | None,
     ) -> Array:
         """Select the Cartesian, weighted and projected force labels independently."""
         xp = array_api_compat.array_namespace(model["force"])
@@ -567,6 +625,13 @@ class EnergyLoss(ScheduledLoss):
             keys = ("force",) if self.has_f else self._pf_labels
             frames = label_frames(labels, *keys)
             nodes = label_atoms(frames, mask, natoms, frame_id)
+            record_atoms(
+                supervised_positions,
+                "force",
+                nodes,
+                natoms,
+                packed=model.get("n_node") is not None,
+            )
             diff = mask_rows(residual, nodes)
             if self.relative_f is not None:
                 divisor = safe_vector_norm(mask_rows(target, nodes)) + self.relative_f
@@ -587,6 +652,8 @@ class EnergyLoss(ScheduledLoss):
         if self.has_gf:
             frames = label_frames(labels, "force", "drdq")
             nodes = label_atoms(frames, mask, natoms)
+            if not self.has_f:
+                record_atoms(supervised_positions, "force", nodes, natoms, packed=False)
             # Project the unnormalized Cartesian residual. Each generalized
             # coordinate contributes one frame label.
             jacobian = xp.reshape(labels["drdq"], (-1, 3, self.numb_generalized_coord))
@@ -657,6 +724,7 @@ class EnergyLoss(ScheduledLoss):
         frame_id: Array | None,
         metrics: dict[str, Array],
         mae: bool,
+        supervised_positions: dict[str, Array | bool] | None,
     ) -> Array:
         """Normalize each observed Hessian by its own Cartesian dimension."""
         mask = model.get("mask")
@@ -680,6 +748,9 @@ class EnergyLoss(ScheduledLoss):
             frames = label_frames(labels)
             valid = frames if nonempty is None else nonempty & frames
             nodes = label_atoms(valid, mask, natoms, frame_id)
+            record_atoms(
+                supervised_positions, "hvp", nodes, natoms, packed=frame_id is not None
+            )
             diff = mask_rows(xp.reshape(predicted - target, (-1, 3 * k)), nodes)
             per_node = xp.sum(xp.square(diff), axis=1)
             if frame_id is not None:
@@ -697,6 +768,8 @@ class EnergyLoss(ScheduledLoss):
         frames = label_frames(labels, "hessian")
         found = has_labels(frames)
         valid = frames if nonempty is None else nonempty & frames
+        if supervised_positions is not None:
+            supervised_positions["hessian"] = valid
         shape = (-1, 3 * natoms, 3 * natoms)
         diff = xp.reshape(work_precision(labels["hessian"]), shape) - xp.reshape(
             hessian, shape

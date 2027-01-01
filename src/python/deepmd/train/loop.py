@@ -1167,7 +1167,7 @@ class Trainer:
                         is_train=True, task_key=task.key
                     )
                     with self._training_context(task.key):
-                        loss, _, _ = self.wrapper(
+                        loss, _, _, _ = self.wrapper(
                             **input_dict,
                             cur_lr=self.scheduler.get_last_lr()[0],
                             label=label_dict,
@@ -1325,7 +1325,7 @@ class Trainer:
             )
             write = self.tensorboard.should_write(step + 1)
             with self._training_context(task_key):
-                loss, train_metrics, masks = self.wrapper(
+                loss, train_metrics, masks, _ = self.wrapper(
                     **batch.inputs,
                     cur_lr=cur_lr_sched,
                     label=batch.labels,
@@ -1333,9 +1333,9 @@ class Trainer:
                     return_masks=report or write,
                 )
                 scaled = (
-                    self.training_amp.scaler is not None
+                    loss.requires_grad
+                    and self.training_amp.scaler is not None
                     and task.loss.hessian_method is None
-                    and loss.requires_grad
                 )
                 if loss.requires_grad:
                     objective = self.training_amp.scaler.scale(loss) if scaled else loss
@@ -1401,7 +1401,7 @@ class Trainer:
         metrics = ValidationMetricAccumulator(task.loss)
         for _ii in range(task.valid_numb_batch):
             val_input, val_label = self.next_batch(is_train=False, task_key=task.key)
-            _vloss, validation_metrics, masks = self.wrapper(
+            _vloss, validation_metrics, masks, _ = self.wrapper(
                 **val_input,
                 cur_lr=learning_rate,
                 label=val_label,

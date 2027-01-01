@@ -180,7 +180,7 @@ class TestExpertTasks(unittest.TestCase):
         trainer = build_trainer(config)
         try:
             inputs, labels = trainer.next_batch(is_train=True, task_key="water")
-            loss, _, _ = trainer.wrapper(
+            loss, _, _, _ = trainer.wrapper(
                 **inputs, cur_lr=1e-3, label=labels, task_key="water"
             )
             if compiled:

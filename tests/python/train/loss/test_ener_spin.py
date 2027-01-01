@@ -49,7 +49,13 @@ def test_magnetic_and_real_force_masks(mode: str) -> None:
         "find_force_mag": True,
         "find_atom_pref": force.new_tensor([1, 0]),
     }
-    value, metrics = loss(1.0, 2, model, labels)
+    supervised = {}
+    value, metrics = loss(1.0, 2, model, labels, supervised_positions=supervised)
+    assert supervised.keys() == {"force", "force_mag"}
+    torch.testing.assert_close(supervised["force"], model["mask"].bool())
+    torch.testing.assert_close(
+        supervised["force_mag"], model["mask_mag"][..., 0].bool()
+    )
     power = 2 if mode == "mse" else 1
     real = ((3 - force[0, 0, 0]) / 4).pow(power)
     magnetic = (2 - field[0, 1, 1]).pow(power) + (3 - field[1, 0, 2]).pow(power)
@@ -66,7 +72,7 @@ def test_magnetic_and_real_force_masks(mode: str) -> None:
 
 
 def test_empty_magnetic_mask_and_missing_label() -> None:
-    """An empty active set has zero gradient. Missing supervision reports NaN."""
+    """Empty magnetic selections have no gradient path. Missing labels report NaN."""
     loss = EnergySpinLoss(start_pref_fm=1.0)
     field = torch.ones((2, 3), device=DEVICE, requires_grad=True)
     model = {
@@ -79,9 +85,15 @@ def test_empty_magnetic_mask_and_missing_label() -> None:
             "force_mag": torch.full_like(field, torch.nan),
             "find_force_mag": found,
         }
-        value, metrics = loss(1.0, 2, model, labels, mae=True)
+        supervised = {}
+        value, metrics = loss(
+            1.0, 2, model, labels, mae=True, supervised_positions=supervised
+        )
         assert value.item() == 0
-        (grad,) = torch.autograd.grad(value, field)
-        torch.testing.assert_close(grad, torch.zeros_like(field))
+        if found:
+            assert not supervised["force_mag"].any()
+            assert not value.requires_grad
+        else:
+            assert not supervised and not value.requires_grad
         for key in ("rmse_fm", "mae_fm"):
             assert metrics[key].item() == 0 if found else metrics[key].isnan()

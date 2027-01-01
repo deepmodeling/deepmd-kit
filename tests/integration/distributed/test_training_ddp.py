@@ -398,7 +398,7 @@ def _backward(
     """Run a backward pass without an optimizer update."""
     trainer.wrapper.train()
     trainer.optimizer.zero_grad(set_to_none=True)
-    loss, _, _ = trainer.wrapper(**inputs, cur_lr=learning_rate, label=labels)
+    loss, _, _, _ = trainer.wrapper(**inputs, cur_lr=learning_rate, label=labels)
     loss.backward()
     return _gradients(trainer)
 
@@ -1266,7 +1266,7 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
 
     def loss(module: torch.nn.Module) -> torch.Tensor:
         torch.manual_seed(rank)
-        value, _, _ = module(**inputs, cur_lr=1e-3, label=labels, task_key="Default")
+        value, _, _, _ = module(**inputs, cur_lr=1e-3, label=labels, task_key="Default")
         return value
 
     reduced = 0

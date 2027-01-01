@@ -176,8 +176,8 @@ def test_projected_hessian_training(preset: str) -> None:
         wrapper = supervised(1.0, options)
         objective = wrapper.tasks[DEFAULT_TASK_KEY].loss
         batch_labels = labels | data
-        loss, metrics, _ = wrapper(coord, atype, label=batch_labels, cur_lr=1.0)
-        center_loss, _, _ = baseline(coord, atype, label=labels, cur_lr=1.0)
+        loss, metrics, _, _ = wrapper(coord, atype, label=batch_labels, cur_lr=1.0)
+        center_loss, _, _, _ = baseline(coord, atype, label=labels, cur_lr=1.0)
         extra = loss - center_loss
         actual_gradient = gradients(extra)
         assert (
@@ -278,7 +278,9 @@ def test_molecular_hvp_dropout(
         batch = trainer.next_batch()
         batch.labels["hvp_probe"].fill_(1.0)
         batch.labels["hvp"].zero_()
-        _, metrics, _ = trainer.wrapper(**batch.inputs, label=batch.labels, cur_lr=1e-3)
+        _, metrics, _, _ = trainer.wrapper(
+            **batch.inputs, label=batch.labels, cur_lr=1e-3
+        )
         assert metrics["rmse_hvp"] < 1e-8
     finally:
         trainer.close()
@@ -317,7 +319,7 @@ def test_bounded_hvp_reselects_displaced_neighbors(
         dof = 3 * (atype >= 0).sum(dim=1)
         product = (minus - plus) / (2 * h)
         expected = (product.square().sum(dim=(1, 2)) / dof.square()).mean()
-        actual, _, _ = trainer.wrapper(
+        actual, _, _, _ = trainer.wrapper(
             **batch.inputs,
             label=batch.labels,
             cur_lr=1e-3,
@@ -357,7 +359,7 @@ def test_compiled_mixed_hessian_step(
         parameters = tuple(p for p in model.parameters() if p.requires_grad)
         with trainer._training_context("Default"):
             expected = forward_graph(model, **inputs, compute_hessian=True)["hessian"]
-            loss, metrics, _ = trainer.wrapper(**inputs, cur_lr=1e-3, label=labels)
+            loss, metrics, _, _ = trainer.wrapper(**inputs, cur_lr=1e-3, label=labels)
             executor = task.executor
             assert executor._graphs
             result = forward_graph(

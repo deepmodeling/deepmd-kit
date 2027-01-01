@@ -225,7 +225,10 @@ def test_shared_les_curvature() -> None:
 
     for key in ("short", "full", "exact", "prop", "fd", "full", "short"):
         wrapper.zero_grad(set_to_none=True)
-        loss, _, _ = wrapper(coord, atype, label=labels[key], cur_lr=1.0, task_key=key)
+        loss, _, _, supervised = wrapper(
+            coord, atype, label=labels[key], cur_lr=1.0, task_key=key
+        )
+        assert supervised.keys() == objectives[key].required_outputs
         loss.backward()
         ref = "exact" if key == "fd" else key
         tol = 1e-6 if key == "fd" else 1e-10

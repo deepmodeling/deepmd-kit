@@ -95,7 +95,7 @@ def forward_hessian_objective(
 
 
 class TrainingObjective(ModelState):
-    """Evaluate a task and return its loss, detached metrics and optional site masks."""
+    """Evaluate a task and retain the positions supervised by each prediction."""
 
     def __init__(
         self,
@@ -133,7 +133,12 @@ class TrainingObjective(ModelState):
         n_node: torch.Tensor | None = None,
         prepared_batch: BatchGraph | None = None,
         return_masks: bool = False,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+    ) -> tuple[
+        torch.Tensor,
+        dict[str, torch.Tensor],
+        dict[str, torch.Tensor] | None,
+        dict[str, torch.Tensor | bool],
+    ]:
         task = self.tasks[task_key]
         model, objective = task.model, task.loss
         executor, request = task.executor, objective.required_outputs
@@ -185,8 +190,14 @@ class TrainingObjective(ModelState):
                 # Custom objectives receive the input moments alongside the
                 # predicted magnetic forces and their site mask.
                 prediction["spin"] = spin
-            loss, metrics = objective(cur_lr, atype.shape[-1], prediction, label)
-        # Diagnostics do not retain the backward graph.
+            supervised_positions: dict[str, torch.Tensor | bool] = {}
+            loss, metrics = objective(
+                cur_lr,
+                atype.shape[-1],
+                prediction,
+                label,
+                supervised_positions=supervised_positions if self.training else None,
+            )
         metrics = {
             key: value.detach() if torch.is_tensor(value) else value
             for key, value in metrics.items()
@@ -198,4 +209,4 @@ class TrainingObjective(ModelState):
                 for key in ("mask", "mask_mag")
                 if key in prediction
             }
-        return loss, metrics, masks
+        return loss, metrics, masks, supervised_positions
