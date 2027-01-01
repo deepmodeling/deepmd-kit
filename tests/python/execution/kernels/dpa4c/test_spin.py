@@ -193,8 +193,10 @@ def _check_spin_compression(
 @pytest.mark.cuda_ci
 @_GPU
 @pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
-def test_spin_magnetic_force_splits_into_onsite_and_neighbour(spin_mode: str) -> None:
-    """Compare the two magnetic cotangents before reduction onto source nodes."""
+def test_spin_magnetic_force_splits_into_onsite_and_neighbour(
+    monkeypatch: pytest.MonkeyPatch, spin_mode: str
+) -> None:
+    """Check both magnetic cotangents and the saved moments used to compute them."""
     descriptor = _build_descriptor(32, spin_mode=spin_mode)
     graph, atype = _build_graph(descriptor, canonical=True)
     spin = _moments(len(atype), atype.device, seed=11)
@@ -210,12 +212,10 @@ def test_spin_magnetic_force_splits_into_onsite_and_neighbour(spin_mode: str) ->
         torch.testing.assert_close(gradient, reference, atol=8e-6, rtol=1e-4)
 
     descriptor.enable_compression(0.5)
+    monkeypatch.setenv("DP_CUDA_INFER", "1")
     spin.requires_grad_()
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        dpa4c_graph_compress,
-    )
-
-    value = dpa4c_graph_compress(descriptor, graph, atype, spin)
+    with _compressed_call():
+        value = descriptor.call_graph(graph, atype, spin=spin).invariant
     with torch.no_grad():
         spin.add_(0.25)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
