@@ -12,6 +12,7 @@ import torch
 from deepmd import (
     deploy,
     execution,
+    infer,
 )
 from deepmd.deploy.freezer import (
     Artifact,
@@ -67,3 +68,28 @@ def test_trained_checkpoint(artifact: Artifact, tmp_path: Path) -> None:
         )
     with pytest.raises(ValueError, match=r"\.pt"):
         deploy.freeze(artifact.path, tmp_path / "copy.pt2")
+
+
+def test_session_requests(artifact: Artifact) -> None:
+    """A prepared output subset does not change subsequent requests."""
+    with np.load(SOURCE.with_suffix(".npz")) as data:
+        frames = AtomicFrames(
+            data["coord"], data["atype"], pbc=True, cell=data["box"].reshape(-1, 3, 3)
+        )
+    with (
+        infer.open_session(SOURCE, device="cpu") as source,
+        infer.open_session(artifact.path, device="cpu") as session,
+    ):
+        assert session.reference_columns["atom_energy"] == "atom_ener"
+        for name in ("atom_energy", "force"):
+            expected = source.predict(frames, outputs=(name,))
+            actual = session.predict(frames, outputs=(name,), batch_size=2)
+            assert tuple(actual) == (name,)
+            np.testing.assert_allclose(
+                actual[name], expected[name], atol=1e-11, rtol=1e-11
+            )
+            np.testing.assert_array_equal(actual.valid(name), expected.valid(name))
+        with pytest.raises(ValueError, match="descriptor"):
+            session.prepare(features=("descriptor",))
+        with pytest.raises(ValueError, match="atom_virial"):
+            session.prepare(outputs=("atom_virial",))

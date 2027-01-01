@@ -1,33 +1,28 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Public prediction interfaces for trained and deployed models."""
+"""Prediction and analysis of atomistic models."""
 
-from deepmd.infer.api.electronic import (
-    DeepDensity,
-    DeepPopulation,
+from importlib import (
+    import_module,
 )
-from deepmd.infer.api.energy import (
-    DeepPot,
-)
-from deepmd.infer.api.evaluator import (
-    DeepEval,
-)
-from deepmd.infer.api.reduced import (
-    DeepDOS,
-    DeepProperty,
-)
-from deepmd.infer.api.tensor import (
-    DeepTensor,
+from typing import (
+    TYPE_CHECKING,
+    Any,
 )
 
-DeepEval._evaluators = {
-    "ener": DeepPot,
-    "dos": DeepDOS,
-    "dipole": DeepTensor,
-    "polar": DeepTensor,
-    "property": DeepProperty,
-    "density": DeepDensity,
-    "population": DeepPopulation,
-}
+if TYPE_CHECKING:
+    from .api import (
+        DeepDensity,
+        DeepDOS,
+        DeepEval,
+        DeepPopulation,
+        DeepPot,
+        DeepProperty,
+        DeepTensor,
+    )
+    from .prediction import (
+        Session,
+        open_session,
+    )
 
 __all__ = [
     "DeepDOS",
@@ -37,4 +32,19 @@ __all__ = [
     "DeepPot",
     "DeepProperty",
     "DeepTensor",
+    "Session",
+    "open_session",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Load only the operation requested by the caller."""
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name in {"Session", "open_session"}:
+        module = "prediction"
+    else:
+        module = "api"
+    value = getattr(import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value

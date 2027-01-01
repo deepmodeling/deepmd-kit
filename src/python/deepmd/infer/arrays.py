@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Bind whole-frame input axes and restore the corresponding NumPy results."""
+
+from __future__ import (
+    annotations,
+)
+
+from dataclasses import (
+    replace,
+)
+from functools import (
+    cached_property,
+)
+from typing import (
+    TYPE_CHECKING,
+)
+
+import numpy as np
+
+from deepmd.execution.runtime.tensor import (
+    host_tensor,
+)
+from deepmd.quantities import (
+    ModelOutputs,
+)
+from deepmd.structures import (
+    AtomicFrames,
+    remap_atom_types,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+        Mapping,
+    )
+
+    import torch
+
+    from deepmd.quantities import (
+        ObservedValues,
+        QuantitySpec,
+    )
+    from deepmd.structures import (
+        FrameRequirements,
+    )
+
+
+def _condition(
+    frames: AtomicFrames,
+    name: str,
+    spec: QuantitySpec,
+    observed: ObservedValues,
+    model: torch.nn.Module,
+) -> np.ndarray:
+    """Expand shared values on their declared axis before selecting frames."""
+    values = observed.values
+    mask = observed.frame_present
+    sizes = {"xyz": 3, "atom": frames.positions.shape[-2]}
+    if "point" in spec.axes:
+        sizes["point"] = values.shape[-2]
+    tail = tuple(sizes.get(axis, axis) for axis in spec.axes)
+    offsets = frames.slot_offsets if "atom" in spec.axes else frames.point_offsets
+    packed = offsets is not None and spec.row_axis is not None
+    shape = tail if packed else (frames.nframes, *tail)
+    accepted = {shape, tail}
+    if name == "aparam":
+        accepted.update({(tail[-1],), (1, tail[-1])})
+    if not packed and name != "grid":
+        accepted.add((1, *tail))
+    if values.ndim == 0 and tail == (1,):
+        accepted.add(())
+    if values.shape not in accepted:
+        raise ValueError(
+            f"Expected {name} with shape {shape} or shared rows, got {values.shape}"
+        )
+    values = np.broadcast_to(values, shape)
+    if mask is not None and packed:
+        mask = np.repeat(mask, np.diff(offsets))
+    if observed.row_present is not None:
+        mask = observed.row_present
+        if "atom" in spec.axes:
+            mask = mask | (frames.atom_types < 0)
+    if mask is not None and not mask.all():
+        default = None
+        if name == "fparam":
+            default = model.get_default_fparam()
+        elif name == "charge_spin":
+            default = model.get_default_chg_spin()
+        if default is None:
+            raise ValueError(
+                f"Missing {name} for some input rows and no default is defined"
+            )
+        present = mask.reshape(mask.shape + (1,) * (values.ndim - mask.ndim))
+        values = np.where(present, values, default)
+    if "atom" in spec.axes:
+        values = np.where((frames.atom_types >= 0)[..., None], values, 0)
+    if name == "charge_spin":
+        from deepmd.dpmodel.charge_state import (
+            validate_charge_states,
+        )
+
+        return validate_charge_states(values, nframes=frames.nframes)
+    if not np.isfinite(values).all():
+        raise ValueError(f"Expected finite values for {name}")
+    return values
+
+
+def bind_frames(
+    frames: AtomicFrames,
+    type_map: tuple[str, ...],
+    requirements: FrameRequirements,
+    model: torch.nn.Module,
+) -> AtomicFrames:
+    """Resolve elements and conditions before splitting a host batch."""
+    if not isinstance(frames.positions, np.ndarray):
+        raise TypeError("Use session.prepare for device tensors")
+    if frames.type_map == type_map and not frames.conditions:
+        return frames
+    types = remap_atom_types(frames.atom_types, frames.type_map, type_map)
+    conditions = {
+        name: _condition(frames, name, spec, observed, model)
+        for name, spec in requirements.conditions.items()
+        if (observed := frames.conditions.get(name)) is not None
+    }
+    return replace(
+        frames,
+        atom_types=types,
+        type_map=type_map,
+        conditions=conditions,
+        point_offsets=frames.point_offsets if "grid" in conditions else None,
+    )
+
+
+def groups(frames: AtomicFrames) -> Iterator[tuple[int, int, bool]]:
+    """Yield consecutive intervals with a common boundary and rectangular shape."""
+    if (
+        isinstance(frames.pbc, bool)
+        and frames.slot_offsets is None
+        and frames.point_offsets is None
+    ):
+        yield frames.nframes, frames.positions.shape[-2], frames.pbc
+        return
+    pbc = np.broadcast_to(frames.pbc, (frames.nframes, 3))
+    if np.any(pbc != pbc[:, :1]):
+        raise ValueError("Partial periodicity is unavailable for this computation")
+    split = pbc[1:, 0] != pbc[:-1, 0]
+    slots = None
+    if frames.slot_offsets is not None:
+        slots = np.diff(frames.slot_offsets)
+        split |= slots[1:] != slots[:-1]
+    if frames.point_offsets is not None:
+        points = np.diff(frames.point_offsets)
+        split |= points[1:] != points[:-1]
+    for end in (*list(np.flatnonzero(split) + 1), frames.nframes):
+        width = frames.positions.shape[-2] if slots is None else int(slots[end - 1])
+        yield end, width, bool(pbc[end - 1, 0])
+
+
+def device_frames(
+    frames: AtomicFrames,
+    periodic: bool,
+    device: torch.device,
+    precision: torch.dtype,
+) -> AtomicFrames:
+    """Transfer one rectangular group, broadcasting shared types and cells in place."""
+    nf = frames.nframes
+
+    def tensor(values: np.ndarray) -> torch.Tensor:
+        return host_tensor(values, device=device, dtype=precision)
+
+    positions = tensor(frames.positions).reshape(nf, -1, 3)
+    types = host_tensor(frames.atom_types, device=device)
+    if frames.slot_offsets is not None:
+        types = types.reshape(positions.shape[:-1])
+    conditions = {}
+    for name, observed in frames.conditions.items():
+        values = tensor(observed.values)
+        if (name == "grid" and frames.point_offsets is not None) or (
+            name in ("aparam", "spin") and frames.slot_offsets is not None
+        ):
+            values = values.reshape(nf, -1, *values.shape[1:])
+        conditions[name] = values
+    return AtomicFrames(
+        positions=positions,
+        atom_types=types.expand(positions.shape[:-1]),
+        type_map=frames.type_map,
+        pbc=periodic,
+        cell=tensor(frames.cell).expand(nf, 3, 3) if periodic else None,
+        conditions=conditions,
+    )
+
+
+class HostResults:
+    """Write completed frame intervals directly into independently owned arrays."""
+
+    def __init__(self, frames: AtomicFrames) -> None:
+        self.frames = frames
+        self.values: dict[str, np.ndarray] = {}
+        self.blocks: dict[str, list[np.ndarray]] = {}
+        self.validity: dict[str, np.ndarray] = {}
+        self.contributions: dict[str, np.ndarray] = {}
+        self.specs: Mapping[str, QuantitySpec]
+
+    @cached_property
+    def _variable_atoms(self) -> bool:
+        frames = self.frames
+        mask = frames.atom_types >= 0
+        if frames.slot_offsets is not None:
+            counts = np.diff(np.r_[0, mask.cumsum()][frames.slot_offsets])
+        elif mask.ndim == 2:
+            counts = mask.sum(axis=1)
+        else:
+            return False
+        return bool(np.any(counts != counts[0]))
+
+    def _write(
+        self,
+        target: dict[str, np.ndarray],
+        name: str,
+        tensor: torch.Tensor,
+        rows: slice,
+        offsets: np.ndarray | None,
+        axis: int,
+    ) -> None:
+        values = tensor.detach().cpu().numpy()
+        capacity = self.frames.nframes
+        if offsets is not None:
+            # A tensor response can have component axes before its row axis.
+            values = np.moveaxis(values, 0, axis)
+            values = values.reshape(*values.shape[:axis], -1, *values.shape[axis + 2 :])
+            rows = slice(offsets[rows.start], offsets[rows.stop])
+            capacity = int(offsets[-1])
+        if name not in target:
+            shape = list(values.shape)
+            shape[axis] = capacity
+            target[name] = np.empty(shape, dtype=values.dtype)
+        target[name][(slice(None),) * axis + (rows,)] = values
+
+    def put(self, rows: slice, batch: ModelOutputs) -> None:
+        self.specs = batch.specs
+        for name, value in batch.items():
+            spec = self.specs[name]
+            row = spec.row_axis
+            offsets = None
+            if row is not None:
+                offsets = (
+                    self.frames.point_offsets
+                    if spec.axes[row] == "point"
+                    else self.frames.slot_offsets
+                )
+            self._write(self.validity, name, batch.valid(name), rows, offsets, 0)
+            contributors = batch.contributions(name)
+            if contributors is not None:
+                self._write(
+                    self.contributions,
+                    name,
+                    contributors,
+                    rows,
+                    self.frames.slot_offsets,
+                    0,
+                )
+            if spec.axes.count("atom") == 2 and self._variable_atoms:
+                blocks = self.blocks.setdefault(name, [])
+                blocks.extend(block.detach().cpu().numpy().copy() for block in value)
+            else:
+                axis = row if offsets is not None else 0
+                self._write(self.values, name, value, rows, offsets, axis)
+
+    def result(self) -> ModelOutputs:
+        values = {name: tuple(blocks) for name, blocks in self.blocks.items()}
+        return ModelOutputs(
+            {
+                name: values[name] if name in values else self.values[name]
+                for name in self.specs
+            },
+            self.specs,
+            self.validity,
+            contributions=self.contributions,
+            slot_offsets=None
+            if self.frames.slot_offsets is None
+            else self.frames.slot_offsets.copy(),
+            point_offsets=None
+            if self.frames.point_offsets is None
+            else self.frames.point_offsets.copy(),
+        )
