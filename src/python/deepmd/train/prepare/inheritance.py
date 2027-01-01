@@ -38,6 +38,9 @@ from deepmd.config.multi_task import (
 from deepmd.dpmodel.builder import (
     resolve_fitting_widths,
 )
+from deepmd.dpmodel.definition import (
+    component_records,
+)
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
     map_pair_exclude_types,
@@ -49,6 +52,7 @@ from deepmd.dpmodel.nn.experts import (
     element_names,
 )
 from deepmd.dpmodel.options.composition import (
+    fitting_type_of,
     resolve_task_options,
 )
 from deepmd.dpmodel.options.descriptor import (
@@ -56,6 +60,7 @@ from deepmd.dpmodel.options.descriptor import (
 )
 from deepmd.dpmodel.options.fitting import (
     NEURON_ALIAS,
+    fitting_variant_type_args,
 )
 from deepmd.dpmodel.spin import (
     spin_selection,
@@ -81,6 +86,9 @@ __all__ = [
     "inherit_task",
     "match_learned_paths",
     "project_network",
+    "validate_fitting_layout",
+    "validate_initialization",
+    "validate_saved_readouts",
     "warn_configuration_mismatch_during_finetune",
     "warn_descriptor_config_differences",
 ]
@@ -91,6 +99,103 @@ _IGNORED_DESCRIPTOR_KEYS = frozenset({"trainable", "moe"})
 _MISSING = object()
 _MAX_DESCRIPTOR_CONFIG_DIFFS = 20
 _MAX_CONFIG_VALUE_LENGTH = 200
+
+
+def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
+    """Identify the ordered labels of type and expert weights in one task."""
+    rows = {}
+    for path, node, types in component_records(params):
+        if types is not None:
+            rows[f"{path}type_map"] = types
+        moe = node.get("moe")
+        if moe is not None:
+            elements = element_names(moe.get("element", True), types)
+            if elements:
+                rows[f"{path}moe.element"] = elements
+    return rows
+
+
+def validate_initialization(source: TrainingSource, layout: dict[str, Any]) -> None:
+    """Match weight rows and preserve magnetic elements on restart."""
+    branches = source.task_params
+    models = layout.get("model_dict")
+    if models is None:
+        # A model-wide override applies to every inherited task.
+        models = dict.fromkeys(branches, layout)
+    for key, model in models.items():
+        if key not in branches:
+            raise ValueError(
+                f"Cannot initialize task {key!r} from {source.path!r}. "
+                f"Expected one of {list(branches)}."
+            )
+        branch = branches[key]
+        current = _element_rows(model)
+        # Missing metadata in a legacy checkpoint and fresh zero-valued
+        # expert banks have no saved row assignments to compare.
+        for name, saved in _element_rows(branch).items():
+            if name not in current or current[name] == saved:
+                continue
+            raise ValueError(
+                f"Cannot load '{source.path}' for task {key!r} with "
+                f"{name} {current[name]}. The checkpoint requires "
+                f"the ordered {name} {saved}."
+            )
+        if source.mode != "restart":
+            continue
+        # The model rebuilds spin gates from the input. Equal weight shapes
+        # therefore cannot establish that the same elements carry spin.
+        expected = spin_selection(branch)
+        actual = spin_selection(model)
+        if expected != actual:
+            raise ValueError(
+                f"Cannot restart '{source.path}' for task {key!r} with different "
+                "spin settings (spin.use_spin, scheme or virtual_scale). "
+                f"The checkpoint requires {expected}, got {actual}."
+            )
+
+
+def validate_fitting_layout(
+    source: Mapping[str, Any], target: Mapping[str, Any], path: str
+) -> None:
+    """Match the observable, feature axes and hidden layers of a retained head."""
+    for option in (
+        "type",
+        "property_name",
+        "task_dim",
+        "intensive",
+        "neuron",
+        "activation_function",
+        "numb_fparam",
+        "numb_aparam",
+        "use_aparam_as_mask",
+        "dim_case_embd",
+    ):
+        before = source.get(option)
+        after = target.get(option)
+        if option == "neuron" and (before == "auto" or after == "auto"):
+            continue
+        if before != after:
+            raise ValueError(
+                f"Cannot transfer {path}.{option} from {before!r} to {after!r}. "
+                "Use --finetune with finetune_head='RANDOM' for a new readout."
+            )
+
+
+def validate_saved_readouts(source: TrainingSource, target: dict[str, Any]) -> None:
+    """Check the effective head of each initialized or restarted task."""
+    schema = Argument("fitting_net", dict, sub_variants=[fitting_variant_type_args()])
+
+    def options(term: dict[str, Any]) -> dict[str, Any]:
+        head = {**term.get("fitting_net", {}), "type": fitting_type_of(term)}
+        return schema.normalize_value(head, trim_pattern="_*")
+
+    for task, model in target.get("model_dict", {DEFAULT_TASK_KEY: target}).items():
+        saved = source.task_params.get(task)
+        if not saved:
+            continue
+        for path, current, previous in _matching_terms(model, saved):
+            name = f"{task}.{path.removesuffix('descriptor')}fitting_net"
+            validate_fitting_layout(options(previous), options(current), name)
 
 
 def _inherited_heads(
@@ -145,23 +250,21 @@ def _inherited_heads(
 
 
 def _shared_inheritance(
-    groups: Mapping[str, SharedGroup] | None, heads: Mapping[str, str]
-) -> dict[tuple[str, str], str]:
-    """Identify the retained task supplying each fully shared new component.
-
-    A partial reference cannot determine an entire descriptor. Multiple
-    retained tasks keep their own sources for the check of aligned tensors.
-    """
+    groups: Mapping[str, SharedGroup] | None,
+    heads: Mapping[str, str],
+    descriptors: Mapping[str, str],
+) -> dict[SharedReference, SharedReference]:
+    """Identify a retained owner at each complete shared component position."""
     owners = {}
     for group in (groups or {}).values():
-        members = {
-            ref.task for ref in group.links if ref.index is None and ref.level == 0
-        }
-        retained = members.intersection(heads)
+        sources = descriptors if group.links[0].field == "descriptor" else heads
+        complete = [ref for ref in group.links if ref.level == 0]
+        retained = [ref for ref in complete if ref.task in sources]
         if retained:
-            owner = min(retained, key=lambda key: (heads[key], key))
-            for key in members - retained:
-                owners[key, group.links[0].field] = owner
+            owner = min(retained, key=lambda ref: (sources[ref.task], ref.task))
+            for ref in complete:
+                if ref.task not in sources:
+                    owners[ref] = owner
     return owners
 
 
@@ -173,6 +276,7 @@ def get_finetune_rules(
     *,
     shared_links: Mapping[str, SharedGroup] | None = None,
     preserve_descriptor_task: bool = False,
+    descriptor_tasks: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, FinetuneRuleItem]]:
     """Resolve source tasks and shared networks before projecting any definitions."""
     multitask = "model_dict" in model_config
@@ -193,14 +297,28 @@ def get_finetune_rules(
     heads = _inherited_heads(
         source, targets, multitask=multitask, source_task=source_task
     )
-    owners = _shared_inheritance(shared_links, heads)
     if not source.task_params:
         raise ValueError(f"No pretrained tasks found in {source.path!r}.")
+    descriptors = heads.copy()
+    if descriptor_tasks:
+        directory = TaskDirectory(source.model_params)
+        for key, name in descriptor_tasks.items():
+            if key not in targets:
+                raise ValueError(f"Unknown descriptor target task {key!r}.")
+            selected = directory.resolve(name) or DEFAULT_TASK_KEY
+            if key in heads and heads[key] != selected:
+                raise ValueError(
+                    f"Task {key!r} cannot inherit a descriptor from {selected!r} "
+                    f"and a fitting from {heads[key]!r}."
+                )
+            descriptors[key] = selected
+    owners = _shared_inheritance(shared_links, heads, descriptors)
     first = next(iter(source.task_params))
     rules = {}
     for key, target in targets.items():
-        descriptor = owners.get((key, "descriptor"), key)
-        head = heads.get(descriptor, first)
+        ref = SharedReference(key, "descriptor")
+        owner = owners.get(ref, ref)
+        head = descriptors.get(owner.task, first)
         rules[key] = inherit_task(
             target,
             source.task_params[head],
@@ -213,15 +331,17 @@ def get_finetune_rules(
         )
     if not multitask:
         return targets[DEFAULT_TASK_KEY], rules
-    if change_model_params:
-        # A new task can join a retained readout even if its descriptor
-        # comes from a different source. Only the readout definition follows
-        # that reference. Case codes and output calibration remain task-local.
-        for (key, field), owner in owners.items():
-            if field != "descriptor":
-                source_ref = SharedReference(owner, field)
-                target_ref = SharedReference(key, field)
-                target_ref.assign(targets, deepcopy(source_ref.recorded_value(targets)))
+    for ref, owner in owners.items():
+        if ref.field == "descriptor":
+            if ref.index is None:
+                continue
+            # Only this segment follows the retained task. Unshared siblings
+            # keep the task's own source, even if their dimensions coincide.
+            rules[ref.task].descriptor_sources[ref.index] = SharedReference(
+                descriptors[owner.task], owner.field, owner.index
+            )
+        if change_model_params:
+            ref.assign(targets, deepcopy(owner.recorded_value(targets)))
     shared = {k: deepcopy(v) for k, v in model_config.items() if k != "model_dict"}
     return {**shared, "model_dict": targets}, rules
 
@@ -547,6 +667,7 @@ class FinetuneRuleItem:
     convert_to_native_spin: bool = False
     inherit_descriptor: bool = False
     preserve_descriptor_task: bool = False
+    descriptor_sources: dict[int, SharedReference] = field(default_factory=dict)
     indices: list[int] | None = field(init=False, default=None)
     has_new_type: bool = field(init=False, default=False)
 

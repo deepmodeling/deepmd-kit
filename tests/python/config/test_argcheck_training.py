@@ -327,6 +327,29 @@ def test_training_aliases_and_conflicts(tmp_path: Path) -> None:
         resolve_training(source)
 
 
+def test_alias_element_types() -> None:
+    source = _training_input({"systems": "dataset"})
+    source["learning_rate"] = {"start_lr": 1e-3}
+    fitting = source["model"]["fitting_net"]
+    fitting.update(neuron=[1], n_neuron=[1])
+    assert resolve_training(source)[0]["model"]["fitting_net"]["neuron"] == [1]
+    for invalid in (True, 1.0):
+        fitting["n_neuron"] = [invalid]
+        with pytest.raises(ValueError, match=r"model.fitting_net.n_neuron"):
+            resolve_training(source)
+
+
+def test_real_list_aliases() -> None:
+    group = {"systems": ["a", "b"], "sys_probs": [0, 1], "sys_weights": [0.0, 1.0]}
+    source = _training_input(group)
+    source["learning_rate"] = {"start_lr": 1e-3}
+    resolved, _ = resolve_training(source)
+    assert resolved["training"]["training_data"]["sys_probs"] == [0, 1]
+    group["sys_weights"] = [0.0, True]
+    with pytest.raises(ValueError, match=r"training.training_data.sys_weights"):
+        resolve_training(source)
+
+
 def test_training_coefficients() -> None:
     source = _training_input({"systems": "dataset"})
     for kind, field, value in (

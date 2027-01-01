@@ -61,6 +61,10 @@ from deepmd.dpmodel.spin import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
     import torch
 
 MODEL_VERSION = 4
@@ -71,6 +75,38 @@ def expand_model_composition(data: dict) -> dict:
     data = expand_model_preset(data)
     validate_srtab(data)
     return expand_bridging_method(data)
+
+
+def component_records(
+    params: dict[str, Any],
+) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
+    """Visit task definitions in state-dictionary order with inherited type maps."""
+
+    def visit(
+        node: dict[str, Any], path: str, types: list[str] | None
+    ) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
+        types = node.get("type_map", types)
+        yield path, node, types
+        # A switching model registers the learned term before the pair table.
+        if "use_srtab" in node:
+            path += "models.0."
+        if isinstance(node.get("descriptor"), dict):
+            yield from visit(node["descriptor"], f"{path}descriptor.", types)
+            head = node.get("fitting_net", {})
+            if isinstance(head, dict):
+                yield from visit(head, f"{path}fitting_net.", types)
+            interaction = node.get("long_range")
+            if isinstance(interaction, dict):
+                for field in ("charge_net", "kernel"):
+                    component = interaction.get(field)
+                    if isinstance(component, dict):
+                        yield from visit(component, f"{path}long_range.{field}.", types)
+        for key, attr in (("models", "models"), ("list", "descrpt_list")):
+            for index, child in enumerate(node.get(key, ())):
+                yield from visit(child, f"{path}{attr}.{index}.", types)
+
+    definition = expand_model_composition(params)
+    yield from visit(definition, "", None)
 
 
 @dataclass(frozen=True)
@@ -114,9 +150,9 @@ def embedding_defaults(kind: str) -> dict[str, Any]:
     return {name: parameters[name].default for name in fields if name in parameters}
 
 
-def hybrid_child_options(child: dict[str, Any]) -> dict[str, Any]:
+def descriptor_options(child: dict[str, Any]) -> dict[str, Any]:
     """Resolve settings omitted by programmatic descriptor construction."""
-    kind = canonical_descriptor_type(child["type"])
+    kind = canonical_descriptor_type(child.get("type", ""))
     if kind in ("se_e2_a", "se_e2_r", "se_e3", "se_e3_tebd", "se_atten", "se_atten_v2"):
         defaults = embedding_defaults(kind)
         return {**deepcopy(defaults), **child}
@@ -171,13 +207,13 @@ def _record_descriptor(
             **config,
             "_slot_cutoff": descriptor.slot_cutoff,
             "list": [
-                _record_descriptor(hybrid_child_options(child), leaf, inherited_pairs)
+                _record_descriptor(child, leaf, inherited_pairs)
                 for child, leaf in zip(
                     config["list"], descriptor.descrpt_list, strict=True
                 )
             ],
         }
-    options = _network_options(config, descriptor)
+    options = _network_options(descriptor_options(config), descriptor)
     default = descriptor.get_default_chg_spin()
     if default is not None or "default_chg_spin" in options:
         options["default_chg_spin"] = frame_default_values(default)

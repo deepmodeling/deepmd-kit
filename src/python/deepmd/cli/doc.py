@@ -71,7 +71,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
         training_arguments,
     )
 
-    sections = training_arguments(multi_task)
+    sections = training_arguments(multi_task, raw=True)
     for section in sections:
         _document_fields(section)
     return sections
@@ -153,4 +153,4 @@ def gen_json_schema(multi_task: bool = False) -> str:
         training_arguments,
     )
 
-    return json.dumps(training_schema(training_arguments(multi_task)))
+    return json.dumps(training_schema(training_arguments(multi_task, raw=True)))

@@ -21,6 +21,7 @@ from deepmd.cli.main import (
     main,
 )
 from deepmd.train import (
+    resolve,
     run,
 )
 from deepmd.train.prepare.initialization import (
@@ -177,7 +178,16 @@ def test_training_launch_directory(
     with patch(
         "os.chdir", side_effect=AssertionError("changed the caller's directory")
     ):
-        result = run("inputs/input.json", launch_dir=base, output="resolved.json")
+        resolved = resolve("inputs/input.json", launch_dir=base)
+        assert resolved.systems["first"]["training_data"] == (
+            str(base.absolute() / "data"),
+        )
+        with pytest.raises(ValueError, match="override"):
+            run(resolved, restart="missing.pt")
+        with pytest.raises(ValueError, match="protected"):
+            run(resolved, extra_inputs=["protected"], extra_outputs=["protected"])
+        assert not (base / "protected").exists()
+        result = run(resolved, output="resolved.json")
         training["numb_steps"] = 2
         original = deepcopy(config)
         resumed = run(config, launch_dir=base, restart="models/net.ckpt")

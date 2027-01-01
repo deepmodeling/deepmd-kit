@@ -121,10 +121,35 @@ def _training_model_args(multi_task: bool) -> Argument:
 
 
 @argument_scope()
-def training_arguments(multi_task: bool = False) -> list[Argument]:
+def training_arguments(
+    multi_task: bool = False, *, raw: bool = False
+) -> list[Argument]:
     """Declare training inputs in the same order for validation and documentation."""
+    model = _training_model_args(multi_task)
+    if raw:
+        # These options are consumed before checking the expanded definition.
+        task = model.sub_fields["model_dict"] if multi_task else model
+        preset = Argument(
+            "preset",
+            str,
+            optional=True,
+            doc="Architecture preset name, case-insensitive. Explicit fields override "
+            "preset values. A task preset takes precedence over the parent preset.",
+        )
+        task.add_subfield(preset)
+        if multi_task:
+            model.add_subfield(deepcopy(preset))
+        standard = task.sub_variants["type"].choice_dict["standard"]
+        descriptors = standard.sub_fields["descriptor"].sub_variants["type"]
+        descriptors.choice_dict["hybrid"].add_subfield(
+            "env_protection",
+            float,
+            optional=True,
+            doc="Nonnegative DeepSpin distance offset in Å inherited by descriptors "
+            "that use it. Explicit child values, including zero, take precedence.",
+        )
     return [
-        _training_model_args(multi_task),
+        model,
         learning_rate_args(fold_subdoc=multi_task),
         optimizer_args(fold_subdoc=multi_task),
         loss_args(multi_task=multi_task),

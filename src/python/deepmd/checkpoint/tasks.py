@@ -193,9 +193,7 @@ def task_state(
     return weights
 
 
-def _compatible_dtype(
-    models: torch.nn.ModuleDict, key: str, saved: torch.Tensor, target: torch.Tensor
-) -> bool:
+def _compatible_dtype(saved: torch.Tensor, target: torch.Tensor) -> bool:
     """Allow wider floating storage and both interface precisions."""
     import torch
 
@@ -205,14 +203,13 @@ def _compatible_dtype(
         return False
     if saved.element_size() > target.element_size():
         return True
-    # The interface precision selects the dtype of physical buffers and
-    # layers declared with precision="default" in the saving process.
-    if saved.dtype != torch.float32 or target.dtype != torch.float64:
-        return False
-    if not isinstance(target, torch.nn.Parameter):
-        return True
-    path = key.removeprefix("model.").rpartition(".")[0]
-    return getattr(models.get_submodule(path), "precision", None) == "default"
+    # Physical buffers follow the interface precision. Parameters belong to
+    # their component's restored declaration, regardless of module nesting.
+    return (
+        saved.dtype == torch.float32
+        and target.dtype == torch.float64
+        and not isinstance(target, torch.nn.Parameter)
+    )
 
 
 def check_tensor_layout(
@@ -254,9 +251,7 @@ def check_tensor_layout(
         value = state[key]
         if not isinstance(value, torch.Tensor):
             raise ValueError(f"{source} requires a tensor at {key!r}.")
-        if value.shape != target.shape or not _compatible_dtype(
-            models, key, value, target
-        ):
+        if value.shape != target.shape or not _compatible_dtype(value, target):
             raise ValueError(
                 f"{source} requires a tensor at {key!r} with "
                 f"{tuple(target.shape)} {target.dtype}, got "

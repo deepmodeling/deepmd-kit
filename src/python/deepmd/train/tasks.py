@@ -106,6 +106,9 @@ class TrainingBindings:
     shared_links: dict[str, SharedGroup] | None = None
     finetune_links: dict[str, FinetuneRuleItem] | None = None
     inherit_model: bool = False
+    tasks: tuple[TrainingTaskConfig, ...] | None = None
+    extra_inputs: tuple[Path, ...] = ()
+    extra_outputs: tuple[Path, ...] = ()
     input_file: str | None = None
     output: str | None = None
     bias_files: tuple[str, ...] = ()

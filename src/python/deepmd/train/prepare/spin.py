@@ -31,10 +31,8 @@ from deepmd.dpmodel.nn.network import (
 )
 from deepmd.train.prepare.weights import (
     check_expert_layout,
-    learned_parts,
-)
-from deepmd.train.progress.checkpoint import (
     iter_finetune_weights,
+    learned_parts,
 )
 
 

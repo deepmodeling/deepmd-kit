@@ -317,8 +317,9 @@ class Trainer:
             config,
             compute_neighbor_stats=compute_neighbor_stats,
             launch_dir=bindings.launch_dir,
+            tasks=bindings.tasks,
             recorded=source.task_params
-            if source is not None and self.restart_training
+            if source is not None and source.mode != "finetune"
             else None,
         )
         with ExitStack() as resources:
@@ -551,6 +552,7 @@ class Trainer:
         if self.display_in_training:
             outputs.append(Path(self.disp_file))
         outputs.extend(log_destinations())
+        outputs.extend(bindings.extra_outputs)
         return outputs
 
     def _prepare_outputs(
@@ -562,6 +564,7 @@ class Trainer:
         """Check the complete training layout before calibration can write a cache."""
         protected = [] if bindings.input_file is None else [Path(bindings.input_file)]
         protected.extend(map(Path, bindings.bias_files))
+        protected.extend(bindings.extra_inputs)
         source = bindings.source
         if source is not None and source.path and not self.restart_training:
             protected.append(Path(source.path))

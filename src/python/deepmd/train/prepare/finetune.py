@@ -42,11 +42,11 @@ from deepmd.train.prepare.spin import (
 )
 from deepmd.train.prepare.weights import (
     aligned_finetune_state,
+    iter_finetune_weights,
     learned_parts,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-    iter_finetune_weights,
 )
 
 
@@ -191,6 +191,20 @@ def _prepare_transfer(
             rule.type_map,
             model_with_new_type_stat=target if rule.has_new_type else None,
         )
+    if rule.descriptor_sources:
+        # The restored source is private to this transfer. Replace each
+        # assigned child only after projecting it into its own target order.
+        children = pretrained.get_descriptor().descrpt_list
+        targets = target.get_descriptor().descrpt_list
+        for index, ref in rule.descriptor_sources.items():
+            owner, _ = source.restore_finetune_model(ref.task)
+            component = owner.get_descriptor()
+            if ref.index is not None:
+                component = component.descrpt_list[ref.index]
+            component = component.to(env.DEVICE)
+            if owner.get_type_map() != rule.type_map:
+                component.change_type_map(rule.type_map, targets[index])
+            children[index] = component
     return pretrained, rows
 
 

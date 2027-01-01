@@ -87,7 +87,23 @@ def test_budget_schema(
         assert not validators[multi_task].is_valid(data)
         del training["model_prob"]
     del training["numb_steps"]
+    validator = validators[multi_task]
+    assert not validator.is_valid(data)
+    training.update(num_steps=0, stop_batch=0)
+    if multi_task:
+        training["num_epoch_dict"] = {}
+    _assert_valid(validator, data)
     key = "num_epoch_dict" if multi_task else "numb_epoch"
+    training[key] = {"a": 1} if multi_task else 1
+    assert not validator.is_valid(data)
+    del training["stop_batch"], training["num_steps"]
+    if multi_task:
+        training["model_prob"] = {"a": 1}
+        assert not validator.is_valid(data)
+        training["model_prob"] = {}
+    else:
+        training["num_epochs"] = 1
+    _assert_valid(validator, data)
     for value in (0, [1], True):
         training[key] = {"a": value} if multi_task else value
         assert not validators[multi_task].is_valid(data)

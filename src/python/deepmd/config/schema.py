@@ -40,6 +40,9 @@ from deepmd.config.training import (
 from deepmd.dpmodel.options.composition import (
     TASK_OPTIONS,
 )
+from deepmd.dpmodel.spin import (
+    DEFAULT_SPIN_SCHEME,
+)
 from deepmd.options import (
     RANDOM_HEAD,
 )
@@ -97,7 +100,8 @@ def _training_options(training: dict[str, Any], multi_task: bool) -> None:
     options = training["properties"]
     options["zero_stage"].update(type="integer", enum=list(ZERO_STAGES))
     options["acc_freq"]["const"] = 1
-    for key in ("numb_steps", *STEP_ALIASES):
+    steps = ("numb_steps", *STEP_ALIASES)
+    for key in steps:
         options[key].update(type="integer", minimum=0)
     if multi_task:
         options["model_prob"]["additionalProperties"] = {"type": "number", "minimum": 0}
@@ -105,10 +109,22 @@ def _training_options(training: dict[str, Any], multi_task: bool) -> None:
             "type": "number",
             "exclusiveMinimum": 0,
         }
-        training = options["data_dict"]["additionalProperties"]
+        epochs = {
+            "required": ["num_epoch_dict"],
+            "properties": {"num_epoch_dict": {"minProperties": 1}},
+        }
+        training["if"] = epochs
+        training["then"] = {"properties": {"model_prob": {"maxProperties": 0}}}
     else:
-        for key in ("numb_epoch", *EPOCH_ALIASES):
+        names = ("numb_epoch", *EPOCH_ALIASES)
+        for key in names:
             options[key]["exclusiveMinimum"] = 0
+        epochs = {"anyOf": [{"required": [key]} for key in names]}
+    # Equal spellings in the same budget group can coexist. Only resolution
+    # compares their values, since JSON Schema cannot compare sibling fields.
+    training["oneOf"] = [{"anyOf": [{"required": [key]} for key in steps]}, epochs]
+    if multi_task:
+        training = options["data_dict"]["additionalProperties"]
     data = training["properties"]["training_data"]
     data["items"] = {**data, "type": "object"}
     data["minItems"] = 1
@@ -366,6 +382,32 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
     }
 
 
+def _spin_offsets(model: dict[str, Any]) -> None:
+    """Limit a hybrid-wide distance offset to virtual-site spin models."""
+    hybrid = {
+        "type": "object",
+        "required": ["type", "env_protection"],
+        "properties": {
+            "type": {"const": "hybrid"},
+        },
+    }
+    spin = {
+        "type": "object",
+        "properties": {"scheme": {"pattern": _name_pattern([DEFAULT_SPIN_SCHEME])}},
+    }
+    model["if"] = {
+        "required": ["descriptor"],
+        "properties": {"descriptor": hybrid},
+    }
+    model["then"] = {
+        "required": ["spin"],
+        "properties": {
+            "spin": spin,
+            "descriptor": {"properties": {"env_protection": {"minimum": 0}}},
+        },
+    }
+
+
 def _model_presets(schema: dict[str, Any], multi_task: bool) -> None:
     """Accept preset names and partial overrides alongside ordinary models."""
     model = schema["properties"]["model"]
@@ -387,6 +429,7 @@ def _model_presets(schema: dict[str, Any], multi_task: bool) -> None:
     )
     base["properties"]["finetune_head"]["pattern"] = r"\S"
     _linear_model_schema(base)
+    _spin_offsets(base)
     if multi_task:
         base["properties"]["model_branch_alias"].update(
             items={"type": "string", "pattern": r"\S", "not": reserved},
@@ -443,33 +486,56 @@ def _model_presets(schema: dict[str, Any], multi_task: bool) -> None:
         for name in clause.get("then", {}).get("required", ())
     }
 
-    def tasks(selected: dict[str, Any]) -> dict[str, Any]:
+    plain = _with_defaults(base, defaults, "#/$defs/model", multi_task=True)
+    definitions["model_task"] = plain
+    model["properties"]["preset"] = {"$ref": "#/$defs/model_preset_name"}
+
+    # Each definition selects a variant only for an explicit task type.
+    # The surrounding selector supplies the omitted type from the parent,
+    # the selected preset or the default, in that order.
+    implicit = {}
+    refs = ["#/$defs/model_task", *(item["$ref"] for _, item in choices)]
+    for ref in refs:
+        definition = definitions[ref.removeprefix("#/$defs/")]
+        for index, clause in enumerate(definition["allOf"]):
+            if not clause["if"]["required"]:
+                implicit[ref] = index
+                clause["if"] = {**clause["if"], "required": ["type"]}
+
+    def select(ref: str, parent: int | None = None) -> dict[str, Any]:
+        index = implicit[ref] if parent is None else parent
+        return {
+            "$ref": ref,
+            "if": {"not": {"required": ["type"]}},
+            "then": {"$ref": f"{ref}/allOf/{index}/then"},
+        }
+
+    def tasks(ref: str, parent: int | None) -> dict[str, Any]:
+        local = [(names, select(item["$ref"], parent)) for names, item in choices]
         return {
             "properties": {
                 "model_dict": {
-                    "additionalProperties": _model_selector(choices, selected)
+                    "additionalProperties": _model_selector(local, select(ref, parent))
                 }
             }
         }
 
-    model["properties"]["preset"] = {"$ref": "#/$defs/model_preset_name"}
-    inherited = [
-        (group, {"allOf": [selected, tasks(selected)]}) for group, selected in choices
-    ]
-    # All tasks share the same schema for explicit types. When a task omits
-    # its type, the parent's condition selects the matching variant instead.
-    plain = _with_defaults(base, defaults, "#/$defs/model", multi_task=True)
-    definitions["model_task"] = plain
-    variants = []
-    for index, branch in enumerate(plain["allOf"]):
-        condition = branch["if"]
-        branch["if"] = {**condition, "required": ["type"]}
-        selected = {
-            "$ref": "#/$defs/model_task",
-            "if": {"not": {"required": ["type"]}},
-            "then": {"$ref": f"#/$defs/model_task/allOf/{index}/then"},
+    def branches_for(ref: str) -> dict[str, Any]:
+        return {
+            "if": {"required": ["type"]},
+            "then": {
+                "allOf": [
+                    {"if": branch["if"], "then": tasks(ref, index)}
+                    for index, branch in enumerate(plain["allOf"])
+                ]
+            },
+            "else": tasks(ref, None),
         }
-        variants.append({"if": condition, "then": tasks(selected)})
+
+    inherited = [
+        (group, {"allOf": [select(item["$ref"]), branches_for(item["$ref"])]})
+        for group, item in choices
+    ]
     # A parent component can supply defaults to multiple task variants.
     # Check references independently of the variant consuming the component.
     shared = {
@@ -482,6 +548,6 @@ def _model_presets(schema: dict[str, Any], multi_task: bool) -> None:
     }
     fallback = {
         "properties": {**inherited_fields, **plain["properties"], **shared},
-        "allOf": variants,
+        **branches_for("#/$defs/model_task"),
     }
     model.update(_when_preset(inherited, fallback))

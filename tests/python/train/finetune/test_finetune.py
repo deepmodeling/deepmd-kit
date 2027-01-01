@@ -26,6 +26,7 @@ import torch
 
 from deepmd.checkpoint import (
     read,
+    write,
 )
 from deepmd.checkpoint.definition import (
     restore_definition,
@@ -102,6 +103,100 @@ from ....cases.training.multitask import (
 @pytest.fixture(autouse=True)
 def _training_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
+
+
+def test_initialization_preserves_numbered_species() -> None:
+    """A source script cannot reinterpret numbered atoms before opening the data."""
+    model = se_a_water_model()
+    write("source.pt", build(model))
+    source = TrainingSource.load(init_model="source.pt")
+    config = _make_config("unnamed", model)
+    target = config["model"]
+    target["type_map"] = ["H", "O"]
+    for inherit in (False, True):
+        with pytest.raises(
+            ValueError, match=r"type_map .*H.*O.*ordered type_map .*O.*H"
+        ):
+            resolve_training(config, source, use_pretrain_script=inherit)
+
+    del target["type_map"]
+    resolved, _ = resolve_training(config, source, use_pretrain_script=True)
+    assert resolved["model"]["type_map"] == ["O", "H"]
+    target["type_map"] = ["O", "H"]
+    resolved, _ = resolve_training(config, source, use_pretrain_script=True)
+    assert resolved["model"]["type_map"] == ["O", "H"]
+
+    config = _make_config(WATER_TRAIN, model)
+    config["model"]["descriptor"]["sel"] = [12, 6]
+    with pytest.raises(ValueError, match=r"sel=.*12, 6.*6, 12"):
+        Trainer(*resolve_training(config, source), compute_neighbor_stats=False)
+
+
+def test_initialization_checks_named_source_tasks() -> None:
+    """A top-level type map constrains every branch of an inherited definition."""
+    model = se_a_water_model()
+    write("named.pt", {name: build(model) for name in ("model_1", "model_2")})
+    source = TrainingSource.load(init_model="named.pt")
+    config = _make_multitask_config(model["descriptor"])
+    config["model"] = {"type_map": ["H", "O"]}
+    with pytest.raises(ValueError, match="ordered type_map"):
+        resolve_training(config, source, use_pretrain_script=True)
+    config["model"] = {"model_dict": {"other": {"type_map": ["O", "H"]}}}
+    with pytest.raises(ValueError, match="task 'other'"):
+        resolve_training(config, source, use_pretrain_script=True)
+
+
+def test_inherited_embedding_layout() -> None:
+    """An omitted constructor option must keep its actual element indexing."""
+    model = se_a_water_model()
+    del model["descriptor"]["type_one_side"]
+    original = build(model)
+    write("source.pt", original)
+    source = TrainingSource.load(finetune_model="source.pt")
+    config = _make_config(WATER_TRAIN, {"type_map": model["type_map"]})
+    resolved, bindings = resolve_training(config, source, use_pretrain_script=True)
+    with closing(Trainer(resolved, bindings, compute_neighbor_stats=False)) as trainer:
+        target = trainer.tasks["Default"].model
+        torch.testing.assert_close(
+            target.get_descriptor().state_dict(),
+            original.get_descriptor().state_dict(),
+            rtol=0,
+            atol=0,
+            check_device=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        {"type": "property", "property_name": "gap", "task_dim": 1},
+        {"type": "ener", "neuron": [16, 16, 1]},
+        {"type": "ener", "activation_function": "silu"},
+    ],
+)
+def test_finetune_rejects_incompatible_readout(head: dict) -> None:
+    """Neither a different observable nor an extra hidden layer can reuse the head."""
+    model = se_a_water_model()
+    write("source.pt", build(model))
+    source = TrainingSource.load(finetune_model="source.pt")
+    model["fitting_net"].update(head, trainable=False)
+    init = TrainingSource.load(init_model="source.pt")
+    with pytest.raises(ValueError, match=r"fitting_net.*RANDOM"):
+        init.restore_weights(TaskModels(build(model)))
+    for name in ("Default", "RANDOM"):
+        target, rules = get_finetune_rules(
+            source, model, source_task=name, change_model_params=False
+        )
+        network = build(target).to(DEVICE)
+        if name == "Default":
+            with pytest.raises(ValueError, match=r"fitting_net.*RANDOM"):
+                transfer_finetune_weights(source, network, target, rules["Default"])
+        else:
+            before = deepcopy(network.atomic_model.fitting_net.state_dict())
+            transfer_finetune_weights(source, network, target, rules["Default"])
+            torch.testing.assert_close(
+                network.atomic_model.fitting_net.state_dict(), before
+            )
 
 
 def _network_parameters(model: torch.nn.Module) -> dict[str, str]:
@@ -483,6 +578,43 @@ class TestFinetuneCLI(unittest.TestCase):
     def test_finetune_random_fitting(self) -> None:
         """RANDOM reuses the descriptor and initializes a fresh fitting network."""
         self._run_finetune_cli(use_pretrain_script=False, random=True)
+
+
+def test_shared_hybrid_children_use_the_retained_source() -> None:
+    """A new task takes its shared feature segment from the owner's actual index."""
+    base = se_a_water_model()
+    first = base["descriptor"]
+    second = {**first, "neuron": [4, 8], "seed": 17}
+    branches = {
+        "other": {**base, "descriptor": {"type": "hybrid", "list": [first, first]}},
+        "model_2": {**base, "descriptor": {"type": "hybrid", "list": [first, second]}},
+    }
+    source_models = {key: build(params) for key, params in branches.items()}
+    write("source.pt", source_models)
+    source = TrainingSource.load(finetune_model="source.pt")
+    config = _make_multitask_config(first)
+    tasks = config["model"]["model_dict"]
+    tasks["model_1"]["descriptor"] = {
+        "type": "hybrid",
+        "list": ["my_descriptor", first],
+    }
+    tasks["model_2"]["descriptor"] = {
+        "type": "hybrid",
+        "list": [first, "my_descriptor"],
+    }
+    resolved, bindings = resolve_training(config, source, use_pretrain_script=True)
+    with closing(Trainer(resolved, bindings, compute_neighbor_stats=False)) as trainer:
+        fresh = trainer.tasks["model_1"].model.get_descriptor().descrpt_list
+        retained = trainer.tasks["model_2"].model.get_descriptor().descrpt_list
+        assert next(fresh[0].parameters()) is next(retained[1].parameters())
+        original = source_models["model_2"].get_descriptor().descrpt_list
+        assert fresh[0].get_dim_out() == original[1].get_dim_out()
+        torch.testing.assert_close(
+            fresh[0].state_dict(), original[1].state_dict(), check_device=False
+        )
+        torch.testing.assert_close(
+            fresh[1].state_dict(), original[0].state_dict(), check_device=False
+        )
 
 
 def test_inherited_shared_descriptor_layout() -> None:

@@ -51,19 +51,6 @@ from deepmd.checkpoint.tasks import (
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
 )
-from deepmd.dpmodel.definition import (
-    expand_model_composition,
-)
-from deepmd.dpmodel.nn.expert_linear import (
-    expert_parameter_names,
-)
-from deepmd.dpmodel.nn.experts import (
-    element_names,
-    normalize_moe,
-)
-from deepmd.dpmodel.spin import (
-    spin_selection,
-)
 from deepmd.files import (
     check_output_paths,
 )
@@ -88,7 +75,6 @@ from deepmd.train.progress.storage import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Iterator,
         Mapping,
     )
 
@@ -126,39 +112,6 @@ type TrainingMode = Literal["init", "restart", "finetune"]
 _TRAINING_VERSION = 4
 
 
-def _component_path(name: str) -> str:
-    """Keep the task name outside component-local parameter classification."""
-    if name.startswith("model."):
-        return name.removeprefix("model.").partition(".")[2]
-    return name
-
-
-def _task_type_table(name: str) -> bool:
-    """Identify tables derived from a task's type order and exclusions."""
-    path = _component_path(name)
-    return ".mapping_list." in path or path.endswith(".type_mask")
-
-
-def iter_finetune_weights(
-    state: Mapping[str, torch.Tensor],
-    *,
-    target: torch.nn.Module,
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Select transferable state after aligning the source and target paths.
-
-    Type tables follow the target task on initialization and fine-tuning.
-    Fine-tuning also preserves the physical inputs declared by the target
-    components. All of these buffers remain persistent for restoration.
-    """
-    constants = set()
-    for path, component in target.named_modules(remove_duplicate=False):
-        for attribute in getattr(component, "finetune_constants", ()):
-            constants.add(f"{path}.{attribute}" if path else attribute)
-    for name, value in state.items():
-        if name not in constants and not _task_type_table(name):
-            yield name, value
-
-
 def optimizer_parameters(wrapper: TaskModels) -> list[tuple[list[str], bool]]:
     """Record each optimizer slot's model paths and trainability before sharding.
 
@@ -170,80 +123,6 @@ def optimizer_parameters(wrapper: TaskModels) -> list[tuple[list[str], bool]]:
     for name, parameter in wrapper.named_parameters(remove_duplicate=False):
         aliases.setdefault(parameter, []).append(name)
     return [(names, parameter.requires_grad) for parameter, names in aliases.items()]
-
-
-def _model_nodes(
-    params: dict[str, Any],
-) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
-    """Visit task definitions in state-dictionary order with inherited type maps."""
-
-    def visit(
-        node: dict[str, Any], path: str, types: list[str] | None
-    ) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
-        types = node.get("type_map", types)
-        yield path, node, types
-        # A switching model registers the learned term before the pair table.
-        if "use_srtab" in node:
-            path += "models.0."
-        if "descriptor" in node:
-            yield from visit(node["descriptor"], f"{path}descriptor.", types)
-            yield from visit(node.get("fitting_net", {}), f"{path}fitting_net.", types)
-        for key, attr in (("models", "models"), ("list", "descrpt_list")):
-            for index, child in enumerate(node.get(key, ())):
-                yield from visit(child, f"{path}{attr}.{index}.", types)
-
-    definition = expand_model_composition(params)
-    yield from visit(definition, "", None)
-
-
-def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
-    """Identify the ordered labels of type and expert weights in one task."""
-    rows = {}
-    for path, node, types in _model_nodes(params):
-        if types is not None:
-            rows[f"{path}type_map"] = types
-        moe = node.get("moe")
-        if moe is not None:
-            elements = element_names(moe.get("element", True), types)
-            if elements:
-                rows[f"{path}moe.element"] = elements
-    return rows
-
-
-def _added_expert_banks(
-    wrapper: TaskModels, tasks: Mapping[str, dict[str, Any]]
-) -> Iterator[set[str]]:
-    """Collect each component's additions to its recorded expert layout."""
-    from deepmd.dpmodel.nn.expert_route import (
-        ExpertComponent,
-    )
-
-    for task, model in wrapper.model.items():
-        if task not in tasks:
-            continue
-        components = {path: node for path, node, _ in _model_nodes(tasks[task])}
-        for path, component in model.named_modules(remove_duplicate=False):
-            if (
-                not isinstance(component, ExpertComponent)
-                or not component.has_experts()
-            ):
-                continue
-            # Virtual-site spin wraps the backbone above the atomic model.
-            relative = path.partition("atomic_model.")[2]
-            node = components.get(f"{relative}.")
-            if node is None:
-                continue
-            source = normalize_moe(node.get("moe"))
-            added = expert_parameter_names(component.moe) - expert_parameter_names(
-                source
-            )
-            # Frozen expert layers persist the same weights as buffers.
-            if added:
-                yield {
-                    f"model.{task}.{path}.{name}"
-                    for name in component.state_dict()
-                    if not added.isdisjoint(name.split("."))
-                }
 
 
 def progress_digest(value: Any) -> str:
@@ -472,6 +351,7 @@ class TrainingSource:
     model_params: dict[str, Any]
     model_state: Mapping[str, Any]
     progress: TrainingProgress = field(default_factory=TrainingProgress)
+    sha256: str | None = None
 
     @classmethod
     def load(
@@ -512,10 +392,12 @@ class TrainingSource:
         )
         if logs := log_destinations(pending=not distributed):
             check_output_paths(logs, [source])
-        return cls.from_path(source, mode=mode)
+        return cls.from_path(source, mode=mode, fingerprint=distributed)
 
     @classmethod
-    def from_path(cls, path: str, *, mode: TrainingMode) -> TrainingSource:
+    def from_path(
+        cls, path: str, *, mode: TrainingMode, fingerprint: bool = False
+    ) -> TrainingSource:
         """Read an already resolved local file for one training operation."""
         # Output checks may run in a different working directory. Preserve
         # the selected entry as well as any numbered target it points to.
@@ -524,7 +406,14 @@ class TrainingSource:
             MODEL_VERSION,
         )
 
-        saved = checkpoint.read(path, include_progress=mode == "restart")
+        if Path(path).suffix != ".pt":
+            raise ValueError(f"Expected a .pt checkpoint, got {path!r}.")
+        with Path(path).open("rb") as stream:
+            digest = None
+            if fingerprint:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                stream.seek(0)
+            saved = checkpoint.read(stream, include_progress=mode == "restart")
         progress = TrainingProgress()
         if mode == "restart":
             if saved.version != MODEL_VERSION:
@@ -540,7 +429,7 @@ class TrainingSource:
             if mode == "finetune"
             else saved.state["_extra_state"]["model_params"]
         )
-        return cls(path, mode, params, saved.state, progress=progress)
+        return cls(path, mode, params, saved.state, progress=progress, sha256=digest)
 
     @cached_property
     def task_params(self) -> dict[str, dict[str, Any]]:
@@ -563,7 +452,7 @@ class TrainingSource:
             self.model_state, self.model_params, name, preserve_name=True
         )
         script = state["_extra_state"]["model_params"]
-        source = TrainingSource(self.path, self.mode, script, state)
+        source = TrainingSource(self.path, self.mode, script, state, sha256=self.sha256)
         return source, tasks.definition(name), name
 
     def restore_finetune_model(
@@ -643,51 +532,30 @@ class TrainingSource:
             return self.model_params
         return self.task_params.get(DEFAULT_TASK_KEY, {})
 
-    def validate_tasks(self, models: Mapping[str, dict[str, Any]]) -> None:
-        """Match weight rows and preserve magnetic elements on restart."""
-        branches = self.task_params
-        named = "model_dict" in self.model_params
-        for key, model in models.items():
-            branch = branches.get(key if named else DEFAULT_TASK_KEY, {})
-            current = _element_rows(model)
-            # Missing metadata in a legacy checkpoint and fresh zero-valued
-            # expert banks have no saved row assignments to compare.
-            for name, saved in _element_rows(branch).items():
-                if name not in current or current[name] == saved:
-                    continue
-                raise ValueError(
-                    f"Cannot load '{self.path}' for task {key!r} with "
-                    f"{name} {current[name]}. The checkpoint requires "
-                    f"the ordered {name} {saved}."
-                )
-            if self.mode != "restart":
-                continue
-            # The model rebuilds spin gates from the input. Equal weight shapes
-            # therefore cannot establish that the same elements carry spin.
-            expected = spin_selection(branch)
-            actual = spin_selection(model)
-            if expected != actual:
-                raise ValueError(
-                    f"Cannot restart '{self.path}' for task {key!r} with different "
-                    "spin settings (spin.use_spin, scheme or virtual_scale). "
-                    f"The checkpoint requires {expected}, got {actual}."
-                )
-
     def restore_weights(self, wrapper: TaskModels) -> None:
         """Load weights into the target architecture before binding the optimizer."""
         import torch
 
+        from deepmd.train.prepare.inheritance import (
+            validate_saved_readouts,
+        )
+        from deepmd.train.prepare.weights import (
+            added_expert_banks,
+            task_type_table,
+        )
+
         extra = wrapper.get_extra_state()
+        validate_saved_readouts(self, extra["model_params"])
         state = project_state(
             self.model_state,
             lambda name: (
-                name if self.mode == "restart" or not _task_type_table(name) else None
+                name if self.mode == "restart" or not task_type_table(name) else None
             ),
         )
         tables = {
             name: value
             for name, value in wrapper.named_buffers(remove_duplicate=False)
-            if _task_type_table(name)
+            if task_type_table(name)
         }
         if self.mode == "restart":
             additions = check_tensor_layout(wrapper.model, state)
@@ -711,7 +579,7 @@ class TrainingSource:
             additions = check_tensor_layout(
                 wrapper.model,
                 state,
-                additions=_added_expert_banks(wrapper, self.task_params),
+                additions=added_expert_banks(wrapper, self.task_params),
             )
         state["_extra_state"] = extra
         missing, unexpected = wrapper.load_state_dict(

@@ -72,7 +72,13 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
     checkpoint.write(path, state)
     restored = checkpoint.read(path).restore()
     assert restored.get_min_nbor_dist() == model.get_min_nbor_dist()
-    assert restored.definition["descriptor"] == config["descriptor"]
+    assert restored.definition["descriptor"] == {
+        **config["descriptor"],
+        "precision": "float64",
+        "set_davg_zero": False,
+        "smooth_type_embedding": True,
+        "use_tebd_bias": False,
+    }
     assert restored.definition["info"]["observed_type"] == ["H", "O"]
     assert model_uses_bounded_neighbors(restored) == bounded
     assert model_output_kind(restored) == kind

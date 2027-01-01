@@ -227,6 +227,7 @@ def read(path: str | Path | BinaryIO, *, include_progress: bool = False) -> Chec
     )
     from deepmd.checkpoint.definition import (
         decode_definitions,
+        resolve_precisions,
     )
 
     if isinstance(path, (str, Path)):
@@ -250,6 +251,7 @@ def read(path: str | Path | BinaryIO, *, include_progress: bool = False) -> Chec
     else:
         _expand_references(state)
         shared_links(state)
+    resolve_precisions(definition, state)
     return Checkpoint(state, version, progress, source_file)
 
 
@@ -337,6 +339,7 @@ def _validated_snapshot(state: dict[str, Any]) -> dict[str, Any]:
 
     from deepmd.checkpoint.definition import (
         decode_definitions,
+        resolve_precisions,
     )
     from deepmd.device import (
         parameter_placement,
@@ -346,6 +349,7 @@ def _validated_snapshot(state: dict[str, Any]) -> dict[str, Any]:
     extra = state["_extra_state"]
     saved = Checkpoint(state, extra.get("model_version", 3), None)
     decode_definitions(saved.definition, saved.version)
+    resolve_precisions(saved.definition, state)
     with torch.random.fork_rng(devices=[]), parameter_placement(torch.device("cpu")):
         if saved.version == 3:
             # Components resolve v3 requests into effective options and
@@ -378,9 +382,14 @@ def write_snapshot(
     """
     import torch
 
+    from deepmd.checkpoint.definition import (
+        resolve_precisions,
+    )
+
     state = copy(state)
-    _definition(state)
-    extra = copy(state["_extra_state"])
+    definition = deepcopy(_definition(state))
+    resolve_precisions(definition, state)
+    extra = {**state["_extra_state"], "model_params": definition}
     if progress is None:
         extra.pop("train_infos", None)
     state["_extra_state"] = extra

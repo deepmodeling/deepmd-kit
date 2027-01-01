@@ -1,13 +1,23 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Match the learned parts and element slots of pretrained and target models."""
 
-import torch
+from __future__ import (
+    annotations,
+)
+
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.definition import (
+    component_records,
 )
 from deepmd.dpmodel.descriptor.unimol import (
     DescrptUniMol,
@@ -18,9 +28,98 @@ from deepmd.dpmodel.elements.type_map import (
 from deepmd.dpmodel.model.expert_merge import (
     check_slot_elements,
 )
+from deepmd.dpmodel.nn.expert_linear import (
+    expert_parameter_names,
+    is_expert_parameter,
+)
+from deepmd.dpmodel.nn.experts import (
+    normalize_moe,
+)
 from deepmd.train.prepare.inheritance import (
     match_learned_paths,
+    validate_fitting_layout,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+        Mapping,
+    )
+
+    import torch
+
+    from deepmd.dpmodel.tasks import (
+        TaskModels,
+    )
+
+
+def _component_path(name: str) -> str:
+    """Keep the task name outside component-local parameter classification."""
+    if name.startswith("model."):
+        return name.removeprefix("model.").partition(".")[2]
+    return name
+
+
+def task_type_table(name: str) -> bool:
+    """Identify tables derived from a task's type order and exclusions."""
+    path = _component_path(name)
+    return ".mapping_list." in path or path.endswith(".type_mask")
+
+
+def iter_finetune_weights(
+    state: Mapping[str, torch.Tensor],
+    *,
+    target: torch.nn.Module,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Select transferable state after aligning the source and target paths.
+
+    Type tables follow the target task on initialization and fine-tuning.
+    Fine-tuning also preserves the physical inputs declared by the target
+    components. All of these buffers remain persistent for restoration.
+    """
+    constants = set()
+    for path, component in target.named_modules(remove_duplicate=False):
+        for attribute in getattr(component, "finetune_constants", ()):
+            constants.add(f"{path}.{attribute}" if path else attribute)
+    for name, value in state.items():
+        if name not in constants and not task_type_table(name):
+            yield name, value
+
+
+def added_expert_banks(
+    wrapper: TaskModels, tasks: Mapping[str, dict[str, Any]]
+) -> Iterator[set[str]]:
+    """Collect each component's additions to its recorded expert layout."""
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertComponent,
+    )
+
+    for task, model in wrapper.model.items():
+        if task not in tasks:
+            continue
+        components = {path: node for path, node, _ in component_records(tasks[task])}
+        for path, component in model.named_modules(remove_duplicate=False):
+            if (
+                not isinstance(component, ExpertComponent)
+                or not component.has_experts()
+            ):
+                continue
+            # Virtual-site spin wraps the backbone above the atomic model.
+            relative = path.partition("atomic_model.")[2]
+            node = components.get(f"{relative}.")
+            if node is None:
+                continue
+            source = normalize_moe(node.get("moe"))
+            added = expert_parameter_names(component.moe) - expert_parameter_names(
+                source
+            )
+            # Frozen expert layers persist the same weights as buffers.
+            if added:
+                yield {
+                    f"model.{task}.{path}.{name}"
+                    for name in component.state_dict()
+                    if not added.isdisjoint(name.split("."))
+                }
 
 
 def learned_parts(model: torch.nn.Module) -> dict[str, DPAtomicModel]:
@@ -95,6 +194,68 @@ def _analytical_parts(model: torch.nn.Module) -> list[tuple[str, torch.nn.Module
     ]
 
 
+def _check_component_state(
+    source: torch.nn.Module, target: torch.nn.Module, path: str
+) -> None:
+    """Require every inherited tensor, including weights stored as frozen buffers."""
+
+    def network_keys(component: torch.nn.Module) -> set[str]:
+        # Switching contact protection on or off changes the history buffers.
+        # They transfer when both descriptors have a clamp, independently of
+        # the learned feature layout.
+        return {
+            key
+            for key, _ in iter_finetune_weights(
+                component.state_dict(), target=component
+            )
+            if "contact_clamp" not in key.split(".")
+        }
+
+    previous = network_keys(source)
+    current = network_keys(target)
+    # The expert layout check covers every existing bank. A plain network
+    # can seed additional banks initialized with zero contribution.
+    missing = {key for key in current - previous if not is_expert_parameter(key)}
+    removed = previous - current
+    if missing or removed:
+        raise ValueError(
+            f"Incompatible inherited state at {path}: "
+            f"missing {sorted(missing)}, unused {sorted(removed)}."
+        )
+
+
+def _check_descriptor(
+    source: torch.nn.Module, target: torch.nn.Module, path: str
+) -> None:
+    """Check each feature segment in the order consumed by the readout."""
+    old = tuple(source.iter_leaf_descriptors())
+    new = tuple(target.iter_leaf_descriptors())
+    if type(source) is not type(target) or len(old) != len(new):
+        raise ValueError(f"Different descriptor layouts at {path}.")
+    for index, (left, right) in enumerate(zip(old, new, strict=True)):
+        if (
+            type(left) is not type(right)
+            or left.get_dim_out() != right.get_dim_out()
+            or getattr(left, "type_one_side", None)
+            != getattr(right, "type_one_side", None)
+        ):
+            raise ValueError(f"Incompatible feature segment {index} at {path}.")
+    _check_component_state(source, target, path)
+
+
+def _check_readout(source: torch.nn.Module, target: torch.nn.Module, path: str) -> None:
+    """Match physical variables and layer roles even for equal-shaped projections."""
+    old = [field.serialize() for field in source.output_def().values()]
+    new = [field.serialize() for field in target.output_def().values()]
+    if type(source) is not type(target) or old != new:
+        raise ValueError(
+            f"Cannot transfer {path} to a different task: "
+            f"{source.output_kind} {old} versus {target.output_kind} {new}. "
+            "Set finetune_head='RANDOM' to initialize the target readout."
+        )
+    validate_fitting_layout(vars(source), vars(target), path)
+
+
 def aligned_finetune_state(
     pretrained: torch.nn.Module,
     target: torch.nn.Module,
@@ -138,13 +299,8 @@ def aligned_finetune_state(
             )
         if molecular:
             source.descriptor.validate_encoder_target(child.descriptor)
-            same_head = type(source.fitting_net) is type(child.fitting_net)
-            if path not in fresh_fitting and not same_head:
-                raise ValueError(
-                    f"Cannot transfer {path}fitting_net to a different task. "
-                    "Set finetune_head='RANDOM' to retain the Uni-Mol encoder "
-                    "and initialize the target fitting network."
-                )
+        if path not in fresh_fitting:
+            _check_readout(source.fitting_net, child.fitting_net, path + "fitting_net")
         check_expert_layout(child, source, path, fresh_fitting=path in fresh_fitting)
         # The charge network owns its task code and input moments, including
         # when frozen. The interaction kernel determines the reciprocal grid.
@@ -156,6 +312,17 @@ def aligned_finetune_state(
         types = child.get_type_map()
         if source.get_type_map() != types:
             source.change_type_map(types, model_with_new_type_stat=child)
+        _check_descriptor(source.descriptor, child.descriptor, path + "descriptor")
+        if path not in fresh_fitting:
+            _check_component_state(
+                source.fitting_net, child.fitting_net, path + "fitting_net"
+            )
+            if child.long_range is not None and source.long_range is not None:
+                charges = path + "long_range.charge_net"
+                old = source.long_range.charge_net
+                new = child.long_range.charge_net
+                _check_readout(old, new, charges)
+                _check_component_state(old, new, charges)
         if source is pretrained.atomic_model and child is target.atomic_model:
             continue
         if source is pretrained.atomic_model or child is target.atomic_model:

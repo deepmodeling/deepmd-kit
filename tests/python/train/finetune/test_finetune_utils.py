@@ -349,6 +349,23 @@ def test_reserved_pretrained_alias_cannot_redirect_finetuning(alias: str) -> Non
     assert links["Default"].source_task == "ice"
 
 
+def test_new_readout_selects_a_named_descriptor() -> None:
+    """A fresh readout can choose a specific pretrained feature provider."""
+    first = _model_config(["O", "H"])
+    second = _model_config(["O", "H"], descriptor_sel=[6, 12])
+    second["model_branch_alias"] = ["water"]
+    source = {"model_dict": {"A": first, "B": second}}
+    target = {**first, "finetune_head": "RANDOM"}
+    selected = {"Default": "water"}
+    model, rules = _rules(source, target, descriptor_tasks=selected)
+    assert model["descriptor"]["sel"] == [6, 12]
+    assert rules["Default"].source_task == "B"
+    assert rules["Default"].random_fitting
+    target["finetune_head"] = "A"
+    with pytest.raises(ValueError, match=r"descriptor from 'B'.*fitting from 'A'"):
+        _rules(source, target, descriptor_tasks=selected)
+
+
 def test_finetune_keeps_default_chg_spin_off_unconditioned_targets() -> None:
     pretrained = _dpa4_config(["O", "H"])
     pretrained["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1.0, 2.0])

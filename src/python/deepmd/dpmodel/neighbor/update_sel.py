@@ -141,7 +141,7 @@ class UpdateSel:
                 saved, mixed_type, config
             ):
                 raise ValueError(
-                    f"Cannot restart with {field}={sel}. "
+                    f"Cannot restore with {field}={sel}. "
                     f"The checkpoint requires {field}={saved}."
                 )
         if self._get_data is None:

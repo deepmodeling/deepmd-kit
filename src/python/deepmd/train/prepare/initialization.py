@@ -274,7 +274,6 @@ def bind_task_layout(
                         source.task_params.get(rule.source_task)
                     )
         else:
-            source.validate_tasks({key: c.model_params for key, c in configs.items()})
             source.restore_weights(wrapper)
             observed = {
                 key: _saved_observed_type(params)

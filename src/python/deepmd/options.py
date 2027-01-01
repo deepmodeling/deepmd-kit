@@ -43,6 +43,19 @@ def read_json(filename: str | Path) -> dict[str, Any]:
     return data
 
 
+def _equal_values(left: Any, right: Any) -> bool:
+    """Compare typed JSON values without treating booleans as numbers."""
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _equal_values(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _equal_values(value, right[key]) for key, value in left.items()
+        )
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
 def normalize_field(field: "Argument", record: dict[str, Any], path: list[str]) -> None:
     """Merge equal spellings before a default can hide which ones were supplied."""
     if not field.alias:
@@ -50,14 +63,23 @@ def normalize_field(field: "Argument", record: dict[str, Any], path: list[str]) 
     names = [name for name in (field.name, *field.alias) if name in record]
     if not names:
         return
+    if len(names) > 1:
+        from dargs.dargs import (
+            ArgumentError,
+        )
+
+        # Python equality alone cannot distinguish [True] or [1.0] from
+        # [1]. Validate each spelling before discarding a duplicate.
+        for name in names:
+            try:
+                field.check({field.name: record[name]})
+            except ArgumentError as error:
+                location = ".".join((*path, name))
+                raise ValueError(f"Invalid value for {location}: {error}") from error
     first = names[0]
     value = record[first]
     for name in names[1:]:
-        other = record[name]
-        # Integer literals can denote a real coefficient, but JSON booleans
-        # cannot stand in for the numbers zero and one.
-        numeric = float in field.dtype and {type(value), type(other)} <= {int, float}
-        if other != value or (not numeric and type(other) is not type(value)):
+        if not _equal_values(value, record[name]):
             left = ".".join((*path, first))
             right = ".".join((*path, name))
             raise ValueError(f"Conflicting values for {left} and {right}.")

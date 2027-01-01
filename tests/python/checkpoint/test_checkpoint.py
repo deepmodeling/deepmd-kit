@@ -482,18 +482,70 @@ def test_reject_legacy_pt_and_unknown_model_versions(tmp_path: Path) -> None:
         read(path)
 
 
-def test_checkpoint_with_single_precision_interface(tmp_path: Path) -> None:
-    """Default-precision layers and physical buffers can cross interface settings."""
-    params = model_params()
-    for field in ("descriptor", "fitting_net"):
-        params[field]["precision"] = "default"
-    source = build(params).float()
-    path = tmp_path / "single.pt"
-    write(path, source)
-    restored = read(path).restore()
-    torch.testing.assert_close(
-        restored.float().state_dict(), source.state_dict(), rtol=0, atol=0
+def test_checkpoint_with_single_precision_interface(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task increments and type embeddings retain the writer's parameter dtype."""
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("DP_INTERFACE_PREC", "low")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import torch
+from deepmd.checkpoint import write
+from deepmd.dpmodel import build
+
+torch.manual_seed(1)
+write("moe.pt", build({
+    "type_map": ["H", "O"],
+    "descriptor": {
+        "type": "dpa1", "sel": 4, "rcut": 4.0, "rcut_smth": 0.5,
+        "neuron": [3, 6], "axis_neuron": 2, "attn": 4, "attn_layer": 0,
+        "precision": "float64",
+    },
+    "fitting_net": {
+        "type": "ener", "neuron": [8, 8], "precision": "default",
+        "moe": {"n_experts": 0, "element": False},
+    },
+}))
+write("embedding.pt", build({
+    "preset": "dpa4c-nano-v20261111",
+    "type_map": ["H", "O"],
+    "descriptor": {"precision": "default"},
+}))
+""",
+        ],
+        cwd=tmp_path,
+        check=True,
     )
+    for filename, component, key in (
+        ("moe.pt", "fitting_net", "task_weight.0"),
+        ("embedding.pt", "descriptor", "type_embedding.adam_type_embedding"),
+    ):
+        path = tmp_path / filename
+        state = torch.load(path, map_location="cpu", weights_only=True)["model"]
+        options = state["_extra_state"]["model_params"][component]
+        assert options["precision"] == "float32"
+        name = f"atomic_model.{component}.{key}"
+        expected = state[f"model.Default.{name}"]
+        assert expected.dtype == torch.float32
+        for declaration in ("float32", "default", "float64"):
+            options["precision"] = declaration
+            fixture = tmp_path / f"{declaration}-{filename}"
+            torch.save(state, fixture)
+            source = read(fixture)
+            if declaration == "float64":
+                with pytest.raises(ValueError, match=r"torch.float64"):
+                    source.restore()
+                continue
+            restored = source.restore()
+            torch.testing.assert_close(
+                restored.get_parameter(name).cpu(), expected, rtol=0, atol=0
+            )
 
 
 def test_failed_write_preserves_previous_snapshot(

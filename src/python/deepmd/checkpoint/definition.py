@@ -10,9 +10,6 @@ from collections.abc import (
     Mapping,
     MutableMapping,
 )
-from copy import (
-    deepcopy,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -35,8 +32,8 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.definition import (
     MODEL_VERSION,
     TaskDefinition,
-    embedding_defaults,
-    hybrid_child_options,
+    component_records,
+    descriptor_options,
 )
 from deepmd.dpmodel.descriptor.hybrid import (
     DescrptHybrid,
@@ -86,9 +83,8 @@ def _descriptor_settings(
         leaf["type"] = kind
         if kind == "se_atten" and stripped is not None:
             leaf["tebd_input_mode"] = "strip" if stripped else "concat"
-        if leaf is descriptor:
-            for key, value in embedding_defaults(kind).items():
-                leaf.setdefault(key, deepcopy(value))
+    for leaf in descriptor_leaves(descriptor):
+        leaf.update(descriptor_options(leaf))
 
 
 def _decode_model_options(
@@ -171,15 +167,48 @@ def decode_definitions(model: dict[str, Any], version: int) -> None:
                 # pt_expt selected slots from the parent before applying each
                 # child's switch, even outside the child's radial cutoff.
                 descriptor["_slot_cutoff"] = "parent"
-                descriptor["list"] = [
-                    hybrid_child_options(child) for child in descriptor["list"]
-                ]
             elif "_slot_cutoff" not in descriptor:
                 path = f"models[{index}]." if "models" in branch else ""
                 raise ValueError(
                     f"Task {task!r} lacks {path}descriptor._slot_cutoff "
                     f"for the version {version} hybrid descriptor."
                 )
+
+
+def resolve_precisions(model: dict[str, Any], state: Mapping[str, Any]) -> None:
+    """Bind interface-dependent declarations to their stored projection weights.
+
+    Physical buffers can have independent accumulation precision. The dense
+    matrices belong to the declared networks, including their frozen layers.
+    A hybrid descriptor can have a different declaration in each child.
+    """
+    import torch
+
+    defaults = {
+        f"model.{name}.atomic_model.{path}".removesuffix("."): options
+        for name, task in model.get("model_dict", {DEFAULT_TASK_KEY: model}).items()
+        for path, options, _ in component_records(task)
+        if options.get("precision") == "default"
+    }
+    if not defaults:
+        return
+    for key, tensor in state.items():
+        if not key.endswith((".w", ".weight", ".adam_type_embedding")):
+            continue
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim < 2:
+            continue
+        path = key.rpartition(".")[0]
+        while path and path not in defaults:
+            path = path.rpartition(".")[0]
+        if not path:
+            continue
+        if tensor.dtype not in (torch.float32, torch.float64):
+            raise ValueError(f"Invalid default precision at {key!r}: {tensor.dtype}.")
+        precision = "float32" if tensor.dtype == torch.float32 else "float64"
+        options = defaults[path]
+        if options["precision"] not in ("default", precision):
+            raise ValueError(f"Conflicting projection precisions at {key!r}.")
+        options["precision"] = precision
 
 
 def checkpoint_descriptor(

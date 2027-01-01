@@ -250,6 +250,7 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
     )
     from deepmd.train.prepare.inheritance import (
         get_finetune_rules,
+        validate_initialization,
     )
     from deepmd.train.progress.checkpoint import (
         TrainingSource,
@@ -319,11 +320,11 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
             if not k.startswith("bridging_")
         }
         explicit["descriptor"]["contact_clamp"] = 0.7
-        init_source.validate_tasks({"Default": explicit})
+        validate_initialization(init_source, explicit)
         swapped = copy.deepcopy(explicit)
         swapped["descriptor"]["type_map"] = ["O", "Ni"]
         with pytest.raises(ValueError, match=r"descriptor\.type_map"):
-            init_source.validate_tasks({"Default": swapped})
+            validate_initialization(init_source, swapped)
 
         ft_source = TrainingSource.load(finetune_model=str(ckpt_path))
         reordered = {**copy.deepcopy(custom_cfg), "type_map": ["O", "Ni"]}
