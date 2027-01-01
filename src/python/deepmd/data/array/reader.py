@@ -198,7 +198,6 @@ class DeepmdData:
         """Read one ordered pass without advancing the training cursor."""
         for rows in self.population.ordered_batches(batch_size):
             data = self._decode_frames(rows)
-            self._resolve_derived_fields(data)
             data["fid"] = rows
             yield data
 
@@ -238,15 +237,12 @@ class DeepmdData:
         return self._batch_indices[start : self._next_position]
 
     def _read_batch(self, rows: np.ndarray) -> dict[str, Any]:
-        """Derive distance margins only for this draw, outside the decoded cache."""
+        """Select the requested rows from bounded, source-derived columns."""
         if self._canonical is not None:
-            data = self._get_subdata(self._canonical, rows)
-        elif self._variable_shape:
-            data = self._decode_frames(rows)
-        else:
-            data = self._read_draws(rows)
-        self._resolve_derived_fields(data)
-        return data
+            return self._get_subdata(self._canonical, rows)
+        if self._variable_shape:
+            return self._decode_frames(rows)
+        return self._read_draws(rows)
 
     def _read_draws(self, rows: np.ndarray) -> dict[str, Any]:
         """Amortize decoding over bounded intervals in the current permutation."""
@@ -382,17 +378,6 @@ class DeepmdData:
         self._next_position = state["next_position"]
         self._batch_shuffle_state = copy.deepcopy(state["shuffle_state"])
 
-    def _resolve_derived_fields(self, data: dict[str, Any]) -> None:
-        """Compute the geometric filter only on the selected frames."""
-        requirement = self.requirements.get("pair_margin")
-        if requirement is not None:
-            assign_pair_margin(
-                data,
-                requirement,
-                types=data["type"],
-                boxes=data["box"] if self.pbc else None,
-            )
-
     def for_evaluation(self, requirements: list[DataRequirementItem]) -> "DeepmdData":
         """Reuse the selected rows with a private set of model fields."""
         self._sample_test_rows()
@@ -408,9 +393,7 @@ class DeepmdData:
         absent and a vector with shape (nframes,) for mixed availability.
         """
         sets, rows = self.test_set.rows(0, len(self.test_set))
-        data = self._decode_frames(self._boundaries[sets] + rows)
-        self._resolve_derived_fields(data)
-        return data
+        return self._decode_frames(self._boundaries[sets] + rows)
 
     def iter_test(
         self,
@@ -442,7 +425,6 @@ class DeepmdData:
         ):
             indices = self._boundaries[sets] + rows
             data = self._decode_frames(indices, include_missing=False)
-            self._resolve_derived_fields(data)
             selection = FrameSelection(self.source_index, indices)
             yield DataBatch(data, selection=selection)
 
@@ -475,8 +457,14 @@ class DeepmdData:
                 types = frames.atom_types
                 box = frames.cell.reshape(len(rows), 9) if self.pbc else None
                 if training and "pair_margin" in self.requirements:
-                    data = {"coord": coord, "type": types, "box": box}
-                    self._resolve_derived_fields(data)
+                    data = {}
+                    assign_pair_margin(
+                        data,
+                        self.requirements["pair_margin"],
+                        coord=coord,
+                        types=types,
+                        boxes=box,
+                    )
                     keep = pair_margin_frame_mask(data, True)
                     if not keep.any():
                         continue
@@ -510,7 +498,6 @@ class DeepmdData:
         if index < 0 or index >= self.nframes:
             raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
         batch = self._decode_frames(np.asarray([index], dtype=np.int64))
-        self._resolve_derived_fields(batch)
         frame = self._get_subdata(batch, 0)
         for key, options in self.requirements.items():
             if key == "type" or options.special_shape == "hessian":

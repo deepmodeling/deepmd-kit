@@ -522,12 +522,12 @@ def assign_pair_margin(
     batch: dict[str, Any],
     requirement: DataRequirementItem,
     *,
+    coord: np.ndarray | None,
     types: np.ndarray | None,
     boxes: np.ndarray | None,
     n_node: np.ndarray | None = None,
 ) -> None:
     """Derive the per-frame filter margin from a reader's selected geometry."""
-    coord = batch.get("coord")
     if not isinstance(coord, np.ndarray) or not isinstance(types, np.ndarray):
         batch.pop("pair_margin", None)
         batch["find_pair_margin"] = np.float32(0)

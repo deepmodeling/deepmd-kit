@@ -27,6 +27,9 @@ from deepmd.data.fields import (
     DataRequirementItem,
     batch_find_flag,
 )
+from deepmd.data.group import (
+    iter_data_sources,
+)
 from deepmd.dpmodel.charge_state import (
     validate_charge_states,
 )
@@ -485,10 +488,15 @@ def next_training_batch(
         # without changing the training order or its random state.
         if discarded == check_after and not data.has_eligible_frame():
             task = "" if task_key is None else f" for task {task_key!r}"
+            sources = ", ".join(
+                path.path
+                for source in iter_data_sources(data)
+                for path in source.iter_source_paths()
+            )
             raise RuntimeError(
                 f"No frames passed the minimum pair distance filter{task} in "
                 f"{discarded} consecutive batches. Lower training_data.min_pair_dist "
-                "or check the dataset."
+                f"or check the configured sources: {sources}."
             )
 
 

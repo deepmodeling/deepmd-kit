@@ -33,6 +33,9 @@ from deepmd.data.dataset import (
     BatchReader,
     Dataset,
 )
+from deepmd.data.distance import (
+    assign_pair_margin,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
     batch_find_flag,
@@ -345,6 +348,16 @@ def project_batch(
         "find_coord": np.float32(1),
         "find_box": np.float32(frames.cell is not None),
     }
+    # A source frame has the same margin on every draw, independently of
+    # the model's coordinate precision and the order of cached rows.
+    if "pair_margin" in requirements:
+        assign_pair_margin(
+            data,
+            requirements["pair_margin"],
+            coord=frames.positions,
+            types=types,
+            boxes=frames.cell,
+        )
     if sample.eligible_frames is not True:
         data["frame_mask"] = sample.eligible_frames
     for key, field in requirements.items():

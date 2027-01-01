@@ -53,6 +53,7 @@ def _assign_pair_margin(
     assign_pair_margin(
         batch,
         requirement,
+        coord=batch.get("coord"),
         types=batch.get("atype"),
         boxes=boxes,
         n_node=layout.n_node if layout.ragged else None,
@@ -291,6 +292,7 @@ def decode_lmdb_batch(
         batch["n_node"] = layout.n_node
     if config.pair_margin is not None and config.frame_transform is None:
         _assign_pair_margin(batch, config.pair_margin, layout)
+        config.project_geometry(batch)
     _finalize_find_flags(batch)
     batch["sid"] = config.source_index
     return batch

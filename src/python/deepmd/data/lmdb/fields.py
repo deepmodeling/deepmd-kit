@@ -278,6 +278,13 @@ class LmdbDecodeConfig:
             for key, shape in shapes.items()
         }
 
+    def project_geometry(self, data: dict[str, Any]) -> None:
+        """Apply the requested output precision after distance screening."""
+        if data.get("coord") is not None:
+            data["coord"] = data["coord"].astype(self.coord_dtype, copy=False)
+        if data.get("box") is not None:
+            data["box"] = data["box"].astype(self.box_dtype, copy=False)
+
 
 def _field_shape(requirement: DataRequirementItem, natoms: int) -> tuple[int, ...]:
     """Use the same component axes for stored and defaulted fields."""
@@ -401,7 +408,8 @@ def _normalize_coord(
 ) -> np.ndarray:
     """Accept Cartesian triples or a flat vector with an optional frame axis."""
     coord = np.asarray(values)
-    if coord.ndim == 2 and coord.shape[1] == 3 and coord.dtype == config.coord_dtype:
+    dtype = np.float64 if config.pair_margin is not None else config.coord_dtype
+    if coord.ndim == 2 and coord.shape[1] == 3 and coord.dtype == dtype:
         return coord
     shape = coord.shape
     if coord.ndim > 1 and shape[0] == 1:
@@ -413,7 +421,7 @@ def _normalize_coord(
             f"Expected Cartesian triples in LMDB frame {index} of {config.dataset}, "
             f"got coordinates of shape {coord.shape}"
         )
-    return coord.reshape(-1, 3).astype(config.coord_dtype, copy=False)
+    return coord.reshape(-1, 3).astype(dtype, copy=False)
 
 
 def normalize_box(box: np.ndarray, dataset: str, dtype: np.dtype) -> np.ndarray:
@@ -569,7 +577,8 @@ def _decode_fields(
     if frame.get("coord") is not None:
         frame["coord"] = _normalize_coord(frame["coord"], original_key, config)
     if frame.get("box") is not None:
-        frame["box"] = normalize_box(frame["box"], config.dataset, config.box_dtype)
+        dtype = np.float64 if config.pair_margin is not None else config.box_dtype
+        frame["box"] = normalize_box(frame["box"], config.dataset, dtype)
     if frame.get("atype") is not None:
         frame["atype"] = _normalize_types(frame["atype"], original_key, config)
         coord = frame.get("coord")
@@ -726,6 +735,7 @@ def decode_lmdb_frame(
         frame["real_natoms_vec"] = natoms
     if derive and config.pair_margin is not None:
         assign_frame_margin(frame, config.pair_margin)
+        config.project_geometry(frame)
 
     select_fields = config.select_fields and transform is not None
     if isinstance(transform, SampledFrameTransform):

@@ -50,6 +50,10 @@ from deepmd.data.sources import (
 from ....cases.data.columns import (
     write_system,
 )
+from ....cases.data.lmdb import (
+    training_array,
+    write_lmdb,
+)
 
 pytestmark = [pytest.mark.cpu_ci, pytest.mark.usefixtures("preserve_data_rng")]
 
@@ -278,6 +282,41 @@ def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
     group = GroupedDataSystem([first, second], [0.01, 0.99], seed=0)
     assert group.epoch_shares[0] == Fraction(35, 10000)
     assert compute_total_numb_batch([35, 1, 1], group.epoch_shares) == 10000
+
+
+@pytest.mark.parametrize("storage", ["npy", "lmdb"])
+@pytest.mark.parametrize("distance", [0.699999999, 0.7, 0.700000001])
+def test_filter_precedes_geometry_cast(
+    tmp_path: Path, storage: str, distance: float
+) -> None:
+    """All three source distances round to the same float32 coordinate."""
+    coord = np.array([[0, 0, 0], [distance, 0, 0]])
+    types = np.array([0, 0])
+    if storage == "npy":
+        (tmp_path / "nopbc").touch()
+        path = write_system(tmp_path, types, [{"coord": coord.reshape(1, 6)}])
+    else:
+        path = write_lmdb(
+            tmp_path / "data.lmdb",
+            {"nframes": 1, "frame_idx_fmt": "012d", "type_map": ["H"]},
+            [{"coords": training_array(coord), "atom_types": training_array(types)}],
+        )
+    selection = DataSelection(
+        {"systems": [path], "batch_size": 1, "min_pair_dist": 0.7}
+    )
+    with closing(selection.open(["H"], seed=42)) as data:
+        data.add_data_requirements(
+            [DataRequirementItem("coord", 3, atomic=True, dtype=np.dtype("float32"))]
+        )
+        keep = distance >= 0.7
+        assert data.has_eligible_frame() == keep
+        (stats,) = data.iter_stat_batches(0)
+        # The second pass also exercises the canonical NPY cache.
+        for raw in (stats, data.get_batch(), data.get_batch()):
+            assert raw["coord"].dtype == np.float32
+            assert raw["pair_margin"].item() == distance / 0.7
+            batch = normalize_training_batch(raw, filter_enabled=True)
+            assert (batch is not None) == keep
 
 
 @pytest.mark.parametrize("valid", [False, True])
