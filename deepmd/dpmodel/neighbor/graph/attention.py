@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Block products for self-attention over ragged neighborhoods."""
 
+from __future__ import (
+    annotations,
+)
+
 from typing import (
     NamedTuple,
 )
@@ -9,8 +13,10 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_add_at,
     xp_hint_dynamic_size,
     xp_index_iota,
+    xp_take_first_n,
     xp_take_rows,
 )
 
@@ -23,6 +29,265 @@ from .segment import (
 )
 
 _BLOCK_SIZE = 48
+_MAX_BLOCK_ELEMENTS = 4_000_000
+
+
+def is_symbolic_tracing(x: Array) -> bool:
+    """Return whether execution is currently inside a symbolic/JIT trace."""
+    if array_api_compat.is_torch_array(x):
+        import torch
+        from torch.fx.experimental.proxy_tensor import (
+            get_proxy_mode,
+        )
+
+        return torch.compiler.is_compiling() or get_proxy_mode() is not None
+    if array_api_compat.is_jax_array(x):
+        import jax
+
+        return isinstance(x, jax.core.Tracer)
+    return False
+
+
+class BlockDenseGraph(NamedTuple):
+    """Per-center block-dense view of active edges ``(N, D_max)``.
+
+    When ``static_nnei`` is provided, the flat edge axis is already
+    center-major ``(N, static_nnei)``, so gather and scatter are zero-copy
+    reshapes. Otherwise, active edges are packed into ``(N, D_max)`` slots
+    using ``e_idx`` (with ``e_tot`` as an out-of-band zero sentinel for
+    padded slots).
+    """
+
+    e_idx: Array | None
+    valid: Array
+    degree: Array
+    n_total: int
+    e_tot: int
+    static_nnei: int | None
+    dmax: int | None
+
+    def gather(self, x: Array) -> Array:
+        """Gather edge-axis array ``(E, *C)`` to ``(N, D_max, *C)``."""
+        xp = array_api_compat.array_namespace(x)
+        if self.static_nnei is not None:
+            return xp.reshape(x, (self.n_total, self.static_nnei, *x.shape[1:]))
+        assert self.e_idx is not None
+        dev = array_api_compat.device(x)
+        zero_row = xp.zeros((1, *x.shape[1:]), dtype=x.dtype, device=dev)
+        x_pad = xp.concat([x, zero_row], axis=0)
+        gathered = xp_take_rows(x_pad, xp.reshape(self.e_idx, (-1,)))
+        return xp.reshape(gathered, (*self.valid.shape, *x.shape[1:]))
+
+    def scatter_sum(self, vals_b: Array) -> Array:
+        """Scatter ``(N, D_max, *C)`` values back to ``(E, *C)``."""
+        xp = array_api_compat.array_namespace(vals_b)
+        if self.static_nnei is not None:
+            return xp.reshape(vals_b, (self.e_tot, *vals_b.shape[2:]))
+        assert self.e_idx is not None
+        dev = array_api_compat.device(vals_b)
+        trailing = vals_b.shape[2:]
+        mask_shape = (*self.valid.shape, *((1,) * len(trailing)))
+        masked = vals_b * xp.astype(xp.reshape(self.valid, mask_shape), vals_b.dtype)
+        out_pad = xp.zeros((self.e_tot + 1, *trailing), dtype=vals_b.dtype, device=dev)
+        out_pad = xp_add_at(
+            out_pad,
+            xp.reshape(self.e_idx, (-1,)),
+            xp.reshape(masked, (-1, *trailing)),
+        )
+        return xp_take_first_n(out_pad, 0, self.e_tot)
+
+
+def build_block_dense_graph(
+    dst: Array,
+    edge_mask: Array,
+    n_total: int,
+    *,
+    presorted: bool = False,
+    static_nnei: int | None = None,
+) -> BlockDenseGraph:
+    """Pack edges by center into a ``(N, D_max)`` block-dense index plan."""
+    xp = array_api_compat.array_namespace(dst, edge_mask)
+    dev = array_api_compat.device(dst)
+    e_tot = dst.shape[0]
+    if static_nnei is not None:
+        valid = xp.reshape(edge_mask, (n_total, static_nnei))
+        degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
+        return BlockDenseGraph(
+            None,
+            valid,
+            degree,
+            n_total,
+            e_tot,
+            static_nnei,
+            static_nnei if isinstance(static_nnei, int) else None,
+        )
+
+    (edges,) = xp.nonzero(edge_mask)
+    xp_hint_dynamic_size(edges)
+    centers = xp_take_rows(dst, edges)
+    if not presorted:
+        if array_api_compat.is_torch_array(centers):
+            centers, order = centers.sort(stable=True)
+        else:
+            order = xp.argsort(centers, stable=True)
+            centers = xp_take_rows(centers, order)
+        edges = xp_take_rows(edges, order)
+
+    degree = segment_sum(xp.ones_like(centers, dtype=xp.int64), centers, n_total)
+    end = xp.cumulative_sum(degree)
+    start = end - degree
+    one = xp.ones((1,), dtype=xp.int64, device=dev)
+    dmax_t = xp.max(xp.concat([degree, one]))
+    tracing = is_symbolic_tracing(dst)
+    dmax_int: int | None = None
+    if not tracing:
+        dmax_int = (
+            int(dmax_t.item())
+            if array_api_compat.is_torch_array(dmax_t)
+            else int(dmax_t)
+        )
+        slots = xp.arange(dmax_int, dtype=xp.int64, device=dev)
+    elif array_api_compat.is_torch_array(dmax_t):
+        import torch
+
+        dmax_sym = dmax_t.item()
+        torch._check(dmax_sym >= 1)
+        slots = torch.arange(dmax_sym, dtype=torch.int64, device=dev)
+    else:
+        slots = xp.arange(dmax_t, dtype=xp.int64, device=dev)
+
+    valid = slots[None, :] < degree[:, None]
+    pos = start[:, None] + slots[None, :]
+    safe_pos = xp.where(valid, pos, xp.zeros_like(pos))
+    edges_pad = xp.concat(
+        [edges, xp.full((1,), e_tot, dtype=edges.dtype, device=dev)], axis=0
+    )
+    e_idx = xp_take_rows(edges_pad, xp.reshape(safe_pos, (-1,)))
+    e_idx = xp.reshape(e_idx, valid.shape)
+    e_idx = xp.where(valid, e_idx, xp.full_like(e_idx, e_tot))
+    return BlockDenseGraph(
+        e_idx,
+        valid,
+        degree,
+        n_total,
+        e_tot,
+        None,
+        dmax_int,
+    )
+
+
+def block_center_chunk_size(
+    n_total: int,
+    dmax: int | None,
+    n_heads: int,
+    x: Array,
+    max_elements: int = _MAX_BLOCK_ELEMENTS,
+) -> int:
+    """Return center chunk size for eager execution, or ``n_total`` when tracing."""
+    if dmax is None or not isinstance(n_total, int) or is_symbolic_tracing(x):
+        return n_total
+    per_center = max(1, dmax * dmax * max(1, n_heads))
+    chunk = max(1, max_elements // per_center)
+    return min(n_total, chunk) if n_total > 0 else 0
+
+
+def block_dense_softmax(
+    logits: Array,
+    valid: Array,
+    *,
+    smooth: bool,
+    shift: float,
+    sw_b: Array | None = None,
+    theta_b: Array | None = None,
+    free_b: Array | None = None,
+    degree: Array | None = None,
+    sel: int = 0,
+    vacant_count: Array | None = None,
+    allow_masked_keys_in_smooth: bool = False,
+) -> Array:
+    """Compute masked or smooth slot-occupancy softmax over ``(C, H, Q, K)`` blocks."""
+    xp = array_api_compat.array_namespace(logits, valid)
+    key_valid = valid[:, None, None, :]
+    query_valid = valid[:, None, :, None]
+    if not smooth:
+        masked_logits = xp.where(key_valid, logits, xp.full_like(logits, -xp.inf))
+        row_max = xp.max(masked_logits, axis=-1, keepdims=True)
+        row_max = xp.where(xp.isinf(row_max), xp.zeros_like(row_max), row_max)
+        ex = xp.exp(masked_logits - row_max) * xp.astype(key_valid, logits.dtype)
+        denom = xp.sum(ex, axis=-1, keepdims=True)
+        safe = xp.where(denom > 0.0, denom, xp.ones_like(denom))
+        return (ex / safe) * xp.astype(query_valid, ex.dtype)
+
+    assert sw_b is not None
+    sw_q = sw_b[:, None, :, None]
+    sw_k = sw_b[:, None, None, :]
+    shifted_logits = (logits + shift) * sw_q * sw_k - shift
+
+    if allow_masked_keys_in_smooth:
+        row_max = xp.max(shifted_logits, axis=-1, keepdims=True)
+        ex = xp.exp(shifted_logits - row_max)
+        denom = xp.sum(ex, axis=-1, keepdims=True)
+        safe = xp.where(denom > 0.0, denom, xp.ones_like(denom))
+        return (ex / safe) * sw_q * sw_k
+
+    data_for_max = xp.where(
+        key_valid, shifted_logits, xp.full_like(shifted_logits, -xp.inf)
+    )
+    row_max = xp.max(data_for_max, axis=-1, keepdims=True)
+
+    if vacant_count is not None:
+        vc = xp.astype(vacant_count, logits.dtype)[:, None, None, None]
+        row_max = xp.where(
+            vc > 0.0, xp.maximum(row_max, xp.full_like(row_max, -shift)), row_max
+        )
+        row_max = xp.where(xp.isinf(row_max), xp.zeros_like(row_max), row_max)
+        ex = xp.exp(data_for_max - row_max) * xp.astype(key_valid, logits.dtype)
+        ph_shift = xp.where(
+            vc > 0.0, xp.full_like(row_max, -shift) - row_max, xp.zeros_like(row_max)
+        )
+        denom = xp.sum(ex, axis=-1, keepdims=True) + vc * xp.exp(ph_shift)
+        safe = xp.where(denom > 0.0, denom, xp.ones_like(denom))
+        return (ex / safe) * xp.astype(query_valid, ex.dtype) * sw_q * sw_k
+
+    if theta_b is not None:
+        assert free_b is not None and degree is not None
+        phantom_count = xp.astype(sel - degree, logits.dtype)[:, None, None, None]
+        row_max = xp.where(
+            phantom_count > 0.0,
+            xp.maximum(row_max, xp.full_like(row_max, -shift)),
+            row_max,
+        )
+        row_max = xp.where(xp.isinf(row_max), xp.zeros_like(row_max), row_max)
+        shifted = data_for_max - row_max
+        ex = xp.exp(shifted) * xp.astype(key_valid, logits.dtype)
+        ph_arg = xp.minimum(
+            xp.full_like(row_max, -shift) - row_max, xp.full_like(row_max, 80.0)
+        )
+        ph_e = xp.exp(ph_arg)
+        one_t = xp.ones_like(ex)
+        log_ratio = xp.maximum(shifted - ph_arg, xp.full_like(ex, -1.0e4))
+        theta_k = xp.astype(theta_b, ex.dtype)[:, None, None, :]
+        below = log_ratio < 0.0
+        tail_on = xp.logical_and(below, theta_k > 0.0)
+        lr_t = xp.where(tail_on, log_ratio, xp.zeros_like(ex))
+        th_t = xp.where(tail_on, theta_k * one_t, one_t)
+        chi = xp.where(tail_on, xp.exp(lr_t / th_t), one_t)
+        dead = xp.logical_and(below, xp.logical_not(tail_on))
+        chi = xp.where(dead, xp.zeros_like(chi), chi)
+        theta_dead = xp.where(dead, xp.zeros_like(theta_k * one_t), theta_k * one_t)
+        bracket = (
+            theta_dead * ex + (1.0 - theta_dead) * (ex - ph_e) * chi
+        ) * xp.astype(key_valid, ex.dtype)
+        free_e = xp.astype(free_b, ex.dtype)[:, None, None, None]
+        denom = xp.sum(bracket, axis=-1, keepdims=True) + free_e * ph_e
+        safe = xp.where(denom > 0.0, denom, xp.ones_like(denom))
+        return (ex / safe) * xp.astype(query_valid, ex.dtype) * sw_q * sw_k
+
+    row_max = xp.where(xp.isinf(row_max), xp.zeros_like(row_max), row_max)
+    ex = xp.exp(data_for_max - row_max) * xp.astype(key_valid, logits.dtype)
+    denom = xp.sum(ex, axis=-1, keepdims=True)
+    safe = xp.where(denom > 0.0, denom, xp.ones_like(denom))
+    return (ex / safe) * xp.astype(query_valid, ex.dtype) * sw_q * sw_k
 
 
 class AttentionTiles(NamedTuple):
@@ -122,7 +387,9 @@ def attention_tiles(
     col = xp.arange(size, dtype=xp.int64, device=array_api_compat.device(dst))
     pos = xp.reshape(xp_index_iota(edges)[::size, None] + col, (-1,))
     valid = pos < edges.shape[0]
-    index = xp.where(valid, pos, xp.full_like(pos, edges.shape[0] - 1))
+    n_edges = edges.shape[0]
+    last_idx = n_edges - 1 + (1 // (n_edges + 1))
+    index = xp.where(valid, pos, xp.full_like(pos, last_idx))
     rows = xp_take_rows(edges, index)
     centers = xp.reshape(xp_take_rows(dst, rows), (-1, size))
 

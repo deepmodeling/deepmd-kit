@@ -7,6 +7,7 @@ import pytest
 from deepmd.dpmodel.neighbor.graph import (
     segment_max,
     segment_softmax,
+    segment_sum,
 )
 from deepmd.dpmodel.neighbor.graph.attention import (
     attention_tiles,
@@ -732,3 +733,415 @@ class TestFloat32WaterFillingStability:
             slot_weight=sw32.astype(np.float64),
         )
         np.testing.assert_allclose(w32.astype(np.float64), w64, rtol=1e-3, atol=1e-6)
+
+
+class TestBlockDenseGraphAttention:
+    """BlockDenseGraph and block_dense_softmax parity and edge cases."""
+
+    def test_empty_edges_and_isolated_centers(self) -> None:
+        from deepmd.dpmodel.neighbor.graph.attention import (
+            block_dense_softmax,
+            build_block_dense_graph,
+        )
+
+        # Zero active edges across 3 centers.
+        dst = np.array([0, 1, 2, 0], dtype=np.int64)
+        mask = np.zeros(4, dtype=bool)
+        block = build_block_dense_graph(dst, mask, 3)
+        x = np.ones((4, 5), dtype=np.float64)
+        xb = block.gather(x)
+        assert xb.shape == (3, 1, 5)
+        np.testing.assert_array_equal(xb, 0.0)
+        logits = np.zeros((3, 2, 1, 1), dtype=np.float64)
+        w = block_dense_softmax(
+            logits,
+            block.valid,
+            smooth=True,
+            shift=20.0,
+            sw_b=np.zeros((3, 1), dtype=np.float64),
+            theta_b=np.zeros((3, 1), dtype=np.float64),
+            free_b=np.full(3, 4.0, dtype=np.float64),
+            degree=block.degree,
+            sel=4,
+        )
+        assert np.all(np.isfinite(w))
+        np.testing.assert_array_equal(w, 0.0)
+        out = block.scatter_sum(xb)
+        np.testing.assert_array_equal(out, np.zeros((4, 5), dtype=np.float64))
+
+        # Zero nodes and zero edges.
+        empty_dst = np.zeros(0, dtype=np.int64)
+        empty_mask = np.zeros(0, dtype=bool)
+        empty_block = build_block_dense_graph(empty_dst, empty_mask, 0)
+        empty_out = empty_block.scatter_sum(
+            empty_block.gather(np.zeros((0, 3), dtype=np.float64))
+        )
+        assert empty_out.shape == (0, 3)
+
+    @pytest.mark.parametrize("smooth", [True, False])
+    @pytest.mark.parametrize("sel", [2, 10])
+    def test_block_dense_softmax_matches_segment_softmax(
+        self, smooth: bool, sel: int
+    ) -> None:
+        from deepmd.dpmodel.neighbor.graph import (
+            center_edge_pairs,
+        )
+        from deepmd.dpmodel.neighbor.graph.attention import (
+            block_dense_softmax,
+            build_block_dense_graph,
+        )
+        from deepmd.dpmodel.neighbor.graph.segment import (
+            _slot_occupancy,
+        )
+
+        rng = np.random.default_rng(101)
+        # Unsorted dst with isolated center (center 1 has 0 active edges) and
+        # non-uniform degrees [3, 0, 5, 1].
+        dst = np.array([2, 0, 2, 1, 3, 2, 0, 2, 0, 2], dtype=np.int64)
+        mask = np.array(
+            [True, True, True, False, True, True, True, False, True, True], dtype=bool
+        )
+        n_total = 4
+        e_tot = dst.size
+        nh = 3
+        q = rng.normal(size=(e_tot, nh, 4))
+        k = rng.normal(size=(e_tot, nh, 4))
+        sw = rng.uniform(0.05, 1.0, size=(e_tot,)) * mask
+
+        # Reference via center_edge_pairs + segment_softmax.
+        q_e, k_e, pm = center_edge_pairs(dst, mask, n_total)
+        logits_ref = np.sum(q[q_e] * k[k_e], axis=-1)
+        if smooth:
+            sw_q = sw[q_e]
+            sw_k = sw[k_e]
+            logits_ref = (logits_ref + 20.0) * sw_q[:, None] * sw_k[:, None] - 20.0
+            deg_q = segment_sum(mask.astype(np.int64), dst, n_total)[dst]
+            w_ref = (
+                segment_softmax(
+                    logits_ref,
+                    q_e,
+                    e_tot,
+                    mask=pm,
+                    phantom_count=sel - deg_q,
+                    phantom_logit=-20.0,
+                    slot_weight=sw_k,
+                )
+                * sw_q[:, None]
+                * sw_k[:, None]
+            )
+        else:
+            w_ref = segment_softmax(logits_ref, q_e, e_tot, mask=pm)
+        v = rng.normal(size=(e_tot, nh, 5))
+        out_ref = segment_sum(w_ref[:, :, None] * v[k_e], q_e, e_tot)
+
+        # Block-dense with cached theta/free_capacity.
+        block = build_block_dense_graph(dst, mask, n_total, presorted=False)
+        qb = np.transpose(block.gather(q), (0, 2, 1, 3))
+        kb = np.transpose(block.gather(k), (0, 2, 1, 3))
+        vb = np.transpose(block.gather(v), (0, 2, 1, 3))
+        logits_b = np.matmul(qb, np.swapaxes(kb, -1, -2))
+        cap = np.full((n_total,), float(sel), dtype=np.float64)
+        theta_edge = _slot_occupancy(sw * mask, dst, n_total, cap)
+        free_center = np.maximum(cap - segment_sum(theta_edge, dst, n_total), 0.0)
+        w_b = block_dense_softmax(
+            logits_b,
+            block.valid,
+            smooth=smooth,
+            shift=20.0,
+            sw_b=block.gather(sw),
+            theta_b=block.gather(theta_edge) if smooth else None,
+            free_b=free_center if smooth else None,
+            degree=block.degree,
+            sel=sel,
+        )
+        out_b = block.scatter_sum(np.transpose(np.matmul(w_b, vb), (0, 2, 1, 3)))
+        np.testing.assert_allclose(out_b, out_ref, rtol=1e-12, atol=1e-12)
+
+    def test_cached_theta_matches_uncached_segment_softmax(self) -> None:
+        from deepmd.dpmodel.neighbor.graph.segment import (
+            _slot_occupancy,
+        )
+
+        rng = np.random.default_rng(7)
+        dst = np.array([0, 0, 0, 0, 1, 1, 2], dtype=np.int64)
+        mask = np.array([True, True, False, True, True, True, True], dtype=bool)
+        sw = np.array([1.0, 0.2, 0.0, 0.01, 0.8, 0.9, 0.5], dtype=np.float64)
+        logits = rng.normal(size=(7, 2)) - 20.0
+        sel = 2
+        n_total = 3
+        deg = segment_sum(mask.astype(np.int64), dst, n_total)
+        ref = segment_softmax(
+            logits,
+            dst,
+            n_total,
+            mask=mask,
+            phantom_count=sel - deg,
+            phantom_logit=-20.0,
+            slot_weight=sw,
+        )
+        cap = np.full((n_total,), float(sel), dtype=np.float64)
+        theta = _slot_occupancy(sw * mask, dst, n_total, cap)
+        free = np.maximum(cap - segment_sum(theta, dst, n_total), 0.0)
+        got = segment_softmax(
+            logits,
+            dst,
+            n_total,
+            mask=mask,
+            phantom_count=sel - deg,
+            phantom_logit=-20.0,
+            theta=theta,
+            free_capacity=free,
+        )
+        np.testing.assert_allclose(got, ref, rtol=0.0, atol=0.0)
+
+    def test_block_dense_symbolic_trace_and_grad(self) -> None:
+        import torch
+        from torch.fx.experimental.proxy_tensor import (
+            make_fx,
+        )
+
+        from deepmd.dpmodel.neighbor.graph.attention import (
+            block_dense_softmax,
+            build_block_dense_graph,
+        )
+
+        def fn(dst, mask, q, k, v, sw):
+            block = build_block_dense_graph(dst, mask, 4, presorted=False)
+            qb = block.gather(q)[:, None, :, :]
+            kb = block.gather(k)[:, None, :, :]
+            vb = block.gather(v)[:, None, :, :]
+            logits = qb @ kb.transpose(-1, -2)
+            w = block_dense_softmax(
+                logits,
+                block.valid,
+                smooth=True,
+                shift=20.0,
+                sw_b=block.gather(sw),
+                allow_masked_keys_in_smooth=False,
+            )
+            return block.scatter_sum((w @ vb)[:, 0, :, :])
+
+        dst1 = torch.tensor([0, 0, 1, 2, 2, 2, 3, 3], dtype=torch.int64)
+        mask1 = torch.tensor([True, True, True, True, True, False, True, True])
+        q1 = torch.randn(8, 4, dtype=torch.float64, requires_grad=True)
+        k1 = torch.randn(8, 4, dtype=torch.float64, requires_grad=True)
+        v1 = torch.randn(8, 4, dtype=torch.float64, requires_grad=True)
+        sw1 = torch.rand(8, dtype=torch.float64) * 0.8 + 0.1
+
+        traced = make_fx(fn, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
+            dst1, mask1, q1, k1, v1, sw1
+        )
+        # Evaluate on a different degree layout (dmax=4 instead of 2) and check grad.
+        dst2 = torch.tensor([0, 0, 0, 0, 1, 2, 3, 3], dtype=torch.int64)
+        mask2 = torch.ones(8, dtype=torch.bool)
+        q2 = q1.detach().clone().requires_grad_(True)
+        k2 = k1.detach().clone().requires_grad_(True)
+        v2 = v1.detach().clone().requires_grad_(True)
+        out_t = traced(dst2, mask2, q2, k2, v2, sw1)
+        out_e = fn(dst2, mask2, q1, k1, v1, sw1)
+        torch.testing.assert_close(out_t, out_e)
+        g_t = torch.autograd.grad(out_t.sum(), (q2, k2, v2))
+        g_e = torch.autograd.grad(out_e.sum(), (q1, k1, v1))
+        for a, b in zip(g_t, g_e, strict=True):
+            torch.testing.assert_close(a, b)
+
+    @pytest.mark.parametrize("smooth", [True, False])
+    def test_chunked_matches_unchunked_dpa1_and_repformers(
+        self, monkeypatch, smooth: bool
+    ) -> None:
+        import torch
+
+        from deepmd.dpmodel.descriptor.dpa2 import (
+            RepformerArgs,
+            RepinitArgs,
+        )
+        from deepmd.dpmodel.neighbor.graph import (
+            NeighborGraph,
+            build_neighbor_graph,
+        )
+        from deepmd.dpmodel.neighbor.graph import (
+            attention as attn_mod,
+        )
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+        from deepmd.pt_expt.descriptor.dpa2 import (
+            DescrptDPA2,
+        )
+
+        rng = np.random.default_rng(13)
+        n = 8
+        coord = rng.normal(size=(1, n, 3)) * 1.4
+        atype = np.array([[0, 1, 0, 1, 0, 1, 0, 1]], dtype=np.int64)
+        box = (np.eye(3) * 6.0).reshape(1, 9)
+        ng_np = build_neighbor_graph(coord, atype, box, 4.0)
+        ng = NeighborGraph(
+            n_node=torch.from_numpy(np.asarray(ng_np.n_node)),
+            edge_index=torch.from_numpy(np.asarray(ng_np.edge_index)),
+            edge_vec=torch.from_numpy(np.asarray(ng_np.edge_vec)).requires_grad_(True),
+            edge_mask=torch.from_numpy(np.asarray(ng_np.edge_mask)),
+            destination_sorted=ng_np.destination_sorted,
+        )
+        atype_t = torch.from_numpy(atype.reshape(-1))
+
+        dpa1 = DescrptDPA1(
+            rcut=4.0,
+            rcut_smth=0.5,
+            sel=[12],
+            ntypes=2,
+            neuron=[4, 8],
+            axis_neuron=2,
+            tebd_dim=4,
+            attn=8,
+            attn_layer=2,
+            attn_dotr=True,
+            smooth_type_embedding=smooth,
+            precision="float64",
+            seed=5,
+        )
+        dpa2 = DescrptDPA2(
+            ntypes=2,
+            repinit=RepinitArgs(
+                rcut=4.0,
+                rcut_smth=0.5,
+                nsel=12,
+                neuron=[4, 8],
+                axis_neuron=2,
+                tebd_dim=4,
+            ),
+            repformer=RepformerArgs(
+                rcut=3.0,
+                rcut_smth=0.5,
+                nsel=6,
+                nlayers=2,
+                g1_dim=8,
+                g2_dim=4,
+                axis_neuron=2,
+                update_g1_has_attn=True,
+                update_g2_has_attn=True,
+                update_h2=True,
+                attn1_hidden=4,
+                attn1_nhead=2,
+                attn2_hidden=4,
+                attn2_nhead=2,
+                attn2_has_gate=True,
+            ),
+            smooth=smooth,
+            precision="float64",
+            seed=6,
+        )
+
+        # Unchunked reference
+        out1_ref = dpa1.call_graph(ng, atype_t)
+        grad1_ref = torch.autograd.grad(
+            out1_ref.invariant.sum() + out1_ref.rot_mat.sum(),
+            ng.edge_vec,
+            retain_graph=True,
+        )[0]
+        out2_ref = dpa2.call_graph(ng, atype_t)
+        grad2_ref = torch.autograd.grad(
+            out2_ref.invariant.sum() + out2_ref.rot_mat.sum(),
+            ng.edge_vec,
+        )[0]
+
+        # Force multi-chunk iteration (chunk size 1 center)
+        monkeypatch.setattr(attn_mod, "_MAX_BLOCK_ELEMENTS", 1)
+        out1_chk = dpa1.call_graph(ng, atype_t)
+        grad1_chk = torch.autograd.grad(
+            out1_chk.invariant.sum() + out1_chk.rot_mat.sum(),
+            ng.edge_vec,
+            retain_graph=True,
+        )[0]
+        out2_chk = dpa2.call_graph(ng, atype_t)
+        grad2_chk = torch.autograd.grad(
+            out2_chk.invariant.sum() + out2_chk.rot_mat.sum(),
+            ng.edge_vec,
+        )[0]
+
+        torch.testing.assert_close(
+            out1_chk.invariant, out1_ref.invariant, rtol=1e-13, atol=1e-13
+        )
+        torch.testing.assert_close(
+            out1_chk.rot_mat, out1_ref.rot_mat, rtol=1e-13, atol=1e-13
+        )
+        torch.testing.assert_close(grad1_chk, grad1_ref, rtol=1e-13, atol=1e-13)
+        torch.testing.assert_close(
+            out2_chk.invariant, out2_ref.invariant, rtol=1e-13, atol=1e-13
+        )
+        torch.testing.assert_close(
+            out2_chk.rot_mat, out2_ref.rot_mat, rtol=1e-13, atol=1e-13
+        )
+        torch.testing.assert_close(grad2_chk, grad2_ref, rtol=1e-13, atol=1e-13)
+
+    def test_block_dense_jax_and_array_api_strict(self) -> None:
+        jax = pytest.importorskip("jax")
+        jnp = jax.numpy
+        strict = pytest.importorskip("array_api_strict")
+
+        from deepmd.dpmodel.neighbor.graph.attention import (
+            block_dense_softmax,
+            build_block_dense_graph,
+        )
+        from deepmd.dpmodel.neighbor.graph.segment import (
+            _slot_occupancy,
+        )
+
+        rng = np.random.default_rng(29)
+        dst_np = np.array([0, 0, 0, 1, 1, 2], dtype=np.int64)
+        mask_np = np.array([True, True, False, True, True, True], dtype=bool)
+        sw_np = np.array([0.9, 0.4, 0.0, 1.0, 0.2, 0.7], dtype=np.float32)
+        logits_np = rng.normal(size=(3, 2, 2, 2)).astype(np.float32)
+
+        def run_backend(xp, make_arr):
+            dst = make_arr(dst_np, xp.int64)
+            mask = make_arr(mask_np, xp.bool)
+            sw = make_arr(sw_np, xp.float32)
+            block = build_block_dense_graph(dst, mask, 3, presorted=True)
+            cap = xp.full((3,), 2.0, dtype=xp.float32)
+            theta = _slot_occupancy(sw * xp.astype(mask, xp.float32), dst, 3, cap)
+            free = xp.maximum(
+                cap - segment_sum(theta, dst, 3), xp.zeros((3,), dtype=xp.float32)
+            )
+            w = block_dense_softmax(
+                make_arr(logits_np, xp.float32),
+                block.valid,
+                smooth=True,
+                shift=20.0,
+                sw_b=block.gather(sw),
+                theta_b=block.gather(theta),
+                free_b=free,
+                degree=block.degree,
+                sel=2,
+            )
+            return block.scatter_sum(xp.sum(w, axis=1))
+
+        ref = np.asarray(run_backend(np, lambda a, dt: np.asarray(a, dtype=dt)))
+        got_strict = np.asarray(
+            run_backend(strict, lambda a, dt: strict.asarray(a, dtype=dt))
+        )
+        np.testing.assert_allclose(got_strict, ref, rtol=1e-6, atol=1e-6)
+
+        def jax_loss(sw_arr):
+            dst = jnp.asarray(dst_np)
+            mask = jnp.asarray(mask_np)
+            block = build_block_dense_graph(dst, mask, 3, presorted=True)
+            cap = jnp.full((3,), 2.0, dtype=jnp.float32)
+            theta = _slot_occupancy(sw_arr * mask.astype(jnp.float32), dst, 3, cap)
+            free = jnp.maximum(cap - segment_sum(theta, dst, 3), 0.0)
+            w = block_dense_softmax(
+                jnp.asarray(logits_np),
+                block.valid,
+                smooth=True,
+                shift=20.0,
+                sw_b=block.gather(sw_arr),
+                theta_b=block.gather(theta),
+                free_b=free,
+                degree=block.degree,
+                sel=2,
+            )
+            return jnp.sum(block.scatter_sum(jnp.sum(w, axis=1)))
+
+        got_jax = float(jax_loss(jnp.asarray(sw_np)))
+        np.testing.assert_allclose(got_jax, float(ref.sum()), rtol=1e-6, atol=1e-6)
+        grad_jax = np.asarray(jax.grad(jax_loss)(jnp.asarray(sw_np)))
+        assert np.all(np.isfinite(grad_jax))

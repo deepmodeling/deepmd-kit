@@ -34,10 +34,17 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
-    center_edge_pairs,
     edge_env_mat,
     segment_softmax,
     segment_sum,
+)
+from deepmd.dpmodel.neighbor.graph.attention import (
+    block_center_chunk_size,
+    block_dense_softmax,
+    build_block_dense_graph,
+)
+from deepmd.dpmodel.neighbor.graph.segment import (
+    _slot_occupancy,
 )
 from deepmd.dpmodel.nn.network import (
     LayerNorm,
@@ -592,27 +599,68 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         else:
             g2, h2 = rr[:, :1], rr[:, 1:]
         g2 = self.act(self.g2_embd(g2))  # (E, ng2)
-        pairs = None
-        # All attention layers share the ordered pairs, including the diagonal.
-        if self.uses_edge_pairs():
-            pairs = center_edge_pairs(
+        # Geometry-only smooth occupancy and block-dense attention topology
+        # are layer-invariant across the Repformer stack.
+        uses_pairs = self.uses_edge_pairs()
+        vacant_count = None
+        theta_edge = None
+        free_center = None
+        if self.smooth and (uses_pairs or self.update_g1_has_attn):
+            if static_nnei is not None and static_nnei <= self.nnei:
+                degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
+                vacant_count = self.nnei - degree
+            else:
+                dev = array_api_compat.device(sw)
+                m_f = xp.astype(edge_mask, sw.dtype)
+                cap_edge = xp.full(
+                    (n_total,), float(self.nnei), dtype=sw.dtype, device=dev
+                )
+                theta_edge = _slot_occupancy(sw * m_f, dst, n_total, cap_edge)
+                occ_center = segment_sum(theta_edge, dst, n_total)
+                free_center = xp.maximum(cap_edge - occ_center, xp.zeros_like(cap_edge))
+
+        atten2_cache: dict[str, Any] | None = None
+        if uses_pairs:
+            block = build_block_dense_graph(
                 dst,
                 edge_mask,
                 n_total,
-                static_nnei=static_nnei,
                 presorted=graph.destination_sorted,
+                static_nnei=static_nnei,
             )
-        # A static width at most sel guarantees a nonnegative vacancy count.
-        # Compact graphs can exceed sel and require signed compensation.
-        vacant_count = None
-        if (
-            static_nnei is not None
-            and static_nnei <= self.nnei
-            and self.smooth
-            and (pairs is not None or self.update_g1_has_attn)
-        ):
-            degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
-            vacant_count = self.nnei - degree
+            sw_b = block.gather(sw) if self.smooth else None
+            theta_b = block.gather(theta_edge) if theta_edge is not None else None
+            h2_b_const = None
+            h2h2t_b_const = None
+            if not any(layer.update_h2 for layer in self.layers):
+                h2_b_const = block.gather(h2)
+                max_heads = max(
+                    (
+                        layer.attn2g_map.head_num
+                        for layer in self.layers
+                        if layer.attn2g_map is not None
+                    ),
+                    default=1,
+                )
+                if (
+                    not isinstance(n_total, int)
+                    or block_center_chunk_size(
+                        n_total, block.dmax, max_heads, h2_b_const
+                    )
+                    >= n_total
+                ):
+                    h2h2t_b_const = xp.matmul(
+                        h2_b_const, xp.matrix_transpose(h2_b_const)
+                    )
+            atten2_cache = {
+                "block": block,
+                "sw_b": sw_b,
+                "theta_b": theta_b,
+                "free_center": free_center,
+                "h2_b": h2_b_const,
+                "h2h2t_b": h2h2t_b_const,
+            }
+
         for ll in self.layers:
             if comm_dict is not None:
                 g1 = self._exchange_ghosts_graph(g1, comm_dict)
@@ -626,8 +674,11 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
                 sw,
                 n_total,
                 self.nnei,
-                pairs,
+                None,
                 vacant_count=vacant_count,
+                theta_edge=theta_edge,
+                free_center=free_center,
+                atten2_cache=atten2_cache,
             )
         h2g2 = _cal_hg_graph(
             g2,
@@ -1218,6 +1269,9 @@ def _smooth_attention(
     key_switch: Array,
     vacant_count: Array | None,
     query_switch: Array | None = None,
+    *,
+    theta: Array | None = None,
+    free_capacity: Array | None = None,
 ) -> Array:
     """Weight keys by the cutoff envelope before and after normalization.
 
@@ -1245,6 +1299,8 @@ def _smooth_attention(
         phantom_logit=-shift,
         slot_weight=key_switch if vacant_count is None else None,
         vacant_count=vacant_count,
+        theta=theta,
+        free_capacity=free_capacity,
     )
     if query_switch is not None:
         weights = weights * query_switch[:, None]
@@ -1860,6 +1916,9 @@ class LocalAtten(NativeOP):
         sel: int,
         *,
         vacant_count: Array | None = None,
+        theta: Array | None = None,
+        free_capacity: Array | None = None,
+        src: Array | None = None,
     ) -> Array:
         """Graph twin of :meth:`call`: per-center attention over its edges.
 
@@ -1887,6 +1946,13 @@ class LocalAtten(NativeOP):
             phantom-count compensation of the smooth branch.
         vacant_count
             Vacant keys per center for a bounded neighborhood.
+        theta
+            Optional precomputed per-edge slot occupancy for smooth attention.
+        free_capacity
+            Optional precomputed per-center unoccupied slot capacity.
+        src
+            Optional source node indices; when provided (and ``gg1`` is
+            ``g1[src]``), ``mapkv`` runs on ``n_total`` nodes before gathering.
 
         Returns
         -------
@@ -1901,13 +1967,26 @@ class LocalAtten(NativeOP):
         xp = array_api_compat.array_namespace(g1, gg1)
         ni, nd, nh = self.input_dim, self.hidden_dim, self.head_num
         g1q = xp.reshape(self.mapq(g1), (n_total, nd, nh))
-        gg1kv = xp.reshape(self.mapkv(gg1), (gg1.shape[0], nd + ni, nh))
+        if src is not None:
+            g1_kv = xp.reshape(self.mapkv(g1), (n_total, nd + ni, nh))
+            gg1kv = xp_take_rows(g1_kv, src)
+        else:
+            gg1kv = xp.reshape(self.mapkv(gg1), (gg1.shape[0], nd + ni, nh))
         gg1k = gg1kv[:, :nd, :]  # (E, nd, nh)
         gg1v = gg1kv[:, nd:, :]  # (E, ni, nh)
         attnw = xp.sum(xp.take(g1q, dst, axis=0) * gg1k, axis=1) / nd**0.5  # (E, nh)
         if self.smooth:
             attnw = _smooth_attention(
-                attnw, dst, edge_mask, n_total, sel, self.attnw_shift, sw, vacant_count
+                attnw,
+                dst,
+                edge_mask,
+                n_total,
+                sel,
+                self.attnw_shift,
+                sw,
+                vacant_count,
+                theta=theta,
+                free_capacity=free_capacity,
             )
         else:
             attnw = segment_softmax(attnw, dst, n_total, mask=edge_mask)
@@ -2609,6 +2688,125 @@ class RepformerLayer(NativeOP):
         g1_new = self.list_update(g1_update, "g1")
         return g1_new, g2_new, h2_new
 
+    def _call_atten2_block_dense(
+        self,
+        g2: Array,
+        h2: Array,
+        nnei: int,
+        vacant_count: Array | None,
+        atten2_cache: dict[str, Any],
+    ) -> tuple[Array | None, Array | None]:
+        """Compute g2/h2 attention updates via per-center block-dense GEMMs."""
+        xp = array_api_compat.array_namespace(g2, h2)
+        assert self.attn2g_map is not None
+        a2m = self.attn2g_map
+        block = atten2_cache["block"]
+        g2_b = block.gather(g2)
+        h2_b = atten2_cache["h2_b"]
+        if h2_b is None:
+            h2_b = block.gather(h2)
+        h2h2t_b = atten2_cache["h2h2t_b"]
+        sw_b = atten2_cache["sw_b"]
+        theta_b = atten2_cache["theta_b"]
+        free_b = atten2_cache["free_center"]
+        n_total = block.n_total
+        nh = a2m.head_num
+        nd = a2m.hidden_dim
+        ng2 = g2.shape[-1]
+
+        def _run_chunk(
+            g2_c: Array,
+            h2_c: Array,
+            h2h2t_c: Array | None,
+            valid_c: Array,
+            sw_c: Array | None,
+            theta_c: Array | None,
+            free_c: Array | None,
+            deg_c: Array,
+            vc_c: Array | None,
+        ) -> tuple[Array | None, Array | None]:
+            c_len, d_len = g2_c.shape[0], g2_c.shape[1]
+            g2qk = xp.reshape(a2m.mapqk(g2_c), (c_len, d_len, nd, nh * 2))
+            g2qk = xp.permute_dims(g2qk, (0, 3, 1, 2))
+            g2q = g2qk[:, :nh, :, :]
+            g2k = g2qk[:, nh:, :, :]
+            attnw = xp.matmul(g2q, xp.matrix_transpose(g2k)) / nd**0.5
+            if h2h2t_c is None:
+                h2h2t_c = xp.matmul(h2_c, xp.matrix_transpose(h2_c))
+            if a2m.has_gate:
+                attnw = attnw * h2h2t_c[:, None, :, :]
+            attnw = block_dense_softmax(
+                attnw,
+                valid_c,
+                smooth=a2m.smooth,
+                shift=a2m.attnw_shift,
+                sw_b=sw_c,
+                theta_b=theta_c,
+                free_b=free_c,
+                degree=deg_c,
+                sel=nnei,
+                vacant_count=vc_c,
+                allow_masked_keys_in_smooth=False,
+            )
+            aa = attnw * (h2h2t_c[:, None, :, :] / 3.0**0.5)
+            g2_out_c = None
+            if self.update_g2_has_attn:
+                assert self.attn2_mh_apply is not None
+                mha = self.attn2_mh_apply
+                g2v = xp.reshape(mha.mapv(g2_c), (c_len, d_len, ng2, nh))
+                g2v = xp.permute_dims(g2v, (0, 3, 1, 2))
+                ret_g2 = xp.matmul(aa, g2v)
+                ret_g2 = xp.permute_dims(ret_g2, (0, 2, 3, 1))
+                ret_g2 = xp.reshape(ret_g2, (c_len, d_len, ng2 * nh))
+                g2_out_c = mha.head_map(ret_g2)
+            h2_out_c = None
+            if self.update_h2:
+                assert self.attn2_ev_apply is not None
+                ev = self.attn2_ev_apply
+                ret_h2 = xp.matmul(aa, h2_c[:, None, :, :])
+                ret_h2 = xp.permute_dims(ret_h2, (0, 2, 3, 1))
+                h2_out_c = xp.squeeze(ev.head_map(ret_h2), axis=-1)
+            return g2_out_c, h2_out_c
+
+        chunk = block_center_chunk_size(n_total, block.dmax, nh, g2_b)
+        if not isinstance(n_total, int) or chunk >= n_total:
+            g2_out_b, h2_out_b = _run_chunk(
+                g2_b,
+                h2_b,
+                h2h2t_b,
+                block.valid,
+                sw_b,
+                theta_b,
+                free_b,
+                block.degree,
+                vacant_count,
+            )
+        else:
+            g2_chunks: list[Array] = []
+            h2_chunks: list[Array] = []
+            for c0 in range(0, n_total, chunk):
+                c1 = min(c0 + chunk, n_total)
+                g2_c, h2_c = _run_chunk(
+                    g2_b[c0:c1],
+                    h2_b[c0:c1],
+                    h2h2t_b[c0:c1] if h2h2t_b is not None else None,
+                    block.valid[c0:c1],
+                    sw_b[c0:c1] if sw_b is not None else None,
+                    theta_b[c0:c1] if theta_b is not None else None,
+                    free_b[c0:c1] if free_b is not None else None,
+                    block.degree[c0:c1],
+                    vacant_count[c0:c1] if vacant_count is not None else None,
+                )
+                if g2_c is not None:
+                    g2_chunks.append(g2_c)
+                if h2_c is not None:
+                    h2_chunks.append(h2_c)
+            g2_out_b = xp.concat(g2_chunks, axis=0) if g2_chunks else None
+            h2_out_b = xp.concat(h2_chunks, axis=0) if h2_chunks else None
+        g2_out = block.scatter_sum(g2_out_b) if g2_out_b is not None else None
+        h2_out = block.scatter_sum(h2_out_b) if h2_out_b is not None else None
+        return g2_out, h2_out
+
     def call_graph(
         self,
         g1: Array,
@@ -2623,6 +2821,9 @@ class RepformerLayer(NativeOP):
         pairs: tuple[Array, Array, Array] | None = None,
         *,
         vacant_count: Array | None = None,
+        theta_edge: Array | None = None,
+        free_center: Array | None = None,
+        atten2_cache: dict[str, Any] | None = None,
     ) -> tuple[Array, Array, Array]:
         """Graph twin of :meth:`call`. One residual update of (g1, g2, h2) on
         the flat node/edge axes; the neighbor axis of every dense reduction is
@@ -2660,6 +2861,14 @@ class RepformerLayer(NativeOP):
             Required iff ``self.update_g2_has_attn or self.update_h2``.
         vacant_count
             Vacant keys per center for smooth attention in bounded neighborhoods.
+        theta_edge
+            Optional precomputed per-edge slot occupancy from
+            :func:`_slot_occupancy` for smooth attention.
+        free_center
+            Optional precomputed per-center unoccupied slot capacity.
+        atten2_cache
+            Optional layer-invariant per-center block-dense topology and
+            cached geometry/switch buffers shared across layers.
 
         Returns
         -------
@@ -2700,35 +2909,47 @@ class RepformerLayer(NativeOP):
 
             if self.update_g2_has_attn or self.update_h2:
                 assert self.attn2g_map is not None
-                assert pairs is not None, (
-                    "center_edge_pairs required for g2 attention on the graph path"
-                )
-                q_e, k_e, pair_mask = pairs
-                AAg = self.attn2g_map.call_graph(
-                    g2,
-                    h2,
-                    sw,
-                    q_e,
-                    k_e,
-                    pair_mask,
-                    e_tot,
-                    nnei,
-                    vacant_count=(
-                        xp_take_rows(vacant_count, dst)
-                        if vacant_count is not None
-                        else None
-                    ),
-                )  # (P, nh)
-                if self.update_g2_has_attn:
-                    assert self.attn2_mh_apply is not None
-                    assert self.attn2_lm is not None
-                    g2_2 = self.attn2_mh_apply.call_graph(AAg, g2, q_e, k_e, e_tot)
-                    g2_update.append(self.attn2_lm(g2_2))
-                if self.update_h2:
-                    assert self.attn2_ev_apply is not None
-                    h2_update.append(
-                        self.attn2_ev_apply.call_graph(AAg, h2, q_e, k_e, e_tot)
+                if atten2_cache is not None:
+                    g2_2, h2_2 = self._call_atten2_block_dense(
+                        g2, h2, nnei, vacant_count, atten2_cache
                     )
+                    if self.update_g2_has_attn:
+                        assert g2_2 is not None
+                        assert self.attn2_lm is not None
+                        g2_update.append(self.attn2_lm(g2_2))
+                    if self.update_h2:
+                        assert h2_2 is not None
+                        h2_update.append(h2_2)
+                else:
+                    assert pairs is not None, (
+                        "center_edge_pairs required for g2 attention on the graph path"
+                    )
+                    q_e, k_e, pair_mask = pairs
+                    AAg = self.attn2g_map.call_graph(
+                        g2,
+                        h2,
+                        sw,
+                        q_e,
+                        k_e,
+                        pair_mask,
+                        e_tot,
+                        nnei,
+                        vacant_count=(
+                            xp_take_rows(vacant_count, dst)
+                            if vacant_count is not None
+                            else None
+                        ),
+                    )  # (P, nh)
+                    if self.update_g2_has_attn:
+                        assert self.attn2_mh_apply is not None
+                        assert self.attn2_lm is not None
+                        g2_2 = self.attn2_mh_apply.call_graph(AAg, g2, q_e, k_e, e_tot)
+                        g2_update.append(self.attn2_lm(g2_2))
+                    if self.update_h2:
+                        assert self.attn2_ev_apply is not None
+                        h2_update.append(
+                            self.attn2_ev_apply.call_graph(AAg, h2, q_e, k_e, e_tot)
+                        )
 
         if self.update_g1_has_conv:
             assert gg1 is not None
@@ -2791,6 +3012,9 @@ class RepformerLayer(NativeOP):
                     n_total,
                     nnei,
                     vacant_count=vacant_count,
+                    theta=theta_edge,
+                    free_capacity=free_center,
+                    src=src,
                 )
             )
 
