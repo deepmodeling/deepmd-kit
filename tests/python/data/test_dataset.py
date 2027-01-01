@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Frame identity, physical axes and availability through the public reader."""
+
+from pathlib import (
+    Path,
+)
+
+import numpy as np
+import pytest
+
+from deepmd.data import (
+    open_dataset,
+)
+from deepmd.data.batch import (
+    FrameSelection,
+)
+from deepmd.quantities import (
+    ENERGY,
+    FORCE,
+    MAGNETIC_FORCE,
+    ModelOutputs,
+    ObservedValues,
+    QuantitySpec,
+)
+from deepmd.structures import (
+    AtomicFrames,
+    FrameRequirements,
+)
+from deepmd.virial import (
+    stress_from_virial,
+    symmetric_part,
+)
+
+from ...cases.data.columns import (
+    write_system,
+)
+
+
+def test_repeated_mixed_frames(tmp_path: Path) -> None:
+    coordinates = np.arange(36, dtype=np.float64).reshape(4, 3, 3)
+    hessian = np.arange(324, dtype=np.float64).reshape(4, 9, 9)
+    types = np.array([[0, -1, 1], [0, 0, 1], [1, 0, 0], [-1, 1, 0]])
+    sets = []
+    for rows in (slice(0, 2), slice(2, 4)):
+        sets.append(
+            {
+                "coord": coordinates[rows].reshape(2, -1),
+                "box": np.tile(np.eye(3, dtype=np.float64), (2, 1, 1)),
+                "energy": np.array([1, 2]) + rows.start,
+                "real_atom_types": types[rows],
+                "hessian": hessian[rows],
+            }
+        )
+    sets[1]["force"] = np.zeros((2, 3, 3), dtype=np.float32)
+    sets[1]["find_force"] = np.zeros(2, dtype=bool)
+    sets[1]["fparam"] = np.zeros((2, 1), dtype=np.float32)
+    sets[0]["numb_copy"] = np.array([0, 2])
+    write_system(
+        tmp_path / "mixed", np.array([0, 0, 0]), sets, type_map=["O", "H", "Si"]
+    )
+
+    selection = FrameSelection(0, [3, 0, 3])
+    with open_dataset("mixed", base=tmp_path) as dataset:
+        read = dataset.reader(
+            type_map=("H", "O"),
+            frames=FrameRequirements(conditions={"fparam": QuantitySpec((1,))}),
+            columns={
+                "energy": ENERGY,
+                "force": FORCE,
+                "force_mag": MAGNETIC_FORCE,
+                "hessian": QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²"),
+            },
+        )
+        batch = read(selection)
+        repeated = read(selection.take(np.array([0, 2])))
+        np.testing.assert_array_equal(dataset.index[0].copy_counts, [0, 2, 1, 1])
+
+    np.testing.assert_array_equal(repeated.selection.request_positions, [0, 2])
+    np.testing.assert_array_equal(batch.frames.positions, coordinates[[3, 0, 3]])
+    np.testing.assert_array_equal(
+        batch.frames.atom_types, [[-1, 0, 1], [1, -1, 0], [-1, 0, 1]]
+    )
+    np.testing.assert_array_equal(batch.columns["energy"].values, [4, 1, 4])
+    assert batch.columns["force_mag"] is None
+    for observed in (batch.frames.conditions["fparam"], batch.columns["force"]):
+        np.testing.assert_array_equal(observed.frame_present, [True, False, True])
+        np.testing.assert_array_equal(observed.values, 0)
+    for matrix, source, axes in zip(
+        batch.columns["hessian"].values,
+        (3, 0, 3),
+        ([3, 4, 5, 6, 7, 8], [0, 1, 2, 6, 7, 8], [3, 4, 5, 6, 7, 8]),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(matrix, hessian[source][np.ix_(axes, axes)])
+
+
+def test_cross_source_layouts_and_compact_labels(tmp_path: Path) -> None:
+    for name, types in (("a", [0, 1]), ("b", [1, 0, 0])):
+        write_system(
+            tmp_path / name,
+            np.array(types),
+            [{"coord": np.repeat(types, 3), "atomic_dipole": np.array([2, 3, 4])}],
+            type_map=["H", "O"],
+        )
+        (tmp_path / name / "nopbc").touch()
+    selection = FrameSelection([1, 0, 2], [0, 0, 0])
+    columns = {"atom_dipole": QuantitySpec(("atom", "xyz"))}
+    with open_dataset(["a", "b", "a"], base=tmp_path) as dataset:
+        np.testing.assert_array_equal(dataset.slot_counts(selection), [3, 2, 2])
+        with pytest.raises(ValueError, match="atom_dipole"):
+            dataset.reader(columns=columns)(selection)
+        for layout in ("padded", "packed"):
+            batch = dataset.reader(
+                frames=FrameRequirements(layout=layout),
+                columns=columns,
+                selected_types={"atom_dipole": [1]},
+            )(selection)
+            observed = batch.columns["atom_dipole"]
+            np.testing.assert_array_equal(
+                observed.row_present, batch.frames.atom_types == 1
+            )
+            np.testing.assert_array_equal(
+                observed.values[observed.row_present], [[2, 3, 4]] * 3
+            )
+            if layout == "packed":
+                np.testing.assert_array_equal(batch.frames.slot_offsets, [0, 3, 5, 7])
+                np.testing.assert_array_equal(
+                    batch.frames.atom_types, [1, 0, 0, 0, 1, 0, 1]
+                )
+            else:
+                np.testing.assert_array_equal(batch.source_slot_counts, [3, 2, 2])
+                np.testing.assert_array_equal(
+                    batch.frames.atom_types, [[1, 0, 0], [0, 1, -1], [0, 1, -1]]
+                )
+
+
+def test_shared_axes_and_packed_conditions() -> None:
+    cell = np.eye(3, dtype=np.float64)
+    pbc = [True, True, False]
+    shared = np.array([[1], [2], [3]])
+    dense = AtomicFrames(
+        np.zeros((3, 3, 3), dtype=np.float64),
+        ["O", "H", "O"],
+        ("H", "O"),
+        pbc,
+        cell,
+        {"aparam": shared},
+    ).take(slice(1, 2))
+    np.testing.assert_array_equal(dense.pbc, pbc)
+    np.testing.assert_array_equal(dense.atom_types, [1, 0, 1])
+    assert dense.cell is cell and dense.conditions["aparam"].values is shared
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ObservedValues(shared, frame_present=[True], row_present=[[True] * 3])
+
+    packed = AtomicFrames(
+        cell,
+        [1, 0, 1],
+        slot_offsets=[0, 1, 1, 3],
+        point_offsets=[0, 0, 2, 3],
+        conditions={
+            "grid": cell,
+            "spin": ObservedValues(cell, row_present=[False, True, True]),
+        },
+    ).take(np.array([2, 1, 0]))
+    np.testing.assert_array_equal(packed.slot_offsets, [0, 2, 2, 3])
+    np.testing.assert_array_equal(packed.point_offsets, [0, 1, 3, 3])
+    np.testing.assert_array_equal(packed.conditions["grid"].values, cell[[2, 0, 1]])
+    np.testing.assert_array_equal(
+        packed.conditions["spin"].row_present, [True, True, False]
+    )
+
+
+def test_named_domains_and_stress() -> None:
+    force = np.zeros((2, 3, 3), dtype=np.float64)
+    mask = np.array([[False, True, True], [True, False, True]])
+    result = ModelOutputs({"force": force}, {"force": FORCE}, {"force": mask})
+    assert result["force"] is force and result.valid("force") is mask
+    with pytest.raises(ValueError, match="validity"):
+        ModelOutputs({"force": force}, {"force": FORCE}, {"force": mask[0]})
+    virial = np.tile(np.array([[2, 6, 0], [2, 0, 0], [0, 0, 2]]), (3, 1, 1))
+    stress = stress_from_virial(symmetric_part(virial), np.array([1, 2, 4]))
+    np.testing.assert_array_equal(stress[:, 1, 0], [-4, -2, -1])
+    np.testing.assert_array_equal(stress[:, 0, 1], [-4, -2, -1])
+
+
+def test_sparse_point_labels_and_literal_frame_names(tmp_path: Path) -> None:
+    sets = [
+        {
+            "coord": np.array([1, 2, 3, 4, 5, 6]),
+            "grid": np.arange(3 * points, dtype=np.float64),
+            "atomic_volume": np.array([4, 6]),
+        }
+        for points in (2, 1)
+    ]
+    sets[0]["density"] = np.array([1.0, 2.0])
+    write_system(tmp_path, np.array([1, 0]), sets)
+    (tmp_path / "nopbc").touch()
+    selection = FrameSelection(0, [1, 0])
+    with open_dataset(tmp_path) as dataset:
+        read = dataset.reader(
+            frames=FrameRequirements(
+                conditions={"grid": QuantitySpec(("point", "xyz"))}, layout="packed"
+            ),
+            columns={
+                "density": QuantitySpec(("point",)),
+                "atomic_volume": QuantitySpec((2,)),
+                "atom_volume": QuantitySpec(("atom",)),
+            },
+        )
+        batch = read(selection)
+        np.testing.assert_array_equal(batch.frames.point_offsets, [0, 1, 3])
+        np.testing.assert_array_equal(batch.columns["density"].values, [0, 1, 2])
+        np.testing.assert_array_equal(
+            batch.columns["density"].frame_present, [False, True]
+        )
+        np.testing.assert_array_equal(
+            batch.columns["atomic_volume"].values, [[4, 6], [4, 6]]
+        )
+        assert read(selection, columns=("atom_volume",)).columns == {
+            "atom_volume": None
+        }
+
+
+def test_invalid_type_width_and_fractional_indices(tmp_path: Path) -> None:
+    write_system(
+        tmp_path,
+        np.array([0, 0]),
+        [
+            {
+                "coord": np.array([0, 0, 0]),
+                "real_atom_types": np.array([1]),
+                "charge_spin": np.array([1.5, 2]),
+            }
+        ],
+        type_map=["H", "O"],
+    )
+    (tmp_path / "nopbc").touch()
+    selection = FrameSelection(0, [0])
+    with open_dataset(tmp_path) as dataset:
+        with pytest.raises(ValueError, match="real_atom_types"):
+            dataset.reader(frames=FrameRequirements())(selection)
+        with pytest.raises(ValueError, match="charge_spin"):
+            dataset.reader(
+                columns={"charge_spin": QuantitySpec((2,), value_kind="index")}
+            )(selection)
