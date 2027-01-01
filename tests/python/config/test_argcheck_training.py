@@ -327,9 +327,15 @@ def test_training_aliases_and_conflicts(tmp_path: Path) -> None:
 
 def test_training_coefficients() -> None:
     source = _training_input({"systems": "dataset"})
+    for kind, field, value in (
+        ("Adam", "adam_eps", 0.0),
+        ("AdamW", "adam_beta2", 1.0),
+        ("AdamW", "adam_eps", 0.0),
+        ("AdamW", "weight_decay", float("inf")),
+    ):
+        with pytest.raises(ValueError, match=rf"{kind} optimizer\.{field}"):
+            normalize({**source, "optimizer": {"type": kind, field: value}})
     for changes in (
-        {"optimizer": {"type": "Adam", "adam_eps": 0.0}},
-        {"optimizer": {"type": "AdamW", "weight_decay": float("inf")}},
         {"optimizer": {"type": "HybridMuon", "momentum": float("nan")}},
         {"learning_rate": {"start_lr": True}},
         {"learning_rate": {"start_lr": 1e-3, "decay_steps": True}},

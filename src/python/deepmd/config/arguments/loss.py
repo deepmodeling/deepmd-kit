@@ -42,7 +42,13 @@ def _weights(
 
 
 def _check_hvp(options: dict[str, Any]) -> bool:
-    HVPConfig(**options)
+    # dargs checks nested keys after this callback. Leave unknown fields
+    # to its strict check so the error includes the task and argument path.
+    HVPConfig(
+        method=options.get("method", HVPConfig.method),
+        num_probes=options.get("num_probes", HVPConfig.num_probes),
+        displacement=options.get("displacement"),
+    )
     return True
 
 

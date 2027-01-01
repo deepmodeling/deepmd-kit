@@ -326,7 +326,10 @@ def _check_optimizer(data: dict[str, Any]) -> bool:
         )
     else:
         validate_adam_coefficients(
-            betas=betas, eps=data["adam_eps"], weight_decay=data["weight_decay"]
+            data["type"],
+            betas=betas,
+            eps=data["adam_eps"],
+            weight_decay=data["weight_decay"],
         )
     return True
 

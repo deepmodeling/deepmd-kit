@@ -113,7 +113,10 @@ class OptimizerPlan:
         if not {"betas", "eps", "weight_decay"}.issubset(group):
             raise ValueError(f"Expected optimizer parameter group for {kind}")
         validate_adam_coefficients(
-            betas=group["betas"], eps=group["eps"], weight_decay=group["weight_decay"]
+            kind,
+            betas=group["betas"],
+            eps=group["eps"],
+            weight_decay=group["weight_decay"],
         )
         # Older checkpoints omit this flag. The two algorithms otherwise
         # share a slot layout but differ in how they apply weight decay.

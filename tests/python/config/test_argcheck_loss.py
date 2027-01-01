@@ -2,6 +2,7 @@
 import pytest
 from dargs.dargs import (
     ArgumentError,
+    ArgumentKeyError,
 )
 
 from deepmd.config.arguments.loss import (
@@ -39,6 +40,10 @@ def test_hvp_options() -> None:
     assert schema.normalize_value(loss)["hvp"] == {"method": "exact", "num_probes": 1}
     fd = {"method": "finite_difference", "displacement": 0.002, "num_probes": 2}
     schema.check_value({**loss, "hvp": fd}, strict=True)
+    with pytest.raises(ArgumentKeyError, match=r"loss_dict/water/hvp.*num_probe"):
+        loss_args(multi_task=True).check(
+            {"loss_dict": {"water": {"hvp": {"num_probe": 2}}}}, strict=True
+        )
     for invalid in (
         {"method": "other"},
         {"num_probes": 0},
