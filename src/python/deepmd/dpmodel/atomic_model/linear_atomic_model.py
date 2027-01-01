@@ -26,6 +26,9 @@ from deepmd.dpmodel.binding import (
     buffer_list,
     module_list,
 )
+from deepmd.dpmodel.computation import (
+    FeatureOutputs,
+)
 from deepmd.dpmodel.conditions import (
     collect_folded_charge_states,
     common_default,
@@ -698,6 +701,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         comm_dict: dict | None = None,
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
+        feature_outputs: FeatureOutputs | None = None,
     ) -> dict[str, Array]:
         """Combine atomic energies on the flat node axis.
 
@@ -725,20 +729,26 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         node_mask
             Mask of contributing nodes. Each component also applies its own
             exclusions.
+        feature_outputs
+            Consume the features of the first learned child.
 
         Returns
         -------
         dict
             Weighted atomic energies under ``"energy"`` with shape (N, 1).
         """
-        self._require_fparam(fparam)
+        selected = self._embedding_child()[0] if feature_outputs is not None else None
+        only_features = feature_outputs is not None and feature_outputs.only
+        if not only_features or feature_outputs.needs_fitting:
+            self._require_fparam(fparam)
         charge_spin = self._resolve_charge_spin(
             charge_spin, graph.n_node.shape[0], graph.edge_vec
         )
         aparam = extend_graph_aparam(
             aparam, graph.n_node, graph.n_local, atype.shape[0]
         )
-        inputs = self._child_inputs(graph, atype, range(len(self.models)))
+        indices = (selected,) if only_features else range(len(self.models))
+        inputs = self._child_inputs(graph, atype, indices)
         # Full-neighborhood models accumulate each term in its native
         # precision. Ranked models combine promoted terms with weights
         # defined at the precision of the input coordinates.
@@ -746,7 +756,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         constants = self._coefficients if full else None
         energy = None
         terms = []
-        for index, (child_graph, types) in enumerate(inputs):
+        for index, (child_graph, types) in zip(indices, inputs, strict=True):
             model = self.models[index]
             ret = model(
                 child_graph,
@@ -758,7 +768,10 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 comm_dict=comm_dict,
                 topologies=topologies,
                 node_mask=node_mask,
+                feature_outputs=feature_outputs if index == selected else None,
             )
+            if only_features:
+                return ret
             if constants is None:
                 terms.append(ret["energy"])
             else:
@@ -789,68 +802,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         _, child = self._embedding_child()
         return child.get_embedding_spec(
             xp, edge_dtype, ranked=self.uses_ranked_neighbors()
-        )
-
-    def forward_embedding_graph(
-        self,
-        graph: NeighborGraph,
-        atype: Array,
-        node_mask: Array,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        charge_spin: Array | None = None,
-        *,
-        output: str = "all",
-    ) -> dict[str, Array]:
-        """Embeddings of the first descriptor-fitting child of the composition.
-
-        The learned term receives its own type order and neighborhood and
-        counts nodes under both the composition's mask and its own mask.
-
-        Parameters
-        ----------
-        graph
-            Neighbor graph for local atoms without ghost images.
-        atype
-            Valid local atom types with shape (N,).
-        node_mask
-            Mask of contributing nodes with shape (N,).
-        fparam
-            Frame parameters with shape (nf, ndf).
-        aparam
-            Atomic parameters with shape (N, nda).
-        charge_spin
-            Charge and spin conditions for the learned term.
-        output
-            The node descriptor, the last hidden fitting activation
-            (``"atomic_feature"``), or ``"all"`` including their frame sum.
-
-        Returns
-        -------
-        dict[str, Array]
-            The embeddings of the child, see
-            :meth:`~deepmd.dpmodel.atomic_model.base_atomic_model.BaseAtomicModel.forward_common_embedding_graph`.
-
-        Raises
-        ------
-        NotImplementedError
-            When no child is a descriptor-fitting model.
-        """
-        if output != "descriptor":
-            self._require_fparam(fparam)
-        charge_spin = self._resolve_charge_spin(
-            charge_spin, graph.n_node.shape[0], graph.edge_vec
-        )
-        index, _ = self._embedding_child()
-        child_graph, types = self._child_inputs(graph, atype, [index])[0]
-        return self.models[index].forward_common_embedding_graph(
-            child_graph,
-            types,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin if self.models[index].get_dim_chg_spin() else None,
-            output=output,
-            node_mask=node_mask,
         )
 
     def forward_atomic(

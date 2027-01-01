@@ -9,10 +9,13 @@ from deepmd.dpmodel.model.base_model import (
 from .dp_model import (
     DPModel,
 )
+from .ener_model import (
+    EnergyOutput,
+)
 
 
 @BaseModel.register("zbl")
-class DPZBLModel(DPModel):
+class DPZBLModel(EnergyOutput, DPModel):
     r"""Combine DP and ZBL atomic energies by a short-range switch.
 
     For the soft minimum neighbor distance :math:`\sigma_i`, define
@@ -39,5 +42,5 @@ class DPZBLModel(DPModel):
     switching weights in the interpolation region.
     """
 
-    output_kind = "ener"
+    full_graph_head = False
     atomic_model_cls = DPZBLLinearEnergyAtomicModel

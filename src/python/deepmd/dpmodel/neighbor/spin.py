@@ -17,6 +17,7 @@ from typing import (
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
+    xp_stop_gradient,
     xp_take_rows,
     xp_type_indices,
 )
@@ -139,6 +140,7 @@ class _SitePairs(NamedTuple):
     dst: Array
     origin: Array
     source: Array
+    variation: Array | None = None
 
 
 def _periodic_images(
@@ -173,6 +175,7 @@ def _site_neighbors(
     sites: Array,
     types: Array,
     translations: Array | None,
+    index: SiteIndex,
     rcut: float,
     limit: int,
     method: str,
@@ -216,11 +219,28 @@ def _site_neighbors(
     physical = image - image % 2
     start = frame * sites.shape[1]
     flat = xp.reshape(sites, (-1, 3))
+    variation = None
+    if array_api_compat.is_torch_array(sites) and sites.requires_grad:
+        # Translation of an atom moves its two sites together. Cancel the
+        # common position before accumulating gradients: the two forces
+        # at coincident sites can dwarf the entire physical response.
+        first, second = index.owner[src], index.owner[dst]
+        positions = xp.reshape(coord, (-1, 3))
+        motion = xp.where(
+            (first != second)[:, None], positions[first] - positions[second], 0.0
+        )
+        if translations is not None:
+            motion = motion + translations[frame, image // width]
+        shifts = xp.reshape(offset, (-1, 3))
+        delta = xp.where(index.is_virtual[:, None], shifts[index.owner], 0.0)
+        motion = motion + delta[src] - delta[dst]
+        variation = motion - xp_stop_gradient(motion)
     return _SitePairs(
         src,
         dst,
         xp_take_rows(flat, start + physical),
         xp_take_rows(flat, start + image),
+        variation,
     )
 
 
@@ -364,12 +384,13 @@ def build_site_graph(
     sites = index.pack(xp.astype(coord, displaced.dtype, copy=False), displaced)
     types = index.pack(atype, virtual_site_types(atype, ntypes))
     if candidates is None:
-        src, dst, origins, sources = _site_neighbors(
+        pairs = _site_neighbors(
             xp.reshape(coord, (nf, nloc, 3)),
             xp.reshape(offset, (nf, nloc, 3)),
             xp.reshape(sites, (nf, 2 * nloc, 3)),
             xp.reshape(types, (nf, 2 * nloc)),
             translations,
+            index,
             rcut,
             limit,
             method,
@@ -378,7 +399,7 @@ def build_site_graph(
         owned = atype >= 0
         if n_local is not None:
             owned = owned & node_ownership_mask(n_node, n_local, n)
-        src, dst, origins, sources = _candidate_neighbors(
+        pairs = _candidate_neighbors(
             candidates,
             atype,
             offset,
@@ -391,6 +412,12 @@ def build_site_graph(
             rcut,
             limit,
         )
+    src, dst, origins, sources, variation = pairs
+    if variation is not None:
+        # Keep both rounded endpoint values. The selected source carries
+        # the variation of their difference, also for mixed-precision views.
+        sites = xp_stop_gradient(sites)
+        sources = xp_stop_gradient(sources) + variation
     # Only the physical origins translate under strain. The displacement
     # between unshifted partners vanishes exactly, including at large spin.
     physical = xp.astype(origins, coord_dtype, copy=False) - xp.astype(

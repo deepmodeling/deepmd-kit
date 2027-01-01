@@ -197,7 +197,7 @@ class InvarFitting(GeneralFitting):
         fparam: Array | None = None,
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
-        return_middle_output: bool = False,
+        feature_outputs: dict[str, Array] | None = None,
         condition: Any = None,
     ) -> dict[str, Array]:
         """Read invariant features with shape (nf, nloc, dim_descrpt).
@@ -213,6 +213,6 @@ class InvarFitting(GeneralFitting):
             fparam,
             aparam,
             vacuum_descriptor=vacuum_descriptor,
-            return_middle_output=return_middle_output,
+            feature_outputs=feature_outputs,
             condition=condition,
         )

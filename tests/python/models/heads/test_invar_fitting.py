@@ -189,15 +189,16 @@ def test_element_networks_only_read_their_own_rows() -> None:
         [[1000.0], [0.01]], dtype=torch.float16, device=DEVICE, requires_grad=True
     )
     vacuum = (x.detach() / 2).reshape(2, 1, 1).requires_grad_(True)
+    features = {}
     result = fitting.call_graph(
-        x, types, vacuum_descriptor=vacuum, return_middle_output=True
+        x, types, vacuum_descriptor=vacuum, feature_outputs=features
     )
     expected = []
     for index in range(2):
         net = fitting.nets[index]
         hidden = net.call_until_last(x[index])
         torch.testing.assert_close(
-            result["middle_output"][index], hidden.to(result["middle_output"])
+            features["atomic_feature"][index], hidden.to(features["atomic_feature"])
         )
         expected.append(net.call_last(hidden) - net(vacuum[index, 0]))
     energy = torch.stack(expected).to(result["energy"])

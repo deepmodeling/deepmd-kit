@@ -56,8 +56,10 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
     PRECISION_DICT,
+    cast_precision,
     get_xp_precision,
     numpy_dtype,
+    safe_cast_array,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -1201,12 +1203,14 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         """Choose a projection layout for the atom types and input width."""
         return ElementRows(atype, self.ntypes)
 
-    def _element_readout(self, rows: ElementRows, x: Array) -> tuple[Array, Array]:
-        """Apply the hidden and output projections of the per-element networks."""
+    def _element_features(
+        self, rows: ElementRows, x: Array
+    ) -> tuple[Array, list[NativeLayer]]:
+        """Return the hidden activations and final projections in element order."""
         nets = [self.nets[i] for i in range(self.ntypes)]
         for index in range(len(self.neuron)):
             x = rows.project(x, [net[index] for net in nets])
-        return x, rows.project(x, [net[-1] for net in nets])
+        return x, [net[-1] for net in nets]
 
     def _call_by_type(
         self,
@@ -1214,7 +1218,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         xx_zeros: Array | None,
         xx_vac: Array | None,
         atype: Array,
-        return_middle_output: bool,
+        return_middle: bool,
     ) -> tuple[Array | None, Array]:
         """Read atoms and references with the weights of their element alone."""
         xp = array_api_compat.array_namespace(xx)
@@ -1237,7 +1241,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 reference = xp.where(subtract, reference, inputs)
         if reference is not None:
             inputs = xp.concat([inputs, reference], axis=1)
-        hidden, out = self._element_readout(rows, inputs)
+        hidden, projections = self._element_features(rows, inputs)
+        out = rows.project(hidden, projections)
         size = rows.chunk
         result = out[:, :size, :]
         if reference is not None:
@@ -1245,8 +1250,57 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             if subtract is not None:
                 offset = xp.where(subtract, offset, xp.zeros_like(offset))
             result = result - offset
-        middle = rows.restore(hidden[:, :size, :]) if return_middle_output else None
+        middle = rows.restore(hidden[:, :size, :]) if return_middle else None
         return middle, rows.restore(result)
+
+    @property
+    def feature_width(self) -> int:
+        """Width of the activation entering the output projection."""
+        return self.neuron[-1] if self.neuron else self.nets[0].in_dim
+
+    def _network_input(
+        self,
+        descriptor: Array,
+        fparam: Array | None,
+        aparam: Array | None,
+    ) -> tuple[Array, Array | None, tuple[Array, ...]]:
+        """Assemble physical rows and retain the columns shared with references."""
+        case = self._case_args()
+        columns = self.conditioning_columns(
+            descriptor, fparam, aparam, include_case_embedding=not case
+        )
+        if columns is None:
+            return descriptor, None, case
+        xp = array_api_compat.array_namespace(descriptor)
+        return xp.concat([descriptor, columns], axis=-1), columns, case
+
+    @cast_precision
+    def graph_features(
+        self,
+        descriptor: Array,
+        atype: Array,
+        *,
+        fparam: Array | None,
+        aparam: Array | None,
+        condition: ExpertCondition | None = None,
+    ) -> Array:
+        """Read the last projection's input without projecting or fitting references.
+
+        The invariant descriptor and conditions share a flat node axis. The
+        output has shape (N, feature_width) in the same precision as a joint readout.
+        """
+        xp = array_api_compat.array_namespace(descriptor)
+        x = xp.astype(descriptor, get_xp_precision(xp, self.precision), copy=False)
+        x, _, case = self._network_input(x[:, None, :], fparam, aparam)
+        if not self.mixed_types and self.ntypes > 1:
+            rows = self._element_rows(atype[:, None], x.shape[-1])
+            hidden, _ = self._element_features(rows, rows.gather(x))
+            return rows.restore(hidden)[:, 0, :]
+        if self.moe is not None:
+            (route,) = self._expert_route(atype, condition)
+            hidden = self.nets[()].call_until_last(route.enter(x[:, 0, :]), route=route)
+            return route.leave(hidden)
+        return self.nets[0].call_until_last(x, *case)[:, 0, :]
 
     def _call_common(
         self,
@@ -1255,7 +1309,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         fparam: Array | None = None,
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
-        return_middle_output: bool = False,
+        feature_outputs: dict[str, Array] | None = None,
         condition: ExpertCondition | None = None,
     ) -> dict[str, Array]:
         """Evaluate the shared scalar network before any tensor projection.
@@ -1274,10 +1328,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             The descriptor of an isolated atom of every type, required by
             ``vacuum_ref``. shape: ntypes x nd, or nf x nloc x nd for
             references that follow the atoms
-        return_middle_output
-            Whether this call also returns the input of the output layer under
-            the ``middle_output`` key: the activation after the last hidden
-            layer, or the fitting input for a fitting without hidden layers.
+        feature_outputs
+            Receive the final projection's input as ``atomic_feature`` in
+            a namespace independent of the fitted quantity.
         condition
             Conditions of the frames of the atoms, by which an MoE fitting
             finds the frames of the merge-aware training (MAT).
@@ -1288,24 +1341,17 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         net_dim_out = self._net_out_dim()
         if nd != self.dim_descrpt:
             raise ValueError(f"Expected descriptor width {self.dim_descrpt}, got {nd}.")
-        if return_middle_output and self.var_name == "middle_output":
-            raise ValueError(
-                "Cannot return hidden features and a prediction both named 'middle_output'."
-            )
+        return_middle = feature_outputs is not None
 
         # === Step 1. Assemble the fitting input ===
         # The conditioning columns are shared by the atoms and by their vacuum
         # references, so that the reference of an atom differs from the atom
         # in its descriptor only.
-        xx = descriptor
-        case_args = self._case_args()
-        cond = self.conditioning_columns(
-            descriptor, fparam, aparam, include_case_embedding=not case_args
-        )
-        xx_zeros = xp.zeros_like(xx) if self.zero_reference_mask else None
-        if cond is not None:
-            xx = xp.concat([xx, cond], axis=-1)
-            if xx_zeros is not None:
+        xx, cond, case_args = self._network_input(descriptor, fparam, aparam)
+        xx_zeros = None
+        if self.zero_reference_mask:
+            xx_zeros = xp.zeros_like(descriptor)
+            if cond is not None:
                 xx_zeros = xp.concat([xx_zeros, cond], axis=-1)
         xx_vac = self.vacuum_input(
             vacuum_descriptor, atype, cond, include_case_embedding=not case_args
@@ -1317,17 +1363,15 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         results: dict[str, Array] = {}
         if not self.mixed_types and self.ntypes > 1:
             middle_outs, outs = self._call_by_type(
-                xx, xx_zeros, xx_vac, atype, return_middle_output
+                xx, xx_zeros, xx_vac, atype, return_middle
             )
         elif self.moe is not None:
             middle_outs, outs = self._call_experts(
-                xx, xx_zeros, xx_vac, atype, condition, return_middle_output
+                xx, xx_zeros, xx_vac, atype, condition, return_middle
             )
         else:
             net = self.nets[0]
-            middle_outs, outs = self._evaluate_net(
-                net, xx, case_args, return_middle_output
-            )
+            middle_outs, outs = self._evaluate_net(net, xx, case_args, return_middle)
             if xx_zeros is not None:
                 outs -= net(xx_zeros, *case_args)
             if xx_vac is not None:
@@ -1345,8 +1389,10 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         keep_mask = xp.astype(self.emask(atype), xp.bool)
         outs = xp.where(keep_mask[:, :, None], outs, xp.zeros_like(outs))
         results[self.var_name] = outs
-        if return_middle_output:
-            results["middle_output"] = middle_outs
+        if feature_outputs is not None:
+            feature_outputs["atomic_feature"] = safe_cast_array(
+                middle_outs, self.precision, "global"
+            )
         return results
 
     def call_graph(
@@ -1359,7 +1405,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         fparam: Array | None = None,
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
-        return_middle_output: bool = False,
+        feature_outputs: dict[str, Array] | None = None,
         condition: ExpertCondition | None = None,
         node_mask: Array | None = None,
     ) -> dict[str, Array]:
@@ -1388,9 +1434,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         vacuum_descriptor
             Isolated-atom descriptors with shape (ntypes, nd) for a shared
             table or (N, 1, nd) for node-specific references.
-        return_middle_output
-            Whether to return the input of the output layer under
-            ``middle_output``. With no hidden layers this is the fitting input.
+        feature_outputs
+            Receive ``atomic_feature`` on the flat node axis. With no hidden
+            layers this is the fitting input.
         condition
             Frame conditions used by a mixture of experts during merge-aware
             training.
@@ -1430,8 +1476,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             kwargs["vacuum_descriptor"] = xp.astype(
                 vacuum_descriptor, dtype, copy=False
             )
-        if return_middle_output:
-            kwargs["return_middle_output"] = True
+        if feature_outputs is not None:
+            kwargs["feature_outputs"] = feature_outputs
         if condition is not None:
             kwargs["condition"] = condition
         ret = self(
@@ -1444,4 +1490,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             aparam=None if aparam is None else xp.expand_dims(aparam, axis=1),
             **kwargs,
         )
+        if feature_outputs is not None:
+            feature_outputs["atomic_feature"] = xp.squeeze(
+                feature_outputs["atomic_feature"], axis=1
+            )
         return {name: xp.squeeze(value, axis=1) for name, value in ret.items()}

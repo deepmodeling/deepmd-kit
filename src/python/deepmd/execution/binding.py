@@ -121,6 +121,11 @@ class Evaluator:
                 slot_offsets=frames.slot_offsets,
                 point_offsets=frames.point_offsets,
                 real_atom_offsets=real_offsets,
+                contributions={
+                    name: values.output_contributions[name]
+                    for name in self.request.outputs
+                    if name in values.output_contributions
+                },
             )
         if self.request.features:
             features = ModelOutputs(
@@ -132,6 +137,7 @@ class Evaluator:
                 },
                 self.model.feature_specs,
                 values.feature_validity,
+                contributions=values.feature_contributions,
                 slot_offsets=frames.slot_offsets,
                 point_offsets=frames.point_offsets,
             )

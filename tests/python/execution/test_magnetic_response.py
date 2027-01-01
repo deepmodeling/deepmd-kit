@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Physical coordinates, strain and moments in magnetic energy models."""
+
+from copy import (
+    deepcopy,
+)
+
+import numpy as np
+import pytest
+import torch
+
+from deepmd import (
+    execution,
+    infer,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
+
+from ...cases.models.dpa4 import (
+    four_atom_spin_inputs,
+)
+from ...cases.models.native_spin import (
+    build_response_model,
+)
+from ...cases.models.virtual_spin import (
+    SPIN_DPA3_DATA,
+)
+from ..support.model_checks import (
+    _finite_difference,
+    assert_derivative,
+)
+
+
+def _virtual_model() -> torch.nn.Module:
+    config = deepcopy(SPIN_DPA3_DATA)
+    config["spin"]["virtual_scale"] = [-0.314]
+    return get_model(config).cpu().eval()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_spin_and_strain_derivatives(native: bool) -> None:
+    """Differentiate frame energies at fixed positions and fixed moments."""
+    model = build_response_model(seed=517) if native else _virtual_model()
+    coord, types, moments, _ = four_atom_spin_inputs()
+    cell = np.array([[[6.6, 0.1, 0.3], [0.21, 5.2, 0.1], [0.12, 0.3, 5.9]]])
+    coord[0, 2] += cell[0, 2]
+    frames = AtomicFrames(
+        coord, types[0], pbc=True, cell=cell, conditions={"spin": moments}
+    )
+    with infer.open_session(model) as session:
+        result = session.predict(frames, outputs=("force_mag", "virial"))
+
+        def magnetic_energy(spin: np.ndarray) -> np.ndarray:
+            batch = AtomicFrames(
+                np.broadcast_to(coord, spin.shape),
+                types[0],
+                pbc=True,
+                cell=cell[0],
+                conditions={"spin": spin},
+            )
+            return session.predict(batch, outputs=("energy",))["energy"]
+
+        def deformed_energy(transform: np.ndarray) -> np.ndarray:
+            strain = transform.swapaxes(1, 2)
+            batch = AtomicFrames(
+                coord @ strain,
+                types[0],
+                pbc=True,
+                cell=cell @ strain,
+                conditions={"spin": moments[0]},
+            )
+            return session.predict(batch, outputs=("energy",))["energy"]
+
+        magnetic = -_finite_difference(magnetic_energy, moments, 5e-6)
+        virial = -_finite_difference(deformed_energy, np.eye(3)[None], 5e-6)
+        assert_derivative("force_mag", result["force_mag"], magnetic, atol=1e-7)
+        assert_derivative("virial", result["virial"], virial, atol=1e-7)
+        np.testing.assert_array_equal(result.valid("force_mag"), types == 0)
+
+
+def test_coincident_sites_and_shared_moments() -> None:
+    """Cancel partner forces before adding the much smaller interatomic forces."""
+    model = _virtual_model().train()
+    coord, types, spin, _ = map(torch.from_numpy, four_atom_spin_inputs())
+    coord = torch.cat((coord, coord * 1.1))
+    spin = torch.zeros_like(spin[0])
+    frames = AtomicFrames(coord, types[0], conditions={"spin": spin})
+    request = execution.Request(
+        ("force", "force_mag"), parameter_gradients=("force_mag",)
+    )
+    evaluate = execution.bind(model, request, coord.device)
+    with pytest.raises(ValueError, match="spin"):
+        evaluate(AtomicFrames(coord, types[0]))
+    output = evaluate(frames)
+    assert not spin.requires_grad
+    torch.testing.assert_close(output.valid("force_mag"), (types == 0).expand(2, -1))
+    assert output["force_mag"].abs().max() > 1e6 * output["force"].abs().max()
+    total = output["force"].sum(dim=1)
+    torch.testing.assert_close(total, torch.zeros_like(total), rtol=0, atol=1e-9)
+    assert not output["force"].requires_grad
+    assert output["force_mag"].requires_grad
+    reference = model(coord, types.expand(2, -1), spin.expand_as(coord))
+    for name in ("force", "force_mag"):
+        torch.testing.assert_close(output[name], reference[name], atol=1e-9, rtol=1e-12)
+
+    def gradients(force_mag: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        return torch.autograd.grad(
+            force_mag.square().mean(), tuple(model.parameters()), allow_unused=True
+        )
+
+    expected = gradients(reference["force_mag"])
+    assert any(g is not None and g.count_nonzero() for g in expected)
+    torch.testing.assert_close(gradients(output["force_mag"]), expected)

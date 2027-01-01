@@ -39,6 +39,9 @@ from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
     canonicalize_charge_spin,
 )
+from deepmd.dpmodel.computation import (
+    FeatureOutputs,
+)
 from deepmd.dpmodel.conditions import (
     bind_model_charge_spin,
 )
@@ -1108,8 +1111,7 @@ class DPAtomicModel(BaseAtomicModel):
         comm_dict: dict | None = None,
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
-        embedding_output: str | None = None,
-        feature_outputs: dict[str, Array] | None = None,
+        feature_outputs: FeatureOutputs | None = None,
     ) -> dict[str, Array]:
         """Evaluate the descriptor and fitting on the flat node axis.
 
@@ -1119,11 +1121,13 @@ class DPAtomicModel(BaseAtomicModel):
         is available, ``aparam`` may also have shape (nf, local_capacity, nda).
         Only descriptors that support ``charge_spin`` receive this argument.
 
-        An embedding request stops at the selected features. A descriptor
-        request omits the fitting network and isolated reference atoms.
+        The descriptor and the hidden fitting activation can also be
+        returned to a caller. A feature-only request omits the final
+        projection, references and interaction energies.
         """
         from deepmd.dpmodel.neighbor.graph import (
             frame_id_from_n_node,
+            segment_sum,
         )
 
         xp = array_api_compat.array_namespace(graph.edge_vec)
@@ -1151,7 +1155,9 @@ class DPAtomicModel(BaseAtomicModel):
         n_node = graph.n_node
         l1_channels = 0
         long_range_topologies: dict[str, Any] | None = None
-        if self.long_range is not None and embedding_output is None:
+        only_features = feature_outputs is not None and feature_outputs.only
+        hidden = feature_outputs is not None and feature_outputs.needs_fitting
+        if self.long_range is not None and not only_features:
             if comm_dict is not None:
                 raise NotImplementedError(
                     "Long-range topologies require complete systems on a single domain."
@@ -1171,7 +1177,7 @@ class DPAtomicModel(BaseAtomicModel):
         )
         condition = None
         if frame_weights or (
-            embedding_output != "descriptor"
+            (not only_features or hidden)
             and training
             and self.fitting_net.has_experts()
         ):
@@ -1185,52 +1191,65 @@ class DPAtomicModel(BaseAtomicModel):
             node_mask,
             condition if frame_weights else None,
             l1_channels=l1_channels,
-            vacuum=(
-                embedding_output != "descriptor"
-                and self.fitting_net.needs_vacuum_descriptor()
-            ),
+            vacuum=not only_features and self.fitting_net.needs_vacuum_descriptor(),
         )
-        if feature_outputs is not None:
-            feature_outputs["descriptor"] = features.invariant
-        if embedding_output == "descriptor":
-            return {"descriptor": features.invariant}
+        if feature_outputs is not None and "descriptor" in feature_outputs.names:
+            feature_outputs.values["descriptor"] = features.invariant
+        if only_features and not hidden:
+            return feature_outputs.values
 
         # === Step 3. Fit physical nodes under their original frame conditions ===
-        fparam_node = None
-        if fparam is not None:
-            # Use the flat node count to avoid reading a tensor value during tracing.
+        frame_id = None
+        if fparam is not None or (
+            hidden and "structural_feature" in feature_outputs.names
+        ):
             frame_id = frame_id_from_n_node(graph.n_node, n_total=atype.shape[0])
-            fparam_node = xp.take(fparam, frame_id, axis=0)  # (N, ndf)
+        fparam_node = None if fparam is None else xp.take(fparam, frame_id, axis=0)
         aparam_node = extend_graph_aparam(
             aparam, graph.n_node, graph.n_local, atype.shape[0]
         )
         fitting_kwargs = {}
         if condition is not None and self.fitting_net.has_experts():
             fitting_kwargs["condition"] = condition
-        if vacuum is not None:
-            fitting_kwargs["vacuum_descriptor"] = vacuum
-        if embedding_output is not None:
-            fitting_kwargs["return_middle_output"] = True
-        elif aparam_node is not None:
-            # Excluded atoms retain their own features in an embedding request.
-            fitting_kwargs["node_mask"] = node_mask
-        ret = self.fitting_net.call_graph(
-            features.invariant,
-            atype,
-            gr=features.rot_mat,
-            g2=None,
-            h2=None,
-            fparam=fparam_node,
-            aparam=aparam_node,
-            **fitting_kwargs,
-        )
-        if embedding_output == "atomic_feature":
-            return {"atomic_feature": ret["middle_output"]}
-        if embedding_output is not None:
-            return {
-                "descriptor": features.invariant,
-                "atomic_feature": ret["middle_output"],
-            }
+        if only_features:
+            activation = self.fitting_net.graph_features(
+                features.invariant,
+                atype,
+                fparam=fparam_node,
+                aparam=aparam_node,
+                **fitting_kwargs,
+            )
+        else:
+            if vacuum is not None:
+                fitting_kwargs["vacuum_descriptor"] = vacuum
+            if hidden:
+                fitting_kwargs["feature_outputs"] = feature_outputs.values
+            elif aparam_node is not None:
+                fitting_kwargs["node_mask"] = node_mask
+            ret = self.fitting_net.call_graph(
+                features.invariant,
+                atype,
+                gr=features.rot_mat,
+                g2=None,
+                h2=None,
+                fparam=fparam_node,
+                aparam=aparam_node,
+                **fitting_kwargs,
+            )
+            if hidden:
+                activation = feature_outputs.values.pop("atomic_feature")
+        if hidden:
+            if "atomic_feature" in feature_outputs.names:
+                feature_outputs.values["atomic_feature"] = activation
+            if "structural_feature" in feature_outputs.names:
+                feature_outputs.contributors = node_mask
+                feature_outputs.values["structural_feature"] = segment_sum(
+                    xp.where(node_mask[:, None], activation, xp.zeros_like(activation)),
+                    frame_id,
+                    graph.n_node.shape[0],
+                )
+        if only_features:
+            return feature_outputs.values
 
         # === Step 4. Add physical site and interaction energies ===
         if self._has_energy_output and features.site_energy is not None:
@@ -1472,43 +1491,6 @@ class DPAtomicModel(BaseAtomicModel):
             else self.descriptor.graph_output_dtype(xp, edge_dtype)
         )
         return self.descriptor.get_dim_out(), dtype
-
-    def forward_embedding_graph(
-        self,
-        graph: "NeighborGraph",
-        atype: Array,
-        node_mask: Array,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        charge_spin: Array | None = None,
-        *,
-        output: str = "all",
-    ) -> dict[str, Array]:
-        """Read the requested features from this descriptor and fitting network."""
-        from deepmd.dpmodel.neighbor.graph import (
-            frame_id_from_n_node,
-            segment_sum,
-        )
-
-        xp = array_api_compat.array_namespace(graph.edge_vec)
-        ret = self.forward_atomic_graph(
-            graph,
-            atype,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            node_mask=node_mask,
-            embedding_output=output,
-        )
-        if output != "all":
-            return ret
-        atomic_feature = ret["atomic_feature"]
-        ret["structural_feature"] = segment_sum(
-            xp.where(node_mask[:, None], atomic_feature, xp.zeros_like(atomic_feature)),
-            frame_id_from_n_node(graph.n_node, n_total=atype.shape[0]),
-            graph.n_node.shape[0],
-        )
-        return ret
 
     def frame_conditions(
         self,

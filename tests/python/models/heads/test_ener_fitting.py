@@ -122,13 +122,14 @@ def test_fused_fitting_matches_tensor_layers(
     ) as fused:
         actual = fitting.call_graph(descriptor, atype, **kwargs)["energy"]
         fused.assert_called_once()
+        features = {}
         reference = fitting.call_graph(
-            descriptor, atype, return_middle_output=True, **kwargs
+            descriptor, atype, feature_outputs=features, **kwargs
         )
     fused.assert_called_once()
     hidden = fitting.nets[0].call_until_last(descriptor)
     torch.testing.assert_close(
-        reference["middle_output"], hidden.to(reference["middle_output"])
+        features["atomic_feature"], hidden.to(features["atomic_feature"])
     )
     torch.testing.assert_close(actual, reference["energy"], atol=2e-5, rtol=2e-5)
 

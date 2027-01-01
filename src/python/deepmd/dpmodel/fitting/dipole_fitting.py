@@ -162,7 +162,7 @@ class DipoleFitting(GeneralFitting):
         h2: Array | None = None,
         fparam: Array | None = None,
         aparam: Array | None = None,
-        return_middle_output: bool = False,
+        feature_outputs: dict[str, Array] | None = None,
     ) -> dict[str, Array]:
         """Project dipoles onto a basis ``gr`` with shape (nf, nloc, embedding_width, 3)."""
         gr = require_rotation_matrix(gr, descriptor, self.embedding_width)
@@ -171,7 +171,7 @@ class DipoleFitting(GeneralFitting):
             atype,
             fparam,
             aparam,
-            return_middle_output=return_middle_output,
+            feature_outputs=feature_outputs,
         )
         # Project each local row vector onto the three Cartesian components.
         coefficients = results[self.var_name]

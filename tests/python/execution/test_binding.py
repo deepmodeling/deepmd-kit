@@ -144,7 +144,8 @@ def test_joint_checkpoint_prediction() -> None:
         positions[0, [0, 2]] = torch.tensor(reference["coord"][-1])
         expected_force = reference["force"][-1, 1, 0]
     frames = AtomicFrames(positions, torch.tensor([[0, -1, 1]]))
-    request = execution.Request(("force", "virial"), features=("descriptor",))
+    features = ("descriptor", "atomic_feature", "structural_feature")
+    request = execution.Request(("force", "virial"), features=features)
     evaluate = execution.bind(model, request, positions.device)
     calls = []
     with model.get_descriptor().register_forward_hook(lambda *args: calls.append(1)):
@@ -159,12 +160,18 @@ def test_joint_checkpoint_prediction() -> None:
     assert prediction.outputs["virial"][0, 0, 0].item() == pytest.approx(
         5 * prediction.outputs["force"][0, 2, 0].item(), abs=1e-11
     )
-    descriptor = execution.bind(
-        model, execution.Request(features=("descriptor",)), positions.device
-    )
+    activations = prediction.features
+    contributors = activations.contributions("structural_feature")
+    assert contributors.tolist() == [[True, False, True]]
     torch.testing.assert_close(
-        prediction.features["descriptor"], descriptor(frames)["descriptor"]
+        activations["structural_feature"],
+        activations["atomic_feature"][:, [0, 2]].sum(1),
     )
+    standalone = execution.bind(
+        model, execution.Request(features=features), positions.device
+    )(frames)
+    for name in features:
+        torch.testing.assert_close(activations[name], standalone[name])
 
 
 def test_reciprocal_virial() -> None:

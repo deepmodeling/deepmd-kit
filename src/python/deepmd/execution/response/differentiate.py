@@ -70,16 +70,48 @@ def _prepare_frames(frames: AtomicFrames, computation: Computation) -> AtomicFra
         valid = valid & (types < len(names))
     # The strain pullback multiplies every gradient by its original position.
     # A nonfinite vacant row would contaminate the sum even with zero force.
-    positions = torch.where((types >= 0)[..., None], positions, 0.0)
+    real = (types >= 0)[..., None]
+    positions = torch.where(real, positions, 0.0)
+    valid = valid & torch.isfinite(positions).all(dim=-1)
+    conditions = frames.conditions
+    if computation.magnetic_mask is not None:
+        observed = conditions.get("spin")
+        if (
+            observed is None
+            or observed.frame_present is not None
+            or observed.row_present is not None
+        ):
+            raise ValueError("Provide spin values for all physical atoms")
+        spin = observed.values
+        if (
+            not isinstance(spin, torch.Tensor)
+            or not spin.is_floating_point()
+            or spin.device != positions.device
+        ):
+            raise ValueError(f"Expected floating-point spin on {positions.device}")
+        if spin.shape not in (
+            positions.shape,
+            positions.shape[-2:],
+            (1, *positions.shape[-2:]),
+        ):
+            raise ValueError(
+                f"Expected spin with shape {positions.shape} or shared rows, got {spin.shape}"
+            )
+        # Each frame needs its own derivative even for shared input moments.
+        spin = torch.where(real, spin, 0.0)
+        valid = valid & torch.isfinite(spin).all(dim=-1)
+        conditions = {**conditions, "spin": spin}
     xp_check_all(
-        valid & torch.isfinite(positions).all(dim=-1),
-        f"Expected finite positions and valid indices in type map {names} or -1",
+        valid,
+        f"Expected finite positions and moments and valid indices in type map {names} or -1",
     )
     if types.is_inference():
         types = types.clone()
     if cell is not None and cell.is_inference():
         cell = cell.clone()
-    return replace(frames, positions=positions, atom_types=types, cell=cell)
+    return replace(
+        frames, positions=positions, atom_types=types, cell=cell, conditions=conditions
+    )
 
 
 def _neighborhood(
@@ -88,9 +120,7 @@ def _neighborhood(
     """Only the measured geometry contributes contact observations."""
     if computation.neighborhood is None:
         return ()
-    graph, nodes, index = computation.neighborhood(
-        frames.positions, frames.atom_types, frames.cell if frames.pbc else None
-    )
+    graph, nodes, index = computation.neighborhood(frames)
     if center and computation.observe_contacts is not None:
         with torch.no_grad():
             computation.observe_contacts(graph, nodes)
@@ -112,6 +142,44 @@ def _deform(frames: AtomicFrames, strain: torch.Tensor) -> AtomicFrames:
     return replace(frames, positions=displaced, cell=cell)
 
 
+def _gradients(
+    source: torch.Tensor,
+    variables: dict[str, torch.Tensor],
+    *,
+    create_graph: bool,
+    retain_graph: bool,
+    packed: bool,
+) -> dict[str, torch.Tensor]:
+    """Return negative derivatives with the source components before atom rows.
+
+    Independent frames have distinct variables, so a single pullback may sum
+    over frames. Cartesian components require independent pullbacks through
+    the same forward graph.
+    """
+    inputs = tuple(variables.values())
+
+    def pullback(value: torch.Tensor, last: bool) -> tuple[torch.Tensor, ...]:
+        return torch.autograd.grad(
+            value,
+            inputs,
+            create_graph=create_graph,
+            retain_graph=create_graph or retain_graph or not last,
+        )
+
+    total = source.sum(dim=0)
+    if total.ndim == 0:
+        gradients = pullback(total, True)
+        return {name: -grad for name, grad in zip(variables, gradients, strict=True)}
+
+    components = [
+        pullback(value, i == len(total) - 1) for i, value in enumerate(total.unbind())
+    ]
+    return {
+        name: -torch.stack(rows, dim=0 if packed and name == "force" else 1)
+        for name, rows in zip(variables, zip(*components, strict=True), strict=True)
+    }
+
+
 def _evaluate_at(
     computation: Computation,
     frames: AtomicFrames,
@@ -120,32 +188,32 @@ def _evaluate_at(
     center: bool,
     coordinates: bool,
     deformation: bool,
+    magnetic: bool,
     create_graph: bool,
     retain_graph: bool,
-) -> tuple[DirectValues, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[DirectValues, dict[str, torch.Tensor]]:
     """Differentiate all readouts with respect to the same physical variables."""
-    variables = []
+    variables = {}
     if coordinates:
         # Masking at the input boundary gives this call its own position tensor.
-        variables.append(frames.positions.requires_grad_(True))
+        variables["force"] = frames.positions.requires_grad_(True)
+    if magnetic:
+        variables["force_mag"] = frames.conditions["spin"].values.requires_grad_(True)
     if deformation:
         strain = frames.positions.new_zeros((frames.nframes, 3, 3), requires_grad=True)
         frames = _deform(frames, strain)
-        variables.append(strain)
+        variables["virial"] = strain
     local = _neighborhood(computation, frames, center=center)
     values = computation.compute(frames, *local)
     if not variables:
-        return values, None, None
-    # Frames are independent and each has its own positions and strain.
-    gradients = torch.autograd.grad(
-        values.outputs[source].sum(),
+        return values, {}
+    return values, _gradients(
+        values.outputs[source],
         variables,
         create_graph=create_graph,
-        retain_graph=create_graph or retain_graph,
+        retain_graph=retain_graph,
+        packed=frames.slot_offsets is not None,
     )
-    force = -gradients[0] if coordinates else None
-    virial = -gradients[-1] if deformation else None
-    return values, force, virial
 
 
 def _real_rows(frames: AtomicFrames) -> tuple[torch.Tensor, torch.Tensor]:
@@ -241,17 +309,18 @@ def _force_difference(
     """Evaluate both displaced configurations, rebuilding each neighborhood."""
 
     def force_at(positions: torch.Tensor) -> torch.Tensor:
-        _, force, _ = _evaluate_at(
+        _, derivatives = _evaluate_at(
             computation,
             replace(frames, positions=positions),
             source,
             center=False,
             coordinates=True,
             deformation=False,
+            magnetic=False,
             create_graph=create_graph,
             retain_graph=False,
         )
-        return force.reshape(-1, 3)[rows]
+        return derivatives["force"].reshape(-1, 3)[rows]
 
     minus, plus = displaced
     products = [
@@ -291,26 +360,36 @@ def evaluate(
                     positions, _expand(directions, rows, positions), request.step
                 )
 
-        # === Step 1. Evaluate the central energy and its requested derivatives ===
+        # === Step 1. Evaluate the direct quantities and their requested derivatives ===
         exact = needs.hessian is not None or (
             probe is not None and request.step is None
         )
         if needs.center:
-            results, force, virial = _evaluate_at(
+            results, derivatives = _evaluate_at(
                 computation,
                 frames,
                 needs.source,
                 center=True,
                 coordinates=needs.force is not None or exact,
                 deformation=needs.virial is not None,
-                create_graph=exact or needs.force in outer or needs.virial in outer,
+                magnetic=needs.force_mag is not None,
+                create_graph=exact
+                or any(
+                    name in outer
+                    for name in (needs.force, needs.force_mag, needs.virial)
+                ),
                 retain_graph=retain,
             )
             if needs.force is not None:
-                results.outputs[needs.force] = force
+                results.outputs[needs.force] = derivatives["force"]
                 results.output_validity[needs.force] = frames.atom_types >= 0
+            if needs.force_mag is not None:
+                results.outputs[needs.force_mag] = derivatives["force_mag"]
+                results.output_validity[needs.force_mag] = computation.magnetic_mask(
+                    frames.atom_types
+                )[..., 0]
             if needs.virial is not None:
-                results.outputs[needs.virial] = virial
+                results.outputs[needs.virial] = derivatives["virial"]
         else:
             results = DirectValues()
             if computation.observe_contacts is not None:
@@ -321,7 +400,7 @@ def evaluate(
         # === Step 2. Project the force Jacobian or evaluate displaced forces ===
         def project(directions: torch.Tensor) -> torch.Tensor:
             (products,) = force_vjp(
-                force,
+                derivatives["force"],
                 (positions,),
                 _expand(directions, rows, positions),
                 needs.hessian in outer or needs.hvp in outer,

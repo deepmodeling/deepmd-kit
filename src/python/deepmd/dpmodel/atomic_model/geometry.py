@@ -363,6 +363,11 @@ def build_ranked_graph(
     )
 
 
+type CandidateSearch = Callable[
+    ["BaseAtomicModel", Array, Array, Array | None, bool], NeighborGraph
+]
+
+
 def build_batch_graph(
     atomic: "BaseAtomicModel",
     coord: Array,
@@ -371,6 +376,7 @@ def build_batch_graph(
     *,
     bounded_neighbors: bool = True,
     method: str | None = None,
+    candidates: CandidateSearch | None = None,
     neighbor_list: NeighborList | None = None,
     preserve_holes: bool | None = None,
     n_sources: int | None = None,
@@ -396,6 +402,9 @@ def build_batch_graph(
     method
         Search algorithm. Full neighborhoods support "dense" (the default)
         and "ase". Ranked searches use "auto" by default.
+    candidates
+        Construct the graph from candidate images of the supplied frames.
+        The final argument specifies whether mixed selection is bounded.
     neighbor_list
         External source of bounded neighbor rows.
     preserve_holes
@@ -404,6 +413,19 @@ def build_batch_graph(
     n_sources
         Number of atom columns preceding any query points.
     """
+    if candidates is not None:
+        if method is not None or neighbor_list is not None or n_sources is not None:
+            raise ValueError("Candidate images require a single atom-only search.")
+        if atomic.requires_complete_frames():
+            raise ValueError("Molecular frames do not accept candidate images.")
+        graph = candidates(
+            atomic,
+            coord,
+            atype,
+            box,
+            bounded_neighbors and not atomic.requires_full_neighbors(),
+        )
+        return _rectangular_nodes(graph, atype)
     if neighbor_list is not None:
         if method is not None:
             raise ValueError(
@@ -474,7 +496,7 @@ def prepare_graph_fields(
     aparam: Array | None,
     spin: Array | None,
     *,
-    embedding_output: str | None = None,
+    interactions: bool = True,
 ) -> tuple[Array | None, Array | None, dict[str, Any] | None]:
     """Align atom parameters, spins and additional interactions with the graph.
 
@@ -492,7 +514,7 @@ def prepare_graph_fields(
         return xp.take(flat, index, axis=0)
 
     topologies = None
-    if embedding_output is None and atomic.required_topologies():
+    if interactions and atomic.required_topologies():
         topologies = atomic.build_topologies(
             nodes(coord, 3),
             graph.n_node,

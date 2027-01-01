@@ -49,18 +49,24 @@ def test_normalized_conditions() -> None:
         expected = features.new_tensor(
             [[1, first, second, 0.75, 0, 1], [2, first, second, -0.75, 0, 1]]
         )
+        dense_features = {}
+        graph_features = {}
         dense = fitting(
-            features, types, fparam=frame, aparam=site, return_middle_output=True
+            features, types, fparam=frame, aparam=site, feature_outputs=dense_features
         )
         graph = fitting.call_graph(
             features[0],
             types[0],
             fparam=None if frame is None else frame.expand(2, 2),
             aparam=site[0],
-            return_middle_output=True,
+            feature_outputs=graph_features,
         )
-        torch.testing.assert_close(dense["middle_output"][0], expected, rtol=0, atol=0)
-        torch.testing.assert_close(graph["middle_output"], expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            dense_features["atomic_feature"][0], expected, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            graph_features["atomic_feature"], expected, rtol=0, atol=0
+        )
         torch.testing.assert_close(
             dense["energy"][0, :, 0], features.new_tensor(energies), rtol=0, atol=0
         )

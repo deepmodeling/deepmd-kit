@@ -20,11 +20,16 @@ from deepmd.dpmodel.array_api import (
     xp_type_indices,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
+    CandidateSearch,
     restore_model_output,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
     set_module,
+)
+from deepmd.dpmodel.computation import (
+    FeatureOutputs,
+    Neighborhood,
 )
 from deepmd.dpmodel.conditions import (
     bind_model_conditions,
@@ -52,6 +57,9 @@ from deepmd.dpmodel.model.ener_model import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.neighbor.graph.builder import (
+    ImageEdges,
+)
 from deepmd.dpmodel.neighbor.spin import (
     SiteIndex,
     build_site_graph,
@@ -71,6 +79,9 @@ from deepmd.dpmodel.stats import (
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
     map_stat_sampler,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 if TYPE_CHECKING:
@@ -171,6 +182,77 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         scale = xp.reshape(xp_take_rows(values, indices), atype.shape)
         moving = real & (scale != 0)
         return xp.where(moving[..., None], spin, xp.zeros_like(spin)) * scale[..., None]
+
+    def _paired_sites(
+        self,
+        coord: Array,
+        atype: Array,
+        offset: Array,
+        box: Array | None,
+        candidates: ImageEdges | None = None,
+    ) -> tuple[NeighborGraph, Array]:
+        xp = array_api_compat.array_namespace(coord)
+        precision = self.atomic_model.ranked_edge_precision()
+        edge_dtype = get_xp_precision(xp, precision) if precision is not None else None
+        return build_site_graph(
+            coord,
+            atype,
+            offset,
+            self.ntypes_real,
+            box=box,
+            rcut=self.get_rcut(),
+            limit=self.atomic_model.get_nsel(),
+            pair_excl=self.atomic_model.pair_excl,
+            coord_dtype=get_xp_precision(xp, "global"),
+            edge_dtype=edge_dtype,
+            candidates=candidates,
+        )
+
+    def _select_neighborhood(self) -> Neighborhood:
+        def neighborhood(
+            frames: AtomicFrames, *, candidates: CandidateSearch | None = None
+        ) -> tuple[NeighborGraph, Array, Array]:
+            if candidates is not None:
+                raise ValueError(
+                    "Virtual sites require a search over displaced partners"
+                )
+            # Cartesian strain acts on the physical positions and cell before
+            # adding the unstrained magnetic displacement of each partner.
+            types = frames.atom_types
+            spin = frames.conditions["spin"].values
+            offset = self.virtual_displacement(spin, types, self.virtual_scale_mask)
+            graph, sites = self._paired_sites(
+                frames.positions, types, offset, frames.cell if frames.pbc else None
+            )
+            xp = array_api_compat.array_namespace(types)
+            slots = xp.arange(
+                array_api_compat.size(types),
+                dtype=xp.int64,
+                device=array_api_compat.device(types),
+            )
+            return graph, sites, slots
+
+        return neighborhood
+
+    def _site_outputs(
+        self,
+        graph: NeighborGraph,
+        nodes: Array,
+        *,
+        fparam: Array | None,
+        aparam: Array | None,
+        charge_spin: Array | None,
+        spin: Array | None,
+        topologies: dict[str, Any] | None,
+        feature_outputs: FeatureOutputs | None,
+    ) -> tuple[dict[str, Array], Array]:
+        """Only the physical member of each pair contributes a site energy."""
+        index = self._site_index(graph, nodes, spin, topologies)
+        sites = replace(graph, selection=site_selection(graph))
+        physical = self._physical_predictions(
+            sites, index, nodes, fparam, aparam, charge_spin, None
+        )
+        return physical, graph.n_node // 2
 
     def _site_index(
         self,
@@ -535,22 +617,8 @@ class SpinModel(SpinModelBase, ArrayModel):
                 displacement=offset,
             )
             coord = candidates.centers
-        precision = self.atomic_model.ranked_edge_precision()
-        edge_dtype = get_xp_precision(xp, precision) if precision is not None else None
+        graph, types = self._paired_sites(coord, atype, offset, box, candidates)
         device = array_api_compat.device(atype)
-        graph, types = build_site_graph(
-            coord,
-            atype,
-            offset,
-            self.ntypes_real,
-            box=box,
-            rcut=self.get_rcut(),
-            limit=self.atomic_model.get_nsel(),
-            pair_excl=self.atomic_model.pair_excl,
-            coord_dtype=get_xp_precision(xp, "global"),
-            edge_dtype=edge_dtype,
-            candidates=candidates,
-        )
         if aparam is not None:
             aparam = xp.reshape(aparam, (nf * nloc, self.get_dim_aparam()))
         result = self.forward_common_atomic_graph(

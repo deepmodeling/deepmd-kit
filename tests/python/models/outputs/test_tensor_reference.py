@@ -33,6 +33,12 @@ def test_tensor_prediction(task: str) -> None:
     from deepmd.execution.runtime.env import (
         DEVICE,
     )
+    from deepmd.infer import (
+        open_session,
+    )
+    from deepmd.structures import (
+        AtomicFrames,
+    )
 
     record = decode_model_record((ROOT / f"{task}.json").read_text())
     model = deserialize_export_model(record).to(DEVICE).eval()
@@ -67,7 +73,22 @@ def test_tensor_prediction(task: str) -> None:
         expected = torch.tensor(case[key], dtype=torch.float64, device=DEVICE)
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-11)
 
+    frames = AtomicFrames(coord, atype, cell=box, pbc=True)
+    with open_session(model) as session:
+        result = session.prepare(outputs=tuple(session.output_specs))(frames)
+        if task == "polar":
+            with pytest.raises(ValueError, match="Unknown output"):
+                session.prepare(outputs=("polar_force",))
+    total = f"global_{task}"
+    assert result.contributions(total)[0].tolist() == case["mask"]
+    check(total, result[total][0].flatten())
+    if task == "dipole":
+        assert result.valid("dipole_force").all()
+        check("force", result["dipole_force"][0])
+        check("virial", result["dipole_virial"][0].reshape(3, 9))
+
     for values, mask in (
+        (result[task][0], result.valid(task)[0]),
         (local[task][0], local["mask"][0]),
         (extended[task][:owned], extended["mask"][:owned]),
     ):

@@ -4,6 +4,9 @@
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,6 +24,7 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
+    CandidateSearch,
     build_batch_graph,
     check_single_domain_ownership,
     grid_input_coordinates,
@@ -30,6 +34,13 @@ from deepmd.dpmodel.atomic_model.geometry import (
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
+)
+from deepmd.dpmodel.computation import (
+    Computation,
+    DirectValues,
+    FeatureOutputs,
+    Neighborhood,
+    Response,
 )
 from deepmd.dpmodel.conditions import (
     bind_frame_parameters,
@@ -42,6 +53,9 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
 )
+from deepmd.dpmodel.fitting.general_fitting import (
+    GeneralFitting,
+)
 from deepmd.dpmodel.model.atomic_binding import (
     AtomicModelBinding,
 )
@@ -52,6 +66,7 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.model.edge_transform_output import (
     fit_output_to_model_output_graph,
+    reduce_atomic_outputs,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -63,11 +78,20 @@ from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
 )
 from deepmd.dpmodel.output_def import (
+    TENSOR_OUTPUT_KINDS,
     OutputVariableDef,
+    get_reduce_name,
     translate_output,
 )
 from deepmd.dpmodel.sharing import (
     get_atomic_model_attr,
+)
+from deepmd.quantities import (
+    QuantitySpec,
+)
+from deepmd.structures import (
+    AtomicFrames,
+    FrameRequirements,
 )
 
 if TYPE_CHECKING:
@@ -77,6 +101,15 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.stats.samples import (
         StatSampler,
     )
+
+
+def _condition(frames: AtomicFrames, name: str) -> Array | None:
+    observed = frames.conditions.get(name)
+    if observed is None:
+        return None
+    if observed.frame_present is not None or observed.row_present is not None:
+        raise ValueError(f"Resolve missing {name} values before evaluation")
+    return observed.values
 
 
 class DPModelBase:
@@ -128,6 +161,265 @@ class DPModelBase:
             raise ValueError(
                 "An energy model requires differentiable energy predictions."
             )
+
+        if self.output_kind != "ener":
+            self._define_outputs()
+
+    def _define_outputs(self) -> None:
+        """Bind names, references and physical axes once for this fitting."""
+        self.responses: dict[str, Response] = {}
+        self._readout = self.model_output_def().readout(self.output_kind)
+        if self._readout is None:
+            self.output_specs = {}
+            self.reference_columns = {}
+            if self.output_kind == "population":
+                self.output_specs["population"] = QuantitySpec(
+                    ("atom", ("alpha", "beta")), "1"
+                )
+                self.reference_columns["population"] = "atom_population"
+            return
+
+        field, atomic, frame = self._readout
+        # A named property can have three invariant channels and even share
+        # the name of a tensor without transforming as a Cartesian vector.
+        if self.output_kind in TENSOR_OUTPUT_KINDS:
+            axes = ("xyz",) * len(field.shape)
+            self.reference_columns = {atomic: f"atomic_{field.name}", frame: field.name}
+        else:
+            axes = tuple(field.shape)
+            self.reference_columns = {atomic: atomic, frame: frame}
+        self.output_specs = {
+            atomic: QuantitySpec(("atom", *axes)),
+            frame: QuantitySpec(axes),
+        }
+        if field.r_differentiable:
+            name = f"{atomic}_force"
+            self.output_specs[name] = QuantitySpec((*axes, "atom", "xyz"))
+            self.responses[name] = Response(frame, "force")
+        if field.c_differentiable:
+            name = f"{atomic}_virial"
+            self.output_specs[name] = QuantitySpec((*axes, "xyz", "xyz"))
+            self.responses[name] = Response(frame, "virial")
+
+    def _reduce_outputs(
+        self,
+        outputs: tuple[str, ...],
+        site: dict[str, Array],
+        counts: Array,
+        index: Array,
+        frames: AtomicFrames,
+        values: DirectValues,
+    ) -> None:
+        """Restore source rows and reduce over the calibrated contributing sites."""
+        readout = self._readout
+        name = readout.field.name if readout else self.output_kind
+        atomic = readout.atomic if readout else name
+        fields = self.atomic_output_def()
+        restored = restore_model_output(site, fields, index, *frames.atom_types.shape)
+        contributors = restored["mask"] != 0
+        if atomic in outputs:
+            values.outputs[atomic] = restored[name]
+            values.output_validity[atomic] = contributors
+        if readout is not None and readout.frame in outputs:
+            totals = reduce_atomic_outputs(
+                site, fields, counts, node_capacity=index.shape[0]
+            )
+            values.outputs[readout.frame] = totals[get_reduce_name(name)]
+            values.output_contributions[readout.frame] = contributors
+            if readout.field.intensive:
+                xp = array_api_compat.array_namespace(contributors)
+                values.output_validity[readout.frame] = xp.any(contributors, axis=1)
+
+    @property
+    def feature_specs(self) -> dict[str, QuantitySpec]:
+        """The first learned term supplies features in the enclosing type order."""
+        if self.has_spin():
+            return {}
+        learned = learned_atomic_models(self.atomic_model)
+        if not learned:
+            return {}
+        term = learned[0]
+        specs = {"descriptor": QuantitySpec(("atom", term.descriptor.get_dim_out()))}
+        if isinstance(term.fitting_net, GeneralFitting):
+            width = term.fitting_net.feature_width
+            specs["atomic_feature"] = QuantitySpec(("atom", width))
+            specs["structural_feature"] = QuantitySpec((width,))
+        return specs
+
+    @property
+    def input_specs(self) -> dict[str, QuantitySpec]:
+        """Return all conditions recognized by this model, including fixed ones."""
+        atomic = self.atomic_model
+        conditions = {}
+        if width := atomic.get_dim_fparam():
+            conditions["fparam"] = QuantitySpec((width,))
+        if width := atomic.get_dim_aparam():
+            conditions["aparam"] = QuantitySpec(("atom", width))
+        if atomic.has_chg_spin_ebd():
+            conditions["charge_spin"] = QuantitySpec((2,), value_kind="index")
+        if self.has_spin():
+            conditions["spin"] = QuantitySpec(("atom", "xyz"), "μB")
+        return conditions
+
+    def select_computation(
+        self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+    ) -> Computation:
+        """Select one graph calculation for the requested outputs and features."""
+        atomic = self.atomic_model
+        if direct_outputs and self.output_kind == "ener":
+            shape = self.atomic_output_def()["energy"].shape
+            if shape != [1]:
+                raise ValueError(
+                    f"Expected a scalar energy with shape [1], got {shape}"
+                )
+        conditions = self.input_specs
+        if not direct_outputs and features == ("descriptor",):
+            conditions.pop("fparam", None)
+            conditions.pop("aparam", None)
+        learned = learned_atomic_models(atomic)
+        training = getattr(self, "training", False)
+        observe = training and any(
+            (clamp := getattr(term.descriptor, "contact_clamp", None)) is not None
+            and not clamp.frozen
+            for term in learned
+        )
+        return Computation(
+            partial(self._direct_values, outputs=direct_outputs, features=features),
+            FrameRequirements(conditions),
+            deterministic=not training
+            or all(
+                not term.has_experts() and not term.requires_complete_frames()
+                for term in learned
+            ),
+            type_map=tuple(self.get_type_map()),
+            neighborhood=self._select_neighborhood(),
+            magnetic_mask=self.magnetic_mask if self.has_spin() else None,
+            observe_contacts=atomic.observe_contacts if observe else None,
+        )
+
+    def _select_neighborhood(self) -> Neighborhood:
+        atomic = self.atomic_model
+        bounded = model_uses_bounded_neighbors(self)
+
+        def neighborhood(
+            frames: AtomicFrames, *, candidates: CandidateSearch | None = None
+        ) -> tuple[NeighborGraph, Array, Array]:
+            return build_batch_graph(
+                atomic,
+                frames.positions,
+                frames.atom_types,
+                frames.cell if frames.pbc else None,
+                bounded_neighbors=bounded,
+                candidates=candidates,
+            )
+
+        return neighborhood
+
+    def _site_outputs(
+        self,
+        graph: NeighborGraph,
+        nodes: Array,
+        *,
+        fparam: Array | None,
+        aparam: Array | None,
+        charge_spin: Array | None,
+        spin: Array | None,
+        topologies: dict[str, Any] | None,
+        feature_outputs: FeatureOutputs | None,
+    ) -> tuple[dict[str, Array], Array]:
+        """Return physical atomic outputs and the corresponding frame counts."""
+        return self.atomic_model(
+            graph,
+            nodes,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+            topologies=topologies,
+            feature_outputs=feature_outputs,
+        ), graph.n_node
+
+    def _direct_values(
+        self,
+        frames: AtomicFrames,
+        graph: NeighborGraph,
+        nodes: Array,
+        index: Array,
+        *,
+        outputs: tuple[str, ...],
+        features: tuple[str, ...],
+    ) -> DirectValues:
+        """Read features and calibrated site predictions on a single neighborhood."""
+        atomic = self.atomic_model
+        types = frames.atom_types
+        nf, width = types.shape
+        cell = frames.cell if frames.pbc else None
+        selected = FeatureOutputs(features, only=not outputs) if features else None
+        needs_fitting = bool(outputs) or selected.needs_fitting
+        fparam = _condition(frames, "fparam") if needs_fitting else None
+        aparam = _condition(frames, "aparam") if needs_fitting else None
+        spin = _condition(frames, "spin") if self.has_spin() else None
+        fparam, charge_spin = bind_model_conditions(
+            atomic,
+            types,
+            nf,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=_condition(frames, "charge_spin"),
+            spin=spin,
+        )
+        aparam, spin, topologies = prepare_graph_fields(
+            atomic,
+            graph,
+            nodes,
+            index,
+            frames.positions,
+            cell,
+            aparam,
+            spin,
+            interactions=bool(outputs),
+        )
+        if selected is not None and selected.needs_fitting and aparam is not None:
+            # Excluded atoms retain their conditions. Only vacant rows may
+            # contain placeholders that must not enter the hidden layers.
+            xp = array_api_compat.array_namespace(nodes)
+            aparam = xp.where(nodes[:, None] >= 0, aparam, xp.zeros_like(aparam))
+        site, counts = self._site_outputs(
+            graph,
+            nodes,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+            topologies=topologies,
+            feature_outputs=selected,
+        )
+        values = DirectValues()
+        if outputs:
+            self._reduce_outputs(outputs, site, counts, index, frames, values)
+        if selected is not None:
+            values.features = restore_model_output(
+                selected.values,
+                {},
+                index,
+                nf,
+                width,
+                extra_nodes=("descriptor", "atomic_feature"),
+            )
+            real = types >= 0
+            for name in features:
+                if name != "structural_feature":
+                    values.feature_validity[name] = real
+            if selected.contributors is not None:
+                values.feature_contributions = restore_model_output(
+                    {"structural_feature": selected.contributors},
+                    {},
+                    index,
+                    nf,
+                    width,
+                    extra_nodes=("structural_feature",),
+                )
+        return values
 
     def can_use_full_neighbors(self) -> bool:
         """Check both the physical sites and the shared atomic neighborhood."""
@@ -492,7 +784,7 @@ class DPModel(DPModelBase, ArrayModel):
             topology_cell(atomic, box, local_box),
             aparam,
             spin,
-            embedding_output=embedding_output,
+            interactions=embedding_output is None,
         )
         result = self.forward_common_atomic_graph(
             graph,

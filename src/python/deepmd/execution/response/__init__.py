@@ -78,6 +78,7 @@ class Requirements:
     direct_outputs: tuple[str, ...]
     source: str | None
     force: str | None
+    force_mag: str | None
     virial: str | None
     hessian: str | None
     hvp: str | None
@@ -102,10 +103,13 @@ def requirements(model: Model, request: Request) -> Requirements:
             direct[name] = None
             continue
         if source is not None and source != derivative.source:
-            raise ValueError("Joint derivatives require a common scalar source")
+            raise ValueError("Joint derivatives require a common source")
         source = derivative.source
-        if model.output_specs[source].axes:
-            raise ValueError(f"Expected a scalar per frame for {source!r}")
+        axes = model.output_specs[source].axes
+        if axes and (axes != ("xyz",) or derivative.kind not in ("force", "virial")):
+            raise ValueError(
+                f"Unsupported source axes {axes} for {derivative.kind!r} of {source!r}"
+            )
         if derivative.kind in derivatives:
             raise ValueError(f"Duplicate response {derivative.kind!r} of {source!r}")
         derivatives[derivative.kind] = name
@@ -117,6 +121,7 @@ def requirements(model: Model, request: Request) -> Requirements:
         tuple(direct),
         source,
         derivatives.get("force"),
+        derivatives.get("force_mag"),
         derivatives.get("virial"),
         derivatives.get("hessian"),
         hvp,

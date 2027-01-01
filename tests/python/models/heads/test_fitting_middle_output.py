@@ -28,7 +28,7 @@ from ....cases.seed import (
         (PolarFitting, "polarizability", (3, 3), True),
     ],
 )
-def test_middle_output(
+def test_atomic_features(
     cls: type, key: str, shape: tuple[int, ...], mixed: bool
 ) -> None:
     """Each atom reads the last hidden layer of its own network."""
@@ -62,12 +62,12 @@ def test_middle_output(
 
     fitting.to(DEVICE)
     plain = fitting(descriptor, atype, **inputs)
-    assert "middle_output" not in plain
-    assert "middle_output" not in fitting.output_def().keys()
-    result = fitting(descriptor, atype, return_middle_output=True, **inputs)
+    features = {}
+    result = fitting(descriptor, atype, feature_outputs=features, **inputs)
+    assert result.keys() == plain.keys() == {key}
     assert result[key].shape == (*atype.shape, *shape)
     torch.testing.assert_close(result[key], plain[key], rtol=0, atol=0)
-    hidden = result["middle_output"]
+    hidden = features["atomic_feature"]
     assert hidden.shape == (*atype.shape, 6)
     for species in (0, 1):
         net = fitting.nets[0 if mixed else species]
@@ -76,22 +76,22 @@ def test_middle_output(
             hidden[mask], net.call_until_last(columns)[mask], rtol=1e-7, atol=0
         )
 
-    assert "middle_output" not in fitting(descriptor, atype, **inputs)
-    assert "middle_output" not in fitting.output_def().keys()
+    assert fitting(descriptor, atype, **inputs).keys() == {key}
+    assert "atomic_feature" not in fitting.output_def().keys()
 
 
-def test_linear_features_and_property_name() -> None:
-    """A physical property may use the feature name in a prediction alone."""
+@pytest.mark.parametrize("name", ["middle_output", "atomic_feature"])
+def test_linear_features_and_property_name(name: str) -> None:
+    """A fitted property and the projection input retain independent names."""
     descriptor = torch.arange(8, device=DEVICE, dtype=torch.float64).reshape(1, 2, 4)
     types = torch.tensor([[0, 1]], device=DEVICE)
     fitting = PropertyFittingNet(2, 4, neuron=[], seed=GLOBAL_SEED).to(DEVICE)
-    result = fitting(descriptor, types, return_middle_output=True)
-    torch.testing.assert_close(result["middle_output"], descriptor, rtol=0, atol=0)
     named = PropertyFittingNet.deserialize(
-        {**fitting.serialize(), "var_name": "middle_output"}
+        {**fitting.serialize(), "var_name": name}
     ).to(DEVICE)
+    features = {}
+    result = named(descriptor, types, feature_outputs=features)
+    torch.testing.assert_close(features["atomic_feature"], descriptor, rtol=0, atol=0)
     torch.testing.assert_close(
-        named(descriptor, types)["middle_output"], result["property"], rtol=0, atol=0
+        result[name], fitting(descriptor, types)["property"], rtol=0, atol=0
     )
-    with pytest.raises(ValueError, match="middle_output"):
-        named(descriptor, types, return_middle_output=True)

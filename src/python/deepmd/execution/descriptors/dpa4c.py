@@ -45,6 +45,7 @@ from deepmd.dpmodel.descriptor.features import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    attach_edge_csr,
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
@@ -184,13 +185,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         spin: torch.Tensor | None,
     ) -> torch.Tensor | None:
         """Evaluate a compressed graph with fused operators or folded charge tables."""
-        if not (
-            self.compress
-            and not self.training
-            and not self.exclude_types
-            and graph.destination_order is not None
-            and graph.destination_row_ptr is not None
-        ):
+        if not self.compress or self.training or self.exclude_types:
             return None
         from deepmd.execution.kernels.dpa4c.graph_compress import (
             dpa4c_graph_compress,
@@ -212,6 +207,10 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         # the target lacks a compiled kernel for this shape.
         if not fused and self.charge_spin_embedding is None:
             return None
+        # Compressed reductions group the active edges of this descriptor,
+        # after the composition's pair exclusions and cutoff selection.
+        if graph.destination_row_ptr is None or graph.destination_order is None:
+            graph = attach_edge_csr(graph, atype.shape[0])
         # The operator conditions raw moments with its frozen type table.
         raw_spin = None if self.spin is None else self.require_spin(spin)
         return dpa4c_graph_compress(self, graph, atype, raw_spin, portable=not fused)

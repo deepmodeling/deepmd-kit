@@ -43,11 +43,12 @@ def test_merge_experts_preserves_selected_elements(resnet_dt: bool) -> None:
 
     plain = EnergyFittingNet(**options).to(DEVICE)
     fitting = EnergyFittingNet(**options, moe={"n_experts": 2}).to(DEVICE)
+    features = {}
     empty = fitting.call_graph(
-        descriptor[0, :0], atype[0, :0], return_middle_output=True
+        descriptor[0, :0], atype[0, :0], feature_outputs=features
     )
     assert empty["energy"].shape == (0, 1)
-    assert empty["middle_output"].shape == (0, options["neuron"][-1])
+    assert features["atomic_feature"].shape == (0, options["neuron"][-1])
     # The batched products of the chunks round as the plain product does not.
     torch.testing.assert_close(output(fitting), output(plain), atol=1e-13, rtol=1e-12)
     set_component_state(

@@ -538,9 +538,9 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
         args, kwargs = fit.call_args
         descriptor = args[0]
         with torch.no_grad():
-            middle = fitting.call_graph(*args, **kwargs, return_middle_output=True)[
-                "middle_output"
-            ]
+            features = {}
+            fitting.call_graph(*args, **kwargs, feature_outputs=features)
+            middle = features["atomic_feature"]
 
         for layout, path in self.pt_paths.items():
             with (

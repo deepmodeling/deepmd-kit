@@ -7,13 +7,24 @@ from collections.abc import (
 )
 from typing import (
     Any,
+    ClassVar,
 )
+
+import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_check_all,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
+    CandidateSearch,
+    build_batch_graph,
     grid_input_coordinates,
+    restore_model_output,
+)
+from deepmd.dpmodel.computation import (
+    DirectValues,
+    Neighborhood,
 )
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
@@ -25,6 +36,7 @@ from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
     prepare_grid,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
@@ -33,9 +45,16 @@ from deepmd.dpmodel.neighbor.neighbor_list import (
 from deepmd.files.paths import (
     DPPath,
 )
+from deepmd.quantities import (
+    QuantitySpec,
+)
+from deepmd.structures import (
+    AtomicFrames,
+)
 
 from .dp_model import (
     DPModel,
+    _condition,
 )
 
 log = logging.getLogger(__name__)
@@ -48,6 +67,74 @@ class DensityModelBase:
     fitting_type = DensityFittingNet
     embedding_enabled = False
     allows_full_neighbors = False
+    independent_points = True
+    feature_specs: ClassVar[dict[str, QuantitySpec]] = {}
+
+    def _define_outputs(self) -> None:
+        self.output_specs = {"density": QuantitySpec(("point",))}
+        self.reference_columns = {"density": "density"}
+        self.responses = {}
+
+    @property
+    def input_specs(self) -> dict[str, QuantitySpec]:
+        return {**super().input_specs, "grid": QuantitySpec(("point", "xyz"), "Å")}
+
+    def _select_neighborhood(self) -> Neighborhood:
+        """Append independent query centers without adding new neighbor sources."""
+        atomic = self.atomic_model
+        query_type = self.get_ntypes() - 1
+
+        def neighborhood(
+            frames: AtomicFrames, *, candidates: CandidateSearch | None = None
+        ) -> tuple[NeighborGraph, Array, Array]:
+            grid = _condition(frames, "grid")
+            if grid is None:
+                raise ValueError(
+                    "Grid density requires grid coordinates for each frame."
+                )
+            if frames.point_offsets is not None:
+                raise ValueError("The selected neighborhood requires padded grids")
+            xp = array_api_compat.array_namespace(grid)
+            if grid.ndim == 2:
+                grid = xp.broadcast_to(grid, (frames.nframes, *grid.shape))
+            xp_check_all(xp.isfinite(grid), "Expected finite grid coordinates")
+            xp_check_all(
+                frames.atom_types < query_type, "The grid type is reserved for queries"
+            )
+            coord, atype = prepare_grid(
+                frames.positions, frames.atom_types, grid, query_type
+            )
+            return build_batch_graph(
+                atomic,
+                coord,
+                atype,
+                frames.cell if frames.pbc else None,
+                candidates=candidates,
+                n_sources=frames.atom_types.shape[1],
+            )
+
+        return neighborhood
+
+    def _reduce_outputs(
+        self,
+        outputs: tuple[str, ...],
+        site: dict[str, Array],
+        counts: Array,
+        index: Array,
+        frames: AtomicFrames,
+        values: DirectValues,
+    ) -> None:
+        """Return one scalar and validity flag per point in the supplied order."""
+        grid = frames.conditions["grid"].values
+        restored = restore_model_output(
+            site,
+            self.atomic_output_def(),
+            index,
+            *frames.atom_types.shape,
+            grid=grid[None] if grid.ndim == 2 else grid,
+        )
+        values.outputs["density"] = restored["density"][..., 0]
+        values.output_validity["density"] = restored["mask"] != 0
 
     @staticmethod
     def _validate_grid_type(type_map: list[str]) -> None:

@@ -746,7 +746,9 @@ class SeZMEnergyFittingNet(InvarFitting):
         """Whether every output projection includes a bias."""
         return all(net.bias_out for net in self.nets)
 
-    def _element_readout(self, rows: ElementRows, x: Array) -> tuple[Array, Array]:
+    def _element_features(
+        self, rows: ElementRows, x: Array
+    ) -> tuple[Array, list[NativeLayer]]:
         """Evaluate each element's GLU maps and optional case modulation."""
         xp = array_api_compat.array_namespace(x)
         nets = self.nets
@@ -778,7 +780,7 @@ class SeZMEnergyFittingNet(InvarFitting):
             x = y[..., :width] * act(y[..., width:])
             if codes:
                 x = modulate(x, index + 1)
-        return x, rows.project(x, [net.output_layer for net in nets])
+        return x, [net.output_layer for net in nets]
 
     def _case_args(self) -> tuple[Array, ...]:
         return (self.case_embd,) if self.case_film_embd else ()

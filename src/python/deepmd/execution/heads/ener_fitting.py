@@ -34,7 +34,7 @@ class EnergyFittingNet(InvariantFittingModule, EnergyFittingNetDP):
         fparam: torch.Tensor | None = None,
         aparam: torch.Tensor | None = None,
         vacuum_descriptor: torch.Tensor | None = None,
-        return_middle_output: bool = False,
+        feature_outputs: dict[str, torch.Tensor] | None = None,
         condition: Any = None,
         node_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
@@ -47,7 +47,7 @@ class EnergyFittingNet(InvariantFittingModule, EnergyFittingNetDP):
         """
         if (
             not self.training
-            and not return_middle_output
+            and feature_outputs is None
             and fparam is None
             and aparam is None
             and (vacuum_descriptor is None or vacuum_descriptor.ndim == 2)
@@ -71,7 +71,7 @@ class EnergyFittingNet(InvariantFittingModule, EnergyFittingNetDP):
             fparam=fparam,
             aparam=aparam,
             vacuum_descriptor=vacuum_descriptor,
-            return_middle_output=return_middle_output,
+            feature_outputs=feature_outputs,
             condition=condition,
             node_mask=node_mask,
         )

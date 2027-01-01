@@ -240,7 +240,7 @@ class PolarFitting(GeneralFitting):
         h2: Array | None = None,
         fparam: Array | None = None,
         aparam: Array | None = None,
-        return_middle_output: bool = False,
+        feature_outputs: dict[str, Array] | None = None,
     ) -> dict[str, Array]:
         """Project the fitted matrix into Cartesian coordinates.
 
@@ -253,7 +253,7 @@ class PolarFitting(GeneralFitting):
             atype,
             fparam,
             aparam,
-            return_middle_output=return_middle_output,
+            feature_outputs=feature_outputs,
         )
         out = results.pop(self.var_name)
         scale_atype = self._type_scale(atype, out)

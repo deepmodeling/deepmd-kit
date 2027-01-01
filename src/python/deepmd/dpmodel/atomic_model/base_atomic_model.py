@@ -37,6 +37,9 @@ from deepmd.dpmodel.atomic_model.geometry import (
 from deepmd.dpmodel.binding import (
     set_buffer,
 )
+from deepmd.dpmodel.computation import (
+    FeatureOutputs,
+)
 from deepmd.dpmodel.conditions import (
     folded_charge_state,
     require_calibration_charge_spin,
@@ -857,7 +860,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
         *,
-        feature_outputs: dict[str, Array] | None = None,
+        feature_outputs: FeatureOutputs | None = None,
     ) -> dict:
         """Predict calibrated atomic outputs on the flat node axis.
 
@@ -887,8 +890,8 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         node_mask
             Optional mask of nodes counted by an enclosing model.
         feature_outputs
-            Receive joint descriptor values on all real rows before applying
-            the contribution mask of the atomic readout.
+            Read the requested features on real rows and retain the actual
+            contributing rows of their frame sum.
 
         Returns
         -------
@@ -917,7 +920,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             ),
         )
         if feature_outputs is not None:
-            self._mask_embeddings(feature_outputs, real)
+            self._mask_embeddings(feature_outputs.values, real)
+            if feature_outputs.only:
+                return feature_outputs.values
         return self._finalize_atomic_ret(ret_dict, output_mask, atype_clamped)
 
     def forward_common_embedding_graph(
@@ -942,19 +947,20 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         Virtual atoms have zero node features. Excluded atoms retain their
         features but do not contribute to the frame sum.
         """
-        graph, atype_clamped, real, output_mask = self._prepare_graph_inputs(
-            graph, atype, node_mask
+        names = (
+            ("descriptor", "atomic_feature", "structural_feature")
+            if output == "all"
+            else (output,)
         )
-        ret = self.forward_embedding_graph(
+        return self.forward_common_atomic_graph(
             graph,
-            atype_clamped,
-            output_mask,
+            atype,
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
-            output=output,
+            node_mask=node_mask,
+            feature_outputs=FeatureOutputs(names, only=True),
         )
-        return self._mask_embeddings(ret, real)
 
     @staticmethod
     def _mask_embeddings(ret: dict[str, Array], real: Array) -> dict[str, Array]:
@@ -969,22 +975,6 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """Return the width and output dtype of the graph's node descriptors."""
         raise NotImplementedError(
             f"{type(self).__name__} provides no descriptor embeddings."
-        )
-
-    def forward_embedding_graph(
-        self,
-        graph: NeighborGraph,
-        atype: Array,
-        node_mask: Array,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        charge_spin: Array | None = None,
-        *,
-        output: str = "all",
-    ) -> dict[str, Array]:
-        """Evaluate the requested embeddings on nodes with valid type indices."""
-        raise NotImplementedError(
-            f"{type(self).__name__} has no learned descriptor and fitting network."
         )
 
     def _assert_nlist_pair_excluded(self, nlist: Array, extended_atype: Array) -> None:

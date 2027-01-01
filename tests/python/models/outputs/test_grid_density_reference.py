@@ -29,6 +29,10 @@ from deepmd.export.checkpoint import (
 from deepmd.infer import (
     DeepDensity,
     DeepEval,
+    open_session,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.loss import (
     build_loss,
@@ -127,6 +131,32 @@ def test_density_objective(sample: GridSample) -> None:
 
     model.atomic_model.reinit_pair_exclude([(0, model.get_ntypes() - 1)])
     _check(model(**inputs)["density"][..., 0], EXPECTED["exclude_oxygen_grid_pair"])
+
+
+def test_density_point_order(sample: GridSample) -> None:
+    """Keep repeated and isolated points valid across unequal frame sizes."""
+    model, inputs, _ = sample
+    grid = inputs["grid"].cpu().numpy().reshape(2, -1, 3)
+    selected = [1, 2, 1]
+    frames = AtomicFrames(
+        inputs["coord"].cpu().numpy().reshape(2, -1, 3),
+        inputs["atype"].cpu().numpy(),
+        cell=inputs["box"].cpu().numpy().reshape(2, 3, 3),
+        pbc=True,
+        conditions={"grid": np.concatenate((grid[0, :1], grid[1, selected]))},
+        point_offsets=np.array([0, 1, 4]),
+    )
+    with open_session(model) as session:
+        result = session.predict(frames, outputs=("density",))
+    reference = np.asarray(EXPECTED["density"])
+    np.testing.assert_allclose(
+        result["density"],
+        np.r_[reference[0, 0], reference[1, selected]],
+        atol=1e-11,
+        rtol=0,
+    )
+    assert result.valid("density").all()
+    np.testing.assert_array_equal(result.point_offsets, frames.point_offsets)
 
 
 def test_grid_stat_cache(

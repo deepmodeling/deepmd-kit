@@ -8,6 +8,9 @@ from typing import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.computation import (
+    FeatureOutputs,
+)
 from deepmd.dpmodel.descriptor.unimol import (
     DescrptUniMol,
     gather_atom_rows,
@@ -121,14 +124,19 @@ class DPUniMolAtomicModel(DPAtomicModel):
         comm_dict: dict | None = None,
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
-        embedding_output: str | None = None,
+        feature_outputs: FeatureOutputs | None = None,
     ) -> dict[str, Array]:
         """Return one prediction per physical atom, retaining all token columns."""
         with self._descriptor_amp_context(self.descriptor):
-            if embedding_output == "descriptor":
+            if (
+                feature_outputs is not None
+                and feature_outputs.names == ("descriptor",)
+                and feature_outputs.only
+            ):
                 features = self.descriptor(graph, atype, comm_dict=comm_dict)
-                return {"descriptor": features.invariant}
-            if embedding_output is not None:
+                feature_outputs.values["descriptor"] = features.invariant
+                return feature_outputs.values
+            if feature_outputs is not None:
                 raise NotImplementedError(
                     "Uni-Mol pretraining heads have no shared fitting activation"
                 )

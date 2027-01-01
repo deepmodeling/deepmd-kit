@@ -16,6 +16,9 @@ from deepmd.dpmodel.model.density_model import (
 from deepmd.dpmodel.model.dp_model import (
     DPModelBase,
 )
+from deepmd.dpmodel.model.ener_model import (
+    EnergyOutput,
+)
 from deepmd.dpmodel.model.native_spin_model import (
     NativeSpinModelBase,
 )
@@ -142,10 +145,10 @@ class LinearEnergyModel(EnergyModel):
     atomic_model_cls = LinearEnergyAtomicModel
 
 
-class DPZBLModel(DPModel):
+class DPZBLModel(EnergyOutput, DPModel):
     """Bind the learned and tabulated atomic modules to the switching potential."""
 
-    output_kind = dp.DPZBLModel.output_kind
+    full_graph_head = False
     atomic_model_cls = DPZBLLinearEnergyAtomicModel
 
 

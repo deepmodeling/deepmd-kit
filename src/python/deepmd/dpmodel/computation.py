@@ -26,6 +26,9 @@ from deepmd.structures import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.atomic_model.geometry import (
+        CandidateSearch,
+    )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
@@ -36,7 +39,7 @@ class Response:
     """Identify the source of a negative first derivative or energy curvature."""
 
     source: str
-    kind: Literal["force", "virial", "hessian", "hvp"]
+    kind: Literal["force", "force_mag", "virial", "hessian", "hvp"]
 
 
 @dataclass(slots=True)
@@ -47,6 +50,35 @@ class DirectValues:
     features: dict[str, Array] = field(default_factory=dict)
     output_validity: dict[str, Array] = field(default_factory=dict)
     feature_validity: dict[str, Array] = field(default_factory=dict)
+    output_contributions: dict[str, Array] = field(default_factory=dict)
+    feature_contributions: dict[str, Array] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class FeatureOutputs:
+    """Features produced by a single learned term on its physical graph.
+
+    The contributing rows of a frame sum may exclude real atoms that still
+    have valid local features. Only a feature-only request stops before
+    evaluating the final prediction.
+    """
+
+    names: tuple[str, ...]
+    only: bool
+    values: dict[str, Array] = field(default_factory=dict)
+    contributors: Array | None = None
+
+    @property
+    def needs_fitting(self) -> bool:
+        return "atomic_feature" in self.names or "structural_feature" in self.names
+
+
+class Neighborhood(Protocol):
+    """Build one selected graph and map the physical rows to input slots."""
+
+    def __call__(
+        self, frames: AtomicFrames, *, candidates: "CandidateSearch | None" = None
+    ) -> tuple["NeighborGraph", Array, Array]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,8 +88,10 @@ class Computation:
     A deterministic computation may be replayed at both displaced geometries
     of a force difference with the same parameters and external conditions.
     With a local neighborhood, compute receives the graph, node types and
-    source slot indices after the frames. Contact history observes the
+    physical slot indices after the frames. Contact history observes the
     central neighborhood once, independently of displaced evaluations.
+    A magnetic model selects active rows by physical type, including sites
+    where the moment vanishes.
     """
 
     compute: (
@@ -67,10 +101,8 @@ class Computation:
     frame_requirements: FrameRequirements = field(default_factory=FrameRequirements)
     deterministic: bool = False
     type_map: tuple[str, ...] | None = None
-    neighborhood: (
-        Callable[[Array, Array, Array | None], tuple["NeighborGraph", Array, Array]]
-        | None
-    ) = None
+    neighborhood: Neighborhood | None = None
+    magnetic_mask: Callable[[Array], Array] | None = None
     observe_contacts: Callable[["NeighborGraph", Array], None] | None = None
 
 
