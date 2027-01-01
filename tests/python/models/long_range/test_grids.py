@@ -3,7 +3,11 @@
 
 import itertools
 import warnings
+from unittest.mock import (
+    Mock,
+)
 
+import array_api_strict as xp
 import numpy as np
 import pytest
 import torch
@@ -21,25 +25,28 @@ from deepmd.dpmodel.long_range.reciprocal import (
 from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
+from deepmd.dpmodel.neighbor.local.ownership import (
+    FrameExchange,
+)
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
+)
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
 )
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_BLOCK,
     K_GRID,
     PME_MESH,
-    k_grid_bounds_of_cells,
-    mesh_dims_of_cells,
-)
-from deepmd.execution.geometry.reciprocal import (
     build_fixed_k_grid,
     build_k_grid,
     build_mesh_grid,
     empty_k_grid,
     enumerate_k_grid_bounds,
+    k_grid_bounds_of_cells,
+    mesh_dims_of_cells,
 )
 from deepmd.execution.geometry.topology import (
-    build_topologies,
     flatten_topologies,
     unflatten_topologies,
 )
@@ -103,6 +110,16 @@ def test_build_k_grid_orthogonality_and_guards() -> None:
         n for n in candidates if n != (0, 0, 0) and np.sum((rec @ n) ** 2) <= 4.0
     }
     assert {tuple(row) for row in ns} == expected
+
+
+def test_k_grid_phase_positions_with_spare_capacity() -> None:
+    """Wrap physical positions and leave the unused capacity untouched."""
+    box = xp.asarray([[[8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 8.0]]])
+    coord = xp.asarray([[9.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 12.0]])
+    grid = build_k_grid(box, 2.0, coord, xp.asarray([2]))
+    np.testing.assert_allclose(
+        np.asarray(grid.coord), [[1.0, 0.0, 0.0], [0.0, 7.0, 0.0], [0.0, 0.0, 12.0]]
+    )
 
 
 def test_oversized_reciprocal_grids() -> None:
@@ -220,6 +237,23 @@ def test_build_topologies_periodic_branching() -> None:
         build_topologies(
             names, coord, n_node, np.zeros((1, 9)), atype=atype, topology_params=params
         )
+
+
+def test_open_partition_topologies() -> None:
+    """A partition exchanges only declared open pairs, even for a periodic model."""
+    coord = np.zeros((2, 3))
+    types = np.array([0, 1])
+    counts = np.array([2])
+    exchange = Mock(spec=FrameExchange)
+    assert build_topologies((), coord, counts, atype=types, exchange=exchange) == {}
+    with pytest.raises(ValueError, match="all_pairs"):
+        build_topologies((K_GRID,), coord, counts, atype=types, exchange=exchange)
+    pairs = build_topologies(
+        (ALL_PAIRS, K_GRID), coord, counts, atype=types, exchange=exchange
+    )
+    assert tuple(pairs) == (ALL_PAIRS,)
+    assert pairs[ALL_PAIRS].positions is coord
+    assert pairs[ALL_PAIRS].exchange is exchange
 
 
 def test_build_k_grid_pads_the_rows_of_the_frames() -> None:
@@ -405,7 +439,12 @@ def test_grid_configuration() -> None:
     fixed = _long_range(
         periodic=True, k_grid_mode="fixed", k_grid_bounds=[2, 2, 2], pme_spacing=1.0
     )
-    np.testing.assert_array_equal(fixed.k_grid_bounds, [2, 2, 2])
+    torch.testing.assert_close(
+        fixed.k_grid_bounds,
+        torch.tensor(
+            [2, 2, 2], dtype=torch.int64, device=next(fixed.parameters()).device
+        ),
+    )
     assert fixed.mesh_spacing() == 1.0
 
 
@@ -432,7 +471,12 @@ def test_fixed_k_grid_stats_size_the_grid() -> None:
     long_range.compute_input_stats([{"box": first}, {"box": box[1:]}])
     # ceil(2 alpha sqrt(log(1 / tolerance)) * length / (2 pi)).
     expected = np.array([7, 6, 5])
-    np.testing.assert_array_equal(long_range.k_grid_bounds, expected)
+    torch.testing.assert_close(
+        long_range.k_grid_bounds,
+        torch.as_tensor(
+            expected, dtype=torch.int64, device=next(long_range.parameters()).device
+        ),
+    )
     topologies = _module_topologies(long_range, coord, np.array([4, 5]), box[1:], atype)
     nk = np.prod(2 * expected + 1) - 1
     assert topologies["k_grid"].vec.shape == (2, -(-nk // K_BLOCK), K_BLOCK, 3)
@@ -440,7 +484,7 @@ def test_fixed_k_grid_stats_size_the_grid() -> None:
     assert record["k_grid_mode"] == "fixed"
     restored = LatentChargeLongRange.deserialize(record)
     assert restored.k_grid_mode == "fixed"
-    np.testing.assert_array_equal(restored.k_grid_bounds, long_range.k_grid_bounds)
+    torch.testing.assert_close(restored.k_grid_bounds, long_range.k_grid_bounds)
 
 
 def test_periodic_grid_defaults_and_legacy_record() -> None:

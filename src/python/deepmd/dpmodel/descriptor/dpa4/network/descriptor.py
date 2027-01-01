@@ -1425,10 +1425,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         xp = array_api_compat.array_namespace(coord_ext, atype_ext)
         if coord_ext.ndim not in (2, 3):
             raise ValueError("coord_ext must have shape (nf, nall*3) or (nf, nall, 3)")
-        # Subtract image coordinates in the geometry precision. The graph
-        # preserves the row-major (frame, center, slot) accumulation order.
+        # Form the displacement before any narrowing to the model precision.
+        # Rounding both endpoints first can erase a bond far from the origin.
+        dtype = xp.result_type(
+            coord_ext.dtype, get_xp_precision(xp, self.compute_precision)
+        )
         graph, atype_flat = graph_from_dense_quartet(
-            xp.astype(coord_ext, get_xp_precision(xp, self.compute_precision)),
+            xp.astype(coord_ext, dtype, copy=False),
             atype_ext,
             nlist,
             mapping,

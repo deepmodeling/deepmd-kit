@@ -37,15 +37,15 @@ from deepmd.dpmodel.neighbor.topology.all_pairs import (
     build_pair_graph,
     unordered_pair_index,
 )
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
     PME_MESH,
 )
 from deepmd.dpmodel.options.model.long_range import (
     long_range_args,
-)
-from deepmd.execution.geometry.topology import (
-    build_topologies,
 )
 from deepmd.execution.response.edges import (
     pair_force_virial,

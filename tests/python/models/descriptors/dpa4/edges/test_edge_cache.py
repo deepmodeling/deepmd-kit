@@ -5,14 +5,50 @@ from dataclasses import (
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
     EdgeCache,
     _edge_cache_from_arrays,
     apply_edge_mask,
     edge_cache_to_dtype,
+    node_rows,
     restrict_edge_cache,
 )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_displacement_precision_controls_radius_and_node_sums(
+    dtype: torch.dtype,
+) -> None:
+    """Half-ulp contributions survive the reduction only in the wider geometry."""
+    vectors = torch.tensor(
+        [[1 + 3 * 2**-26, 2**-12, 0], [0, 1, 0], [0, 0, 1]], dtype=dtype
+    )
+    cache = _edge_cache_from_arrays(
+        type_ebed=torch.ones(4, 1, dtype=torch.float32),
+        edge_index=torch.tensor([[1, 2, 3], [0, 0, 0]]),
+        edge_vec=vectors,
+        edge_mask=torch.ones(3, dtype=torch.bool),
+        compute_dtype=torch.float32,
+        eps=1e-7,
+        deg_norm_floor=1.0,
+        read_distance=None,
+        edge_envelope=lambda r: r.new_tensor([[1.0], [2**-12], [2**-12]]),
+        radial_basis=lambda r: r,
+        random_gamma=False,
+        wigner_calc=None,
+    )
+    # Rounding the first displacement component before taking the norm
+    # removes its increment. Each small squared envelope is half an ulp at 1.
+    expected = 1 + 2**-23 if dtype == torch.float64 else 1.0
+    assert cache.edge_len.dtype == cache.deg.dtype == torch.float32
+    assert cache.edge_len[0, 0] == expected
+    assert cache.deg[0] == expected
+    nodes = torch.ones_like(cache.deg, requires_grad=True)
+    edges = node_rows(nodes, cache.dst, cache.accumulation_dtype)
+    (grad,) = torch.autograd.grad(edges, nodes, cache.edge_env[:, 0].square())
+    torch.testing.assert_close(grad, cache.deg, rtol=0, atol=0)
 
 
 def test_fused_builders_replace_reference_and_initialize_step_cache() -> None:

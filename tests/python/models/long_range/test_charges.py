@@ -14,6 +14,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
 )
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     PME_MESH,
 )
@@ -342,8 +345,12 @@ def test_periodic_composition_restrictions() -> None:
     ).to(default_device())
     coord, _ = _batch()
     types = _tensor(np.array([0, 0, 1]), torch.int64)
-    pairs = shared.atomic_model.build_topologies(
-        coord[0, :3], types.new_tensor([3]), None, atype=types
+    pairs = build_topologies(
+        shared.atomic_model.required_topologies(),
+        coord[0, :3],
+        types.new_tensor([3]),
+        atype=types,
+        pair_excl=shared.atomic_model.pair_excl,
     )[ALL_PAIRS]
     torch.testing.assert_close(pairs.index[:, pairs.mask], types.new_tensor([[0], [1]]))
     with pytest.raises(NotImplementedError, match="pair_exclude_types"):
@@ -518,7 +525,14 @@ def test_incompatible_cell_and_missing_topologies() -> None:
     atomic = _periodic_model("les", "pme").atomic_model
     xyz, types = coord[0], atype[0]
     counts = types.new_tensor([len(types)])
-    topologies = atomic.build_topologies(xyz, counts, box, atype=types)
+    topologies = build_topologies(
+        atomic.required_topologies(),
+        xyz,
+        counts,
+        box,
+        atype=types,
+        topology_params=atomic.topology_params(),
+    )
     assert set(topologies) == {ALL_PAIRS, PME_MESH}
     periodic_batch = build_batch_graph(
         _periodic_model("les", "pme"), "dense", coord[:1], atype[:1], box, None

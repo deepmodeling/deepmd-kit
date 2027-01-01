@@ -50,8 +50,9 @@ def _forward_fake(
     dst_rowptr: torch.Tensor,
     node_scale: torch.Tensor,
     node_count: int | torch.SymInt,
+    accumulate_double: bool = False,
 ) -> torch.Tensor:
-    del dst, dst_order, dst_rowptr, node_scale
+    del dst, dst_order, dst_rowptr, node_scale, accumulate_double
     return zonal.new_empty((node_count, zonal.shape[1] + 1, radial.shape[2]))
 
 
@@ -83,7 +84,7 @@ def _backward(ctx: Any, grad_out: torch.Tensor) -> tuple:
     # ``out = scale * acc``, and the degree floor keeps ``scale`` strictly
     # positive, so division recovers the unscaled reduction.
     g_scale = (grad_out * out).sum(dim=(1, 2)) / node_scale.reshape(-1)
-    return g_zonal, g_radial, None, None, None, g_scale, None
+    return g_zonal, g_radial, None, None, None, g_scale, None, None
 
 
 OPERATORS = bind_inference(
@@ -103,6 +104,8 @@ def zonal_scatter(
     dst_rowptr: torch.Tensor,
     node_scale: torch.Tensor,
     node_count: int | torch.SymInt,
+    *,
+    accumulate_double: bool = False,
 ) -> torch.Tensor:
     """
     Reduce the geometric initial message onto its destination nodes.
@@ -126,6 +129,9 @@ def zonal_scatter(
         out. It descends from the cutoff envelope and is differentiated.
     node_count : int or torch.SymInt
         Number of destination nodes.
+    accumulate_double : bool
+        Sum FP32 messages in FP64 before rounding the node rows for scaling.
+        The default uses fused FP32 products and sums.
 
     Returns
     -------
@@ -135,7 +141,14 @@ def zonal_scatter(
         this embedding leaves at zero.
     """
     return torch.ops.deepmd.dpa4_zonal_scatter(
-        zonal, radial, dst, dst_order, dst_rowptr, node_scale, node_count
+        zonal,
+        radial,
+        dst,
+        dst_order,
+        dst_rowptr,
+        node_scale,
+        node_count,
+        accumulate_double,
     )
 
 

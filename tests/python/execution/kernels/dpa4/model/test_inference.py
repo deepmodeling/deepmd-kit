@@ -102,6 +102,42 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
+@requires_cuda
+@pytest.mark.parametrize("wide", [False, True])
+def test_zonal_accumulation(wide: bool) -> None:
+    """Only the destination sum changes precision, including in the scale gradient."""
+    if not zonal_scatter.op_available():
+        pytest.skip("Requires CUDA zonal scatter")
+    device = default_device()
+    zonal = torch.ones(3, 3, device=device, dtype=torch.float32, requires_grad=True)
+    radial = zonal.new_tensor([1.0, 2**-24, 2**-24]).reshape(3, 1, 1).requires_grad_()
+    scale = zonal.new_ones(1, requires_grad=True)
+    out = zonal_scatter.zonal_scatter(
+        zonal,
+        radial,
+        torch.zeros(3, device=device, dtype=torch.int64),
+        torch.arange(3, device=device),
+        torch.tensor([0, 3], device=device),
+        scale,
+        1,
+        accumulate_double=wide,
+    )
+    value = 1 + 2**-23 if wide else 1.0
+    expected = zonal.new_tensor([0.0, value, value, value]).reshape(1, 4, 1)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    gradients = torch.autograd.grad(out.sum(), (zonal, radial, scale))
+    torch.testing.assert_close(
+        gradients,
+        (
+            radial[:, 0].expand_as(zonal),
+            torch.full_like(radial, 3),
+            expected.sum().view(1),
+        ),
+        rtol=0,
+        atol=0,
+    )
+
+
 def _require_convolution() -> None:
     if not (so2_conv.op_available() and wigner_runs.op_available()):
         pytest.skip("Requires CUDA convolution and Wigner runs operators")

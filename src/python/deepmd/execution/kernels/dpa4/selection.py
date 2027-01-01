@@ -279,6 +279,7 @@ class ZonalProduct:
             row_ptr,
             edge_cache.inv_sqrt_deg.reshape(-1),
             n_nodes,
+            accumulate_double=edge_cache.accumulation_dtype == torch.float64,
         )  # (N, D, C)
 
 

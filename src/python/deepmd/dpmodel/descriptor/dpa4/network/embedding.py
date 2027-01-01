@@ -26,6 +26,9 @@ from deepmd.dpmodel.definition.precision import (
 from deepmd.dpmodel.definition.versions import (
     check_version_compatibility,
 )
+from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
+    sum_to_nodes,
+)
 from deepmd.dpmodel.descriptor.dpa4.equivariant.layout import (
     build_gie_zonal_index,
     get_so3_dim_of_lmax,
@@ -56,7 +59,6 @@ from deepmd.dpmodel.nn.state.variables import (
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
-    xp_add_at,
     xp_asarray_nodetach,
     xp_matmul,
 )
@@ -197,14 +199,8 @@ class GeometricInitialEmbedding(Module):
                 non_scalar_message.dtype,
                 copy=False,
             )
-        non_scalar_out = xp_add_at(
-            xp.zeros(
-                (n_nodes, self.ebed_dim - 1, self.channels),
-                dtype=non_scalar_message.dtype,
-                device=device,
-            ),
-            edge_cache.dst,
-            non_scalar_message,
+        non_scalar_out = sum_to_nodes(
+            non_scalar_message, edge_cache.dst, n_nodes, edge_cache.accumulation_dtype
         )  # (N, D-1, C)
         out = xp.concat(
             [
@@ -633,14 +629,8 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
             outer_flat = outer_flat * xp.astype(
                 xp.reshape(edge_mask, (n_edge, 1)), outer_flat.dtype, copy=False
             )
-        env_agg = xp_add_at(
-            xp.zeros(
-                (n_nodes, self.coord_dim * self.embed_dim),
-                dtype=outer_flat.dtype,
-                device=outer_flat.device,
-            ),
-            dst,
-            outer_flat,
+        env_agg = sum_to_nodes(
+            outer_flat, dst, n_nodes, edge_cache.accumulation_dtype
         )  # (N, coord_dim*embed_dim)
         env_agg = xp.reshape(
             env_agg, (n_nodes, self.coord_dim, self.embed_dim)

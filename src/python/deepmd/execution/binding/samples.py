@@ -43,6 +43,7 @@ from deepmd.dpmodel.neighbor.topology.reciprocal import (
     GroupedMesh,
     KGrid,
     MeshGroup,
+    mesh_grid_of_dims,
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,
@@ -53,9 +54,6 @@ from deepmd.execution.geometry.csr import (
 )
 from deepmd.execution.geometry.frames import (
     GraphInputs,
-)
-from deepmd.execution.geometry.reciprocal import (
-    mesh_grid_of_dims,
 )
 from deepmd.execution.search.dense import (
     build_neighbor_graph,

@@ -60,9 +60,8 @@ from deepmd.dpmodel.neighbor.local.sites import (
     pack_molecules,
     prepare_grid,
 )
-from deepmd.dpmodel.neighbor.topology.all_pairs import (
-    ALL_PAIRS,
-    DomainPairs,
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
 )
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     KGrid,
@@ -763,17 +762,18 @@ def prepare_graph_fields(
         return xp.take(flat, index, axis=0)
 
     topologies = None
-    if interactions and atomic.required_topologies():
-        positions = nodes(coord, 3)
-        if exchange is None:
-            topologies = atomic.build_topologies(
-                positions, graph.n_node, box, atype=types, node_mask=types >= 0
-            )
-        else:
-            if box is not None or graph.n_node.shape[0] != 1:
-                raise ValueError("Distributed long-range sums require one open frame")
-            pairs = DomainPairs(positions, exchange, atomic.pair_excl)
-            topologies = {ALL_PAIRS: pairs}
+    if interactions and (names := atomic.required_topologies()):
+        topologies = build_topologies(
+            names,
+            nodes(coord, 3),
+            graph.n_node,
+            box,
+            atype=types,
+            node_mask=types >= 0,
+            pair_excl=atomic.pair_excl,
+            topology_params=atomic.topology_params() if box is not None else None,
+            exchange=exchange,
+        )
     return (
         nodes(aparam, atomic.get_dim_aparam()) if aparam is not None else None,
         nodes(spin, 3) if spin is not None else None,

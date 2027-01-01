@@ -22,6 +22,9 @@ from deepmd.dpmodel.long_range import (
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
 )
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
@@ -120,7 +123,9 @@ def test_vector_only_readout() -> None:
     coord = _tensor(np.array([[[0.0, 0.0, 0.0], [1.35, 0.1, 0.2]]]))
     atype = _tensor(np.array([[0, 1]]), torch.int64)
     graph, types, _ = build_batch_graph(model, "dense", coord, atype, None, None)
-    topology = learned.build_topologies(coord[0], graph.n_node, None, atype=types)
+    topology = build_topologies(
+        learned.required_topologies(), coord[0], graph.n_node, None, atype=types
+    )
     batch = prepare_long_range(
         learned, graph, types, types >= 0, None, None, None, topology
     )
@@ -267,7 +272,13 @@ def test_long_range_atomic_output_shape(short_range: DPAtomicModel) -> None:
         None,
         None,
     )
-    tops = valid.build_topologies(coord[0], batch.graph.n_node, None, atype=batch.atype)
+    tops = build_topologies(
+        valid.required_topologies(),
+        coord[0],
+        batch.graph.n_node,
+        None,
+        atype=batch.atype,
+    )
     with pytest.raises(ValueError, match="Expected long-range energy with shape"):
         valid.forward_common_atomic_graph(batch.graph, batch.atype, topologies=tops)
 

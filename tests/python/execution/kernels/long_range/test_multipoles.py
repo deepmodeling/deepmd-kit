@@ -105,11 +105,11 @@ def test_external_multipoles(
     from deepmd.dpmodel.neighbor.topology.all_pairs import (
         ALL_PAIRS,
     )
+    from deepmd.dpmodel.neighbor.topology.geometry import (
+        build_topologies,
+    )
     from deepmd.dpmodel.neighbor.topology.reciprocal import (
         PME_MESH,
-    )
-    from deepmd.execution.geometry.topology import (
-        build_topologies,
     )
 
     frames = 1 if cell is None else len(cell)

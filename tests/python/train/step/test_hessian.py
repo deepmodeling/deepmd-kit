@@ -8,6 +8,9 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
@@ -102,11 +105,13 @@ def test_projected_hessian_training(preset: str) -> None:
         graph = build_neighbor_graph_for_method(
             "dense", positions, atype, None, model.get_rcut(), atomic.pair_excl
         )
-        topologies = atomic.build_topologies(
+        topologies = build_topologies(
+            atomic.required_topologies(),
             positions.reshape(-1, 3),
             graph.n_node,
             None,
             atype=atype.reshape(-1),
+            pair_excl=atomic.pair_excl,
         )
         return atomic.forward_common_atomic_graph(
             graph, atype.reshape(-1), topologies=topologies

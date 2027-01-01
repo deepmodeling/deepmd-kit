@@ -25,6 +25,7 @@
 #include <torch/types.h>
 
 #include <tuple>
+#include <type_traits>
 
 #include "device/nv/dispatch/launch_check.h"
 #include "device/nv/registration/operators.h"
@@ -66,7 +67,7 @@ constexpr int row_slot(int r) {
 /// over the cutoff envelope, so it carries a gradient back to the geometry.
 /// The Python autograd binding recovers the scale gradient from the
 /// saved output. The degree floor keeps the scale positive.
-template <int LMAX>
+template <int LMAX, typename Accumulator>
 __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
     const float* __restrict__ zonal,    // (E, R)
     const float* __restrict__ radial,   // (E, L, C)
@@ -94,7 +95,7 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
     if (channel >= n_channel) {
       break;
     }
-    float acc[R];
+    Accumulator acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       acc[r] = 0.f;
@@ -107,9 +108,15 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
       // degree block is one L1 hit after the first.
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        acc[r] = fmaf(zon[r],
-                      rad[static_cast<int64_t>(row_slot<LMAX>(r)) * n_channel],
-                      acc[r]);
+        const float value =
+            rad[static_cast<int64_t>(row_slot<LMAX>(r)) * n_channel];
+        if constexpr (std::is_same_v<Accumulator, float>) {
+          acc[r] = fmaf(zon[r], value, acc[r]);
+        } else {
+          // Only the sum widens. Each edge message and the normalized node
+          // feature have the same FP32 rounding as the array equation.
+          acc[r] += __fmul_rn(zon[r], value);
+        }
       }
     }
     float* dst =
@@ -117,7 +124,8 @@ __global__ __launch_bounds__(kThreads) void zonal_scatter_fwd_kernel(
     dst[0] = 0.f;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      dst[static_cast<int64_t>(r + 1) * n_channel] = acc[r] * scale;
+      dst[static_cast<int64_t>(r + 1) * n_channel] =
+          static_cast<float>(acc[r]) * scale;
     }
   }
 }
@@ -256,7 +264,8 @@ torch::Tensor dpa4_zonal_scatter(torch::Tensor zonal,
                                  torch::Tensor dst_order,
                                  torch::Tensor dst_rowptr,
                                  torch::Tensor node_scale,
-                                 c10::SymInt node_count) {
+                                 c10::SymInt node_count,
+                                 bool accumulate_double) {
   const at::cuda::OptionalCUDAGuard device_guard(zonal.device());
   const int lmax = prepare_inputs(zonal, radial, "dpa4_zonal_scatter");
   const int64_t n_node_64 = node_count.expect_int();
@@ -293,14 +302,18 @@ torch::Tensor dpa4_zonal_scatter(torch::Tensor zonal,
 
   const unsigned blocks = static_cast<unsigned>((n_node + kWarps - 1) / kWarps);
   const auto stream = at::cuda::getCurrentCUDAStream();
-#define DPA4_DEGREE(LV)                                                        \
-  case LV:                                                                     \
-    zonal_scatter_fwd_kernel<LV><<<dim3(blocks), dim3(kThreads), 0, stream>>>( \
-        zonal.data_ptr<float>(), radial.data_ptr<float>(),                     \
-        dst_order.data_ptr<int64_t>(), dst_rowptr.data_ptr<int64_t>(),         \
-        node_scale.data_ptr<float>(), out.data_ptr<float>(), n_node,           \
-        n_channel, zonal.stride(0), radial.stride(0));                         \
-    break;
+#define DPA4_DEGREE(LV)                                                \
+  case LV: {                                                           \
+    const auto kernel = accumulate_double                              \
+                            ? zonal_scatter_fwd_kernel<LV, double>     \
+                            : zonal_scatter_fwd_kernel<LV, float>;     \
+    kernel<<<dim3(blocks), dim3(kThreads), 0, stream>>>(               \
+        zonal.data_ptr<float>(), radial.data_ptr<float>(),             \
+        dst_order.data_ptr<int64_t>(), dst_rowptr.data_ptr<int64_t>(), \
+        node_scale.data_ptr<float>(), out.data_ptr<float>(), n_node,   \
+        n_channel, zonal.stride(0), radial.stride(0));                 \
+    break;                                                             \
+  }
   switch (lmax) {
 #include "device/nv/dpa4/rows/degrees.def"
   }
@@ -377,7 +390,7 @@ void deepmd::register_cuda_zonal_scatter(torch::Library& definitions,
   definitions.def(
       "dpa4_zonal_scatter(Tensor zonal, Tensor radial, Tensor dst, "
       "Tensor dst_order, Tensor dst_rowptr, Tensor node_scale, "
-      "SymInt node_count) -> Tensor");
+      "SymInt node_count, bool accumulate_double=False) -> Tensor");
   cuda.impl("dpa4_zonal_scatter", &dpa4_zonal_scatter);
   definitions.def(
       "dpa4_zonal_scatter_backward(Tensor grad_out, Tensor zonal, "

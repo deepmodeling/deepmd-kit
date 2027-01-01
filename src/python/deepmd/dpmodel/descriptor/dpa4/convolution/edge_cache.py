@@ -39,6 +39,7 @@ from deepmd.tensors.array_api import (
     xp_asarray_nodetach,
     xp_hint_dynamic_size,
     xp_nonempty_count,
+    xp_take_rows,
     xp_uniform,
 )
 
@@ -104,6 +105,10 @@ class EdgeCache:
     destination_message
         Destination features with shape (N, D, C_wide) for a two-source
         convolution.
+    accumulation_dtype
+        Precision of the input displacements, promoted to at least the
+        geometry compute precision. Standalone caches without a displacement
+        precision use the precision of each message.
     """
 
     src: Any
@@ -124,6 +129,28 @@ class EdgeCache:
     edge_mask: Any = None
     destination_message: Any = None
     wigner_runs: dict[int, Any] | None = field(default_factory=dict)
+    accumulation_dtype: Any = None
+
+
+def sum_to_nodes(values: Any, indices: Any, count: int, dtype: Any) -> Any:
+    """Accumulate edge contributions before rounding the completed node rows."""
+    xp = array_api_compat.array_namespace(values)
+    dtype = values.dtype if dtype is None else dtype
+    zeros = xp.zeros((count, *values.shape[1:]), dtype=dtype, device=values.device)
+    sums = xp_add_at(zeros, indices, xp.astype(values, dtype, copy=False))
+    return xp.astype(sums, values.dtype, copy=False)
+
+
+def node_rows(values: Any, indices: Any, dtype: Any) -> Any:
+    """Gather edges with the same accumulation precision in the adjoint.
+
+    A node can supply several edges. Casting before the gather makes the
+    transpose sum their gradients before rounding to the node feature dtype.
+    """
+    xp = array_api_compat.array_namespace(values)
+    dtype = values.dtype if dtype is None else dtype
+    rows = xp_take_rows(xp.astype(values, dtype, copy=False), indices)
+    return xp.astype(rows, values.dtype, copy=False)
 
 
 def clamped_edge_geometry(
@@ -245,6 +272,7 @@ def restrict_edge_cache(
         src=src,
         dst=dst,
         edge_type_feat=select(cache.edge_type_feat),
+        accumulation_dtype=cache.accumulation_dtype,
         edge_vec=edge_vec,
         edge_len=length,
         edge_rbf=edge_rbf,
@@ -336,8 +364,11 @@ def _edge_cache_from_arrays(
     # === Step 1. Normalize mask ===
     edge_keep = xp.astype(edge_mask, xp.bool, copy=False)
 
-    # === Step 2. Promote geometry dtype ===
-    edge_vec = xp.astype(edge_vec, compute_dtype, copy=False)
+    # === Step 2. Preserve displacement precision through the radial norm ===
+    # Rounding the components first can move the radius by an additional
+    # unit in the last place before evaluating the radial basis.
+    accumulation_dtype = xp.result_type(edge_vec.dtype, compute_dtype)
+    edge_vec = xp.astype(edge_vec, accumulation_dtype, copy=False)
     edge_keep_f = xp.astype(edge_keep, compute_dtype, copy=False)[:, None]
     edge_vec = edge_vec * edge_keep_f
     # Masked-out edges (zeroed above) are assigned the canonical +z direction so the
@@ -351,6 +382,8 @@ def _edge_cache_from_arrays(
         edge_len = safe_norm(edge_vec, eps)
     else:
         edge_vec, edge_len = clamped_edge_geometry(edge_vec, read_distance, eps)
+    edge_vec = xp.astype(edge_vec, compute_dtype, copy=False)
+    edge_len = xp.astype(edge_len, compute_dtype, copy=False)
     if fused_radial is not None:
         edge_env, edge_rbf = fused_radial(edge_len, edge_keep_f)
     else:
@@ -379,6 +412,7 @@ def _edge_cache_from_arrays(
         src=src,
         dst=dst,
         edge_type_feat=edge_type_feat,
+        accumulation_dtype=accumulation_dtype,
         edge_vec=edge_vec,
         edge_len=edge_len,
         edge_rbf=edge_rbf,
@@ -465,6 +499,7 @@ def _build_edge_wigner(
 def _finalize_edge_cache(
     *,
     n_nodes: int,
+    accumulation_dtype: Any,
     src: Any,
     dst: Any,
     edge_type_feat: Any,
@@ -484,11 +519,9 @@ def _finalize_edge_cache(
     cutoff in sparse neighborhoods.
     """
     xp = array_api_compat.array_namespace(edge_vec, dst)
-    device = edge_vec.device
     # === Step 1. Build smooth destination degrees ===
-    deg = xp.zeros((n_nodes,), dtype=edge_vec.dtype, device=device)  # (N,)
     env_flat = xp.astype(edge_env[..., 0], edge_vec.dtype, copy=False)
-    deg = xp_add_at(deg, dst, env_flat * env_flat)
+    deg = sum_to_nodes(env_flat * env_flat, dst, n_nodes, accumulation_dtype)
     inv_sqrt_deg = xp.reshape(
         1.0 / xp.sqrt(deg + deg_norm_floor), (n_nodes, 1, 1)
     )  # (N, 1, 1)
@@ -496,6 +529,7 @@ def _finalize_edge_cache(
     return EdgeCache(
         src=src,
         dst=dst,
+        accumulation_dtype=accumulation_dtype,
         edge_type_feat=edge_type_feat,
         edge_vec=edge_vec,
         edge_len=edge_len,
@@ -525,6 +559,7 @@ def edge_cache_to_dtype(cache: EdgeCache, dtype: Any) -> EdgeCache:
     return EdgeCache(
         src=cache.src,
         dst=cache.dst,
+        accumulation_dtype=cache.accumulation_dtype,
         edge_type_feat=cast(cache.edge_type_feat),
         # Keep raw geometry and cutoff weights in compute precision so
         # half-precision blocks do not truncate directions or underflow norms.

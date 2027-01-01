@@ -20,11 +20,14 @@ import array_api_compat
 from deepmd.dpmodel.definition.precision import (
     is_half_precision,
 )
+from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
+    node_rows,
+    sum_to_nodes,
+)
 from deepmd.dpmodel.nn.layers.activation import (
     softplus_t,
 )
 from deepmd.tensors.array_api import (
-    xp_add_at,
     xp_maximum_at,
     xp_stop_gradient,
 )
@@ -61,6 +64,7 @@ def segment_envelope_gated_softmax(
     n_nodes: int,
     z_bias_raw: Any,
     eps: float,
+    accumulation_dtype: Any = None,
 ) -> Any:
     """
     Compute destination-wise envelope-gated softmax attention.
@@ -85,6 +89,9 @@ def segment_envelope_gated_softmax(
         Softplus is applied to keep the bias strictly positive.
     eps
         Small positive floor added to the physical null mass.
+    accumulation_dtype
+        Precision of the destination sums and their adjoints. Defaults to
+        the softmax compute precision.
 
     Returns
     -------
@@ -143,13 +150,9 @@ def segment_envelope_gated_softmax(
     relative = logits_2d - edge_max
     scale = xp.exp(0.5 * xp.where(edge_positive[:, None], relative, minus_inf))
     edge_exp = (scale * safe_env[:, None]) ** 2
-    denom_sum = xp_add_at(
-        xp.zeros((n_nodes, n_channel), dtype=compute_dtype, device=device),
-        dst,
-        edge_exp,
-    )  # (N, n_channel)
+    denom_sum = sum_to_nodes(edge_exp, dst, n_nodes, accumulation_dtype)
     denominator = denom_sum + xp.exp(null_logit - group_max)
-    alpha = edge_exp / xp.take(denominator, dst, axis=0)
+    alpha = edge_exp / node_rows(denominator, dst, accumulation_dtype)
     if promote:
         alpha = xp.astype(alpha, input_dtype)
     return xp.reshape(alpha, (n_edge, n_focus, n_head))

@@ -10,6 +10,9 @@ from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
     build_pair_graph,
 )
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
 )
@@ -70,8 +73,8 @@ def test_node_capacity_outside_frames() -> None:
     coord = _tensor(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
     types = coord.new_tensor([0, 1, 1], dtype=torch.long)
     graph = build_neighbor_graph(coord[None], types[None], None, model.get_rcut())
-    topologies = model.atomic_model.build_topologies(
-        coord, graph.n_node, None, atype=types
+    topologies = build_topologies(
+        model.atomic_model.required_topologies(), coord, graph.n_node, None, atype=types
     )
 
     def predict(atype: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -121,8 +124,15 @@ def test_direct_sum_ownership_and_periodic_virial() -> None:
             GraphInputs(
                 dataclasses.replace(graph, n_node=n_node, n_local=n_local), types
             ),
-            topologies=model.atomic_model.build_topologies(
-                positions, n_node, box, atype=types
+            topologies=build_topologies(
+                model.atomic_model.required_topologies(),
+                positions,
+                n_node,
+                box,
+                atype=types,
+                topology_params=model.atomic_model.topology_params()
+                if box is not None
+                else None,
             ),
             do_atomic_virial=True,
         )
@@ -330,8 +340,12 @@ def test_compiled_long_range_partial_derivatives() -> None:
         graph, types, index = build_batch_graph(
             model, "dense", positions, atype[:size], None, None
         )
-        topology = learned.build_topologies(
-            positions.reshape(-1, 3)[index], graph.n_node, None, atype=types
+        topology = build_topologies(
+            learned.required_topologies(),
+            positions.reshape(-1, 3)[index],
+            graph.n_node,
+            None,
+            atype=types,
         )
         conditions = (
             learned,

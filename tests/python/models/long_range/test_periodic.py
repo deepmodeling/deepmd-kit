@@ -18,16 +18,17 @@ from deepmd.dpmodel.long_range.reciprocal import (
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,
 )
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     K_GRID,
     PME_MESH,
+    build_fixed_k_grid,
+    build_k_grid,
 )
 from deepmd.execution.geometry.frames import (
     forward_graph,
-)
-from deepmd.execution.geometry.reciprocal import (
-    build_fixed_k_grid,
-    build_k_grid,
 )
 from deepmd.tensors.device import (
     default_device,
@@ -287,8 +288,12 @@ def test_periodic_decoupled_grid_ignores_kernel_drift(kernel: str) -> None:
         torch.tensor([6], dtype=torch.int64, device=default_device()),
         box_t,
     )
-    build = model.atomic_model.build_topologies
-    before = build(*grid_args, atype=atype_t.reshape(-1))["k_grid"]
+    before = build_topologies(
+        model.atomic_model.required_topologies(),
+        *grid_args,
+        atype=atype_t.reshape(-1),
+        topology_params=model.atomic_model.topology_params(),
+    )["k_grid"]
     energy_before = forward_graph(model, coord_t, atype_t, box=box_t)["energy"]
     # The parameter change is large enough to move a coupled grid.
     with torch.no_grad():
@@ -296,7 +301,12 @@ def test_periodic_decoupled_grid_ignores_kernel_drift(kernel: str) -> None:
             long_range.kernel.log_alpha.add_(1.0)
         else:
             long_range.kernel.log_width.sub_(1.0)
-    after = build(*grid_args, atype=atype_t.reshape(-1))["k_grid"]
+    after = build_topologies(
+        model.atomic_model.required_topologies(),
+        *grid_args,
+        atype=atype_t.reshape(-1),
+        topology_params=model.atomic_model.topology_params(),
+    )["k_grid"]
     torch.testing.assert_close(after.vec, before.vec)
     torch.testing.assert_close(after.mask, before.mask)
     out = forward_graph(model, coord_t, atype_t, box=box_t)

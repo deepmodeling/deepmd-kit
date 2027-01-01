@@ -34,6 +34,7 @@ from deepmd.dpmodel.neighbor.topology.all_pairs import (
 )
 from deepmd.dpmodel.neighbor.topology.reciprocal import (
     PME_MESH,
+    build_mesh_grid,
 )
 from deepmd.execution.kernels.matching.registration import (
     bind_operator,
@@ -288,9 +289,6 @@ def _mesh_reference(
     """
     from deepmd.dpmodel.long_range.reciprocal import (
         mesh_energy,
-    )
-    from deepmd.execution.geometry.reciprocal import (
-        build_mesh_grid,
     )
 
     def leaf(value: torch.Tensor) -> torch.Tensor:

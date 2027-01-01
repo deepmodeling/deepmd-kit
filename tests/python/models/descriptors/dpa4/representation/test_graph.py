@@ -148,6 +148,23 @@ def test_call_graph_matches_dense() -> None:
     assert (expected.flatten(0, 1) - isolated).abs().max() > 1e-6
 
 
+def test_dense_displacements_preserve_translation_in_mixed_precision() -> None:
+    """A large common offset cannot erase bonds before the FP32 projection."""
+    descriptor = message_sensitive_descriptor(make_descriptor(precision="float32"))
+    coord, atype, nlist = cluster()
+    # The coordinate grid remains exactly representable after translation.
+    coord = (coord * 2**20).round() / 2**20
+
+    def evaluate(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x.requires_grad_()
+        features = descriptor(x, atype, nlist)[0]
+        return features, torch.autograd.grad(features.sum(), x)[0]
+
+    reference = evaluate(coord)
+    assert reference[1].abs().max() > 0
+    torch.testing.assert_close(evaluate(coord + 2**25), reference, rtol=0, atol=0)
+
+
 def test_call_graph_excludes_both_directions() -> None:
     """An excluded pair has the same effect as removing both directed edges."""
     dd = message_sensitive_descriptor(make_descriptor())

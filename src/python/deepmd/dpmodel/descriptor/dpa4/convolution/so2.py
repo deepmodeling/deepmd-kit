@@ -32,6 +32,8 @@ from deepmd.dpmodel.descriptor.dpa4.convolution.attention import (
 )
 from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
     apply_edge_mask,
+    node_rows,
+    sum_to_nodes,
 )
 from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
     DynamicRadialDegreeMixer,
@@ -102,7 +104,6 @@ from deepmd.dpmodel.options.descriptor.dpa4 import (
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
-    xp_add_at,
     xp_asarray_nodetach,
     xp_einsum,
     xp_matmul,
@@ -996,12 +997,9 @@ class SO2Convolution(Module):
         )
 
         # === Step 3. Destination reduction and degree normalization ===
-        out = xp.zeros(
-            x.shape,
-            dtype=compute_dtype,
-            device=x.device,
+        out = sum_to_nodes(
+            weighted, edge_cache.dst, x.shape[0], edge_cache.accumulation_dtype
         )
-        out = xp_add_at(out, edge_cache.dst, weighted)
         out = out * xp.astype(edge_cache.inv_sqrt_deg, compute_dtype, copy=False)
         return xp.astype(out, get_xp_precision(xp, self.precision), copy=False)
 
@@ -1029,7 +1027,6 @@ class SO2Convolution(Module):
                 return result
         x_l0_node = x[:, 0, :]
         xp = array_api_compat.array_namespace(x)
-        device = x.device
         dst = edge_cache.dst
         n_node = x.shape[0]
         compute_dtype = get_xp_precision(xp, self.compute_precision)
@@ -1074,18 +1071,9 @@ class SO2Convolution(Module):
         weighted_value = value_heads * xp.reshape(
             attn_alpha, (n_edge, 1, self.attn_n_focus, self.n_atten_head, 1)
         )  # (E, D, Fa, H, Ch)
-        out_heads = xp.zeros(
-            (
-                n_node,
-                self.ebed_dim_full,
-                self.attn_n_focus,
-                self.n_atten_head,
-                self.head_dim,
-            ),
-            dtype=compute_dtype,
-            device=device,
+        out_heads = sum_to_nodes(
+            weighted_value, dst, n_node, edge_cache.accumulation_dtype
         )  # (N, D, Fa, H, Ch)
-        out_heads = xp_add_at(out_heads, dst, weighted_value)
 
         # === Step 6. Output-side head gate ===
         out_heads = out_heads * xp.reshape(
@@ -1155,11 +1143,11 @@ class SO2Convolution(Module):
         # === Step 1. Query-key logits on the edges ===
         q_node, k_node = self.attention_qk(x_l0_node)  # (N, Fa, Ca) each
         q_edge = xp.reshape(
-            xp.take(q_node, dst, axis=0),
+            node_rows(q_node, dst, edge_cache.accumulation_dtype),
             (n_edge, self.attn_n_focus, self.n_atten_head, self.head_dim),
         )  # (E, Fa, H, Ch), Ca = H * Ch
         k_edge = xp.reshape(
-            xp.take(k_node, src, axis=0),
+            node_rows(k_node, src, edge_cache.accumulation_dtype),
             (n_edge, self.attn_n_focus, self.n_atten_head, self.head_dim),
         )  # (E, Fa, H, Ch)
         attn_logits = xp.sum(q_edge * k_edge, axis=-1) * (
@@ -1222,6 +1210,7 @@ class SO2Convolution(Module):
                 xp, self.adamw_attn_z_bias_raw[...], device=device
             ),
             eps=self.eps,
+            accumulation_dtype=edge_cache.accumulation_dtype,
         )
 
     def attention_head_gate(self, x_l0_node: Array) -> Array:
@@ -1328,7 +1317,7 @@ class SO2Convolution(Module):
         """Build a Cartesian product or per-degree radial scaling in the global basis."""
         xp = array_api_compat.array_namespace(x)
         n_edge = edge_cache.src.shape[0]
-        x_src = xp.take(x, edge_cache.src, axis=0)
+        x_src = node_rows(x, edge_cache.src, edge_cache.accumulation_dtype)
         rad_feat = radial_feat
         if self.radial_hidden_proj is not None:
             rad_feat = self.radial_hidden_proj(radial_feat)
@@ -1517,7 +1506,6 @@ class SO2Convolution(Module):
             result = conv.rotate_to_local(self, x, edge_cache)
             if result is not None:
                 return result
-        xp = array_api_compat.array_namespace(x)
         D_full = edge_cache.D_full
         D_m_prime = project_wigner(
             D_full,
@@ -1527,14 +1515,15 @@ class SO2Convolution(Module):
             self.mmax,
             axis=1,
         )
-        x_src = xp.take(x, edge_cache.src, axis=0)  # (E, D, C_wide)
+        dtype = edge_cache.accumulation_dtype
+        x_src = node_rows(x, edge_cache.src, dtype)  # (E, D, C_wide)
         destination = destination_operand(self, edge_cache)
         if destination is not None:
-            x_src = x_src + xp.take(destination, edge_cache.dst, axis=0)
+            x_src = x_src + node_rows(destination, edge_cache.dst, dtype)
         x_local = xp_matmul(D_m_prime, x_src)  # (E, D_m, C_wide)
         x_dst_local: Array | None = None
         if self.node_wise_grid_product is not None:
-            x_dst = xp.take(x, edge_cache.dst, axis=0)  # (E, D, C_wide)
+            x_dst = node_rows(x, edge_cache.dst, dtype)  # (E, D, C_wide)
             x_dst_local = xp_matmul(D_m_prime, x_dst)  # (E, D_m, C_wide)
         return x_local, x_dst_local
 

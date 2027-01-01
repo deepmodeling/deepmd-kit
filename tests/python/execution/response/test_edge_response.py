@@ -20,11 +20,11 @@ from deepmd.dpmodel.neighbor.local.graph import (
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     build_pair_graph,
 )
+from deepmd.dpmodel.neighbor.topology.reciprocal import (
+    build_mesh_grid,
+)
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
-)
-from deepmd.execution.geometry.reciprocal import (
-    build_mesh_grid,
 )
 from deepmd.execution.kernels.device.nv.graph.triton_force import (
     FORCE_ASSEMBLY_TRITON_AVAILABLE,

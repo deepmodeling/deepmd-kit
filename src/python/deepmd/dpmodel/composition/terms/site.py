@@ -85,9 +85,6 @@ from deepmd.dpmodel.stats.samples import (
     StatSampler,
     map_stat_sampler,
 )
-from deepmd.execution.geometry.topology import (
-    build_topologies,
-)
 from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
@@ -495,33 +492,6 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
                 "`pair_exclude_types` is not supported with a long-range module "
                 "that serves periodic systems. The reciprocal-space sum is global."
             )
-
-    def build_topologies(
-        self,
-        coord: Any,
-        n_node: Any,
-        box: Any,
-        *,
-        atype: Any,
-        node_mask: Any = None,
-    ) -> dict[str, Any]:
-        """Build the declared topologies of a batch for the graph lower.
-
-        Without cells the model's pair exclusions apply to the active pairs.
-        With cells the same keys hold masked pairs and reciprocal grids built
-        from the current model parameters. A cell-free batch never needs the
-        grid parameters, even before a fixed grid has been sized.
-        """
-        return build_topologies(
-            self.required_topologies(),
-            coord,
-            n_node,
-            box,
-            node_mask,
-            atype=atype,
-            pair_excl=self.pair_excl,
-            topology_params=self.topology_params() if box is not None else None,
-        )
 
     def supports_native_spin(self) -> bool:
         """Whether this model consumes a spin vector per atom."""

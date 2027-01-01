@@ -55,6 +55,9 @@ from deepmd.dpmodel.neighbor.local.sites import (
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_indices,
 )
+from deepmd.dpmodel.neighbor.topology.geometry import (
+    build_topologies,
+)
 from deepmd.execution.geometry.csr import (
     attach_edge_csr,
 )
@@ -304,14 +307,18 @@ class BatchGraph(NamedTuple):
         self, atomic: torch.nn.Module, coord: torch.Tensor, box: torch.Tensor | None
     ) -> dict[str, "Topology"]:
         """Build any additional neighborhoods on the same compact node axis."""
-        if not atomic.required_topologies():
+        names = atomic.required_topologies()
+        if not names:
             return {}
         positions = self.nodes(coord.detach().reshape(-1, 3))
-        return atomic.build_topologies(
+        return build_topologies(
+            names,
             positions,
             self.graph.n_node,
             None if box is None else box.reshape(self.graph.n_node.shape[0], 9),
             atype=self.atype,
+            pair_excl=atomic.pair_excl,
+            topology_params=atomic.topology_params() if box is not None else None,
         )
 
 
