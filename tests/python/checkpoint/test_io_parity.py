@@ -96,7 +96,7 @@ def test_reopened_predictions(tmp_path: Path, case: str) -> None:
     checkpoint.write(path, model)
     stored = checkpoint.read(path)
     torch.testing.assert_close(
-        stored.restore().state_dict(), model.state_dict(), rtol=0, atol=0
+        stored.restore().cpu().state_dict(), model.state_dict(), rtol=0, atol=0
     )
     assert stored.definition == model.definition
     with infer.open_session(stored, device="cpu") as session:

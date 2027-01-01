@@ -33,14 +33,19 @@ def test_borrowed_state_identity_tracks_parameter_updates(tmp_path: Path) -> Non
     from deepmd import (
         checkpoint,
     )
+    from deepmd.device import (
+        resolve_device,
+    )
 
     path = tmp_path / "copied.pt"
     path.write_bytes(HYBRID.read_bytes())
-    model = checkpoint.read(HYBRID).restore().eval()
+    device = resolve_device()
+    model = checkpoint.read(HYBRID).restore().to(device).eval()
     with (
         infer.open_session(path, device="cpu") as copied,
-        infer.open_session(model, device="cpu") as live,
+        infer.open_session(model, device=device) as live,
     ):
+        assert live.borrowed and not copied.borrowed
         path.unlink()
         digest = copied.state_digest()
         assert live.state_digest() == digest
