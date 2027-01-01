@@ -30,7 +30,6 @@ from deepmd.train.reporting.selection import (
 
 from ...cases.training.checkpoint_guard import (
     checkpoint_trainer,
-    record_recovered_gradients,
     validate_candidate,
 )
 from .ddp_launcher import (
@@ -65,34 +64,28 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
         else:
             validate_candidate(trainer, validator, step=step, metric=0.5, ema=ema)
 
-    # Rank 0 has no accumulated norm at all. It must still join
-    # the preflight and see rank 1's historical failure before
-    # any checkpoint state collection (in particular ZeRO).
-    if rank == 1:
-        record_recovered_gradients(trainer)
+    # A bad EMA shadow on the writer must abort publication on all ranks.
+    shadow = next(iter(trainer.model_ema.shadow_params.values()))
+    if rank == 0:
+        shadow.fill_(float("nan"))
     with (
-        patch.object(
-            trainer.checkpoints,
-            "collect",
-            wraps=trainer.checkpoints.collect,
-        ) as collect,
-        patch("torch.save", wraps=torch.save) as serialize,
-        pytest.raises(RuntimeError, match="Non-finite gradient norm"),
+        patch("deepmd.train.progress.checkpoint.write_snapshot") as serialize,
+        pytest.raises(
+            RuntimeError, match="Non-finite" if rank == 0 else "checkpoint publication"
+        ),
     ):
         save(1)
-    collect.assert_not_called()
+    shadow.fill_(2.0)
     serialize.assert_not_called()
     if boundary != "regular":
         assert validator.state_store == old_state
         assert not validator.topk_records
     assert not list(path.glob("*.pt"))
 
-    # A finite interval still saves normally. Materialize Adam
-    # state so live saves exercise actual ZeRO consolidation.
+    # Materialize Adam state so live saves exercise actual ZeRO consolidation.
     for parameter in trainer.wrapper.parameters():
         parameter.grad = torch.ones_like(parameter)
     trainer.optimizer.step()
-    trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))
     with patch.object(
         trainer.checkpoints,
         "collect",
@@ -160,7 +153,7 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
 @pytest.mark.skipif(
     not dist.is_available() or not dist.is_gloo_available(), reason="Gloo is required"
 )
-def test_rank_local_failure_precedes_zero_checkpoint_collectives(
+def test_distributed_checkpoint_publication_and_rollback(
     tmp_path: Path,
 ) -> None:
     spawn_two_ranks(_distributed_checkpoint_worker, tmp_path, timeout=20)

@@ -44,7 +44,7 @@ class TrainingAmpPolicy:
         self.cutoff_step = 0
         self.dtype: torch.dtype | None = None
         self.scaler: torch.amp.GradScaler | None = None
-        self._amplifies_gradients = False
+        self.amplifies_gradients = False
         self._status: torch.Tensor | None = None
         self._skip: torch.Tensor | None = None
         self._decision_ready: torch.cuda.Event | None = None
@@ -84,7 +84,7 @@ class TrainingAmpPolicy:
         if state is not None and self.scaler is not None:
             scale = self._bounded_scale(state["scale"])
             self.scaler.load_state_dict({**state, "scale": scale})
-            self._amplifies_gradients = scale < 1.0
+            self.amplifies_gradients = scale < 1.0
 
     def device_scale(self) -> torch.Tensor:
         """Read the scale after GradScaler has initialized it on the loss device."""
@@ -113,7 +113,7 @@ class TrainingAmpPolicy:
             )
         # The AMP kernel checks inputs before multiplying by the reciprocal.
         # Only a scale below one can overflow an otherwise finite gradient.
-        if self._amplifies_gradients and groups:
+        if self.amplifies_gradients and groups:
             peaks = [
                 peak
                 for gradients in groups.values()
@@ -155,7 +155,7 @@ class TrainingAmpPolicy:
         assert self._decision_ready is not None and self._status is not None
         self._decision_ready.synchronize()
         skip, scale = self._status.tolist()
-        self._amplifies_gradients = self._bounded_scale(scale) < 1.0
+        self.amplifies_gradients = self._bounded_scale(scale) < 1.0
         return not skip
 
     @staticmethod

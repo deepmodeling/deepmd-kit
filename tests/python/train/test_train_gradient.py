@@ -2,6 +2,9 @@
 """Gradient clipping and nonfinite gradient diagnostics."""
 
 import unittest
+from decimal import (
+    Decimal,
+)
 from unittest.mock import (
     patch,
 )
@@ -12,13 +15,15 @@ import torch
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
+from deepmd.execution.runtime.env import (
+    DEVICE,
+)
 from deepmd.train.parallel import (
     GradientReduction,
 )
 from deepmd.train.update.gradient import (
-    NonFiniteGradGuard,
     clip_grad_norm_,
-    grad_norm_and_scale,
+    prepare_gradient_scale_,
 )
 
 
@@ -39,6 +44,29 @@ def test_failed_gradient_reduction_stops_before_update() -> None:
         reducer.average([1], {})
     assert parameter.grad is gradient
     torch.testing.assert_close(gradient, torch.ones_like(gradient))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "magnitude", "limit"),
+    [
+        (torch.float16, 65000.0, 1e-3),
+        (torch.float32, 1e38, 1e-8),
+        (torch.float64, 1e308, 1e-16),
+    ],
+)
+def test_clipping_with_unrepresentable_multiplier(
+    dtype: torch.dtype, magnitude: float, limit: float
+) -> None:
+    """The clipped components fit even when the multiplier rounds to zero."""
+    p = torch.nn.Parameter(torch.empty(2, dtype=dtype, device=DEVICE))
+    p.grad = p.new_tensor([magnitude, -magnitude])
+    clip_grad_norm_([p], limit)
+    # Round the analytical component only once at the target precision.
+    value = Decimal.from_float(magnitude)
+    norm = Decimal(2).sqrt() * value
+    component = float(Decimal.from_float(limit) * value / (norm + Decimal("1e-6")))
+    expected = p.new_tensor([component, -component])
+    torch.testing.assert_close(p.grad, expected, atol=0, rtol=torch.finfo(dtype).eps)
 
 
 class TestClipGradNorm(unittest.TestCase):
@@ -74,7 +102,7 @@ class TestClipGradNorm(unittest.TestCase):
             (128,), 1.0e19, dtype=torch.float32, device="cpu", requires_grad=True
         )
 
-        norm, coef = grad_norm_and_scale([p], max_norm=2.0)
+        norm, coef = prepare_gradient_scale_([p], max_norm=2.0)
         self.assertFalse(norm.requires_grad or coef.requires_grad)
         total_norm = clip_grad_norm_([p], max_norm=2.0)
         self.assertFalse(total_norm.requires_grad)
@@ -107,7 +135,7 @@ class TestClipGradNorm(unittest.TestCase):
             for active in (params[-2:], params):
                 grads = [p.grad.double() for p in active]
                 expected = torch.linalg.vector_norm(torch.cat(grads))
-                norm, coef = grad_norm_and_scale(active, 2.0)
+                norm, coef = prepare_gradient_scale_(active, 2.0)
                 torch.testing.assert_close(norm, expected, rtol=1e-12, atol=0)
                 torch.testing.assert_close(
                     coef, (2.0 / (expected + 1e-6)).clamp_max(1), rtol=1e-12, atol=0
@@ -115,81 +143,39 @@ class TestClipGradNorm(unittest.TestCase):
                 for p, grad in zip(active, grads, strict=True):
                     torch.testing.assert_close(p.grad.double(), grad, rtol=0, atol=0)
                 torch.testing.assert_close(
-                    grad_norm_and_scale(active, 2.0)[0], norm, rtol=0, atol=0
+                    prepare_gradient_scale_(active, 2.0)[0], norm, rtol=0, atol=0
                 )
         for value in (float("inf"), float("nan")):
             params[1].grad[0] = value
-            norm, _ = grad_norm_and_scale(params, 2.0)
-            torch.testing.assert_close(norm, norm.new_tensor(value), equal_nan=True)
+            with self.assertRaisesRegex(FloatingPointError, "Non-finite gradient norm"):
+                prepare_gradient_scale_(params, 2.0)
 
         double = torch.nn.Parameter(torch.empty(2, dtype=torch.float64, device="cuda"))
         double.grad = double.new_tensor([3e200, 4e200])
-        norm, _ = grad_norm_and_scale([double], 2.0)
+        norm, _ = prepare_gradient_scale_([double], 2.0)
         torch.testing.assert_close(norm, double.new_tensor(5e200))
 
-    def test_nonfinite_grad_is_deferred_to_guard(self) -> None:
-        for grad_value in (float("nan"), float("inf")):
-            with self.subTest(grad_value=grad_value):
-                p = torch.nn.Parameter(torch.zeros(4, device="cpu"))
-                p.grad = torch.full((4,), grad_value, device="cpu")
+    def test_remote_overflow_stops_clipping(self) -> None:
+        p = torch.nn.Parameter(torch.ones(4, device="cpu"))
+        p.grad = torch.ones_like(p)
 
-                total_norm = clip_grad_norm_([p], max_norm=1.0)
-
-                self.assertFalse(torch.isfinite(total_norm))
-                guard = NonFiniteGradGuard()
-                guard.update(total_norm)
-                with self.assertRaisesRegex(RuntimeError, r"layer\.weight: max_abs="):
-                    guard.raise_if_nonfinite(lambda: [("layer.weight", p)])
-
-
-class TestNonFiniteGradGuard(unittest.TestCase):
-    @staticmethod
-    def _named(grad_value: float):
-        p = torch.nn.Parameter(torch.zeros(2, device="cpu"))
-        p.grad = torch.full((2,), grad_value, device="cpu")
-        return lambda: [("layer.weight", p)]
-
-    def test_empty_and_finite_intervals(self) -> None:
-        guard = NonFiniteGradGuard()
-        guard.raise_if_nonfinite(self._named(1.0))
-        guard.update(torch.tensor(1.0, device="cpu"))
-        guard.update(torch.tensor(3.0, device="cpu"))
-        guard.raise_if_nonfinite(self._named(1.0))
-
-    def test_remote_failure_is_agreed_before_diagnostics(self) -> None:
-        # Even a rank with no local update must join the agreement before
-        # inspecting its own gradients or entering checkpoint collectives.
-        guard = NonFiniteGradGuard()
-        events = []
-
-        def agree(gathered, local_flag):
-            self.assertFalse(local_flag)
-            events.append("agree")
-            gathered[:] = [False, True]
-
-        def named_parameters():
-            events.append("diagnostics")
-            return self._named(1.0)()
+        def remote_failure(flag: torch.Tensor, op: torch.distributed.ReduceOp) -> None:
+            self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+            self.assertFalse(flag.any())
+            flag[0] = True
 
         with (
-            patch("deepmd.train.update.gradient.dist.get_world_size", return_value=2),
-            patch(
-                "deepmd.train.update.gradient.dist.all_gather_object",
-                side_effect=agree,
-            ),
-            self.assertRaisesRegex(RuntimeError, "Non-finite gradient norm"),
+            patch.object(torch.distributed, "all_reduce", side_effect=remote_failure),
+            self.assertRaisesRegex(FloatingPointError, "Non-finite gradient norm"),
         ):
-            guard.raise_if_nonfinite(named_parameters, synchronize=True)
-        self.assertEqual(events, ["agree", "diagnostics"])
+            clip_grad_norm_([p], max_norm=1.0, synchronize=True)
+        torch.testing.assert_close(p.grad, torch.ones_like(p))
 
-    def test_reports_reduction_overflow(self) -> None:
-        # The norm was flagged non-finite, yet every individual gradient is
-        # currently finite, so the message reports the deferred diagnostic state.
-        guard = NonFiniteGradGuard()
-        guard.update(torch.tensor(float("inf"), device="cpu"))
-        with self.assertRaisesRegex(RuntimeError, "checkpoint interval"):
-            guard.raise_if_nonfinite(self._named(1.0e25))
-
-        # A later finite interval starts with a clear flag.
-        guard.update(torch.tensor(1.0, device="cpu"))
-        guard.raise_if_nonfinite(self._named(1.0))
+    def test_unrepresentable_norm_preserves_gradients(self) -> None:
+        p = torch.nn.Parameter(torch.zeros(4, dtype=torch.float64, device="cpu"))
+        for value in (float("nan"), float("inf"), 1e308):
+            original = torch.full_like(p, value)
+            p.grad = original.clone()
+            with self.assertRaisesRegex(FloatingPointError, "Non-finite gradient norm"):
+                clip_grad_norm_([p], max_norm=1.0)
+            torch.testing.assert_close(p.grad, original, equal_nan=True, rtol=0, atol=0)

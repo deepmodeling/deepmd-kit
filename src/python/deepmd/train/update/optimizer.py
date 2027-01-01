@@ -241,6 +241,9 @@ class OptimizerPlan:
             and not self.selected_rows
             and device.type == "cuda"
             and gradient_max_norm > 0
+            # Only lower-precision gradients have a squared range covered
+            # by FP64, so a non-finite scaled norm identifies AMP overflow.
+            and all(p.dtype != torch.float64 for p in params if p.requires_grad)
         ):
             return optimizer, local
         return optimizer, None

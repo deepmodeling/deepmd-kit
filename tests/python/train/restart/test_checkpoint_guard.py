@@ -48,7 +48,6 @@ from deepmd.train.reporting.selection import (
 
 from ....cases.training.checkpoint_guard import (
     checkpoint_trainer,
-    record_recovered_gradients,
     validate_candidate,
 )
 
@@ -150,7 +149,7 @@ def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("ema", [False, True])
-def test_best_checkpoint_rejects_prior_nan_without_publication(
+def test_best_checkpoint_rejects_nonfinite_ema_without_publication(
     ema: bool, tmp_path: Path, trainer: Trainer
 ) -> None:
     validator = trainer.ema_full_validator if ema else trainer.full_validator
@@ -158,20 +157,14 @@ def test_best_checkpoint_rejects_prior_nan_without_publication(
     old_bytes = old_path.read_bytes()
     old_records = list(validator.topk_records)
     old_state = deepcopy(validator.state_store)
-    record_recovered_gradients(trainer)
+    next(iter(trainer.model_ema.shadow_params.values())).fill_(float("nan"))
 
     with (
-        patch.object(
-            trainer.checkpoints,
-            "collect",
-            wraps=trainer.checkpoints.collect,
-        ) as collect,
-        patch("torch.save", wraps=torch.save) as serialize,
-        pytest.raises(RuntimeError, match="Non-finite gradient norm"),
+        patch("deepmd.train.progress.checkpoint.write_snapshot") as serialize,
+        pytest.raises(RuntimeError, match="Non-finite weight or optimizer state"),
     ):
         validate_candidate(trainer, validator, step=2, metric=1.0, ema=ema)
 
-    collect.assert_not_called()
     serialize.assert_not_called()
     assert validator.topk_records == old_records
     assert validator.state_store == old_state
@@ -238,7 +231,6 @@ def test_finite_best_checkpoints_store_live_and_averaged_weights(
     validators = (trainer.full_validator, trainer.ema_full_validator)
     for step, metric in ((1, 2.0), (2, 1.0)):
         for ema, validator in enumerate(validators):
-            trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))
             path = validate_candidate(
                 trainer, validator, step=step, metric=metric, ema=bool(ema)
             )
@@ -262,7 +254,7 @@ def test_finite_best_checkpoints_store_live_and_averaged_weights(
     ("ema", "no_save_reason"),
     [(True, "not_selected"), (False, "save_best_false"), (False, "not_due")],
 )
-def test_validation_without_save_keeps_accumulated_failure(
+def test_validation_without_save_avoids_checkpoint_collection(
     ema: bool, no_save_reason: str, trainer: Trainer
 ) -> None:
     validator = trainer.ema_full_validator if ema else trainer.full_validator
@@ -271,34 +263,10 @@ def test_validation_without_save_keeps_accumulated_failure(
         validate_candidate(trainer, validator, step=1, metric=1.0, ema=ema)
     elif no_save_reason == "not_due":
         validator.validation_freq = 3
-    record_recovered_gradients(trainer)
-    path = validate_candidate(trainer, validator, step=2, metric=2.0, ema=ema)
+    with patch.object(trainer.checkpoints, "collect") as collect:
+        path = validate_candidate(trainer, validator, step=2, metric=2.0, ema=ema)
     assert path is None
-    with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
-        trainer.ensure_finite_gradients_for_checkpoint()
-
-
-def test_regular_checkpoint_checks_once_for_live_and_ema(trainer: Trainer) -> None:
-    trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))
-    with patch.object(
-        trainer.nonfinite_grad_guard,
-        "raise_if_nonfinite",
-        wraps=trainer.nonfinite_grad_guard.raise_if_nonfinite,
-    ) as check:
-        trainer.save_checkpoint(1)
-    check.assert_called_once()
-    assert trainer.ckpt_store.path_for(1).is_file()
-    assert trainer.ema_ckpt_store.path_for(1).is_file()
-
-    record_recovered_gradients(trainer)
-    with (
-        patch.object(trainer.checkpoints, "collect") as collect,
-        pytest.raises(RuntimeError, match="Non-finite gradient norm"),
-    ):
-        trainer.save_checkpoint(2)
     collect.assert_not_called()
-    assert not trainer.ckpt_store.path_for(2).exists()
-    assert not trainer.ema_ckpt_store.path_for(2).exists()
 
 
 def test_corrupt_staged_snapshot_keeps_previous_checkpoint(
@@ -412,13 +380,3 @@ def test_checkpoint_rejects_nonfinite_update(trainer: Trainer) -> None:
             trainer.save_checkpoint(1)
         assert not trainer.ckpt_store.path_for(1).exists()
         value.zero_()
-
-
-def test_best_live_checkpoint_rejects_nonfinite_ema(trainer: Trainer) -> None:
-    """The best live checkpoint also carries the shadows needed for restart."""
-    validator = trainer.full_validator
-    next(iter(trainer.model_ema.shadow_params.values())).fill_(float("nan"))
-    with pytest.raises(RuntimeError, match="Non-finite"):
-        validate_candidate(trainer, validator, step=1, metric=1.0)
-    assert not validator.topk_records
-    assert not list(validator.store.directory.glob("*.pt"))

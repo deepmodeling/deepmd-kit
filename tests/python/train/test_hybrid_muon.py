@@ -25,7 +25,7 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.train.update.gradient import (
-    grad_norm_and_scale,
+    prepare_gradient_scale_,
 )
 from deepmd.train.update.hybrid_muon import (
     HybridMuonOptimizer,
@@ -224,7 +224,7 @@ def test_half_gradient_clipping_preserves_small_multiplier() -> None:
     for param in (p, matrix):
         param.grad = torch.full_like(param, 49984)
     opt = HybridMuonOptimizer([p, matrix], lr=_LR)
-    _, scale = grad_norm_and_scale([p, matrix], 1e-3)
+    _, scale = prepare_gradient_scale_([p, matrix], 1e-3)
     opt.set_next_grad_scale(scale)
     opt.step()
     torch.testing.assert_close(p, torch.full_like(p, -_LR))

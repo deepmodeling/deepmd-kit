@@ -326,4 +326,16 @@ def test_fp16_skip_and_resume(
     )
     assert tuned["grad_scaler"] is None and tuned["scheduler_step"] == 2
     resumed.close()
+
+    # The scaled gradient fits in FP32, but its unscaled value does not.
+    # Combining unscaling and clipping would silently hide the overflow.
+    state = trainer.training_amp.scaler.state_dict() | {"scale": 0.5}
+    trainer.training_amp.restore(state)
+    with (
+        next(iter(saved)).register_hook(lambda g: torch.full_like(g, 2e38)),
+        pytest.raises(FloatingPointError, match="after FP16 unscaling"),
+    ):
+        trainer.train_step(task, 2)
+    assert trainer.scheduler.last_epoch == 1
+    assert trainer.training_amp.scaler.state_dict() == state
     trainer.close()

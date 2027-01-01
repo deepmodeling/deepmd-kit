@@ -1,28 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Numerical safeguards around the gradient of a training step.
-
-Three hazards are handled here, all of which have to be addressed without
-slowing the step down.
-
-A gradient that is large but still representable can overflow the sum of
-squares of a naive L2 reduction, so a finite gradient would be reported as
-infinite and clipped as if training had diverged. FP64 covers the squared range of
-lower-precision gradients. FP64 inputs also need magnitude scaling.
-
-A gradient that is genuinely non-finite must stop the run before it reaches
-a checkpoint, but reading that condition back on every step would serialize
-the host against the device. The condition is therefore accumulated on
-device and read only at a checkpoint boundary.
-
-Gradients of different parameters that share memory take every in-place update,
-such as the scaling of clipping, more than once. Copying one gradient of every
-such pair before it is accumulated separates them.
-"""
+"""Stable gradient norms and clipping before optimizer updates."""
 
 from __future__ import (
     annotations,
 )
 
+import math
 from typing import (
     TYPE_CHECKING,
 )
@@ -36,21 +19,15 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.kernels.train import (
     dense_cuda,
 )
-from deepmd.train.parallel import (
-    gradient_peak,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Iterable,
     )
 
 __all__ = [
-    "NonFiniteGradGuard",
     "clip_grad_norm_",
-    "grad_norm_and_scale",
-    "raise_nonfinite_gradient_norm",
+    "prepare_gradient_scale_",
     "register_gradient_clone_hooks",
 ]
 
@@ -86,42 +63,94 @@ def _total_norm(grads: list[torch.Tensor]) -> torch.Tensor:
 
 
 @torch.no_grad()
-def grad_norm_and_scale(
+def _clipping_scale(
+    grads: list[torch.Tensor],
+    max_norm: float,
+    *,
+    smallest_normal: float,
+    synchronize: bool,
+    loss_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    norm = _total_norm(grads)
+    if loss_scale is not None:
+        norm = norm / loss_scale
+    # An unrepresentable norm must stop the update before clipping hides
+    # the failure behind a zero gradient. Replicas already hold the same
+    # averaged gradient, so only the decisions need a collective.
+    invalid = ~torch.isfinite(norm)
+    scale = None
+    if max_norm > 0:
+        # Divide directly. Computing the reciprocal first can underflow
+        # even when the ratio is close to one.
+        scale = torch.div(max_norm, norm + 1e-6).clamp_max_(1.0)
+        if loss_scale is not None:
+            scale = scale / loss_scale
+        flags = torch.stack((invalid, scale < smallest_normal))
+    else:
+        flags = invalid.view(1)
+    if synchronize:
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+    decision = flags.tolist()
+    if decision[0]:
+        if loss_scale is not None:
+            # Only the scaled backward admits a recoverable overflow.
+            return norm, None
+        raise FloatingPointError("Non-finite gradient norm before optimizer update")
+    if scale is not None and decision[1]:
+        # A subnormal multiplier can round to zero in the consuming kernel
+        # even when the product is representable. Split it before division
+        # so that the ratio itself need not be representable even in FP64.
+        factor = math.sqrt(max_norm) / (norm + 1e-6).sqrt()
+        if loss_scale is not None:
+            factor = factor / loss_scale.double().sqrt()
+        for grad in grads:
+            grad.copy_((grad.double() * factor).mul_(factor))
+        scale = None
+    return norm, scale
+
+
+def prepare_gradient_scale_(
     parameters: Iterable[torch.nn.Parameter],
     max_norm: float,
     *,
     loss_scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute the global L2 norm and its clipping multiplier without modifying gradients.
+    synchronize: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return the unscaled L2 norm and any multiplier deferred to HybridMuon.
 
-    The stable reduction squares ordinary CUDA gradients in FP64 and normalizes
-    FP64 inputs by their largest magnitude. Empty inputs return CPU scalars.
-    For scaled FP32 gradients the FP64 sum covers the entire squared range.
-    The optional loss scale divides the norm and the final multiplier once.
+    The optimizer multiplies in FP32. Smaller factors are applied to the
+    gradients in place before entering the optimizer.
     """
     grads = [p.grad for p in parameters if p.grad is not None and p.grad.numel()]
     if loss_scale is not None and not grads:
         raise RuntimeError("FP16 loss scaling requires at least one nonempty gradient")
-    norm = _total_norm(grads)
-    if loss_scale is not None:
-        norm = norm / loss_scale
-    coefficient = (max_norm / (norm + 1e-6)).clamp_max_(1.0)
-    return norm, coefficient if loss_scale is None else coefficient / loss_scale
+    return _clipping_scale(
+        grads,
+        max_norm,
+        smallest_normal=torch.finfo(torch.float32).tiny,
+        synchronize=synchronize,
+        loss_scale=loss_scale,
+    )
 
 
+@torch.no_grad()
 def clip_grad_norm_(
     parameters: Iterable[torch.nn.Parameter],
     max_norm: float,
+    *,
+    synchronize: bool = False,
 ) -> torch.Tensor:
-    """Clip gradients in place and return their global L2 norm before clipping.
-
-    The norm follows :func:`grad_norm_and_scale`. Non-finite values are reported
-    at checkpoint boundaries by :class:`NonFiniteGradGuard`.
-    """
-    params = [p for p in parameters if p.grad is not None and p.grad.numel()]
-    norm = _total_norm([p.grad for p in params])
-    if params:
-        torch.nn.utils.clip_grads_with_norm_(params, max_norm, norm)
+    """Check the global L2 norm and clip in place when the limit is positive."""
+    grads = [p.grad for p in parameters if p.grad is not None and p.grad.numel()]
+    dtypes = {g.dtype for g in grads} if max_norm > 0 else ()
+    norm, scale = _clipping_scale(
+        grads,
+        max_norm,
+        smallest_normal=max((torch.finfo(dtype).tiny for dtype in dtypes), default=0.0),
+        synchronize=synchronize,
+    )
+    if grads and scale is not None:
+        torch._foreach_mul_(grads, scale)
     return norm
 
 
@@ -143,106 +172,3 @@ def register_gradient_clone_hooks(parameters: Iterable[torch.nn.Parameter]) -> N
     """
     for parameter in {id(p): p for p in parameters if p.requires_grad}.values():
         parameter.register_hook(torch.clone)
-
-
-class NonFiniteGradGuard:
-    """
-    Detect non-finite gradient norms without a per-step host synchronization.
-
-    :meth:`update` accumulates the non-finite condition on device; the result is
-    read back only by :meth:`raise_if_nonfinite`. Calling the check before each
-    checkpoint keeps a diverged interval from being written while leaving the
-    training step free of host reads.
-    """
-
-    def __init__(self) -> None:
-        self._peak_norm: torch.Tensor | None = None
-
-    def update(self, total_norm: torch.Tensor) -> None:
-        """
-        Accumulate whether ``total_norm`` is non-finite.
-
-        Parameters
-        ----------
-        total_norm : torch.Tensor
-            The gradient norm returned by :func:`clip_grad_norm_`.
-        """
-        # Maximum propagates NaNs and cannot turn an infinite magnitude
-        # finite. Only a checkpoint needs the finiteness test.
-        peak = total_norm.detach().abs()
-        if self._peak_norm is not None:
-            peak = torch.maximum(self._peak_norm.to(peak.device), peak)
-        self._peak_norm = peak
-
-    @torch.no_grad()
-    def accumulate_local_max(self, parameters: Iterable[torch.nn.Parameter]) -> None:
-        """Accumulate the largest local magnitude without clipping or communication."""
-        peak = gradient_peak(parameters)
-        if peak is not None:
-            self.update(peak)
-
-    def raise_if_nonfinite(
-        self,
-        named_parameters: Callable[[], Iterable[tuple[str, torch.nn.Parameter]]],
-        *,
-        synchronize: bool = False,
-    ) -> None:
-        """
-        Raise if any norm accumulated since the previous call was non-finite.
-
-        On failure the current gradient state is reported via
-        :func:`raise_nonfinite_gradient_norm`.
-
-        Parameters
-        ----------
-        named_parameters : Callable[[], Iterable[tuple[str, torch.nn.Parameter]]]
-            Accessor for the model's named parameters, consulted only when raising.
-        synchronize : bool, optional
-            Agree on divergence across all ranks before raising or entering
-            checkpoint collectives. Every rank must participate when enabled.
-
-        Raises
-        ------
-        RuntimeError
-            If a non-finite gradient norm was recorded.
-        """
-        diverged = self._peak_norm is not None and not bool(
-            torch.isfinite(self._peak_norm)
-        )
-        if synchronize:
-            # Every rank must stop before any checkpoint collective, including
-            # ranks with empty shards or no local update in this interval.
-            gathered = [False] * dist.get_world_size()
-            dist.all_gather_object(gathered, diverged)
-            diverged = any(gathered)
-        self._peak_norm = None
-        if diverged:
-            raise_nonfinite_gradient_norm(named_parameters())
-
-
-def raise_nonfinite_gradient_norm(
-    named_parameters: Iterable[tuple[str, torch.nn.Parameter]],
-) -> None:
-    """Report non-finite entries in the gradients currently held on this rank.
-
-    The maximum magnitude detects invalid elements without squaring finite
-    values. Other ranks may have no local gradient.
-    """
-    bad_params = []
-    for name, param in named_parameters:
-        grad = param.grad
-        if grad is None or not grad.numel():
-            continue
-        peak = torch.linalg.vector_norm(grad.detach(), ord=float("inf"))
-        if not torch.isfinite(peak):
-            bad_params.append(f"  {name}: max_abs={peak}, shape={list(param.shape)}")
-    if bad_params:
-        detail = "The following parameters have non-finite gradients on this rank.\n"
-        detail += "\n".join(bad_params)
-    else:
-        detail = (
-            "No non-finite gradient was found for any parameter on this rank. "
-            "Check earlier steps in this checkpoint interval, other ranks and "
-            "the norm reduction."
-        )
-    raise RuntimeError(f"Non-finite gradient norm detected during training.\n{detail}")

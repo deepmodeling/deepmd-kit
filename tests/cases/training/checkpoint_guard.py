@@ -101,11 +101,3 @@ def publish_validation(
                 )
         report.commit()
         return report.result
-
-
-def record_recovered_gradients(trainer: Trainer) -> None:
-    """A later finite gradient must not hide the earlier failed training step."""
-    trainer.nonfinite_grad_guard.update(torch.tensor(float("nan"), device="cpu"))
-    for parameter in trainer.wrapper.parameters():
-        parameter.grad = torch.ones_like(parameter)
-    trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))

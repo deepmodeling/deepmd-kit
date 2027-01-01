@@ -1150,17 +1150,45 @@ def test_nonfinite_mae_rejected_before_update(water: dict, field: str) -> None:
     assert not list(Path().glob("*.pt"))
 
 
-def test_diverged_interval_is_not_checkpointed(water: dict) -> None:
-    """With display disabled the gradient guard must still reject a bad checkpoint."""
-    water["training"].update(gradient_max_norm=1.0, disp_training=False)
-    config, _ = resolve_training(water)
-    trainer = Trainer(config)
-    parameter = next(p for p in trainer.wrapper.parameters() if p.requires_grad)
-    with (
-        parameter.register_hook(lambda grad: torch.full_like(grad, math.inf)),
-        pytest.raises(RuntimeError, match="Non-finite gradient norm"),
-    ):
-        trainer.run()
+@pytest.mark.parametrize(
+    ("gradient", "clip", "precision", "failure"),
+    [
+        (math.inf, 0.0, "float32", "gradient norm"),
+        (1e308, 1.0, "float64", "gradient norm"),
+        (1e21, 0.0, "float32", "optimizer state"),
+    ],
+)
+def test_nonfinite_update_stops_before_ema(
+    water: dict, gradient: float, clip: float, precision: str, failure: str
+) -> None:
+    """Reject a bad norm before AdamW and a bad moment before advancing time."""
+    water["model"] = se_a_water_model()
+    for component in ("descriptor", "fitting_net"):
+        water["model"][component]["precision"] = precision
+    water["training"].update(
+        gradient_max_norm=clip, disp_training=False, enable_ema=True
+    )
+    water["optimizer"] = {"type": "AdamW", "weight_decay": 0.5}
+    with closing(Trainer(*resolve_training(water))) as trainer:
+        parameter = next(
+            p
+            for p in trainer.wrapper.parameters()
+            if p.requires_grad and p.numel() >= 4
+        )
+        before = parameter.detach().clone()
+        shadows = copy.deepcopy(trainer.model_ema.shadow_params)
+        with (
+            parameter.register_hook(lambda grad: torch.full_like(grad, gradient)),
+            pytest.raises(FloatingPointError, match=failure),
+        ):
+            trainer.run()
+        if failure == "gradient norm":
+            assert not trainer.optimizer.state
+            torch.testing.assert_close(parameter, before, rtol=0, atol=0)
+        assert trainer.scheduler.last_epoch == 0
+        torch.testing.assert_close(
+            trainer.model_ema.shadow_params, shadows, rtol=0, atol=0
+        )
     assert not list(Path().glob("*.pt"))
 
 

@@ -49,10 +49,17 @@ def _nonfinite_flags(weights: list[torch.Tensor]) -> list[torch.Tensor]:
     for value in weights:
         if value.numel() and value.is_floating_point():
             by_device.setdefault(value.device, []).append(value)
-    return [
-        ~torch.isfinite(torch.stack(torch._foreach_norm(group, float("inf")))).all()
-        for group in by_device.values()
-    ]
+    flags = []
+    for group in by_device.values():
+        # Non-capturable Adam keeps scalar clocks on the host. Their
+        # values already represent the maxima of their individual slots.
+        peaks = (
+            group
+            if all(v.ndim == 0 for v in group)
+            else torch._foreach_norm(group, float("inf"))
+        )
+        flags.append(~torch.isfinite(torch.stack(peaks)).all())
+    return flags
 
 
 @torch.no_grad()
@@ -62,8 +69,9 @@ def verify_local_update(
     kwargs: dict[str, Any],
     *,
     device: torch.device,
+    synchronize: bool,
 ) -> None:
-    """Reject invalid weights or moments before the ZeRO parameter broadcast.
+    """Reject invalid weights or moments before committing the optimizer step.
 
     This runs once per local optimizer step on every rank, including ranks
     with no active parameters. An optimizer owns all mutable state of a
@@ -82,11 +90,14 @@ def verify_local_update(
                 if isinstance(value, torch.Tensor)
             )
 
-    invalid = torch.zeros((), dtype=torch.uint8, device=device)
-    for flag in _nonfinite_flags(tensors):
-        invalid |= flag.to(device, non_blocking=True)
-    dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
-    if invalid:
+    flags = _nonfinite_flags(tensors)
+    if synchronize:
+        invalid = torch.zeros((), dtype=torch.uint8, device=device)
+        for flag in flags:
+            invalid |= flag.to(device, non_blocking=True)
+        dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
+        flags = [invalid]
+    if any(flags):
         raise FloatingPointError("Non-finite weight or optimizer state after update")
 
 

@@ -98,7 +98,6 @@ from deepmd.train.objective import (
 from deepmd.train.parallel import (
     GradientReduction,
     check_replicas,
-    gradient_peak,
 )
 from deepmd.train.prepare.bias import (
     change_model_out_bias_by_task,
@@ -191,9 +190,8 @@ from deepmd.train.update.ema import (
     ModelEMA,
 )
 from deepmd.train.update.gradient import (
-    NonFiniteGradGuard,
     clip_grad_norm_,
-    grad_norm_and_scale,
+    prepare_gradient_scale_,
 )
 from deepmd.train.update.learning_rate import (
     make_learning_rate_schedule,
@@ -736,7 +734,6 @@ class Trainer:
         """Plan the update before sharding and restore the successful-update clock."""
         training_params = self._training
         self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
-        self.nonfinite_grad_guard = NonFiniteGradGuard()
         self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
         trainable_tasks = tuple(
             key
@@ -824,13 +821,16 @@ class Trainer:
             gradient_max_norm=self.gradient_max_norm,
             device=env.DEVICE,
         )
-        if self.is_distributed:
-            # ZeRO broadcasts after the local optimizer returns. All ranks
-            # must verify their owned moments before that broadcast.
-            local = self.optimizer.optim if self.shard_optimizer else self.optimizer
-            local.register_step_post_hook(
-                partial(verify_local_update, device=env.DEVICE)
+        # A finite gradient can still overflow an optimizer moment. Validate
+        # owned state before ZeRO broadcasts and before advancing EMA or time.
+        local = self.optimizer.optim if self.shard_optimizer else self.optimizer
+        local.register_step_post_hook(
+            partial(
+                verify_local_update,
+                device=env.DEVICE,
+                synchronize=self.is_distributed,
             )
+        )
         if self.rank == 0 and env.DEVICE.type == "cuda":
             log_hessian_precision(
                 self.tasks,
@@ -1109,12 +1109,6 @@ class Trainer:
         self._task_rng = task_rng
         return local_progress, model_rng
 
-    def ensure_finite_gradients_for_checkpoint(self) -> None:
-        """Check the accumulated gradient norm on all ranks before publication."""
-        self.nonfinite_grad_guard.raise_if_nonfinite(
-            self.wrapper.named_parameters, synchronize=self.is_distributed
-        )
-
     def save_checkpoint(
         self,
         step: int,
@@ -1125,8 +1119,6 @@ class Trainer:
     ) -> PublishedCheckpoint | None:
         """Collect complete progress only for a selected online checkpoint."""
         save_online = periodic or (live is not None and live.path is not None)
-        if save_online or (averaged is not None and averaged.path is not None):
-            self.ensure_finite_gradients_for_checkpoint()
         if save_online and self.rank_metrics is not None:
             self.rank_metrics.collect(
                 self.tasks, self.metric_accumulator, self._run_on_chief
@@ -1183,46 +1175,42 @@ class Trainer:
         if not any(p.grad is not None for p in self._step_parameters):
             return False
         local = self._deferred_optimizer
-        fused = scaled and local is not None
+        # Below unit loss scale, finite gradients can overflow their storage
+        # dtype during unscaling. Clipping must not hide that failure.
+        fused = (
+            scaled and local is not None and not self.training_amp.amplifies_gradients
+        )
         if scaled and not fused:
             overflow = self.training_amp.unscale_(self._step_parameters)
             self.training_amp.record_overflow(overflow)
             if not self.training_amp.finish_update():
                 return False
-        norm = scale = skip = None
+        skip = None
         if local is not None:
-            norm, scale = grad_norm_and_scale(
+            norm, scale = prepare_gradient_scale_(
                 self._step_parameters,
                 self.gradient_max_norm,
                 loss_scale=self.training_amp.device_scale() if fused else None,
+                synchronize=self.is_distributed,
             )
             if fused:
-                # The fused optimizer consumes the combined scale in FP32.
-                overflow = ~torch.isfinite(norm) | ~torch.isfinite(scale.float())
-                skip = self.training_amp.record_overflow(overflow)
+                skip = self.training_amp.record_overflow(~torch.isfinite(norm))
             local.set_next_grad_scale(scale, skip)
-        elif self.gradient_max_norm > 0:
-            norm = clip_grad_norm_(self._step_parameters, self.gradient_max_norm)
-        if self._reduction is not None:
-            peak = gradient_peak(self._step_parameters) if norm is None else norm
-            if not torch.isfinite(peak):
-                raise FloatingPointError(
-                    "Non-finite averaged gradient or clipping norm"
-                )
+        else:
+            clip_grad_norm_(
+                self._step_parameters,
+                self.gradient_max_norm,
+                synchronize=self.is_distributed,
+            )
         try:
             self.optimizer.step()
         finally:
-            if scale is not None:
+            if local is not None:
                 local.set_next_grad_scale(None)
         if self.model_ema is not None:
             self.model_ema.update(skip)
         if fused and not self.training_amp.finish_update():
             return False
-        if self._reduction is None:
-            if norm is not None:
-                self.nonfinite_grad_guard.update(norm)
-            elif not scaled:
-                self.nonfinite_grad_guard.accumulate_local_max(self._step_parameters)
         self.scheduler.step()
         return True
 
