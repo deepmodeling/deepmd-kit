@@ -7,11 +7,11 @@ from typing import (
 
 import torch
 
-from deepmd.execution.geometry.hessian import (
-    assemble_hessian,
-)
 from deepmd.execution.programs.compat import (
     configure_inductor,
+)
+from deepmd.execution.response.curvature import (
+    assemble_hessian,
 )
 
 

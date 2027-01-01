@@ -32,7 +32,6 @@ from deepmd.dpmodel.neighbor.graph import (
     build_external_graph,
     build_neighbor_graph,
     build_neighbor_graph_ase,
-    compact_nodes,
     expand_node_values,
     frame_id_from_n_node,
     pack_molecules,
@@ -291,10 +290,18 @@ def assemble_bounded_graph(
         assert compact_ragged is not None
         graph, flat_types = compact_ragged(graph, atype)
         return graph, flat_types, None
+    if not identity_index and grid is None:
+        xp = array_api_compat.array_namespace(atype)
+        return graph, xp.reshape(atype, (-1,)), None
+    return _rectangular_nodes(graph, atype)
+
+
+def _rectangular_nodes(
+    graph: NeighborGraph, atype: Array
+) -> tuple[NeighborGraph, Array, Array]:
+    """Retain input slots so node indices are independent of the padding mask."""
     xp = array_api_compat.array_namespace(atype)
     flat_types = xp.reshape(atype, (-1,))
-    if not identity_index and grid is None:
-        return graph, flat_types, None
     node_index = xp.arange(
         flat_types.shape[0], dtype=xp.int64, device=array_api_compat.device(flat_types)
     )
@@ -370,11 +377,10 @@ def build_batch_graph(
 ) -> tuple[NeighborGraph, Array, Array]:
     """Build a graph, flat types and their indices in the rectangular input.
 
-    Full neighborhoods use the requested search or an all-pairs search by
-    default and compact out negative-type padding columns. Bounded
-    neighborhoods keep the rectangular node axis of the ranked search directly
-    with an identity index. A molecular component packs physical atoms and
-    records the original frame layout in the token mask of its packed graph.
+    Full and bounded neighborhoods retain the rectangular node axis.
+    Padding has no active edges and contributes no atomic outputs. A molecular
+    component packs physical atoms and records their original layout in
+    the token mask of its packed graph.
 
     Parameters
     ----------
@@ -398,8 +404,6 @@ def build_batch_graph(
     n_sources
         Number of atom columns preceding any query points.
     """
-    xp = array_api_compat.array_namespace(atype)
-    flat = xp.reshape(atype, (-1,))
     if neighbor_list is not None:
         if method is not None:
             raise ValueError(
@@ -435,8 +439,7 @@ def build_batch_graph(
             raise ValueError(
                 f"Unknown neighbor_graph_method {method!r}. Expected 'dense' or 'ase'."
             )
-        graph, index = compact_nodes(graph, flat >= 0)
-        return graph, xp.take(flat, index, axis=0), index
+        return _rectangular_nodes(graph, atype)
 
     spec = BoundedGeometry.from_atomic(atomic, preserve_holes=preserve_holes)
     search_method = "auto" if method is None else method

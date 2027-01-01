@@ -855,6 +855,8 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         comm_dict: dict | None = None,
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
+        *,
+        feature_outputs: dict[str, Array] | None = None,
     ) -> dict:
         """Predict calibrated atomic outputs on the flat node axis.
 
@@ -883,6 +885,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             Additional topologies indexed by :meth:`required_topologies`.
         node_mask
             Optional mask of nodes counted by an enclosing model.
+        feature_outputs
+            Receive joint descriptor values on all real rows before applying
+            the contribution mask of the atomic readout.
 
         Returns
         -------
@@ -904,7 +909,14 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             comm_dict=comm_dict,
             topologies=topologies,
             node_mask=output_mask,
+            **(
+                {"feature_outputs": feature_outputs}
+                if feature_outputs is not None
+                else {}
+            ),
         )
+        if feature_outputs is not None:
+            self._mask_embeddings(feature_outputs, real)
         return self._finalize_atomic_ret(ret_dict, output_mask, atype_clamped)
 
     def forward_common_embedding_graph(

@@ -4,6 +4,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
+    xp_check_all,
     xp_stop_gradient,
     xp_take_rows,
 )
@@ -23,8 +24,8 @@ def inverse_cell(cell: Array) -> Array:
     # products agree. The factor of two cancels in the signed volume.
     normals = xp.linalg.cross(left, right) - xp.linalg.cross(right, left)
     volume = xp.sum(cell[..., 0, :] * normals[..., 0, :], axis=-1)
-    if str(array_api_compat.device(cell)) == "cpu" and xp.any(volume == 0):
-        raise ValueError("A periodic cell must have nonzero volume.")
+    if str(array_api_compat.device(cell)) == "cpu":
+        xp_check_all(volume != 0, "A periodic cell must have nonzero volume.")
     return xp.matrix_transpose(normals) / volume[..., None, None]
 
 
@@ -199,8 +200,16 @@ def image_shifts(bounds: Array) -> Array:
     """Enumerate integer translations in shell order with lexicographic ties."""
     xp = array_api_compat.array_namespace(bounds)
     device = array_api_compat.device(bounds)
-    # The grid shape requires host integers. Read all three bounds together.
-    limits = to_numpy_array(bounds).tolist()
-    axes = [xp.arange(-b, b + 1, dtype=xp.int64, device=device) for b in limits]
+    # A tensor list keeps symbolic image counts during tracing and performs
+    # a single host transfer for eager accelerator inputs.
+    if array_api_compat.is_torch_array(bounds):
+        import torch
+
+        widths = (2 * bounds + 1).tolist()
+        for width in widths:
+            torch._check(width >= 1)
+    else:
+        widths = (2 * to_numpy_array(bounds) + 1).tolist()
+    axes = [xp.arange(w, dtype=xp.int64, device=device) - w // 2 for w in widths]
     shifts = xp.reshape(xp.stack(xp.meshgrid(*axes, indexing="ij"), axis=-1), (-1, 3))
     return xp_take_rows(shifts, image_order(shifts))

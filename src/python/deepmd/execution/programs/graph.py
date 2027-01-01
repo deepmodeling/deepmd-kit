@@ -55,9 +55,6 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.derivatives import (
     force_dtype,
 )
-from deepmd.execution.geometry.hessian import (
-    assemble_hessian,
-)
 from deepmd.execution.programs.layout import (
     SELECTION_FIELDS,
     graph_fields,
@@ -68,6 +65,9 @@ from deepmd.execution.programs.training import (
     TrainingPlan,
     bind_call,
     bind_training,
+)
+from deepmd.execution.response.curvature import (
+    assemble_hessian,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,

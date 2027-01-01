@@ -244,8 +244,12 @@ def pad_and_guard_edges(
     pad_vec = xp.zeros((n_pad, 3), dtype=edge_vec.dtype, device=dev)
     ei = xp.concat([edge_index, pad_idx], axis=1)
     ev = xp.concat([edge_vec, pad_vec], axis=0)
-    arange = xp.arange(target, dtype=edge_index.dtype, device=dev)
-    edge_mask = arange < e_real
+    edge_mask = xp.concat(
+        (
+            xp.ones((e_real,), dtype=xp.bool, device=dev),
+            xp.zeros((n_pad,), dtype=xp.bool, device=dev),
+        )
+    )
     return ei, ev, edge_mask
 
 

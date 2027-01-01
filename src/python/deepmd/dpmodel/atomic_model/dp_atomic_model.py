@@ -1113,6 +1113,7 @@ class DPAtomicModel(BaseAtomicModel):
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
         embedding_output: str | None = None,
+        feature_outputs: dict[str, Array] | None = None,
     ) -> dict[str, Array]:
         """Evaluate the descriptor and fitting on the flat node axis.
 
@@ -1193,6 +1194,8 @@ class DPAtomicModel(BaseAtomicModel):
                 and self.fitting_net.needs_vacuum_descriptor()
             ),
         )
+        if feature_outputs is not None:
+            feature_outputs["descriptor"] = features.invariant
         if embedding_output == "descriptor":
             return {"descriptor": features.invariant}
 

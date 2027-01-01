@@ -146,11 +146,10 @@ def dense_pair_geometry(
     # table. Only an atom and its own unshifted copy form a self pair.
     dev = array_api_compat.device(extended_coord)
     image = xp.arange(nall, dtype=xp.int64, device=dev)
-    if n_sources is None:
-        distinct = image[:nloc, None] != image[None, :]
-    else:
-        center = xp.arange(nloc, dtype=xp.int64, device=dev)
-        distinct = (center[:, None] >= n_sources) | (center[:, None] != image[None, :])
+    center = xp.arange(nloc, dtype=xp.int64, device=dev)
+    distinct = center[:, None] != image[None, :]
+    if n_sources is not None:
+        distinct = distinct | (center[:, None] >= n_sources)
     keep = (
         (dist <= rcut)
         & distinct

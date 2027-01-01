@@ -21,6 +21,12 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    contextmanager,
+)
+from contextvars import (
+    ContextVar,
+)
 from functools import (
     cache,
 )
@@ -54,6 +60,7 @@ from deepmd.execution.runtime.target import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
 
 
@@ -215,6 +222,19 @@ def fused_energy_force_enabled() -> bool:
     return _fused_inference_enabled(2)
 
 
+_torch_only: ContextVar[bool] = ContextVar("torch_only", default=False)
+
+
+@contextmanager
+def torch_operators_only() -> Iterator[None]:
+    """Restrict a self-contained tensor program to PyTorch implementations."""
+    token = _torch_only.set(True)
+    try:
+        yield
+    finally:
+        _torch_only.reset(token)
+
+
 @torch.compiler.assume_constant_result
 def operator_available(
     name: str,
@@ -228,6 +248,8 @@ def operator_available(
     compilation resolve the target implementation once per graph. Eager
     requests query the live dispatcher, including later registrations.
     """
+    if _torch_only.get():
+        return False
     target = backend_device_type() if device is None else torch.device(device).type
     # The dedicated graph and training implementations use NVIDIA kernels.
     # Vendor-neutral operators such as tabulation query the dispatcher directly.

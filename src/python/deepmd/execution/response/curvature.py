@@ -28,7 +28,7 @@ from deepmd.execution.geometry.topology import (
 )
 
 
-def _force_vjp(
+def force_vjp(
     force: torch.Tensor,
     leaves: tuple[torch.Tensor, ...],
     directions: torch.Tensor,
@@ -93,9 +93,9 @@ def graph_hessian_products(
 
     def products(directions: torch.Tensor) -> torch.Tensor:
         if graph.coord is not None:
-            (gradient,) = _force_vjp(force, (graph.coord,), directions, create_graph)
+            (gradient,) = force_vjp(force, (graph.coord,), directions, create_graph)
             return -gradient.reshape(count, 3, directions.shape[0])
-        edge, *other = _force_vjp(
+        edge, *other = force_vjp(
             force, (graph.edge_vec, *leaves), directions, create_graph
         )
         values, _, _ = edge_force_virial(

@@ -31,9 +31,6 @@ from deepmd.dpmodel.output_def import (
     get_hessian_name,
     get_reduce_name,
 )
-from deepmd.execution.geometry.hessian import (
-    graph_hessian_products,
-)
 from deepmd.execution.geometry.topology import (
     active_topology_leaves,
     topology_force_virial,
@@ -49,6 +46,9 @@ from deepmd.execution.kernels.graph.edge_force_virial import (
     frame_scalar_sum,
     frame_scalar_sum_available,
     try_csr_force_virial,
+)
+from deepmd.execution.response.curvature import (
+    graph_hessian_products,
 )
 from deepmd.execution.runtime import (
     env,
